@@ -1,0 +1,1822 @@
+# QTT-driven borrow, move, and escape analysis over Term
+# compiler IR.
+#
+# Classifies every task parameter and local binding into one of
+# five exact ownership modes (`erased`, `borrow-shared`,
+# `borrow-mutable`, `owned-move`, `shared-cell`) so native
+# emitters eliminate unneeded `.clone()` calls and
+# `Rc<RefCell<...>>` wrappers while detecting use-after-move,
+# mutable aliasing, and erased-runtime-use bugs.
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load ./node
+  find statement
+  find expression
+  find type
+  find function-param
+  find closure-param
+  find statement-branch
+  find match-case
+  find value-branch
+  find template-part
+  find field-value
+  find map-entry
+  find catch-clause
+
+# Exact backend ownership lowering strategy for a binding.
+form ownership-mode, mark text
+  case erased
+  case borrow-shared
+  case borrow-mutable
+  case owned-move
+  case shared-cell
+
+# Quantitative type theory usage multiplicity (`0`, `1`,
+# `many`).
+form ownership-quantity, mark text
+  case zero
+    '0'
+  case one
+    '1'
+  case many
+
+# Where a binding was introduced inside a task.
+form binding-origin, mark text
+  case parameter
+  case local
+
+# Ownership violation categories caught during analysis.
+form ownership-violation-kind, mark text
+  case use-after-move
+  case mutable-alias-conflict
+  case erased-runtime-use
+
+# Explicit no-op for empty pattern-match branches.
+task ignore-branch, mark private
+  like void
+
+  back
+
+# Single ownership or aliasing violation discovered inside a
+# task.
+form ownership-violation
+  link task-name, like text
+  link binding-name, like text
+  link kind, like ownership-violation-kind
+  link message, like text
+
+# Final classified ownership summary for one binding.
+form binding-ownership
+  link name, like text
+  link origin, like binding-origin
+  link mutable, like boolean
+  link quantity, like ownership-quantity
+  link read-count, like number
+  link write-count, like number
+  link escapes-closure, like boolean
+  link mutated-in-closure, like boolean
+  link escapes-return, like boolean
+  link moved-count, like number
+  link used-in-loop, like boolean
+  link shared-alias, like boolean
+  link mode, like ownership-mode
+  link eliminated-clones, like number
+  link eliminated-cells, like number
+  link reason, like text
+
+# Per-task ownership analysis and clone/cell elimination
+# summary.
+form ownership-report
+  link task-name, like text
+  link bindings, like list, like binding-ownership
+  link erased-count, like number
+  link borrow-shared-count, like number
+  link borrow-mutable-count, like number
+  link owned-move-count, like number
+  link shared-cell-count, like number
+  link eliminated-clone-count, like number
+  link eliminated-cell-count, like number
+  link violations, like list, like ownership-violation
+
+# Whole-program aggregated ownership analysis report.
+form program-ownership-report
+  link tasks, like list, like ownership-report
+  link total-bindings, like number
+  link erased-count, like number
+  link borrow-shared-count, like number
+  link borrow-mutable-count, like number
+  link owned-move-count, like number
+  link shared-cell-count, like number
+  link eliminated-clone-count, like number
+  link eliminated-cell-count, like number
+  link violations, like list, like ownership-violation
+
+# Mutable per-binding accumulator populated while walking one
+# task.
+form binding-tracker, mark shared
+  link name, like text
+  link origin, like binding-origin
+  link mutable, like boolean
+  link is-erased, like boolean
+  link is-sole, like boolean
+  link declared-closure-depth, like number
+  link declared-loop-depth, like number
+  link read-count, like number
+  link write-count, like number
+  link escapes-closure, like boolean
+  link mutated-in-closure, like boolean
+  link escapes-return, like boolean
+  link direct-return, like boolean
+  link transfer-count, like number
+  link moved-count, like number
+  link used-in-loop, like boolean
+  link shared-alias, like boolean
+  link duplicate-call-alias, like boolean
+
+# Shared walker state for analyzing one task body.
+form analysis-state, mark shared
+  link task-name, like text
+  link sole-forms
+    like hash
+      like text
+      like boolean
+  link prop-forms
+    like hash
+      like text
+      like boolean
+  link binding-index
+    like hash
+      like text
+      like number
+  link binding-order, like list, like text
+  link binding-list, like list, like binding-tracker
+  link violations, like list, like ownership-violation
+  link violation-keys
+    like hash
+      like text
+      like boolean
+
+# Test whether a width/quantity word marks an erased ghost
+# binding.
+task is-erased-marker-word, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'ghost')
+      is-equal(word, 'spec')
+      is-equal(word, '0')
+      is-equal(word, 'erased')
+      is-equal(word, 'mult-zero')
+      is-equal(word, 'evidence')
+      is-equal(word, 'hold')
+      is-equal(word, 'proof')
+      is-equal(word, 'Prop')
+      is-equal(word, 'prop')
+
+# Test whether a resolved type is erased at runtime.
+task type-is-erased
+  mark private
+  mark roam
+  take maybe-type, like maybe, like type
+  take prop-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift maybe-type
+    case none
+      back false
+
+    case some
+      link known
+
+      sift known
+        case named
+          link name, name type-name
+          back
+            or
+              is-erased-marker-word(type-name)
+              prop-forms.has(type-name)
+
+        case number
+          link width, name number-width
+          back is-erased-marker-word(number-width)
+        miss back false
+
+# Test whether a resolved type names a `mark sole` linear/affine
+# form.
+task type-is-sole, mark private
+  take maybe-type, like maybe, like type
+  take sole-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift maybe-type
+    case none
+      back false
+
+    case some
+      link known
+
+      sift known
+        case named
+          link name, name type-name
+          back sole-forms.has(type-name)
+        miss back false
+
+# Infer whether an expression builds or refers to a sole value.
+task expression-is-sole, mark private
+  take expr, like expression
+  take state, like analysis-state
+  like boolean
+
+  sift expr
+    case record
+      link name, name record-name
+      link owner, name record-owner
+
+      fork test
+        hook test
+          or
+            state.sole-forms.has(record-name)
+            state.sole-forms.has(record-owner)
+        hold back true
+
+      back type-is-sole(type, state.sole-forms)
+
+    case variable
+      link name, name variable-name
+
+      fork test, state.binding-index.has(variable-name)
+        hold
+          firm slot, state.binding-index.get-or(variable-name, 0)
+          firm tracker, state.binding-list.get(slot)
+
+          fork test, tracker.is-sole
+            hold back true
+
+      back type-is-sole(type, state.sole-forms)
+
+    case hole
+      link name, name variable-name
+
+      fork test, state.binding-index.has(variable-name)
+        hold
+          firm slot, state.binding-index.get-or(variable-name, 0)
+          firm tracker, state.binding-list.get(slot)
+
+          fork test, tracker.is-sole
+            hold back true
+
+      back type-is-sole(type, state.sole-forms)
+
+    miss back false
+
+# Record a deduplicated ownership violation on the active task.
+task record-violation, mark private
+  take state, like analysis-state
+  take binding-name, like text
+  take kind, like ownership-violation-kind
+  take message, like text
+  like void
+
+  firm key, '{binding-name}:{kind}:{message}'
+
+  fork test, state.violation-keys.has(key)
+    hold back
+
+  state.violation-keys.set(key, true)
+  state.violations.push
+    make ownership-violation
+      bind task-name, state.task-name
+      bind binding-name, binding-name
+      bind kind, kind
+      bind message, message
+
+# Register a new parameter or local binding in the task tracker.
+task register-binding, mark private
+  take state, like analysis-state
+  take binding-name, like text
+  take origin, like binding-origin
+  take mutable, like boolean
+  take is-erased, like boolean
+  take is-sole, like boolean
+  take closure-depth, like number
+  take loop-depth, like number
+  like void
+
+  fork test, is-equal(binding-name, '')
+    hold back
+  fork test, state.binding-index.has(binding-name)
+    hold back
+
+  firm tracker
+    make binding-tracker
+      bind name, binding-name
+      bind origin, origin
+      bind mutable, mutable
+      bind is-erased, is-erased
+      bind is-sole, is-sole
+      bind declared-closure-depth, closure-depth
+      bind declared-loop-depth, loop-depth
+      bind read-count, 0
+      bind write-count, 0
+      bind escapes-closure, false
+      bind mutated-in-closure, false
+      bind escapes-return, false
+      bind direct-return, false
+      bind transfer-count, 0
+      bind moved-count, 0
+      bind used-in-loop, false
+      bind shared-alias, false
+      bind duplicate-call-alias, false
+  firm slot, state.binding-list.length
+
+  state.binding-list.push(tracker)
+  state.binding-index.set(binding-name, slot)
+  state.binding-order.push(binding-name)
+
+# Clone a boolean map representing per-path moved or shadowed
+# names.
+task clone-flag-map, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex copy
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk source.keys()
+    take entry-key
+    copy.set(entry-key, source.get-or(entry-key, false))
+
+  back copy
+
+# Merge a branch's moved-set into a joined moved-set.
+task merge-moved-map, mark private
+  take target
+    like hash
+      like text
+      like boolean
+  take branch
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  walk branch.keys()
+    take entry-key
+
+    fork test, branch.get-or(entry-key, false)
+      hold
+        target.set(entry-key, true)
+
+  back target
+
+# Record duplicate mutable argument aliasing for one call
+# argument.
+task check-call-mutable-alias, mark private
+  take argument-expr, like expression
+  take state, like analysis-state
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take seen-mutable-args
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex argument-name, ''
+
+  sift argument-expr
+    case variable
+      link name, name found-name
+      save argument-name, found-name
+    case hole
+      link name, name found-name
+      save argument-name, found-name
+    miss ignore-branch()
+
+  fork test, is-equal(argument-name, '')
+    hold back seen-mutable-args
+  fork test, shadowed.get-or(argument-name, false)
+    hold back seen-mutable-args
+  fork test, not(state.binding-index.has(argument-name))
+    hold back seen-mutable-args
+
+  firm slot, state.binding-index.get-or(argument-name, 0)
+  firm tracker, state.binding-list.get(slot)
+
+  fork test, tracker.mutable
+    hold
+      firm prior-count, seen-mutable-args.get-or(argument-name, 0)
+
+      fork test, is-above(prior-count, 0)
+        hold
+          save tracker.duplicate-call-alias, true
+
+          record-violation
+            bind state, state
+            bind binding-name, argument-name
+            bind kind, make ownership-violation-kind.mutable-alias-conflict
+            bind message, 'mutable binding aliased across call arguments'
+
+      seen-mutable-args.set(argument-name, add(prior-count, 1))
+
+  back seen-mutable-args
+
+# Extract the root variable name from an assignment target
+# expression.
+task root-target-name
+  mark private
+  mark roam
+  take target, like expression
+  like text
+
+  sift target
+    case variable
+      link name, name variable-name
+      back variable-name
+    case hole
+      link name, name variable-name
+      back variable-name
+    case member
+      link target, name inner-target
+      back root-target-name(inner-target)
+    miss back ''
+
+# Record a read of a tracked variable, updating escape, loop,
+# erasure, and affine use-after-move checks.
+task record-variable-read, mark private
+  take state, like analysis-state
+  take variable-name, like text
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take moved
+    like hash
+      like text
+      like boolean
+  take closure-depth, like number
+  take loop-depth, like number
+  take in-proof, like boolean
+  take is-transfer, like boolean
+  take is-direct-return, like boolean
+  like void
+
+  fork test, shadowed.get-or(variable-name, false)
+    hold back
+  fork test, not(state.binding-index.has(variable-name))
+    hold back
+
+  firm slot, state.binding-index.get-or(variable-name, 0)
+  firm tracker, state.binding-list.get(slot)
+
+  fork test, in-proof
+    hold back
+
+  fork test, tracker.is-erased
+    hold
+      record-violation
+        bind state, state
+        bind binding-name, variable-name
+        bind kind, make ownership-violation-kind.erased-runtime-use
+        bind message, 'erased ghost binding read in runtime code'
+
+  save tracker.read-count, add(tracker.read-count, 1)
+
+  fork test, is-above(loop-depth, tracker.declared-loop-depth)
+    hold
+      save tracker.used-in-loop, true
+
+  fork test, is-above(closure-depth, tracker.declared-closure-depth)
+    hold
+      save tracker.escapes-closure, true
+
+  fork test, is-direct-return
+    hold
+      save tracker.escapes-return, true
+      save tracker.direct-return, true
+
+  fork test, is-transfer
+    hold
+      save tracker.transfer-count, add(tracker.transfer-count, 1)
+
+  fork test
+    hook test
+      and
+        tracker.is-sole
+        or(is-transfer, is-direct-return)
+    hold
+      fork test, moved.get-or(variable-name, false)
+        hold
+          record-violation
+            bind state, state
+            bind binding-name, variable-name
+            bind kind, make ownership-violation-kind.use-after-move
+            bind message, 'sole binding consumed after previous move'
+
+      fork test, is-above(loop-depth, tracker.declared-loop-depth)
+        hold
+          record-violation
+            bind state, state
+            bind binding-name, variable-name
+            bind kind, make ownership-violation-kind.use-after-move
+            bind message, 'sole binding consumed inside loop body'
+
+      save tracker.moved-count, add(tracker.moved-count, 1)
+
+      moved.set(variable-name, true)
+    hook test
+      and
+        tracker.is-sole
+        moved.get-or(variable-name, false)
+    hold
+      record-violation
+        bind state, state
+        bind binding-name, variable-name
+        bind kind, make ownership-violation-kind.use-after-move
+        bind message, 'sole binding read after move'
+
+# Record a write (`save`) to a tracked variable.
+task record-variable-write, mark private
+  take state, like analysis-state
+  take variable-name, like text
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take closure-depth, like number
+  take loop-depth, like number
+  like void
+
+  fork test, is-equal(variable-name, '')
+    hold back
+  fork test, shadowed.get-or(variable-name, false)
+    hold back
+  fork test, not(state.binding-index.has(variable-name))
+    hold back
+
+  firm slot, state.binding-index.get-or(variable-name, 0)
+  firm tracker, state.binding-list.get(slot)
+  save tracker.write-count, add(tracker.write-count, 1)
+
+  fork test, is-above(loop-depth, tracker.declared-loop-depth)
+    hold
+      save tracker.used-in-loop, true
+
+  fork test, is-above(closure-depth, tracker.declared-closure-depth)
+    hold
+      save tracker.escapes-closure, true
+      save tracker.mutated-in-closure, true
+
+# Walk one expression and record reads, escapes, moves, and
+# aliases.
+task walk-expression
+  mark private
+  mark roam
+  take expr, like expression
+  take state, like analysis-state
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take moved
+    like hash
+      like text
+      like boolean
+  take closure-depth, like number
+  take loop-depth, like number
+  take in-proof, like boolean
+  take is-transfer, like boolean
+  take is-direct-return, like boolean
+  like void
+
+  sift expr
+    case variable
+      link name, name variable-name
+      record-variable-read
+        bind state, state
+        bind variable-name, variable-name
+        bind shadowed, shadowed
+        bind moved, moved
+        bind closure-depth, closure-depth
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+        bind is-transfer, is-transfer
+        bind is-direct-return, is-direct-return
+
+    case hole
+      link name, name variable-name
+      record-variable-read
+        bind state, state
+        bind variable-name, variable-name
+        bind shadowed, shadowed
+        bind moved, moved
+        bind closure-depth, closure-depth
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+        bind is-transfer, is-transfer
+        bind is-direct-return, is-direct-return
+
+    case binary
+      link left, name left-expr
+      link right, name right-expr
+      walk-expression
+        bind expr, left-expr
+        bind state, state
+        bind shadowed, shadowed
+        bind moved, moved
+        bind closure-depth, closure-depth
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+        bind is-transfer, false
+        bind is-direct-return, false
+      walk-expression
+        bind expr, right-expr
+        bind state, state
+        bind shadowed, shadowed
+        bind moved, moved
+        bind closure-depth, closure-depth
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+        bind is-transfer, false
+        bind is-direct-return, false
+
+    case unary
+      link operand, name inner-expr
+      walk-expression
+        bind expr, inner-expr
+        bind state, state
+        bind shadowed, shadowed
+        bind moved, moved
+        bind closure-depth, closure-depth
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+        bind is-transfer, false
+        bind is-direct-return, false
+
+    case call
+      link callee, name callee-expr
+      link args, name call-args
+      walk-expression
+        bind expr, callee-expr
+        bind state, state
+        bind shadowed, shadowed
+        bind moved, moved
+        bind closure-depth, closure-depth
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+        bind is-transfer, false
+        bind is-direct-return, false
+
+      flex seen-mutable-args
+        like hash
+          like text
+          like number
+        make hash
+
+      walk call-args
+        take argument-expr
+        save seen-mutable-args
+          check-call-mutable-alias
+            bind argument-expr, argument-expr
+            bind state, state
+            bind shadowed, shadowed
+            bind seen-mutable-args, seen-mutable-args
+
+        walk-expression
+          bind expr, argument-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, false
+
+    case array
+      link items, name array-items
+
+      walk array-items
+        take item-expr
+        walk-expression
+          bind expr, item-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, is-direct-return
+
+    case map
+      link entries, name map-entries
+
+      walk map-entries
+        take entry-item
+        walk-expression
+          bind expr, entry-item.key
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, false
+        walk-expression
+          bind expr, entry-item.value
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, is-direct-return
+
+    case record
+      link fields, name record-fields
+      link positional, name positional-args
+
+      walk record-fields
+        take field-item
+        walk-expression
+          bind expr, field-item.value
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, is-direct-return
+
+      walk positional-args
+        take positional-expr
+        walk-expression
+          bind expr, positional-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, is-direct-return
+
+    case member
+      link target, name target-expr
+      link index, name index-maybe
+      walk-expression
+        bind expr, target-expr
+        bind state, state
+        bind shadowed, shadowed
+        bind moved, moved
+        bind closure-depth, closure-depth
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+        bind is-transfer, false
+        bind is-direct-return, false
+
+      sift index-maybe
+        case some
+          link index-expr
+          walk-expression
+            bind expr, index-expr
+            bind state, state
+            bind shadowed, shadowed
+            bind moved, moved
+            bind closure-depth, closure-depth
+            bind loop-depth, loop-depth
+            bind in-proof, in-proof
+            bind is-transfer, false
+            bind is-direct-return, false
+
+        case none
+          back
+
+    case template
+      link parts, name template-parts
+
+      walk template-parts
+        take part-item
+
+        sift part-item
+          case value
+            link value, name inner-expr
+            walk-expression
+              bind expr, inner-expr
+              bind state, state
+              bind shadowed, shadowed
+              bind moved, moved
+              bind closure-depth, closure-depth
+              bind loop-depth, loop-depth
+              bind in-proof, in-proof
+              bind is-transfer, false
+              bind is-direct-return, false
+
+          case chunk
+            ignore-branch()
+
+    case await
+      link expr, name awaited-expr
+      walk-expression
+        bind expr, awaited-expr
+        bind state, state
+        bind shadowed, shadowed
+        bind moved, moved
+        bind closure-depth, closure-depth
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+        bind is-transfer, is-transfer
+        bind is-direct-return, is-direct-return
+
+    case closure
+      link params, name closure-params
+      link body, name closure-body
+      firm inner-shadowed, clone-flag-map(shadowed)
+
+      walk closure-params
+        take param-item
+        inner-shadowed.set(param-item.name, true)
+
+      firm inner-moved, clone-flag-map(moved)
+
+      walk-statements
+        bind statements, closure-body
+        bind state, state
+        bind shadowed, inner-shadowed
+        bind moved, inner-moved
+        bind closure-depth, add(closure-depth, 1)
+        bind loop-depth, loop-depth
+        bind in-proof, in-proof
+      merge-moved-map(moved, inner-moved)
+
+    case conditional
+      link branches, name value-branches
+      link otherwise, name otherwise-maybe
+      firm joined-moved, clone-flag-map(moved)
+
+      walk value-branches
+        take branch-item
+        walk-expression
+          bind expr, branch-item.cond
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, false
+          bind is-direct-return, false
+
+        firm branch-moved, clone-flag-map(moved)
+
+        walk-expression
+          bind expr, branch-item.value
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, branch-moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, is-transfer
+          bind is-direct-return, is-direct-return
+        merge-moved-map(joined-moved, branch-moved)
+
+      sift otherwise-maybe
+        case some
+          link fallback-expr
+          firm fallback-moved, clone-flag-map(moved)
+
+          walk-expression
+            bind expr, fallback-expr
+            bind state, state
+            bind shadowed, shadowed
+            bind moved, fallback-moved
+            bind closure-depth, closure-depth
+            bind loop-depth, loop-depth
+            bind in-proof, in-proof
+            bind is-transfer, is-transfer
+            bind is-direct-return, is-direct-return
+          merge-moved-map(joined-moved, fallback-moved)
+
+        case none
+          ignore-branch()
+
+      merge-moved-map(moved, joined-moved)
+
+    miss back
+
+# Walk a sequence of statements inside a task body.
+task walk-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take state, like analysis-state
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take moved
+    like hash
+      like text
+      like boolean
+  take closure-depth, like number
+  take loop-depth, like number
+  take in-proof, like boolean
+  like void
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        link name, name local-name
+        link init, name init-expr
+        link mutable, name local-mutable
+        link type, name local-type
+        walk-expression
+          bind expr, init-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, false
+
+        firm erased-flag, type-is-erased(local-type, state.prop-forms)
+        firm sole-flag
+          or
+            type-is-sole(local-type, state.sole-forms)
+            expression-is-sole(init-expr, state)
+
+        fork test, is-equal(closure-depth, 0)
+          hold
+            register-binding
+              bind state, state
+              bind binding-name, local-name
+              bind origin, make binding-origin.local
+              bind mutable, local-mutable
+              bind is-erased, erased-flag
+              bind is-sole, sole-flag
+              bind closure-depth, closure-depth
+              bind loop-depth, loop-depth
+          miss
+            shadowed.set(local-name, true)
+
+      case assign
+        link target, name target-expr
+        link value, name value-expr
+        walk-expression
+          bind expr, value-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, false
+
+        firm root-name, root-target-name(target-expr)
+
+        record-variable-write
+          bind state, state
+          bind variable-name, root-name
+          bind shadowed, shadowed
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+
+      case expression
+        link expr, name inner-expr
+        walk-expression
+          bind expr, inner-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, false
+          bind is-direct-return, false
+
+      case return
+        link value, name return-maybe
+
+        sift return-maybe
+          case some
+            link return-expr
+            walk-expression
+              bind expr, return-expr
+              bind state, state
+              bind shadowed, shadowed
+              bind moved, moved
+              bind closure-depth, closure-depth
+              bind loop-depth, loop-depth
+              bind in-proof, in-proof
+              bind is-transfer, true
+              bind is-direct-return, true
+
+          case none
+            ignore-branch()
+
+      case if
+        link branches, name if-branches
+        link otherwise, name otherwise-maybe
+        firm joined-moved, clone-flag-map(moved)
+
+        walk if-branches
+          take branch-item
+          walk-expression
+            bind expr, branch-item.cond
+            bind state, state
+            bind shadowed, shadowed
+            bind moved, moved
+            bind closure-depth, closure-depth
+            bind loop-depth, loop-depth
+            bind in-proof, in-proof
+            bind is-transfer, false
+            bind is-direct-return, false
+
+          firm branch-moved, clone-flag-map(moved)
+          firm branch-shadowed, clone-flag-map(shadowed)
+
+          walk-statements
+            bind statements, branch-item.body
+            bind state, state
+            bind shadowed, branch-shadowed
+            bind moved, branch-moved
+            bind closure-depth, closure-depth
+            bind loop-depth, loop-depth
+            bind in-proof, in-proof
+          merge-moved-map(joined-moved, branch-moved)
+
+        sift otherwise-maybe
+          case some
+            link else-body
+            firm else-moved, clone-flag-map(moved)
+            firm else-shadowed, clone-flag-map(shadowed)
+
+            walk-statements
+              bind statements, else-body
+              bind state, state
+              bind shadowed, else-shadowed
+              bind moved, else-moved
+              bind closure-depth, closure-depth
+              bind loop-depth, loop-depth
+              bind in-proof, in-proof
+            merge-moved-map(joined-moved, else-moved)
+
+          case none
+            ignore-branch()
+
+        merge-moved-map(moved, joined-moved)
+
+      case while
+        link cond, name loop-cond
+        link body, name loop-body
+        walk-expression
+          bind expr, loop-cond
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, add(loop-depth, 1)
+          bind in-proof, in-proof
+          bind is-transfer, false
+          bind is-direct-return, false
+
+        firm body-shadowed, clone-flag-map(shadowed)
+
+        walk-statements
+          bind statements, loop-body
+          bind state, state
+          bind shadowed, body-shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, add(loop-depth, 1)
+          bind in-proof, in-proof
+
+      case for-each
+        link item, name item-name
+        link index, name index-name
+        link iterable, name iterable-expr
+        link body, name loop-body
+        walk-expression
+          bind expr, iterable-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, false
+          bind is-direct-return, false
+
+        firm body-shadowed, clone-flag-map(shadowed)
+
+        body-shadowed.set(item-name, true)
+
+        fork test, is-unequal(index-name, '')
+          hold
+            body-shadowed.set(index-name, true)
+
+        walk-statements
+          bind statements, loop-body
+          bind state, state
+          bind shadowed, body-shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, add(loop-depth, 1)
+          bind in-proof, in-proof
+
+      case match
+        link subject, name subject-expr
+        link cases, name match-cases
+        link otherwise, name otherwise-maybe
+        walk-expression
+          bind expr, subject-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, false
+          bind is-direct-return, false
+
+        firm joined-moved, clone-flag-map(moved)
+
+        walk match-cases
+          take arm-item
+          firm arm-moved, clone-flag-map(moved)
+          firm arm-shadowed, clone-flag-map(shadowed)
+
+          walk arm-item.binds
+            take bound-name
+            arm-shadowed.set(bound-name, true)
+
+          walk-statements
+            bind statements, arm-item.body
+            bind state, state
+            bind shadowed, arm-shadowed
+            bind moved, arm-moved
+            bind closure-depth, closure-depth
+            bind loop-depth, loop-depth
+            bind in-proof, in-proof
+          merge-moved-map(joined-moved, arm-moved)
+
+        sift otherwise-maybe
+          case some
+            link fallback-body
+            firm fallback-moved, clone-flag-map(moved)
+            firm fallback-shadowed, clone-flag-map(shadowed)
+
+            walk-statements
+              bind statements, fallback-body
+              bind state, state
+              bind shadowed, fallback-shadowed
+              bind moved, fallback-moved
+              bind closure-depth, closure-depth
+              bind loop-depth, loop-depth
+              bind in-proof, in-proof
+            merge-moved-map(joined-moved, fallback-moved)
+
+          case none
+            ignore-branch()
+
+        merge-moved-map(moved, joined-moved)
+
+      case guard
+        link body, name guarded-body
+        link catch, name catch-maybe
+        firm guard-shadowed, clone-flag-map(shadowed)
+
+        walk-statements
+          bind statements, guarded-body
+          bind state, state
+          bind shadowed, guard-shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+
+        sift catch-maybe
+          case some
+            link clause
+            firm catch-shadowed, clone-flag-map(shadowed)
+
+            catch-shadowed.set(clause.name, true)
+            walk-statements
+              bind statements, clause.body
+              bind state, state
+              bind shadowed, catch-shadowed
+              bind moved, moved
+              bind closure-depth, closure-depth
+              bind loop-depth, loop-depth
+              bind in-proof, in-proof
+
+          case none
+            ignore-branch()
+
+      case throw
+        link value, name thrown-expr
+        walk-expression
+          bind expr, thrown-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+          bind is-transfer, true
+          bind is-direct-return, false
+
+      case hold
+        link expr, name condition-expr
+        walk-expression
+          bind expr, condition-expr
+          bind state, state
+          bind shadowed, shadowed
+          bind moved, moved
+          bind closure-depth, closure-depth
+          bind loop-depth, loop-depth
+          bind in-proof, true
+          bind is-transfer, false
+          bind is-direct-return, false
+
+      case function
+        link params, name nested-params
+        link body, name nested-body
+        firm nested-shadowed, clone-flag-map(shadowed)
+
+        walk nested-params
+          take nested-param
+          nested-shadowed.set(nested-param.name, true)
+
+        firm nested-moved, clone-flag-map(moved)
+
+        walk-statements
+          bind statements, nested-body
+          bind state, state
+          bind shadowed, nested-shadowed
+          bind moved, nested-moved
+          bind closure-depth, add(closure-depth, 1)
+          bind loop-depth, loop-depth
+          bind in-proof, in-proof
+
+      miss ignore-branch()
+
+# Compute the final QTT multiplicity (`0`, `1`, `many`) for a
+# binding.
+task classify-quantity, mark private
+  take tracker, like binding-tracker
+  like ownership-quantity
+
+  fork test, tracker.is-erased
+    hold back make ownership-quantity.zero
+  fork test
+    and
+      is-equal(tracker.read-count, 0)
+      is-equal(tracker.write-count, 0)
+    hold back make ownership-quantity.zero
+  fork test
+    hook test
+      and
+        is-equal(tracker.read-count, 1)
+        is-equal(tracker.write-count, 0)
+        not(tracker.used-in-loop)
+    hold back make ownership-quantity.one
+
+  back make ownership-quantity.many
+
+# Classify one binding tracker into its exact ownership mode and
+# compute eliminated `.clone()` and `Rc<RefCell<...>>` counts.
+task finalize-binding, mark private
+  take tracker, like binding-tracker
+  like binding-ownership
+
+  firm quantity, classify-quantity(tracker)
+
+  fork test, tracker.is-erased
+    hold
+      back
+        make binding-ownership
+          bind name, tracker.name
+          bind origin, tracker.origin
+          bind mutable, tracker.mutable
+          bind quantity, make ownership-quantity.zero
+          bind read-count, tracker.read-count
+          bind write-count, tracker.write-count
+          bind escapes-closure, tracker.escapes-closure
+          bind mutated-in-closure, tracker.mutated-in-closure
+          bind escapes-return, tracker.escapes-return
+          bind moved-count, tracker.moved-count
+          bind used-in-loop, tracker.used-in-loop
+          bind shared-alias, tracker.shared-alias
+          bind mode, make ownership-mode.erased
+          bind eliminated-clones, 0
+          bind eliminated-cells, 0
+          bind reason, 'quantity 0 ghost or proof binding erased at runtime'
+
+  firm needs-shared-cell
+    and
+      tracker.mutable
+      or
+        tracker.mutated-in-closure
+        and(tracker.escapes-closure, is-above(tracker.write-count, 0))
+        tracker.shared-alias
+
+  fork test, needs-shared-cell
+    hold
+      back
+        make binding-ownership
+          bind name, tracker.name
+          bind origin, tracker.origin
+          bind mutable, tracker.mutable
+          bind quantity, quantity
+          bind read-count, tracker.read-count
+          bind write-count, tracker.write-count
+          bind escapes-closure, tracker.escapes-closure
+          bind mutated-in-closure, tracker.mutated-in-closure
+          bind escapes-return, tracker.escapes-return
+          bind moved-count, tracker.moved-count
+          bind used-in-loop, tracker.used-in-loop
+          bind shared-alias, tracker.shared-alias
+          bind mode, make ownership-mode.shared-cell
+          bind eliminated-clones, 0
+          bind eliminated-cells, 0
+          bind reason, 'mutable binding escapes into closure or shared alias'
+
+  fork test, tracker.mutable
+    hold
+      firm single-use-unmutated
+        and
+          is-equal(tracker.write-count, 0)
+          is-equal(tracker.read-count, 1)
+          not(tracker.used-in-loop)
+          not(tracker.escapes-closure)
+          or(tracker.direct-return, is-above(tracker.transfer-count, 0))
+
+      fork test, single-use-unmutated
+        hold
+          back
+            make binding-ownership
+              bind name, tracker.name
+              bind origin, tracker.origin
+              bind mutable, tracker.mutable
+              bind quantity, make ownership-quantity.one
+              bind read-count, tracker.read-count
+              bind write-count, tracker.write-count
+              bind escapes-closure, tracker.escapes-closure
+              bind mutated-in-closure, tracker.mutated-in-closure
+              bind escapes-return, tracker.escapes-return
+              bind moved-count, 1
+              bind used-in-loop, tracker.used-in-loop
+              bind shared-alias, tracker.shared-alias
+              bind mode, make ownership-mode.owned-move
+              bind eliminated-clones, 1
+              bind eliminated-cells, 1
+              bind reason
+                'single-use non-mutated binding moved directly without clone or cell'
+
+      back
+        make binding-ownership
+          bind name, tracker.name
+          bind origin, tracker.origin
+          bind mutable, tracker.mutable
+          bind quantity, quantity
+          bind read-count, tracker.read-count
+          bind write-count, tracker.write-count
+          bind escapes-closure, tracker.escapes-closure
+          bind mutated-in-closure, tracker.mutated-in-closure
+          bind escapes-return, tracker.escapes-return
+          bind moved-count, tracker.moved-count
+          bind used-in-loop, tracker.used-in-loop
+          bind shared-alias, tracker.shared-alias
+          bind mode, make ownership-mode.borrow-mutable
+          bind eliminated-clones, tracker.read-count
+          bind eliminated-cells, 1
+          bind reason
+            'locally mutated binding kept on stack as mutable borrow without cell'
+
+  firm is-single-use-move
+    and
+      is-equal(tracker.read-count, 1)
+      not(tracker.used-in-loop)
+      not(tracker.escapes-closure)
+      or
+        tracker.direct-return
+        is-above(tracker.transfer-count, 0)
+        tracker.is-sole
+
+  fork test, is-single-use-move
+    hold
+      back
+        make binding-ownership
+          bind name, tracker.name
+          bind origin, tracker.origin
+          bind mutable, tracker.mutable
+          bind quantity, make ownership-quantity.one
+          bind read-count, tracker.read-count
+          bind write-count, tracker.write-count
+          bind escapes-closure, tracker.escapes-closure
+          bind mutated-in-closure, tracker.mutated-in-closure
+          bind escapes-return, tracker.escapes-return
+          bind moved-count, 1
+          bind used-in-loop, tracker.used-in-loop
+          bind shared-alias, tracker.shared-alias
+          bind mode, make ownership-mode.owned-move
+          bind eliminated-clones, 1
+          bind eliminated-cells, 0
+          bind reason
+            'single-use binding transferred or returned directly without clone'
+
+  back
+    make binding-ownership
+      bind name, tracker.name
+      bind origin, tracker.origin
+      bind mutable, tracker.mutable
+      bind quantity, quantity
+      bind read-count, tracker.read-count
+      bind write-count, tracker.write-count
+      bind escapes-closure, tracker.escapes-closure
+      bind mutated-in-closure, tracker.mutated-in-closure
+      bind escapes-return, tracker.escapes-return
+      bind moved-count, tracker.moved-count
+      bind used-in-loop, tracker.used-in-loop
+      bind shared-alias, tracker.shared-alias
+      bind mode, make ownership-mode.borrow-shared
+      bind eliminated-clones, tracker.read-count
+      bind eliminated-cells, 0
+      bind reason
+        'immutable binding shared by reference without clone or reference count'
+
+# Build fresh mutable analysis state for one task body.
+task init-analysis-state, mark private
+  take fn-name, like text
+  take sole-forms
+    like hash
+      like text
+      like boolean
+  take prop-forms
+    like hash
+      like text
+      like boolean
+  like analysis-state
+
+  flex binding-index
+    like hash
+      like text
+      like number
+    make hash
+  flex order, like list, like text
+    make list
+  flex tracker-list, like list, like binding-tracker
+    make list
+  flex violations, like list, like ownership-violation
+    make list
+  flex violation-keys
+    like hash
+      like text
+      like boolean
+    make hash
+
+  back
+    make analysis-state
+      bind task-name, fn-name
+      bind sole-forms, sole-forms
+      bind prop-forms, prop-forms
+      bind binding-index, binding-index
+      bind binding-order, order
+      bind binding-list, tracker-list
+      bind violations, violations
+      bind violation-keys, violation-keys
+
+# Analyze ownership modes and violations for a single
+# `statement.function`.
+task analyze-task-ownership, mark roam
+  take function-statement, like statement
+  take sole-forms
+    like hash
+      like text
+      like boolean
+  take prop-forms
+    like hash
+      like text
+      like boolean
+  like ownership-report
+
+  sift function-statement
+    case function
+      link name, name fn-name
+      link params, name fn-params
+      link body, name fn-body
+      link claim, name is-claim
+      link theorem, name is-theorem
+      link axiom, name is-axiom
+      firm state
+        init-analysis-state
+          bind fn-name, fn-name
+          bind sole-forms, sole-forms
+          bind prop-forms, prop-forms
+      firm is-proof-task
+        or
+          is-claim
+          is-theorem
+          is-axiom
+
+      walk fn-params
+        take param-item
+        firm param-erased
+          or
+            is-proof-task
+            is-erased-marker-word(param-item.width)
+            type-is-erased(param-item.type, prop-forms)
+        firm param-sole, type-is-sole(param-item.type, sole-forms)
+
+        register-binding
+          bind state, state
+          bind binding-name, param-item.name
+          bind origin, make binding-origin.parameter
+          bind mutable, false
+          bind is-erased, param-erased
+          bind is-sole, param-sole
+          bind closure-depth, 0
+          bind loop-depth, 0
+
+      flex initial-shadowed
+        like hash
+          like text
+          like boolean
+        make hash
+      flex initial-moved
+        like hash
+          like text
+          like boolean
+        make hash
+
+      walk-statements
+        bind statements, fn-body
+        bind state, state
+        bind shadowed, initial-shadowed
+        bind moved, initial-moved
+        bind closure-depth, 0
+        bind loop-depth, 0
+        bind in-proof, is-proof-task
+
+      flex finalized, like list, like binding-ownership
+        make list
+      flex erased-count, 0
+      flex borrow-shared-count, 0
+      flex borrow-mutable-count, 0
+      flex owned-move-count, 0
+      flex shared-cell-count, 0
+      flex eliminated-clone-count, 0
+      flex eliminated-cell-count, 0
+
+      walk state.binding-list
+        take tracker
+        firm classified, finalize-binding(tracker)
+
+        finalized.push(classified)
+
+        save eliminated-clone-count
+          add(eliminated-clone-count, classified.eliminated-clones)
+        save eliminated-cell-count
+          add(eliminated-cell-count, classified.eliminated-cells)
+
+        sift classified.mode
+          case erased
+            save erased-count, add(erased-count, 1)
+          case borrow-shared
+            save borrow-shared-count, add(borrow-shared-count, 1)
+          case borrow-mutable
+            save borrow-mutable-count, add(borrow-mutable-count, 1)
+          case owned-move
+            save owned-move-count, add(owned-move-count, 1)
+          case shared-cell
+            save shared-cell-count, add(shared-cell-count, 1)
+
+      back
+        make ownership-report
+          bind task-name, fn-name
+          bind bindings, finalized
+          bind erased-count, erased-count
+          bind borrow-shared-count, borrow-shared-count
+          bind borrow-mutable-count, borrow-mutable-count
+          bind owned-move-count, owned-move-count
+          bind shared-cell-count, shared-cell-count
+          bind eliminated-clone-count, eliminated-clone-count
+          bind eliminated-cell-count, eliminated-cell-count
+          bind violations, state.violations
+
+    miss
+      flex empty-bindings, like list, like binding-ownership
+        make list
+      flex empty-violations, like list, like ownership-violation
+        make list
+
+      back
+        make ownership-report
+          bind task-name, ''
+          bind bindings, empty-bindings
+          bind erased-count, 0
+          bind borrow-shared-count, 0
+          bind borrow-mutable-count, 0
+          bind owned-move-count, 0
+          bind shared-cell-count, 0
+          bind eliminated-clone-count, 0
+          bind eliminated-cell-count, 0
+          bind violations, empty-violations
+
+# Analyze every task inside a compiled Term `program`,
+# collecting `mark sole` and `mark hold` form tables
+# automatically.
+task analyze-program-ownership, mark roam
+  take program, like list, like statement
+  like program-ownership-report
+
+  flex sole-forms
+    like hash
+      like text
+      like boolean
+    make hash
+  flex prop-forms
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take entry
+
+    sift entry
+      case record-type
+        link name, name form-name
+        link sole, name form-sole
+        link hold, name form-hold
+
+        fork test, form-sole
+          hold
+            sole-forms.set(form-name, true)
+
+        fork test, form-hold
+          hold
+            prop-forms.set(form-name, true)
+
+      miss ignore-branch()
+
+  flex task-reports, like list, like ownership-report
+    make list
+  flex all-violations, like list, like ownership-violation
+    make list
+  flex total-bindings, 0
+  flex erased-count, 0
+  flex borrow-shared-count, 0
+  flex borrow-mutable-count, 0
+  flex owned-move-count, 0
+  flex shared-cell-count, 0
+  flex eliminated-clone-count, 0
+  flex eliminated-cell-count, 0
+
+  walk program
+    take entry
+
+    sift entry
+      case function
+        firm report
+          analyze-task-ownership
+            bind function-statement, entry
+            bind sole-forms, sole-forms
+            bind prop-forms, prop-forms
+
+        task-reports.push(report)
+
+        save total-bindings, add(total-bindings, report.bindings.length)
+        save erased-count, add(erased-count, report.erased-count)
+        save borrow-shared-count, add(borrow-shared-count, report.borrow-shared-count)
+        save borrow-mutable-count
+          add(borrow-mutable-count, report.borrow-mutable-count)
+        save owned-move-count, add(owned-move-count, report.owned-move-count)
+        save shared-cell-count, add(shared-cell-count, report.shared-cell-count)
+        save eliminated-clone-count
+          add(eliminated-clone-count, report.eliminated-clone-count)
+        save eliminated-cell-count
+          add(eliminated-cell-count, report.eliminated-cell-count)
+
+        walk report.violations
+          take violation
+          all-violations.push(violation)
+
+      miss ignore-branch()
+
+  back
+    make program-ownership-report
+      bind tasks, task-reports
+      bind total-bindings, total-bindings
+      bind erased-count, erased-count
+      bind borrow-shared-count, borrow-shared-count
+      bind borrow-mutable-count, borrow-mutable-count
+      bind owned-move-count, owned-move-count
+      bind shared-cell-count, shared-cell-count
+      bind eliminated-clone-count, eliminated-clone-count
+      bind eliminated-cell-count, eliminated-cell-count
+      bind violations, all-violations
+
+# Look up one binding's ownership summary inside a task report.
+task find-binding-ownership
+  take report, like ownership-report
+  take target-name, like text
+  like maybe, like binding-ownership
+
+  walk report.bindings
+    take item
+
+    fork test, is-equal(item.name, target-name)
+      hold back make some, bind value, item
+
+  back make none
+
+# Look up one task's ownership report inside a program report.
+task find-task-ownership
+  take report, like program-ownership-report
+  take target-task, like text
+  like maybe, like ownership-report
+
+  walk report.tasks
+    take item
+
+    fork test, is-equal(item.task-name, target-task)
+      hold back make some, bind value, item
+
+  back make none
+
+# Compute integer percentage (0..100) of bindings avoiding
+# `shared-cell`.
+task non-shared-cell-percent
+  take report, like program-ownership-report
+  like number
+
+  fork test, is-equal(report.total-bindings, 0)
+    hold back 100
+
+  firm avoided, subtract(report.total-bindings, report.shared-cell-count)
+  firm scaled, multiply(avoided, 100)
+
+  back
+    divide subtract(scaled, modulo(scaled, report.total-bindings))
+      report.total-bindings
+
+# Format the Rust target type lowering for a classified
+# ownership mode.
+task ownership-mode-rust-type
+  take mode, like ownership-mode
+  take inner-type, like text
+  like text
+
+  sift mode
+    case erased
+      back ''
+    case borrow-shared
+      back '&{inner-type}'
+    case borrow-mutable
+      back '&mut {inner-type}'
+    case owned-move
+      back inner-type
+    case shared-cell
+      back 'Rc\<RefCell\<{inner-type}\>\>'

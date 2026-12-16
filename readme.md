@@ -44,10 +44,10 @@ Documentation, the live compiler playground, and the signed package index live o
 
 ## Install
 
-Install `term` on macOS or Linux with one shell command (then open a new shell or run the printed `export PATH` line):
+Install `term` on macOS or Linux with one shell command (updates `PATH` in the current shell immediately):
 
 ```sh
-curl -fsSL https://term.surf/load | sh
+eval "$(curl -fsSL https://term.surf/load | sh)"
 ```
 
 Or with Homebrew:
@@ -88,8 +88,9 @@ Take a division task whose contract requires a strictly positive denominator (`c
 ```term
 task safe-divide
   take numerator, denominator, like number
-  have is-above(denominator, 0)
+  lead is-above(denominator, 0)
   like number
+
   back divide(numerator, denominator)
 ```
 
@@ -149,8 +150,11 @@ task area
 
   sift s
     case square
+      take side
       back multiply(side, side)
     case rectangle
+      take width
+      take height
       back multiply(width, height)
 ```
 
@@ -306,7 +310,7 @@ No test was written for either case. `term prove` checks list bounds, non-zero d
 
 What the checker proves versus what runs at run time:
 
-- **Proven ahead of time by `term prove`:** list bounds, non-zero divisors, loop termination, function preconditions (`have`), function guarantees (`must`), loop invariants, and explicit `rule` laws (skipping any recorded gaps listed in a project's `hold.json` baseline while printing a trust summary of impure functions, declared axioms, unverified recursion warnings, and intentionally infinite loops marked `mark roam`). `term prove --lean` exports kernel-only rules (rules proved directly inside the type kernel without solver steps) to Lean 4 and fails if Lean's `#print axioms` reports any axiom at all, including standard Lean axioms.
+- **Proven ahead of time by `term prove`:** list bounds, non-zero divisors, loop termination (`fall`), function preconditions (`lead`), function guarantees (`land`), loop invariants (`hold`), and explicit `rule` laws (with axioms declared via `mark base`, skipping any recorded gaps listed in a project's `hold.json` baseline while printing a trust summary of impure functions, declared axioms, unverified recursion warnings, and intentionally infinite loops marked `mark roam`). `term prove --lean` exports kernel-only rules (rules proved directly inside the type kernel without solver steps) to Lean 4 and fails if Lean's `#print axioms` reports any axiom at all, including standard Lean axioms.
 - **Checked at run time:** integer overflow always halts the program without being catchable (`__termInt` / `__termIntStop` past `2^53 - 1` on TypeScript, `checked_*` panic on Rust, `termStop` writing stderr and calling `exit(1)` on Swift over 64-bit `Int`, and `TermStop` on Kotlin). If code runs without passing `term prove`, integer division or remainder by zero raises a catchable `TermException` of form `defect` on TypeScript and Kotlin, while Rust panics and Swift traps on bare `/` and `%`.
 - **Assumed without proof:** native host bindings (`dock load`), non-linear polynomial solvers (Sturm sequences and cylindrical algebraic decomposition, which do not yet emit independently re-checked certificates, unlike the linear refutation and sum-of-squares solvers), and each platform's own compiler (`tsc`, `rustc`, `swiftc`, `kotlinc`).
 
@@ -425,15 +429,17 @@ Translating familiar concepts from TypeScript, Rust, or Python:
 | function and return | `task`, `take`, `back` | `task double` / `take n, like number` / `back add(n, n)` |
 | bindings and mutation | `firm`, `flex`, `save` | `firm tax, 2` / `flex total, 0` / `save total, 1` |
 | struct or tagged union | `form` with `link` or `case` | `form user` / `link name, like text` |
-| construct and match | `make`, `bind`, `sift` | `make user` / `bind name, 'ada'` / `sift s` |
-| branch (if / then / else-if / else) | `fork test`, `hold`, `hook test`, `miss` | `fork test, is-above(n, 0)` |
-| loop | `walk`, `walk size`, `walk test` | `walk items` / `take x` |
-| throw and try/catch | `halt`, `fork` + `mark unsafe` + `halt take` | `halt absence, bind thing, 'id'` |
+| construct and match | `make`, `bind`, `sift` (with `take`) | `sift s` / `case square` / `take side` |
+| branch (if / then / else-if / else) | `case` (single), `fork` / `case` / `miss` | `case is-above(n, 0)` |
+| loop | `walk`, `walk case`, `walk size` | `walk items` / `take x` |
+| throw and try/catch | `mold`, `halt`, `fork` + `mark unsafe` + `halt take` | `halt absence` / `bind thing, 'id'` |
+| test assertions | `test`, `want` | `want is-equal(actual, expected)` |
 | import | `load`, `find` | `load @term/base/list` / `find length` |
-| generics and traits | `head`, `mask`, `wear`, `need` | `head t, need scorer` |
+| generics and traits | `suit`, `mask`, `wear`, `need` | `suit t, need scorer` |
 | async and spawn | `mark async`, `tick` | `tick write-log(line)` |
 | single-use ownership and visibility | `mark sole`, `mark hide`, `mark private` | `mark sole` |
-| proofs and contracts | `rule` (theorem), `have` (precondition), `must` (guarantee), `show` (claim) | `have is-above(n, 0)` |
+| proofs and contracts | `rule` (theorem), `lead` (precondition), `fall` (termination), `land` (guarantee), `hold` (claim), `mark base` (axiom), `show` (proof) | `lead is-above(n, 0)` |
+| serialization | `lace` | `lace render-item` |
 | compile-time templates | `tree`, `fuse` | `fuse is-tag, green, 1` |
 
 Concise spelling (shown above) is the default everywhere in Term. Explicit **Base** spelling (`mark base` inside `role code`) writes every tree node verbosely (`flex sum, code 0`, `send back, read sum`). Both compile to identical output. See [Syntax](https://term.surf/guides/language/syntax).
@@ -460,7 +466,7 @@ Every `.term` file moves through five stages:
 4. **Check:** infers missing types, verifies every expression inside a small dependent type kernel (types that can depend on values, such as list length, in `deck/compiler/code/check/judging.term`), tracks linear ownership, checks which errors and async calls a function can trigger, and collects proof obligations for `term prove`.
 5. **Emit:** shared intermediate representation (IR) optimization passes (folding constants, narrowing numeric ranges, hoisting list lengths, removing dead branches) feed target emitters that generate idiomatic source per platform. Incremental separate compilation caches per-unit results by content hash.
 
-`term build` emits TypeScript by default. Pass `--environment <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.term>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Terminal apps compile as ordinary Node or Rust programs using `@term/application`.
+`term build` emits TypeScript by default. Pass `--environment <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.term>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Web, UI, and terminal apps compile as ordinary Node or Rust programs using the `@tree/*` framework decks (`@tree/web`, `@tree/view`, `@tree/terminal`, `@tree/graphics`, and sibling packages).
 
 ## Self-hosting
 
@@ -485,13 +491,15 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 ├── deck/
 │   ├── base/             @term/base             standard library (collections, text, numbers, IO, async, crypto, proofs)
 │   ├── compiler/         @term/compiler         parser, mill, type checker, proof kernel, IR optimizer, target emitters
-│   ├── cli/              @term/command              command-line interface, build driver, dev server, test & prove runners
+│   ├── command/          @term/command          command-line interface, build driver, dev server, test & prove runners
 │   ├── package/          @term/package          package manager, manifests, lockfiles, signed container-registry (OCI) bundles, registry client
 │   ├── language-server/  @term/language-server  LSP server and VS Code extension (diagnostics, hover, Proof View)
-│   ├── grammar/          @term/grammar          tree dialects, text/binary format readers, ahead-of-time grammar compiler
+│   ├── grammar/          @term/grammar          single-grammar multi-mode mills, text/binary format readers, ahead-of-time grammar compiler
 │   ├── data/             @term/data             tree data dialect, JSON & binary codecs, typed encode/decode (fill/melt)
-│   ├── application/      @term/application      web SSR/signals, HTTP routing, Canvas/2D/3D, Compose, UIKit, terminal
-│   ├── interface/        @term/interface        headless UI components, layout, styling, accessibility
+│   ├── math/             @term/math             symbolic math, linear algebra, and numeric libraries
+│   ├── proof/            @term/proof            proof libraries, tactics, and certified solver bridges
+│   ├── runtime/          @term/runtime          shared execution runtime helpers across backends
+│   ├── device/           @term/device           typed hardware, sensor, and OS device interfaces
 │   ├── native/           @term/native           native desktop & mobile webview shell (window, bridge, device APIs)
 │   ├── platform/         @term/platform         typed host API bindings (browser DOM, Node, Apple, Android, Rust)
 │   ├── test/             @term/test             testing, property checks, differential compiler fuzzing, constraint-solver (SMT) helpers
@@ -503,6 +511,8 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 ├── boot.term             signed manifest pinning the stage0 bootstrap release
 └── deck.term             workspace manifest
 ```
+
+Framework and domain packages (web SSR/routing, UI components, 2D/3D graphics, security, databases, AI, and infrastructure) live in the companion `@tree/*` repository (`cluesurf/tree`).
 
 ## Editor support
 
@@ -572,7 +582,7 @@ Full documentation, runnable examples, and compiler architecture guides live at 
 | [Proofs](https://term.surf/guides/proofs) | `term prove`, contracts, theorems, induction, indexed families, Lean 4 export |
 | [Tests](https://term.surf/guides/tests) | unit tests, laws, property checks, fuzzing, benchmarks |
 | [Library](https://term.surf/guides/library) | `@term/base` module by module |
-| [Applications](https://term.surf/guides/applications) | web apps, `@term/interface`, `@term/native`, Compose, UIKit, terminal, backends |
+| [Applications](https://term.surf/guides/applications) | web apps, `@tree/*`, `@term/native`, Compose, UIKit, terminal, backends |
 | [Parsers](https://term.surf/guides/parsers) | `@term/grammar` text and binary format readers and compiled grammars |
 | [Packages](https://term.surf/guides/packages) | `deck.term`, `lock.term`, signed OCI bundles, publishing |
 | [Commands](https://term.surf/guides/commands) | one reference page per `term` command |

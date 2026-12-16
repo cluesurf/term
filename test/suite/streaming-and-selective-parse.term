@@ -1,0 +1,1620 @@
+# Exhaustive positive and negative test suite for fused zero-CST
+# streaming and selective `want` parsing:
+#
+# - `@term/grammar/stream` (256-entry bitmask table, zero-copy
+#   spans, resumable chunked execution with `need-more` /
+#   `complete` / `stopped-early`, fail-closed `parse-limits`,
+#   skip-validate `want` projection, `early-stop`, `mark seek`)
+# - `@term/compiler/compile/mint/fused-stream` (global
+#   `parse-kind` compilation modes: `full`, `stream`, `select`,
+#   `stream-select` from ONE single declarative `mine.term` +
+#   `mint.term` grammar, 6 optimization passes, and standalone
+#   `.term` codegen verified via `parse-tree` with 0 errors)
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/bytes
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/list
+  find list
+
+load @term/base/result
+  find error
+  find okay
+
+load @term/base/rune
+  find rune-to-text
+
+load @term/base/text
+  find contains
+
+load @term/compiler/compile/mint/fused-stream
+  find compile-fused-streaming-parser
+  find default-fused-stream-configuration
+  find full
+  find fused-stream-configuration
+  find select
+  find stream
+  find stream-select
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/grammar/stream
+  find buffer
+  find byte-class-mask
+  find byte-in-class
+  find byte-span
+  find byte-span-length
+  find complete
+  find default-parse-limits
+  find default-want-projection
+  find feed-stream-chunk
+  find finish-stream
+  find need-more
+  find open-stream-machine
+  find parse-limits
+  find run-full-stream
+  find skip
+  find slice-byte-span
+  find stopped-early
+  find stream-event
+  find stream-program
+  find stream-status
+  find want-projection
+
+# ---- Shared Text Helpers (zero escaped-newline string blobs) ----
+
+task lf-text, mark private
+  like text
+
+  back rune-to-text(10)
+
+task crlf-text, mark private
+  like text
+
+  back '{rune-to-text(13)}{rune-to-text(10)}'
+
+task join-lines, mark private
+  take lines, like list, like text
+  like text
+
+  back lines.join(lf-text())
+
+task join-crlf, mark private
+  take lines, like list, like text
+  like text
+
+  back lines.join(crlf-text())
+
+# ---- Shared Declarative Grammars (ONE `mine` + `mint` per format) ----
+
+task push-http-rune-classes, mark private
+  take lines, like list, like text
+  like boolean
+
+  lines.push('mine alpha-rune')
+  lines.push('  mine any')
+  lines.push('    mine range')
+  lines.push('      base \'A\'')
+  lines.push('      head \'Z\'')
+  lines.push('    mine range')
+  lines.push('      base \'a\'')
+  lines.push('      head \'z\'')
+  lines.push('')
+  lines.push('mine digit-rune')
+  lines.push('  mine range')
+  lines.push('    base \'0\'')
+  lines.push('    head \'9\'')
+  lines.push('')
+  lines.push('mine token-rune')
+  lines.push('  mine any')
+  lines.push('    mine form, form alpha-rune')
+  lines.push('    mine form, form digit-rune')
+  lines.push('    mine char, text \'-\'')
+  lines.push('    mine char, text \'_\'')
+  lines.push('    mine char, text \'.\'')
+  lines.push('')
+
+  back true
+
+task push-http-target-and-value-classes, mark private
+  take lines, like list, like text
+  like boolean
+
+  lines.push('mine target-rune')
+  lines.push('  mine any')
+  lines.push('    mine form, form token-rune')
+  lines.push('    mine char, text \'/\'')
+  lines.push('    mine char, text \'?\'')
+  lines.push('    mine char, text \'=\'')
+  lines.push('    mine char, text \'&\'')
+  lines.push('    mine char, text \'%\'')
+  lines.push('')
+  lines.push('mine value-rune')
+  lines.push('  mine any')
+  lines.push('    mine range')
+  lines.push('      base 32')
+  lines.push('      head 126')
+  lines.push('    mine byte, 9')
+  lines.push('')
+  lines.push('mine http-method')
+  lines.push('  mine any')
+  lines.push('    mine text, text \'GET\'')
+  lines.push('    mine text, text \'POST\'')
+  lines.push('    mine text, text \'DELETE\'')
+  lines.push('    mine text, text \'HEAD\'')
+  lines.push('')
+
+  back true
+
+task push-http-message-rules, mark private
+  take lines, like list, like text
+  like boolean
+
+  lines.push('mine request-target')
+  lines.push('  mine list')
+  lines.push('    minimum 1')
+  lines.push('    mine form, form target-rune')
+  lines.push('')
+  lines.push('mine http-version')
+  lines.push('  mine text, text \'HTTP/1.1\'')
+  lines.push('')
+  lines.push('mine line-break')
+  lines.push('  mine text, text \'\\r\\n\'')
+  lines.push('')
+  lines.push('mine request-line')
+  lines.push('  mine http-method')
+  lines.push('    mark emit, name method')
+  lines.push('  mine char, text \' \'')
+  lines.push('  mine request-target')
+  lines.push('    mark emit, name target')
+  lines.push('  mine char, text \' \'')
+  lines.push('  mine http-version')
+  lines.push('    mark emit, name version')
+  lines.push('  mine line-break')
+  lines.push('')
+
+  back true
+
+task push-http-request-root, mark private
+  take lines, like list, like text
+  like boolean
+
+  lines.push('mine header-field')
+  lines.push('  mine list')
+  lines.push('    minimum 1')
+  lines.push('    mine form, form token-rune')
+  lines.push('  mine char, text \':\'')
+  lines.push('  mine list')
+  lines.push('    mine form, form value-rune')
+  lines.push('  mine line-break')
+  lines.push('')
+  lines.push('mine message-body')
+  lines.push('  mark body')
+  lines.push('')
+  lines.push('mine http-request')
+  lines.push('  mark stream')
+  lines.push('  mine request-line')
+  lines.push('    mark emit')
+  lines.push('  mine list')
+  lines.push('    mine header-field')
+  lines.push('      mark emit, name header')
+  lines.push('  mine line-break')
+  lines.push('    mark emit, name headers-complete')
+  lines.push('  mine message-body')
+  lines.push('    mark emit, name body-chunk')
+
+  back true
+
+task http-mine-grammar, mark private
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  push-http-rune-classes(lines)
+  push-http-target-and-value-classes(lines)
+  push-http-message-rules(lines)
+  push-http-request-root(lines)
+
+  back join-lines(lines)
+
+task http-mint-grammar, mark private
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('mint http-request, like http-message')
+  lines.push('  case request-line')
+  lines.push('    save start-line')
+  lines.push('  case header-field')
+  lines.push('    line headers')
+  lines.push('  make http-message')
+  lines.push('    bind start-line, start-line')
+  lines.push('    bind headers, headers')
+
+  back join-lines(lines)
+
+task seek-container-mine-grammar, mark private
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('mine tag-rune')
+  lines.push('  mine range')
+  lines.push('    base \'A\'')
+  lines.push('    head \'Z\'')
+  lines.push('')
+  lines.push('mine header-tag')
+  lines.push('  mine text, text \'SFNT\'')
+  lines.push('')
+  lines.push('mine glyph-table')
+  lines.push('  mark seek, width 16')
+  lines.push('  mark emit, name glyph-table')
+  lines.push('')
+  lines.push('mine trailer-tag')
+  lines.push('  mine list')
+  lines.push('    minimum 1')
+  lines.push('    mine form, form tag-rune')
+  lines.push('')
+  lines.push('mine font-container')
+  lines.push('  mark stream')
+  lines.push('  mine header-tag')
+  lines.push('    mark emit, name header-tag')
+  lines.push('  mine glyph-table')
+  lines.push('  mine trailer-tag')
+  lines.push('    mark emit, name trailer-tag')
+
+  back join-lines(lines)
+
+task nested-block-mine-grammar, mark private
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('mine body-rune')
+  lines.push('  mine any')
+  lines.push('    mine range')
+  lines.push('      base \'a\'')
+  lines.push('      head \'z\'')
+  lines.push('    mine range')
+  lines.push('      base \'0\'')
+  lines.push('      head \'9\'')
+  lines.push('    mine char, text \' \'')
+  lines.push('    mine char, text \',\'')
+  lines.push('    mine char, text \':\'')
+  lines.push('')
+  lines.push('mine nested-payload')
+  lines.push('  mark nested')
+  lines.push('    open \'[\'')
+  lines.push('    close \']\'')
+  lines.push('    allow body-rune')
+  lines.push('  mark emit, name nested-payload')
+  lines.push('')
+  lines.push('mine nested-document')
+  lines.push('  mark stream')
+  lines.push('  mine nested-payload')
+
+  back join-lines(lines)
+
+# ---- Streaming Test Harness Helpers ----
+
+form collected-run, mark hide
+  link ok, like boolean
+  link status-label, like text
+  link events, like list, like stream-event
+  link problem-code, like text
+  link problem-offset, like number
+  link problem-limit, like text
+  link saw-need-more, like boolean
+  link bytes-consumed, like number
+  link skip-validated-count, like number
+  link seek-skipped-bytes, like number
+
+task status-name, mark private
+  take status, like stream-status
+  like text
+
+  sift status
+    case need-more
+      back 'need-more'
+    case complete
+      back 'complete'
+    case stopped-early
+      back 'stopped-early'
+
+task slice-bytes-range, mark private
+  take data, like bytes
+  take start, like number
+  take end, like number
+  like bytes
+
+  back
+    bytes-slice
+      bind value, data
+      bind start, start
+      bind end, end
+
+task run-chunks
+  mark private
+  mark roam
+  take program, like stream-program
+  take chunks, like list, like bytes
+  take want, like want-projection
+  take limits, like parse-limits
+  like collected-run
+
+  firm machine
+    open-stream-machine
+      bind program, program
+      bind want, want
+      bind limits, limits
+
+  flex events, like list, like stream-event
+    make list
+  flex saw-need-more, false
+  flex last-status, 'need-more'
+
+  walk chunks
+    take chunk
+    firm step-result, feed-stream-chunk(machine, chunk)
+
+    sift step-result
+      case error
+        link value, name problem
+        back
+          make collected-run
+            bind ok, false
+            bind status-label, 'failed'
+            bind events, events
+            bind problem-code, problem.code
+            bind problem-offset, problem.byte-offset
+            bind problem-limit, problem.limit-name
+            bind saw-need-more, saw-need-more
+            bind bytes-consumed, machine.bytes-consumed
+            bind skip-validated-count, machine.skip-validated-count
+            bind seek-skipped-bytes, machine.seek-skipped-bytes
+
+      case okay
+        link value, name batch
+        save last-status, status-name(batch.status)
+
+        sift batch.status
+          case need-more
+            save saw-need-more, true
+          miss save last-status, status-name(batch.status)
+
+        walk batch.events
+          take event
+          events.push(event)
+
+  firm end-result, finish-stream(machine)
+
+  sift end-result
+    case error
+      link value, name problem
+      back
+        make collected-run
+          bind ok, false
+          bind status-label, 'failed'
+          bind events, events
+          bind problem-code, problem.code
+          bind problem-offset, problem.byte-offset
+          bind problem-limit, problem.limit-name
+          bind saw-need-more, saw-need-more
+          bind bytes-consumed, machine.bytes-consumed
+          bind skip-validated-count, machine.skip-validated-count
+          bind seek-skipped-bytes, machine.seek-skipped-bytes
+
+    case okay
+      link value, name final-batch
+      save last-status, status-name(final-batch.status)
+
+      walk final-batch.events
+        take event
+        events.push(event)
+
+      back
+        make collected-run
+          bind ok, true
+          bind status-label, last-status
+          bind events, events
+          bind problem-code, ''
+          bind problem-offset, -1
+          bind problem-limit, ''
+          bind saw-need-more, saw-need-more
+          bind bytes-consumed, machine.bytes-consumed
+          bind skip-validated-count, machine.skip-validated-count
+          bind seek-skipped-bytes, machine.seek-skipped-bytes
+
+task split-one-byte-chunks, mark private
+  take data, like bytes
+  like list, like bytes
+
+  flex chunks, like list, like bytes
+    make list
+  firm total, bytes-length(data)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      chunks.push
+        slice-bytes-range
+          bind data, data
+          bind start, index
+          bind end, add(index, 1)
+
+      save index, add(index, 1)
+
+  back chunks
+
+task split-at-cut-points, mark private
+  take data, like bytes
+  take cuts, like list, like number
+  like list, like bytes
+
+  flex chunks, like list, like bytes
+    make list
+  firm total, bytes-length(data)
+  flex previous, 0
+
+  walk cuts
+    take cut
+
+    fork test
+      and
+        is-above(cut, previous)
+        is-maximum(cut, total)
+      hold
+        chunks.push
+          slice-bytes-range
+            bind data, data
+            bind start, previous
+            bind end, cut
+
+        save previous, cut
+
+  fork test, is-below(previous, total)
+    hold
+      chunks.push
+        slice-bytes-range
+          bind data, data
+          bind start, previous
+          bind end, total
+
+  back chunks
+
+task events-equal, mark private
+  take left, like list, like stream-event
+  take right, like list, like stream-event
+  like boolean
+
+  fork test, is-unequal(left.length, right.length)
+    hold back false
+
+  flex index, 0
+  firm total, left.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm a, left.get(index)
+      firm b, right.get(index)
+
+      fork test
+        or
+          is-unequal(a.rule-name, b.rule-name)
+          is-unequal(a.tag, b.tag)
+          is-unequal(a.value-text, b.value-text)
+          is-unequal(a.start-offset, b.start-offset)
+          is-unequal(a.end-offset, b.end-offset)
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+task make-buffer-want, mark private
+  like want-projection
+
+  flex empty-rules, like list, like text
+    make list
+  flex empty-keys, like list, like text
+    make list
+
+  back
+    make want-projection
+      bind emit-rules, empty-rules
+      bind selected-keys, empty-keys
+      bind skip-validate-others, true
+      bind early-stop, false
+      bind body-mode, make buffer
+
+task single-chunk-list, mark private
+  take payload, like bytes
+  like list, like bytes
+
+  flex chunks, like list, like bytes
+    make list
+
+  chunks.push(payload)
+  back chunks
+
+# ---- 1. Single Grammar Compiles Into All Parse Modes ----
+
+test 'single HTTP mine+mint compiles into full, stream, select, and stream-select'
+  firm mine-source, http-mine-grammar()
+  firm mint-source, http-mint-grammar()
+  firm full-config, default-fused-stream-configuration('http', make full)
+  firm stream-config, default-fused-stream-configuration('http', make stream)
+  flex wanted-rules, like list, like text
+    make list
+
+  wanted-rules.push('method')
+  wanted-rules.push('target')
+  wanted-rules.push('header')
+
+  flex wanted-keys, like list, like text
+    make list
+
+  wanted-keys.push('host')
+
+  firm selective-want
+    make want-projection
+      bind emit-rules, wanted-rules
+      bind selected-keys, wanted-keys
+      bind skip-validate-others, true
+      bind early-stop, true
+      bind body-mode, make skip
+  firm select-config
+    make fused-stream-configuration
+      bind module-name, 'http'
+      bind entry-rule, 'http-request'
+      bind kind, make select
+      bind want, selective-want
+      bind emit-comments, true
+  firm stream-select-config
+    make fused-stream-configuration
+      bind module-name, 'http'
+      bind entry-rule, 'http-request'
+      bind kind, make stream-select
+      bind want, selective-want
+      bind emit-comments, true
+
+  # Compile all four parser modes from the single grammar
+  firm out-full
+    compile-fused-streaming-parser
+      bind mine-source, mine-source
+      bind mint-source, mint-source
+      bind configuration, full-config
+  firm out-stream
+    compile-fused-streaming-parser
+      bind mine-source, mine-source
+      bind mint-source, mint-source
+      bind configuration, stream-config
+  firm out-select
+    compile-fused-streaming-parser
+      bind mine-source, mine-source
+      bind mint-source, mint-source
+      bind configuration, select-config
+  firm out-stream-select
+    compile-fused-streaming-parser
+      bind mine-source, mine-source
+      bind mint-source, mint-source
+      bind configuration, stream-select-config
+
+  want hold, out-full.okay
+  want hold, out-stream.okay
+  want hold, out-select.okay
+  want hold, out-stream-select.okay
+
+  # Zero CST allocations and concrete optimization pass metrics
+  want hold, is-equal(out-stream.metrics.cst-allocations, 0)
+  want hold, is-minimum(out-stream.metrics.byte-table-classes, 4)
+  want hold, is-minimum(out-stream.metrics.prefix-switch-rules, 1)
+  want hold, is-minimum(out-stream.metrics.fused-leaf-rules, 4)
+  want hold, is-minimum(out-stream.metrics.hoisted-bounds-checks, 2)
+  want hold, is-minimum(out-stream.metrics.stream-states, 8)
+  want hold, is-minimum(out-select.metrics.skip-validate-rules, 1)
+  want hold, is-minimum(out-stream-select.metrics.skip-validate-rules, 1)
+
+  # Mode-specialized codegen surfaces
+  want hold, contains(out-full.source-text, 'task parse-http-request')
+  want hold, contains(out-stream.source-text, 'task open-http-request-parser')
+  want hold, contains(out-stream.source-text, 'task feed-http-request-chunk')
+  want hold, contains(out-stream.source-text, 'task finish-http-request-stream')
+  want hold, contains(out-stream.source-text, 'task dispatch-http-method-prefix')
+  want hold, contains(out-select.source-text, 'task parse-http-request-selective')
+  want hold, contains(out-select.source-text, 'task skip-')
+
+  # Every emitted standalone `.term` module parses cleanly via
+  # `parse-tree`
+  firm check-full
+    parse-tree
+      make token-source
+        bind file, 'generated-full.term'
+        bind text, out-full.source-text
+  firm check-stream
+    parse-tree
+      make token-source
+        bind file, 'generated-stream.term'
+        bind text, out-stream.source-text
+  firm check-select
+    parse-tree
+      make token-source
+        bind file, 'generated-select.term'
+        bind text, out-select.source-text
+  firm check-stream-select
+    parse-tree
+      make token-source
+        bind file, 'generated-stream-select.term'
+        bind text, out-stream-select.source-text
+
+  want hold, check-full.ok
+  want hold, check-stream.ok
+  want hold, check-select.ok
+  want hold, check-stream-select.ok
+
+# ---- 2. Golden Streaming Law (Valid HTTP/1.1 Requests) ----
+
+test 'Golden Streaming Law matches valid HTTP across 1-chunk, 1-byte, and splits'
+  firm compiled
+    compile-fused-streaming-parser
+      bind mine-source, http-mine-grammar()
+      bind mint-source, http-mint-grammar()
+      bind configuration, default-fused-stream-configuration('http', make stream)
+
+  want hold, compiled.okay
+
+  flex request-lines, like list, like text
+    make list
+
+  request-lines.push('POST /api/v1/items?page=2 HTTP/1.1')
+  request-lines.push('Host: api.example.com')
+  request-lines.push('User-Agent: TermClient/4.0')
+  request-lines.push('Content-Length: 11')
+  request-lines.push('X-Trace-Id: abc-123')
+  request-lines.push('')
+  request-lines.push('hello world')
+
+  firm raw-bytes, from-text(join-crlf(request-lines))
+  firm want-all, make-buffer-want()
+  firm limits, default-parse-limits()
+
+  # Full one-shot parse
+  firm full-result
+    run-full-stream
+      bind program, compiled.program
+      bind input, raw-bytes
+      bind want, want-all
+      bind limits, limits
+  flex full-events, like list, like stream-event
+    make list
+
+  sift full-result
+    case okay
+      link value, name batch
+      save full-events, batch.events
+    case error
+      want hold, false
+
+  # Single-chunk streaming
+  firm run-whole
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(raw-bytes)
+      bind want, want-all
+      bind limits, limits
+
+  # 1-byte-at-a-time streaming
+  firm run-bytes
+    run-chunks
+      bind program, compiled.program
+      bind chunks, split-one-byte-chunks(raw-bytes)
+      bind want, want-all
+      bind limits, limits
+
+  # Adversarial splits across method, version, CRLF, headers,
+  # and body
+  flex cuts, like list, like number
+    make list
+
+  cuts.push(2)
+  cuts.push(9)
+  cuts.push(31)
+  cuts.push(35)
+  cuts.push(40)
+  cuts.push(51)
+  cuts.push(60)
+  cuts.push(101)
+  cuts.push(106)
+  cuts.push(129)
+  cuts.push(136)
+
+  firm run-adversarial
+    run-chunks
+      bind program, compiled.program
+      bind chunks, split-at-cut-points(raw-bytes, cuts)
+      bind want, want-all
+      bind limits, limits
+
+  want hold, run-whole.ok
+  want hold, run-bytes.ok
+  want hold, run-adversarial.ok
+  want hold, run-bytes.saw-need-more
+  want hold, run-adversarial.saw-need-more
+  want hold, is-equal(run-whole.status-label, 'complete')
+  want hold, is-equal(run-bytes.status-label, 'complete')
+  want hold, is-equal(run-adversarial.status-label, 'complete')
+
+  # 100% identical event stream across all 4 execution modes
+  want hold, events-equal(full-events, run-whole.events)
+  want hold, events-equal(run-whole.events, run-bytes.events)
+  want hold, events-equal(run-whole.events, run-adversarial.events)
+
+  # Verify decoded fields and exact global byte offsets
+  want hold, is-equal(run-bytes.events.length, 10)
+  want hold, is-equal(run-bytes.events.get(0).rule-name, 'method')
+  want hold, is-equal(run-bytes.events.get(0).value-text, 'POST')
+  want hold, is-equal(run-bytes.events.get(0).start-offset, 0)
+  want hold, is-equal(run-bytes.events.get(0).end-offset, 4)
+  want hold, is-equal(run-bytes.events.get(1).rule-name, 'target')
+  want hold, is-equal(run-bytes.events.get(1).value-text, '/api/v1/items?page=2')
+  want hold, is-equal(run-bytes.events.get(2).rule-name, 'version')
+  want hold, is-equal(run-bytes.events.get(2).value-text, 'HTTP/1.1')
+  want hold, is-equal(run-bytes.events.get(3).tag, 'host')
+  want hold, is-equal(run-bytes.events.get(3).value-text, 'api.example.com')
+  want hold, is-equal(run-bytes.events.get(5).tag, 'content-length')
+  want hold, is-equal(run-bytes.events.get(5).value-text, '11')
+  want hold, is-equal(run-bytes.events.get(7).rule-name, 'headers-complete')
+  want hold, is-equal(run-bytes.events.get(8).rule-name, 'body-chunk')
+  want hold, is-equal(run-bytes.events.get(8).value-text, 'hello world')
+  want hold, is-equal(run-bytes.events.get(9).tag, 'complete')
+
+# ---- 3. Golden Streaming Law (Invalid Inputs) ----
+
+test 'Golden Streaming Law matches error codes and byte offsets across splits'
+  firm compiled
+    compile-fused-streaming-parser
+      bind mine-source, http-mine-grammar()
+      bind mint-source, http-mint-grammar()
+      bind configuration, default-fused-stream-configuration('http', make stream)
+  firm want-all, make-buffer-want()
+  firm limits, default-parse-limits()
+
+  # Case A: Space before colon in header name ->
+  # invalid-header-name at offset 19
+  flex bad-header-lines, like list, like text
+    make list
+
+  bad-header-lines.push('GET / HTTP/1.1')
+  bad-header-lines.push('Bad Header: x')
+  bad-header-lines.push('')
+  bad-header-lines.push('')
+
+  firm bad-header-bytes, from-text(join-crlf(bad-header-lines))
+  firm err-a-whole
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(bad-header-bytes)
+      bind want, want-all
+      bind limits, limits
+  firm err-a-byte
+    run-chunks
+      bind program, compiled.program
+      bind chunks, split-one-byte-chunks(bad-header-bytes)
+      bind want, want-all
+      bind limits, limits
+
+  want hold, not(err-a-whole.ok)
+  want hold, not(err-a-byte.ok)
+  want hold, is-equal(err-a-whole.problem-code, 'invalid-header-name')
+  want hold, is-equal(err-a-byte.problem-code, err-a-whole.problem-code)
+  want hold, is-equal(err-a-whole.problem-offset, 19)
+  want hold, is-equal(err-a-byte.problem-offset, err-a-whole.problem-offset)
+
+  # Case B: Bare LF inside header value -> invalid-line-ending
+  # at offset 23
+  flex bare-lf-lines, like list, like text
+    make list
+
+  bare-lf-lines.push('GET / HTTP/1.1')
+  bare-lf-lines.push('Host: a{lf-text()}X-Next: b')
+  bare-lf-lines.push('')
+  bare-lf-lines.push('')
+
+  firm bare-lf-bytes, from-text(join-crlf(bare-lf-lines))
+  firm err-b-whole
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(bare-lf-bytes)
+      bind want, want-all
+      bind limits, limits
+  firm err-b-byte
+    run-chunks
+      bind program, compiled.program
+      bind chunks, split-one-byte-chunks(bare-lf-bytes)
+      bind want, want-all
+      bind limits, limits
+
+  want hold, not(err-b-whole.ok)
+  want hold, not(err-b-byte.ok)
+  want hold, is-equal(err-b-whole.problem-code, 'invalid-line-ending')
+  want hold, is-equal(err-b-byte.problem-code, err-b-whole.problem-code)
+  want hold, is-equal(err-b-whole.problem-offset, 23)
+  want hold, is-equal(err-b-byte.problem-offset, err-b-whole.problem-offset)
+
+  # Case C: Conflicting duplicate Content-Length
+  flex conflict-lines, like list, like text
+    make list
+
+  conflict-lines.push('POST /x HTTP/1.1')
+  conflict-lines.push('Content-Length: 4')
+  conflict-lines.push('Content-Length: 5')
+  conflict-lines.push('')
+  conflict-lines.push('abcd')
+
+  firm conflict-bytes, from-text(join-crlf(conflict-lines))
+  firm err-c-whole
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(conflict-bytes)
+      bind want, want-all
+      bind limits, limits
+  firm err-c-byte
+    run-chunks
+      bind program, compiled.program
+      bind chunks, split-one-byte-chunks(conflict-bytes)
+      bind want, want-all
+      bind limits, limits
+
+  want hold, not(err-c-whole.ok)
+  want hold, not(err-c-byte.ok)
+  want hold, is-equal(err-c-whole.problem-code, 'conflicting-content-length')
+  want hold, is-equal(err-c-byte.problem-code, err-c-whole.problem-code)
+  want hold, is-equal(err-c-byte.problem-offset, err-c-whole.problem-offset)
+
+  # Case D: Truncated body at EOF -> unexpected-eof at exact
+  # total offset
+  flex truncated-lines, like list, like text
+    make list
+
+  truncated-lines.push('POST /x HTTP/1.1')
+  truncated-lines.push('Content-Length: 10')
+  truncated-lines.push('')
+  truncated-lines.push('abc')
+
+  firm truncated-bytes, from-text(join-crlf(truncated-lines))
+  firm err-d-whole
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(truncated-bytes)
+      bind want, want-all
+      bind limits, limits
+  firm err-d-byte
+    run-chunks
+      bind program, compiled.program
+      bind chunks, split-one-byte-chunks(truncated-bytes)
+      bind want, want-all
+      bind limits, limits
+
+  want hold, not(err-d-whole.ok)
+  want hold, not(err-d-byte.ok)
+  want hold, is-equal(err-d-whole.problem-code, 'unexpected-eof')
+  want hold, is-equal(err-d-byte.problem-code, err-d-whole.problem-code)
+  want hold, is-equal(err-d-whole.problem-offset, bytes-length(truncated-bytes))
+  want hold, is-equal(err-d-byte.problem-offset, err-d-whole.problem-offset)
+
+# ---- 4. Selective Equivalence, Zero-Bypass Law, and Early-Stop ----
+
+test 'Selective Equivalence, Zero-Bypass Law, and early-stop halt'
+  firm compiled
+    compile-fused-streaming-parser
+      bind mine-source, http-mine-grammar()
+      bind mint-source, http-mint-grammar()
+      bind configuration, default-fused-stream-configuration('http', make stream-select)
+  firm limits, default-parse-limits()
+  flex sel-rules, like list, like text
+    make list
+
+  sel-rules.push('method')
+  sel-rules.push('target')
+  sel-rules.push('header')
+
+  flex sel-keys, like list, like text
+    make list
+
+  sel-keys.push('host')
+  sel-keys.push('authorization')
+
+  firm want-selective
+    make want-projection
+      bind emit-rules, sel-rules
+      bind selected-keys, sel-keys
+      bind skip-validate-others, true
+      bind early-stop, false
+      bind body-mode, make skip
+  flex raw-lines, like list, like text
+    make list
+
+  raw-lines.push('GET /orders HTTP/1.1')
+  raw-lines.push('User-Agent: IgnoredAgent')
+  raw-lines.push('Host: shop.example.com')
+  raw-lines.push('X-Cookie: session=secret')
+  raw-lines.push('Authorization: Bearer tok123')
+  raw-lines.push('Content-Length: 8')
+  raw-lines.push('')
+  raw-lines.push('12345678')
+
+  firm raw, from-text(join-crlf(raw-lines))
+  firm full-run
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(raw)
+      bind want, make-buffer-want()
+      bind limits, limits
+  firm sel-run-whole
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(raw)
+      bind want, want-selective
+      bind limits, limits
+  firm sel-run-bytes
+    run-chunks
+      bind program, compiled.program
+      bind chunks, split-one-byte-chunks(raw)
+      bind want, want-selective
+      bind limits, limits
+
+  want hold, full-run.ok
+  want hold, sel-run-whole.ok
+  want hold, sel-run-bytes.ok
+  want hold, events-equal(sel-run-whole.events, sel-run-bytes.events)
+
+  # Only 4 requested events emitted; skipped fields emit 0
+  # events
+  want hold, is-equal(sel-run-whole.events.length, 4)
+  want hold, is-minimum(sel-run-whole.skip-validated-count, 4)
+  want hold
+    is-equal sel-run-whole.events.get(0).value-text, full-run.events.get(0).value-text
+  want hold
+    is-equal sel-run-whole.events.get(0).start-offset
+      full-run.events.get(0).start-offset
+  want hold
+    is-equal sel-run-whole.events.get(1).value-text, full-run.events.get(1).value-text
+  want hold, is-equal(sel-run-whole.events.get(2).tag, 'host')
+  want hold, is-equal(sel-run-whole.events.get(2).value-text, 'shop.example.com')
+  want hold, is-equal(sel-run-whole.events.get(3).tag, 'authorization')
+  want hold, is-equal(sel-run-whole.events.get(3).value-text, 'Bearer tok123')
+
+  # Zero-Bypass Law: syntax error inside a SKIPPED header is
+  # STILL rejected
+  flex bad-prefix-lines, like list, like text
+    make list
+
+  bad-prefix-lines.push('GET / HTTP/1.1')
+  bad-prefix-lines.push('Host: ok')
+  bad-prefix-lines.push('X-Skip: a')
+
+  firm bad-prefix-str, join-crlf(bad-prefix-lines)
+  firm bad-prefix-len, bytes-length(from-text(bad-prefix-str))
+  flex bad-suffix-lines, like list, like text
+    make list
+
+  bad-suffix-lines.push('z')
+  bad-suffix-lines.push('')
+  bad-suffix-lines.push('')
+
+  firm injected, from-text('{bad-prefix-str}{lf-text()}{join-crlf(bad-suffix-lines)}')
+  firm bypass-whole
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(injected)
+      bind want, want-selective
+      bind limits, limits
+  firm bypass-bytes
+    run-chunks
+      bind program, compiled.program
+      bind chunks, split-one-byte-chunks(injected)
+      bind want, want-selective
+      bind limits, limits
+
+  want hold, not(bypass-whole.ok)
+  want hold, not(bypass-bytes.ok)
+  want hold, is-equal(bypass-whole.problem-code, 'invalid-line-ending')
+  want hold, is-equal(bypass-bytes.problem-code, 'invalid-line-ending')
+  want hold, is-equal(bypass-whole.problem-offset, bad-prefix-len)
+  want hold, is-equal(bypass-bytes.problem-offset, bad-prefix-len)
+
+  # Early-Stop Law: halts once method, target, and host are
+  # satisfied
+  flex early-keys, like list, like text
+    make list
+
+  early-keys.push('host')
+
+  firm want-early
+    make want-projection
+      bind emit-rules, sel-rules
+      bind selected-keys, early-keys
+      bind skip-validate-others, true
+      bind early-stop, true
+      bind body-mode, make skip
+  flex early-lines, like list, like text
+    make list
+
+  early-lines.push('GET /fast HTTP/1.1')
+  early-lines.push('Host: edge.example.com')
+  early-lines.push('X-Unused-1: aaaaa')
+  early-lines.push('X-Unused-2: bbbbb')
+  early-lines.push('Content-Length: 20')
+  early-lines.push('')
+  early-lines.push('01234567890123456789')
+
+  firm early-input, from-text(join-crlf(early-lines))
+  firm early-run
+    run-chunks
+      bind program, compiled.program
+      bind chunks, single-chunk-list(early-input)
+      bind want, want-early
+      bind limits, limits
+
+  want hold, early-run.ok
+  want hold, is-equal(early-run.status-label, 'stopped-early')
+  want hold, is-equal(early-run.events.length, 3)
+  want hold, is-below(early-run.bytes-consumed, bytes-length(early-input))
+
+# ---- 5. 256-Entry Bitmask Table & `mark seek` O(1) Skip ----
+
+test '256-entry bitmask table, zero-copy byte-span, and mark seek O(1) skip'
+  firm compiled
+    compile-fused-streaming-parser
+      bind mine-source, http-mine-grammar()
+      bind mint-source, ''
+      bind configuration, default-fused-stream-configuration('http', make stream)
+  firm table, compiled.byte-table
+  firm alpha-mask, byte-class-mask(table, 'alpha-rune')
+  firm digit-mask, byte-class-mask(table, 'digit-rune')
+  firm token-mask, byte-class-mask(table, 'token-rune')
+
+  want hold, is-equal(table.masks.length, 256)
+  want hold
+    byte-in-class
+      bind table, table
+      bind byte, 65
+      bind mask, alpha-mask
+  want hold
+    byte-in-class
+      bind table, table
+      bind byte, 122
+      bind mask, alpha-mask
+  want hold
+    not
+      byte-in-class
+        bind table, table
+        bind byte, 50
+        bind mask, alpha-mask
+
+  # Digit, token, and out-of-range byte checks
+  want hold
+    byte-in-class
+      bind table, table
+      bind byte, 50
+      bind mask, digit-mask
+  want hold
+    byte-in-class
+      bind table, table
+      bind byte, 45
+      bind mask, token-mask
+  want hold
+    not
+      byte-in-class
+        bind table, table
+        bind byte, -1
+        bind mask, token-mask
+  want hold
+    not
+      byte-in-class
+        bind table, table
+        bind byte, 256
+        bind mask, token-mask
+
+  # Zero-copy byte-span view
+  firm sample-bytes, from-text('HEADER_PAYLOAD_TAIL')
+  firm view-span
+    make byte-span
+      bind start, 7
+      bind end, 14
+
+  want hold, is-equal(byte-span-length(view-span), 7)
+  want hold, is-equal(bytes-length(slice-byte-span(sample-bytes, view-span)), 7)
+
+  # `mark seek` O(1) skip compiled from single declarative
+  # `mine.term`
+  firm seek-compiled
+    compile-fused-streaming-parser
+      bind mine-source, seek-container-mine-grammar()
+      bind mint-source, ''
+      bind configuration, default-fused-stream-configuration('font', make stream-select)
+
+  want hold, seek-compiled.okay
+  want hold, is-minimum(seek-compiled.metrics.seek-rules, 1)
+  want hold, is-equal(seek-compiled.program.steps.length, 4)
+
+  firm container-bytes, from-text('SFNT0123456789ABCDEFEND')
+  flex only-tags, like list, like text
+    make list
+
+  only-tags.push('header-tag')
+  only-tags.push('trailer-tag')
+
+  flex empty-keys, like list, like text
+    make list
+  firm skip-glyphs-want
+    make want-projection
+      bind emit-rules, only-tags
+      bind selected-keys, empty-keys
+      bind skip-validate-others, true
+      bind early-stop, false
+      bind body-mode, make skip
+  firm skipped-whole
+    run-chunks
+      bind program, seek-compiled.program
+      bind chunks, single-chunk-list(container-bytes)
+      bind want, skip-glyphs-want
+      bind limits, default-parse-limits()
+  firm skipped-bytes
+    run-chunks
+      bind program, seek-compiled.program
+      bind chunks, split-one-byte-chunks(container-bytes)
+      bind want, skip-glyphs-want
+      bind limits, default-parse-limits()
+
+  want hold, skipped-whole.ok
+  want hold, skipped-bytes.ok
+  want hold, events-equal(skipped-whole.events, skipped-bytes.events)
+  want hold, is-equal(skipped-whole.seek-skipped-bytes, 16)
+  want hold, is-equal(skipped-bytes.seek-skipped-bytes, 16)
+  want hold, is-equal(skipped-whole.events.length, 2)
+  want hold, is-equal(skipped-whole.events.get(0).value-text, 'SFNT')
+  want hold, is-equal(skipped-whole.events.get(1).value-text, 'END')
+  want hold, is-equal(skipped-whole.events.get(1).start-offset, 20)
+  want hold, is-equal(skipped-whole.events.get(1).end-offset, 23)
+
+# ---- 6. DoS Limit Torture Suite (All 6 `parse-limits` at `limit + 1`) ----
+
+test 'DoS Limit Torture Suite enforces all 6 parse-limits at exact limit + 1'
+  firm http-compiled
+    compile-fused-streaming-parser
+      bind mine-source, http-mine-grammar()
+      bind mint-source, ''
+      bind configuration, default-fused-stream-configuration('http', make stream)
+  firm want-all, make-buffer-want()
+
+  # 1. max-line-bytes = 16 -> 16 passes; 17 rejects at offset 16
+  firm line-limits
+    make parse-limits
+      bind max-line-bytes, 16
+      bind max-header-bytes, 1024
+      bind max-header-count, 16
+      bind max-nesting-depth, 16
+      bind max-body-bytes, 1024
+      bind max-token-bytes, 1024
+  flex line-ok-lines, like list, like text
+    make list
+
+  line-ok-lines.push('GET / HTTP/1.1')
+  line-ok-lines.push('')
+  line-ok-lines.push('')
+
+  flex line-bad-lines, like list, like text
+    make list
+
+  line-bad-lines.push('GET /a HTTP/1.1')
+  line-bad-lines.push('')
+  line-bad-lines.push('')
+
+  firm line-ok-bytes, from-text(join-crlf(line-ok-lines))
+  firm line-bad-bytes, from-text(join-crlf(line-bad-lines))
+  firm line-ok-run
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(line-ok-bytes)
+      bind want, want-all
+      bind limits, line-limits
+  firm line-bad-whole
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(line-bad-bytes)
+      bind want, want-all
+      bind limits, line-limits
+  firm line-bad-byte
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, split-one-byte-chunks(line-bad-bytes)
+      bind want, want-all
+      bind limits, line-limits
+
+  want hold, line-ok-run.ok
+  want hold, not(line-bad-whole.ok)
+  want hold, not(line-bad-byte.ok)
+  want hold, is-equal(line-bad-whole.problem-code, 'limit-exceeded')
+  want hold, is-equal(line-bad-whole.problem-limit, 'max-line-bytes')
+  want hold, is-equal(line-bad-whole.problem-offset, 16)
+  want hold, is-equal(line-bad-byte.problem-code, 'limit-exceeded')
+  want hold, is-equal(line-bad-byte.problem-limit, 'max-line-bytes')
+  want hold, is-equal(line-bad-byte.problem-offset, 16)
+
+  # 2. max-header-bytes = 10 -> 10 passes; 11 rejects at offset 16 + 10 = 26
+  firm header-byte-limits
+    make parse-limits
+      bind max-line-bytes, 1024
+      bind max-header-bytes, 10
+      bind max-header-count, 16
+      bind max-nesting-depth, 16
+      bind max-body-bytes, 1024
+      bind max-token-bytes, 1024
+  flex hb-ok-lines, like list, like text
+    make list
+
+  hb-ok-lines.push('GET / HTTP/1.1')
+  hb-ok-lines.push('A: 123')
+  hb-ok-lines.push('')
+  hb-ok-lines.push('')
+
+  flex hb-bad-lines, like list, like text
+    make list
+
+  hb-bad-lines.push('GET / HTTP/1.1')
+  hb-bad-lines.push('A: 1234')
+  hb-bad-lines.push('')
+  hb-bad-lines.push('')
+
+  firm hb-ok-bytes, from-text(join-crlf(hb-ok-lines))
+  firm hb-bad-bytes, from-text(join-crlf(hb-bad-lines))
+  firm hb-ok-run
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(hb-ok-bytes)
+      bind want, want-all
+      bind limits, header-byte-limits
+  firm hb-bad-whole
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(hb-bad-bytes)
+      bind want, want-all
+      bind limits, header-byte-limits
+  firm hb-bad-byte
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, split-one-byte-chunks(hb-bad-bytes)
+      bind want, want-all
+      bind limits, header-byte-limits
+
+  want hold, hb-ok-run.ok
+  want hold, not(hb-bad-whole.ok)
+  want hold, not(hb-bad-byte.ok)
+  want hold, is-equal(hb-bad-whole.problem-code, 'limit-exceeded')
+  want hold, is-equal(hb-bad-whole.problem-limit, 'max-header-bytes')
+  want hold, is-equal(hb-bad-whole.problem-offset, 26)
+  want hold, is-equal(hb-bad-byte.problem-offset, 26)
+
+  # 3. max-header-count = 2 -> 2 pass; 3rd rejects at offset 28
+  firm header-count-limits
+    make parse-limits
+      bind max-line-bytes, 1024
+      bind max-header-bytes, 1024
+      bind max-header-count, 2
+      bind max-nesting-depth, 16
+      bind max-body-bytes, 1024
+      bind max-token-bytes, 1024
+  flex hc-ok-lines, like list, like text
+    make list
+
+  hc-ok-lines.push('GET / HTTP/1.1')
+  hc-ok-lines.push('A: 1')
+  hc-ok-lines.push('B: 2')
+  hc-ok-lines.push('')
+  hc-ok-lines.push('')
+
+  flex hc-bad-lines, like list, like text
+    make list
+
+  hc-bad-lines.push('GET / HTTP/1.1')
+  hc-bad-lines.push('A: 1')
+  hc-bad-lines.push('B: 2')
+  hc-bad-lines.push('C: 3')
+  hc-bad-lines.push('')
+  hc-bad-lines.push('')
+
+  firm hc-ok-bytes, from-text(join-crlf(hc-ok-lines))
+  firm hc-bad-bytes, from-text(join-crlf(hc-bad-lines))
+  firm hc-ok-run
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(hc-ok-bytes)
+      bind want, want-all
+      bind limits, header-count-limits
+  firm hc-bad-whole
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(hc-bad-bytes)
+      bind want, want-all
+      bind limits, header-count-limits
+  firm hc-bad-byte
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, split-one-byte-chunks(hc-bad-bytes)
+      bind want, want-all
+      bind limits, header-count-limits
+
+  want hold, hc-ok-run.ok
+  want hold, not(hc-bad-whole.ok)
+  want hold, not(hc-bad-byte.ok)
+  want hold, is-equal(hc-bad-whole.problem-code, 'limit-exceeded')
+  want hold, is-equal(hc-bad-whole.problem-limit, 'max-header-count')
+  want hold, is-equal(hc-bad-whole.problem-offset, 28)
+  want hold, is-equal(hc-bad-byte.problem-offset, 28)
+
+  # 4. max-token-bytes = 8 -> 8 passes; 9 rejects at offset 4 + 8 = 12
+  firm token-limits
+    make parse-limits
+      bind max-line-bytes, 1024
+      bind max-header-bytes, 1024
+      bind max-header-count, 16
+      bind max-nesting-depth, 16
+      bind max-body-bytes, 1024
+      bind max-token-bytes, 8
+  flex tok-ok-lines, like list, like text
+    make list
+
+  tok-ok-lines.push('GET /1234567 HTTP/1.1')
+  tok-ok-lines.push('')
+  tok-ok-lines.push('')
+
+  flex tok-bad-lines, like list, like text
+    make list
+
+  tok-bad-lines.push('GET /12345678 HTTP/1.1')
+  tok-bad-lines.push('')
+  tok-bad-lines.push('')
+
+  firm tok-ok-bytes, from-text(join-crlf(tok-ok-lines))
+  firm tok-bad-bytes, from-text(join-crlf(tok-bad-lines))
+  firm tok-ok-run
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(tok-ok-bytes)
+      bind want, want-all
+      bind limits, token-limits
+  firm tok-bad-whole
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(tok-bad-bytes)
+      bind want, want-all
+      bind limits, token-limits
+  firm tok-bad-byte
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, split-one-byte-chunks(tok-bad-bytes)
+      bind want, want-all
+      bind limits, token-limits
+
+  want hold, tok-ok-run.ok
+  want hold, not(tok-bad-whole.ok)
+  want hold, not(tok-bad-byte.ok)
+  want hold, is-equal(tok-bad-whole.problem-code, 'limit-exceeded')
+  want hold, is-equal(tok-bad-whole.problem-limit, 'max-token-bytes')
+  want hold, is-equal(tok-bad-whole.problem-offset, 12)
+  want hold, is-equal(tok-bad-byte.problem-offset, 12)
+
+  # 5. max-body-bytes = 10 -> 10 passes; 11 rejects at offset 49
+  firm body-limits
+    make parse-limits
+      bind max-line-bytes, 1024
+      bind max-header-bytes, 1024
+      bind max-header-count, 16
+      bind max-nesting-depth, 16
+      bind max-body-bytes, 10
+      bind max-token-bytes, 1024
+  flex body-ok-lines, like list, like text
+    make list
+
+  body-ok-lines.push('POST / HTTP/1.1')
+  body-ok-lines.push('Content-Length: 10')
+  body-ok-lines.push('')
+  body-ok-lines.push('0123456789')
+
+  flex body-bad-lines, like list, like text
+    make list
+
+  body-bad-lines.push('POST / HTTP/1.1')
+  body-bad-lines.push('Content-Length: 11')
+  body-bad-lines.push('')
+  body-bad-lines.push('0123456789X')
+
+  firm body-ok-bytes, from-text(join-crlf(body-ok-lines))
+  firm body-bad-bytes, from-text(join-crlf(body-bad-lines))
+  firm body-ok-run
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(body-ok-bytes)
+      bind want, want-all
+      bind limits, body-limits
+  firm body-bad-whole
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, single-chunk-list(body-bad-bytes)
+      bind want, want-all
+      bind limits, body-limits
+  firm body-bad-byte
+    run-chunks
+      bind program, http-compiled.program
+      bind chunks, split-one-byte-chunks(body-bad-bytes)
+      bind want, want-all
+      bind limits, body-limits
+
+  want hold, body-ok-run.ok
+  want hold, not(body-bad-whole.ok)
+  want hold, not(body-bad-byte.ok)
+  want hold, is-equal(body-bad-whole.problem-code, 'limit-exceeded')
+  want hold, is-equal(body-bad-whole.problem-limit, 'max-body-bytes')
+  want hold, is-equal(body-bad-whole.problem-offset, 49)
+  want hold, is-equal(body-bad-byte.problem-offset, 49)
+
+  # 6. max-nesting-depth = 4 -> depth 4 passes; depth 5 rejects at offset 4
+  firm nested-compiled
+    compile-fused-streaming-parser
+      bind mine-source, nested-block-mine-grammar()
+      bind mint-source, ''
+      bind configuration, default-fused-stream-configuration('nested', make stream)
+
+  want hold, nested-compiled.okay
+
+  firm nest-limits
+    make parse-limits
+      bind max-line-bytes, 1024
+      bind max-header-bytes, 1024
+      bind max-header-count, 16
+      bind max-nesting-depth, 4
+      bind max-body-bytes, 1024
+      bind max-token-bytes, 1024
+  firm nest-ok-bytes, from-text('[[[[ok]]]]')
+  firm nest-bad-bytes, from-text('[[[[[boom]]]]]')
+  firm nest-ok-run
+    run-chunks
+      bind program, nested-compiled.program
+      bind chunks, single-chunk-list(nest-ok-bytes)
+      bind want, want-all
+      bind limits, nest-limits
+  firm nest-bad-whole
+    run-chunks
+      bind program, nested-compiled.program
+      bind chunks, single-chunk-list(nest-bad-bytes)
+      bind want, want-all
+      bind limits, nest-limits
+  firm nest-bad-byte
+    run-chunks
+      bind program, nested-compiled.program
+      bind chunks, split-one-byte-chunks(nest-bad-bytes)
+      bind want, want-all
+      bind limits, nest-limits
+
+  want hold, nest-ok-run.ok
+  want hold, not(nest-bad-whole.ok)
+  want hold, not(nest-bad-byte.ok)
+  want hold, is-equal(nest-bad-whole.problem-code, 'limit-exceeded')
+  want hold, is-equal(nest-bad-whole.problem-limit, 'max-nesting-depth')
+  want hold, is-equal(nest-bad-whole.problem-offset, 4)
+  want hold, is-equal(nest-bad-byte.problem-offset, 4)
+
+# ---- 7. Packet-1 Immediate Events & Zero-Copy Body Streaming ----
+
+test 'streaming emits packet-1 headers immediately and streams zero-copy body'
+  firm compiled
+    compile-fused-streaming-parser
+      bind mine-source, http-mine-grammar()
+      bind mint-source, http-mint-grammar()
+      bind configuration, default-fused-stream-configuration('http', make stream)
+  firm machine
+    open-stream-machine
+      bind program, compiled.program
+      bind want, default-want-projection()
+      bind limits, default-parse-limits()
+
+  # Packet 1: request line + Host header + partial
+  # Content-Length
+  flex packet-one-lines, like list, like text
+    make list
+
+  packet-one-lines.push('POST /upload HTTP/1.1')
+  packet-one-lines.push('Host: files.example.com')
+  packet-one-lines.push('Content-Length: ')
+
+  firm packet-one
+    feed-stream-chunk
+      bind machine, machine
+      bind chunk, from-text(join-crlf(packet-one-lines))
+
+  sift packet-one
+    case error
+      want hold, false
+
+    case okay
+      link value, name batch
+      want hold, is-equal(status-name(batch.status), 'need-more')
+      want hold, is-equal(batch.events.length, 4)
+      want hold, is-equal(batch.events.get(0).value-text, 'POST')
+      want hold, is-equal(batch.events.get(1).value-text, '/upload')
+      want hold, is-equal(batch.events.get(2).value-text, 'HTTP/1.1')
+      want hold, is-equal(batch.events.get(3).tag, 'host')
+      want hold, is-equal(batch.events.get(3).value-text, 'files.example.com')
+
+  # Packet 2: finish Content-Length + header end + first body
+  # slice
+  flex packet-two-lines, like list, like text
+    make list
+
+  packet-two-lines.push('10')
+  packet-two-lines.push('')
+  packet-two-lines.push('CHUNK')
+
+  firm packet-two
+    feed-stream-chunk
+      bind machine, machine
+      bind chunk, from-text(join-crlf(packet-two-lines))
+
+  sift packet-two
+    case error
+      want hold, false
+
+    case okay
+      link value, name batch
+      want hold, is-equal(status-name(batch.status), 'need-more')
+      want hold, is-equal(batch.events.length, 3)
+      want hold, is-equal(batch.events.get(0).tag, 'content-length')
+      want hold, is-equal(batch.events.get(1).rule-name, 'headers-complete')
+      want hold, is-equal(batch.events.get(2).rule-name, 'body-chunk')
+      want hold, is-equal(batch.events.get(2).value-text, 'CHUNK')
+
+  # Packet 3: remaining body slice completes immediately
+  firm packet-three
+    feed-stream-chunk
+      bind machine, machine
+      bind chunk, from-text('_TWO!')
+
+  sift packet-three
+    case error
+      want hold, false
+
+    case okay
+      link value, name batch
+      want hold, is-equal(status-name(batch.status), 'complete')
+      want hold, is-equal(batch.events.length, 2)
+      want hold, is-equal(batch.events.get(0).rule-name, 'body-chunk')
+      want hold, is-equal(batch.events.get(0).value-text, '_TWO!')
+      want hold, is-equal(batch.events.get(1).tag, 'complete')
+
+  firm closing, finish-stream(machine)
+
+  sift closing
+    case error
+      want hold, false
+    case okay
+      link value, name final-batch
+      want hold, is-equal(status-name(final-batch.status), 'complete')
