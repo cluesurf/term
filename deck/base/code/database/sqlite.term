@@ -411,7 +411,15 @@ bind sqlite-take-error-host
       ""
   case browser
     role typescript
-      ""
+      (() => {
+        const d = {dock} as any;
+        if (d && typeof d.__termSqliteError === "string" && d.__termSqliteError.length > 0) {
+          const msg = d.__termSqliteError;
+          d.__termSqliteError = "";
+          return msg;
+        }
+        return "";
+      })()
   case cloudflare
     role typescript
       ""
@@ -426,14 +434,21 @@ bind sqlite-take-error-host
   case swift
     role swift
       ({ () -> String in
-        _ = {dock}
-        return ""
+        guard let box = ({dock}) as? NSMutableDictionary else {
+          return "invalid sqlite handle"
+        }
+        let msg = (box["error"] as? String) ?? ""
+        box["error"] = ""
+        return msg
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        ""
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run "invalid sqlite handle"
+        val msg = (box["error"] as? String) ?: ""
+        box["error"] = ""
+        msg
       }
 
 bind sqlite-open-host
@@ -451,9 +466,7 @@ bind sqlite-open-host
       })()
   case browser
     role typescript
-      (() => {
-        throw new Error("SQLite database access is not available in a browser runtime");
-      })()
+      ({ __termSqliteError: "browser-sqlite-requires-opfs-worker", path: {path} })
   case cloudflare
     role typescript
       (() => {
@@ -481,14 +494,35 @@ bind sqlite-open-host
   case swift
     role swift
       ({ () -> Any in
+        let box = NSMutableDictionary()
+        box["error"] = ""
+        #if canImport(SQLite3)
+        var db: OpaquePointer? = nil
+        let rc = sqlite3_open({path}, &db)
+        if rc == SQLITE_OK, let opened = db {
+          box["db"] = opened
+        } else {
+          let errMsg = db != nil ? String(cString: sqlite3_errmsg(db)) : "sqlite3_open returned code \(rc)"
+          if let opened = db { sqlite3_close(opened) }
+          box["error"] = "sqlite open failed: \(errMsg)"
+        }
+        #else
         _ = {path}
-        fatalError("SQLite native driver is not yet implemented on Swift")
+        box["error"] = "swift-sqlite3-module-not-available"
+        #endif
+        return box
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {path}
-        throw UnsupportedOperationException("SQLite native driver is not yet implemented on Kotlin")
+        val box = mutableMapOf<String, Any?>("conn" to null, "error" to "")
+        try {
+          val conn = java.sql.DriverManager.getConnection("jdbc:sqlite:" + ({path}))
+          box["conn"] = conn
+        } catch (err: Throwable) {
+          box["error"] = "sqlite open failed: " + (err.message ?: err.toString())
+        }
+        box as Any
       }
 
 bind sqlite-exec-host
@@ -506,7 +540,11 @@ bind sqlite-exec-host
   case browser
     role typescript
       (() => {
-        throw new Error("SQLite database access is not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.__termSqliteError = "browser-sqlite-requires-opfs-worker";
+        }
+        return [0, 0];
       })()
   case cloudflare
     role typescript
@@ -558,16 +596,91 @@ bind sqlite-exec-host
   case swift
     role swift
       ({ () -> SeedList<Int> in
-        _ = ({dock}, {sql}, {params})
-        fatalError("SQLite native driver is not yet implemented on Swift")
+        guard let box = ({dock}) as? NSMutableDictionary else {
+          return SeedList<Int>([0, 0])
+        }
+        box["error"] = ""
+        #if canImport(SQLite3)
+        guard let db = box["db"] as? OpaquePointer else {
+          box["error"] = "sqlite connection is closed"
+          return SeedList<Int>([0, 0])
+        }
+        var stmt: OpaquePointer? = nil
+        if sqlite3_prepare_v2(db, {sql}, -1, &stmt, nil) != SQLITE_OK {
+          box["error"] = "sqlite prepare failed: \(String(cString: sqlite3_errmsg(db)))"
+          return SeedList<Int>([0, 0])
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (idx, item) in ({params}).data.enumerated() {
+          let bindIdx = Int32(idx + 1)
+          if let s = item as? String {
+            sqlite3_bind_text(stmt, bindIdx, s, -1, transient)
+          } else if let n = item as? Int {
+            sqlite3_bind_int64(stmt, bindIdx, Int64(n))
+          } else if let f = item as? Double {
+            sqlite3_bind_double(stmt, bindIdx, f)
+          } else if let b = item as? Bool {
+            sqlite3_bind_int64(stmt, bindIdx, b ? 1 : 0)
+          } else if let d = item as? Data {
+            d.withUnsafeBytes { buf in
+              _ = sqlite3_bind_blob(stmt, bindIdx, buf.baseAddress, Int32(d.count), transient)
+            }
+          } else {
+            sqlite3_bind_null(stmt, bindIdx)
+          }
+        }
+        let stepRc = sqlite3_step(stmt)
+        if stepRc != SQLITE_DONE && stepRc != SQLITE_ROW {
+          box["error"] = "sqlite exec failed: \(String(cString: sqlite3_errmsg(db)))"
+          return SeedList<Int>([0, 0])
+        }
+        return SeedList<Int>([Int(sqlite3_changes(db)), Int(sqlite3_last_insert_rowid(db))])
+        #else
+        _ = ({sql}, {params})
+        box["error"] = "swift-sqlite3-module-not-available"
+        return SeedList<Int>([0, 0])
+        #endif
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {sql}
-        {params}
-        throw UnsupportedOperationException("SQLite native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run mutableListOf(0L, 0L)
+        box["error"] = ""
+        val conn = box["conn"] as? java.sql.Connection
+        if (conn == null || conn.isClosed) {
+          box["error"] = "sqlite connection is closed"
+          return@run mutableListOf(0L, 0L)
+        }
+        try {
+          conn.prepareStatement({sql}).use { stmt ->
+            ({params}).forEachIndexed { idx, item ->
+              val pIdx = idx + 1
+              when (item) {
+                is String -> stmt.setString(pIdx, item)
+                is Long -> stmt.setLong(pIdx, item)
+                is Int -> stmt.setLong(pIdx, item.toLong())
+                is Double -> stmt.setDouble(pIdx, item)
+                is Float -> stmt.setDouble(pIdx, item.toDouble())
+                is Boolean -> stmt.setLong(pIdx, if (item) 1L else 0L)
+                is ByteArray -> stmt.setBytes(pIdx, item)
+                else -> stmt.setNull(pIdx, java.sql.Types.NULL)
+              }
+            }
+            val changes = stmt.executeUpdate().toLong()
+            var lastId = 0L
+            conn.createStatement().use { idStmt ->
+              idStmt.executeQuery("SELECT last_insert_rowid()").use { rs ->
+                if (rs.next()) lastId = rs.getLong(1)
+              }
+            }
+            mutableListOf(changes, lastId)
+          }
+        } catch (err: Throwable) {
+          box["error"] = "sqlite exec failed: " + (err.message ?: err.toString())
+          mutableListOf(0L, 0L)
+        }
       }
 
 bind sqlite-query-all-host
@@ -582,7 +695,11 @@ bind sqlite-query-all-host
   case browser
     role typescript
       (() => {
-        throw new Error("SQLite database access is not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.__termSqliteError = "browser-sqlite-requires-opfs-worker";
+        }
+        return [];
       })()
   case cloudflare
     role typescript
@@ -672,16 +789,138 @@ bind sqlite-query-all-host
   case swift
     role swift
       ({ () -> SeedList<Any> in
-        _ = ({dock}, {sql}, {params})
-        fatalError("SQLite native driver is not yet implemented on Swift")
+        guard let box = ({dock}) as? NSMutableDictionary else {
+          return SeedList<Any>([])
+        }
+        box["error"] = ""
+        #if canImport(SQLite3)
+        guard let db = box["db"] as? OpaquePointer else {
+          box["error"] = "sqlite connection is closed"
+          return SeedList<Any>([])
+        }
+        var stmt: OpaquePointer? = nil
+        if sqlite3_prepare_v2(db, {sql}, -1, &stmt, nil) != SQLITE_OK {
+          box["error"] = "sqlite prepare failed: \(String(cString: sqlite3_errmsg(db)))"
+          return SeedList<Any>([])
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (idx, item) in ({params}).data.enumerated() {
+          let bindIdx = Int32(idx + 1)
+          if let s = item as? String {
+            sqlite3_bind_text(stmt, bindIdx, s, -1, transient)
+          } else if let n = item as? Int {
+            sqlite3_bind_int64(stmt, bindIdx, Int64(n))
+          } else if let f = item as? Double {
+            sqlite3_bind_double(stmt, bindIdx, f)
+          } else if let b = item as? Bool {
+            sqlite3_bind_int64(stmt, bindIdx, b ? 1 : 0)
+          } else if let d = item as? Data {
+            d.withUnsafeBytes { buf in
+              _ = sqlite3_bind_blob(stmt, bindIdx, buf.baseAddress, Int32(d.count), transient)
+            }
+          } else {
+            sqlite3_bind_null(stmt, bindIdx)
+          }
+        }
+        var rows: [Any] = []
+        let colCount = sqlite3_column_count(stmt)
+        while true {
+          let stepRc = sqlite3_step(stmt)
+          if stepRc == SQLITE_ROW {
+            var row: [String: Any] = [:]
+            for c in 0..<colCount {
+              let colName = sqlite3_column_name(stmt, c).map { String(cString: $0) } ?? "col_\(c)"
+              switch sqlite3_column_type(stmt, c) {
+              case SQLITE_INTEGER:
+                row[colName] = Int(sqlite3_column_int64(stmt, c))
+              case SQLITE_FLOAT:
+                row[colName] = sqlite3_column_double(stmt, c)
+              case SQLITE_TEXT:
+                if let ptr = sqlite3_column_text(stmt, c) {
+                  row[colName] = String(cString: ptr)
+                } else {
+                  row[colName] = ""
+                }
+              case SQLITE_BLOB:
+                let len = Int(sqlite3_column_bytes(stmt, c))
+                if let ptr = sqlite3_column_blob(stmt, c), len > 0 {
+                  row[colName] = Data(bytes: ptr, count: len)
+                } else {
+                  row[colName] = Data()
+                }
+              default:
+                row[colName] = NSNull()
+              }
+            }
+            rows.append(row)
+          } else if stepRc == SQLITE_DONE {
+            break
+          } else {
+            box["error"] = "sqlite row step failed: \(String(cString: sqlite3_errmsg(db)))"
+            return SeedList<Any>([])
+          }
+        }
+        return SeedList<Any>(rows)
+        #else
+        _ = ({sql}, {params})
+        box["error"] = "swift-sqlite3-module-not-available"
+        return SeedList<Any>([])
+        #endif
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {sql}
-        {params}
-        throw UnsupportedOperationException("SQLite native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run mutableListOf<Any>()
+        box["error"] = ""
+        val conn = box["conn"] as? java.sql.Connection
+        if (conn == null || conn.isClosed) {
+          box["error"] = "sqlite connection is closed"
+          return@run mutableListOf<Any>()
+        }
+        try {
+          conn.prepareStatement({sql}).use { stmt ->
+            ({params}).forEachIndexed { idx, item ->
+              val pIdx = idx + 1
+              when (item) {
+                is String -> stmt.setString(pIdx, item)
+                is Long -> stmt.setLong(pIdx, item)
+                is Int -> stmt.setLong(pIdx, item.toLong())
+                is Double -> stmt.setDouble(pIdx, item)
+                is Float -> stmt.setDouble(pIdx, item.toDouble())
+                is Boolean -> stmt.setLong(pIdx, if (item) 1L else 0L)
+                is ByteArray -> stmt.setBytes(pIdx, item)
+                else -> stmt.setNull(pIdx, java.sql.Types.NULL)
+              }
+            }
+            stmt.executeQuery().use { rs ->
+              val meta = rs.metaData
+              val colCount = meta.columnCount
+              val out = mutableListOf<Any>()
+              while (rs.next()) {
+                val row = LinkedHashMap<String, Any>()
+                for (c in 1..colCount) {
+                  val name = meta.getColumnLabel(c)
+                  val rawVal = rs.getObject(c)
+                  row[name] = when (rawVal) {
+                    null -> Unit
+                    is Int -> rawVal.toLong()
+                    is Short -> rawVal.toLong()
+                    is Byte -> rawVal.toLong()
+                    is Float -> rawVal.toDouble()
+                    else -> rawVal
+                  }
+                }
+                out.add(row)
+              }
+              out
+            }
+          }
+        } catch (err: Throwable) {
+          box["error"] = "sqlite query failed: " + (err.message ?: err.toString())
+          mutableListOf<Any>()
+        }
       }
 
 bind sqlite-query-one-host
@@ -696,7 +935,11 @@ bind sqlite-query-one-host
   case browser
     role typescript
       (() => {
-        throw new Error("SQLite database access is not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.__termSqliteError = "browser-sqlite-requires-opfs-worker";
+        }
+        return null;
       })()
   case cloudflare
     role typescript
@@ -780,16 +1023,131 @@ bind sqlite-query-one-host
   case swift
     role swift
       ({ () -> Any in
-        _ = ({dock}, {sql}, {params})
-        fatalError("SQLite native driver is not yet implemented on Swift")
+        guard let box = ({dock}) as? NSMutableDictionary else {
+          return NSNull() as Any
+        }
+        box["error"] = ""
+        #if canImport(SQLite3)
+        guard let db = box["db"] as? OpaquePointer else {
+          box["error"] = "sqlite connection is closed"
+          return NSNull() as Any
+        }
+        var stmt: OpaquePointer? = nil
+        if sqlite3_prepare_v2(db, {sql}, -1, &stmt, nil) != SQLITE_OK {
+          box["error"] = "sqlite prepare failed: \(String(cString: sqlite3_errmsg(db)))"
+          return NSNull() as Any
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (idx, item) in ({params}).data.enumerated() {
+          let bindIdx = Int32(idx + 1)
+          if let s = item as? String {
+            sqlite3_bind_text(stmt, bindIdx, s, -1, transient)
+          } else if let n = item as? Int {
+            sqlite3_bind_int64(stmt, bindIdx, Int64(n))
+          } else if let f = item as? Double {
+            sqlite3_bind_double(stmt, bindIdx, f)
+          } else if let b = item as? Bool {
+            sqlite3_bind_int64(stmt, bindIdx, b ? 1 : 0)
+          } else if let d = item as? Data {
+            d.withUnsafeBytes { buf in
+              _ = sqlite3_bind_blob(stmt, bindIdx, buf.baseAddress, Int32(d.count), transient)
+            }
+          } else {
+            sqlite3_bind_null(stmt, bindIdx)
+          }
+        }
+        let stepRc = sqlite3_step(stmt)
+        if stepRc == SQLITE_ROW {
+          var row: [String: Any] = [:]
+          let colCount = sqlite3_column_count(stmt)
+          for c in 0..<colCount {
+            let colName = sqlite3_column_name(stmt, c).map { String(cString: $0) } ?? "col_\(c)"
+            switch sqlite3_column_type(stmt, c) {
+            case SQLITE_INTEGER:
+              row[colName] = Int(sqlite3_column_int64(stmt, c))
+            case SQLITE_FLOAT:
+              row[colName] = sqlite3_column_double(stmt, c)
+            case SQLITE_TEXT:
+              if let ptr = sqlite3_column_text(stmt, c) {
+                row[colName] = String(cString: ptr)
+              } else {
+                row[colName] = ""
+              }
+            case SQLITE_BLOB:
+              let len = Int(sqlite3_column_bytes(stmt, c))
+              if let ptr = sqlite3_column_blob(stmt, c), len > 0 {
+                row[colName] = Data(bytes: ptr, count: len)
+              } else {
+                row[colName] = Data()
+              }
+            default:
+              row[colName] = NSNull()
+            }
+          }
+          return row as Any
+        } else if stepRc == SQLITE_DONE {
+          return NSNull() as Any
+        } else {
+          box["error"] = "sqlite row step failed: \(String(cString: sqlite3_errmsg(db)))"
+          return NSNull() as Any
+        }
+        #else
+        _ = ({sql}, {params})
+        box["error"] = "swift-sqlite3-module-not-available"
+        return NSNull() as Any
+        #endif
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {sql}
-        {params}
-        throw UnsupportedOperationException("SQLite native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run (Unit as Any)
+        box["error"] = ""
+        val conn = box["conn"] as? java.sql.Connection
+        if (conn == null || conn.isClosed) {
+          box["error"] = "sqlite connection is closed"
+          return@run (Unit as Any)
+        }
+        try {
+          conn.prepareStatement({sql}).use { stmt ->
+            ({params}).forEachIndexed { idx, item ->
+              val pIdx = idx + 1
+              when (item) {
+                is String -> stmt.setString(pIdx, item)
+                is Long -> stmt.setLong(pIdx, item)
+                is Int -> stmt.setLong(pIdx, item.toLong())
+                is Double -> stmt.setDouble(pIdx, item)
+                is Float -> stmt.setDouble(pIdx, item.toDouble())
+                is Boolean -> stmt.setLong(pIdx, if (item) 1L else 0L)
+                is ByteArray -> stmt.setBytes(pIdx, item)
+                else -> stmt.setNull(pIdx, java.sql.Types.NULL)
+              }
+            }
+            stmt.executeQuery().use { rs ->
+              if (!rs.next()) return@run (Unit as Any)
+              val meta = rs.metaData
+              val colCount = meta.columnCount
+              val row = LinkedHashMap<String, Any>()
+              for (c in 1..colCount) {
+                val name = meta.getColumnLabel(c)
+                val rawVal = rs.getObject(c)
+                row[name] = when (rawVal) {
+                  null -> Unit
+                  is Int -> rawVal.toLong()
+                  is Short -> rawVal.toLong()
+                  is Byte -> rawVal.toLong()
+                  is Float -> rawVal.toDouble()
+                  else -> rawVal
+                }
+              }
+              row as Any
+            }
+          }
+        } catch (err: Throwable) {
+          box["error"] = "sqlite query failed: " + (err.message ?: err.toString())
+          Unit as Any
+        }
       }
 
 bind sqlite-close-host
@@ -802,7 +1160,10 @@ bind sqlite-close-host
   case browser
     role typescript
       (() => {
-        throw new Error("SQLite database access is not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.__termSqliteError = "browser-sqlite-requires-opfs-worker";
+        }
       })()
   case cloudflare
     role typescript
@@ -819,14 +1180,24 @@ bind sqlite-close-host
   case swift
     role swift
       ({ () -> Void in
-        _ = {dock}
-        fatalError("SQLite native driver is not yet implemented on Swift")
+        guard let box = ({dock}) as? NSMutableDictionary else { return }
+        #if canImport(SQLite3)
+        if let db = box["db"] as? OpaquePointer {
+          sqlite3_close(db)
+          box.removeObject(forKey: "db")
+        }
+        #endif
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        throw UnsupportedOperationException("SQLite native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run
+        val conn = box["conn"] as? java.sql.Connection
+        if (conn != null) {
+          try { conn.close() } catch (_: Throwable) {}
+          box["conn"] = null
+        }
       }
 
 # Raise any host driver error recorded on the SQLite handle as a

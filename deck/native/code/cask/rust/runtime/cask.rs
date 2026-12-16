@@ -955,7 +955,7 @@ mod cask {
         #[derive(Clone)]
         pub struct CaskWindow;
 
-        const ELSEWHERE: &str = "the Rust cask runs on Linux and Windows; on this platform use `term make --target macos`";
+        const ELSEWHERE: &str = "the Rust cask runs on Linux and Windows; on this platform use `term build --target macos`";
 
         pub fn open_window(_title: String, _width: i64, _height: i64) -> CaskWindow {
             unimplemented!("{}", ELSEWHERE)

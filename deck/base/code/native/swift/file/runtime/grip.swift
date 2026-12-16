@@ -6,6 +6,20 @@
 import Foundation
 
 enum grip {
+  struct TermFault: Error, LocalizedError, CustomStringConvertible {
+    let operation: String
+    let path: String
+    let reason: String
+
+    var description: String {
+      "\(operation): \(path) (\(reason))"
+    }
+
+    var errorDescription: String? {
+      description
+    }
+  }
+
   // a class, not a struct, because the emitted record is a value and two copies of it must be two views of ONE
   // open file rather than two cursors
   final class Grip {
@@ -20,11 +34,17 @@ enum grip {
     _ create: Bool,
     _ append: Bool,
     _ clear: Bool
-  ) -> Grip {
+  ) throws -> Grip {
     let manager = FileManager.default
 
     if create && !manager.fileExists(atPath: path) {
-      manager.createFile(atPath: path, contents: nil)
+      if !manager.createFile(atPath: path, contents: nil) {
+        throw TermFault(
+          operation: "synchronous file create",
+          path: path,
+          reason: "could not create file at path"
+        )
+      }
     }
 
     let handle: FileHandle?
@@ -38,15 +58,22 @@ enum grip {
     }
 
     guard let handle else {
-      fatalError("synchronous file open: \(path)")
+      let reason = manager.fileExists(atPath: path)
+        ? "permission denied or cannot open file"
+        : "no such file or directory"
+      throw TermFault(
+        operation: "synchronous file open",
+        path: path,
+        reason: reason
+      )
     }
 
     if clear && !append {
-      try? handle.truncate(atOffset: 0)
+      try handle.truncate(atOffset: 0)
     }
 
     if append {
-      _ = try? handle.seekToEnd()
+      _ = try handle.seekToEnd()
     }
 
     return Grip(handle: handle)

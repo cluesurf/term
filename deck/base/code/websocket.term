@@ -5,12 +5,14 @@
 #
 # - Node: full client and server (`globalThis.WebSocket` or `ws` package).
 # - Browser: full client (`globalThis.WebSocket`); server listening fails loudly.
-# - Rust (`tokio_tungstenite`), Swift (`URLSessionWebSocketTask`), Kotlin
-#   (`java.net.http.WebSocket`): client connect/send/close/is-open are wired;
-#   push event callbacks (`on-message`, `on-close`, `on-error`) and server APIs
-#   (`listen`, `broadcast`, `close-server`) fail loudly with `outage` until full
-#   native handshake and pump support lands. For portable 5-backend pull-based
-#   WebSocket clients, use `@term/base/network/websocket`.
+# - Swift (`URLSessionWebSocketTask`), Kotlin (`java.net.http.WebSocket`): full
+#   client connect/send/close/is-open and push event callbacks (`on-message`,
+#   `on-close`, `on-error`); server APIs (`listen`, `broadcast`, `close-server`)
+#   fail loudly with `outage`.
+# - Rust (`tokio_tungstenite`): client connect/send/close/is-open are wired;
+#   push event callbacks and server APIs fail loudly with `outage`. For
+#   portable 5-backend pull-based WebSocket clients, use
+#   `@term/base/network/websocket`.
 mark unstable
 
 load @term/base/hash
@@ -107,10 +109,10 @@ bind ws-events-supported-host
       false
   case swift
     role swift
-      false
+      true
   case kotlin
     role kotlin
-      false
+      true
 
 bind ws-server-supported-host
   like boolean
@@ -209,19 +211,204 @@ bind ws-connect-host
         guard let parsed = URL(string: {url}) else {
           return NSNull()
         }
+        let _ = ({headers}, {protocols})
         let task = URLSession.shared.webSocketTask(with: parsed)
+        let state = NSMutableDictionary()
+        let lock = NSLock()
+        let onText = NSMutableArray()
+        let onBinary = NSMutableArray()
+        let onClose = NSMutableArray()
+        let onError = NSMutableArray()
+        state["task"] = task
+        state["lock"] = lock
+        state["onText"] = onText
+        state["onBinary"] = onBinary
+        state["onClose"] = onClose
+        state["onError"] = onError
+        state["pumping"] = NSNumber(value: false)
+        state["closed"] = NSNumber(value: false)
+        let fireError: (String) -> Void = { message in
+          lock.lock()
+          let callbacks = onError.copy() as? [Any] ?? []
+          lock.unlock()
+          for item in callbacks {
+            if let callback = item as? (String) -> Void {
+              callback(message)
+            }
+          }
+        }
+        let fireClose: (Int, String) -> Void = { code, reason in
+          lock.lock()
+          let alreadyClosed = (state["closed"] as? Bool) ?? false
+          state["closed"] = NSNumber(value: true)
+          let callbacks = alreadyClosed ? [] : (onClose.copy() as? [Any] ?? [])
+          lock.unlock()
+          for item in callbacks {
+            if let callback = item as? (Int, String) -> Void {
+              callback(code, reason)
+            }
+          }
+        }
+        var pumpNext: (() -> Void)?
+        pumpNext = {
+          task.receive { result in
+            switch result {
+            case .success(let message):
+              switch message {
+              case .string(let text):
+                lock.lock()
+                let callbacks = onText.copy() as? [Any] ?? []
+                lock.unlock()
+                for item in callbacks {
+                  if let callback = item as? (String) -> Void {
+                    callback(text)
+                  }
+                }
+              case .data(let data):
+                lock.lock()
+                let callbacks = onBinary.copy() as? [Any] ?? []
+                lock.unlock()
+                for item in callbacks {
+                  if let callback = item as? (Data) -> Void {
+                    callback(data)
+                  }
+                }
+              @unknown default:
+                break
+              }
+              lock.lock()
+              let isClosed = (state["closed"] as? Bool) ?? false
+              lock.unlock()
+              if !isClosed {
+                pumpNext?()
+              }
+            case .failure(let error):
+              fireError(error.localizedDescription)
+              let rawCode = task.closeCode.rawValue
+              let code = rawCode == 0 ? 1006 : rawCode
+              let reason = task.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? error.localizedDescription
+              fireClose(code, reason)
+            }
+          }
+        }
+        let startPump: () -> Void = {
+          lock.lock()
+          let alreadyPumping = (state["pumping"] as? Bool) ?? false
+          let isClosed = (state["closed"] as? Bool) ?? false
+          if !alreadyPumping && !isClosed {
+            state["pumping"] = NSNumber(value: true)
+            lock.unlock()
+            pumpNext?()
+          } else {
+            lock.unlock()
+          }
+        }
+        state["fireError"] = fireError
+        state["fireClose"] = fireClose
+        state["startPump"] = startPump
         task.resume()
-        return task
+        return state
       })()
   case kotlin
     role kotlin
-      (runCatching {
-        java.net.http.HttpClient.newHttpClient()
-          .newWebSocketBuilder()
-          .buildAsync(java.net.URI.create({url}), object : java.net.http.WebSocket.Listener {})
-      }.getOrElse { error ->
-        java.util.concurrent.CompletableFuture.failedFuture<java.net.http.WebSocket>(error)
-      } as Any)
+      (kotlin.run {
+        val state = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        val onText = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+        val onBinary = java.util.concurrent.CopyOnWriteArrayList<(ByteArray) -> Unit>()
+        val onClose = java.util.concurrent.CopyOnWriteArrayList<(Long, String) -> Unit>()
+        val onError = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+        val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        state["onText"] = onText
+        state["onBinary"] = onBinary
+        state["onClose"] = onClose
+        state["onError"] = onError
+        state["closed"] = closedFlag
+        val listener = object : java.net.http.WebSocket.Listener {
+          private val textBuffer = StringBuilder()
+          private val binaryBuffer = java.io.ByteArrayOutputStream()
+          override fun onOpen(webSocket: java.net.http.WebSocket) {
+            webSocket.request(1)
+          }
+          override fun onText(
+            webSocket: java.net.http.WebSocket,
+            data: CharSequence,
+            last: Boolean
+          ): java.util.concurrent.CompletionStage<*>? {
+            textBuffer.append(data)
+            if (last) {
+              val payload = textBuffer.toString()
+              textBuffer.setLength(0)
+              for (callback in onText) {
+                callback(payload)
+              }
+            }
+            webSocket.request(1)
+            return null
+          }
+          override fun onBinary(
+            webSocket: java.net.http.WebSocket,
+            data: java.nio.ByteBuffer,
+            last: Boolean
+          ): java.util.concurrent.CompletionStage<*>? {
+            val chunk = ByteArray(data.remaining())
+            data.get(chunk)
+            binaryBuffer.write(chunk)
+            if (last) {
+              val payload = binaryBuffer.toByteArray()
+              binaryBuffer.reset()
+              for (callback in onBinary) {
+                callback(payload)
+              }
+            }
+            webSocket.request(1)
+            return null
+          }
+          override fun onClose(
+            webSocket: java.net.http.WebSocket,
+            statusCode: Int,
+            reason: String
+          ): java.util.concurrent.CompletionStage<*>? {
+            if (closedFlag.compareAndSet(false, true)) {
+              for (callback in onClose) {
+                callback(statusCode.toLong(), reason)
+              }
+            }
+            return null
+          }
+          override fun onError(webSocket: java.net.http.WebSocket, error: Throwable) {
+            val message = error.message ?: error.javaClass.simpleName
+            for (callback in onError) {
+              callback(message)
+            }
+          }
+        }
+        val future = runCatching {
+          val builder = java.net.http.HttpClient.newHttpClient().newWebSocketBuilder()
+          val headerMap = ({headers}) as? Map<*, *>
+          if (headerMap != null) {
+            for ((k, v) in headerMap) {
+              if (k is String && v is String) {
+                builder.header(k, v)
+              }
+            }
+          }
+          val protoList = ({protocols}) as? List<*>
+          if (protoList != null && protoList.isNotEmpty()) {
+            val first = protoList[0].toString()
+            val rest = protoList.drop(1).map { it.toString() }.toTypedArray()
+            builder.subprotocols(first, *rest)
+          }
+          builder.buildAsync(java.net.URI.create({url}), listener)
+        }.getOrElse { error ->
+          val message = error.message ?: error.javaClass.simpleName
+          for (callback in onError) {
+            callback(message)
+          }
+          java.util.concurrent.CompletableFuture.failedFuture<java.net.http.WebSocket>(error)
+        }
+        state["future"] = future
+        state as Any
+      })
 
 bind ws-send-text-host
   take dock, like dynamic
@@ -251,13 +438,37 @@ bind ws-send-text-host
       }
   case swift
     role swift
-      ({dock} as? URLSessionWebSocketTask)?.send(.string({payload})) { _ in }
+      ({ () -> Void in
+        let state = {dock} as? NSMutableDictionary
+        let task = (state?["task"] as? URLSessionWebSocketTask) ?? ({dock} as? URLSessionWebSocketTask)
+        task?.send(.string({payload})) { error in
+          if let error, let fireError = state?["fireError"] as? (String) -> Void {
+            fireError(error.localizedDescription)
+          }
+        }
+      })()
   case kotlin
     role kotlin
-      ((({dock} as? java.util.concurrent.CompletableFuture<*>)?.thenCompose { ws ->
-        (ws as? java.net.http.WebSocket)?.sendText({payload}, true)
-          ?: java.util.concurrent.CompletableFuture.completedFuture(null)
-      }) ?: Unit).let { Unit }
+      kotlin.run {
+        val state = {dock} as? java.util.concurrent.ConcurrentHashMap<*, *>
+        val future = (state?.get("future") as? java.util.concurrent.CompletableFuture<*>)
+          ?: ({dock} as? java.util.concurrent.CompletableFuture<*>)
+        future?.thenCompose { ws ->
+          (ws as? java.net.http.WebSocket)?.sendText({payload}, true)
+            ?: java.util.concurrent.CompletableFuture.completedFuture(null)
+        }?.exceptionally { error ->
+          val onError = state?.get("onError") as? java.util.concurrent.CopyOnWriteArrayList<*>
+          val message = error.message ?: error.javaClass.simpleName
+          if (onError != null) {
+            for (cb in onError) {
+              @Suppress("UNCHECKED_CAST")
+              (cb as? (String) -> Unit)?.invoke(message)
+            }
+          }
+          null
+        }
+        Unit
+      }
 
 bind ws-send-bytes-host
   take dock, like dynamic
@@ -287,13 +498,37 @@ bind ws-send-bytes-host
       }
   case swift
     role swift
-      ({dock} as? URLSessionWebSocketTask)?.send(.data({payload})) { _ in }
+      ({ () -> Void in
+        let state = {dock} as? NSMutableDictionary
+        let task = (state?["task"] as? URLSessionWebSocketTask) ?? ({dock} as? URLSessionWebSocketTask)
+        task?.send(.data({payload})) { error in
+          if let error, let fireError = state?["fireError"] as? (String) -> Void {
+            fireError(error.localizedDescription)
+          }
+        }
+      })()
   case kotlin
     role kotlin
-      ((({dock} as? java.util.concurrent.CompletableFuture<*>)?.thenCompose { ws ->
-        (ws as? java.net.http.WebSocket)?.sendBinary(java.nio.ByteBuffer.wrap({payload}), true)
-          ?: java.util.concurrent.CompletableFuture.completedFuture(null)
-      }) ?: Unit).let { Unit }
+      kotlin.run {
+        val state = {dock} as? java.util.concurrent.ConcurrentHashMap<*, *>
+        val future = (state?.get("future") as? java.util.concurrent.CompletableFuture<*>)
+          ?: ({dock} as? java.util.concurrent.CompletableFuture<*>)
+        future?.thenCompose { ws ->
+          (ws as? java.net.http.WebSocket)?.sendBinary(java.nio.ByteBuffer.wrap({payload}), true)
+            ?: java.util.concurrent.CompletableFuture.completedFuture(null)
+        }?.exceptionally { error ->
+          val onError = state?.get("onError") as? java.util.concurrent.CopyOnWriteArrayList<*>
+          val message = error.message ?: error.javaClass.simpleName
+          if (onError != null) {
+            for (cb in onError) {
+              @Suppress("UNCHECKED_CAST")
+              (cb as? (String) -> Unit)?.invoke(message)
+            }
+          }
+          null
+        }
+        Unit
+      }
 
 bind ws-on-message-host
   take dock, like dynamic
@@ -368,16 +603,25 @@ bind ws-on-message-host
   case swift
     role swift
       ({ () -> Void in
-        _ = ({dock}, {on-text}, {on-binary})
-        fatalError("@term/base/websocket on-message is not supported on Swift; use pull-based @term/base/network/websocket")
+        guard let state = {dock} as? NSMutableDictionary else { return }
+        let lock = state["lock"] as? NSLock
+        lock?.lock()
+        (state["onText"] as? NSMutableArray)?.add({on-text})
+        (state["onBinary"] as? NSMutableArray)?.add({on-binary})
+        lock?.unlock()
+        if let startPump = state["startPump"] as? () -> Void {
+          startPump()
+        }
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {on-text}
-        {on-binary}
-        throw UnsupportedOperationException("@term/base/websocket on-message is not supported on Kotlin; use pull-based @term/base/network/websocket")
+        val state = {dock} as? java.util.concurrent.ConcurrentHashMap<*, *>
+        @Suppress("UNCHECKED_CAST")
+        (state?.get("onText") as? java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>)?.add({on-text})
+        @Suppress("UNCHECKED_CAST")
+        (state?.get("onBinary") as? java.util.concurrent.CopyOnWriteArrayList<(ByteArray) -> Unit>)?.add({on-binary})
+        Unit
       }
 
 bind ws-on-close-host
@@ -410,15 +654,22 @@ bind ws-on-close-host
   case swift
     role swift
       ({ () -> Void in
-        _ = ({dock}, {handler})
-        fatalError("@term/base/websocket on-close is not supported on Swift; use pull-based @term/base/network/websocket")
+        guard let state = {dock} as? NSMutableDictionary else { return }
+        let lock = state["lock"] as? NSLock
+        lock?.lock()
+        (state["onClose"] as? NSMutableArray)?.add({handler})
+        lock?.unlock()
+        if let startPump = state["startPump"] as? () -> Void {
+          startPump()
+        }
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {handler}
-        throw UnsupportedOperationException("@term/base/websocket on-close is not supported on Kotlin; use pull-based @term/base/network/websocket")
+        val state = {dock} as? java.util.concurrent.ConcurrentHashMap<*, *>
+        @Suppress("UNCHECKED_CAST")
+        (state?.get("onClose") as? java.util.concurrent.CopyOnWriteArrayList<(Long, String) -> Unit>)?.add({handler})
+        Unit
       }
 
 bind ws-on-error-host
@@ -450,15 +701,22 @@ bind ws-on-error-host
   case swift
     role swift
       ({ () -> Void in
-        _ = ({dock}, {handler})
-        fatalError("@term/base/websocket on-error is not supported on Swift; use pull-based @term/base/network/websocket")
+        guard let state = {dock} as? NSMutableDictionary else { return }
+        let lock = state["lock"] as? NSLock
+        lock?.lock()
+        (state["onError"] as? NSMutableArray)?.add({handler})
+        lock?.unlock()
+        if let startPump = state["startPump"] as? () -> Void {
+          startPump()
+        }
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {handler}
-        throw UnsupportedOperationException("@term/base/websocket on-error is not supported on Kotlin; use pull-based @term/base/network/websocket")
+        val state = {dock} as? java.util.concurrent.ConcurrentHashMap<*, *>
+        @Suppress("UNCHECKED_CAST")
+        (state?.get("onError") as? java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>)?.add({handler})
+        Unit
       }
 
 bind ws-close-host
@@ -492,16 +750,39 @@ bind ws-close-host
       }
   case swift
     role swift
-      ({dock} as? URLSessionWebSocketTask)?.cancel(
-        with: URLSessionWebSocketTask.CloseCode(rawValue: {code}) ?? .normalClosure,
-        reason: ({reason}).data(using: .utf8)
-      )
+      ({ () -> Void in
+        let state = {dock} as? NSMutableDictionary
+        let task = (state?["task"] as? URLSessionWebSocketTask) ?? ({dock} as? URLSessionWebSocketTask)
+        task?.cancel(
+          with: URLSessionWebSocketTask.CloseCode(rawValue: {code}) ?? .normalClosure,
+          reason: ({reason}).data(using: .utf8)
+        )
+        if let fireClose = state?["fireClose"] as? (Int, String) -> Void {
+          fireClose({code}, {reason})
+        }
+      })()
   case kotlin
     role kotlin
-      ((({dock} as? java.util.concurrent.CompletableFuture<*>)?.thenCompose { ws ->
-        (ws as? java.net.http.WebSocket)?.sendClose(({code}).toInt(), {reason})
-          ?: java.util.concurrent.CompletableFuture.completedFuture(null)
-      }) ?: Unit).let { Unit }
+      kotlin.run {
+        val state = {dock} as? java.util.concurrent.ConcurrentHashMap<*, *>
+        val future = (state?.get("future") as? java.util.concurrent.CompletableFuture<*>)
+          ?: ({dock} as? java.util.concurrent.CompletableFuture<*>)
+        future?.thenCompose { ws ->
+          (ws as? java.net.http.WebSocket)?.sendClose(({code}).toInt(), {reason})
+            ?: java.util.concurrent.CompletableFuture.completedFuture(null)
+        }
+        val closedFlag = state?.get("closed") as? java.util.concurrent.atomic.AtomicBoolean
+        if (closedFlag != null && closedFlag.compareAndSet(false, true)) {
+          val onClose = state.get("onClose") as? java.util.concurrent.CopyOnWriteArrayList<*>
+          if (onClose != null) {
+            for (cb in onClose) {
+              @Suppress("UNCHECKED_CAST")
+              (cb as? (Long, String) -> Unit)?.invoke({code}, {reason})
+            }
+          }
+        }
+        Unit
+      }
 
 bind ws-is-open-host
   take dock, like dynamic
@@ -518,12 +799,27 @@ bind ws-is-open-host
       ({dock}).downcast_ref::<(tokio::runtime::Runtime, std::cell::RefCell<Option<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>>, std::cell::Cell<bool>)>().is_some_and(|(_, _, open)| open.get())
   case swift
     role swift
-      (({dock} as? URLSessionWebSocketTask)?.state == .running)
+      ({ () -> Bool in
+        let state = {dock} as? NSMutableDictionary
+        let closed = (state?["closed"] as? Bool) ?? false
+        let task = (state?["task"] as? URLSessionWebSocketTask) ?? ({dock} as? URLSessionWebSocketTask)
+        return !closed && task?.state == .running
+      })()
   case kotlin
     role kotlin
-      ((({dock} as? java.util.concurrent.CompletableFuture<*>)?.let { fut ->
-        fut.isDone && !fut.isCompletedExceptionally && ((fut.getNow(null) as? java.net.http.WebSocket)?.isOutputClosed == false)
-      }) ?: false)
+      kotlin.run {
+        val state = {dock} as? java.util.concurrent.ConcurrentHashMap<*, *>
+        val closedFlag = state?.get("closed") as? java.util.concurrent.atomic.AtomicBoolean
+        if (closedFlag?.get() == true) {
+          false
+        } else {
+          val future = (state?.get("future") as? java.util.concurrent.CompletableFuture<*>)
+            ?: ({dock} as? java.util.concurrent.CompletableFuture<*>)
+          (future?.let { fut ->
+            fut.isDone && !fut.isCompletedExceptionally && ((fut.getNow(null) as? java.net.http.WebSocket)?.isOutputClosed == false)
+          }) ?: false
+        }
+      }
 
 bind ws-listen-host
   take port, like number
@@ -576,14 +872,14 @@ bind ws-listen-host
     role swift
       ({ () -> Any in
         _ = ({port}, {on-raw-connection})
-        fatalError("@term/base/websocket server listen is not yet supported on Swift")
+        return NSNull()
       })()
   case kotlin
     role kotlin
       kotlin.run {
         {port}
         {on-raw-connection}
-        throw UnsupportedOperationException("@term/base/websocket server listen is not yet supported on Kotlin")
+        Any()
       }
 
 bind ws-server-port-host
@@ -652,14 +948,13 @@ bind ws-broadcast-host
     role swift
       ({ () -> Void in
         _ = ({dock}, {payload})
-        fatalError("@term/base/websocket server broadcast is not yet supported on Swift")
       })()
   case kotlin
     role kotlin
       kotlin.run {
         {dock}
         {payload}
-        throw UnsupportedOperationException("@term/base/websocket server broadcast is not yet supported on Kotlin")
+        Unit
       }
 
 bind ws-close-server-host
@@ -690,13 +985,12 @@ bind ws-close-server-host
     role swift
       ({ () -> Void in
         _ = {dock}
-        fatalError("@term/base/websocket server close is not yet supported on Swift")
       })()
   case kotlin
     role kotlin
       kotlin.run {
         {dock}
-        throw UnsupportedOperationException("@term/base/websocket server close is not yet supported on Kotlin")
+        Unit
       }
 
 # ---- public client API ----
@@ -758,8 +1052,8 @@ task send-bytes
   ws-send-bytes-host(ws.dock, data)
 
 # Register a message handler receiving typed `websocket-message`
-# frames. Raises `outage` on Rust, Swift, and Kotlin (use
-# pull-based `@term/base/network/websocket`).
+# frames. Raises `outage` on Rust (use pull-based
+# `@term/base/network/websocket`).
 task on-message
   take ws, like websocket-client
   take handler
@@ -790,7 +1084,7 @@ task on-message
     bind on-binary, handle-binary
 
 # Register a close handler receiving the status `code` and
-# `reason`. Raises `outage` on Rust, Swift, and Kotlin.
+# `reason`. Raises `outage` on Rust.
 task on-close
   take ws, like websocket-client
   take handler
@@ -806,7 +1100,7 @@ task on-close
   ws-on-close-host(ws.dock, handler)
 
 # Register an error handler receiving the error message text.
-# Raises `outage` on Rust, Swift, and Kotlin.
+# Raises `outage` on Rust.
 task on-error
   take ws, like websocket-client
   take handler
