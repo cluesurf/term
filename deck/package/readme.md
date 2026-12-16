@@ -67,7 +67,7 @@ deck @cluesurf/base
   line ./line
   test ./test
 
-  mind <Lance Pollard>, site <lp@elk.fm>
+  mind <Lance Pollard>, site <lancejpollard@gmail.com>
 ```
 
 ### Fetching
