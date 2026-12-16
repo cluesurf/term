@@ -1,0 +1,609 @@
+# Formalizability lint rules:
+#
+# - L068 (`no-algorithmic-bind`): `bind` declarations must hold
+#   single-expression scalar intrinsics or thin host bridge
+#   calls, never multi-line or looping host algorithms.
+# - L069 (`no-manual-parser`): hand-rolled character/rune-cursor
+#   parser loops outside `deck/grammar/` (exempting
+#   `deck/compiler/code/parser/` until migrated to
+#   `deck/grammar/code/term/`) should be declared as a
+#   `mine`/`mint` mill under `deck/grammar/`.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/text
+  find contains
+  find starts-with
+  find split
+  find trim
+
+load @term/base/text/unicode
+  find to-runes
+
+load ../../parser/diagnostic
+  find span
+
+load ../../compile/node
+  find statement
+  find expression
+  find binary-op
+  find assign-op
+
+load ../../compile/node/walk
+  find statements-in
+  find expressions-in
+
+form formalize-finding
+  link message, like text
+  link span, like span
+
+# ---- L068: no-algorithmic-bind ----
+form bind-scan-state, mark shared
+  link in-block-comment, like boolean
+  link code-lines, like number
+  link has-loop, like boolean
+
+task is-exempt-bind-file, mark private
+  take file, like text
+  like boolean
+
+  back
+    or
+      contains(file, '/base/code/native/')
+      starts-with(file, 'base/code/native/')
+      contains(file, '\\base\\code\\native\\')
+      starts-with(file, 'base\\code\\native\\')
+
+task is-host-identifier-rune, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+      and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+      and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+      is-equal(code-point, 95)
+      is-equal(code-point, 36)
+      is-equal(code-point, 45)
+      is-equal(code-point, 46)
+
+task is-loop-separator-rune, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    or
+      is-equal(code-point, 32)
+      is-equal(code-point, 9)
+      is-equal(code-point, 40)
+
+task advance-quoted-literal, mark private
+  take runes, like list, like number
+  take start-index, like number
+  take delimiter, like number
+  like number
+
+  flex index, add(start-index, 1)
+  flex escaped, false
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      firm code-point, get(runes, index)
+
+      fork test, escaped
+        hold
+          save escaped, false
+          save index, add(index, 1)
+
+          turn next
+
+      fork test, is-equal(code-point, 92)
+        hold
+          save escaped, true
+          save index, add(index, 1)
+
+          turn next
+
+      fork test, is-equal(code-point, delimiter)
+        hold back add(index, 1)
+
+      save index, add(index, 1)
+
+  back runes.length
+
+task has-host-loop-keyword, mark private
+  take runes, like list, like number
+  like boolean
+
+  flex index, 0
+  firm total, runes.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm boundary-ok
+        or
+          is-equal(index, 0)
+          not(is-host-identifier-rune(get(runes, subtract(index, 1))))
+
+      fork test, boundary-ok
+        hold
+          # `for `, `for(`, `for (`
+          fork test
+            and
+              is-below(add(index, 3), total)
+              is-equal(get(runes, index), 102)
+              is-equal(get(runes, add(index, 1)), 111)
+              is-equal(get(runes, add(index, 2)), 114)
+              is-loop-separator-rune(get(runes, add(index, 3)))
+            hold back true
+
+          # `while `, `while(`, `while (`
+          fork test
+            and
+              is-below(add(index, 5), total)
+              is-equal(get(runes, index), 119)
+              is-equal(get(runes, add(index, 1)), 104)
+              is-equal(get(runes, add(index, 2)), 105)
+              is-equal(get(runes, add(index, 3)), 108)
+              is-equal(get(runes, add(index, 4)), 101)
+              is-loop-separator-rune(get(runes, add(index, 5)))
+            hold back true
+
+          # `loop {`, `loop{`
+          fork test
+            and
+              is-below(add(index, 4), total)
+              is-equal(get(runes, index), 108)
+              is-equal(get(runes, add(index, 1)), 111)
+              is-equal(get(runes, add(index, 2)), 111)
+              is-equal(get(runes, add(index, 3)), 112)
+            hold
+              flex cursor, add(index, 4)
+
+              walk test
+                hook test
+                  and
+                    is-below(cursor, total)
+                    or
+                      is-equal(get(runes, cursor), 32)
+                      is-equal(get(runes, cursor), 9)
+                hook hold
+                  save cursor, add(cursor, 1)
+
+              fork test
+                and
+                  is-below(cursor, total)
+                  is-equal(get(runes, cursor), 123)
+                hold back true
+
+      save index, add(index, 1)
+
+  back false
+
+task inspect-bind-host-line, mark private
+  take raw-line, like text
+  take target-environment, like text
+  take state, like bind-scan-state
+  like void
+
+  firm trimmed, trim(raw-line)
+
+  fork test, is-equal(trimmed, '')
+    hold back
+  fork test
+    and
+      not(state.in-block-comment)
+      or
+        starts-with(trimmed, '//')
+        starts-with(trimmed, '#')
+        starts-with(trimmed, '--')
+    hold back
+
+  firm runes, to-runes(trimmed)
+  firm total, runes.length
+
+  flex code-runes, like list, like number
+    make list
+  flex line-has-code, false
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code-point, get(runes, index)
+
+      fork test, state.in-block-comment
+        hold
+          fork test
+            and
+              is-equal(code-point, 42)
+              is-below(add(index, 1), total)
+              is-equal(get(runes, add(index, 1)), 47)
+            hold
+              save state.in-block-comment, false
+              save index, add(index, 2)
+
+              code-runes.push(32)
+              turn next
+
+          save index, add(index, 1)
+          turn next
+
+      # `//` single-line comment
+      fork test
+        and
+          is-equal(code-point, 47)
+          is-below(add(index, 1), total)
+          is-equal(get(runes, add(index, 1)), 47)
+        hold
+          save index, total
+          turn next
+
+      # `/*` block comment start
+      fork test
+        and
+          is-equal(code-point, 47)
+          is-below(add(index, 1), total)
+          is-equal(get(runes, add(index, 1)), 42)
+        hold
+          save state.in-block-comment, true
+          save index, add(index, 2)
+
+          code-runes.push(32)
+          turn next
+
+      # Double-quoted or backtick string literal
+      fork test
+        or
+          is-equal(code-point, 34)
+          is-equal(code-point, 96)
+        hold
+          save line-has-code, true
+          save index, advance-quoted-literal(runes, index, code-point)
+
+          code-runes.push(32)
+          turn next
+
+      # Single-quoted string literal (skip on Rust so lifetimes
+      # stay intact)
+      fork test
+        and
+          is-equal(code-point, 39)
+          is-unequal(target-environment, 'rust')
+        hold
+          save line-has-code, true
+          save index, advance-quoted-literal(runes, index, 39)
+
+          code-runes.push(32)
+          turn next
+
+      fork test
+        and
+          is-unequal(code-point, 32)
+          is-unequal(code-point, 9)
+          is-unequal(code-point, 13)
+        hold
+          save line-has-code, true
+
+      code-runes.push(code-point)
+
+      save index, add(index, 1)
+
+  fork test, line-has-code
+    hold
+      save state.code-lines, add(state.code-lines, 1)
+
+      fork test
+        and
+          not(state.has-loop)
+          has-host-loop-keyword(code-runes)
+        hold
+          save state.has-loop, true
+
+task check-algorithmic-bind
+  take node, like statement
+  take file, like text
+  like list, like formalize-finding
+
+  flex out, like list, like formalize-finding
+    make list
+
+  fork test, is-exempt-bind-file(file)
+    hold back out
+
+  sift node
+    case
+      bind
+      link name
+      link targets
+      link span, name bind-span
+
+      walk targets
+        take target
+        firm state
+          make bind-scan-state
+            bind in-block-comment, false
+            bind code-lines, 0
+            bind has-loop, false
+
+        walk split(target.expression, '\n')
+          take raw-line
+          inspect-bind-host-line(raw-line, target.env, state)
+
+        firm too-long, is-above(state.code-lines, 4)
+
+        fork test, or(too-long, state.has-loop)
+          hold
+            firm message
+              'bind "{name}" embeds a multi-line or looping host body ({state.code-lines} lines) in {target.env}; algorithms belong in pure Term for full verification and formalizability. Keep bind to a single expression (scalar intrinsic or 1-line @term/platform call) and write the algorithm in pure Term'
+
+            out.push
+              make formalize-finding
+                bind message, message
+                bind span, bind-span
+
+    miss back out
+
+  back out
+
+# ---- L069: no-manual-parser ----
+task is-exempt-parser-file, mark private
+  take file, like text
+  like boolean
+
+  back
+    or
+      contains(file, '/deck/grammar/')
+      starts-with(file, 'deck/grammar/')
+      contains(file, '/grammar/code/')
+      starts-with(file, 'grammar/code/')
+      contains(file, '/compiler/code/parser/')
+      starts-with(file, 'compiler/code/parser/')
+      contains(file, '\\deck\\grammar\\')
+      starts-with(file, 'deck\\grammar\\')
+      contains(file, '\\grammar\\code\\')
+      starts-with(file, 'grammar\\code\\')
+      contains(file, '\\compiler\\code\\parser\\')
+      starts-with(file, 'compiler\\code\\parser\\')
+
+task is-parser-task-name, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'parse')
+      starts-with(name, 'parse-')
+      is-equal(name, 'lex')
+      starts-with(name, 'lex-')
+      is-equal(name, 'scan')
+      starts-with(name, 'scan-')
+      is-equal(name, 'tokenize')
+      starts-with(name, 'tokenize-')
+
+task call-target-name, mark private
+  take callee, like expression
+  like text
+
+  sift callee
+    case variable
+      link name
+      back name
+    case member
+      link name
+      back name
+    miss back ''
+
+task is-character-scan-call-name, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'rune-at')
+      is-equal(name, 'rune-code-at')
+      is-equal(name, 'char-at')
+      is-equal(name, 'char-code-at')
+      is-equal(name, 'slice')
+      is-equal(name, 'substring')
+      is-equal(name, 'byte-at')
+      is-equal(name, 'code-at')
+
+task expression-has-character-scan, mark private
+  take expr, like expression
+  take uses-rune-list, like boolean
+  like boolean
+
+  sift expr
+    case call
+      link callee
+      firm called, call-target-name(callee)
+
+      fork test, is-character-scan-call-name(called)
+        hold back true
+      fork test, and(uses-rune-list, is-equal(called, 'get'))
+        hold back true
+
+      back false
+
+    case member
+      link index
+
+      fork test, uses-rune-list
+        hold
+          sift index
+            case some
+              back true
+            case none
+              back false
+
+      back false
+
+    miss back false
+
+task is-cursor-advance-assignment, mark private
+  take op, like assign-op
+  take value, like expression
+  like boolean
+
+  sift op
+    case add
+      back true
+
+    miss
+      sift value
+        case binary
+          link op, name binary-operator
+
+          sift binary-operator
+            case plus
+              back true
+            miss back false
+
+        case call
+          link callee
+          back is-equal(call-target-name(callee), 'add')
+        miss back false
+
+task loop-body-is-manual-cursor-parser, mark private
+  take loop-body, like list, like statement
+  take uses-rune-list, like boolean
+  take condition-scans, like boolean
+  like boolean
+
+  flex has-scan, condition-scans
+  flex has-advance, false
+
+  fork test, not(has-scan)
+    hold
+      walk expressions-in(loop-body)
+        take expr
+
+        fork test, expression-has-character-scan(expr, uses-rune-list)
+          hold
+            save has-scan, true
+
+  fork test, not(has-scan)
+    hold back false
+
+  walk statements-in(loop-body)
+    take inner
+
+    sift inner
+      case assign
+        link op
+        link value
+
+        fork test, is-cursor-advance-assignment(op, value)
+          hold
+            save has-advance, true
+
+      miss turn next
+
+  back has-advance
+
+task block-uses-to-runes, mark private
+  take body, like list, like statement
+  like boolean
+
+  walk expressions-in(body)
+    take expr
+
+    sift expr
+      case call
+        link callee
+
+        fork test, is-equal(call-target-name(callee), 'to-runes')
+          hold back true
+      miss turn next
+
+  back false
+
+task check-manual-parser
+  take node, like statement
+  take file, like text
+  like list, like formalize-finding
+
+  flex out, like list, like formalize-finding
+    make list
+
+  fork test, is-exempt-parser-file(file)
+    hold back out
+
+  sift node
+    case function
+      link name
+      link body
+      link span, name function-span
+
+      fork test, not(is-parser-task-name(name))
+        hold back out
+
+      firm uses-rune-list, block-uses-to-runes(body)
+      flex flagged, false
+
+      walk statements-in(body)
+        take inner
+
+        fork test, flagged
+          hold turn next
+
+        sift inner
+          case while
+            link cond
+            link body, name loop-body
+            flex condition-scans, false
+
+            # Check whether the loop guard itself inspects a
+            # rune or slice
+            firm guard-stmt
+              make expression
+                bind expr, cond
+                bind span, function-span
+            flex guard-list, like list, like statement
+              make list
+
+            guard-list.push(guard-stmt)
+
+            walk expressions-in(guard-list)
+              take guard-expr
+
+              fork test, expression-has-character-scan(guard-expr, uses-rune-list)
+                hold
+                  save condition-scans, true
+
+            fork test
+              loop-body-is-manual-cursor-parser loop-body
+                uses-rune-list
+                condition-scans
+              hold
+                save flagged, true
+
+          case for-each
+            link body, name loop-body
+
+            fork test
+              loop-body-is-manual-cursor-parser(loop-body, uses-rune-list, false)
+              hold
+                save flagged, true
+
+          miss turn next
+
+      fork test, flagged
+        hold
+          firm message
+            'task "{name}" implements a hand-rolled character/rune-cursor parser loop; declare a mill/mine/mint grammar under deck/grammar/ instead of writing a manual parser'
+
+          out.push
+            make formalize-finding
+              bind message, message
+              bind span, function-span
+
+    miss back out
+
+  back out
