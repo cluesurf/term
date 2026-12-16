@@ -381,7 +381,15 @@ bind pg-take-error-host
       ""
   case browser
     role typescript
-      ""
+      (() => {
+        const d = {dock} as any;
+        if (d && typeof d.__termPgError === "string" && d.__termPgError.length > 0) {
+          const msg = d.__termPgError;
+          d.__termPgError = "";
+          return msg;
+        }
+        return "";
+      })()
   case cloudflare
     role typescript
       ""
@@ -409,14 +417,21 @@ bind pg-take-error-host
   case swift
     role swift
       ({ () -> String in
-        _ = {dock}
-        return ""
+        guard let box = ({dock}) as? NSMutableDictionary else {
+          return "invalid postgres handle"
+        }
+        let msg = (box["error"] as? String) ?? ""
+        box["error"] = ""
+        return msg
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        ""
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run "invalid postgres handle"
+        val msg = (box["error"] as? String) ?: ""
+        box["error"] = ""
+        msg
       }
 
 bind pg-pool-state-host
@@ -470,14 +485,16 @@ bind pg-pool-state-host
   case swift
     role swift
       ({ () -> String in
-        _ = {dock}
-        return "closed"
+        guard let box = ({dock}) as? NSMutableDictionary else {
+          return "closed"
+        }
+        return (box["state"] as? String) ?? "closed"
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        "closed"
+        val box = ({dock}) as? Map<*, *> ?: return@run "closed"
+        (box["state"] as? String) ?: "closed"
       }
 
 bind pg-make-pool-host
@@ -650,9 +667,7 @@ bind pg-make-pool-host
       })
   case browser
     role typescript
-      (() => {
-        throw new Error("PostgreSQL connections are not available in a browser runtime");
-      })()
+      ({ state: "closed", url: {url}, max: {limit}, idle: {idle}, __termPgError: "browser-postgres-requires-http-proxy" })
   case cloudflare
     role typescript
       (() => {
@@ -679,16 +694,31 @@ bind pg-make-pool-host
   case swift
     role swift
       ({ () -> Any in
-        _ = ({url}, {limit}, {idle})
-        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+        let box = NSMutableDictionary()
+        box["url"] = {url}
+        box["limit"] = {limit}
+        box["idle"] = {idle}
+        box["state"] = "unopened"
+        box["error"] = ""
+        return box
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {url}
-        {limit}
-        {idle}
-        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+        val rawUrl = {url}
+        val jdbcUrl = if (rawUrl.startsWith("jdbc:")) {
+          rawUrl
+        } else {
+          rawUrl.replaceFirst(Regex("^postgres(?:ql)?://"), "jdbc:postgresql://")
+        }
+        mutableMapOf<String, Any?>(
+          "url" to jdbcUrl,
+          "limit" to ({limit}),
+          "idle" to ({idle}),
+          "state" to "unopened",
+          "conn" to null,
+          "error" to "",
+        ) as Any
       }
 
 bind pg-query-all-host
@@ -708,7 +738,11 @@ bind pg-query-all-host
   case browser
     role typescript
       (async () => {
-        throw new Error("PostgreSQL connections are not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.__termPgError = "browser-postgres-requires-http-proxy";
+        }
+        return [];
       })()
   case cloudflare
     role typescript
@@ -1071,16 +1105,72 @@ bind pg-query-all-host
   case swift
     role swift
       ({ () -> SeedList<Any> in
-        _ = ({dock}, {sql}, {params})
-        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+        _ = ({sql}, {params})
+        if let box = ({dock}) as? NSMutableDictionary {
+          box["error"] = "swift-postgres-adapter-not-linked: link libpq or PostgresNIO to run PostgreSQL queries on Swift"
+        }
+        return SeedList<Any>([])
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {sql}
-        {params}
-        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run mutableListOf<Any>()
+        box["error"] = ""
+        if (box["state"] == "closed") {
+          box["error"] = "postgres pool is closed"
+          return@run mutableListOf<Any>()
+        }
+        try {
+          var conn = box["conn"] as? java.sql.Connection
+          if (conn == null || conn.isClosed) {
+            val jdbcUrl = (box["url"] as? String) ?: ""
+            conn = java.sql.DriverManager.getConnection(jdbcUrl)
+            box["conn"] = conn
+            box["state"] = "ready"
+          }
+          val jdbcSql = ({sql}).replace(Regex("\\$\\d+"), "?")
+          conn!!.prepareStatement(jdbcSql).use { stmt ->
+            ({params}).forEachIndexed { idx, item ->
+              val pIdx = idx + 1
+              when (item) {
+                is String -> stmt.setString(pIdx, item)
+                is Long -> stmt.setLong(pIdx, item)
+                is Int -> stmt.setLong(pIdx, item.toLong())
+                is Double -> stmt.setDouble(pIdx, item)
+                is Float -> stmt.setDouble(pIdx, item.toDouble())
+                is Boolean -> stmt.setBoolean(pIdx, item)
+                is ByteArray -> stmt.setBytes(pIdx, item)
+                else -> stmt.setNull(pIdx, java.sql.Types.NULL)
+              }
+            }
+            stmt.executeQuery().use { rs ->
+              val meta = rs.metaData
+              val colCount = meta.columnCount
+              val out = mutableListOf<Any>()
+              while (rs.next()) {
+                val row = LinkedHashMap<String, Any>()
+                for (c in 1..colCount) {
+                  val name = meta.getColumnLabel(c)
+                  val rawVal = rs.getObject(c)
+                  row[name] = when (rawVal) {
+                    null -> Unit
+                    is Int -> rawVal.toLong()
+                    is Short -> rawVal.toLong()
+                    is Byte -> rawVal.toLong()
+                    is Float -> rawVal.toDouble()
+                    else -> rawVal
+                  }
+                }
+                out.add(row)
+              }
+              out
+            }
+          }
+        } catch (err: Throwable) {
+          box["error"] = "postgres query failed: " + (err.message ?: err.toString())
+          mutableListOf<Any>()
+        }
       }
 
 bind pg-query-first-host
@@ -1100,7 +1190,11 @@ bind pg-query-first-host
   case browser
     role typescript
       (async () => {
-        throw new Error("PostgreSQL connections are not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.__termPgError = "browser-postgres-requires-http-proxy";
+        }
+        return null;
       })()
   case cloudflare
     role typescript
@@ -1476,16 +1570,69 @@ bind pg-query-first-host
   case swift
     role swift
       ({ () -> Any in
-        _ = ({dock}, {sql}, {params})
-        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+        _ = ({sql}, {params})
+        if let box = ({dock}) as? NSMutableDictionary {
+          box["error"] = "swift-postgres-adapter-not-linked: link libpq or PostgresNIO to run PostgreSQL queries on Swift"
+        }
+        return NSNull() as Any
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {sql}
-        {params}
-        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run (Unit as Any)
+        box["error"] = ""
+        if (box["state"] == "closed") {
+          box["error"] = "postgres pool is closed"
+          return@run (Unit as Any)
+        }
+        try {
+          var conn = box["conn"] as? java.sql.Connection
+          if (conn == null || conn.isClosed) {
+            val jdbcUrl = (box["url"] as? String) ?: ""
+            conn = java.sql.DriverManager.getConnection(jdbcUrl)
+            box["conn"] = conn
+            box["state"] = "ready"
+          }
+          val jdbcSql = ({sql}).replace(Regex("\\$\\d+"), "?")
+          conn!!.prepareStatement(jdbcSql).use { stmt ->
+            ({params}).forEachIndexed { idx, item ->
+              val pIdx = idx + 1
+              when (item) {
+                is String -> stmt.setString(pIdx, item)
+                is Long -> stmt.setLong(pIdx, item)
+                is Int -> stmt.setLong(pIdx, item.toLong())
+                is Double -> stmt.setDouble(pIdx, item)
+                is Float -> stmt.setDouble(pIdx, item.toDouble())
+                is Boolean -> stmt.setBoolean(pIdx, item)
+                is ByteArray -> stmt.setBytes(pIdx, item)
+                else -> stmt.setNull(pIdx, java.sql.Types.NULL)
+              }
+            }
+            stmt.executeQuery().use { rs ->
+              if (!rs.next()) return@run (Unit as Any)
+              val meta = rs.metaData
+              val colCount = meta.columnCount
+              val row = LinkedHashMap<String, Any>()
+              for (c in 1..colCount) {
+                val name = meta.getColumnLabel(c)
+                val rawVal = rs.getObject(c)
+                row[name] = when (rawVal) {
+                  null -> Unit
+                  is Int -> rawVal.toLong()
+                  is Short -> rawVal.toLong()
+                  is Byte -> rawVal.toLong()
+                  is Float -> rawVal.toDouble()
+                  else -> rawVal
+                }
+              }
+              row as Any
+            }
+          }
+        } catch (err: Throwable) {
+          box["error"] = "postgres query failed: " + (err.message ?: err.toString())
+          Unit as Any
+        }
       }
 
 bind pg-execute-host
@@ -1505,7 +1652,11 @@ bind pg-execute-host
   case browser
     role typescript
       (async () => {
-        throw new Error("PostgreSQL connections are not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.__termPgError = "browser-postgres-requires-http-proxy";
+        }
+        return 0;
       })()
   case cloudflare
     role typescript
@@ -1713,16 +1864,51 @@ bind pg-execute-host
   case swift
     role swift
       ({ () -> Int in
-        _ = ({dock}, {sql}, {params})
-        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+        _ = ({sql}, {params})
+        if let box = ({dock}) as? NSMutableDictionary {
+          box["error"] = "swift-postgres-adapter-not-linked: link libpq or PostgresNIO to execute PostgreSQL statements on Swift"
+        }
+        return 0
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        {sql}
-        {params}
-        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run 0L
+        box["error"] = ""
+        if (box["state"] == "closed") {
+          box["error"] = "postgres pool is closed"
+          return@run 0L
+        }
+        try {
+          var conn = box["conn"] as? java.sql.Connection
+          if (conn == null || conn.isClosed) {
+            val jdbcUrl = (box["url"] as? String) ?: ""
+            conn = java.sql.DriverManager.getConnection(jdbcUrl)
+            box["conn"] = conn
+            box["state"] = "ready"
+          }
+          val jdbcSql = ({sql}).replace(Regex("\\$\\d+"), "?")
+          conn!!.prepareStatement(jdbcSql).use { stmt ->
+            ({params}).forEachIndexed { idx, item ->
+              val pIdx = idx + 1
+              when (item) {
+                is String -> stmt.setString(pIdx, item)
+                is Long -> stmt.setLong(pIdx, item)
+                is Int -> stmt.setLong(pIdx, item.toLong())
+                is Double -> stmt.setDouble(pIdx, item)
+                is Float -> stmt.setDouble(pIdx, item.toDouble())
+                is Boolean -> stmt.setBoolean(pIdx, item)
+                is ByteArray -> stmt.setBytes(pIdx, item)
+                else -> stmt.setNull(pIdx, java.sql.Types.NULL)
+              }
+            }
+            stmt.executeUpdate().toLong()
+          }
+        } catch (err: Throwable) {
+          box["error"] = "postgres execute failed: " + (err.message ?: err.toString())
+          0L
+        }
       }
 
 bind pg-checkout-client-host
@@ -1795,7 +1981,7 @@ bind pg-checkout-client-host
   case browser
     role typescript
       (async () => {
-        throw new Error("PostgreSQL connections are not available in a browser runtime");
+        return { state: "closed", __termPgError: "browser-postgres-requires-http-proxy" };
       })()
   case cloudflare
     role typescript
@@ -1986,13 +2172,34 @@ bind pg-checkout-client-host
     role swift
       ({ () -> Any in
         _ = {dock}
-        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+        let box = NSMutableDictionary()
+        box["state"] = "closed"
+        box["error"] = "swift-postgres-adapter-not-linked: link libpq or PostgresNIO for PostgreSQL transactions on Swift"
+        return box
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+        val parent = ({dock}) as? Map<*, *>
+        val jdbcUrl = (parent?.get("url") as? String) ?: ""
+        val child = mutableMapOf<String, Any?>(
+          "url" to jdbcUrl,
+          "state" to "closed",
+          "conn" to null,
+          "error" to "",
+        )
+        if (parent == null || parent["state"] == "closed") {
+          child["error"] = "postgres pool is closed"
+          return@run (child as Any)
+        }
+        try {
+          val conn = java.sql.DriverManager.getConnection(jdbcUrl)
+          child["conn"] = conn
+          child["state"] = "ready"
+        } catch (err: Throwable) {
+          child["error"] = "postgres checkout failed: " + (err.message ?: err.toString())
+        }
+        child as Any
       }
 
 bind pg-release-client-host
@@ -2010,7 +2217,10 @@ bind pg-release-client-host
   case browser
     role typescript
       (() => {
-        throw new Error("PostgreSQL connections are not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.state = "closed";
+        }
       })()
   case cloudflare
     role typescript
@@ -2054,14 +2264,21 @@ bind pg-release-client-host
   case swift
     role swift
       ({ () -> Void in
-        _ = {dock}
-        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+        if let box = ({dock}) as? NSMutableDictionary {
+          box["state"] = "closed"
+        }
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run
+        val conn = box["conn"] as? java.sql.Connection
+        if (conn != null) {
+          try { conn.close() } catch (_: Throwable) {}
+          box["conn"] = null
+        }
+        box["state"] = "closed"
       }
 
 bind pg-discard-client-host
@@ -2079,7 +2296,10 @@ bind pg-discard-client-host
   case browser
     role typescript
       (() => {
-        throw new Error("PostgreSQL connections are not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.state = "closed";
+        }
       })()
   case cloudflare
     role typescript
@@ -2109,14 +2329,21 @@ bind pg-discard-client-host
   case swift
     role swift
       ({ () -> Void in
-        _ = {dock}
-        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+        if let box = ({dock}) as? NSMutableDictionary {
+          box["state"] = "closed"
+        }
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run
+        val conn = box["conn"] as? java.sql.Connection
+        if (conn != null) {
+          try { conn.close() } catch (_: Throwable) {}
+          box["conn"] = null
+        }
+        box["state"] = "closed"
       }
 
 bind pg-close-host
@@ -2135,7 +2362,10 @@ bind pg-close-host
   case browser
     role typescript
       (async () => {
-        throw new Error("PostgreSQL connections are not available in a browser runtime");
+        const d = {dock} as any;
+        if (d && typeof d === "object") {
+          d.state = "closed";
+        }
       })()
   case cloudflare
     role typescript
@@ -2186,14 +2416,21 @@ bind pg-close-host
   case swift
     role swift
       ({ () -> Void in
-        _ = {dock}
-        fatalError("PostgreSQL native driver is not yet implemented on Swift")
+        if let box = ({dock}) as? NSMutableDictionary {
+          box["state"] = "closed"
+        }
       })()
   case kotlin
     role kotlin
       kotlin.run {
-        {dock}
-        throw UnsupportedOperationException("PostgreSQL native driver is not yet implemented on Kotlin")
+        @Suppress("UNCHECKED_CAST")
+        val box = ({dock}) as? MutableMap<String, Any?> ?: return@run
+        val conn = box["conn"] as? java.sql.Connection
+        if (conn != null) {
+          try { conn.close() } catch (_: Throwable) {}
+          box["conn"] = null
+        }
+        box["state"] = "closed"
       }
 
 # Raise any host driver error recorded on the Postgres handle as

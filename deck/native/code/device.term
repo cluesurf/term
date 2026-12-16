@@ -1,12 +1,12 @@
-# Thin facade over the single authoritative
-# `@term/application/view/*` native device providers.
+# Synchronous native device facade over an injectable
+# `native-device-host` provider (backed by `@term/base/device`
+# contracts) and an explicit deterministic Node test host.
 #
 # Every real OS capability (Keychain, Android Keystore,
 # LocalAuthentication, BiometricPrompt, pasteboard, haptics,
-# notifications, share sheet) executes through one shared
-# provider layer beneath `@term/application/view/*` with zero
-# duplicate bindings, zero blocking semaphore waits, and zero
-# silent fallback into process memory.
+# notifications, share sheet) executes through one registered
+# host provider with zero duplicate bindings, zero blocking
+# semaphore waits, and zero silent fallback into process memory.
 #
 # On `node` (and non-mobile test hosts), operations fail closed
 # by default. Unit tests opt in explicitly via
@@ -34,30 +34,6 @@ load @term/base/device
   find authentication
   find describe-native-problem
   find native-problem
-
-load @term/application/view/hosted
-  find has-device-host
-
-load @term/application/view/vibration
-  find vibrate
-
-load @term/application/view/biometric
-  find authenticate
-
-load @term/application/view/secret
-  find read-secret
-  find write-secret
-  find remove-secret
-
-load @term/application/view/clipboard
-  find read-clipboard
-  find write-clipboard
-
-load @term/application/view/notification
-  find show-notification
-
-load @term/application/view/open
-  find share-text, name view-share-text
 
 # ---------------------------------------------------------------------------
 # Public typed forms
@@ -90,12 +66,62 @@ form share-entry
   link text, like text
   link title, like text
 
+# Injectable synchronous host backing `@term/native/device` on
+# mobile and desktop runtimes.
+form native-device-host, mark shared
+  link vibrate-fn
+    like task
+      take style, like text
+      like text
+  link authenticate-fn
+    like task
+      take reason, like text
+      like result
+        like authentication
+        like native-problem
+  link read-secret-fn
+    like task
+      take key, like text
+      like result
+        like maybe, like text
+        like native-problem
+  link write-secret-fn
+    like task
+      take key, like text
+      take value, like text
+      like result
+        like boolean
+        like native-problem
+  link remove-secret-fn
+    like task
+      take key, like text
+      like result
+        like boolean
+        like native-problem
+  link read-clipboard-fn
+    like task
+      like text
+  link write-clipboard-fn
+    like task
+      take value, like text
+      like text
+  link show-notification-fn
+    like task
+      take title, like text
+      take body, like text
+      like text
+  link share-text-fn
+    like task
+      take value, like text
+      like text
+
 # ---------------------------------------------------------------------------
 # Deterministic Node test-host state (explicit opt-in via
-# enable-test-device-host)
+# enable-test-device-host) and optional registered native host
 # ---------------------------------------------------------------------------
 form device-host-state, mark shared
   link test-host-enabled, like boolean
+  link registered-host, like maybe, like native-device-host
   link haptics, like list, like text
   link secure
     like hash
@@ -108,9 +134,15 @@ form device-host-state, mark shared
   link biometric-method, like text
   link biometric-error, like text
 
+task no-device-host, mark private
+  like maybe, like native-device-host
+
+  back make none
+
 firm device-state
   make device-host-state
     bind test-host-enabled, false
+    bind registered-host, no-device-host()
     bind haptics, make list
     bind secure, make hash
     bind clipboard, ''
@@ -120,10 +152,35 @@ firm device-state
     bind biometric-method, ''
     bind biometric-error, 'unavailable'
 
+# True when a native platform device host has been registered.
+task has-device-host
+  like boolean
+
+  sift device-state.registered-host
+    case some
+      back true
+    case none
+      back false
+
+# Register a native platform device host.
+task register-device-host
+  take host, like native-device-host
+  like void
+
+  save device-state.registered-host, make some, bind value, host
+
+# Clear any registered native platform device host so calls fail
+# closed.
+task clear-device-host
+  like void
+
+  save device-state.registered-host, no-device-host()
+
 # Reset deterministic in-memory device host state and fail
 # closed by default.
 task reset-device-host
   save device-state.test-host-enabled, false
+  save device-state.registered-host, no-device-host()
   save device-state.haptics, make list
   save device-state.secure, make hash
   save device-state.clipboard, ''
@@ -206,12 +263,11 @@ task haptic-style-name, mark private
       back 'error'
 
 # ---------------------------------------------------------------------------
-# Public unified device facade (delegates to
-# @term/application/view/*)
+# Public unified device facade (delegates to registered
+# native-device-host or explicit opt-in test host)
 # ---------------------------------------------------------------------------
-# Trigger tactile feedback through
-# `@term/application/view/vibration` or the explicit opt-in test
-# host.
+# Trigger tactile feedback through the registered native host
+# or the explicit opt-in test host.
 task trigger-haptic
   take style, like haptic-style
   like void
@@ -223,18 +279,19 @@ task trigger-haptic
       device-state.haptics.push label
       back
 
-  fork test, not(has-device-host())
-    hold
+  sift device-state.registered-host
+    case none
       fail-unavailable('trigger-haptic')
 
-  firm outcome, vibrate(label)
+    case some
+      link host
+      firm outcome, host.vibrate-fn(label)
 
-  fork test, is-unequal(outcome, 'played')
-    hold halt failure, bind thing, 'haptics failed: {outcome}'
+      fork test, is-unequal(outcome, 'played')
+        hold halt failure, bind thing, 'haptics failed: {outcome}'
 
-# Authenticate the user through
-# `@term/application/view/biometric` or fail closed when no real
-# native biometric host is active.
+# Authenticate the user through the registered native host or
+# fail closed when no real native biometric host is active.
 task authenticate-biometric
   take reason, like text
   like biometric-result
@@ -253,52 +310,55 @@ task authenticate-biometric
           bind ok, device-state.biometric-ok
           bind method, device-state.biometric-method
           bind error, device-state.biometric-error
-  fork test, not(has-device-host())
-    hold
+
+  sift device-state.registered-host
+    case none
       back
         make biometric-result
           bind ok, false
           bind method, ''
           bind error, 'unavailable'
 
-  firm answer, authenticate(reason)
+    case some
+      link host
+      firm answer, host.authenticate-fn(reason)
 
-  sift answer
-    case okay
-      link outcome
+      sift answer
+        case okay
+          link outcome
 
-      sift outcome
-        case confirmed
-          link method
-          back
-            make biometric-result
-              bind ok, true
-              bind method, method
-              bind error, ''
+          sift outcome
+            case confirmed
+              link method
+              back
+                make biometric-result
+                  bind ok, true
+                  bind method, method
+                  bind error, ''
 
-        case cancelled
+            case cancelled
+              back
+                make biometric-result
+                  bind ok, false
+                  bind method, ''
+                  bind error, 'cancelled'
+
+            case not-enrolled
+              back
+                make biometric-result
+                  bind ok, false
+                  bind method, ''
+                  bind error, 'not-enrolled'
+
+        case error
+          link problem
           back
             make biometric-result
               bind ok, false
               bind method, ''
-              bind error, 'cancelled'
+              bind error, describe-native-problem(problem)
 
-        case not-enrolled
-          back
-            make biometric-result
-              bind ok, false
-              bind method, ''
-              bind error, 'not-enrolled'
-
-    case error
-      link problem
-      back
-        make biometric-result
-          bind ok, false
-          bind method, ''
-          bind error, describe-native-problem(problem)
-
-# Read a secret through `@term/application/view/secret` or fail
+# Read a secret through the registered native host or fail
 # closed when no native vault is available.
 task secure-read
   take key, like text
@@ -316,22 +376,25 @@ task secure-read
 
       back make none
 
-  fork test, not(has-device-host())
-    hold
+  sift device-state.registered-host
+    case none
       fail-unavailable('secure-read')
+      back make none
 
-  firm answer, read-secret(key)
+    case some
+      link host
+      firm answer, host.read-secret-fn(key)
 
-  sift answer
-    case okay
-      link found
-      back found
-    case error
-      link problem
+      sift answer
+        case okay
+          link found
+          back found
+        case error
+          link problem
 
-      halt failure, bind thing, describe-native-problem(problem)
+          halt failure, bind thing, describe-native-problem(problem)
 
-# Write a secret through `@term/application/view/secret` or fail
+# Write a secret through the registered native host or fail
 # closed; failed mobile persistence never falls back into
 # process memory.
 task secure-write
@@ -348,22 +411,26 @@ task secure-write
       device-state.secure.set key, value
       back
 
-  fork test, not(has-device-host())
-    hold
+  sift device-state.registered-host
+    case none
       fail-unavailable('secure-write')
 
-  firm answer, write-secret(key, value)
+    case some
+      link host
+      firm answer, host.write-secret-fn(key, value)
 
-  sift answer
-    case okay
-      read key
-    case error
-      link problem
+      sift answer
+        case okay
+          link saved
+          read saved
+          read key
+        case error
+          link problem
 
-      halt failure, bind thing, describe-native-problem(problem)
+          halt failure, bind thing, describe-native-problem(problem)
 
-# Delete a secret through `@term/application/view/secret` or
-# fail closed.
+# Delete a secret through the registered native host or fail
+# closed.
 task secure-delete
   take key, like text
   like void
@@ -377,36 +444,43 @@ task secure-delete
       device-state.secure.delete key
       back
 
-  fork test, not(has-device-host())
-    hold
+  sift device-state.registered-host
+    case none
       fail-unavailable('secure-delete')
 
-  firm answer, remove-secret(key)
+    case some
+      link host
+      firm answer, host.remove-secret-fn(key)
 
-  sift answer
-    case okay
-      read key
-    case error
-      link problem
+      sift answer
+        case okay
+          link saved
+          read saved
+          read key
+        case error
+          link problem
 
-      halt failure, bind thing, describe-native-problem(problem)
+          halt failure, bind thing, describe-native-problem(problem)
 
-# Read plain text from the OS pasteboard through
-# `@term/application/view/clipboard` or fail closed.
+# Read plain text from the OS pasteboard through the registered
+# native host or fail closed.
 task clipboard-read
   like text
 
   fork test, device-state.test-host-enabled
     hold back device-state.clipboard
 
-  fork test, not(has-device-host())
-    hold
+  sift device-state.registered-host
+    case none
       fail-unavailable('clipboard-read')
+      back ''
 
-  back read-clipboard()
+    case some
+      link host
+      back host.read-clipboard-fn()
 
-# Write plain text to the OS pasteboard through
-# `@term/application/view/clipboard` or fail closed.
+# Write plain text to the OS pasteboard through the registered
+# native host or fail closed.
 task clipboard-write
   take value, like text
   like void
@@ -416,18 +490,20 @@ task clipboard-write
       save device-state.clipboard, value
       back
 
-  fork test, not(has-device-host())
-    hold
+  sift device-state.registered-host
+    case none
       fail-unavailable('clipboard-write')
 
-  firm outcome, write-clipboard(value)
+    case some
+      link host
+      firm outcome, host.write-clipboard-fn(value)
 
-  fork test, is-unequal(outcome, 'written')
-    hold
-      halt failure, bind thing, 'clipboard write failed: {outcome}'
+      fork test, is-unequal(outcome, 'written')
+        hold
+          halt failure, bind thing, 'clipboard write failed: {outcome}'
 
-# Schedule a local notification through
-# `@term/application/view/notification` or fail closed.
+# Schedule a local notification through the registered native
+# host or fail closed.
 task schedule-notification
   take note, like device-notification
   like void
@@ -441,18 +517,20 @@ task schedule-notification
       device-state.notifications.push note
       back
 
-  fork test, not(has-device-host())
-    hold
+  sift device-state.registered-host
+    case none
       fail-unavailable('schedule-notification')
 
-  firm outcome, show-notification(note.title, note.body)
+    case some
+      link host
+      firm outcome, host.show-notification-fn(note.title, note.body)
 
-  fork test, is-unequal(outcome, 'shown')
-    hold
-      halt failure, bind thing, 'notification failed: {outcome}'
+      fork test, is-unequal(outcome, 'shown')
+        hold
+          halt failure, bind thing, 'notification failed: {outcome}'
 
-# Present the native OS share sheet through
-# `@term/application/view/open` or fail closed.
+# Present the native OS share sheet through the registered
+# native host or fail closed.
 task share-text
   take value, like text
   take title, like text, fall ''
@@ -472,11 +550,13 @@ task share-text
       device-state.shares.push entry
       back
 
-  fork test, not(has-device-host())
-    hold
+  sift device-state.registered-host
+    case none
       fail-unavailable('share-text')
 
-  firm outcome, view-share-text(value)
+    case some
+      link host
+      firm outcome, host.share-text-fn(value)
 
-  fork test, is-unequal(outcome, 'shown')
-    hold halt failure, bind thing, 'share failed: {outcome}'
+      fork test, is-unequal(outcome, 'shown')
+        hold halt failure, bind thing, 'share failed: {outcome}'

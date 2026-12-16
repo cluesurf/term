@@ -1180,6 +1180,7 @@ task walk-ifc-statements
         link name, name binding-name
         link init, name initial-expression
         link type, name binding-type
+        link masked, name binding-masked
         firm init-eval
           evaluate-expression-label(initial-expression, program-counter, state)
         flex final-label, label-join(init-eval.label, program-counter)
@@ -1191,6 +1192,11 @@ task walk-ifc-statements
             not(label-equal(program-counter, public-label()))
           hold
             save from-implicit, true
+
+        fork test, is-equal(binding-masked, true)
+          hold
+            save final-label, label-join(final-label, masked-secret-label())
+            save from-implicit, false
 
         sift binding-type
           case some
@@ -1480,6 +1486,11 @@ task check-ifc-taint
                   save initial-label
                     label-join(initial-label, policy.source-labels.get(lowered-name))
 
+              fork test, is-equal(parameter.masked, true)
+                hold
+                  save initial-label
+                    label-join(initial-label, masked-secret-label())
+
               sift parameter.type
                 case some
                   link value, name parameter-type
@@ -1574,6 +1585,11 @@ task check-ifc-taint
               save initial-label
                 label-join(initial-label, policy.source-labels.get(lowered-name))
 
+          fork test, is-equal(parameter.masked, true)
+            hold
+              save initial-label
+                label-join(initial-label, masked-secret-label())
+
           sift parameter.type
             case some
               link value, name parameter-type
@@ -1625,3 +1641,638 @@ task check-ifc-taint-default
 
   firm result, check-ifc-taint(program, default-ifc-policy(), file)
   back result.diagnostics
+
+# ---- `mask true` static taint tracking ----
+# Security label assigned to any `mask true` binding, parameter,
+# or form field (`secret{masked}`).
+task masked-secret-label, mark private
+  like security-label
+
+  flex tags, like list, like text
+    make list
+
+  tags.push('masked')
+  back make-security-label('secret', tags)
+
+task is-redaction-sanitizer, mark private
+  take callee, like expression
+  like boolean
+
+  firm direct-name, variable-name-of(callee)
+
+  fork test, is-unequal(direct-name, '')
+    hold
+      firm bare, to-lower-case(strip-disambiguated-name(direct-name))
+      back
+        or
+          is-equal(bare, 'redact')
+          is-equal(bare, 'mask-value')
+          is-equal(bare, 'mask-text')
+          is-equal(bare, 'declassify')
+          is-equal(bare, 'sanitize')
+          is-equal(bare, 'hash')
+          is-equal(bare, 'sha256')
+
+  sift callee
+    case member
+      link name, name member-name
+      firm lowered, to-lower-case(member-name)
+      back
+        or
+          is-equal(lowered, 'redact')
+          is-equal(lowered, 'mask')
+          is-equal(lowered, 'sanitize')
+    miss back false
+
+form masked-name-set, mark shared
+  link seen
+    like hash
+      like text
+      like boolean
+
+task collect-masked-in-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take holder, like masked-name-set
+  like void
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        link name, name binding-name
+        link masked, name binding-masked
+
+        fork test, is-equal(binding-masked, true)
+          hold
+            holder.seen.set(binding-name, true)
+
+      case if
+        link branches, name statement-branches
+        link otherwise, name statement-otherwise
+
+        walk statement-branches
+          take branch
+          collect-masked-in-statements(branch.body, holder)
+
+        sift statement-otherwise
+          case some
+            link miss-body
+            collect-masked-in-statements(miss-body, holder)
+          case none
+            turn next
+
+      case while
+        link body, name loop-body
+        collect-masked-in-statements(loop-body, holder)
+
+      case for-each
+        link body, name loop-body
+        collect-masked-in-statements(loop-body, holder)
+
+      case match
+        link cases, name match-cases
+        link otherwise, name match-otherwise
+
+        walk match-cases
+          take arm
+          collect-masked-in-statements(arm.body, holder)
+
+        sift match-otherwise
+          case some
+            link miss-body
+            collect-masked-in-statements(miss-body, holder)
+          case none
+            turn next
+
+      case guard
+        link body, name guard-body
+        link catch, name guard-catch
+        collect-masked-in-statements(guard-body, holder)
+
+        sift guard-catch
+          case some
+            link clause
+            collect-masked-in-statements(clause.body, holder)
+          case none
+            turn next
+
+      miss turn next
+
+# Collect every `mask true` binding, parameter, and form/variant
+# field declared across `program`.
+task collect-masked-bindings
+  take program, like list, like statement
+  like hash
+    like text
+    like boolean
+
+  flex initial-seen
+    like hash
+      like text
+      like boolean
+    make hash
+  firm holder
+    make masked-name-set
+      bind seen, initial-seen
+
+  walk program
+    take one
+
+    sift one
+      case let
+        link name, name binding-name
+        link masked, name binding-masked
+
+        fork test, is-equal(binding-masked, true)
+          hold
+            holder.seen.set(binding-name, true)
+
+      case record-type
+        link name, name record-name
+        link fields, name record-fields
+        link variants, name record-variants
+
+        walk record-fields
+          take field
+
+          fork test, is-equal(field.masked, true)
+            hold
+              holder.seen.set(field.name, true)
+              holder.seen.set('{record-name}.{field.name}', true)
+
+        walk record-variants
+          take variant
+
+          walk variant.fields
+            take variant-field
+
+            fork test, is-equal(variant-field.masked, true)
+              hold
+                holder.seen.set(variant-field.name, true)
+
+      case function
+        link params, name function-parameters
+        link body, name function-body
+
+        walk function-parameters
+          take parameter
+
+          fork test, is-equal(parameter.masked, true)
+            hold
+              holder.seen.set(parameter.name, true)
+
+        collect-masked-in-statements(function-body, holder)
+
+      miss turn next
+
+  back holder.seen
+
+form masked-leak-state, mark shared
+  link policy, like ifc-policy
+  link task-name, like text
+  link file-name, like text
+  link masked-variables
+    like hash
+      like text
+      like boolean
+  link masked-fields
+    like hash
+      like text
+      like boolean
+  link diagnostics, like list, like diagnostic
+
+task expression-carries-masked
+  mark private
+  mark roam
+  take value-expression, like expression
+  take state, like masked-leak-state
+  like boolean
+
+  sift value-expression
+    case variable
+      link name, name variable-name
+      back state.masked-variables.has(variable-name)
+
+    case member
+      link target, name member-target
+      link name, name member-name
+      link index, name member-index
+
+      flex tainted, state.masked-fields.has(member-name)
+
+      fork test, expression-carries-masked(member-target, state)
+        hold
+          save tainted, true
+
+      sift member-index
+        case some
+          link index-expr
+          fork test, expression-carries-masked(index-expr, state)
+            hold
+              save tainted, true
+        case none
+          back tainted
+
+      back tainted
+
+    case binary
+      link left, name left-expr
+      link right, name right-expr
+      firm left-masked, expression-carries-masked(left-expr, state)
+      firm right-masked, expression-carries-masked(right-expr, state)
+      back or(left-masked, right-masked)
+
+    case unary
+      link operand, name unary-operand
+      back expression-carries-masked(unary-operand, state)
+
+    case await
+      link expr, name inner-expr
+      back expression-carries-masked(inner-expr, state)
+
+    case template
+      link parts, name template-parts
+      flex tainted, false
+
+      walk template-parts
+        take part
+
+        sift part
+          case value
+            link inner
+            fork test, expression-carries-masked(inner, state)
+              hold
+                save tainted, true
+          case chunk
+            turn next
+
+      back tainted
+
+    case array
+      link items, name array-items
+      flex tainted, false
+
+      walk array-items
+        take item
+        fork test, expression-carries-masked(item, state)
+          hold
+            save tainted, true
+
+      back tainted
+
+    case map
+      link entries, name map-entries
+      flex tainted, false
+
+      walk map-entries
+        take entry
+        fork test
+          or
+            expression-carries-masked(entry.key, state)
+            expression-carries-masked(entry.value, state)
+          hold
+            save tainted, true
+
+      back tainted
+
+    case record
+      link fields, name record-fields
+      link positional, name record-positional
+      flex tainted, false
+
+      walk record-fields
+        take field
+        fork test, expression-carries-masked(field.value, state)
+          hold
+            save tainted, true
+
+      walk record-positional
+        take item
+        fork test, expression-carries-masked(item, state)
+          hold
+            save tainted, true
+
+      back tainted
+
+    case conditional
+      link branches, name cond-branches
+      link otherwise, name cond-otherwise
+      flex tainted, false
+
+      walk cond-branches
+        take branch
+        fork test
+          or
+            expression-carries-masked(branch.cond, state)
+            expression-carries-masked(branch.value, state)
+          hold
+            save tainted, true
+
+      sift cond-otherwise
+        case some
+          link fallback-expr
+          fork test, expression-carries-masked(fallback-expr, state)
+            hold
+              save tainted, true
+        case none
+          back tainted
+
+      back tainted
+
+    case call
+      link callee, name call-callee
+      link args, name call-args
+      link span, name call-span
+
+      # Explicit redaction/sanitization clears masked taint.
+      fork test, is-redaction-sanitizer(call-callee)
+        hold back false
+
+      flex any-masked, expression-carries-masked(call-callee, state)
+
+      walk call-args
+        take argument
+        fork test, expression-carries-masked(argument, state)
+          hold
+            save any-masked, true
+
+      fork test, any-masked
+        hold
+          sift lookup-sink-ceiling(call-callee, state.policy)
+            case some
+              firm sink-name, sink-display-name(call-callee)
+              state.diagnostics.push
+                call make-ifc-diagnostic
+                  bind diagnostic-name, 'ifc/masked-sink-leak'
+                  bind message
+                    'masked value flows directly into logging/output sink "{sink-name}" inside "{state.task-name}"'
+                  bind file-name, state.file-name
+                  bind location, call-span
+                  bind hint
+                    'wrap the masked value with `redact(...)` or omit it before calling "{sink-name}"'
+            case none
+              back any-masked
+
+      back any-masked
+
+    case closure
+      link body, name closure-body
+      walk-masked-statements(closure-body, state)
+      back false
+
+    miss back false
+
+task check-maybe-masked, mark private
+  take maybe-expression, like maybe, like expression
+  take state, like masked-leak-state
+  like void
+
+  sift maybe-expression
+    case some
+      link inner
+      expression-carries-masked(inner, state)
+    case none
+      back
+
+task walk-masked-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take state, like masked-leak-state
+  like void
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        link name, name binding-name
+        link init, name initial-expression
+        link masked, name binding-masked
+        firm init-masked, expression-carries-masked(initial-expression, state)
+
+        fork test, or(is-equal(binding-masked, true), init-masked)
+          hold
+            state.masked-variables.set(binding-name, true)
+
+      case assign
+        link target, name target-expression
+        link value, name value-expression
+        firm value-masked, expression-carries-masked(value-expression, state)
+        firm target-name, variable-name-of(target-expression)
+
+        fork test, and(value-masked, is-unequal(target-name, ''))
+          hold
+            state.masked-variables.set(target-name, true)
+
+      case expression
+        link expr, name body-expression
+        expression-carries-masked(body-expression, state)
+
+      case return
+        link value, name return-value
+
+        sift return-value
+          case some
+            link inner
+            expression-carries-masked(inner, state)
+          case none
+            turn next
+
+      case throw
+        link value, name thrown-value
+        expression-carries-masked(thrown-value, state)
+
+      case if
+        link branches, name statement-branches
+        link otherwise, name statement-otherwise
+
+        walk statement-branches
+          take branch
+          expression-carries-masked(branch.cond, state)
+          walk-masked-statements(branch.body, state)
+
+        sift statement-otherwise
+          case some
+            link miss-body
+            walk-masked-statements(miss-body, state)
+          case none
+            turn next
+
+      case while
+        link cond, name loop-cond
+        link body, name loop-body
+        expression-carries-masked(loop-cond, state)
+        walk-masked-statements(loop-body, state)
+
+      case for-each
+        link item, name item-name
+        link iterable, name loop-iterable
+        link body, name loop-body
+        firm iterable-masked, expression-carries-masked(loop-iterable, state)
+
+        fork test, iterable-masked
+          hold
+            state.masked-variables.set(item-name, true)
+
+        walk-masked-statements(loop-body, state)
+
+      case match
+        link subject, name match-subject
+        link cases, name match-cases
+        link otherwise, name match-otherwise
+        firm subject-masked, expression-carries-masked(match-subject, state)
+
+        walk match-cases
+          take arm
+          check-maybe-masked(arm.guard, state)
+
+          fork test, subject-masked
+            hold
+              walk arm.binds
+                take bind-name
+                state.masked-variables.set(bind-name, true)
+
+          walk-masked-statements(arm.body, state)
+
+        sift match-otherwise
+          case some
+            link miss-body
+            walk-masked-statements(miss-body, state)
+          case none
+            turn next
+
+      case guard
+        link body, name guard-body
+        link catch, name guard-catch
+        walk-masked-statements(guard-body, state)
+
+        sift guard-catch
+          case some
+            link clause
+            walk-masked-statements(clause.body, state)
+          case none
+            turn next
+
+      miss turn next
+
+# Flag any `mask true` binding, parameter, or form field flowing
+# directly into a logging or public output sink without redaction.
+task check-masked-sink-leaks
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  firm policy, default-ifc-policy()
+  flex diagnostics, like list, like diagnostic
+    make list
+  flex global-masked
+    like hash
+      like text
+      like boolean
+    make hash
+  flex masked-fields
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case let
+        link name, name binding-name
+        link masked, name binding-masked
+
+        fork test, is-equal(binding-masked, true)
+          hold
+            global-masked.set(binding-name, true)
+
+      case record-type
+        link fields, name record-fields
+        link variants, name record-variants
+
+        walk record-fields
+          take field
+
+          fork test, is-equal(field.masked, true)
+            hold
+              masked-fields.set(field.name, true)
+
+        walk record-variants
+          take variant
+
+          walk variant.fields
+            take variant-field
+
+            fork test, is-equal(variant-field.masked, true)
+              hold
+                masked-fields.set(variant-field.name, true)
+
+      miss turn next
+
+  walk program
+    take one
+
+    sift one
+      case function
+        link name, name function-name
+        link params, name function-parameters
+        link body, name function-body
+        link span, name function-span
+        link stub, name function-stub
+        link declared-unsafe, name function-unsafe
+
+        fork test
+          or
+            is-equal(function-stub, true)
+            is-equal(function-unsafe, true)
+          hold turn next
+
+        flex function-file, span-file-text(function-span)
+
+        fork test, is-equal(function-file, '')
+          hold
+            save function-file, file
+
+        fork test
+          and
+            is-unequal(file, '')
+            is-unequal(function-file, file)
+          hold turn next
+
+        flex masked-variables
+          like hash
+            like text
+            like boolean
+          make hash
+
+        walk global-masked.keys()
+          take key
+          masked-variables.set(key, true)
+
+        walk function-parameters
+          take parameter
+
+          fork test, is-equal(parameter.masked, true)
+            hold
+              masked-variables.set(parameter.name, true)
+
+        firm state
+          make masked-leak-state
+            bind policy, policy
+            bind task-name, function-name
+            bind file-name, function-file
+            bind masked-variables, masked-variables
+            bind masked-fields, masked-fields
+            bind diagnostics, diagnostics
+
+        walk-masked-statements(function-body, state)
+
+      miss turn next
+
+  back diagnostics

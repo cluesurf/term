@@ -1,0 +1,645 @@
+# Unit and integration tests for:
+# - `check/unused`: `call.lace-into`, `call.command-spec`, `record.positional`, and `match` `arm.guard`
+# - `check/ifc-taint`: `mask true` collection and `check-masked-sink-leaks`
+# - `compile/minting/values`: `sift` expression lowering (`as-match-expression`)
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load ../code/parser/diagnostic
+  find position
+  find span
+
+load ../code/compile/node
+  find expression
+  find statement
+  find form-field
+  find function-param
+  find match-case
+  find template-part
+  find chunk-part
+  find value-part
+  find string-type
+  find boolean-type
+
+load ../code/compile/command/form
+  find command-argument
+  find command-argument-part
+  find command-option-entry
+  find command-option-value
+  find command-environment-entry
+  find command-hook-entry
+  find command-invocation-style
+  find send-command-node
+  find send-pipeline-node
+
+load ../code/compile/mill/running
+  find minted
+
+load ../code/compile/minting/reads
+  find mint-state
+  find walk-count
+  find mint-grammar
+
+load ../code/compile/minting/values
+  find as-match-expression
+
+load ../code/check/unused
+  find find-unused
+
+load ../code/check/ifc-taint
+  find collect-masked-bindings
+  find check-masked-sink-leaks
+
+task make-test-span
+  take file, like text
+  like span
+
+  firm pos
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind start, pos
+      bind end, pos
+      bind file, make some, file
+
+task var-expr
+  take name, like text
+  take where, like span
+  like expression
+
+  back
+    make variable
+      bind name, name
+      bind span, where
+
+task str-expr
+  take value, like text
+  take where, like span
+  like expression
+
+  back
+    make string
+      bind value, value
+      bind span, where
+
+task let-stmt
+  take name, like text
+  take init, like expression
+  take masked, like boolean
+  take where, like span
+  like statement
+
+  back
+    make let
+      bind name, name
+      bind init, init
+      bind mutable, false
+      bind masked, masked
+      bind span, where
+
+task expr-stmt
+  take value, like expression
+  take where, like span
+  like statement
+
+  back
+    make expression
+      bind expr, value
+      bind span, where
+
+task call-expr
+  take callee-name, like text
+  take args, like list, like expression
+  take where, like span
+  like expression
+
+  back
+    make call
+      bind callee, var-expr(callee-name, where)
+      bind args, args
+      bind span, where
+
+task wrap-task
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  take where, like span
+  like statement
+
+  back
+    make function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind generics, make list
+      bind span, where
+
+# ---- 1. check/unused tests ----
+
+test 'unused: binding used only in call.lace-into emits 0 warnings'
+  firm file, 'lace-into.term'
+  firm where, make-test-span(file)
+
+  flex body, like list, like statement
+    make list
+
+  body.push(let-stmt('sink-writer', str-expr('buf', where), false, where))
+
+  firm lace-call
+    make call
+      bind callee, var-expr('render-doc', where)
+      bind args, make list
+      bind lace-call, true
+      bind lace-into, make some, var-expr('sink-writer', where)
+      bind span, where
+
+  body.push(expr-stmt(lace-call, where))
+
+  flex program, like list, like statement
+    make list
+
+  program.push(wrap-task('run-lace', make(list), body, where))
+
+  firm warnings, find-unused(program, file)
+  want hold, is-equal(warnings.length, 0)
+
+test 'unused: bindings used in call.command-spec interpolated args and options emit 0 warnings'
+  firm file, 'command-spec.term'
+  firm where, make-test-span(file)
+
+  flex body, like list, like statement
+    make list
+
+  body.push(let-stmt('target-dir', str-expr('/tmp/out', where), false, where))
+  body.push(let-stmt('work-dir', str-expr('/tmp', where), false, where))
+  body.push(let-stmt('env-token', str-expr('ok', where), false, where))
+
+  flex prog-parts, like list, like command-argument-part
+    make list
+  prog-parts.push(make literal-part, bind text, 'ls')
+
+  firm prog-arg
+    make command-argument
+      bind parts, prog-parts
+      bind quoted, false
+      bind quote-style, ''
+
+  flex arg-parts, like list, like command-argument-part
+    make list
+  arg-parts.push(make interpolation-part, bind expression, 'target-dir')
+
+  firm interpolated-arg
+    make command-argument
+      bind parts, arg-parts
+      bind quoted, false
+      bind quote-style, ''
+
+  flex cmd-args, like list, like command-argument
+    make list
+  cmd-args.push(interpolated-arg)
+
+  flex env-entries, like list, like command-environment-entry
+    make list
+  env-entries.push
+    make command-environment-entry
+      bind name, 'TOKEN'
+      bind value, '\{env-token\}'
+
+  flex options, like list, like command-option-entry
+    make list
+  options.push
+    make command-option-entry
+      bind key, 'directory'
+      bind value, make option-identifier, bind value, 'work-dir'
+  options.push
+    make command-option-entry
+      bind key, 'environment'
+      bind value, make option-environment, bind entries, env-entries
+
+  firm stage
+    make send-command-node
+      bind program, prog-arg
+      bind arguments, cmd-args
+      bind options, options
+      bind hooks, make list
+      bind shell-enabled, false
+      bind wait-for-exit, true
+      bind invocation-style, make style-send-tool
+
+  flex stages, like list, like send-command-node
+    make list
+  stages.push(stage)
+
+  firm pipeline
+    make send-pipeline-node
+      bind stages, stages
+      bind pipefail, false
+
+  firm cmd-call
+    make call
+      bind callee, var-expr('run-command', where)
+      bind args, make list
+      bind command-spec, make some, pipeline
+      bind span, where
+
+  body.push(expr-stmt(cmd-call, where))
+
+  flex program, like list, like statement
+    make list
+  program.push(wrap-task('run-cmd', make(list), body, where))
+
+  firm warnings, find-unused(program, file)
+  want hold, is-equal(warnings.length, 0)
+
+test 'unused: binding used only in record.positional emits 0 warnings'
+  firm file, 'record-pos.term'
+  firm where, make-test-span(file)
+
+  flex body, like list, like statement
+    make list
+
+  body.push(let-stmt('first-item', str-expr('hello', where), false, where))
+
+  flex pos-items, like list, like expression
+    make list
+  pos-items.push(var-expr('first-item', where))
+
+  firm rec
+    make record
+      bind name, 'pair'
+      bind fields, make list
+      bind positional, pos-items
+      bind span, where
+
+  body.push(expr-stmt(rec, where))
+
+  flex program, like list, like statement
+    make list
+  program.push(wrap-task('build-pair', make(list), body, where))
+
+  firm warnings, find-unused(program, file)
+  want hold, is-equal(warnings.length, 0)
+
+test 'unused: binding used only in match arm.guard emits 0 warnings'
+  firm file, 'match-guard.term'
+  firm where, make-test-span(file)
+
+  flex body, like list, like statement
+    make list
+
+  body.push(let-stmt('allow-flag', make(boolean, bind(value, true), bind(span, where)), false, where))
+  body.push(let-stmt('subject-val', str-expr('ok', where), false, where))
+
+  flex arms, like list, like match-case
+    make list
+  arms.push
+    make match-case
+      bind label, 'some'
+      bind body, make list
+      bind guard, make some, var-expr('allow-flag', where)
+
+  firm match-stmt
+    make match
+      bind subject, var-expr('subject-val', where)
+      bind cases, arms
+      bind span, where
+
+  body.push(match-stmt)
+
+  flex program, like list, like statement
+    make list
+  program.push(wrap-task('check-guard', make(list), body, where))
+
+  firm warnings, find-unused(program, file)
+  want hold, is-equal(warnings.length, 0)
+
+test 'unused: genuinely unused binding still emits 1 warning'
+  firm file, 'real-unused.term'
+  firm where, make-test-span(file)
+
+  flex body, like list, like statement
+    make list
+
+  body.push(let-stmt('never-touched', str-expr('x', where), false, where))
+
+  flex program, like list, like statement
+    make list
+  program.push(wrap-task('unused-demo', make(list), body, where))
+
+  firm warnings, find-unused(program, file)
+  want hold, is-equal(warnings.length, 1)
+
+# ---- 2. mask true + check/ifc-taint tests ----
+
+test 'mask: collect-masked-bindings collects masked let, take, and form link'
+  firm file, 'mask-collect.term'
+  firm where, make-test-span(file)
+
+  flex fields, like list, like form-field
+    make list
+  fields.push
+    make form-field
+      bind name, 'secret-token'
+      bind type, string-type()
+      bind masked, true
+  fields.push
+    make form-field
+      bind name, 'label'
+      bind type, string-type()
+      bind masked, false
+
+  firm cred-form
+    make record-type
+      bind name, 'credential'
+      bind params, make list
+      bind fields, fields
+      bind variants, make list
+      bind span, where
+
+  flex params, like list, like function-param
+    make list
+  params.push
+    make function-param
+      bind name, 'api-key'
+      bind type, make some, string-type()
+      bind masked, true
+
+  flex body, like list, like statement
+    make list
+  body.push(let-stmt('session-cookie', str-expr('abc', where), true, where))
+
+  flex program, like list, like statement
+    make list
+  program.push(cred-form)
+  program.push(wrap-task('handle-auth', params, body, where))
+
+  firm collected, collect-masked-bindings(program)
+  want hold
+    and
+      collected.has('secret-token')
+      collected.has('credential.secret-token')
+      collected.has('api-key')
+      collected.has('session-cookie')
+      not(collected.has('label'))
+
+test 'mask: check-masked-sink-leaks flags direct log of masked take parameter'
+  firm file, 'mask-leak-direct.term'
+  firm where, make-test-span(file)
+
+  flex params, like list, like function-param
+    make list
+  params.push
+    make function-param
+      bind name, 'api-token'
+      bind type, make some, string-type()
+      bind masked, true
+
+  flex log-args, like list, like expression
+    make list
+  log-args.push(var-expr('api-token', where))
+
+  flex body, like list, like statement
+    make list
+  body.push(expr-stmt(call-expr('log', log-args, where), where))
+
+  flex program, like list, like statement
+    make list
+  program.push(wrap-task('leak-token', params, body, where))
+
+  firm diagnostics, check-masked-sink-leaks(program, file)
+  want hold
+    and
+      is-equal(diagnostics.length, 1)
+      is-equal(diagnostics.get(0).name, 'ifc/masked-sink-leak')
+
+test 'mask: check-masked-sink-leaks flags template propagation and masked form field into print'
+  firm file, 'mask-leak-prop.term'
+  firm where, make-test-span(file)
+
+  flex fields, like list, like form-field
+    make list
+  fields.push
+    make form-field
+      bind name, 'private-key'
+      bind type, string-type()
+      bind masked, true
+
+  firm key-form
+    make record-type
+      bind name, 'key-pair'
+      bind params, make list
+      bind fields, fields
+      bind variants, make list
+      bind span, where
+
+  flex parts, like list, like template-part
+    make list
+  parts.push(chunk-part('key='))
+  parts.push(value-part(var-expr('raw-secret', where)))
+
+  firm tmpl
+    make template
+      bind parts, parts
+      bind span, where
+
+  flex print-args, like list, like expression
+    make list
+  print-args.push(var-expr('formatted', where))
+
+  flex field-args, like list, like expression
+    make list
+  field-args.push
+    make member
+      bind target, var-expr('kp', where)
+      bind name, 'private-key'
+      bind span, where
+
+  flex body, like list, like statement
+    make list
+  body.push(let-stmt('raw-secret', str-expr('s3cr3t', where), true, where))
+  body.push(let-stmt('formatted', tmpl, false, where))
+  body.push(expr-stmt(call-expr('print', print-args, where), where))
+  body.push(expr-stmt(call-expr('log', field-args, where), where))
+
+  flex program, like list, like statement
+    make list
+  program.push(key-form)
+  program.push(wrap-task('leak-both', make(list), body, where))
+
+  firm diagnostics, check-masked-sink-leaks(program, file)
+  want hold, is-equal(diagnostics.length, 2)
+
+test 'mask: check-masked-sink-leaks allows redacted masked value and non-masked binding'
+  firm file, 'mask-safe.term'
+  firm where, make-test-span(file)
+
+  flex params, like list, like function-param
+    make list
+  params.push
+    make function-param
+      bind name, 'api-token'
+      bind type, make some, string-type()
+      bind masked, true
+  params.push
+    make function-param
+      bind name, 'username'
+      bind type, make some, string-type()
+      bind masked, false
+
+  flex redact-args, like list, like expression
+    make list
+  redact-args.push(var-expr('api-token', where))
+
+  flex safe-log-args, like list, like expression
+    make list
+  safe-log-args.push(var-expr('safe-token', where))
+
+  flex user-log-args, like list, like expression
+    make list
+  user-log-args.push(var-expr('username', where))
+
+  flex body, like list, like statement
+    make list
+  body.push(let-stmt('safe-token', call-expr('redact', redact-args, where), false, where))
+  body.push(expr-stmt(call-expr('log', safe-log-args, where), where))
+  body.push(expr-stmt(call-expr('log', user-log-args, where), where))
+
+  flex program, like list, like statement
+    make list
+  program.push(wrap-task('safe-audit', params, body, where))
+
+  firm diagnostics, check-masked-sink-leaks(program, file)
+  want hold, is-equal(diagnostics.length, 0)
+
+# ---- 3. sift expression lowering test ----
+
+task is-match-closure-call
+  take built, like maybe, like expression
+  like boolean
+
+  sift built
+    case some
+      link expr
+
+      sift expr
+        case call
+          link callee
+
+          sift callee
+            case closure
+              link body, name closure-body
+
+              fork test, is-equal(closure-body.length, 1)
+                hold
+                  sift closure-body.get(0)
+                    case match
+                      link cases, name match-arms
+
+                      fork test, is-equal(match-arms.length, 2)
+                        hold
+                          sift match-arms.get(0).body.get(0)
+                            case return
+                              back true
+                            miss
+                              back false
+
+                      back false
+                    miss
+                      back false
+
+              back false
+            miss
+              back false
+        miss
+          back false
+    case none
+      back false
+
+test 'sift: as-match-expression lowers fork-case into a real match closure call instead of unit'
+  firm file, 'sift-expr.term'
+  firm where, make-test-span(file)
+
+  flex some-body, like list, like statement
+    make list
+  some-body.push(expr-stmt(make(boolean, bind(value, true), bind(span, where)), where))
+
+  flex none-body, like list, like statement
+    make list
+  none-body.push(expr-stmt(make(boolean, bind(value, false), bind(span, where)), where))
+
+  flex arms, like list, like match-case
+    make list
+  arms.push
+    make match-case
+      bind label, 'some'
+      bind body, some-body
+  arms.push
+    make match-case
+      bind label, 'none'
+      bind body, none-body
+
+  firm lowered-match
+    make match
+      bind subject, var-expr('result', where)
+      bind cases, arms
+      bind span, where
+
+  firm empty-grammar
+    make mint-grammar
+      bind mine, make hash
+      bind mint, make hash
+      bind lean, make hash
+
+  firm state
+    make mint-state
+      bind file, file
+      bind lean, false
+      bind grammar, empty-grammar
+      bind diagnostics, make list
+      bind bound, make hash
+      bind declared, make hash
+      bind fixed, make hash
+      bind local-scope, make hash
+      bind module-fixed, make hash
+      bind shadows, 0
+      bind in-body, false
+      bind host-task, false
+      bind named, make hash
+      bind own-tasks, make hash
+      bind words, make hash
+      bind aliases, make hash
+      bind host-module, ''
+      bind host-alias, ''
+      bind owner-host, ''
+      bind owner, make none
+      bind self-type, make none
+      bind owner-params, make none
+      bind walks, make walk-count, bind count, 0
+      bind twins, make list
+      bind flow
+        task mock-flow
+          take values, like list, like minted
+          like list, like statement
+          firm out, make list, lowered-match
+          back out
+
+  firm dummy-minted
+    make word
+      bind value, 'sift'
+      bind span, make some, where
+      bind at, make some, 0
+      bind node, make none
+
+  firm built, as-match-expression(state, dummy-minted, where)
+
+  want hold, is-match-closure-call(built)
