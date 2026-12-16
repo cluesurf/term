@@ -1,0 +1,700 @@
+# Deterministic mutation fuzzer and corpus runner in pure Term.
+#
+# Supports bit-flip, insert, remove, splice, and interesting
+# boundary mutations over raw bytes and text, deduplicates
+# unique crash signatures, and minimizes failing inputs by delta
+# debugging.
+mark stable
+
+load @term/base/bit
+  find bitwise-exclusive-or
+  find shift-left
+
+load @term/base/bytes
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find to-byte-list
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+  find set, name hash-set
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find length, name list-length
+  find set, name list-set
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/rune
+  find rune-to-text
+
+load @term/base/text
+  find rune-at
+  find rune-code-at
+  find rune-count
+  find substring
+
+load ./seeded-random
+  find draw-between
+  find seed-state
+
+# Mutation operator applied to an input byte or text buffer.
+form mutation-strategy
+  case bit-flip
+  case insert
+  case remove
+  case splice
+  case boundary
+
+# Configuration for a corpus fuzzing campaign.
+form fuzz-options
+  link iterations, like number, fall 200
+  link seed, like number, fall 1337
+  link maximum-length, like number, fall 256
+  link minimize-steps, like number, fall 64
+
+# Unique failure discovered and minimized by the fuzzer.
+form fuzz-failure
+  link input-bytes, like bytes
+  link minimized-bytes, like bytes
+  link seed-index, like number
+  link iteration, like number
+  link signature, like text
+
+# Aggregated outcome of a corpus fuzzing campaign.
+form fuzz-report
+  link iterations-run, like number
+  link corpus-size, like number
+  link unique-failures, like list, like fuzz-failure
+  link passed, like boolean
+
+# Return default fuzzing campaign options.
+task default-campaign
+  like fuzz-options
+
+  back
+    make fuzz-options
+      bind iterations, 200
+      bind seed, 1337
+      bind maximum-length, 256
+      bind minimize-steps, 64
+
+# Interesting byte values that commonly trigger parser/boundary
+# bugs.
+task boundary-bytes, mark private
+  like list, like number
+
+  flex values, make list
+
+  values.push(0)
+  values.push(1)
+  values.push(10)
+  values.push(13)
+  values.push(34)
+  values.push(92)
+  values.push(127)
+  values.push(128)
+  values.push(255)
+
+  back values
+
+# Interesting text snippets that commonly trigger
+# parser/boundary bugs.
+task boundary-texts, mark private
+  like list, like text
+
+  flex values, make list
+
+  values.push('')
+  values.push('-1')
+  values.push('0')
+  values.push('2147483647')
+  values.push('9007199254740991')
+  values.push('<script>')
+  values.push('..\\..\\')
+  values.push('\n\r\t')
+
+  back values
+
+# Copy a list of byte integers over `[start, end)`.
+task slice-numbers, mark private
+  take values, like list, like number
+  take start, like number
+  take end, like number
+  like list, like number
+
+  flex out, make list
+  flex index, start
+
+  walk test
+    hook test, is-below(index, end)
+    hook hold
+      out.push(list-get(values, index))
+
+      save index, add(index, 1)
+
+  back out
+
+# Mutate a byte buffer deterministically using `strategy` and
+# `seed`.
+task mutate-bytes
+  take input, like bytes
+  take strategy, like mutation-strategy
+  take seed, like number
+  take partner, like bytes
+    fall from-text('')
+  like bytes
+
+  firm state, seed-state(seed)
+  firm octets, to-byte-list(input)
+  firm total, list-length(octets)
+
+  sift strategy
+    case bit-flip
+      fork test, is-equal(total, 0)
+        hold
+          flex single, make list
+          single.push(draw-between(state, 0, 255))
+
+          back from-byte-list(single)
+
+      flex copy-list, slice-numbers(octets, 0, total)
+      firm target-at, draw-between(state, 0, subtract(total, 1))
+      firm bit-index, draw-between(state, 0, 7)
+      firm mask, shift-left(1, bit-index)
+      firm flipped, bitwise-exclusive-or(list-get(copy-list, target-at), mask)
+
+      list-set(copy-list, target-at, flipped)
+      back from-byte-list(copy-list)
+
+    case insert
+      firm insert-at, draw-between(state, 0, total)
+      firm inserted-byte, draw-between(state, 0, 255)
+      flex out, make list
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, insert-at)
+        hook hold
+          out.push(list-get(octets, index))
+
+          save index, add(index, 1)
+
+      out.push(inserted-byte)
+
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          out.push(list-get(octets, index))
+
+          save index, add(index, 1)
+
+      back from-byte-list(out)
+
+    case remove
+      fork test, is-equal(total, 0)
+        hold back input
+
+      firm start-at, draw-between(state, 0, subtract(total, 1))
+      firm remaining, subtract(total, start-at)
+      flex max-drop, 4
+
+      fork test, is-below(remaining, max-drop)
+        hold
+          save max-drop, remaining
+
+      firm drop-count, draw-between(state, 1, max-drop)
+      firm end-at, add(start-at, drop-count)
+      flex out, make list
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, start-at)
+        hook hold
+          out.push(list-get(octets, index))
+
+          save index, add(index, 1)
+
+      save index, end-at
+
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          out.push(list-get(octets, index))
+
+          save index, add(index, 1)
+
+      back from-byte-list(out)
+
+    case splice
+      firm other-octets, to-byte-list(partner)
+      firm other-total, list-length(other-octets)
+
+      fork test, is-equal(other-total, 0)
+        hold
+          back
+            mutate-bytes
+              bind input, input
+              bind strategy, make insert
+              bind seed, add(seed, 1)
+              bind partner, partner
+
+      firm cut-left, draw-between(state, 0, total)
+      firm cut-right, draw-between(state, 0, other-total)
+      flex out, slice-numbers(octets, 0, cut-left)
+      flex index, cut-right
+
+      walk test
+        hook test, is-below(index, other-total)
+        hook hold
+          out.push(list-get(other-octets, index))
+
+          save index, add(index, 1)
+
+      back from-byte-list(out)
+
+    case boundary
+      firm interesting, boundary-bytes()
+      firm pick
+        list-get interesting
+          draw-between(state, 0, subtract(list-length(interesting), 1))
+
+      fork test, is-equal(total, 0)
+        hold
+          flex single, make list
+          single.push(pick)
+
+          back from-byte-list(single)
+
+      flex copy-list, slice-numbers(octets, 0, total)
+      firm target-at, draw-between(state, 0, subtract(total, 1))
+
+      list-set(copy-list, target-at, pick)
+      back from-byte-list(copy-list)
+
+# Mutate a text string deterministically using `strategy` and
+# `seed`.
+task mutate-text
+  take input, like text
+  take strategy, like mutation-strategy
+  take seed, like number
+  take partner, like text
+    fall ''
+  like text
+
+  firm state, seed-state(seed)
+  firm total, rune-count(input)
+
+  sift strategy
+    case bit-flip
+      fork test, is-equal(total, 0)
+        hold back rune-to-text(draw-between(state, 33, 126))
+
+      firm target-at, draw-between(state, 0, subtract(total, 1))
+      firm code, rune-code-at(input, target-at)
+      firm bit, shift-left(1, draw-between(state, 0, 5))
+      flex flipped, bitwise-exclusive-or(code, bit)
+      firm too-low, is-below(flipped, 32)
+      firm too-high, is-above(flipped, 126)
+
+      fork test, or(too-low, too-high)
+        hold
+          save flipped, add(32, modulo(flipped, 95))
+
+      firm prefix, substring(input, 0, target-at)
+      firm suffix, substring(input, add(target-at, 1), total)
+
+      back '{prefix}{rune-to-text(flipped)}{suffix}'
+
+    case insert
+      firm insert-at, draw-between(state, 0, total)
+      firm glyph, rune-to-text(draw-between(state, 32, 126))
+      firm prefix, substring(input, 0, insert-at)
+      firm suffix, substring(input, insert-at, total)
+
+      back '{prefix}{glyph}{suffix}'
+
+    case remove
+      fork test, is-equal(total, 0)
+        hold back input
+
+      firm start-at, draw-between(state, 0, subtract(total, 1))
+      firm prefix, substring(input, 0, start-at)
+      firm suffix, substring(input, add(start-at, 1), total)
+
+      back '{prefix}{suffix}'
+
+    case splice
+      firm other-total, rune-count(partner)
+
+      fork test, is-equal(other-total, 0)
+        hold
+          back
+            mutate-text
+              bind input, input
+              bind strategy, make insert
+              bind seed, add(seed, 1)
+              bind partner, partner
+
+      firm cut-left, draw-between(state, 0, total)
+      firm cut-right, draw-between(state, 0, other-total)
+      firm prefix, substring(input, 0, cut-left)
+      firm suffix, substring(partner, cut-right, other-total)
+
+      back '{prefix}{suffix}'
+
+    case boundary
+      firm interesting, boundary-texts()
+      firm token
+        list-get interesting
+          draw-between(state, 0, subtract(list-length(interesting), 1))
+      firm insert-at, draw-between(state, 0, total)
+      firm prefix, substring(input, 0, insert-at)
+      firm suffix, substring(input, insert-at, total)
+
+      back '{prefix}{token}{suffix}'
+
+# Invoke a fuzz target safely, capturing raised exceptions as a
+# signature.
+task probe-target, mark private
+  take target
+    like task
+      take input, like bytes
+      like maybe, like text
+  take input, like bytes
+  like maybe, like text
+
+  fork
+    mark unsafe
+    back target(input)
+
+  halt take
+    take failure
+    back make some, bind value, 'exception'
+
+# Pick a mutation strategy deterministically from `choice` in
+# `0..4`.
+task strategy-from-index, mark private
+  take choice, like number
+  like mutation-strategy
+
+  fork test, is-equal(choice, 0)
+    hold back make bit-flip
+    hook test, is-equal(choice, 1)
+    hold back make insert
+    hook test, is-equal(choice, 2)
+    hold back make remove
+    hook test, is-equal(choice, 3)
+    hold back make splice
+    miss back make boundary
+
+# Build a byte buffer omitting a contiguous range
+# `[start, end)`.
+task drop-byte-range, mark private
+  take octets, like list, like number
+  take start, like number
+  take end, like number
+  like bytes
+
+  flex out, make list
+  firm total, list-length(octets)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, start)
+    hook hold
+      out.push(list-get(octets, index))
+
+      save index, add(index, 1)
+
+  save index, end
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      out.push(list-get(octets, index))
+
+      save index, add(index, 1)
+
+  back from-byte-list(out)
+
+# Minimize a failing byte input using delta-debugging chunk and
+# byte removal.
+task minimize-bytes
+  take input, like bytes
+  take maximum-steps, like number
+  take is-failing
+    like task
+      take candidate, like bytes
+      like boolean
+  like bytes
+
+  flex current, input
+  flex steps, 0
+  flex progressed, true
+
+  walk test
+    hook test, and(progressed, is-below(steps, maximum-steps))
+    hook hold
+      save progressed, false
+      firm octets, to-byte-list(current)
+      firm total, list-length(octets)
+
+      fork test, is-above(total, 1)
+        hold
+          firm half, divide(total, 2)
+          firm first-half, from-byte-list(slice-numbers(octets, 0, half))
+
+          fork test, is-failing(first-half)
+            hold
+              save current, first-half
+              save steps, add(steps, 1)
+              save progressed, true
+            miss
+              firm second-half, from-byte-list(slice-numbers(octets, half, total))
+
+              fork test, is-failing(second-half)
+                hold
+                  save current, second-half
+                  save steps, add(steps, 1)
+                  save progressed, true
+
+      fork test, and(not(progressed), is-above(total, 0))
+        hold
+          flex index, 0
+
+          walk test
+            hook test
+              and
+                not(progressed)
+                is-below(index, total)
+                is-below(steps, maximum-steps)
+            hook hold
+              firm candidate, drop-byte-range(octets, index, add(index, 1))
+
+              fork test, is-failing(candidate)
+                hold
+                  save current, candidate
+                  save steps, add(steps, 1)
+                  save progressed, true
+
+              save index, add(index, 1)
+
+  back current
+
+# Minimize a failing byte input against a `target` returning
+# failure signatures.
+task minimize-for-signature, mark private
+  take input, like bytes
+  take expected-signature, like text
+  take maximum-steps, like number
+  take target
+    like task
+      take candidate, like bytes
+      like maybe, like text
+  like bytes
+
+  flex current, input
+  flex steps, 0
+  flex progressed, true
+
+  walk test
+    hook test, and(progressed, is-below(steps, maximum-steps))
+    hook hold
+      save progressed, false
+      firm octets, to-byte-list(current)
+      firm total, list-length(octets)
+
+      fork test, is-above(total, 1)
+        hold
+          firm half, divide(total, 2)
+          firm first-half, from-byte-list(slice-numbers(octets, 0, half))
+          firm first-hit, probe-target(target, first-half)
+
+          sift first-hit
+            case some
+              link value, name found-signature
+
+              fork test, is-equal(found-signature, expected-signature)
+                hold
+                  save current, first-half
+                  save steps, add(steps, 1)
+                  save progressed, true
+
+            case none
+              firm skip, 0
+
+          fork test, not(progressed)
+            hold
+              firm second-half, from-byte-list(slice-numbers(octets, half, total))
+              firm second-hit, probe-target(target, second-half)
+
+              sift second-hit
+                case some
+                  link value, name found-signature
+
+                  fork test, is-equal(found-signature, expected-signature)
+                    hold
+                      save current, second-half
+                      save steps, add(steps, 1)
+                      save progressed, true
+
+                case none
+                  firm skip, 0
+
+      fork test, and(not(progressed), is-above(total, 0))
+        hold
+          flex index, 0
+
+          walk test
+            hook test
+              and
+                not(progressed)
+                is-below(index, total)
+                is-below(steps, maximum-steps)
+            hook hold
+              firm candidate, drop-byte-range(octets, index, add(index, 1))
+              firm hit, probe-target(target, candidate)
+
+              sift hit
+                case some
+                  link value, name found-signature
+
+                  fork test, is-equal(found-signature, expected-signature)
+                    hold
+                      save current, candidate
+                      save steps, add(steps, 1)
+                      save progressed, true
+
+                case none
+                  firm skip, 0
+
+              save index, add(index, 1)
+
+  back current
+
+# Corpus-driven mutation fuzzer tracking unique failures and
+# minimizing seeds.
+form fuzz-runner, mark shared
+  link corpus, like list, like bytes
+  link options, like fuzz-options
+
+  # Add a raw byte seed to the fuzzing corpus.
+  task add-seed
+    take self
+    take seed-bytes, like bytes
+    like fuzz-runner
+
+    self.corpus.push(seed-bytes)
+    back self
+
+  # Add a UTF-8 text seed to the fuzzing corpus.
+  task add-text-seed
+    take self
+    take seed-text, like text
+    like fuzz-runner
+
+    self.corpus.push(from-text(seed-text))
+    back self
+
+  # Run deterministic corpus mutations against `target`,
+  # deduplicating and minimizing unique crash signatures.
+  task run
+    take self
+    take target
+      like task
+        take input, like bytes
+        like maybe, like text
+    like fuzz-report
+
+    fork test, is-equal(list-length(self.corpus), 0)
+      hold
+        firm empty-text, ''
+        firm empty-seed, from-text(empty-text)
+
+        self.corpus.push(empty-seed)
+
+    firm state, seed-state(self.options.seed)
+
+    flex seen-signatures, make hash
+    flex failures, make list
+    flex iteration, 0
+
+    walk test
+      hook test, is-below(iteration, self.options.iterations)
+      hook hold
+        firm corpus-total, list-length(self.corpus)
+        firm seed-index, draw-between(state, 0, subtract(corpus-total, 1))
+        firm partner-index, draw-between(state, 0, subtract(corpus-total, 1))
+        firm base-input, list-get(self.corpus, seed-index)
+        firm partner-input, list-get(self.corpus, partner-index)
+        firm strategy, strategy-from-index(draw-between(state, 0, 4))
+        firm step-seed, draw-between(state, 1, 2147483647)
+        flex mutated
+          mutate-bytes
+            bind input, base-input
+            bind strategy, strategy
+            bind seed, step-seed
+            bind partner, partner-input
+
+        # Enforce maximum input length cap.
+        fork test, is-above(bytes-length(mutated), self.options.maximum-length)
+          hold
+            firm byte-values, to-byte-list(mutated)
+            save mutated
+              from-byte-list(slice-numbers(byte-values, 0, self.options.maximum-length))
+
+        firm outcome, probe-target(target, mutated)
+
+        sift outcome
+          case some
+            link value, name crash-signature
+
+            fork test, not(hash-has(seen-signatures, crash-signature))
+              hold
+                hash-set(seen-signatures, crash-signature, true)
+
+                firm minimized
+                  minimize-for-signature
+                    bind input, mutated
+                    bind expected-signature, crash-signature
+                    bind maximum-steps, self.options.minimize-steps
+                    bind target, target
+
+                failures.push
+                  make fuzz-failure
+                    bind input-bytes, mutated
+                    bind minimized-bytes, minimized
+                    bind seed-index, seed-index
+                    bind iteration, iteration
+                    bind signature, crash-signature
+
+          case none
+            firm skip, 0
+
+        save iteration, add(iteration, 1)
+
+    back
+      make fuzz-report
+        bind iterations-run, self.options.iterations
+        bind corpus-size, list-length(self.corpus)
+        bind unique-failures, failures
+        bind passed, is-equal(list-length(failures), 0)
+
+# Create a fresh corpus fuzz runner with `options`.
+task make-runner
+  take options, like fuzz-options
+    fall make fuzz-options
+  like fuzz-runner
+
+  flex initial-corpus, make list
+
+  back
+    make fuzz-runner
+      bind corpus, initial-corpus
+      bind options, options

@@ -1,5 +1,5 @@
-# The native term binary: emits deck/command/code/line/base.tree for
-# Rust and builds the release binary via cargo.
+# The native term binary: emits deck/command/code/line/base.tree
+# for Rust and builds the release binary via cargo.
 #
 # Pure Term port of native-build.ts using @term/base/*. Run via
 # `term run native -- native [options]` or
@@ -215,6 +215,13 @@ form binary-discovery-request
   link profile-directory, like text, fall 'release'
   link cargo-target-directory, like text, fall ''
   link message-json-output, like text, fall ''
+
+form native-builder
+  link executable, like text
+  link prefix-arguments, like list, like text
+  link label, like text
+  link is-native, like boolean
+  link artifact-hash, like text
 
 # ---- basic helpers ----
 task fail-native
@@ -2551,6 +2558,254 @@ task cli-line-entry
 
   back 'code/line/base.tree'
 
+task resolve-verified-stage0-native-binary, mark private
+  take root, like text
+  like text
+
+  firm pin-path, path-join(root, 'task/stage0.json')
+
+  fork test, not(path-exists(pin-path))
+    hold back ''
+
+  flex parsed, make-object()
+  flex parsed-ok, true
+
+  fork
+    mark unsafe
+    save parsed, json-parse(read-file(pin-path))
+
+  halt take
+    take _problem
+    save parsed-ok, false
+
+  fork test, or(not(parsed-ok), not(is-object(parsed)))
+    hold back ''
+
+  firm platform-key, '{read-platform()}-{read-architecture()}'
+  flex default-binary, 'term'
+
+  fork test, is-equal(read-platform(), 'win32')
+    hold
+      save default-binary, 'term.exe'
+
+  flex stage0-native-identifier, ''
+  flex binary-name, default-binary
+  firm native-platforms, get-field(parsed, 'native_platforms')
+
+  fork test, is-object(native-platforms)
+    hold
+      firm platform-entry, get-field(native-platforms, platform-key)
+
+      fork test, is-object(platform-entry)
+        hold
+          save stage0-native-identifier, field-text(platform-entry, 'id')
+          firm named, field-text(platform-entry, 'binary')
+
+          fork test, is-unequal(named, '')
+            hold
+              save binary-name, named
+
+  fork test, is-equal(stage0-native-identifier, '')
+    hold
+      firm platforms, get-field(parsed, 'platforms')
+
+      fork test, is-object(platforms)
+        hold
+          firm platform-entry, get-field(platforms, platform-key)
+
+          fork test, is-object(platform-entry)
+            hold
+              save stage0-native-identifier, field-text(platform-entry, 'id')
+              firm named, field-text(platform-entry, 'binary')
+
+              fork test, is-unequal(named, '')
+                hold
+                  save binary-name, named
+
+  fork test, is-equal(stage0-native-identifier, '')
+    hold
+      save stage0-native-identifier, field-text(parsed, 'native_id')
+
+  fork test
+    and
+      is-equal(stage0-native-identifier, '')
+      is-equal(field-text(parsed, 'kind'), 'native')
+    hold
+      save stage0-native-identifier, field-text(parsed, 'id')
+
+  fork test, is-equal(stage0-native-identifier, '')
+    hold back ''
+
+  firm stage0-root
+    path-join path-join(known-directory('home'), '.base/@term/code/stage0')
+      stage0-native-identifier
+  firm candidate, path-join(stage0-root, binary-name)
+
+  fork test, not(path-exists(candidate))
+    hold back ''
+  fork test, is-unequal(sha256-of-file(candidate), stage0-native-identifier)
+    hold back ''
+
+  back candidate
+
+task verify-workspace-native-freshness, mark private
+  take root, like text
+  take binary-path, like text
+  take binary-relative, like text
+  like boolean
+
+  firm manifest-path, path-join(root, 'host/native/artifact-manifest.json')
+
+  fork test, not(path-exists(manifest-path))
+    hold back false
+
+  flex manifest, make-object()
+  flex parsed-ok, true
+
+  fork
+    mark unsafe
+    save manifest, json-parse(read-file(manifest-path))
+
+  halt take
+    take _problem
+    save parsed-ok, false
+
+  fork test, or(not(parsed-ok), not(is-object(manifest)))
+    hold back false
+  fork test, is-unequal(field-number(manifest, 'schema'), 1)
+    hold back false
+
+  firm output-hashes, get-field(manifest, 'outputHashes')
+
+  fork test, not(is-object(output-hashes))
+    hold back false
+
+  flex expected-hash, field-text(output-hashes, binary-relative)
+
+  fork test, is-equal(expected-hash, '')
+    hold
+      save expected-hash, field-text(output-hashes, 'host/native/term')
+
+  fork test
+    or
+      is-equal(expected-hash, '')
+      is-unequal(expected-hash, sha256-of-file(binary-path))
+    hold back false
+
+  firm port-manifest-path, path-join(root, '.base/@term/code/port-build.json')
+  firm recorded-port-hash, field-text(manifest, 'portManifestHash')
+
+  fork test
+    and
+      path-exists(port-manifest-path)
+      is-unequal(recorded-port-hash, '')
+      is-unequal(sha256-of-file(port-manifest-path), recorded-port-hash)
+    hold back false
+
+  back true
+
+# Select the fastest verified Term compiler binary for
+# `make:native` and `--emit-only`: prefers native
+# `host/native/term` or verified pinned native `stage0`, falling
+# back cleanly to `node host/line.js` only when no native binary
+# is available (or when `TERM_NATIVE_BUILDER=node`).
+task resolve-native-builder
+  take root, like text
+  take strict, like boolean
+    fall false
+  take self-replacing, like boolean
+    fall false
+  like native-builder
+
+  firm line-path, path-join(root, 'host/line.js')
+  flex force-node, false
+
+  fork test
+    or
+      and
+        has-variable('TERM_NATIVE_BUILDER')
+        is-equal(to-lower-case(trim(variable('TERM_NATIVE_BUILDER'))), 'node')
+      and
+        has-variable('TERM_LAUNCH_ENGINE')
+        is-equal(to-lower-case(trim(variable('TERM_LAUNCH_ENGINE'))), 'node')
+    hold
+      save force-node, true
+
+  fork test, not(force-node)
+    hold
+      firm host-platform, read-platform()
+      flex binary-name, 'term'
+
+      fork test, is-equal(host-platform, 'win32')
+        hold
+          save binary-name, 'term.exe'
+
+      firm local-binary, path-join(path-join(root, 'host/native'), binary-name)
+      firm local-relative, 'host/native/{binary-name}'
+
+      fork test, path-exists(local-binary)
+        hold
+          flex usable, true
+
+          fork test, strict
+            hold
+              save usable
+                verify-workspace-native-freshness(root, local-binary, local-relative)
+
+          fork test, usable
+            hold
+              flex run-binary, local-binary
+
+              fork test
+                and
+                  self-replacing
+                  is-equal(host-platform, 'win32')
+                hold
+                  firm staging-directory, path-join(root, '.base/@term/code/native')
+
+                  make-folder staging-directory
+
+                  firm staged-binary
+                    path-join staging-directory
+                      'builder-{read-process().id}-{version4()}.exe'
+
+                  copy-path local-binary, staged-binary
+
+                  save run-binary, staged-binary
+
+              back
+                make native-builder
+                  bind executable, run-binary
+                  bind prefix-arguments, make list
+                  bind label, 'native host/native/{binary-name}'
+                  bind is-native, true
+                  bind artifact-hash, sha256-of-file(local-binary)
+
+      firm stage0-binary, resolve-verified-stage0-native-binary(root)
+
+      fork test, is-unequal(stage0-binary, '')
+        hold
+          back
+            make native-builder
+              bind executable, stage0-binary
+              bind prefix-arguments, make list
+              bind label, 'native stage0'
+              bind is-native, true
+              bind artifact-hash, sha256-of-file(stage0-binary)
+
+  flex node-prefix, like list, like text
+    make list
+
+  node-prefix.push line-path
+
+  back
+    make native-builder
+      bind executable, 'node'
+      bind prefix-arguments, node-prefix
+      bind label, 'node host/line.js'
+      bind is-native, false
+      bind artifact-hash, sha256-of-file(line-path)
+
 task emit-crate-only, mark async
   take root, like text
   take out-arg, like text
@@ -2561,13 +2816,19 @@ task emit-crate-only, mark async
     and
       has-variable('TERM_VERIFY_STRICT')
       is-equal(trim(variable('TERM_VERIFY_STRICT')), '1')
-  firm freshness, verify-host-line-freshness(root, strict-freshness)
+  firm builder, resolve-native-builder(root, strict-freshness, false)
+  flex artifact-hash, builder.artifact-hash
 
-  fork test, not(freshness.ok)
+  fork test, not(builder.is-native)
     hold
-      fail-native freshness.reason
+      firm freshness, verify-host-line-freshness(root, strict-freshness)
 
-  firm line, path-join(root, 'host/line.js')
+      fork test, not(freshness.ok)
+        hold
+          fail-native freshness.reason
+
+      save artifact-hash, freshness.artifact-hash
+
   firm call-dir, path-join(root, 'deck/command')
   firm entry, cli-line-entry(call-dir)
   firm work-dir, path-join(root, '.base/@term/code/native')
@@ -2581,11 +2842,13 @@ task emit-crate-only, mark async
   firm env, make-node-heap-env(true, toolchain)
   firm started, now-instant().to-epoch-milliseconds()
 
-  log 'make:native: emitting pinned Rust workspace ({entry}) into {out-dir}'
+  log 'make:native: emitting pinned Rust workspace ({entry}) via {builder.label} into {out-dir}'
 
   flex args, make list
+  walk builder.prefix-arguments
+    take prefix-argument
+    args.push prefix-argument
 
-  args.push line
   args.push 'build'
   args.push entry
   args.push '--emit'
@@ -2597,7 +2860,7 @@ task emit-crate-only, mark async
   args.push 'never'
   args.push '--no-progress'
 
-  flex code, run-attached('node', args, call-dir, env)
+  flex code, run-attached(builder.executable, args, call-dir, env)
 
   fork test, is-unequal(code, 0)
     hold
@@ -2694,7 +2957,7 @@ task emit-crate-only, mark async
   save rec
     set-field(rec, 'forwardedTasks', to-json-string-array(scanned.forwarded-tasks))
   save rec, set-field(rec, 'forwarded', to-json-string-array(scanned.forwarded))
-  save rec, set-field(rec, 'artifact_hash', from-text(freshness.artifact-hash))
+  save rec, set-field(rec, 'artifact_hash', from-text(artifact-hash))
   save rec
     set-field rec, 'workspace_members', to-json-string-array(exported.workspace-members)
 
@@ -2847,10 +3110,18 @@ task build-local-default, mark async
   firm binary, path-join(host-dir, 'term{exe-suffix}')
   firm record-file, path-join(host-dir, 'build.json')
   firm artifact-manifest-file, path-join(host-dir, 'artifact-manifest.json')
+  firm strict-freshness
+    and
+      has-variable('TERM_VERIFY_STRICT')
+      is-equal(trim(variable('TERM_VERIFY_STRICT')), '1')
+  firm builder, resolve-native-builder(root, strict-freshness, true)
 
-  fork test, not(path-exists(line))
+  fork test
+    and
+      not(builder.is-native)
+      not(path-exists(line))
     hold
-      fail-native 'there is no node build at {line}: run pnpm run make:cli first'
+      fail-native 'there is no native binary or node build at {line}: run pnpm run make:cli first'
 
   make-folder work-dir
 
@@ -2859,9 +3130,14 @@ task build-local-default, mark async
   clean-parent-term-vars keep-profile
 
   firm env, make-node-heap-env(false, '', profile)
-  firm local-release-profile, resolve-release-cargo-profile(false)
 
-  apply-release-cargo-profile env, local-release-profile
+  fork test, is-equal(profile, 'release')
+    hold
+      firm local-release-profile, resolve-release-cargo-profile(false)
+
+      apply-release-cargo-profile env, local-release-profile
+    miss
+      env.set 'CARGO_INCREMENTAL', '1'
 
   firm started, now-instant().to-epoch-milliseconds()
   flex units-note, ''
@@ -2870,11 +3146,13 @@ task build-local-default, mark async
     hold
       save units-note, ' --units'
 
-  log 'make:native: term build {entry} --emit rust{units-note} --compile --profile {profile} (deck/command)'
+  log 'make:native: term build {entry} --emit rust{units-note} --compile --profile {profile} via {builder.label} (deck/command)'
 
   flex args, make list
+  walk builder.prefix-arguments
+    take prefix-argument
+    args.push prefix-argument
 
-  args.push line
   args.push 'build'
   args.push entry
   args.push '--emit'
@@ -2899,7 +3177,7 @@ task build-local-default, mark async
   args.push 'never'
   args.push '--no-progress'
 
-  flex code, run-attached('node', args, call-dir, env)
+  flex code, run-attached(builder.executable, args, call-dir, env)
 
   fork test, is-unequal(code, 0)
     hold
@@ -2992,7 +3270,11 @@ task build-local-default, mark async
   write-text-if-changed-or-fail record-file, '{stringify-indented(rec, 2)}\n'
 
   firm artifact-manifest
-    build-native-artifact-manifest(root, binary, 'deck/command/{entry}', profile, use-units)
+    build-native-artifact-manifest root
+      binary
+      'deck/command/{entry}'
+      profile
+      use-units
 
   write-atomic-text-or-fail artifact-manifest-file, artifact-manifest
   log 'make:native: host/native/term ({profile}{units-note}), {bytes} bytes, in {elapsed-seconds(started)} s'

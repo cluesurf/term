@@ -497,6 +497,56 @@ form separate-given
   # positions are preserved
   link source-map, like boolean
     need false
+  # optional persistent Red-Green Salsa query database reused
+  # across repeated `compile-separate` calls; when omitted, a
+  # process-shared persistent database keyed by environment and
+  # checker switches is reused automatically
+  link query-database, like maybe, like query-database
+    need false
+
+# process-shared registry of persistent Red-Green Salsa query
+# databases keyed by build environment and checker switches
+form persistent-query-store, mark shared
+  link databases
+    like hash
+      like text
+      like query-database
+
+firm persistent-query-databases, make persistent-query-store, bind databases, make hash
+
+# return the persistent Red-Green Salsa query database for
+# `key`, allocating it once and reusing it across incremental
+# builds
+task persistent-query-database-for
+  take key, like text
+  like query-database
+
+  fork test, persistent-query-databases.databases.has(key)
+    hold back persistent-query-databases.databases.get(key)
+
+  firm created, make-query-database()
+  save persistent-query-databases.databases.{key}, created
+
+  back created
+
+# clear every process-shared persistent query database (used by
+# isolated tests)
+task reset-persistent-query-databases
+  like void
+
+  save persistent-query-databases.databases, make hash
+
+task active-query-database-of, mark private
+  take given, like separate-given
+  like query-database
+
+  sift given.query-database
+    case some
+      link provided
+      back provided
+    case none
+      flex switch-key, given.switch-key
+      back persistent-query-database-for('{given.env}|{switch-key()}')
 
 # THE RUN'S STATE, made by the face and passed down as
 # compile/program-driver.tree's `driver-state` is: the linear
@@ -1756,15 +1806,23 @@ task defs-of
 
   back name-defs(surface, run.tasks.outward)
 
-# the build's name index grown to hold every unit before `up-to`
+# the build's name index grown to hold every committed unit
+# before `up-to` (capped at `run.builds.length` so independent
+# units in the same wave never touch uncommitted siblings)
 task index-names
   take run, like separate-run
   take up-to, like number
   like boolean
   mark private
 
+  flex limit, up-to
+
+  fork test, is-above(limit, run.builds.length)
+    hold
+      save limit, run.builds.length
+
   walk test
-    hook test, is-below(run.unit-defs.length, up-to)
+    hook test, is-below(run.unit-defs.length, limit)
     hook hold
       flex unit, run.unit-defs.length
       flex defs, defs-of(run, get(run.builds, unit))
@@ -2071,8 +2129,14 @@ task carried-grown-to
   like boolean
   mark private
 
+  flex limit, up-to
+
+  fork test, is-above(limit, run.builds.length)
+    hold
+      save limit, run.builds.length
+
   walk test
-    hook test, is-below(run.carried-grown, up-to)
+    hook test, is-below(run.carried-grown, limit)
     hook hold
       flex unit, run.carried-grown
 
@@ -4104,6 +4168,191 @@ task wave-digest
 
   back hash-fields(sort(pairs, from-texts))
 
+# paired canonical order and remapped waves computed in one
+# single `unit-waves` pass (zero duplicate condensation walks)
+form waves-and-order
+  link order, like list, like list, like text
+  link waves, like list, like unit-wave
+
+# compute canonical wave-layered `order` AND remapped `waves`
+# (where each `wave.units` lists the exact indices into `order`)
+# in a single pass
+task unit-waves-and-order
+  take raw-units, like list, like list, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take held, like portable
+  like waves-and-order
+
+  firm raw-waves, unit-waves(raw-units, edges, held)
+
+  flex order, make list
+  flex waves, make list
+  flex next-index, 0
+
+  walk raw-waves
+    take wave
+    flex remapped, make list
+
+    walk wave.units
+      take raw-index
+      push(order, get(raw-units, raw-index))
+      push(remapped, next-index)
+
+      save next-index, add(next-index, 1)
+
+    push waves
+      make unit-wave
+        bind level, wave.level
+        bind units, remapped
+        bind labels, wave.labels
+
+  back
+    make waves-and-order
+      bind order, order
+      bind waves, waves
+
+# one bounded parallel batch carved out of a Tarjan SCC wave
+form unit-wave-batch
+  link level, like number
+  link batch-index, like number
+  link units, like list, like number
+  link labels, like list, like text
+  link member-files, like list, like list, like text
+
+# partition Tarjan SCC topological waves into deterministic
+# bounded parallel batches (at most `max-concurrency`
+# independent units per batch) while preserving exact dependency
+# levels and canonical portable ordering
+task schedule-scc-wave-batches
+  take files, like list, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take decks, like list, like deck-root
+  take max-concurrency, like number
+  like list, like unit-wave-batch
+
+  flex limit, max-concurrency
+
+  fork test, is-below(limit, 1)
+    hold
+      save limit, 1
+
+  firm held, portable-by(decks)
+  firm scheduled, unit-waves-and-order(units(files, edges), edges, held)
+  flex batches, make list
+
+  walk scheduled.waves
+    take wave
+    flex cursor, 0
+    flex batch-index, 0
+
+    walk test
+      hook test, is-below(cursor, wave.units.length)
+      hook hold
+        flex batch-units, make list
+        flex batch-labels, make list
+        flex batch-members, make list
+        flex taken, 0
+
+        walk test
+          hook test
+            and
+              is-below(cursor, wave.units.length)
+              is-below(taken, limit)
+          hook hold
+            firm unit-index, get(wave.units, cursor)
+
+            push(batch-units, unit-index)
+            push(batch-labels, get(wave.labels, cursor))
+            push(batch-members, get(scheduled.order, unit-index))
+
+            save cursor, add(cursor, 1)
+            save taken, add(taken, 1)
+
+        push batches
+          make unit-wave-batch
+            bind level, wave.level
+            bind batch-index, batch-index
+            bind units, batch-units
+            bind labels, batch-labels
+            bind member-files, batch-members
+
+        save batch-index, add(batch-index, 1)
+
+  back batches
+
+# one unit's completion record produced by parallel wave workers
+form wave-unit-outcome
+  link slot, like number
+  link label, like text
+  link digest, like text
+  link reused, like boolean
+
+# deterministically merge out-of-order parallel wave outcomes
+# into canonical `wave-labels` slot order so downstream commits
+# and digests never depend on worker completion timing
+task merge-wave-outcomes
+  take wave-labels, like list, like text
+  take outcomes, like list, like wave-unit-outcome
+  like list, like wave-unit-outcome
+
+  flex by-slot
+    like hash
+      like number
+      like wave-unit-outcome
+    make hash
+  flex by-label
+    like hash
+      like text
+      like wave-unit-outcome
+    make hash
+
+  walk outcomes
+    take item
+    save by-slot.{item.slot}, item
+    save by-label.{item.label}, item
+
+  flex ordered, make list
+  flex slot-index, 0
+
+  walk wave-labels
+    take label
+
+    fork test, by-slot.has(slot-index)
+      hold
+        push(ordered, by-slot.get(slot-index))
+      miss
+        fork test, by-label.has(label)
+          hold
+            push(ordered, by-label.get(label))
+
+    save slot-index, add(slot-index, 1)
+
+  back ordered
+
+# internal prepared state for one unit inside an active wave
+form wave-unit-prepared, mark hide
+  link at, like number
+  link group, like list, like text
+  link label, like text
+  link entry, like boolean
+  link as-import, like text
+  link asked-first, like text
+  link first-key, like text
+  link state, like unit-state
+
+# internal execution outcome for one unit inside an active wave
+form wave-unit-executed, mark hide
+  link prepared, like wave-unit-prepared
+  link cached, like unit-answer
+  link import-built, like boolean
+  link import-reused, like boolean
+
 # each unit's transitive dependency units, from the
 # condensation: its direct ones in the order its files' edges
 # name them, each with everything it reaches
@@ -4333,7 +4582,9 @@ task compile-separate
     take unit
     push(files, unit.file)
 
-  flex order, wave-order(units(files, edges), edges, held-roots)
+  firm scheduled, unit-waves-and-order(units(files, edges), edges, held-roots)
+
+  flex order, scheduled.order
   flex by-file, make hash
 
   walk sources
@@ -4360,6 +4611,8 @@ task compile-separate
     hold
       save proving, every-proving(order)
 
+  firm active-query-database, active-query-database-of(given)
+
   flex run
     make separate-run
       bind source, source
@@ -4383,7 +4636,7 @@ task compile-separate
       bind carried-grown, 0
       bind entry-program, make none
       bind twice-queue, make list
-      bind query-database, make-query-database()
+      bind query-database, active-query-database
       bind canonical-file-hashes, make hash
   flex built, make list
   flex reused, make list
@@ -4409,233 +4662,291 @@ task compile-separate
   flex rolls, make list
   flex surface-program, make list
   flex role-of, given.role-of
-  flex ui, 0
 
-  walk order
-    take group
-    flex label, join(group, '+')
+  # Execute independent Tarjan SCC units wave-by-wave: every
+  # unit in a wave depends only on already-committed earlier
+  # waves, and wave outputs commit in strict canonical slot
+  # order so artifacts, diagnostics, and hashes are 100%
+  # deterministic.
+  walk scheduled.waves
+    take wave
 
-    # THE ENTRY'S OWN UNIT IS CHECKED AS THE ENTRY, and any
-    # other unit under a name no statement carries, so its
-    # answer does not depend on which entry reached it. A
-    # ONE-FILE UNIT IS CHECKED AS ITSELF, whichever entry
-    # reached it, and asked again as an import only when that
-    # fails
-    flex entry, false
+    # Phase A: prepare all independent unit states for this wave
+    # from already-committed upstream waves.
+    flex prepared-wave, like list, like wave-unit-prepared
+      make list
 
-    walk group
-      take file
+    walk wave.units
+      take ui
+      flex group, get(order, ui)
+      flex label, join(group, '+')
 
-      fork test, is-equal(file, source.file)
-        hold
-          save entry, true
+      # THE ENTRY'S OWN UNIT IS CHECKED AS THE ENTRY, and any
+      # other unit under a name no statement carries, so its
+      # answer does not depend on which entry reached it. A
+      # ONE-FILE UNIT IS CHECKED AS ITSELF, whichever entry
+      # reached it, and asked again as an import only when that
+      # fails
+      flex entry, false
 
-    flex first-file, get(group, 0)
-    flex as-import, '{first-file}#unit'
-    flex as-self, make none
-    flex asked-first, as-import
+      walk group
+        take file
 
-    fork test, entry
-      hold
-        save as-self, make some, source.file
-        save asked-first, source.file
-      miss
-        fork test, is-equal(group.length, 1)
+        fork test, is-equal(file, source.file)
           hold
-            save as-self, make some, first-file
-            save asked-first, first-file
+            save entry, true
 
-    # every reachable dependency unit's fingerprint: a body-only
-    # edit leaves it, and so the key, where it was
-    flex dep-hashes, make list
+      flex first-file, get(group, 0)
+      flex as-import, '{first-file}#unit'
+      flex as-self, make none
+      flex asked-first, as-import
 
-    walk reach-sorted(run, ui)
-      take d
-      flex dep-build, get(run.builds, d)
-
-      push(dep-hashes, dep-build.interface-hash)
-
-    save dep-hashes, sort(dep-hashes, from-texts)
-    flex uses-templates, false
-
-    walk group
-      take file
-      flex unit, get-or(by-file, file, source)
-      fork test
-        or
-          is-equal(role-of(file), 'view')
-          writes-fuse(unit.text)
+      fork test, entry
         hold
-          save uses-templates, true
+          save as-self, make some, source.file
+          save asked-first, source.file
+        miss
+          fork test, is-equal(group.length, 1)
+            hold
+              save as-self, make some, first-file
+              save asked-first, first-file
 
-          halt
+      # every reachable dependency unit's fingerprint: a
+      # body-only edit leaves it, and so the key, where it was
+      flex dep-hashes, make list
 
-    flex state
-      make unit-state
-        bind at, ui
-        bind files, group
-        bind label, label
-        bind entry, entry
-        bind as-import, as-import
-        bind as-self, as-self
-        bind dep-hashes, dep-hashes
-        bind uses-templates, uses-templates
-        bind used, make none
-        bind defs, make none
-        bind ran, false
-        bind answering, asked-first
-        bind trace, make list
-        bind built-answer, make none
-        bind reached-name-fields, make none
-        bind canonical-named-keys, make hash
-        bind built-canonical-reusable, make none
-    flex first-key, key-as(run, state, asked-first)
+      walk reach-sorted(run, ui)
+        take d
+        flex dep-build, get(run.builds, d)
 
-    push(closure-keys, first-key)
+        push(dep-hashes, dep-build.interface-hash)
 
-    flex cached
-      answer-unit run, state, asked-first, make some, first-key
+      save dep-hashes, sort(dep-hashes, from-texts)
+      flex uses-templates, false
 
-    # a one-file unit that fails as itself may still build as an
-    # import: an import is held only to what the program as a
-    # whole owes, as the merged build holds a module it reaches
-    sift cached.refused
-      case some
-        link found
-
+      walk group
+        take file
+        flex unit, get-or(by-file, file, source)
         fork test
-          and
-            not(entry)
-            is-unequal(asked-first, as-import)
+          or
+            is-equal(role-of(file), 'view')
+            writes-fuse(unit.text)
           hold
-            save cached, answer-unit(run, state, as-import, make none)
+            save uses-templates, true
 
-      case none
-        flex nothing, 0
+            halt
 
-    # A CYCLE'S IMPORT ANSWER IS BUILT BY ITS HEAD'S JOB
-    # (decision 088): asked `answer-as-import`, the entry's own
-    # unit of two files or more is also answered as an import
-    # after its entry answer, so of the pool's jobs only this
-    # one builds `<head>#unit` and every importer reads it back.
-    # A second compile, not a by-product: the two keys differ by
-    # the entry, and the entry answer keeps open claims and
-    # obligations the import answer drops. Counted built or
-    # reused as the entry's answer is, and asked even when the
-    # entry answer is refused, so the key still has its owner
-    fork test
-      and
-        given.answer-as-import
-        and(entry, is-above(group.length, 1))
-      hold
-        flex entry-ran, state.ran
-        save state.ran, false
-        flex imported, answer-unit(run, state, as-import, make none)
+      flex state
+        make unit-state
+          bind at, ui
+          bind files, group
+          bind label, label
+          bind entry, entry
+          bind as-import, as-import
+          bind as-self, as-self
+          bind dep-hashes, dep-hashes
+          bind uses-templates, uses-templates
+          bind used, make none
+          bind defs, make none
+          bind ran, false
+          bind answering, asked-first
+          bind trace, make list
+          bind built-answer, make none
+          bind reached-name-fields, make none
+          bind canonical-named-keys, make hash
+          bind built-canonical-reusable, make none
+      flex first-key, key-as(run, state, asked-first)
 
-        sift imported.build
-          case some
-            fork test, state.ran
-              hold
-                push(built, label)
-              miss
-                push(reused, label)
+      push prepared-wave
+        make wave-unit-prepared
+          bind at, ui
+          bind group, group
+          bind label, label
+          bind entry, entry
+          bind as-import, as-import
+          bind asked-first, asked-first
+          bind first-key, first-key
+          bind state, state
 
-          case none
-            flex nothing, 0
+    # Phase B: execute each independent unit in the wave into
+    # its wave slot without mutating committed wave outputs.
+    flex executed-wave, like list, like wave-unit-executed
+      make list
 
-        save state.ran, entry-ran
-        save state.answering, asked-first
+    walk prepared-wave
+      take prepared
+      flex state, prepared.state
+      flex cached
+        answer-unit run, state, prepared.asked-first, make some, prepared.first-key
 
-    sift cached.refused
-      case some
-        link found
-        back refused-answer(found)
-      case none
-        flex nothing, 0
+      # a one-file unit that fails as itself may still build as
+      # an import: an import is held only to what the program as
+      # a whole owes, as the merged build holds a module it
+      # reaches
+      sift cached.refused
+        case some
+          link found
 
-    sift cached.build
-      case some
-        link build
+          fork test
+            and
+              not(prepared.entry)
+              is-unequal(prepared.asked-first, prepared.as-import)
+            hold
+              save cached, answer-unit(run, state, prepared.as-import, make none)
 
-        fork test, state.ran
-          hold
-            push(built, label)
-          miss
-            push(reused, label)
+        case none
+          flex nothing, 0
 
-        push(run.builds, build)
+      # A CYCLE'S IMPORT ANSWER IS BUILT BY ITS HEAD'S JOB
+      # (decision 088): asked `answer-as-import`, the entry's
+      # own unit of two files or more is also answered as an
+      # import after its entry answer, so of the pool's jobs
+      # only this one builds `<head>#unit` and every importer
+      # reads it back.
+      flex import-built, false
+      flex import-reused, false
 
-        walk build.files
-          take emitted
-          save all-modules.{emitted.file}, emitted.emit
+      fork test
+        and
+          given.answer-as-import
+          and(prepared.entry, is-above(prepared.group.length, 1))
+        hold
+          flex entry-ran, state.ran
+          save state.ran, false
+          flex imported, answer-unit(run, state, prepared.as-import, make none)
 
-        sift build.docks
-          case some
-            link own-docks
+          sift imported.build
+            case some
+              fork test, state.ran
+                hold
+                  save import-built, true
+                miss
+                  save import-reused, true
 
-            walk own-docks
+            case none
+              flex nothing, 0
+
+          save state.ran, entry-ran
+          save state.answering, prepared.asked-first
+
+      push executed-wave
+        make wave-unit-executed
+          bind prepared, prepared
+          bind cached, cached
+          bind import-built, import-built
+          bind import-reused, import-reused
+
+    # Phase C: commit the entire wave strictly in canonical slot
+    # order so outputs, exports, diagnostics, and query-database
+    # backdating remain 100% deterministic.
+    walk executed-wave
+      take done
+      flex prepared, done.prepared
+      flex state, prepared.state
+      flex label, prepared.label
+
+      push(closure-keys, prepared.first-key)
+
+      fork test, done.import-built
+        hold
+          push(built, label)
+
+      fork test, done.import-reused
+        hold
+          push(reused, label)
+
+      sift done.cached.refused
+        case some
+          link found
+          back refused-answer(found)
+        case none
+          flex nothing, 0
+
+      sift done.cached.build
+        case some
+          link build
+
+          fork test, state.ran
+            hold
+              push(built, label)
+            miss
+              push(reused, label)
+
+          push(run.builds, build)
+          set-query-input run.query-database
+            'unit-surface:{label}'
+            build.interface-hash
+            build.interface-hash
+
+          walk build.files
+            take emitted
+            save all-modules.{emitted.file}, emitted.emit
+
+          sift build.docks
+            case some
+              link own-docks
+
+              walk own-docks
+                take one
+                push(docks, one)
+            case none
+              flex nothing, 0
+
+          sift build.roll
+            case some
+              link roll
+              flex rolled
+                make unit-roll
+                  bind label, label
+                  bind roll, roll
+
+              push(rolls, rolled)
+
+            case none
+              flex nothing, 0
+
+          walk build.warnings
+            take warned
+            push(all-warnings, warned)
+
+          fork test, prepared.entry
+            hold
+              save open-claims, build.open-claims
+              save obligations, build.obligations
+
+          # the surface, in dependency order, so a later
+          # definition of a name replaces an earlier one
+          walk build.stubs
+            take group-stubs
+
+            walk group-stubs.statements
               take one
-              push(docks, one)
-          case none
-            flex nothing, 0
 
-        sift build.roll
-          case some
-            link roll
-            flex rolled
-              make unit-roll
-                bind label, label
-                bind roll, roll
+              sift one
+                case native
+                  push(natives, one)
+                miss flex nothing, 0
 
-            push(rolls, rolled)
+              fork test, given.keep-program
+                hold
+                  push(surface-program, one)
 
-          case none
-            flex nothing, 0
+              sift exported-of(one, group-stubs.file, given)
+                case some
+                  link made
+                  flex export-key, 'value:{made.name}'
 
-        walk build.warnings
-          take warned
-          push(all-warnings, warned)
+                  fork test, made.type
+                    hold
+                      save export-key, 'type:{made.name}'
 
-        fork test, entry
-          hold
-            save open-claims, build.open-claims
-            save obligations, build.obligations
+                  save exports.{export-key}, made
 
-        # the surface, in dependency order, so a later
-        # definition of a name replaces an earlier one
-        walk build.stubs
-          take group-stubs
+                case none
+                  flex nothing, 0
 
-          walk group-stubs.statements
-            take one
-
-            sift one
-              case native
-                push(natives, one)
-              miss flex nothing, 0
-
-            fork test, given.keep-program
-              hold
-                push(surface-program, one)
-
-            sift exported-of(one, group-stubs.file, given)
-              case some
-                link made
-                flex export-key, 'value:{made.name}'
-
-                fork test, made.type
-                  hold
-                    save export-key, 'type:{made.name}'
-
-                save exports.{export-key}, made
-
-              case none
-                flex nothing, 0
-
-      case none
-        flex nothing, 0
-
-    save ui, add(ui, 1)
+        case none
+          flex nothing, 0
 
   # the entry's own spelling, warned about once, for the file
   # the build was asked for

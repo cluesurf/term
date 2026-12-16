@@ -34,10 +34,15 @@
 # answer (not 2xx) is let go unread.
 load @term/base/list
   find list
+  find get
   find push
 
 load @term/base/hash
   find hash
+
+load @term/base/task
+  find handle
+  find wait-all
 
 load @term/base/bytes
   find to-text, name bytes-text
@@ -137,7 +142,10 @@ task is-ok, mark private
   take status, like number
   like boolean
 
-  back and(not(is-below(status, 200)), is-below(status, 300))
+  back
+    and
+      not(is-below(status, 200))
+      is-below(status, 300)
 
 # a GET of `url`, its body unread
 task open-get
@@ -213,12 +221,227 @@ task remote-index
 
   back index-entries(bytes-text(read-exchange(answer, most-read())))
 
+# default bounded concurrency width for pipelined remote CAS
+# pull and push batches (saturates gigabit LAN and R2 without
+# overwhelming socket pools)
+task default-remote-concurrency
+  like number
+
+  back 32
+
+# clamp requested concurrency into `[1, 64]`
+task clamp-remote-concurrency
+  take concurrency, like number
+  like number
+
+  fork test, is-below(concurrency, 1)
+    hold back 1
+  fork test, is-above(concurrency, 64)
+    hold back 64
+
+  back concurrency
+
+# one entry's transfer verdict inside a concurrent remote batch
+form remote-batch-result
+  link slot, like number
+  link id, like text
+  link transferred, like boolean
+
+# partition `item-count` indices into strided worker lanes
+# (`worker`, `worker + width`, ...) for bounded concurrent
+# execution
+task plan-remote-lanes
+  take item-count, like number
+  take concurrency, like number
+  like list, like list, like number
+
+  flex lanes, like list, like list, like number
+    make list
+
+  fork test, is-maximum(item-count, 0)
+    hold back lanes
+
+  flex width, clamp-remote-concurrency(concurrency)
+
+  fork test, is-above(width, item-count)
+    hold
+      save width, item-count
+
+  flex worker, 0
+
+  walk test
+    hook test, is-below(worker, width)
+    hook hold
+      flex lane, like list, like number
+        make list
+      flex index, worker
+
+      walk test
+        hook test, is-below(index, item-count)
+        hook hold
+          lane.push(index)
+
+          save index, add(index, width)
+
+      lanes.push(lane)
+
+      save worker, add(worker, 1)
+
+  back lanes
+
+# reassemble per-lane transfer results back into exact
+# deterministic `0 .. total - 1` slot order regardless of which
+# concurrent lane finished first
+task merge-remote-batch-results
+  take total, like number
+  take lane-results, like list, like list, like remote-batch-result
+  like list, like remote-batch-result
+
+  flex by-slot
+    like hash
+      like number
+      like remote-batch-result
+    make hash
+
+  walk lane-results
+    take lane
+
+    walk lane
+      take item
+      save by-slot.{item.slot}, item
+
+  flex ordered, like list, like remote-batch-result
+    make list
+  flex slot, 0
+
+  walk test
+    hook test, is-below(slot, total)
+    hook hold
+      fork test, by-slot.has(slot)
+        hold
+          ordered.push(by-slot.get(slot))
+
+      save slot, add(slot, 1)
+
+  back ordered
+
+# one concurrent worker lane pulling entries `first`,
+# `first + width`, ... from the remote cache
+task pull-lane
+  mark async
+  mark private
+  take cache-dir, like text
+  take endpoint, like text
+  take token, like text
+  take entries, like list, like stored-entry
+  take first, like number
+  take width, like number
+  like list, like remote-batch-result
+
+  flex results, like list, like remote-batch-result
+    make list
+  flex at, first
+
+  walk test
+    hook test, is-below(at, entries.length)
+    hook hold
+      firm entry, get(entries, at)
+      firm id, id-of(entry.kind, entry.version, entry.key)
+      firm answer, open-get('{endpoint}/{id}', token)
+      flex transferred, false
+
+      fork test, is-ok(answer.status)
+        hold
+          firm data, read-exchange(answer, most-read())
+          firm file, entry-path-by-slug(cache-dir, entry.kind, entry.version, entry.key)
+
+          make-folder(path-directory(file))
+          write-bytes(file, data)
+
+          save transferred, true
+        miss
+          cancel-exchange(answer)
+
+      results.push
+        make remote-batch-result
+          bind slot, at
+          bind id, id
+          bind transferred, transferred
+
+      save at, add(at, width)
+
+  back results
+
+# one concurrent worker lane pushing entries `first`,
+# `first + width`, ... to the remote cache
+task push-lane
+  mark async
+  mark private
+  take cache-dir, like text
+  take endpoint, like text
+  take token, like text
+  take entries, like list, like stored-entry
+  take first, like number
+  take width, like number
+  like list, like remote-batch-result
+
+  flex results, like list, like remote-batch-result
+    make list
+  flex at, first
+
+  walk test
+    hook test, is-below(at, entries.length)
+    hook hold
+      firm entry, get(entries, at)
+      firm id, id-of(entry.kind, entry.version, entry.key)
+      firm body
+        read-bytes(entry-path-by-slug(cache-dir, entry.kind, entry.version, entry.key))
+      firm headers, auth-headers(token)
+
+      headers.set('content-type', 'application/octet-stream')
+
+      firm answer, open-exchange('PUT', '{endpoint}/{id}', body, headers)
+
+      cancel-exchange(answer)
+      results.push
+        make remote-batch-result
+          bind slot, at
+          bind id, id
+          bind transferred, is-ok(answer.status)
+
+      save at, add(at, width)
+
+  back results
+
+task worker-starts, mark private
+  take count, like number
+  take width, like number
+  like list, like number
+
+  flex firsts, like list, like number
+    make list
+  flex worker, 0
+
+  walk test
+    hook test
+      and
+        is-below(worker, width)
+        is-below(worker, count)
+    hook hold
+      firsts.push(worker)
+
+      save worker, add(worker, 1)
+
+  back firsts
+
 # Download every remote artifact the local cache is missing,
-# into `cache-dir`. Answers how many were pulled
+# into `cache-dir`, using bounded concurrent HTTP lanes. Answers
+# how many were pulled
 task pull-remote-cache, mark async
   take cache-dir, like text
   take endpoint, like text
   take token, like text, fall ''
+  take concurrency, like number, fall 32
   like number
 
   firm remote, remote-index(endpoint, token)
@@ -229,7 +452,13 @@ task pull-remote-cache, mark async
     firm id, id-of(entry.kind, entry.version, entry.key)
     save have.{id}, true
 
-  flex pulled, 0
+  flex missing, like list, like stored-entry
+    make list
+  flex created-directories
+    like hash
+      like text
+      like boolean
+    make hash
 
   walk remote
     take entry
@@ -237,33 +466,55 @@ task pull-remote-cache, mark async
     fork test, have.has id
       hold turn next
 
-    firm answer, open-get('{endpoint}/{id}', token)
+    missing.push(entry)
 
-    fork test, not(is-ok(answer.status))
+    firm target-file
+      entry-path-by-slug(cache-dir, entry.kind, entry.version, entry.key)
+    firm parent-directory, path-directory(target-file)
+
+    fork test, not(created-directories.has(parent-directory))
       hold
-        cancel-exchange(answer)
-        turn next
+        make-folder(parent-directory)
 
-    firm data, read-exchange(answer, most-read())
-    firm file, entry-path-by-slug(cache-dir, entry.kind, entry.version, entry.key)
+        save created-directories.{parent-directory}, true
 
-    make-folder(path-directory(file))
-    write-bytes(file, data)
+  fork test, is-equal(missing.length, 0)
+    hold back 0
 
-    save pulled, add(pulled, 1)
+  firm width, clamp-remote-concurrency(concurrency)
+  firm firsts, worker-starts(missing.length, width)
+  flex started, like list, like handle, like list, like remote-batch-result
+    make list
+
+  walk firsts
+    take first
+    started.push(tick pull-lane(cache-dir, endpoint, token, missing, first, width))
+
+  firm lane-results, wait-all(started)
+  firm ordered, merge-remote-batch-results(missing.length, lane-results)
+  flex pulled, 0
+
+  walk ordered
+    take item
+
+    fork test, item.transferred
+      hold
+        save pulled, add(pulled, 1)
 
   back pulled
 
-# Upload every local artifact the remote is missing. Answers how
-# many were pushed
+# Upload every local artifact the remote is missing using
+# bounded concurrent HTTP lanes. Answers how many were pushed
 task push-remote-cache, mark async
   take cache-dir, like text
   take endpoint, like text
   take token, like text, fall ''
+  take concurrency, like number, fall 32
   like number
 
   firm have, index-ids(remote-index(endpoint, token))
-  flex pushed, 0
+  flex missing, like list, like stored-entry
+    make list
 
   walk local-entries(cache-dir)
     take entry
@@ -271,17 +522,28 @@ task push-remote-cache, mark async
     fork test, have.has id
       hold turn next
 
-    firm body
-      read-bytes(entry-path-by-slug(cache-dir, entry.kind, entry.version, entry.key))
-    firm headers, auth-headers(token)
+    missing.push(entry)
 
-    headers.set('content-type', 'application/octet-stream')
+  fork test, is-equal(missing.length, 0)
+    hold back 0
 
-    firm answer, open-exchange('PUT', '{endpoint}/{id}', body, headers)
+  firm width, clamp-remote-concurrency(concurrency)
+  firm firsts, worker-starts(missing.length, width)
+  flex started, like list, like handle, like list, like remote-batch-result
+    make list
 
-    cancel-exchange(answer)
+  walk firsts
+    take first
+    started.push(tick push-lane(cache-dir, endpoint, token, missing, first, width))
 
-    fork test, is-ok(answer.status)
+  firm lane-results, wait-all(started)
+  firm ordered, merge-remote-batch-results(missing.length, lane-results)
+  flex pushed, 0
+
+  walk ordered
+    take item
+
+    fork test, item.transferred
       hold
         save pushed, add(pushed, 1)
 
