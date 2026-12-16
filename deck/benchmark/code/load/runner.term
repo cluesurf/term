@@ -1,0 +1,207 @@
+# Declarative load and soak benchmark runner with stage ramps,
+# HDR latency histograms, and pass/fail regression thresholds.
+mark stable
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find length, name list-length
+
+load ./histogram
+  find histogram
+  find make, name make-histogram
+
+# One stage in a load or soak profile (ramp, steady, or spike).
+form load-stage
+  link name, like text
+  link duration-milliseconds, like number
+  link target-concurrency, like number
+
+# Regression gate thresholds for a load scenario.
+form load-threshold
+  link maximum-p95-milliseconds, like float
+  link maximum-error-rate, like float
+  link minimum-throughput, like float
+
+# Declarative multi-stage load scenario specification.
+form load-scenario
+  link name, like text
+  link stages, like list, like load-stage
+  link threshold, like load-threshold
+  link samples-per-worker, like number
+
+# Result returned by a single workload invocation.
+form load-sample
+  link latency-milliseconds, like float
+  link failed, like boolean
+
+# Aggregated per-stage execution summary.
+form stage-outcome
+  link stage-name, like text
+  link duration-milliseconds, like number
+  link target-concurrency, like number
+  link requests, like number
+  link errors, like number
+
+# Complete load scenario report with HDR percentiles.
+form load-report
+  link scenario-name, like text
+  link total-requests, like number
+  link total-errors, like number
+  link error-rate, like float
+  link total-duration-milliseconds, like number
+  link throughput-per-second, like float
+  link latency, like histogram
+  link p50-milliseconds, like float
+  link p95-milliseconds, like float
+  link p99-milliseconds, like float
+  link p999-milliseconds, like float
+  link stage-outcomes, like list, like stage-outcome
+
+# Single threshold breach observed during regression evaluation.
+form threshold-violation
+  link metric, like text
+  link actual, like float
+  link limit, like float
+
+# Pass/fail outcome of evaluating a report against thresholds.
+form threshold-verdict
+  link passed, like boolean
+  link violations, like list, like threshold-violation
+
+# Execute `scenario` deterministically across all stages and
+# workers.
+task run-scenario
+  take scenario, like load-scenario
+  take workload
+    like task
+      take stage-index, like number
+      take worker-index, like number
+      take iteration, like number
+      like load-sample
+  like load-report
+
+  firm combined-latency, make-histogram()
+
+  flex outcomes, make list
+  flex total-requests, 0
+  flex total-errors, 0
+  flex total-duration, 0
+  firm stage-total, list-length(scenario.stages)
+  flex stage-index, 0
+
+  walk test
+    hook test, is-below(stage-index, stage-total)
+    hook hold
+      firm stage, list-get(scenario.stages, stage-index)
+      flex stage-requests, 0
+      flex stage-errors, 0
+      flex worker-index, 0
+
+      walk test
+        hook test, is-below(worker-index, stage.target-concurrency)
+        hook hold
+          flex iteration, 0
+
+          walk test
+            hook test, is-below(iteration, scenario.samples-per-worker)
+            hook hold
+              firm sample
+                workload
+                  bind stage-index, stage-index
+                  bind worker-index, worker-index
+                  bind iteration, iteration
+
+              combined-latency.record(sample.latency-milliseconds)
+
+              save stage-requests, add(stage-requests, 1)
+
+              fork test, sample.failed
+                hold
+                  save stage-errors, add(stage-errors, 1)
+
+              save iteration, add(iteration, 1)
+
+          save worker-index, add(worker-index, 1)
+
+      outcomes.push
+        make stage-outcome
+          bind stage-name, stage.name
+          bind duration-milliseconds, stage.duration-milliseconds
+          bind target-concurrency, stage.target-concurrency
+          bind requests, stage-requests
+          bind errors, stage-errors
+
+      save total-requests, add(total-requests, stage-requests)
+      save total-errors, add(total-errors, stage-errors)
+      save total-duration, add(total-duration, stage.duration-milliseconds)
+      save stage-index, add(stage-index, 1)
+
+  flex error-rate, 0.0
+
+  fork test, is-above(total-requests, 0)
+    hold
+      save error-rate, divide(to-decimal(total-errors), to-decimal(total-requests))
+
+  flex throughput, 0.0
+
+  fork test, is-above(total-duration, 0)
+    hold
+      firm duration-seconds, divide(to-decimal(total-duration), 1000.0)
+      save throughput, divide(to-decimal(total-requests), duration-seconds)
+
+  back
+    make load-report
+      bind scenario-name, scenario.name
+      bind total-requests, total-requests
+      bind total-errors, total-errors
+      bind error-rate, error-rate
+      bind total-duration-milliseconds, total-duration
+      bind throughput-per-second, throughput
+      bind latency, combined-latency
+      bind p50-milliseconds, combined-latency.percentile(50.0)
+      bind p95-milliseconds, combined-latency.percentile(95.0)
+      bind p99-milliseconds, combined-latency.percentile(99.0)
+      bind p999-milliseconds, combined-latency.percentile(99.9)
+      bind stage-outcomes, outcomes
+
+# Evaluate a `load-report` against its `load-threshold`
+# regression limits.
+task evaluate-thresholds
+  take report, like load-report
+  take threshold, like load-threshold
+  like threshold-verdict
+
+  flex violations, make list
+
+  fork test, is-above(report.p95-milliseconds, threshold.maximum-p95-milliseconds)
+    hold
+      violations.push
+        make threshold-violation
+          bind metric, 'p95-milliseconds'
+          bind actual, report.p95-milliseconds
+          bind limit, threshold.maximum-p95-milliseconds
+
+  fork test, is-above(report.error-rate, threshold.maximum-error-rate)
+    hold
+      violations.push
+        make threshold-violation
+          bind metric, 'error-rate'
+          bind actual, report.error-rate
+          bind limit, threshold.maximum-error-rate
+
+  fork test, is-below(report.throughput-per-second, threshold.minimum-throughput)
+    hold
+      violations.push
+        make threshold-violation
+          bind metric, 'throughput-per-second'
+          bind actual, report.throughput-per-second
+          bind limit, threshold.minimum-throughput
+
+  back
+    make threshold-verdict
+      bind passed, is-equal(list-length(violations), 0)
+      bind violations, violations
