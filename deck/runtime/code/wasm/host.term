@@ -231,11 +231,32 @@ bind host-wasm-supported
   case browser
     text 'true'
   case rust
-    text 'false'
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        { true }
+        #[cfg(not(feature = "wasmtime"))]
+        { false }
+      }
   case swift
-    text 'false'
+    role swift
+      ({ () -> Bool in
+        #if canImport(WasmKit)
+        return true
+        #else
+        return false
+        #endif
+      })()
   case kotlin
-    text 'false'
+    role kotlin
+      kotlin.run {
+        try {
+          Class.forName("com.dylibso.chicory.runtime.Store")
+          true
+        } catch (_: Throwable) {
+          false
+        }
+      }
 
 bind host-wasm-unsupported-message
   mark private
@@ -246,11 +267,14 @@ bind host-wasm-unsupported-message
   case browser
     text '""'
   case rust
-    text 'String::from("rust-wasmtime-adapter-not-linked")'
+    role rust
+      String::from("rust-wasmtime-feature-not-enabled")
   case swift
-    text '"swift-wasmkit-adapter-not-linked"'
+    role swift
+      "swift-wasmkit-module-not-linked"
   case kotlin
-    text '"kotlin-chicory-adapter-not-linked"'
+    role kotlin
+      "kotlin-chicory-runtime-not-on-classpath"
 
 # Internal 1-line WebAssembly intrinsics (all error handling,
 # validation, and fuel metering run in pure Term below).
@@ -266,11 +290,43 @@ bind host-wasm-compile-raw
     role typescript
       new WebAssembly.Module({source})
   case rust
-    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          let engine = wasmtime::Engine::default();
+          match wasmtime::Module::new(&engine, &({source})) {
+            Ok(module) => std::rc::Rc::new((engine, module)) as std::rc::Rc<dyn std::any::Any>,
+            Err(err) => panic!("wasmtime compile failed: {}", err),
+          }
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = &({source});
+          panic!("rust-wasmtime-feature-not-enabled")
+        }
+      }
   case swift
-    text '(() as Any)'
+    role swift
+      try ({ () throws -> Any in
+        #if canImport(WasmKit)
+        return try WasmKit.parseWasm(bytes: Array({source})) as Any
+        #else
+        _ = {source}
+        throw NSError(domain: "term.wasm", code: 1, userInfo: [NSLocalizedDescriptionKey: "swift-wasmkit-module-not-linked"])
+        #endif
+      })()
   case kotlin
-    text '(Unit as Any)'
+    role kotlin
+      kotlin.run {
+        try {
+          val parser = Class.forName("com.dylibso.chicory.wasm.Parser")
+          val parseMethod = parser.getMethod("parse", ByteArray::class.java)
+          parseMethod.invoke(null, ({source})) as Any
+        } catch (err: Throwable) {
+          throw IllegalStateException("kotlin-chicory-compile-failed: " + (err.cause?.message ?: err.message ?: err.toString()), err)
+        }
+      }
 
 bind host-wasm-export-names
   mark private
@@ -284,11 +340,54 @@ bind host-wasm-export-names
     role typescript
       WebAssembly.Module.exports({compiled} as WebAssembly.Module).map((entry) => entry.name)
   case rust
-    text 'std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()))'
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          let names: Vec<String> = match ({compiled}).downcast_ref::<(wasmtime::Engine, wasmtime::Module)>() {
+            Some((_, module)) => module.exports().map(|exp| exp.name().to_string()).collect(),
+            None => Vec::new(),
+          };
+          std::rc::Rc::new(std::cell::RefCell::new(names))
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = &({compiled});
+          panic!("rust-wasmtime-feature-not-enabled")
+        }
+      }
   case swift
-    text 'SeedList<String>([])'
+    role swift
+      try ({ () throws -> SeedList<String> in
+        #if canImport(WasmKit)
+        if let mod = ({compiled}) as? WasmKit.Module {
+          return SeedList<String>(mod.exports.map { $0.name })
+        }
+        throw NSError(domain: "term.wasm", code: 2, userInfo: [NSLocalizedDescriptionKey: "invalid WasmKit module handle"])
+        #else
+        _ = {compiled}
+        throw NSError(domain: "term.wasm", code: 1, userInfo: [NSLocalizedDescriptionKey: "swift-wasmkit-module-not-linked"])
+        #endif
+      })()
   case kotlin
-    text 'kotlin.collections.mutableListOf<String>()'
+    role kotlin
+      kotlin.run {
+        try {
+          val mod = {compiled}
+          val exportSection = mod.javaClass.getMethod("exportSection").invoke(mod)
+          val count = exportSection.javaClass.getMethod("exportCount").invoke(exportSection) as Int
+          val getExport = exportSection.javaClass.getMethod("getExport", Int::class.javaPrimitiveType)
+          val names = mutableListOf<String>()
+          for (i in 0 until count) {
+            val exp = getExport.invoke(exportSection, i)
+            val name = exp.javaClass.getMethod("name").invoke(exp) as String
+            names.add(name)
+          }
+          names
+        } catch (err: Throwable) {
+          throw IllegalStateException("kotlin-chicory-exports-failed: " + (err.cause?.message ?: err.message ?: err.toString()), err)
+        }
+      }
 
 bind host-wasm-instantiate-raw
   mark private
@@ -302,11 +401,56 @@ bind host-wasm-instantiate-raw
     role typescript
       new WebAssembly.Instance({compiled} as WebAssembly.Module, {})
   case rust
-    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          match ({compiled}).downcast_ref::<(wasmtime::Engine, wasmtime::Module)>() {
+            Some((engine, module)) => {
+              let mut store = wasmtime::Store::new(engine, ());
+              match wasmtime::Instance::new(&mut store, module, &[]) {
+                Ok(instance) => std::rc::Rc::new(std::cell::RefCell::new((store, instance))) as std::rc::Rc<dyn std::any::Any>,
+                Err(err) => panic!("wasmtime instantiate failed: {}", err),
+              }
+            }
+            None => panic!("invalid wasmtime module handle"),
+          }
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = &({compiled});
+          panic!("rust-wasmtime-feature-not-enabled")
+        }
+      }
   case swift
-    text '(() as Any)'
+    role swift
+      try ({ () throws -> Any in
+        #if canImport(WasmKit)
+        guard let mod = ({compiled}) as? WasmKit.Module else {
+          throw NSError(domain: "term.wasm", code: 2, userInfo: [NSLocalizedDescriptionKey: "invalid WasmKit module handle"])
+        }
+        let engine = WasmKit.Engine()
+        let store = WasmKit.Store(engine: engine)
+        let instance = try mod.instantiate(store: store)
+        return (store, instance) as Any
+        #else
+        _ = {compiled}
+        throw NSError(domain: "term.wasm", code: 1, userInfo: [NSLocalizedDescriptionKey: "swift-wasmkit-module-not-linked"])
+        #endif
+      })()
   case kotlin
-    text '(Unit as Any)'
+    role kotlin
+      kotlin.run {
+        try {
+          val storeClass = Class.forName("com.dylibso.chicory.runtime.Store")
+          val store = storeClass.getDeclaredConstructor().newInstance()
+          val modClass = Class.forName("com.dylibso.chicory.wasm.WasmModule")
+          val instantiateMethod = storeClass.getMethod("instantiate", String::class.java, modClass)
+          instantiateMethod.invoke(store, "module", ({compiled})) as Any
+        } catch (err: Throwable) {
+          throw IllegalStateException("kotlin-chicory-instantiate-failed: " + (err.cause?.message ?: err.message ?: err.toString()), err)
+        }
+      }
 
 bind host-wasm-has-export
   mark private
@@ -321,11 +465,48 @@ bind host-wasm-has-export
     role typescript
       (typeof (({instance-handle} as WebAssembly.Instance).exports as Record<string, unknown>)[{export-name}] === "function")
   case rust
-    text 'false'
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          match ({instance-handle}).downcast_ref::<std::cell::RefCell<(wasmtime::Store<()>, wasmtime::Instance)>>() {
+            Some(cell) => {
+              let mut guard = cell.borrow_mut();
+              let (ref mut store, ref instance) = *guard;
+              instance.get_func(store, ({export-name}).as_str()).is_some()
+            }
+            None => false,
+          }
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = (&({instance-handle}), &({export-name}));
+          false
+        }
+      }
   case swift
-    text 'false'
+    role swift
+      ({ () -> Bool in
+        #if canImport(WasmKit)
+        if let pair = ({instance-handle}) as? (WasmKit.Store, WasmKit.Instance) {
+          return pair.1.exports[function: {export-name}] != nil
+        }
+        return false
+        #else
+        _ = ({instance-handle}, {export-name})
+        return false
+        #endif
+      })()
   case kotlin
-    text 'false'
+    role kotlin
+      kotlin.run {
+        try {
+          val inst = {instance-handle}
+          inst.javaClass.getMethod("export", String::class.java).invoke(inst, ({export-name})) != null
+        } catch (_: Throwable) {
+          false
+        }
+      }
 
 bind host-wasm-invoke-raw
   mark private
@@ -341,11 +522,74 @@ bind host-wasm-invoke-raw
     role typescript
       Number(((({instance-handle} as WebAssembly.Instance).exports as Record<string, unknown>)[{export-name}] as (...args: number[]) => unknown)(...{arguments}) ?? 0)
   case rust
-    text '0_i64'
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          match ({instance-handle}).downcast_ref::<std::cell::RefCell<(wasmtime::Store<()>, wasmtime::Instance)>>() {
+            Some(cell) => {
+              let mut guard = cell.borrow_mut();
+              let (ref mut store, ref instance) = *guard;
+              let func = instance
+                .get_func(&mut *store, ({export-name}).as_str())
+                .unwrap_or_else(|| panic!("wasmtime export not found: {}", {export-name}));
+              let vals: Vec<wasmtime::Val> = ({arguments}).borrow().iter().map(|v| wasmtime::Val::I32(*v as i32)).collect();
+              let mut results = vec![wasmtime::Val::I32(0); func.ty(&*store).results().len()];
+              func.call(&mut *store, &vals, &mut results).unwrap_or_else(|err| panic!("wasmtime invoke failed: {}", err));
+              match results.first() {
+                Some(wasmtime::Val::I32(n)) => *n as i64,
+                Some(wasmtime::Val::I64(n)) => *n,
+                Some(wasmtime::Val::F32(bits)) => f32::from_bits(*bits) as i64,
+                Some(wasmtime::Val::F64(bits)) => f64::from_bits(*bits) as i64,
+                _ => 0_i64,
+              }
+            }
+            None => panic!("invalid wasmtime instance handle"),
+          }
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = (&({instance-handle}), &({export-name}), &({arguments}));
+          panic!("rust-wasmtime-feature-not-enabled")
+        }
+      }
   case swift
-    text '0'
+    role swift
+      try ({ () throws -> Int in
+        #if canImport(WasmKit)
+        guard let pair = ({instance-handle}) as? (WasmKit.Store, WasmKit.Instance),
+              let fn = pair.1.exports[function: {export-name}] else {
+          throw NSError(domain: "term.wasm", code: 3, userInfo: [NSLocalizedDescriptionKey: "WasmKit export not found: \({export-name})"])
+        }
+        let args = ({arguments}).data.map { WasmKit.Value.i32(UInt32(bitPattern: Int32(truncatingIfNeeded: $0))) }
+        let results = try fn.invoke(args)
+        if let first = results.first {
+          switch first {
+          case .i32(let n): return Int(Int32(bitPattern: n))
+          case .i64(let n): return Int(Int64(bitPattern: n))
+          default: return 0
+          }
+        }
+        return 0
+        #else
+        _ = ({instance-handle}, {export-name}, {arguments})
+        throw NSError(domain: "term.wasm", code: 1, userInfo: [NSLocalizedDescriptionKey: "swift-wasmkit-module-not-linked"])
+        #endif
+      })()
   case kotlin
-    text '0L'
+    role kotlin
+      kotlin.run {
+        try {
+          val inst = {instance-handle}
+          val expFunc = inst.javaClass.getMethod("export", String::class.java).invoke(inst, ({export-name}))
+          val longArgs = ({arguments}).map { it.toLong() }.toLongArray()
+          val applyMethod = expFunc.javaClass.getMethod("apply", LongArray::class.java)
+          val result = applyMethod.invoke(expFunc, longArgs) as LongArray
+          if (result.isNotEmpty()) result[0] else 0L
+        } catch (err: Throwable) {
+          throw IllegalStateException("kotlin-chicory-invoke-failed: " + (err.cause?.message ?: err.message ?: err.toString()), err)
+        }
+      }
 
 # Validate and compile raw WebAssembly bytes under `limits`.
 task compile-wasm-bytes
