@@ -144,6 +144,18 @@ task parse-pem
       hook test
         and
           inside-block
+          starts-with(trimmed, '-----BEGIN ')
+          ends-with(trimmed, '-----')
+      hold
+        back
+          make error
+            bind value
+              make invalid-pem, bind message, 'nested PEM BEGIN header inside block'
+
+    fork test
+      hook test
+        and
+          inside-block
           starts-with(trimmed, '-----END ')
           ends-with(trimmed, '-----')
       hold
@@ -156,6 +168,12 @@ task parse-pem
             back
               make error
                 bind value, make invalid-pem, bind message, 'mismatched PEM end label'
+        fork test
+          hook test, is-equal(encoded-chunks.length, 0)
+          hold
+            back
+              make error
+                bind value, make invalid-pem, bind message, 'empty PEM block payload'
 
         firm payload-text, encoded-chunks.join('')
         firm decoded, parse-base64(payload-text)
@@ -345,6 +363,17 @@ task parse-asn1-tlv
               bind value
                 make invalid-der, bind message, 'invalid ASN.1 DER definite length'
 
+      # DER (X.690 Section 10.1) forbids leading zero octets in
+      # long-form lengths.
+      fork test
+        hook test, is-equal(byte-at-or(input, value-start, 0), 0)
+        hold
+          back
+            make error
+              bind value
+                make invalid-der
+                  bind message, 'non-canonical ASN.1 DER length with leading zero'
+
       flex index, 0
 
       walk test
@@ -353,6 +382,17 @@ task parse-asn1-tlv
           firm next-octet, byte-at-or(input, add(value-start, index), 0)
           save content-length, add(multiply(content-length, 256), next-octet)
           save index, add(index, 1)
+
+      # DER forbids using long form when length fits in short
+      # form (< 128).
+      fork test
+        hook test, is-below(content-length, 128)
+        hold
+          back
+            make error
+              bind value
+                make invalid-der
+                  bind message, 'non-canonical ASN.1 DER long-form length below 128'
 
       save value-start, add(value-start, length-octets)
 
@@ -390,7 +430,8 @@ task encode-der-set
   back encode-der-tlv(49, join-bytes(items))
 
 # Encode an unsigned ASN.1 DER INTEGER (tag 0x02) from
-# big-endian bytes.
+# big-endian bytes with minimal canonical leading zeros (X.690
+# §8.3.2).
 task encode-der-integer
   take magnitude, like bytes
   like bytes
@@ -405,7 +446,29 @@ task encode-der-integer
 
       back encode-der-tlv(2, from-byte-list(zero-list))
 
-  firm first-byte, byte-at-or(magnitude, 0, 0)
+  firm last-trim-index, subtract(total, 1)
+
+  flex start, 0
+  flex trim-active, true
+  flex scan-index, 0
+
+  walk test
+    hook test, is-below(scan-index, last-trim-index)
+    hook hold
+      fork test
+        hook test
+          and
+            trim-active
+            is-equal(byte-at-or(magnitude, scan-index, 0), 0)
+        hold
+          save start, add(scan-index, 1)
+        miss
+          save trim-active, false
+
+      save scan-index, add(scan-index, 1)
+
+  firm trimmed, bytes-slice(magnitude, start, total)
+  firm first-byte, byte-at-or(trimmed, 0, 0)
 
   fork test
     hook test, is-minimum(first-byte, 128)
@@ -413,9 +476,9 @@ task encode-der-integer
       flex prefix-list, make list
       prefix-list.push(0)
 
-      back encode-der-tlv(2, bytes-concat(from-byte-list(prefix-list), magnitude))
+      back encode-der-tlv(2, bytes-concat(from-byte-list(prefix-list), trimmed))
 
-  back encode-der-tlv(2, magnitude)
+  back encode-der-tlv(2, trimmed)
 
 # Encode an ASN.1 DER BIT STRING (tag 0x03) with zero unused
 # bits.
