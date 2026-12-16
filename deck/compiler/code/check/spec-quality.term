@@ -1,16 +1,17 @@
-# Counterexample formatting and specification-quality
-# diagnostics over the 9-state verification verdict model.
+# Counterexample formatting, counterexample-to-regression-test
+# promotion, and specification-quality diagnostics over the
+# full 11-state verification verdict model.
 #
 # Detects vacuous specifications before they can masquerade as
 # valid proofs:
 #
 # - Contradictory preconditions (`x > 10` and `x < 5` ->
-#   `inconsistent-premises`)
-# - Unsatisfiable `form` type invariants
-# - Unreachable branches & vacuous implications
+#   `vacuous` / `inconsistent-premises`)
+# - Unsatisfiable `form` type invariants -> `vacuous`
+# - Unreachable branches & vacuous postcondition implications
 # - Unused or redundant hypotheses
 # - Tautological conclusions
-# - Circular theorem dependencies
+# - Circular theorem dependencies -> `invalid`
 
 load @term/base/hash
   find hash
@@ -488,3 +489,236 @@ task audit-specification-quality
       bind has-unsatisfiable-invariant, has-unsat-inv
       bind has-circular-dependency, has-cycle
       bind findings, findings
+
+# ---- 5. Full 11-state verification verdict taxonomy & vacuity gate ----
+
+form verification-status
+  mark tag, name kind
+  case proved
+  case trusted
+  case bounded
+  case assumed
+  case refuted
+  case unknown
+  case timeout
+  case pending
+  case skipped
+  case invalid
+  case vacuous
+
+task verification-status-name
+  take status, like verification-status
+  like text
+
+  sift status
+    case proved
+      back 'proved'
+    case trusted
+      back 'trusted'
+    case bounded
+      back 'bounded'
+    case assumed
+      back 'assumed'
+    case refuted
+      back 'refuted'
+    case unknown
+      back 'unknown'
+    case timeout
+      back 'timeout'
+    case pending
+      back 'pending'
+    case skipped
+      back 'skipped'
+    case invalid
+      back 'invalid'
+    case vacuous
+      back 'vacuous'
+
+task verification-status-from-verdict
+  take verdict, like verification-verdict
+  take is-bounded, like boolean
+  take is-trusted, like boolean
+  take is-pending, like boolean
+  take is-skipped, like boolean
+  like verification-status
+
+  fork test, is-pending
+    hold back make verification-status.pending
+
+  fork test, is-skipped
+    hold back make verification-status.skipped
+
+  sift verdict
+    case verified
+      fork test, is-trusted
+        hold back make verification-status.trusted
+
+      fork test, is-bounded
+        hold back make verification-status.bounded
+
+      back make verification-status.proved
+    case refuted
+      back make verification-status.refuted
+    case unknown
+      back make verification-status.unknown
+    case timeout
+      back make verification-status.timeout
+    case unsupported
+      back make verification-status.unknown
+    case open
+      back make verification-status.skipped
+    case axiomatic
+      back make verification-status.assumed
+    case inconsistent-premises
+      back make verification-status.vacuous
+    case invalid
+      back make verification-status.invalid
+
+task is-strict-passing-status
+  take status, like verification-status
+  take allow-trusted, like boolean
+  take allow-bounded, like boolean
+  take allow-assumed, like boolean
+  like boolean
+
+  sift status
+    case proved
+      back true
+    case trusted
+      back allow-trusted
+    case bounded
+      back allow-bounded
+    case assumed
+      back allow-assumed
+    case refuted
+      back false
+    case unknown
+      back false
+    case timeout
+      back false
+    case pending
+      back false
+    case skipped
+      back false
+    case invalid
+      back false
+    case vacuous
+      back false
+
+task report-has-vacuous-finding
+  take report, like spec-quality-report
+  like boolean
+
+  fork test, report.has-contradictory-premises
+    hold back true
+
+  fork test, report.has-unsatisfiable-invariant
+    hold back true
+
+  walk report.findings
+    take finding
+
+    fork test, is-equal(finding.code, 'vacuous-implication')
+      hold back true
+
+  back false
+
+task spec-quality-status
+  take report, like spec-quality-report
+  like verification-status
+
+  fork test, report-has-vacuous-finding(report)
+    hold back make verification-status.vacuous
+
+  fork test, report.has-circular-dependency
+    hold back make verification-status.invalid
+
+  sift report.verdict
+    case inconsistent-premises
+      back make verification-status.vacuous
+    case invalid
+      back make verification-status.invalid
+    case refuted
+      back make verification-status.refuted
+    case timeout
+      back make verification-status.timeout
+    case unknown
+      back make verification-status.unknown
+    case axiomatic
+      back make verification-status.assumed
+    case open
+      back make verification-status.skipped
+    case unsupported
+      back make verification-status.unknown
+    case verified
+      back make verification-status.proved
+
+task audit-task-vacuity
+  take input, like spec-quality-input
+  like verification-status
+
+  firm report, audit-specification-quality(input)
+
+  back spec-quality-status(report)
+
+# ---- 6. Counterexample-to-regression-test promoter (canonical Term 4.0) ----
+
+form counterexample-witness-binding
+  link parameter-name, like text
+  link value-literal, like text
+
+form counterexample-regression-input
+  link module-path, like text
+  link target-name, like text
+  link verdict, like verification-status
+  link bindings, like list, like counterexample-witness-binding
+  link call-expression, like text
+  link expected-predicate, like text
+  link contract-summary, like text
+
+task counterexample-regression-file-path
+  take module-slug, like text
+  take rule-slug, like text
+  take witness-hash, like text
+  like text
+
+  back 'test/regression/counterexample-{module-slug}-{rule-slug}-{witness-hash}.term'
+
+task format-counterexample-regression-test
+  take input, like counterexample-regression-input
+  like text
+
+  firm status-text, verification-status-name(input.verdict)
+  flex lines, like list, like text
+    make list
+
+  lines.push('# Regression test promoted from {status-text} counterexample for {input.target-name}')
+  lines.push('# Contract ({input.contract-summary}) verified with lead/fall/land/hold')
+  lines.push('')
+  lines.push('load {input.module-path}')
+  lines.push('  find {input.target-name}')
+  lines.push('')
+  lines.push('test \'regression: {input.target-name} counterexample witness\'')
+
+  walk input.bindings
+    take binding
+    lines.push('  firm {binding.parameter-name}, {binding.value-literal}')
+
+  lines.push('  firm actual, {input.call-expression}')
+  lines.push('  want {input.expected-predicate}')
+
+  flex output, ''
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, lines.length)
+    hook hold
+      fork test, is-above(index, 0)
+        hold
+          save output, '{output}\n{lines.get(index)}'
+        miss
+          save output, lines.get(index)
+
+      save index, add(index, 1)
+
+  back output
