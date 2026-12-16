@@ -1,0 +1,333 @@
+# Declarative LaTeX scope reader: runs `./scope-mine.term`
+# through the text grammar engine
+# (`@term/compiler/compile/mine-text`) from
+# `./scope-grammar.term` and shapes matched trees into
+# `latex-scope-document` values. Zero manual parsers.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find trim
+  find rune-count
+
+load @term/compiler/parser/tree
+  find parse
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/compile/feed/compile
+  find read-feed-mine-grammar
+
+load @term/compiler/compile/mine-text
+  find mine-engine
+  find mine-match
+  find make-mine-engine
+  find run-mine
+  find match-text
+  find matches-named
+  find match-named
+
+load ./scope-grammar
+  find latex-scope-grammar-text
+
+load ./scope-form
+  find latex-scope-argument
+  find latex-scope-node
+  find latex-scope-problem
+  find latex-scope-document
+
+firm latex-scope-engine-cache
+  like hash
+    like text
+    like mine-engine
+  make hash
+
+# Build the Packrat PEG engine for `./scope-mine.term`.
+task latex-scope-engine
+  like mine-engine
+
+  firm source
+    make token-source
+      bind file, '@term/grammar/text/latex/scope-mine.term'
+      bind text, latex-scope-grammar-text()
+  firm parsed, parse(source)
+  firm rules, read-feed-mine-grammar(parsed.tree)
+
+  back make-mine-engine(rules, make hash)
+
+task cached-latex-scope-engine, mark private
+  like mine-engine
+
+  fork test, latex-scope-engine-cache.has('default')
+    hold back latex-scope-engine-cache.get('default')
+
+  firm engine, latex-scope-engine()
+
+  latex-scope-engine-cache.set('default', engine)
+  back engine
+
+task fail-latex-scope, mark private
+  take source, like text
+  take at, like number
+  take message, like text
+  take hint, like text
+  like latex-scope-document
+
+  flex problems, make list
+
+  problems.push
+    make latex-scope-problem
+      bind at, at
+      bind message, message
+      bind hint, hint
+
+  back
+    make latex-scope-document
+      bind ok, false
+      bind source, source
+      bind nodes, make list
+      bind problems, problems
+
+task only-named, mark private
+  take match, like mine-match
+  take rule, like text
+  like mine-match
+
+  sift match-named(match, rule)
+    case some
+      link found
+      back found
+    case none
+      back match
+
+task has-named, mark private
+  take match, like mine-match
+  take rule, like text
+  like boolean
+
+  sift match-named(match, rule)
+    case some
+      back true
+    case none
+      back false
+
+task shape-arguments, mark private
+  take source, like text
+  take match, like mine-match
+  like list, like latex-scope-argument
+
+  flex arguments, make list
+
+  walk matches-named(match, 'latex-command-argument')
+    take argument-match
+
+    sift match-named(argument-match, 'latex-optional-argument')
+      case some
+        link optional-match
+        arguments.push
+          make latex-scope-argument
+            bind optional, true
+            bind value
+              match-text(only-named(optional-match, 'latex-bracket-body'), source)
+
+      case none
+        sift match-named(argument-match, 'latex-required-argument')
+          case some
+            link required-match
+            arguments.push
+              make latex-scope-argument
+                bind optional, false
+                bind value
+                  match-text(only-named(required-match, 'latex-brace-body'), source)
+
+          case none
+            arguments.push
+              make latex-scope-argument
+                bind optional, false
+                bind value, ''
+
+  back arguments
+
+task shape-node, mark private
+  take source, like text
+  take match, like mine-match
+  take problems, like list, like latex-scope-problem
+  like latex-scope-node
+
+  firm inner, get(match.children, 0)
+  firm kind, inner.rule
+
+  fork test, is-equal(kind, 'latex-comment')
+    hold
+      back
+        make latex-scope-comment
+          bind value, match-text(only-named(inner, 'latex-comment-body'), source)
+  fork test, is-equal(kind, 'latex-display-bracket')
+    hold
+      back
+        make latex-scope-math
+          bind display, true
+          bind delimiter, '\\[...\\]'
+          bind body
+            trim(match-text(only-named(inner, 'latex-display-bracket-body'), source))
+  fork test, is-equal(kind, 'latex-display-dollar')
+    hold
+      back
+        make latex-scope-math
+          bind display, true
+          bind delimiter, '$$...$$'
+          bind body
+            trim(match-text(only-named(inner, 'latex-display-dollar-body'), source))
+  fork test, is-equal(kind, 'latex-inline-paren')
+    hold
+      back
+        make latex-scope-math
+          bind display, false
+          bind delimiter, '\\(...\\)'
+          bind body
+            trim(match-text(only-named(inner, 'latex-inline-paren-body'), source))
+  fork test, is-equal(kind, 'latex-inline-dollar')
+    hold
+      back
+        make latex-scope-math
+          bind display, false
+          bind delimiter, '$...$'
+          bind body
+            trim(match-text(only-named(inner, 'latex-inline-dollar-body'), source))
+  fork test, is-equal(kind, 'latex-interpolation')
+    hold
+      back
+        make latex-scope-interpolation
+          bind expression
+            trim(match-text(only-named(inner, 'latex-interp-body'), source))
+  fork test, is-equal(kind, 'latex-group')
+    hold
+      back
+        make latex-scope-group
+          bind body, match-text(only-named(inner, 'latex-brace-body'), source)
+  fork test, is-equal(kind, 'latex-text')
+    hold
+      back make latex-scope-text, bind value, match-text(inner, source)
+
+  fork test, is-equal(kind, 'latex-command')
+    hold
+      sift match-named(inner, 'latex-command-word')
+        case some
+          link word-match
+          firm command-name
+            match-text(only-named(word-match, 'latex-command-name'), source)
+          firm starred, has-named(word-match, 'latex-command-star')
+          firm arguments, shape-arguments(source, word-match)
+
+          back
+            make latex-scope-command
+              bind name, command-name
+              bind starred, starred
+              bind arguments, arguments
+
+        case none
+          firm symbol-match, only-named(inner, 'latex-control-symbol')
+          firm symbol-name
+            match-text(only-named(symbol-match, 'latex-symbol-char'), source)
+
+          back
+            make latex-scope-command
+              bind name, symbol-name
+              bind starred, false
+              bind arguments, make list
+
+  # latex-environment
+  firm open-name, match-text(only-named(inner, 'latex-env-open-name'), source)
+  firm close-match, only-named(inner, 'latex-env-close-name')
+  firm close-name, match-text(close-match, source)
+
+  fork test, is-unequal(open-name, close-name)
+    hold
+      problems.push
+        make latex-scope-problem
+          bind at, close-match.start
+          bind message
+            'Mismatched LaTeX environment `\\end\{{close-name}\}` for `\\begin\{{open-name}\}`'
+          bind hint, 'close the environment with `\\end\{{open-name}\}`'
+
+  firm arguments, shape-arguments(source, inner)
+  flex children, make list
+  firm body-match, only-named(inner, 'latex-env-body')
+
+  walk matches-named(body-match, 'latex-node')
+    take child-match
+    children.push(shape-node(source, child-match, problems))
+
+  back
+    make latex-scope-environment
+      bind name, open-name
+      bind arguments, arguments
+      bind children, children
+
+# Parse a LaTeX scope document via the declarative LaTeX scope
+# mill.
+task parse-latex-scope
+  take source, like text
+  like latex-scope-document
+
+  firm total, rune-count(source)
+  firm engine, cached-latex-scope-engine()
+
+  fork test, is-above(engine.refused.length, 0)
+    hold
+      back
+        fail-latex-scope source
+          0
+          get(engine.refused, 0)
+          'check @term/grammar/text/latex/scope-mine.term'
+  fork test, is-equal(trim(source), '')
+    hold
+      back
+        fail-latex-scope source
+          0
+          'LaTeX scope document is empty'
+          'provide LaTeX text, commands, math blocks, or environments'
+
+  firm outcome, run-mine(engine, 'latex-scope', source)
+
+  sift outcome.match
+    case none
+      back
+        fail-latex-scope source
+          outcome.at
+          'LaTeX scope could not be parsed at position {outcome.at}'
+          'check commands, math delimiters, and environments near position {outcome.at}'
+
+    case some
+      link matched
+
+      fork test, is-unequal(matched.end, total)
+        hold
+          back
+            fail-latex-scope source
+              matched.end
+              'Unexpected trailing LaTeX input at position {matched.end}'
+              'check unclosed environments or stray `\\end` near position {matched.end}'
+
+      flex nodes, make list
+      flex problems, make list
+      firm list-match, only-named(matched, 'latex-nodes')
+
+      walk matches-named(list-match, 'latex-node')
+        take node-match
+        nodes.push(shape-node(source, node-match, problems))
+
+      back
+        make latex-scope-document
+          bind ok, is-equal(problems.length, 0)
+          bind source, source
+          bind nodes, nodes
+          bind problems, problems
