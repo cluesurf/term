@@ -36,6 +36,11 @@ load @term/base/list
   find list
   find get
   find join
+  find sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
 
 load @term/base/maybe
   find maybe
@@ -1410,6 +1415,90 @@ task write-rust-runtime-crate, mark private
       write-text-if-changed(path-join(runtime-dir, 'Cargo.toml'), manifest)
       write-text-if-changed(path-join(src-dir, 'lib.rs'), lib-source)
 
+task compare-unit-file-pair, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like ordering
+
+  flex left-name, ''
+  flex right-name, ''
+
+  fork test, is-above(left.length, 0)
+    hold
+      save left-name, get(left, 0)
+
+  fork test, is-above(right.length, 0)
+    hold
+      save right-name, get(right, 0)
+
+  back from-texts(left-name, right-name)
+
+# Sort `[unit-name, unit-source]` pairs deterministically by unit
+# identifier so out-of-order parallel worker outputs produce
+# byte-identical Cargo manifests, `lib.rs`, and `main.rs`.
+task sort-unit-file-pairs
+  take pairs, like list, like list, like text
+  like list, like list, like text
+
+  back sort(pairs, compare-unit-file-pair)
+
+task compare-file-text, mark private
+  take left, like file-text
+  take right, like file-text
+  like ordering
+
+  back from-texts(left.name, right.name)
+
+# Sort a `unit-files` collection deterministically by file name.
+task sort-unit-files
+  take units, like unit-files
+  like unit-files
+
+  back
+    make unit-files
+      bind main, units.main
+      bind files, sort(units.files, compare-file-text)
+
+task compare-rust-scc-crate, mark private
+  take left, like rust-scc-crate
+  take right, like rust-scc-crate
+  like ordering
+
+  firm name-order, from-texts(left.name, right.name)
+
+  sift name-order
+    case equal
+      back from-texts(left.path, right.path)
+    miss back name-order
+
+# Sort Tarjan SCC member crates deterministically by crate name
+# before emitting workspace manifests, `lib.rs`, and `main.rs`.
+task sort-scc-crates
+  take components, like list, like rust-scc-crate
+  like list, like rust-scc-crate
+
+  back sort(components, compare-rust-scc-crate)
+
+task compare-module-edge, mark private
+  take left, like module-edge
+  take right, like module-edge
+  like ordering
+
+  firm source-order, from-texts(left.from, right.from)
+
+  sift source-order
+    case equal
+      back from-texts(left.to, right.to)
+    miss back source-order
+
+# Sort inter-unit dependency edges deterministically by source
+# and target unit identifier.
+task sort-module-edges
+  take edges, like list, like module-edge
+  like list, like module-edge
+
+  back sort(edges, compare-module-edge)
+
 # Concatenate all emitted unit files into one text for entry
 # detection, main generation, and external crate scanning when
 # `--units` is combined with `--compile` / `--run`.
@@ -1417,9 +1506,11 @@ task join-unit-sources, mark private
   take pairs, like list, like list, like text
   like text
 
-  flex bodies, make list
+  firm ordered-pairs, sort-unit-file-pairs(pairs)
+  firm bodies, like list, like text
+    make list
 
-  walk pairs
+  walk ordered-pairs
     take one, like list, like text
 
     fork test, is-above(one.length, 1)
@@ -1429,16 +1520,18 @@ task join-unit-sources, mark private
   back join(bodies, '\n\n')
 
 # Convert `[name, text]` pairs from `units-emitted` into
-# `target-source`'s typed `unit-files`.
+# `target-source`'s typed `unit-files` in deterministic unit
+# identifier order.
 task unit-files-from-pairs, mark private
   take main-name, like text
   take pairs, like list, like list, like text
   like unit-files
 
-  flex files, like list, like file-text
+  firm ordered-pairs, sort-unit-file-pairs(pairs)
+  firm files, like list, like file-text
     make list
 
-  walk pairs
+  walk ordered-pairs
     take one, like list, like text
 
     fork test, is-above(one.length, 1)
@@ -1512,13 +1605,15 @@ task marked-source-from-units
   take units, like unit-files
   like text
 
+  firm ordered-units, sort-unit-files(units)
   flex shared, ''
-  flex sections, make list
+  firm sections, like list, like text
+    make list
 
-  walk units.files
+  walk ordered-units.files
     take entry, like file-text
 
-    fork test, is-equal(entry.name, units.main)
+    fork test, is-equal(entry.name, ordered-units.main)
       hold
         save shared, strip-unit-includes(entry.text)
       miss
@@ -1929,7 +2024,7 @@ task rust-shims-crate-manifest, mark private
         hold
           lines.push('term_runtime = \{ path = "{runtime-path}" \}')
 
-      walk external-crates
+      walk sort(external-crates, from-texts)
         take crate-line, like text
         lines.push(crate-line)
 
@@ -2010,11 +2105,11 @@ task multi-crate-member-manifest
         hold
           lines.push('term_shims = \{ path = "{shims-path}" \}')
 
-      walk component.dependencies
+      walk sort(component.dependencies, from-texts)
         take dependency, like text
         lines.push('{dependency} = \{ path = "../{dependency}" \}')
 
-      walk external-crates
+      walk sort(external-crates, from-texts)
         take crate-line, like text
         lines.push(crate-line)
 
@@ -2022,7 +2117,7 @@ task multi-crate-member-manifest
 
 # Render the root `[workspace]` header listing `term_runtime`
 # (when local), `term_shims` (when present), and every
-# Tarjan-SCC member crate.
+# Tarjan-SCC member crate in deterministic sorted order.
 task multi-crate-workspace-section
   take uses-runtime, like boolean
   take local-runtime, like boolean
@@ -2031,7 +2126,9 @@ task multi-crate-workspace-section
     fall false
   like text
 
-  flex lines, make list
+  firm sorted-components, sort-scc-crates(components)
+  firm lines, like list, like text
+    make list
 
   lines.push('[workspace]')
   lines.push('members = [')
@@ -2044,7 +2141,7 @@ task multi-crate-workspace-section
     hold
       lines.push('  "term_shims",')
 
-  walk components
+  walk sorted-components
     take component, like rust-scc-crate
     lines.push('  "{component.path}",')
 
@@ -2287,16 +2384,17 @@ task derive-unit-dependency-edges, mark private
   take units, like unit-files
   like list, like module-edge
 
-  flex owner-of
+  firm ordered-units, sort-unit-files(units)
+  firm owner-of
     like hash
       like text
       like text
     make hash
 
-  walk units.files
+  walk ordered-units.files
     take entry, like file-text
 
-    fork test, is-equal(entry.name, units.main)
+    fork test, is-equal(entry.name, ordered-units.main)
       hold turn next
 
     walk split(entry.text, '\n')
@@ -2318,18 +2416,18 @@ task derive-unit-dependency-edges, mark private
         hold
           save owner-of.{symbol}, entry.name
 
-  flex edges, like list, like module-edge
+  firm edges, like list, like module-edge
     make list
-  flex seen
+  firm seen
     like hash
       like text
       like boolean
     make hash
 
-  walk units.files
+  walk ordered-units.files
     take entry, like file-text
 
-    fork test, is-equal(entry.name, units.main)
+    fork test, is-equal(entry.name, ordered-units.main)
       hold turn next
 
     firm scanned, scan-rust-code-identifiers-joined(entry.text)
@@ -2357,10 +2455,12 @@ task derive-unit-dependency-edges, mark private
                       bind from, entry.name
                       bind to, target-file
 
-  back edges
+  back sort-module-edges(edges)
 
-# Build a Tarjan-SCC multi-crate Cargo workspace plan from
-# emitted `unit-files`.
+# Build a deterministic Tarjan-SCC multi-crate Cargo workspace
+# plan from emitted `unit-files`, sorting units and edges by
+# identifier before condensation so parallel worker arrival
+# order never alters crate manifests or `main.rs`.
 task prepare-rust-multi-crate-plan
   take units, like unit-files
   take binary, like text
@@ -2370,12 +2470,13 @@ task prepare-rust-multi-crate-plan
     fall make list
   like rust-multi-crate-layout
 
-  firm marked, marked-source-from-units(units)
-  flex resolved-edges, edges
+  firm ordered-units, sort-unit-files(units)
+  firm marked, marked-source-from-units(ordered-units)
+  flex resolved-edges, sort-module-edges(edges)
 
   fork test, is-equal(resolved-edges.length, 0)
     hold
-      save resolved-edges, derive-unit-dependency-edges(units)
+      save resolved-edges, derive-unit-dependency-edges(ordered-units)
 
   back rust-multi-crate-workspace(marked, resolved-edges, binary, main-suffix)
 
@@ -2403,12 +2504,13 @@ task build-native-typed
 
   firm target, input.target
   flex source, input.source
-  firm has-units, is-above(input.unit-files.length, 0)
+  firm ordered-unit-files, sort-unit-file-pairs(input.unit-files)
+  firm has-units, is-above(ordered-unit-files.length, 0)
   flex combined-source, source
 
   fork test, has-units
     hold
-      save combined-source, join-unit-sources(input.unit-files)
+      save combined-source, join-unit-sources(ordered-unit-files)
 
   firm emit-only
     and
@@ -2524,7 +2626,7 @@ task build-native-typed
         and
           has-units
           use-workspace-runtime
-          is-above(input.unit-files.length, 2)
+          is-above(ordered-unit-files.length, 2)
           not(single-crate-mode)
           or(emit-only, have('cargo'))
 
@@ -2584,7 +2686,7 @@ task build-native-typed
                     hold
                       save umain, 'main.rs'
 
-                  firm typed-units, unit-files-from-pairs(umain, input.unit-files)
+                  firm typed-units, unit-files-from-pairs(umain, ordered-unit-files)
 
                   fork test, can-plan-multi-crate(typed-units, force-multi-crate)
                     hold
@@ -2656,7 +2758,9 @@ task build-native-typed
                                 false
                               dep-lines.push 'term_shims = \{ path = "term_shims" \}'
 
-                          walk multi-layout.crates
+                          firm sorted-crates, sort-scc-crates(multi-layout.crates)
+
+                          walk sorted-crates
                             take component, like rust-scc-crate
                             firm crate-directory, path-join(project, component.path)
                             firm crate-source-directory
@@ -2693,7 +2797,7 @@ task build-native-typed
                           save workspace-section
                             multi-crate-workspace-section multi-layout.uses-runtime-crate
                               local-runtime
-                              multi-layout.crates
+                              sorted-crates
                               uses-shims
 
                           flex final-main-source, multi-layout.main-source
@@ -2709,7 +2813,7 @@ task build-native-typed
                               main-rebuilt.push('#[allow(unused_imports)]\npub use term_shims::*;')
                               main-rebuilt.push('#[allow(unused_imports)]')
 
-                              walk multi-layout.crates
+                              walk sorted-crates
                                 take component, like rust-scc-crate
                                 main-rebuilt.push('use {component.name}::*;')
 
@@ -2742,7 +2846,7 @@ task build-native-typed
 
                       save ws
                         rust-workspace-from-units
-                          unit-files-from-pairs(umain, input.unit-files)
+                          unit-files-from-pairs(umain, ordered-unit-files)
                           main
 
                   fork test, ws.uses-runtime-crate
@@ -2784,7 +2888,7 @@ task build-native-typed
                     hold
                       save umain, 'main.rs'
 
-                  walk input.unit-files
+                  walk ordered-unit-files
                     take one, like list, like text
                     firm uname, get(one, 0)
                     firm utext, get(one, 1)
@@ -2798,7 +2902,7 @@ task build-native-typed
                 miss
                   write-text-if-changed(path-join(source-dir, 'main.rs'), full)
 
-          firm listed, join(dep-lines, '\n')
+          firm listed, join(sort(dep-lines, from-texts), '\n')
 
           # panic = "abort" drops unwinding tables across the
           # binary: jobs and defects propagate cooperatively via
@@ -2917,7 +3021,7 @@ task build-native-typed
             hold
               save umain, 'main.rs'
 
-          walk input.unit-files
+          walk ordered-unit-files
             take one, like list, like text
             firm uname, get(one, 0)
             firm utext, get(one, 1)
@@ -3036,7 +3140,7 @@ task build-native-typed
           write-text-if-changed(main-swift, 'import Foundation\n{main}\n')
           swift-files.push(main-swift)
 
-          walk input.unit-files
+          walk ordered-unit-files
             take one, like list, like text
             firm out-swift, path-join(units-dir, get(one, 0))
 
@@ -3103,7 +3207,7 @@ task build-native-typed
       write-text-if-changed(main-kt, '{main}\n')
       kt-files.push(main-kt)
 
-      walk input.unit-files
+      walk ordered-unit-files
         take one, like list, like text
         firm out-kt, path-join(units-dir, get(one, 0))
 

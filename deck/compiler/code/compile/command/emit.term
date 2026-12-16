@@ -1,0 +1,686 @@
+# Four-backend emitter for Term's `send tool` / `tool` and
+# `command` DSL, lowering `send-pipeline-node` into idiomatic,
+# injection-safe subprocess code for Rust, TypeScript, Swift,
+# and Kotlin. Always uses direct argv arrays (`shell: false`) by
+# default and wraps every non-raw `{expr}` interpolation in
+# `escape_posix_shell` / `escapePosixShell` when `shell: true`.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find replace-all
+  find split
+  find substring
+  find to-upper-case
+
+load @term/base/text/unicode
+  find to-runes
+
+load ./form
+  find command-argument
+  find command-argument-part
+  find command-environment-entry
+  find command-option-entry
+  find command-option-value
+  find command-target
+  find send-command-node
+  find send-pipeline-node
+
+# ---- Shared Identifier & String Escaping Helpers ----
+
+task to-snake-case, mark private
+  take identifier, like text
+  like text
+
+  back replace-all(identifier, '-', '_')
+
+task to-camel-case, mark private
+  take identifier, like text
+  like text
+
+  firm parts, split(identifier, '-')
+
+  flex output, make list
+  flex first, true
+
+  walk parts
+    take part
+
+    fork test, first
+      hold
+        output.push(part)
+
+        save first, false
+      miss
+        firm scalars, to-runes(part)
+
+        fork test, is-above(scalars.length, 0)
+          hold
+            firm head-rune, to-upper-case(substring(part, 0, 1))
+            firm tail-runes, substring(part, 1)
+
+            output.push('{head-rune}{tail-runes}')
+
+  back output.join('')
+
+task format-identifier, mark private
+  take target, like command-target
+  take identifier, like text
+  like text
+
+  sift target
+    case rust
+      back to-snake-case(identifier)
+    case typescript
+      back to-camel-case(identifier)
+    case swift
+      back to-camel-case(identifier)
+    case kotlin
+      back to-camel-case(identifier)
+
+task escape-double-quoted, mark private
+  take value, like text
+  like text
+
+  firm step-one, replace-all(value, '\\', '\\\\')
+  firm step-two, replace-all(step-one, '"', '\\"')
+  firm step-three, replace-all(step-two, '\n', '\\n')
+  firm step-four, replace-all(step-three, '\r', '\\r')
+
+  back replace-all(step-four, '\t', '\\t')
+
+task quote-literal, mark private
+  take value, like text
+  like text
+
+  back '"{escape-double-quoted(value)}"'
+
+task find-option, mark private
+  take options, like list, like command-option-entry
+  take key, like text
+  like maybe, like command-option-value
+
+  walk options
+    take entry
+
+    fork test, is-equal(entry.key, key)
+      hold back make some, entry.value
+
+  back make none
+
+task option-text-or, mark private
+  take options, like list, like command-option-entry
+  take key, like text
+  take fallback, like text
+  like text
+
+  sift find-option(options, key)
+    case some
+      link found
+
+      sift found
+        case option-text
+          link value
+          back value
+        case option-identifier
+          link value
+          back value
+        miss back fallback
+
+    case none
+      back fallback
+
+task option-boolean-or, mark private
+  take options, like list, like command-option-entry
+  take key, like text
+  take fallback, like boolean
+  like boolean
+
+  sift find-option(options, key)
+    case some
+      link found
+
+      sift found
+        case option-boolean
+          link value
+          back value
+        miss back fallback
+
+    case none
+      back fallback
+
+task option-number-or, mark private
+  take options, like list, like command-option-entry
+  take key, like text
+  take fallback, like number
+  like number
+
+  sift find-option(options, key)
+    case some
+      link found
+
+      sift found
+        case option-number
+          link value
+          back value
+        miss back fallback
+
+    case none
+      back fallback
+
+task option-environment-entries, mark private
+  take options, like list, like command-option-entry
+  like list, like command-environment-entry
+
+  sift find-option(options, 'environment')
+    case some
+      link found
+
+      sift found
+        case option-environment
+          link entries
+          back entries
+        miss back make list
+
+    case none
+      back make list
+
+# ---- Shared Argument Rendering Across All 4 Backends ----
+
+task render-arg-expression, mark private
+  take target, like command-target
+  take argument, like command-argument
+  take shell-escape, like boolean
+  like text
+
+  fork test, is-equal(argument.parts.length, 0)
+    hold
+      fork test, shell-escape
+        hold back quote-literal('\'\'')
+        miss back '""'
+
+  # Fast path for a single static literal segment.
+  fork test, is-equal(argument.parts.length, 1)
+    hold
+      firm only, argument.parts.get(0)
+
+      sift only
+        case literal-part
+          link text, name piece
+          back quote-literal(piece)
+
+        case interpolation-part
+          link expression
+          firm name, format-identifier(target, expression)
+
+          sift target
+            case rust
+              fork test, shell-escape
+                hold
+                  back 'escape_posix_shell(&{name}.to_string())'
+                miss back 'format!("\{\}", {name})'
+            case typescript
+              fork test, shell-escape
+                hold back 'escapePosixShell(String({name}))'
+                miss back 'String({name})'
+            case swift
+              fork test, shell-escape
+                hold
+                  back 'escapePosixShell(String(describing: {name}))'
+                miss back 'String(describing: {name})'
+            case kotlin
+              fork test, shell-escape
+                hold back 'escapePosixShell({name}.toString())'
+                miss back '{name}.toString()'
+
+        case raw-interpolation-part
+          link expression
+          firm name, format-identifier(target, expression)
+
+          sift target
+            case rust
+              back 'format!("\{\}", {name})'
+            case typescript
+              back 'String({name})'
+            case swift
+              back 'String(describing: {name})'
+            case kotlin
+              back '{name}.toString()'
+
+  # Multi-part argument (e.g. `--port={port}` or
+  # `prefix-{name}.dump`).
+  flex chunks, make list
+
+  walk argument.parts
+    take part
+
+    sift part
+      case literal-part
+        link text, name piece
+        chunks.push(quote-literal(piece))
+
+      case interpolation-part
+        link expression
+        firm name, format-identifier(target, expression)
+
+        sift target
+          case rust
+            fork test, shell-escape
+              hold
+                chunks.push('escape_posix_shell(&{name}.to_string())')
+              miss
+                chunks.push('format!("\{\}", {name})')
+
+          case typescript
+            fork test, shell-escape
+              hold
+                chunks.push('escapePosixShell(String({name}))')
+              miss
+                chunks.push('String({name})')
+
+          case swift
+            fork test, shell-escape
+              hold
+                chunks.push('escapePosixShell(String(describing: {name}))')
+              miss
+                chunks.push('String(describing: {name})')
+
+          case kotlin
+            fork test, shell-escape
+              hold
+                chunks.push('escapePosixShell({name}.toString())')
+              miss
+                chunks.push('{name}.toString()')
+
+      case raw-interpolation-part
+        link expression
+        firm name, format-identifier(target, expression)
+
+        sift target
+          case rust
+            chunks.push('format!("\{\}", {name})')
+          case typescript
+            chunks.push('String({name})')
+          case swift
+            chunks.push('String(describing: {name})')
+          case kotlin
+            chunks.push('{name}.toString()')
+
+  sift target
+    case rust
+      back 'vec![{chunks.join(', ')}].concat()'
+    case typescript
+      back '[{chunks.join(', ')}].join("")'
+    case swift
+      back '[{chunks.join(', ')}].joined()'
+    case kotlin
+      back 'listOf({chunks.join(', ')}).joinToString("")'
+
+# ---- Rust Backend (`std::process::Command`) ----
+
+task emit-rust-stage, mark private
+  take stage, like send-command-node
+  take binding-name, like text
+  take piped-in, like boolean
+  take piped-out, like boolean
+  like text
+
+  flex lines, make list
+  firm target, make rust
+
+  fork test, stage.shell-enabled
+    hold
+      flex shell-parts, make list
+
+      shell-parts.push(render-arg-expression(target, stage.program, true))
+
+      walk stage.arguments
+        take arg
+        shell-parts.push(render-arg-expression(target, arg, true))
+
+      lines.push('let mut {binding-name} = std::process::Command::new("/bin/sh");')
+      lines.push('{binding-name}.arg("-c").arg([{shell-parts.join(', ')}].join(" "));')
+    miss
+      firm prog, render-arg-expression(target, stage.program, false)
+
+      lines.push('let mut {binding-name} = std::process::Command::new({prog});')
+
+      walk stage.arguments
+        take arg
+        lines.push('{binding-name}.arg({render-arg-expression(target, arg, false)});')
+
+  firm directory, option-text-or(stage.options, 'directory', '')
+
+  fork test, is-unequal(directory, '')
+    hold
+      lines.push('{binding-name}.current_dir({quote-literal(directory)});')
+
+  fork test, not(option-boolean-or(stage.options, 'inherit-environment', true))
+    hold
+      lines.push('{binding-name}.env_clear();')
+
+  walk option-environment-entries(stage.options)
+    take entry
+    lines.push '{binding-name}.env({quote-literal(entry.name)}, {quote-literal(entry.value)});'
+
+  fork test, piped-in
+    hold
+      lines.push('{binding-name}.stdin(std::process::Stdio::piped());')
+
+  fork test, piped-out
+    hold
+      lines.push('{binding-name}.stdout(std::process::Stdio::piped());')
+
+  back lines.join('\n')
+
+task emit-rust-pipeline, mark private
+  take pipeline, like send-pipeline-node
+  like text
+
+  flex lines, make list
+  firm count, pipeline.stages.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm stage, pipeline.stages.get(index)
+      firm name, 'command_{index}'
+      firm piped-in, is-above(index, 0)
+      firm piped-out, is-below(add(index, 1), count)
+
+      lines.push(emit-rust-stage(stage, name, piped-in, piped-out))
+
+      fork test, is-equal(count, 1)
+        hold
+          fork test, stage.wait-for-exit
+            hold
+              lines.push('let output = {name}.output()?;')
+            miss
+              lines.push('let child = {name}.spawn()?;')
+        miss
+          fork test, is-equal(index, 0)
+            hold
+              lines.push('let mut child_0 = command_0.spawn()?;')
+            miss
+              firm previous, subtract(index, 1)
+
+              lines.push '{name}.stdin(std::process::Stdio::from(child_{previous}.stdout.take().unwrap()));'
+
+              fork test, is-below(add(index, 1), count)
+                hold
+                  lines.push('let mut child_{index} = {name}.spawn()?;')
+                miss
+                  lines.push('let output = {name}.output()?;')
+
+      save index, add(index, 1)
+
+  back lines.join('\n')
+
+# ---- TypeScript Backend (`node:child_process`) ----
+
+task emit-typescript-stage, mark private
+  take stage, like send-command-node
+  take binding-name, like text
+  like text
+
+  flex lines, make list
+  firm target, make typescript
+  flex rendered-args, make list
+  walk stage.arguments
+    take arg
+    rendered-args.push(render-arg-expression(target, arg, stage.shell-enabled))
+
+  flex option-fields, make list
+
+  fork test, stage.shell-enabled
+    hold
+      option-fields.push('shell: true')
+    miss
+      option-fields.push('shell: false')
+
+  firm directory, option-text-or(stage.options, 'directory', '')
+
+  fork test, is-unequal(directory, '')
+    hold
+      option-fields.push('cwd: {quote-literal(directory)}')
+
+  firm timeout, option-number-or(stage.options, 'timeout', 0)
+
+  fork test, is-above(timeout, 0)
+    hold
+      option-fields.push('timeout: {timeout}')
+
+  firm env-entries, option-environment-entries(stage.options)
+
+  fork test, is-above(env-entries.length, 0)
+    hold
+      flex pairs, make list
+
+      fork test, option-boolean-or(stage.options, 'inherit-environment', true)
+        hold
+          pairs.push('...process.env')
+
+      walk env-entries
+        take entry
+        pairs.push('{quote-literal(entry.name)}: {quote-literal(entry.value)}')
+
+      option-fields.push('env: \{ {pairs.join(', ')} \}')
+
+  firm prog, render-arg-expression(target, stage.program, stage.shell-enabled)
+
+  lines.push 'const {binding-name} = spawn({prog}, [{rendered-args.join(', ')}], \{ {option-fields.join(', ')} \});'
+  back lines.join('\n')
+
+task emit-typescript-pipeline, mark private
+  take pipeline, like send-pipeline-node
+  like text
+
+  flex lines, make list
+
+  lines.push('import \{ spawn \} from "node:child_process";')
+
+  firm count, pipeline.stages.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm stage, pipeline.stages.get(index)
+      firm name, 'stage{index}'
+
+      lines.push(emit-typescript-stage(stage, name))
+
+      fork test, is-above(index, 0)
+        hold
+          firm previous, subtract(index, 1)
+
+          lines.push('stage{previous}.stdout.pipe({name}.stdin);')
+
+      save index, add(index, 1)
+
+  fork test, is-equal(count, 1)
+    hold
+      firm only, pipeline.stages.get(0)
+
+      fork test, not(only.wait-for-exit)
+        hold
+          lines.push('const processHandle = stage0;')
+
+  back lines.join('\n')
+
+# ---- Swift Backend (`Foundation.Process`) ----
+
+task emit-swift-pipeline, mark private
+  take pipeline, like send-pipeline-node
+  like text
+
+  flex lines, make list
+  firm target, make swift
+  firm count, pipeline.stages.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm stage, pipeline.stages.get(index)
+      firm name, 'process{index}'
+
+      lines.push('let {name} = Process()')
+
+      fork test, stage.shell-enabled
+        hold
+          flex shell-parts, make list
+
+          shell-parts.push(render-arg-expression(target, stage.program, true))
+
+          walk stage.arguments
+            take arg
+            shell-parts.push(render-arg-expression(target, arg, true))
+
+          lines.push('{name}.executableURL = URL(fileURLWithPath: "/bin/sh")')
+          lines.push '{name}.arguments = ["-c", [{shell-parts.join(', ')}].joined(separator: " ")]'
+        miss
+          flex swift-args, make list
+
+          swift-args.push(render-arg-expression(target, stage.program, false))
+
+          walk stage.arguments
+            take arg
+            swift-args.push(render-arg-expression(target, arg, false))
+
+          lines.push('{name}.executableURL = URL(fileURLWithPath: "/usr/bin/env")')
+          lines.push('{name}.arguments = [{swift-args.join(', ')}]')
+
+      firm directory, option-text-or(stage.options, 'directory', '')
+
+      fork test, is-unequal(directory, '')
+        hold
+          lines.push '{name}.currentDirectoryURL = URL(fileURLWithPath: {quote-literal(directory)})'
+
+      firm env-entries, option-environment-entries(stage.options)
+
+      fork test, is-above(env-entries.length, 0)
+        hold
+          flex pairs, make list
+          walk env-entries
+            take entry
+            pairs.push('{quote-literal(entry.name)}: {quote-literal(entry.value)}')
+
+          lines.push('{name}.environment = [{pairs.join(', ')}]')
+
+      fork test, is-above(index, 0)
+        hold
+          firm previous, subtract(index, 1)
+
+          lines.push('{name}.standardInput = pipe{previous}')
+
+      fork test, is-below(add(index, 1), count)
+        hold
+          lines.push('let pipe{index} = Pipe()')
+          lines.push('{name}.standardOutput = pipe{index}')
+
+      lines.push('try {name}.run()')
+
+      fork test, stage.wait-for-exit
+        hold
+          lines.push('{name}.waitUntilExit()')
+
+      save index, add(index, 1)
+
+  back lines.join('\n')
+
+# ---- Kotlin Backend (`java.lang.ProcessBuilder`) ----
+
+task emit-kotlin-pipeline, mark private
+  take pipeline, like send-pipeline-node
+  like text
+
+  flex lines, make list
+  firm target, make kotlin
+  firm count, pipeline.stages.length
+
+  flex builder-names, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm stage, pipeline.stages.get(index)
+      firm name, 'builder{index}'
+
+      builder-names.push(name)
+
+      fork test, stage.shell-enabled
+        hold
+          flex shell-parts, make list
+
+          shell-parts.push(render-arg-expression(target, stage.program, true))
+
+          walk stage.arguments
+            take arg
+            shell-parts.push(render-arg-expression(target, arg, true))
+
+          lines.push 'val {name} = ProcessBuilder(listOf("/bin/sh", "-c", listOf({shell-parts.join(', ')}).joinToString(" ")))'
+        miss
+          flex kotlin-args, make list
+
+          kotlin-args.push(render-arg-expression(target, stage.program, false))
+
+          walk stage.arguments
+            take arg
+            kotlin-args.push(render-arg-expression(target, arg, false))
+
+          lines.push('val {name} = ProcessBuilder(listOf({kotlin-args.join(', ')}))')
+
+      firm directory, option-text-or(stage.options, 'directory', '')
+
+      fork test, is-unequal(directory, '')
+        hold
+          lines.push('{name}.directory(java.io.File({quote-literal(directory)}))')
+
+      fork test, option-boolean-or(stage.options, 'merge-output', false)
+        hold
+          lines.push('{name}.redirectErrorStream(true)')
+
+      walk option-environment-entries(stage.options)
+        take entry
+        lines.push '{name}.environment()[{quote-literal(entry.name)}] = {quote-literal(entry.value)}'
+
+      save index, add(index, 1)
+
+  fork test, is-equal(count, 1)
+    hold
+      firm only, pipeline.stages.get(0)
+
+      lines.push('val process = builder0.start()')
+
+      fork test, only.wait-for-exit
+        hold
+          lines.push('val exitCode = process.waitFor()')
+    miss
+      lines.push 'val processes = ProcessBuilder.startPipeline(listOf({builder-names.join(', ')}))'
+
+  back lines.join('\n')
+
+# ---- Public 4-Backend Emission Entry Point ----
+
+task emit-command
+  take target, like command-target
+  take pipeline, like send-pipeline-node
+  like text
+
+  sift target
+    case rust
+      back emit-rust-pipeline(pipeline)
+    case typescript
+      back emit-typescript-pipeline(pipeline)
+    case swift
+      back emit-swift-pipeline(pipeline)
+    case kotlin
+      back emit-kotlin-pipeline(pipeline)

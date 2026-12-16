@@ -61,11 +61,43 @@ load @term/base/exception
   find exception
   find failure
 
+load @term/base/bytes
+  find bytes
+
 load @term/base/text
   find substring
   find starts-with
   find last-index-of
   find rune-code-at
+
+load ./kernel/arena
+  find kernel-declaration
+
+load ./kernel/tproof
+  find tproof-import-seal
+
+load ./prove/live-bridge
+  find arena-application
+  find arena-application-spine
+  find arena-bound
+  find arena-constant
+  find arena-lambda
+  find arena-level-imax
+  find arena-level-maximum
+  find arena-level-parameter
+  find arena-level-successor
+  find arena-level-zero
+  find arena-metavariable
+  find arena-pi
+  find arena-register-constant-declaration
+  find arena-sort
+  find discharge-obligation
+  find live-proof-session
+  find make-live-proof-session
+  find module-proof-report
+  find obligation-verdict
+  find proof-obligation
+  find verify-module-obligations
 
 # ---- the state ----
 # metadata for definitional structure eta: constructor name,
@@ -308,6 +340,7 @@ form judge-state, mark shared
   link eval-steps, like number
   link eval-budget, like number
   link eval-depth, like number
+  link live-session, like maybe, like live-proof-session
 
 task default-eval-budget
   like number
@@ -393,6 +426,7 @@ task new-state
       bind eval-steps, 0
       bind eval-budget, default-eval-budget()
       bind eval-depth, 0
+      bind live-session, make none
 
 task larger-number
   take left, like number
@@ -14809,6 +14843,7 @@ task snapshot-judge-state
       bind eval-steps, 0
       bind eval-budget, state.eval-budget
       bind eval-depth, 0
+      bind live-session, make none
 
 task clone-context
   take source-context, like context
@@ -14998,3 +15033,357 @@ task checks
 
   check(st, ctx, trm, evaluate(st, empty, ty))
   back true
+
+# ---- live proof bridge integration (arena, binary cache, VM, simplify, ATP) ----
+
+task attach-live-proof-session
+  take state, like judge-state
+  take session, like live-proof-session
+  like void
+
+  save state.live-session, make some, bind value, session
+
+task has-live-proof-session
+  take state, like judge-state
+  like boolean
+
+  sift state.live-session
+    case some
+      back true
+    case none
+      back false
+
+task ensure-live-proof-session
+  take state, like judge-state
+  take workspace-root, like text
+  take kernel-abi-hash, like text
+  take pure-kernel-only, like boolean
+    fall false
+  like live-proof-session
+
+  sift state.live-session
+    case some
+      link value, name existing
+      back existing
+    case none
+      firm created
+        make-live-proof-session
+          bind workspace-root, workspace-root
+          bind kernel-abi-hash, kernel-abi-hash
+          bind pure-kernel-only, pure-kernel-only
+
+      save state.live-session, make some, bind value, created
+      back created
+
+task shift-arena-level, mark private
+  take session, like live-proof-session
+  take base-identifier, like number
+  take offset, like number
+  like number
+
+  flex current, base-identifier
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, offset)
+    hook hold
+      save current, arena-level-successor(session, current)
+      save step, add(step, 1)
+
+  back current
+
+# Lower a `judging.term` universe `level` into the hash-consed
+# `kernel-arena` universe level pool.
+task lower-level-to-arena, mark roam
+  take session, like live-proof-session
+  take target-level, like level
+  like number
+
+  flex current, shift-arena-level(session, arena-level-zero(session), target-level.constant)
+
+  walk target-level.vars.keys()
+    take parameter-name
+    firm offset, target-level.vars.get(parameter-name)
+    firm parameter-identifier, arena-level-parameter(session, parameter-name)
+    firm shifted, shift-arena-level(session, parameter-identifier, offset)
+    save current, arena-level-maximum(session, current, shifted)
+
+  walk imaxes-of(target-level)
+    take pair
+    firm domain-identifier, lower-level-to-arena(session, pair.domain)
+    firm codomain-identifier, lower-level-to-arena(session, pair.codomain)
+    firm combined, arena-level-imax(session, domain-identifier, codomain-identifier)
+    firm shifted, shift-arena-level(session, combined, pair.offset)
+    save current, arena-level-maximum(session, current, shifted)
+
+  back current
+
+task lower-kernel-term-with-expected, mark roam
+  mark private
+  take session, like live-proof-session
+  take target-term, like kernel-term
+  take expected-type, like maybe, like kernel-term
+  like number
+
+  firm no-expected, like maybe, like kernel-term
+    make none
+
+  sift target-term
+    case var
+      back arena-bound(session, index)
+
+    case meta
+      back arena-metavariable(session, id)
+
+    case const
+      back arena-constant(session, name)
+
+    case prop
+      back arena-sort(session, arena-level-zero(session))
+
+    case type
+      firm inner-level, lower-level-to-arena(session, level)
+      firm lifted-level, arena-level-successor(session, inner-level)
+      back arena-sort(session, lifted-level)
+
+    case sort
+      firm level-identifier, lower-level-to-arena(session, level)
+      back arena-sort(session, level-identifier)
+
+    case pi
+      firm domain-identifier
+        lower-kernel-term-with-expected(session, domain, no-expected)
+      firm codomain-identifier
+        lower-kernel-term-with-expected(session, codomain, no-expected)
+
+      back
+        arena-pi
+          bind session, session
+          bind binder-name, 'x'
+          bind domain-identifier, domain-identifier
+          bind body-identifier, codomain-identifier
+
+    case lam
+      flex binder-name, 'x'
+
+      sift name
+        case some
+          link value, name written-name
+          save binder-name, written-name
+        case none
+          save binder-name, 'x'
+
+      flex domain-identifier, arena-sort(session, arena-level-zero(session))
+      flex body-expected, like maybe, like kernel-term
+        make none
+
+      sift expected-type
+        case some
+          link value, name expected-term
+
+          sift expected-term
+            case pi
+              link domain, name expected-domain
+              link codomain, name expected-codomain
+              save domain-identifier
+                lower-kernel-term-with-expected(session, expected-domain, no-expected)
+              save body-expected, make some, bind value, expected-codomain
+            miss
+              void
+        case none
+          void
+
+      firm body-identifier
+        lower-kernel-term-with-expected(session, body, body-expected)
+
+      back
+        arena-lambda
+          bind session, session
+          bind binder-name, binder-name
+          bind domain-identifier, domain-identifier
+          bind body-identifier, body-identifier
+
+    case app
+      firm function-identifier
+        lower-kernel-term-with-expected(session, fun, no-expected)
+      firm argument-identifier
+        lower-kernel-term-with-expected(session, arg, no-expected)
+      back arena-application(session, function-identifier, argument-identifier)
+
+    case ann
+      link term, name annotated-term
+      link type, name annotated-type
+      back
+        lower-kernel-term-with-expected
+          bind session, session
+          bind target-term, annotated-term
+          bind expected-type, make some, bind value, annotated-type
+
+    case id
+      link type, name equality-type
+      link left, name equality-left
+      link right, name equality-right
+      flex arguments, like list, like number
+        make list
+
+      arguments.push(lower-kernel-term-with-expected(session, equality-type, no-expected))
+      arguments.push(lower-kernel-term-with-expected(session, equality-left, no-expected))
+      arguments.push(lower-kernel-term-with-expected(session, equality-right, no-expected))
+      back arena-application-spine(session, arena-constant(session, 'Eq'), arguments)
+
+    case refl
+      link type, name reflexivity-type
+      link value, name reflexivity-value
+      flex arguments, like list, like number
+        make list
+
+      arguments.push(lower-kernel-term-with-expected(session, reflexivity-type, no-expected))
+      arguments.push(lower-kernel-term-with-expected(session, reflexivity-value, no-expected))
+      back arena-application-spine(session, arena-constant(session, 'Eq.refl'), arguments)
+
+    case j
+      link proof, name j-proof
+      link motive, name j-motive
+      link base, name j-base
+      flex arguments, like list, like number
+        make list
+
+      arguments.push(lower-kernel-term-with-expected(session, j-proof, no-expected))
+      arguments.push(lower-kernel-term-with-expected(session, j-motive, no-expected))
+      arguments.push(lower-kernel-term-with-expected(session, j-base, no-expected))
+      back arena-application-spine(session, arena-constant(session, 'Eq.rec'), arguments)
+
+    case sigma
+      flex arguments, like list, like number
+        make list
+
+      arguments.push(lower-kernel-term-with-expected(session, domain, no-expected))
+      arguments.push(lower-kernel-term-with-expected(session, codomain, no-expected))
+      back arena-application-spine(session, arena-constant(session, 'Sigma'), arguments)
+
+    case pair
+      flex arguments, like list, like number
+        make list
+
+      arguments.push(lower-kernel-term-with-expected(session, first, no-expected))
+      arguments.push(lower-kernel-term-with-expected(session, second, no-expected))
+      back arena-application-spine(session, arena-constant(session, 'Sigma.mk'), arguments)
+
+    case fst
+      firm pair-identifier
+        lower-kernel-term-with-expected(session, pair, no-expected)
+      back arena-application(session, arena-constant(session, 'Sigma.fst'), pair-identifier)
+
+    case snd
+      firm pair-identifier
+        lower-kernel-term-with-expected(session, pair, no-expected)
+      back arena-application(session, arena-constant(session, 'Sigma.snd'), pair-identifier)
+
+    case self
+      firm body-identifier
+        lower-kernel-term-with-expected(session, body, no-expected)
+      back arena-application(session, arena-constant(session, 'Self'), body-identifier)
+
+task lower-kernel-term-to-arena
+  take session, like live-proof-session
+  take target-term, like kernel-term
+  like number
+
+  firm no-expected, like maybe, like kernel-term
+    make none
+
+  back lower-kernel-term-with-expected(session, target-term, no-expected)
+
+# Route module `rule` and `hold` obligations through the live
+# kernel arena, binary proof cache, bytecode VM, simplifier, and
+# automated provers. Modules with zero obligations and zero
+# declarations return immediately without allocating a session.
+task judge-verify-module-obligations
+  take state, like judge-state
+  take workspace-root, like text
+  take kernel-abi-hash, like text
+  take pure-kernel-only, like boolean
+  take module-name, like text
+  take declarations, like list, like kernel-declaration
+  take import-seals, like list, like tproof-import-seal
+  take expected-import-seals
+    like hash
+      like text
+      like text
+  take obligations, like list, like proof-obligation
+  like module-proof-report
+
+  fork test
+    and
+      is-equal(obligations.length, 0)
+      is-equal(declarations.length, 0)
+    hold
+      flex empty-verdicts, like list, like obligation-verdict
+        make list
+      firm no-artifact, like maybe, like bytes
+        make none
+
+      back
+        make module-proof-report
+          bind module-name, module-name
+          bind signature-seal, ''
+          bind cache-path, ''
+          bind fast-skipped, true
+          bind from-cache, false
+          bind cache-tampered, false
+          bind tamper-reason, ''
+          bind passed, true
+          bind total-obligations, 0
+          bind discharged-obligations, 0
+          bind failed-obligations, 0
+          bind verdicts, empty-verdicts
+          bind artifact-payload, no-artifact
+
+  firm session
+    ensure-live-proof-session
+      bind state, state
+      bind workspace-root, workspace-root
+      bind kernel-abi-hash, kernel-abi-hash
+      bind pure-kernel-only, pure-kernel-only
+
+  back
+    verify-module-obligations
+      bind session, session
+      bind module-name, module-name
+      bind declarations, declarations
+      bind import-seals, import-seals
+      bind expected-import-seals, expected-import-seals
+      bind obligations, obligations
+
+# Lower a `judging.term` proof term and its expected type into
+# the hash-consed arena and verify it through `live-bridge`.
+task judge-check-term-via-live-arena
+  take state, like judge-state
+  take workspace-root, like text
+  take kernel-abi-hash, like text
+  take pure-kernel-only, like boolean
+  take theorem-name, like text
+  take proof-term, like kernel-term
+  take expected-type-term, like kernel-term
+  like obligation-verdict
+
+  firm session
+    ensure-live-proof-session
+      bind state, state
+      bind workspace-root, workspace-root
+      bind kernel-abi-hash, kernel-abi-hash
+      bind pure-kernel-only, pure-kernel-only
+  firm expected-type-identifier
+    lower-kernel-term-to-arena(session, expected-type-term)
+  firm proof-node-identifier
+    lower-kernel-term-with-expected
+      bind session, session
+      bind target-term, proof-term
+      bind expected-type, make some, bind value, expected-type-term
+  firm obligation
+    make proof-obligation.kernel-term-obligation
+      bind name, theorem-name
+      bind proof-node-identifier, proof-node-identifier
+      bind expected-type-identifier, expected-type-identifier
+
+  back discharge-obligation(session, obligation)
