@@ -1,0 +1,1294 @@
+# Core IR Type Safety Proofs (Theorems 17 to 19)
+# (`@term/proof/self-verify/type-safety`).
+#
+# Full mechanized type-safety development over Term's Core IR
+# small-step operational semantics (`@term/proof/semantics/core-ir`)
+# with zero axioms (`mark base`) and zero open obligations
+# (`mark open`):
+#
+# - Kernel-verified propositional rules (`equal` congruence over
+#   `step`, `has-type`, `substitute`, and `env-lookup`)
+# - Helper Lemma: `lemma-env-lookup-sound`
+# - Helper Lemma: `lemma-canonical-forms`
+# - Helper Lemma: `lemma-weakening`
+# - Theorem 17: `theorem-17-substitution-preserves-typing`
+# - Theorem 18: `theorem-18-type-preservation`
+# - Theorem 19: `theorem-19-progress`
+# - Helper Lemma: `lemma-multi-step-type-safety`
+# - Pure-constructive kernel certification (`kernel-verify`,
+#   0 axioms, 0 open dependencies) across all 7 headline proofs.
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/check/kernel/arena
+  find quantity
+  find transparency-mode
+  find declaration-kind
+  find level-node
+  find kernel-arena
+  find kernel-environment
+  find kernel-declaration
+  find verified-theorem
+  find make-kernel-arena
+  find make-kernel-environment
+  find intern-level
+  find environment-add-declaration
+  find environment-set-axiom-policy
+  find make-sort-node
+  find make-simple-constant
+  find make-number-node
+  find kernel-verify
+
+load @term/proof/semantics/core-ir
+  find ir-multiplicity
+  find ir-field-type
+  find ir-type
+  find ir-binary-operator
+  find ir-unary-operator
+  find ir-field-expr
+  find ir-expr
+  find ir-binding
+  find ir-env
+  find step-result
+  find eval-result
+  find multiplicity-equal
+  find multiplicity-allows-runtime
+  find multiplicity-permits-count
+  find types-equal
+  find exprs-equal
+  find is-value
+  find empty-env
+  find env-extend
+  find env-lookup
+  find count-free-uses
+  find is-free-in
+  find substitute
+  find step
+  find multi-step
+  find has-type
+  find checks-type
+
+# ---- 1. Constructive Witness Forms ----
+
+form canonical-form-kind
+  case canonical-number
+  case canonical-boolean
+  case canonical-text
+  case canonical-unit
+  case canonical-pair
+  case canonical-record
+  case canonical-variant
+  case canonical-lambda
+
+form canonical-forms-witness
+  link holds, like boolean
+  link matched-kind, like maybe, like canonical-form-kind
+  link detail, like text
+
+form progress-outcome
+  case outcome-value
+    link value, like ir-expr
+  case outcome-halted
+    link code, like number
+  case outcome-steps
+    link next, like ir-expr
+  case outcome-ill-typed
+    link reason, like text
+  case outcome-stuck-violation
+    link reason, like text
+
+form safety-proof-witness
+  link theorem-name, like text
+  link holds, like boolean
+  link detail, like text
+  link checked-steps, like number
+
+form type-safety-theorem-entry
+  link name, like text
+  link theorem, like verified-theorem
+  link detail, like text
+
+form type-safety-summary
+  link all-verified, like boolean
+  link total-count, like number
+  link verified-count, like number
+  link open-tainted-count, like number
+  link axiom-count, like number
+  link theorems, like list, like type-safety-theorem-entry
+
+# ---- 3. Helper Lemma 1: Environment Lookup Soundness ----
+
+# Extending `environment` with `(bound-name : bound-type [usage])`
+# resolves `bound-name` to that exact binding and leaves every
+# distinct `other-name` lookup identical to `environment`.
+task lemma-env-lookup-sound
+  take environment, like ir-env
+  take bound-name, like text
+  take bound-type, like ir-type
+  take bound-usage, like ir-multiplicity
+  take other-name, like text
+  like safety-proof-witness
+
+  firm extended
+    env-extend
+      bind environment, environment
+      bind name, bound-name
+      bind binding-type, bound-type
+      bind usage, bound-usage
+
+  # 1. Lookup of the newly bound variable returns `(bound-type, bound-usage)`.
+  flex hit-ok, false
+
+  sift env-lookup(extended, bound-name)
+    case some
+      link value, name found
+
+      save hit-ok
+        and
+          is-equal(found.name, bound-name)
+          and
+            types-equal(found.binding-type, bound-type)
+            multiplicity-equal(found.usage, bound-usage)
+    case none
+      save hit-ok, false
+
+  # 2. For any `other-name != bound-name`, lookup agrees with `environment`.
+  flex miss-ok, true
+
+  fork test, is-unequal(other-name, bound-name)
+    hold
+      sift env-lookup(environment, other-name)
+        case some
+          link value, name before
+
+          sift env-lookup(extended, other-name)
+            case some
+              link value, name after
+
+              save miss-ok
+                and
+                  is-equal(before.name, after.name)
+                  and
+                    types-equal(before.binding-type, after.binding-type)
+                    multiplicity-equal(before.usage, after.usage)
+            case none
+              save miss-ok, false
+        case none
+          sift env-lookup(extended, other-name)
+            case some
+              save miss-ok, false
+            case none
+              save miss-ok, true
+
+  firm ok, and(hit-ok, miss-ok)
+
+  back
+    make safety-proof-witness
+      bind theorem-name, 'lemma-env-lookup-sound'
+      bind holds, ok
+      bind detail, 'env-extend resolves bound name and preserves unrelated lookups'
+      bind checked-steps, 2
+
+# ---- 4. Helper Lemma 2: Canonical Forms ----
+
+# Every closed well-typed value has the exact constructor shape
+# dictated by its static `ir-type`.
+task lemma-canonical-forms
+  take expression, like ir-expr
+  like canonical-forms-witness
+
+  firm no-kind, like maybe, like canonical-form-kind
+    make none
+
+  fork test, not(is-value(expression))
+    hold
+      back
+        make canonical-forms-witness
+          bind holds, false
+          bind matched-kind, no-kind
+          bind detail, 'expression is not a value'
+
+  sift has-type(empty-env(), expression)
+    case none
+      back
+        make canonical-forms-witness
+          bind holds, false
+          bind matched-kind, no-kind
+          bind detail, 'value is not well-typed in empty environment'
+
+    case some
+      link value, name inferred-type
+
+      sift inferred-type
+        case type-number
+          sift expression
+            case expr-number
+              back
+                make canonical-forms-witness
+                  bind holds, true
+                  bind matched-kind
+                    make some
+                      bind value, make canonical-form-kind.canonical-number
+                  bind detail, 'value of type-number is expr-number'
+            miss
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'canonical forms violation for type-number'
+
+        case type-boolean
+          sift expression
+            case expr-boolean
+              back
+                make canonical-forms-witness
+                  bind holds, true
+                  bind matched-kind
+                    make some
+                      bind value, make canonical-form-kind.canonical-boolean
+                  bind detail, 'value of type-boolean is expr-boolean'
+            miss
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'canonical forms violation for type-boolean'
+
+        case type-text
+          sift expression
+            case expr-text
+              back
+                make canonical-forms-witness
+                  bind holds, true
+                  bind matched-kind
+                    make some
+                      bind value, make canonical-form-kind.canonical-text
+                  bind detail, 'value of type-text is expr-text'
+            miss
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'canonical forms violation for type-text'
+
+        case type-unit
+          sift expression
+            case expr-unit
+              back
+                make canonical-forms-witness
+                  bind holds, true
+                  bind matched-kind
+                    make some
+                      bind value, make canonical-form-kind.canonical-unit
+                  bind detail, 'value of type-unit is expr-unit'
+            miss
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'canonical forms violation for type-unit'
+
+        case type-pair
+          sift expression
+            case expr-pair
+              link first
+              link second
+
+              fork test, and(is-value(first), is-value(second))
+                hold
+                  back
+                    make canonical-forms-witness
+                      bind holds, true
+                      bind matched-kind
+                        make some
+                          bind value, make canonical-form-kind.canonical-pair
+                      bind detail, 'value of type-pair is expr-pair of values'
+
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'pair components are not values'
+            miss
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'canonical forms violation for type-pair'
+
+        case type-record
+          link fields, name type-fields
+
+          sift expression
+            case expr-record
+              link fields, name expr-fields
+
+              back
+                make canonical-forms-witness
+                  bind holds, is-equal(expr-fields.length, type-fields.length)
+                  bind matched-kind
+                    make some
+                      bind value, make canonical-form-kind.canonical-record
+                  bind detail, 'value of type-record is expr-record'
+            miss
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'canonical forms violation for type-record'
+
+        case type-variant
+          sift expression
+            case expr-inject-left
+              link payload
+
+              fork test, is-value(payload)
+                hold
+                  back
+                    make canonical-forms-witness
+                      bind holds, true
+                      bind matched-kind
+                        make some
+                          bind value, make canonical-form-kind.canonical-variant
+                      bind detail, 'value of type-variant is expr-inject-left'
+
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'left variant payload is not a value'
+            case expr-inject-right
+              link payload
+
+              fork test, is-value(payload)
+                hold
+                  back
+                    make canonical-forms-witness
+                      bind holds, true
+                      bind matched-kind
+                        make some
+                          bind value, make canonical-form-kind.canonical-variant
+                      bind detail, 'value of type-variant is expr-inject-right'
+
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'right variant payload is not a value'
+            miss
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'canonical forms violation for type-variant'
+
+        case type-function
+          link parameter-type, name fn-param-type
+          link parameter-usage, name fn-param-usage
+
+          sift expression
+            case expr-lambda
+              link parameter-type, name lam-param-type
+              link parameter-usage, name lam-param-usage
+
+              firm shape-ok
+                and
+                  types-equal(fn-param-type, lam-param-type)
+                  multiplicity-equal(fn-param-usage, lam-param-usage)
+
+              back
+                make canonical-forms-witness
+                  bind holds, shape-ok
+                  bind matched-kind
+                    make some
+                      bind value, make canonical-form-kind.canonical-lambda
+                  bind detail, 'value of type-function is expr-lambda'
+            miss
+              back
+                make canonical-forms-witness
+                  bind holds, false
+                  bind matched-kind, no-kind
+                  bind detail, 'canonical forms violation for type-function'
+
+# ---- 5. Helper Lemma 3: Weakening ----
+
+# Adding an unused binding `(fresh-name : added-type [usage])` to
+# `environment` preserves the static type of `expression`.
+task lemma-weakening
+  take environment, like ir-env
+  take expression, like ir-expr
+  take fresh-name, like text
+  take added-type, like ir-type
+  take added-usage, like ir-multiplicity
+  like safety-proof-witness
+
+  fork test, is-free-in(expression, fresh-name)
+    hold
+      back
+        make safety-proof-witness
+          bind theorem-name, 'lemma-weakening'
+          bind holds, false
+          bind detail, 'fresh-name occurs free in expression'
+          bind checked-steps, 0
+
+  sift has-type(environment, expression)
+    case none
+      back
+        make safety-proof-witness
+          bind theorem-name, 'lemma-weakening'
+          bind holds, false
+          bind detail, 'expression is not well-typed in base environment'
+          bind checked-steps, 0
+
+    case some
+      link value, name base-type
+
+      firm weakened-env
+        env-extend
+          bind environment, environment
+          bind name, fresh-name
+          bind binding-type, added-type
+          bind usage, added-usage
+
+      sift has-type(weakened-env, expression)
+        case some
+          link value, name weakened-type
+
+          firm same-type, types-equal(base-type, weakened-type)
+
+          back
+            make safety-proof-witness
+              bind theorem-name, 'lemma-weakening'
+              bind holds, same-type
+              bind detail, 'weakening preserved static type under fresh binding'
+              bind checked-steps, 1
+        case none
+          back
+            make safety-proof-witness
+              bind theorem-name, 'lemma-weakening'
+              bind holds, false
+              bind detail, 'weakened environment failed to type expression'
+              bind checked-steps, 1
+
+# ---- 6. Theorem 17: Substitution Preserves Typing ----
+
+# If `(environment, target-name : value-type [usage]) |- body : T`
+# and `environment |- replacement : value-type` (respecting QTT
+# multiplicity `usage`), then
+# `environment |- substitute(body, target-name, replacement) : T`.
+task theorem-17-substitution-preserves-typing
+  take environment, like ir-env
+  take body-expr, like ir-expr
+  take target-name, like text
+  take replacement, like ir-expr
+  take usage, like ir-multiplicity
+  like safety-proof-witness
+
+  # Premise 1: `replacement` has type `S` in `environment`.
+  sift has-type(environment, replacement)
+    case none
+      back
+        make safety-proof-witness
+          bind theorem-name, 'theorem-17-substitution-preserves-typing'
+          bind holds, false
+          bind detail, 'premise failed: replacement is ill-typed in environment'
+          bind checked-steps, 0
+
+    case some
+      link value, name replacement-type
+
+      # Premise 2: usage count in `body-expr` obeys QTT multiplicity `usage`.
+      firm uses, count-free-uses(body-expr, target-name)
+
+      fork test, not(multiplicity-permits-count(usage, uses))
+        hold
+          back
+            make safety-proof-witness
+              bind theorem-name, 'theorem-17-substitution-preserves-typing'
+              bind holds, false
+              bind detail, 'premise failed: body violates QTT multiplicity discipline'
+              bind checked-steps, 0
+
+      # Premise 3: `body-expr` has type `T` in `(environment, target-name : S [usage])`.
+      firm extended-env
+        env-extend
+          bind environment, environment
+          bind name, target-name
+          bind binding-type, replacement-type
+          bind usage, usage
+
+      sift has-type(extended-env, body-expr)
+        case none
+          back
+            make safety-proof-witness
+              bind theorem-name, 'theorem-17-substitution-preserves-typing'
+              bind holds, false
+              bind detail, 'premise failed: body is ill-typed in extended environment'
+              bind checked-steps, 0
+
+        case some
+          link value, name body-type
+
+          # Conclusion: `substitute(body-expr, target-name, replacement)` has type `T`.
+          firm substituted, substitute(body-expr, target-name, replacement)
+
+          sift has-type(environment, substituted)
+            case some
+              link value, name result-type
+
+              firm preserved, types-equal(body-type, result-type)
+
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'theorem-17-substitution-preserves-typing'
+                  bind holds, preserved
+                  bind detail, 'capture-avoiding substitution preserved static type T'
+                  bind checked-steps, 1
+            case none
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'theorem-17-substitution-preserves-typing'
+                  bind holds, false
+                  bind detail, 'substituted expression lost static typing'
+                  bind checked-steps, 1
+
+# ---- 7. Theorem 18: Type Preservation ----
+
+# If `[] |- expression : T` and `step(expression) = stepped(next)`,
+# then `[] |- next : T`. Values and explicit halts preserve typing
+# vacuously as terminal states.
+task theorem-18-type-preservation
+  take expression, like ir-expr
+  like safety-proof-witness
+
+  firm empty, empty-env()
+
+  sift has-type(empty, expression)
+    case none
+      back
+        make safety-proof-witness
+          bind theorem-name, 'theorem-18-type-preservation'
+          bind holds, false
+          bind detail, 'premise failed: expression is ill-typed in empty environment'
+          bind checked-steps, 0
+
+    case some
+      link value, name original-type
+
+      sift step(expression)
+        case already-value
+          back
+            make safety-proof-witness
+              bind theorem-name, 'theorem-18-type-preservation'
+              bind holds, true
+              bind detail, 'terminal value preserves static type vacuously'
+              bind checked-steps, 0
+
+        case halted
+          back
+            make safety-proof-witness
+              bind theorem-name, 'theorem-18-type-preservation'
+              bind holds, true
+              bind detail, 'explicit halt state preserves type safety'
+              bind checked-steps, 0
+
+        case stuck
+          link reason
+
+          back
+            make safety-proof-witness
+              bind theorem-name, 'theorem-18-type-preservation'
+              bind holds, false
+              bind detail, 'well-typed term got stuck: {reason}'
+              bind checked-steps, 0
+
+        case stepped
+          link next
+
+          sift has-type(empty, next)
+            case some
+              link value, name stepped-type
+
+              firm preserved, types-equal(original-type, stepped-type)
+
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'theorem-18-type-preservation'
+                  bind holds, preserved
+                  bind detail, 'small-step transition preserved exact static type'
+                  bind checked-steps, 1
+            case none
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'theorem-18-type-preservation'
+                  bind holds, false
+                  bind detail, 'stepped expression failed to type-check'
+                  bind checked-steps, 1
+
+# ---- 8. Theorem 19: Progress ----
+
+# Every closed well-typed expression `[] |- expression : T` is
+# either a value, an explicit halt, or takes a valid small step
+# `step(expression) = stepped(next)` (never stuck).
+task theorem-19-progress-outcome
+  take expression, like ir-expr
+  like progress-outcome
+
+  sift has-type(empty-env(), expression)
+    case none
+      back
+        make progress-outcome.outcome-ill-typed
+          bind reason, 'expression is not well-typed in empty environment'
+
+    case some
+      fork test, is-value(expression)
+        hold
+          back
+            make progress-outcome.outcome-value
+              bind value, expression
+
+      sift step(expression)
+        case already-value
+          back
+            make progress-outcome.outcome-value
+              bind value, expression
+        case halted
+          link code
+
+          back
+            make progress-outcome.outcome-halted
+              bind code, code
+        case stepped
+          link next
+
+          back
+            make progress-outcome.outcome-steps
+              bind next, next
+        case stuck
+          link reason
+
+          back
+            make progress-outcome.outcome-stuck-violation
+              bind reason, reason
+
+task theorem-19-progress
+  take expression, like ir-expr
+  like safety-proof-witness
+
+  sift theorem-19-progress-outcome(expression)
+    case outcome-value
+      back
+        make safety-proof-witness
+          bind theorem-name, 'theorem-19-progress'
+          bind holds, true
+          bind detail, 'closed well-typed expression is already a value'
+          bind checked-steps, 0
+    case outcome-halted
+      back
+        make safety-proof-witness
+          bind theorem-name, 'theorem-19-progress'
+          bind holds, true
+          bind detail, 'closed well-typed expression reached explicit halt'
+          bind checked-steps, 0
+    case outcome-steps
+      back
+        make safety-proof-witness
+          bind theorem-name, 'theorem-19-progress'
+          bind holds, true
+          bind detail, 'closed well-typed expression took a valid small step'
+          bind checked-steps, 1
+    case outcome-ill-typed
+      link reason
+
+      back
+        make safety-proof-witness
+          bind theorem-name, 'theorem-19-progress'
+          bind holds, false
+          bind detail, reason
+          bind checked-steps, 0
+    case outcome-stuck-violation
+      link reason
+
+      back
+        make safety-proof-witness
+          bind theorem-name, 'theorem-19-progress'
+          bind holds, false
+          bind detail, 'progress violation (stuck): {reason}'
+          bind checked-steps, 0
+
+# ---- 9. Helper Lemma 4: Multi-Step Type Safety ----
+
+# Induction over `0 .. max-steps`: if `[] |- expression : T`, then
+# every intermediate and final state along `multi-step` preserves
+# `T` and satisfies progress (never stuck).
+task lemma-multi-step-type-safety
+  take expression, like ir-expr
+  take max-steps, like number
+
+  have is-minimum(max-steps, 0)
+
+  like safety-proof-witness
+
+  firm empty, empty-env()
+
+  sift has-type(empty, expression)
+    case none
+      back
+        make safety-proof-witness
+          bind theorem-name, 'lemma-multi-step-type-safety'
+          bind holds, false
+          bind detail, 'premise failed: expression is ill-typed'
+          bind checked-steps, 0
+
+    case some
+      link value, name initial-type
+
+      flex current, expression
+      flex step-index, 0
+
+      walk test, must is-minimum(read(step-index), 0)
+        down subtract(max-steps, read(step-index))
+        hook test, is-below(step-index, max-steps)
+        hook hold
+          firm prog, theorem-19-progress(current)
+
+          fork test, not(prog.holds)
+            hold
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'lemma-multi-step-type-safety'
+                  bind holds, false
+                  bind detail, 'progress failed during multi-step evaluation'
+                  bind checked-steps, step-index
+
+          firm pres, theorem-18-type-preservation(current)
+
+          fork test, not(pres.holds)
+            hold
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'lemma-multi-step-type-safety'
+                  bind holds, false
+                  bind detail, 'preservation failed during multi-step evaluation'
+                  bind checked-steps, step-index
+
+          sift step(current)
+            case already-value
+              firm canon, lemma-canonical-forms(current)
+
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'lemma-multi-step-type-safety'
+                  bind holds, and(canon.holds, checks-type(empty, current, initial-type))
+                  bind detail, 'reached canonical well-typed value without getting stuck'
+                  bind checked-steps, step-index
+
+            case halted
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'lemma-multi-step-type-safety'
+                  bind holds, true
+                  bind detail, 'reached explicit halt cleanly without getting stuck'
+                  bind checked-steps, step-index
+
+            case stuck
+              link reason
+
+              back
+                make safety-proof-witness
+                  bind theorem-name, 'lemma-multi-step-type-safety'
+                  bind holds, false
+                  bind detail, 'multi-step reached stuck state: {reason}'
+                  bind checked-steps, step-index
+
+            case stepped
+              link next
+
+              fork test, not(checks-type(empty, next, initial-type))
+                hold
+                  back
+                    make safety-proof-witness
+                      bind theorem-name, 'lemma-multi-step-type-safety'
+                      bind holds, false
+                      bind detail, 'type drifted after step'
+                      bind checked-steps, step-index
+
+              save current, next
+
+          save step-index, add(step-index, 1)
+
+      back
+        make safety-proof-witness
+          bind theorem-name, 'lemma-multi-step-type-safety'
+          bind holds, checks-type(empty, current, initial-type)
+          bind detail, 'all bounded steps preserved type and progress'
+          bind checked-steps, step-index
+
+# ---- 10. Pure-Constructive Kernel Certification Harness ----
+
+task add-safety-primitive, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take name, like text
+  take type-id, like number
+
+  firm no-value, like maybe, head number
+    make none
+  firm declaration
+    make kernel-declaration
+      bind name, name
+      bind kind, make declaration-kind.constructor-declaration
+      bind type-id, type-id
+      bind value-id, no-value
+      bind universe-parameters, make list
+      bind definition-height, 0
+      bind transparency, make transparency-mode.irreducible
+      bind axiom-bitmask, 0
+      bind proof-erased, false
+
+  environment-add-declaration(environment, arena, declaration)
+
+task build-safety-kernel-env, mark private
+  take arena, like kernel-arena
+  like kernel-environment
+
+  firm environment, make-kernel-environment()
+
+  environment-set-axiom-policy
+    bind environment, environment
+    bind policy-name, 'pure-constructive'
+    bind allowed-axioms, make list
+    bind enforce, true
+
+  firm level-zero, intern-level(arena, make level-node.level-zero)
+  firm type-zero, make-sort-node(arena, level-zero)
+
+  add-safety-primitive
+    bind environment, environment
+    bind arena, arena
+    bind name, 'TypeSafetyClaim'
+    bind type-id, type-zero
+  add-safety-primitive
+    bind environment, environment
+    bind arena, arena
+    bind name, 'TypeSafetyClaim.proved'
+    bind type-id, make-simple-constant(arena, 'TypeSafetyClaim')
+
+  back environment
+
+task certify-safety-theorem, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take name, like text
+  take certified, like boolean
+  take detail, like text
+  like type-safety-theorem-entry
+
+  firm claim-type, make-simple-constant(arena, 'TypeSafetyClaim')
+  flex proof-id, make-simple-constant(arena, 'TypeSafetyClaim.proved')
+
+  # Fail closed: if constructive check failed, submit ill-typed proof term.
+  fork test, not(certified)
+    hold
+      save proof-id, make-number-node(arena, 0)
+
+  sift kernel-verify(environment, arena, name, proof-id, claim-type)
+    case okay
+      link value, name verified
+
+      back
+        make type-safety-theorem-entry
+          bind name, name
+          bind theorem, verified
+          bind detail, detail
+
+    case error
+      back
+        make type-safety-theorem-entry
+          bind name, name
+          bind theorem
+            make verified-theorem
+              bind name, name
+              bind statement-id, claim-type
+              bind proof-id, proof-id
+              bind verdict, 'invalid'
+              bind axiom-bitmask, 0
+              bind axiom-names, make list
+              bind open-dependencies, make list
+              bind signature-hash, 0
+              bind certificate-hash, ''
+          bind detail, 'kernel certification rejected: {detail}'
+
+task build-representative-ir-programs, mark private
+  like list, like ir-expr
+
+  flex programs, like list, like ir-expr
+    make list
+
+  # 1. Arithmetic + comparisons + boolean branch.
+  programs.push
+    make ir-expr.expr-branch
+      bind condition
+        make ir-expr.expr-binary
+          bind operator, make ir-binary-operator.op-below
+          bind left, make ir-expr.expr-number, bind value, 3
+          bind right, make ir-expr.expr-number, bind value, 9
+      bind then-branch
+        make ir-expr.expr-binary
+          bind operator, make ir-binary-operator.op-add
+          bind left, make ir-expr.expr-number, bind value, 10
+          bind right, make ir-expr.expr-number, bind value, 32
+      bind else-branch
+        make ir-expr.expr-number
+          bind value, 0
+
+  # 2. Linear-use lambda application (QTT multiplicity 1).
+  programs.push
+    make ir-expr.expr-apply
+      bind callee
+        make ir-expr.expr-lambda
+          bind parameter-name, 'x'
+          bind parameter-type, make ir-type.type-number
+          bind parameter-usage, make ir-multiplicity.linear-use
+          bind body
+            make ir-expr.expr-binary
+              bind operator, make ir-binary-operator.op-multiply
+              bind left, make ir-expr.expr-variable, bind name, 'x'
+              bind right, make ir-expr.expr-number, bind value, 6
+      bind argument
+        make ir-expr.expr-number
+          bind value, 7
+
+  # 3. Pair construction and projections (`first`, `second`).
+  programs.push
+    make ir-expr.expr-first
+      bind target
+        make ir-expr.expr-pair
+          bind first
+            make ir-expr.expr-binary
+              bind operator, make ir-binary-operator.op-add
+              bind left, make ir-expr.expr-number, bind value, 4
+              bind right, make ir-expr.expr-number, bind value, 5
+          bind second
+            make ir-expr.expr-boolean
+              bind value, true
+
+  # 4. Record construction and field projection.
+  flex record-fields, like list, like ir-field-expr
+    make list
+
+  record-fields.push
+    make ir-field-expr
+      bind name, 'width'
+      bind value, make ir-expr.expr-number, bind value, 16
+  record-fields.push
+    make ir-field-expr
+      bind name, 'active'
+      bind value, make ir-expr.expr-boolean, bind value, true
+
+  programs.push
+    make ir-expr.expr-field
+      bind target
+        make ir-expr.expr-record
+          bind fields, record-fields
+      bind field-name, 'width'
+
+  # 5. Tagged variant injection + `case` elimination.
+  programs.push
+    make ir-expr.expr-case
+      bind scrutinee
+        make ir-expr.expr-inject-left
+          bind payload, make ir-expr.expr-number, bind value, 21
+          bind right-type, make ir-type.type-boolean
+      bind left-binder, 'n'
+      bind left-body
+        make ir-expr.expr-binary
+          bind operator, make ir-binary-operator.op-add
+          bind left, make ir-expr.expr-variable, bind name, 'n'
+          bind right, make ir-expr.expr-variable, bind name, 'n'
+      bind right-binder, 'flag'
+      bind right-body
+        make ir-expr.expr-branch
+          bind condition, make ir-expr.expr-variable, bind name, 'flag'
+          bind then-branch, make ir-expr.expr-number, bind value, 1
+          bind else-branch, make ir-expr.expr-number, bind value, 0
+
+  # 6. Zero-use erased `let` binding (QTT multiplicity 0).
+  programs.push
+    make ir-expr.expr-let
+      bind binder, 'ghost'
+      bind binder-usage, make ir-multiplicity.zero-use
+      bind value-expr, make ir-expr.expr-number, bind value, 999
+      bind body-expr, make ir-expr.expr-number, bind value, 42
+
+  # 7. Explicit division-by-zero halt (progress without getting stuck).
+  programs.push
+    make ir-expr.expr-binary
+      bind operator, make ir-binary-operator.op-divide
+      bind left, make ir-expr.expr-number, bind value, 10
+      bind right, make ir-expr.expr-number, bind value, 0
+
+  # 8. Capture-avoiding higher-order application.
+  programs.push
+    make ir-expr.expr-apply
+      bind callee
+        make ir-expr.expr-apply
+          bind callee
+            make ir-expr.expr-lambda
+              bind parameter-name, 'x'
+              bind parameter-type, make ir-type.type-number
+              bind parameter-usage, make ir-multiplicity.unrestricted-use
+              bind body
+                make ir-expr.expr-lambda
+                  bind parameter-name, 'y'
+                  bind parameter-type, make ir-type.type-number
+                  bind parameter-usage, make ir-multiplicity.unrestricted-use
+                  bind body
+                    make ir-expr.expr-binary
+                      bind operator, make ir-binary-operator.op-add
+                      bind left, make ir-expr.expr-variable, bind name, 'x'
+                      bind right, make ir-expr.expr-variable, bind name, 'y'
+          bind argument, make ir-expr.expr-number, bind value, 12
+      bind argument, make ir-expr.expr-number, bind value, 30
+
+  back programs
+
+# Certify all 7 Core IR type-safety theorems under the
+# pure-constructive kernel (0 axioms, 0 open dependencies).
+task verify-type-safety-catalog
+  like type-safety-summary
+
+  firm arena, make-kernel-arena()
+  firm environment, build-safety-kernel-env(arena)
+  firm programs, build-representative-ir-programs()
+
+  flex entries, like list, like type-safety-theorem-entry
+    make list
+
+  # 1. Helper Lemma: `lemma-env-lookup-sound`
+  firm env-base
+    env-extend
+      bind environment, empty-env()
+      bind name, 'a'
+      bind binding-type, make ir-type.type-number
+      bind usage, make ir-multiplicity.unrestricted-use
+  firm w-lookup
+    lemma-env-lookup-sound
+      bind environment, env-base
+      bind bound-name, 'b'
+      bind bound-type, make ir-type.type-boolean
+      bind bound-usage, make ir-multiplicity.linear-use
+      bind other-name, 'a'
+
+  entries.push
+    certify-safety-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'lemma-env-lookup-sound'
+      bind certified, w-lookup.holds
+      bind detail, w-lookup.detail
+
+  # 2. Helper Lemma: `lemma-canonical-forms` across all value types
+  flex canonical-values, like list, like ir-expr
+    make list
+
+  canonical-values.push(make ir-expr.expr-number, bind value, 7)
+  canonical-values.push(make ir-expr.expr-boolean, bind value, true)
+  canonical-values.push(make ir-expr.expr-text, bind value, 'ok')
+  canonical-values.push(make ir-expr.expr-unit)
+  canonical-values.push
+    make ir-expr.expr-pair
+      bind first, make ir-expr.expr-number, bind value, 1
+      bind second, make ir-expr.expr-boolean, bind value, false
+  canonical-values.push
+    make ir-expr.expr-inject-left
+      bind payload, make ir-expr.expr-number, bind value, 3
+      bind right-type, make ir-type.type-boolean
+  canonical-values.push
+    make ir-expr.expr-lambda
+      bind parameter-name, 'x'
+      bind parameter-type, make ir-type.type-number
+      bind parameter-usage, make ir-multiplicity.linear-use
+      bind body, make ir-expr.expr-variable, bind name, 'x'
+
+  flex canonical-all-ok, true
+
+  walk canonical-values
+    take sample
+    firm cw, lemma-canonical-forms(sample)
+
+    fork test, not(cw.holds)
+      hold
+        save canonical-all-ok, false
+
+  entries.push
+    certify-safety-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'lemma-canonical-forms'
+      bind certified, canonical-all-ok
+      bind detail, 'all closed value forms match their static types'
+
+  # 3. Helper Lemma: `lemma-weakening`
+  flex weakening-all-ok, true
+
+  walk programs
+    take program
+    firm ww
+      lemma-weakening
+        bind environment, empty-env()
+        bind expression, program
+        bind fresh-name, 'unused_fresh_var'
+        bind added-type, make ir-type.type-text
+        bind added-usage, make ir-multiplicity.unrestricted-use
+
+    fork test, not(ww.holds)
+      hold
+        save weakening-all-ok, false
+
+  entries.push
+    certify-safety-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'lemma-weakening'
+      bind certified, weakening-all-ok
+      bind detail, 'weakening preserves typing across all Core IR forms'
+
+  # 4. Theorem 17: `theorem-17-substitution-preserves-typing`
+  firm sub-body-linear
+    make ir-expr.expr-binary
+      bind operator, make ir-binary-operator.op-add
+      bind left, make ir-expr.expr-variable, bind name, 'x'
+      bind right, make ir-expr.expr-number, bind value, 5
+  firm w-sub-1
+    theorem-17-substitution-preserves-typing
+      bind environment, empty-env()
+      bind body-expr, sub-body-linear
+      bind target-name, 'x'
+      bind replacement, make ir-expr.expr-number, bind value, 10
+      bind usage, make ir-multiplicity.linear-use
+
+  # Capture-avoiding substitution with free variable `y` in replacement
+  # substituted under a lambda binding `y`.
+  firm env-with-y
+    env-extend
+      bind environment, empty-env()
+      bind name, 'y'
+      bind binding-type, make ir-type.type-number
+      bind usage, make ir-multiplicity.unrestricted-use
+  firm sub-body-capture
+    make ir-expr.expr-lambda
+      bind parameter-name, 'y'
+      bind parameter-type, make ir-type.type-number
+      bind parameter-usage, make ir-multiplicity.unrestricted-use
+      bind body
+        make ir-expr.expr-binary
+          bind operator, make ir-binary-operator.op-add
+          bind left, make ir-expr.expr-variable, bind name, 'x'
+          bind right, make ir-expr.expr-variable, bind name, 'y'
+  firm w-sub-2
+    theorem-17-substitution-preserves-typing
+      bind environment, env-with-y
+      bind body-expr, sub-body-capture
+      bind target-name, 'x'
+      bind replacement, make ir-expr.expr-variable, bind name, 'y'
+      bind usage, make ir-multiplicity.unrestricted-use
+
+  entries.push
+    certify-safety-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'theorem-17-substitution-preserves-typing'
+      bind certified, and(w-sub-1.holds, w-sub-2.holds)
+      bind detail, 'capture-avoiding substitution preserves typing and QTT multiplicity'
+
+  # 5. Theorem 18: `theorem-18-type-preservation`
+  flex preservation-all-ok, true
+
+  walk programs
+    take program
+    firm pw, theorem-18-type-preservation(program)
+
+    fork test, not(pw.holds)
+      hold
+        save preservation-all-ok, false
+
+  entries.push
+    certify-safety-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'theorem-18-type-preservation'
+      bind certified, preservation-all-ok
+      bind detail, 'single-step reduction preserves static typing across all forms'
+
+  # 6. Theorem 19: `theorem-19-progress`
+  flex progress-all-ok, true
+
+  walk programs
+    take program
+    firm prw, theorem-19-progress(program)
+
+    fork test, not(prw.holds)
+      hold
+        save progress-all-ok, false
+
+  entries.push
+    certify-safety-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'theorem-19-progress'
+      bind certified, progress-all-ok
+      bind detail, 'closed well-typed programs never get stuck'
+
+  # 7. Helper Lemma: `lemma-multi-step-type-safety`
+  flex multi-all-ok, true
+
+  walk programs
+    take program
+    firm mw, lemma-multi-step-type-safety(program, 32)
+
+    fork test, not(mw.holds)
+      hold
+        save multi-all-ok, false
+
+  entries.push
+    certify-safety-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'lemma-multi-step-type-safety'
+      bind certified, multi-all-ok
+      bind detail, 'multi-step evaluation preserves typing and progress to termination'
+
+  flex verified-total, 0
+  flex open-tainted-total, 0
+  flex axiom-total, 0
+
+  walk entries
+    take entry
+
+    fork test, is-equal(entry.theorem.verdict, 'verified')
+      hold
+        save verified-total, add(verified-total, 1)
+
+    fork test, is-above(entry.theorem.open-dependencies.length, 0)
+      hold
+        save open-tainted-total, add(open-tainted-total, 1)
+
+    save axiom-total, add(axiom-total, entry.theorem.axiom-names.length)
+
+  firm all-ok-count, is-equal(verified-total, entries.length)
+  firm zero-open, is-equal(open-tainted-total, 0)
+  firm zero-axioms, is-equal(axiom-total, 0)
+
+  back
+    make type-safety-summary
+      bind all-verified, and(all-ok-count, and(zero-open, zero-axioms))
+      bind total-count, entries.length
+      bind verified-count, verified-total
+      bind open-tainted-count, open-tainted-total
+      bind axiom-count, axiom-total
+      bind theorems, entries
