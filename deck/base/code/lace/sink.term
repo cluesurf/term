@@ -1,0 +1,282 @@
+# Zero-copy streaming text sink for Term's `lace` generation
+# DSL. Tracks exact UTF-8 byte offsets, line indentation,
+# current column, and mixed raw-byte segments (for formats such
+# as PDF 1.7 that interleave ASCII structure with binary bytes).
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/bytes
+  find bytes
+  find from-byte-list
+  find from-text
+  find join-bytes
+
+load @term/base/list
+  find list
+
+load @term/base/text/unicode
+  find byte-count
+  find rune-to-text
+  find to-runes
+
+load @term/base/text
+  find last-index-of
+  find substring
+
+# Individual segment written into a `text-sink`, preserving
+# raw binary octets alongside UTF-8 text chunks.
+form sink-segment
+  case text-segment
+    link content, like text
+  case byte-segment
+    link octets, like list, like number
+
+# Shared mutable streaming text sink passed by reference across
+# nested `lace` invocations.
+form text-sink, mark shared
+  link chunks, like list, like text
+  link segments, like list, like sink-segment
+  link offset, like number
+  link indent-level, like number
+  link indent-unit, like text
+  link column, like number
+  link at-line-start, like boolean
+
+# Repeat `unit` exactly `count` times in linear time.
+task repeat-text, mark private
+  take unit, like text
+  take count, like number
+  like text
+
+  fork test
+    hook test, or(is-maximum(count, 0), is-equal(unit, ''))
+    hold back ''
+
+  flex pieces, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook step
+      pieces.push(unit)
+      save index, add(index, 1)
+
+  back pieces.join('')
+
+# Count Unicode scalar values in `value`.
+task text-rune-count, mark private
+  take value, like text
+  like number
+
+  firm scalars, to-runes(value)
+  back scalars.length
+
+# Compute the exact UTF-8 byte length of `value`.
+task utf8-byte-length
+  take value, like text
+  like number
+
+  fork test, is-equal(value, '')
+    hold back 0
+
+  back byte-count(value)
+
+# Create an empty `text-sink` with two-space indentation.
+task make-text-sink
+  like text-sink
+
+  flex chunks, make list
+  flex segments, make list
+
+  back
+    make text-sink
+      bind chunks, chunks
+      bind segments, segments
+      bind offset, 0
+      bind indent-level, 0
+      bind indent-unit, '  '
+      bind column, 0
+      bind at-line-start, true
+
+# Create an empty `text-sink` with a custom indentation unit.
+task make-text-sink-with-indent
+  take indent-unit, like text
+  like text-sink
+
+  flex chunks, make list
+  flex segments, make list
+
+  back
+    make text-sink
+      bind chunks, chunks
+      bind segments, segments
+      bind offset, 0
+      bind indent-level, 0
+      bind indent-unit, indent-unit
+      bind column, 0
+      bind at-line-start, true
+
+# Write `value` directly into `sink`, updating the exact UTF-8
+# byte `offset`, `column`, and `at-line-start` state.
+task write-text
+  take sink, like text-sink
+  take value, like text
+  like text-sink
+
+  fork test, is-equal(value, '')
+    hold back sink
+
+  sink.chunks.push(value)
+  sink.segments.push(make sink-segment.text-segment, bind content, value)
+
+  save sink.offset, add(sink.offset, utf8-byte-length(value))
+
+  firm newline-index, last-index-of(value, '\n')
+
+  fork test, is-below(newline-index, 0)
+    hold
+      save sink.column, add(sink.column, text-rune-count(value))
+      save sink.at-line-start, false
+    miss
+      firm tail, substring(value, add(newline-index, 1))
+      save sink.column, text-rune-count(tail)
+      save sink.at-line-start, is-equal(tail, '')
+
+  back sink
+
+# Emit a newline followed by the current indentation prefix.
+task write-line
+  take sink, like text-sink
+  like text-sink
+
+  firm prefix, repeat-text(sink.indent-unit, sink.indent-level)
+  firm line-text, '\n{prefix}'
+
+  sink.chunks.push(line-text)
+  sink.segments.push(make sink-segment.text-segment, bind content, line-text)
+
+  save sink.offset, add(sink.offset, utf8-byte-length(line-text))
+  save sink.column, text-rune-count(prefix)
+  save sink.at-line-start, true
+
+  back sink
+
+# Left-pad `value` with `fill` to `width` runes and write the
+# result directly into `sink`.
+task write-pad
+  take sink, like text-sink
+  take fill, like text
+  take width, like number
+  take value, like text
+  like text-sink
+
+  firm current-width, text-rune-count(value)
+
+  fork test, is-minimum(current-width, width)
+    hold back write-text(sink, value)
+
+  firm fill-unit
+    fork test, is-equal(fill, '')
+      hold ' '
+      miss fill
+
+  firm missing, subtract(width, current-width)
+  firm padding, repeat-text(fill-unit, missing)
+
+  write-text(sink, padding)
+  write-text(sink, value)
+
+  back sink
+
+# Write raw octets into a text sink (for mixed text and binary
+# formats such as PDF 1.7 binary comments). Advances `offset` by
+# the exact octet count.
+task write-raw-bytes
+  take sink, like text-sink
+  take octets, like list, like number
+  like text-sink
+
+  fork test, is-equal(octets.length, 0)
+    hold back sink
+
+  flex masked, make list
+  flex rendered, make list
+  flex last-octet, 0
+
+  walk octets
+    take raw-octet
+
+    firm octet, bitwise-and(raw-octet, 255)
+    masked.push(octet)
+    rendered.push(rune-to-text(octet))
+    save last-octet, octet
+
+  sink.chunks.push(rendered.join(''))
+  sink.segments.push(make sink-segment.byte-segment, bind octets, masked)
+
+  save sink.offset, add(sink.offset, masked.length)
+
+  fork test, is-equal(last-octet, 10)
+    hold
+      save sink.column, 0
+      save sink.at-line-start, true
+    miss
+      save sink.column, add(sink.column, masked.length)
+      save sink.at-line-start, false
+
+  back sink
+
+# Increase the indentation depth of `sink` by one level.
+task push-indent
+  take sink, like text-sink
+  like text-sink
+
+  save sink.indent-level, add(sink.indent-level, 1)
+  back sink
+
+# Decrease the indentation depth of `sink` by one level, clamped
+# at zero.
+task pop-indent
+  take sink, like text-sink
+  like text-sink
+
+  fork test, is-above(sink.indent-level, 0)
+    hold save sink.indent-level, subtract(sink.indent-level, 1)
+
+  back sink
+
+# Return the exact byte offset written into `sink` so far.
+task text-sink-offset
+  take sink, like text-sink
+  like number
+
+  back sink.offset
+
+# Materialize all written text chunks in a single linear pass.
+task finish-text
+  take sink, like text-sink
+  like text
+
+  back sink.chunks.join('')
+
+# Materialize a mixed text and raw-byte sink as exact raw bytes.
+task finish-mixed-bytes
+  take sink, like text-sink
+  like bytes
+
+  flex buffers, make list
+
+  walk sink.segments
+    take segment
+
+    sift segment
+      case text-segment
+        link content, name piece
+        buffers.push(from-text(piece))
+      case byte-segment
+        link octets, name raw
+        buffers.push(from-byte-list(raw))
+
+  back join-bytes(buffers)
