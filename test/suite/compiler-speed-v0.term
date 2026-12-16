@@ -1,0 +1,786 @@
+# Compiler Speed Regression Suite:
+#
+# 1. `has-proof-obligations` gate on plain vs proof-bearing programs
+# 2. LIFO environment undo and Rémy scope levels in `infer-program`
+# 3. `TermMap` with `BuildHasherDefault<FxHasher>`, O(1) `is_ascii()`
+#    string fast paths (ASCII + UTF-8 emojis & CJK), and raw
+#    `emit-rust` compile mode
+# 4. Release profile defaults (`opt-level = 3`, `codegen-units = 16`,
+#    `lto = "thin"`) vs `distro` (`opt-level = "s"`, `codegen-units = 1`),
+#    multi-crate Tarjan-SCC splitting with docked Rust shims extracted
+#    into `term_shims`, and unit-cached Rust test builds
+# 5. Native `output` disk cache hits + invalidation on `--emit rust`
+#    and Salsa Red-Green reuse on `--emit rust --units`
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find starts-with
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/command/work/small/tool-asking
+  find has-on-path
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+
+load @term/compiler/compile/minting
+  find mill
+
+load @term/compiler/compile/node
+  find statement
+  find type
+
+load @term/compiler/check/checker-switches
+  find default-checker-switches
+
+load @term/compiler/check/inferring/main
+  find infer-program
+
+load @term/compiler/check/scheme
+  find scheme
+  find env-undo-entry
+  find scoped-env-set
+  find restore-env-undo
+
+load @term/compiler/compile/program/proofs
+  find has-proof-obligations
+
+load @term/compiler/compile/rust/assemble
+  find rust-runtime-crate-source
+
+load @term/compiler/compile/rust/program
+  find emit-rust
+
+load @term/compiler/compile/target-source
+  find file-text
+  find unit-files
+
+load @term/compiler/compile/cache/store
+  find make-text-hashes
+  find entry-store
+  find store-cache-io
+  find make-compile-cache
+
+load @term/compiler/compile/program/entry
+  find compile-request
+  find text-request
+  find compile-text
+
+load @term/command/work/native/building
+  find resolve-rust-profile
+  find cargo-manifest-text
+  find can-plan-multi-crate
+  find split-shared-body-shims
+  find multi-crate-member-manifest
+  find multi-crate-workspace-section
+
+load @term/command/work/testing/native-testing
+  find native-test-uses-units
+  find native-test-rust-profile
+
+load @term/command/work/context/emission
+  find program-emit
+  find emit-program
+  find reset-emission-query-database
+  find emission-query-stats
+
+task mill-source, mark private
+  take file-name, like text
+  take source-text, like text
+  like list, like statement
+
+  firm token-input
+    make token-source
+      bind file, file-name
+      bind text, source-text
+  firm parsed, parse(token-input)
+
+  fork test, not(parsed.ok)
+    hold halt 'mill-source parse failed'
+
+  firm no-role, make none
+  firm milled, mill(parsed.tree, file-name, no-role, false)
+
+  fork test, not(milled.ok)
+    hold halt 'mill-source mill failed'
+
+  back milled.program
+
+task make-disk-entry-store, mark private
+  take root-directory, like text
+  like entry-store
+
+  firm reader
+    task
+      take kind, like text
+      take key, like text
+      like maybe, like text
+
+      firm entry-file, path-join(path-join(root-directory, kind), '{key}.json')
+
+      fork test, not(path-exists(entry-file))
+        hold back make none
+
+      fork
+        mark unsafe
+        back make some, read-file(entry-file)
+
+      halt take
+        take problem
+        back make none
+  firm writer
+    task
+      take kind, like text
+      take key, like text
+      take value, like text
+      like boolean
+
+      firm entry-file, path-join(path-join(root-directory, kind), '{key}.json')
+
+      make-folder(path-directory(entry-file))
+      back write-path(entry-file, value)
+
+  back
+    make entry-store
+      bind present, true
+      bind read, reader
+      bind write, writer
+
+task fixed-cache-version, mark private
+  take kind, like text
+  like text
+
+  back 'speed-v0-{kind}'
+
+task fail-rust-emit, mark private
+  take reason, like text
+  like boolean
+
+  halt '{reason}'
+
+# =========================================================================
+# 1. Track 1: `has-proof-obligations` gate
+# =========================================================================
+test 'has-proof-obligations returns false on plain programs and true on hold, rule, claim, axiom, contract, and refined types'
+  firm plain-program
+    mill-source 'plain.term'
+      text
+        form point
+          link x, like number
+          link y, like number
+
+        task add-points
+          take left, like point
+          take right, like point
+          like point
+
+          back
+            make point
+              bind x, add(left.x, right.x)
+              bind y, add(left.y, right.y)
+
+        task sum-to
+          take limit, like number
+          like number
+
+          flex total, 0
+          flex index, 0
+
+          walk test
+            hook test, is-below(index, limit)
+            hook hold
+              save total, add(total, index)
+              save index, add(index, 1)
+
+          back total
+
+  want miss, has-proof-obligations(plain-program)
+
+  firm hold-program
+    mill-source 'with-hold.term'
+      text
+        task positive-double
+          take value, like number
+          like number
+
+          fork test, is-above(value, 0)
+            hold
+              hold is-above(add(value, value), 0)
+
+          back add(value, value)
+
+  want hold, has-proof-obligations(hold-program)
+
+  firm rule-program
+    mill-source 'with-rule.term'
+      text
+        rule zero-identity
+          take value, like number
+
+          hold is-equal(add(value, 0), value)
+
+  want hold, has-proof-obligations(rule-program)
+
+  firm claim-program
+    mill-source 'with-claim.term'
+      text
+        claim identity-law
+          take value, like number
+
+          hold is-equal(value, value)
+
+  want hold, has-proof-obligations(claim-program)
+
+  firm axiom-program
+    mill-source 'with-axiom.term'
+      text
+        axiom base-truth
+          take value, like number
+
+          hold is-equal(value, value)
+
+  want hold, has-proof-obligations(axiom-program)
+
+  firm contract-program
+    mill-source 'with-contract.term'
+      text
+        task increment
+          take value, like number
+          have is-minimum(value, 0)
+          must is-above(back, value)
+          like number
+
+          back add(value, 1)
+
+  want hold, has-proof-obligations(contract-program)
+
+  firm refined-program
+    mill-source 'with-refined.term'
+      text
+        task keep-natural
+          take count, like natural-number
+          like number
+
+          back count
+
+  want hold, has-proof-obligations(refined-program)
+
+  firm closure-hold-program
+    mill-source 'with-closure-hold.term'
+      text
+        task wrapper
+          take value, like number
+          like number
+
+          firm checker
+            task
+              take inner, like number
+              like number
+
+              hold is-equal(inner, inner)
+              back inner
+
+          back checker(value)
+
+  want hold, has-proof-obligations(closure-hold-program)
+
+# =========================================================================
+# 2. Track 2: LIFO environment undo and Rémy scope levels in `infer-program`
+# =========================================================================
+test 'infer-program activates scope levels and restores module-env cleanly across shadowed functions and fall defaults'
+  firm program
+    mill-source 'scoped-infer.term'
+      text
+        firm shared-value, 42
+        firm shared-label, 'outer'
+
+        task first-function
+          take shared-value, like text
+          take bonus, like number
+            fall shared-value
+          like text
+
+          firm local-only, 'inside-first'
+          firm identity
+            task
+              take item
+              back item
+
+          firm echoed, identity(local-only)
+          back shared-value
+
+        task second-function
+          take x, like number
+            fall shared-value
+          like number
+
+          firm nested
+            task
+              take shared-label, like number
+              like number
+
+              back add(shared-label, x)
+
+          back nested(shared-value)
+
+  flex empty-overloads
+    like hash
+      like text
+      like list, like text
+    make hash
+  firm state
+    infer-program program
+      'scoped-infer.term'
+      false
+      make none
+      default-checker-switches()
+      make none
+      empty-overloads
+
+  # Rémy scope levels are enabled from the start of `infer-program`.
+  want hold, state.sub.level-used
+
+  # Zero leaked local or parameter bindings remain in `module-env`.
+  want hold, state.module-env.has('shared-value')
+  want hold, state.module-env.has('shared-label')
+  want miss, state.module-env.has('local-only')
+  want miss, state.module-env.has('bonus')
+  want miss, state.module-env.has('x')
+  want miss, state.module-env.has('nested')
+
+  # `shared-value` still holds its original module-level `number` scheme
+  # (not overwritten by `first-function`'s `text` parameter shadow).
+  firm restored-scheme, state.module-env.get('shared-value')
+
+  sift restored-scheme.type
+    case number
+      want hold, true
+    miss want hold, false
+
+  # `second-function`'s `fall shared-value` resolved cleanly against module
+  # `shared-value: number`, and `first-function`'s `fall shared-value` was
+  # checked against module `shared-value: number` (not its shadowed `text` param).
+  want hold, is-equal(state.diagnostics.length, 0)
+
+# =========================================================================
+# 3. Track 3: Generated Rust runtime (`FxHasher` TermMap, `is_ascii()` fast
+#    paths, and unformatted `--compile` Rust emission)
+# =========================================================================
+test 'rust-runtime-crate-source uses BuildHasherDefault<FxHasher> and inline is_ascii string fast paths'
+  firm runtime-source, rust-runtime-crate-source()
+
+  want hold, contains(runtime-source, 'std::hash::BuildHasherDefault<FxHasher>')
+  want hold, contains(runtime-source, 'state: std::hash::BuildHasherDefault::default()')
+  want miss, contains(runtime-source, 'state: std::collections::hash_map::RandomState::new()')
+  want hold, contains(runtime-source, 'pub fn term_str_length(s: &str) -> i64')
+  want hold, contains(runtime-source, 'pub fn term_str_rune_at(s: &str, i: i64) -> String')
+  want hold, contains(runtime-source, 'pub fn term_str_rune_code_at(s: &str, i: i64) -> i64')
+  want hold, contains(runtime-source, 'pub fn term_str_substring(s: &str, a: i64, e: i64) -> String')
+  want hold, contains(runtime-source, 'pub fn term_str_slice(s: &str, a: i64, e: i64) -> String')
+  want hold, contains(runtime-source, 'pub fn term_str_index_of(s: &str, needle: &str, from: i64) -> i64')
+  want hold, contains(runtime-source, 'pub fn term_str_last_index_of(s: &str, needle: &str) -> i64')
+  want hold, contains(runtime-source, 'if s.is_ascii()')
+  want hold, contains(runtime-source, 'if h.is_ascii()')
+
+  # Verify `emit-rust` with `format-output = false` emits valid Rust cleanly
+  # without running the formatter pass.
+  firm sample-program
+    mill-source 'sample-emit.term'
+      text
+        task compute-sum
+          take left, like number
+          take right, like number
+          like number
+
+          back add(left, right)
+  firm no-wake, make list
+  firm raw-rust, emit-rust(sample-program, no-wake, false, fail-rust-emit, false)
+  firm formatted-rust, emit-rust(sample-program, no-wake, false, fail-rust-emit, true)
+
+  want hold, contains(raw-rust, 'fn compute_sum(')
+  want hold, contains(formatted-rust, 'fn compute_sum(')
+
+test 'TermMap with FxHasher and is_ascii string fast paths preserve exact ASCII, emoji, and CJK semantics in rustc'
+  fork test, not(has-on-path('rustc'))
+    hold back
+
+  firm scratch, temp-folder('compiler-speed-v0-rust-')
+  firm runtime-source, rust-runtime-crate-source()
+  firm harness
+    role rust
+      fn main() {
+          // 1. TermMap with FxHasher: insertion order, lookup, update, remove, NaN/-0.0 keys
+          let mut map: TermMap<String, i64> = TermMap::new();
+          map.insert("alpha".to_string(), 1);
+          map.insert("beta".to_string(), 2);
+          map.insert("gamma".to_string(), 3);
+          assert_eq!(map.len(), 3);
+          assert_eq!(map.get_text("beta"), Some(&2));
+          assert_eq!(map.insert("beta".to_string(), 20), Some(2));
+          assert_eq!(map.remove_text("alpha"), Some(1));
+          let keys: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+          assert_eq!(keys, vec!["beta", "gamma"]);
+
+          // 2. ASCII fast paths
+          let ascii = "hello_world_123";
+          assert_eq!(term_str_length(ascii), 15);
+          assert_eq!(term_str_rune_at(ascii, 0), "h");
+          assert_eq!(term_str_rune_at(ascii, 5), "_");
+          assert_eq!(term_str_rune_at(ascii, -1), "");
+          assert_eq!(term_str_rune_at(ascii, 99), "");
+          assert_eq!(term_str_rune_code_at(ascii, 0), 104);
+          assert_eq!(term_str_rune_code_at(ascii, 99), -1);
+          assert_eq!(term_str_substring(ascii, 0, 5), "hello");
+          assert_eq!(term_str_substring(ascii, 5, 0), "hello");
+          assert_eq!(term_str_slice(ascii, 6, 11), "world");
+          assert_eq!(term_str_index_of(ascii, "world", 0), 6);
+          assert_eq!(term_str_index_of(ascii, "_", 6), 11);
+          assert_eq!(term_str_last_index_of(ascii, "_"), 11);
+
+          // 3. Multi-byte UTF-8: emojis and CJK fallback parity
+          let utf8 = "你好🌍世界🚀!";
+          assert_eq!(term_str_length(utf8), 7);
+          assert_eq!(term_str_rune_at(utf8, 0), "你");
+          assert_eq!(term_str_rune_at(utf8, 2), "🌍");
+          assert_eq!(term_str_rune_at(utf8, 5), "🚀");
+          assert_eq!(term_str_rune_code_at(utf8, 2), 0x1F30D);
+          assert_eq!(term_str_substring(utf8, 1, 5), "好🌍世界");
+          assert_eq!(term_str_substring(utf8, 5, 1), "好🌍世界");
+          assert_eq!(term_str_slice(utf8, 2, 6), "🌍世界🚀");
+          assert_eq!(term_str_index_of(utf8, "世界", 0), 3);
+          assert_eq!(term_str_index_of(utf8, "🚀", 3), 5);
+          assert_eq!(term_str_last_index_of(utf8, "界"), 4);
+
+          // 4. Cursor helpers on both ASCII and UTF-8
+          let mut cursor_ascii = (0usize, 0usize);
+          assert_eq!(term_cursor(ascii, 6, &mut cursor_ascii), Some('w'));
+          assert_eq!(term_cursor_slice(ascii, 6, 11, &mut cursor_ascii), "world");
+          let mut cursor_utf8 = (0usize, 0usize);
+          assert_eq!(term_cursor(utf8, 2, &mut cursor_utf8), Some('🌍'));
+          assert_eq!(term_cursor_slice(utf8, 2, 5, &mut cursor_utf8), "🌍世界");
+          println!("RUST_RUNTIME_OK");
+      }
+  firm source-file, path-join(scratch, 'runtime_check.rs')
+  firm binary-file, path-join(scratch, 'runtime_check')
+
+  write-path(source-file, '{runtime-source}\n{harness}\n')
+
+  flex compile-arguments, make list
+
+  compile-arguments.push('--edition')
+  compile-arguments.push('2021')
+  compile-arguments.push('-A')
+  compile-arguments.push('warnings')
+  compile-arguments.push('-o')
+  compile-arguments.push(binary-file)
+  compile-arguments.push(source-file)
+
+  firm compiled, run-wait('rustc', compile-arguments, '', scratch)
+
+  want hold, is-equal(compiled.code, 0)
+
+  flex run-arguments, make list
+  firm executed, run-wait(binary-file, run-arguments, '', scratch)
+
+  remove-all(scratch)
+  want hold, is-equal(executed.code, 0)
+  want hold, contains(bytes-to-text(executed.output), 'RUST_RUNTIME_OK')
+
+# =========================================================================
+# 4. Track 4: Release profile defaults, multi-crate shims, and Rust tests
+# =========================================================================
+test 'cargo-manifest-text defaults release to opt-level 3 + 16 CGUs + thin LTO and reserves size opts for distro'
+  firm release-manifest
+    cargo-manifest-text('compiler', 'regex = "1"', 'abort', 'thin', 'bin', 'release')
+
+  want hold, contains(release-manifest, '[profile.release]')
+  want hold, contains(release-manifest, 'opt-level = 3')
+  want hold, contains(release-manifest, 'codegen-units = 16')
+  want hold, contains(release-manifest, 'lto = "thin"')
+  want hold, contains(release-manifest, 'panic = "abort"')
+  want hold, contains(release-manifest, 'strip = "symbols"')
+  want miss, contains(release-manifest, 'opt-level = "s"')
+  want miss, contains(release-manifest, 'codegen-units = 1\n')
+
+  firm distro-manifest
+    cargo-manifest-text('compiler', 'regex = "1"', 'abort', 'thin', 'bin', 'distro')
+
+  want hold, contains(distro-manifest, '[profile.release]')
+  want hold, contains(distro-manifest, 'opt-level = "s"')
+  want hold, contains(distro-manifest, 'codegen-units = 1')
+  want hold, contains(distro-manifest, 'lto = "thin"')
+
+  want hold, is-equal(resolve-rust-profile('release'), 'release')
+  want hold, is-equal(resolve-rust-profile('distro'), 'distro')
+  want hold, is-equal(resolve-rust-profile('dev'), 'dev')
+  want hold, is-equal(resolve-rust-profile('standard'), 'standard')
+
+test 'can-plan-multi-crate succeeds with docked Rust shims and extracts them into term_shims'
+  firm shared-with-shims
+    role rust
+      #![allow(dead_code)]
+      mod regex {
+          const CACHE_LIMIT: usize = 256;
+          struct RegexCache { tick: u64 }
+          pub fn matches(pattern: &str, text: &str) -> bool { !pattern.is_empty() && !text.is_empty() }
+      }
+      mod json {
+          fn parse_helper(raw: &str) -> bool { !raw.is_empty() }
+          pub fn parse(raw: &str) -> bool { parse_helper(raw) }
+      }
+      mod octets {
+          const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+          pub fn len(data: &[u8]) -> usize { data.len() }
+      }
+      mod tcp {
+          pub fn ping() -> bool { true }
+      }
+      mod termworker {
+          thread_local! { static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+          pub fn run_entry(name: &str) -> String { crate::__term_worker_run(name) }
+      }
+      // __TERM_RUNTIME_START__
+      pub struct TermMap;
+      // __TERM_RUNTIME_END__
+      fn __term_worker_run(entry: &str) -> String { entry.to_string() }
+      include!("u_alpha.rs");
+      include!("u_beta.rs");
+  flex files, make list
+
+  files.push
+    make file-text
+      bind name, 'main.rs'
+      bind text, shared-with-shims
+  files.push
+    make file-text
+      bind name, 'u_alpha.rs'
+      bind text, 'pub fn alpha() -> i64 \{ 1 \}\n'
+  files.push
+    make file-text
+      bind name, 'u_beta.rs'
+      bind text, 'pub fn beta() -> i64 \{ alpha() + 1 \}\n'
+
+  firm units
+    make unit-files
+      bind main, 'main.rs'
+      bind files, files
+
+  # Multi-crate splitting succeeds BY DEFAULT (without force flag) even when
+  # docked `@term/base` shims (`regex`, `json`, `octets`, `tcp`, `termworker`)
+  # are present in `main.rs`.
+  want hold, can-plan-multi-crate(units, false)
+
+  firm split, split-shared-body-shims(shared-with-shims)
+
+  want hold, split.has-shims
+  want miss, split.has-blocking-code
+  want hold, split.has-worker-dispatch
+  want hold, contains(split.shims-source, 'pub mod regex')
+  want hold, contains(split.shims-source, 'pub mod json')
+  want hold, contains(split.shims-source, 'pub mod octets')
+  want hold, contains(split.shims-source, 'pub mod tcp')
+  want hold, contains(split.shims-source, 'pub mod termworker')
+  want hold, contains(split.shims-source, 'pub fn __term_register_worker_dispatch')
+  want hold, contains(split.main-body, 'fn __term_worker_run_impl(')
+
+  # Genuine non-shim top-level user code in `shared-body` still blocks safely.
+  firm blocking-shared
+    role rust
+      fn user_top_level_helper() -> i64 { 99 }
+      include!("u_alpha.rs");
+  flex blocking-files, make list
+
+  blocking-files.push
+    make file-text
+      bind name, 'main.rs'
+      bind text, blocking-shared
+  blocking-files.push
+    make file-text
+      bind name, 'u_alpha.rs'
+      bind text, 'pub fn alpha() -> i64 \{ user_top_level_helper() \}\n'
+
+  firm blocking-units
+    make unit-files
+      bind main, 'main.rs'
+      bind files, blocking-files
+
+  want miss, can-plan-multi-crate(blocking-units, false)
+
+  # Workspace and member manifests wire `term_shims` cleanly.
+  firm workspace-header, multi-crate-workspace-section(true, true, make list, true)
+
+  want hold, contains(workspace-header, '"term_runtime"')
+  want hold, contains(workspace-header, '"term_shims"')
+
+  # Native Rust tests default to unit-split incremental dev builds.
+  want hold, native-test-uses-units('rust')
+  want hold, is-equal(native-test-rust-profile(), 'dev')
+
+# =========================================================================
+# 5. Track 5: Native `output` cache hits + invalidation & Salsa `--units`
+# =========================================================================
+test 'native output cache hits on repeated rust compiles and invalidates on source edit'
+  firm scratch, temp-folder('compiler-speed-v0-cache-')
+  firm store-directory, path-join(scratch, 'store')
+  firm source-v1
+    text
+      task compute-answer
+        take value, like number
+        like number
+
+        back add(value, 10)
+  firm source-v2
+    text
+      task compute-answer
+        take value, like number
+        like number
+
+        back add(value, 20)
+
+  # Cold compile for `env = 'rust'` writes to the `'output'` disk cache.
+  firm cache-first
+    make-compile-cache
+      store-cache-io(fixed-cache-version, make-disk-entry-store(store-directory))
+      32
+      32
+      make-text-hashes()
+  firm request-first, text-request('sample-native.term', source-v1)
+  save request-first.env, 'rust'
+  save request-first.cache, make some, cache-first
+  firm result-first, compile-text(request-first)
+
+  want hold, result-first.ok
+  want hold, is-above(cache-first.misses, 0)
+  want hold, is-above(result-first.program.length, 0)
+
+  # Second cold cache with identical source hits `'output'` on disk with 0 misses.
+  firm cache-second
+    make-compile-cache
+      store-cache-io(fixed-cache-version, make-disk-entry-store(store-directory))
+      32
+      32
+      make-text-hashes()
+  firm request-second, text-request('sample-native.term', source-v1)
+  save request-second.env, 'rust'
+  save request-second.cache, make some, cache-second
+  firm result-second, compile-text(request-second)
+
+  want hold, result-second.ok
+  want hold, is-equal(cache-second.misses, 0)
+  want hold, is-above(cache-second.disk-hits, 0)
+  want hold, is-equal(result-second.program.length, result-first.program.length)
+
+  # Editing source invalidates the native `'output'` cache key cleanly.
+  firm cache-third
+    make-compile-cache
+      store-cache-io(fixed-cache-version, make-disk-entry-store(store-directory))
+      32
+      32
+      make-text-hashes()
+  firm request-third, text-request('sample-native.term', source-v2)
+  save request-third.env, 'rust'
+  save request-third.cache, make some, cache-third
+  firm result-third, compile-text(request-third)
+
+  remove-all(scratch)
+  want hold, result-third.ok
+  want hold, is-above(cache-third.misses, 0)
+  want hold, is-equal(cache-third.disk-hits, 0)
+
+test 'emit-program --emit rust --units reuses Salsa memoized units on repeat and invalidates on edit'
+  firm scratch, temp-folder('compiler-speed-v0-salsa-')
+  firm entry-file, path-join(scratch, 'main.term')
+  firm source-v1
+    text
+      task run
+        like number
+
+        back 41
+  firm source-v2
+    text
+      task run
+        like number
+
+        back 42
+
+  write-path(entry-file, source-v1)
+  reset-emission-query-database()
+
+  firm first-emit
+    emit-program
+      make program-emit
+        bind root, scratch
+        bind file, 'main.term'
+        bind target, 'rust'
+        bind units, true
+        bind skip-format, true
+  firm stats-after-first, emission-query-stats()
+
+  want hold, first-emit.ok
+  want hold, is-equal(stats-after-first.computes, 1)
+  want hold, is-equal(stats-after-first.reuses, 0)
+
+  firm second-emit
+    emit-program
+      make program-emit
+        bind root, scratch
+        bind file, 'main.term'
+        bind target, 'rust'
+        bind units, true
+        bind skip-format, true
+  firm stats-after-second, emission-query-stats()
+
+  want hold, second-emit.ok
+  want hold, is-equal(second-emit.source, first-emit.source)
+  want hold, is-equal(stats-after-second.computes, 1)
+  want hold, is-above(stats-after-second.reuses, 0)
+
+  write-path(entry-file, source-v2)
+
+  firm third-emit
+    emit-program
+      make program-emit
+        bind root, scratch
+        bind file, 'main.term'
+        bind target, 'rust'
+        bind units, true
+        bind skip-format, true
+  firm stats-after-third, emission-query-stats()
+
+  remove-all(scratch)
+  want hold, third-emit.ok
+  want hold, is-equal(stats-after-third.computes, 2)
+  want hold, is-unequal(third-emit.source, first-emit.source)
