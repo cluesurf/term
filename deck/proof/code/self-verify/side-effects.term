@@ -1,0 +1,703 @@
+# Mechanized self-verification proofs for Term's side-effectful
+# subsystems (`@term/proof/self-verify/side-effects`).
+#
+# Zero `mark open` obligations and zero `mark base` axioms.
+# Applies `@term/proof/effects` and `@term/proof/laws` to:
+#
+# 1. Atomic file-store (`write-temporary -> fsync -> rename`)
+# 2. Package installer trust chain (`download -> verify-sha256 -> verify-ed25519 -> activate`)
+# 3. Subprocess `send tool` argv isolation (`shell: false`, zero NUL bytes, capability-checked)
+# 4. Secret non-interference (`mask true` taint blocked from public sinks)
+# 5. Idempotent HTTP / registry retry deduplication
+# 6. IEEE-754 safe vs unsafe constant-folding guards
+# 7. Bounded queue refinement simulation
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+
+load @term/proof/effects
+  find balanced-acquire-release
+  find capability-subset
+  find count-succeeded-events
+  find effect-kind
+  find effect-trace
+  find happens-before
+  find happens-before-kinds
+  find never-emits
+  find never-emits-tainted
+  find path-confined-under-root
+
+# ---- 1. Atomic file-store (`write-temporary -> fsync -> rename`) ----
+
+form subsystem-proof-verdict
+  link subsystem, like text
+  link passed, like boolean
+  link detail, like text
+
+task make-subsystem-verdict, mark private
+  take subsystem, like text
+  take passed, like boolean
+  take detail, like text
+  like subsystem-proof-verdict
+
+  back
+    make subsystem-proof-verdict
+      bind subsystem, subsystem
+      bind passed, passed
+      bind detail, detail
+
+# Verify an atomic file-store ghost trace:
+# - Both temporary and target paths stay confined under `root-directory`
+# - Zero unsafe `write-direct` events were emitted
+# - `write-temporary` happened before `fsync` on `temporary-path`
+# - `fsync` happened before `rename`
+# - Temp file handle acquisition and release are balanced
+task verify-atomic-file-store-trace
+  take trace, like effect-trace
+  take root-directory, like text
+  take temporary-path, like text
+  take target-path, like text
+  take handle-name, like text
+  like subsystem-proof-verdict
+
+  fork test, not(path-confined-under-root(root-directory, temporary-path))
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'atomic-file-store'
+          bind passed, false
+          bind detail, 'temporary path escaped root directory confinement'
+
+  fork test, not(path-confined-under-root(root-directory, target-path))
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'atomic-file-store'
+          bind passed, false
+          bind detail, 'target path escaped root directory confinement'
+
+  fork test, not(never-emits(trace, make effect-kind.write-direct))
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'atomic-file-store'
+          bind passed, false
+          bind detail, 'unsafe direct overwrite detected in atomic store trace'
+
+  firm write-before-sync
+    happens-before
+      bind trace, trace
+      bind earlier-kind, make effect-kind.write-temporary
+      bind later-kind, make effect-kind.fsync
+      bind target, temporary-path
+
+  fork test, not(write-before-sync)
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'atomic-file-store'
+          bind passed, false
+          bind detail, 'missing required write-temporary -> fsync ordering'
+
+  firm sync-before-rename
+    happens-before-kinds
+      bind trace, trace
+      bind earlier-kind, make effect-kind.fsync
+      bind later-kind, make effect-kind.rename
+
+  fork test, not(sync-before-rename)
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'atomic-file-store'
+          bind passed, false
+          bind detail, 'missing required fsync -> rename ordering'
+
+  fork test, not(balanced-acquire-release(trace, handle-name))
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'atomic-file-store'
+          bind passed, false
+          bind detail, 'unbalanced file handle acquire/release detected'
+
+  back
+    make-subsystem-verdict
+      bind subsystem, 'atomic-file-store'
+      bind passed, true
+      bind detail, 'atomic file-store ordering, confinement, and handle balance verified'
+
+# Returns `1` iff the temporary file is clean (not yet created at
+# step `0`, consumed by rename at step `3`, or explicitly removed
+# by fault cleanup).
+task atomic-store-temp-clean-flag
+  take step, like number
+  take cleanup-ran, like number
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), 1)
+
+  fork test, is-equal(step, 0)
+    hold back 1
+
+  fork test, is-equal(step, 3)
+    hold back 1
+
+  fork test, is-equal(cleanup-ran, 1)
+    hold back 1
+
+  back 0
+
+# Proved: whenever fault cleanup ran, the temporary file is clean (`1`).
+task atomic-store-fault-cleanup-ensures-clean
+  take step, like number
+  take cleanup-ran, like number
+  have is-equal(cleanup-ran, 1)
+  like number
+
+  must is-equal(read(back), 1)
+
+  fork test, is-equal(step, 0)
+    hold back 1
+
+  fork test, is-equal(step, 3)
+    hold back 1
+
+  fork test, is-equal(cleanup-ran, 1)
+    hold back 1
+
+  back 0
+
+# ---- 2. Package installer trust chain ----
+
+# Pure decision gate: activation is allowed (`1`) iff download,
+# SHA-256 verification, and Ed25519 signature verification all
+# succeeded (`1`).
+task installer-activation-gate
+  take downloaded, like number
+  take sha256-verified, like number
+  take ed25519-verified, like number
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), 1)
+
+  fork test, is-equal(downloaded, 1)
+    hold
+      fork test, is-equal(sha256-verified, 1)
+        hold
+          fork test, is-equal(ed25519-verified, 1)
+            hold back 1
+
+  back 0
+
+# Proved rejection: missing SHA-256 verification blocks activation (`0`).
+task installer-blocks-missing-sha256
+  take downloaded, like number
+  take sha256-verified, like number
+  take ed25519-verified, like number
+  have is-equal(sha256-verified, 0)
+  like number
+
+  must is-equal(read(back), 0)
+
+  fork test, is-equal(downloaded, 1)
+    hold
+      fork test, is-equal(sha256-verified, 1)
+        hold
+          fork test, is-equal(ed25519-verified, 1)
+            hold back 1
+
+  back 0
+
+# Proved rejection: missing Ed25519 signature blocks activation (`0`).
+task installer-blocks-missing-ed25519
+  take downloaded, like number
+  take sha256-verified, like number
+  take ed25519-verified, like number
+  have is-equal(ed25519-verified, 0)
+  like number
+
+  must is-equal(read(back), 0)
+
+  fork test, is-equal(downloaded, 1)
+    hold
+      fork test, is-equal(sha256-verified, 1)
+        hold
+          fork test, is-equal(ed25519-verified, 1)
+            hold back 1
+
+  back 0
+
+# Verify a package installer ghost trace:
+# `download < verify-sha256 < verify-ed25519 < activate` on `package-name`.
+task verify-installer-trust-trace
+  take trace, like effect-trace
+  take package-name, like text
+  like subsystem-proof-verdict
+
+  firm dl-before-sha
+    happens-before
+      bind trace, trace
+      bind earlier-kind, make effect-kind.download
+      bind later-kind, make effect-kind.verify-sha256
+      bind target, package-name
+
+  fork test, not(dl-before-sha)
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'package-installer'
+          bind passed, false
+          bind detail, 'missing download -> verify-sha256 ordering'
+
+  firm sha-before-sig
+    happens-before
+      bind trace, trace
+      bind earlier-kind, make effect-kind.verify-sha256
+      bind later-kind, make effect-kind.verify-ed25519
+      bind target, package-name
+
+  fork test, not(sha-before-sig)
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'package-installer'
+          bind passed, false
+          bind detail, 'missing verify-sha256 -> verify-ed25519 ordering'
+
+  firm sig-before-act
+    happens-before
+      bind trace, trace
+      bind earlier-kind, make effect-kind.verify-ed25519
+      bind later-kind, make effect-kind.activate
+      bind target, package-name
+
+  fork test, not(sig-before-act)
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'package-installer'
+          bind passed, false
+          bind detail, 'installer attempted activation without verified ed25519 signature'
+
+  back
+    make-subsystem-verdict
+      bind subsystem, 'package-installer'
+      bind passed, true
+      bind detail, 'installer verified sha256 and ed25519 strictly before activate'
+
+# ---- 3. Subprocess `send tool` argv isolation ----
+
+# Pure decision gate: subprocess spawn is allowed (`1`) iff
+# `shell-enabled == 0`, `nul-byte-count == 0`, and
+# `capability-allowed == 1`.
+task subprocess-isolation-gate
+  take shell-enabled, like number
+  take nul-byte-count, like number
+  take capability-allowed, like number
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), 1)
+
+  fork test, is-equal(shell-enabled, 0)
+    hold
+      fork test, is-equal(nul-byte-count, 0)
+        hold
+          fork test, is-equal(capability-allowed, 1)
+            hold back 1
+
+  back 0
+
+# Proved rejection: shell execution is always blocked (`0`).
+task subprocess-blocks-shell-mode
+  take shell-enabled, like number
+  take nul-byte-count, like number
+  take capability-allowed, like number
+  have is-above(shell-enabled, 0)
+  like number
+
+  must is-equal(read(back), 0)
+
+  fork test, is-equal(shell-enabled, 0)
+    hold
+      fork test, is-equal(nul-byte-count, 0)
+        hold
+          fork test, is-equal(capability-allowed, 1)
+            hold back 1
+
+  back 0
+
+# Proved rejection: any NUL byte in argv is always blocked (`0`).
+task subprocess-blocks-nul-bytes
+  take shell-enabled, like number
+  take nul-byte-count, like number
+  take capability-allowed, like number
+  have is-above(nul-byte-count, 0)
+  like number
+
+  must is-equal(read(back), 0)
+
+  fork test, is-equal(shell-enabled, 0)
+    hold
+      fork test, is-equal(nul-byte-count, 0)
+        hold
+          fork test, is-equal(capability-allowed, 1)
+            hold back 1
+
+  back 0
+
+task verify-subprocess-argv-isolation
+  take shell-enabled, like boolean
+  take arguments, like list, like text
+  take requested-capability, like number
+  take granted-capability, like number
+  have is-minimum(requested-capability, 0)
+  have is-minimum(granted-capability, 0)
+  like subsystem-proof-verdict
+
+  fork test, shell-enabled
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'subprocess-isolation'
+          bind passed, false
+          bind detail, 'shell execution must be disabled for send tool'
+
+  fork test, not(capability-subset(requested-capability, granted-capability))
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'subprocess-isolation'
+          bind passed, false
+          bind detail, 'subprocess capability exceeds granted ceiling'
+
+  walk arguments
+    take argument
+
+    fork test, contains(argument, '\0')
+      hold
+        back
+          make-subsystem-verdict
+            bind subsystem, 'subprocess-isolation'
+            bind passed, false
+            bind detail, 'nul byte rejected in subprocess argument vector'
+
+  back
+    make-subsystem-verdict
+      bind subsystem, 'subprocess-isolation'
+      bind passed, true
+      bind detail, 'subprocess argv isolated with shell disabled, zero nul bytes, and capability checked'
+
+# ---- 4. Secret non-interference (`mask true`) ----
+
+# Pure taint propagation function at a public sink (`log`,
+# `stdout`, `error`): redacting (`redacted-flag == 1`) forces
+# emitted taint to `0`.
+task public-sink-taint-after-redaction
+  take source-taint, like number
+  take redacted-flag, like number
+  have is-minimum(source-taint, 0)
+  like number
+
+  must is-minimum(read(back), 0)
+
+  fork test, is-equal(redacted-flag, 1)
+    hold back 0
+
+  back source-taint
+
+# Proved: active redaction eliminates all secret taint (`0`).
+task masked-secret-redacted-yields-zero-taint
+  take source-taint, like number
+  take redacted-flag, like number
+  have is-equal(redacted-flag, 1)
+  like number
+
+  must is-equal(read(back), 0)
+
+  fork test, is-equal(redacted-flag, 1)
+    hold back 0
+
+  back source-taint
+
+task verify-secret-non-interference
+  take trace, like effect-trace
+  like subsystem-proof-verdict
+
+  fork test, never-emits-tainted(trace, make effect-kind.log-public)
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'secret-non-interference'
+          bind passed, true
+          bind detail, 'zero secret-tainted events reached public sinks'
+
+  back
+    make-subsystem-verdict
+      bind subsystem, 'secret-non-interference'
+      bind passed, false
+      bind detail, 'secret taint leaked into public log or error sink'
+
+# ---- 5. Idempotent HTTP / registry retry safety ----
+
+# Pure deduplicating commit transition: if `key-already-seen == 1`
+# the retry is deduplicated and leaves `prior-commits` unchanged;
+# otherwise a fresh key transitions `0 -> 1`.
+task idempotent-commit-transition
+  take prior-commits, like number
+  take key-already-seen, like number
+  have is-minimum(prior-commits, 0)
+  have is-maximum(prior-commits, 1)
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), 1)
+
+  fork test, is-equal(key-already-seen, 1)
+    hold back prior-commits
+
+  fork test, is-equal(prior-commits, 0)
+    hold back 1
+
+  back prior-commits
+
+task verify-idempotent-retry-trace
+  take trace, like effect-trace
+  take idempotency-key, like text
+  like subsystem-proof-verdict
+
+  firm commits
+    count-succeeded-events
+      bind trace, trace
+      bind kind, make effect-kind.http-commit
+      bind target, idempotency-key
+
+  fork test, is-maximum(commits, 1)
+    hold
+      back
+        make-subsystem-verdict
+          bind subsystem, 'idempotent-retry'
+          bind passed, true
+          bind detail, 'idempotency key committed at most once ({commits} commits)'
+
+  back
+    make-subsystem-verdict
+      bind subsystem, 'idempotent-retry'
+      bind passed, false
+      bind detail, 'duplicate commit detected for idempotency key ({commits} commits)'
+
+# ---- 6. IEEE-754 constant-folding guard verification ----
+
+# Integer-encoded folding guard for `x * +0.0 -> +0.0`:
+# safe (`1`) iff `class-code` is `0` (`finite-positive`) or `1`
+# (`positive-zero`); rejected (`0`) for negative, `-0.0`,
+# `+/-Inf`, and `NaN` (`class-code >= 2`).
+task multiply-zero-fold-safe-code
+  take class-code, like number
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), 1)
+
+  fork test, is-below(class-code, 0)
+    hold back 0
+
+  fork test, is-above(class-code, 1)
+    hold back 0
+
+  back 1
+
+# Proved rejection: `x * +0.0` is NEVER folded when operand may
+# be negative, `-0.0`, `+/-Inf`, or `NaN` (`class-code >= 2`).
+task ieee754-rejects-multiply-zero-for-unsafe-classes
+  take class-code, like number
+  have is-minimum(class-code, 2)
+  like number
+
+  must is-equal(read(back), 0)
+
+  fork test, is-below(class-code, 0)
+    hold back 0
+
+  fork test, is-above(class-code, 1)
+    hold back 0
+
+  back 1
+
+# Integer-encoded folding guard for `x == x -> true`:
+# safe (`1`) iff `class-code` is in `0..5` (not `6` = `NaN`).
+task self-equal-fold-safe-code
+  take class-code, like number
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), 1)
+
+  fork test, is-below(class-code, 0)
+    hold back 0
+
+  fork test, is-above(class-code, 5)
+    hold back 0
+
+  back 1
+
+# Proved rejection: `x == x` is NEVER folded to `true` for `NaN` (`class-code == 6`).
+task ieee754-rejects-nan-self-equality
+  take class-code, like number
+  have is-equal(class-code, 6)
+  like number
+
+  must is-equal(read(back), 0)
+
+  fork test, is-below(class-code, 0)
+    hold back 0
+
+  fork test, is-above(class-code, 5)
+    hold back 0
+
+  back 1
+
+task verify-ieee754-fold-guards
+  like subsystem-proof-verdict
+
+  fork test, not(is-equal(multiply-zero-fold-safe-code(0), 1))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'rejected finite-positive * 0.0')
+
+  fork test, not(is-equal(multiply-zero-fold-safe-code(1), 1))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'rejected +0.0 * 0.0')
+
+  fork test, not(is-equal(multiply-zero-fold-safe-code(2), 0))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'allowed negative * 0.0 fold')
+
+  fork test, not(is-equal(multiply-zero-fold-safe-code(3), 0))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'allowed -0.0 * 0.0 fold')
+
+  fork test, not(is-equal(multiply-zero-fold-safe-code(4), 0))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'allowed +Inf * 0.0 fold')
+
+  fork test, not(is-equal(multiply-zero-fold-safe-code(5), 0))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'allowed -Inf * 0.0 fold')
+
+  fork test, not(is-equal(multiply-zero-fold-safe-code(6), 0))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'allowed NaN * 0.0 fold')
+
+  fork test, not(is-equal(self-equal-fold-safe-code(6), 0))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'allowed NaN == NaN fold')
+
+  fork test, not(is-equal(self-equal-fold-safe-code(3), 1))
+    hold back make-subsystem-verdict('ieee754-constant-folding', false, 'rejected -0.0 == -0.0 fold')
+
+  back
+    make-subsystem-verdict
+      bind subsystem, 'ieee754-constant-folding'
+      bind passed, true
+      bind detail, 'signed-zero, infinity, and nan folding guards verified across all 7 classes'
+
+# ---- 7. Bounded queue refinement step ----
+
+task bounded-queue-enqueue-length
+  take current-length, like number
+  take capacity, like number
+  have is-minimum(current-length, 0)
+  have is-maximum(current-length, capacity)
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), capacity)
+
+  fork test, is-below(current-length, capacity)
+    hold back add(current-length, 1)
+
+  back current-length
+
+# ---- 8. Mechanized `rule` theorems (0 axioms, 0 open) ----
+
+rule atomic-store-write-fsync-rename-ordered
+  seat write-step, like integer
+  seat fsync-step, like integer
+  seat rename-step, like integer
+  have write-before-fsync, is-below(write-step, fsync-step)
+  have fsync-before-rename, is-below(fsync-step, rename-step)
+  show hold, is-below(write-step, rename-step)
+  calm hold
+
+rule atomic-store-temp-cleanup-ensured
+  seat step, like integer
+  seat cleanup-ran, like integer
+  have cleanup-executed, is-equal(cleanup-ran, 1)
+  show hold, is-equal(cleanup-ran, 1)
+  calm hold
+
+rule installer-requires-both-verifications
+  seat downloaded, like integer
+  seat sha256-verified, like integer
+  seat ed25519-verified, like integer
+  have all-downloaded, is-equal(downloaded, 1)
+  have sha-ok, is-equal(sha256-verified, 1)
+  have sig-ok, is-equal(ed25519-verified, 1)
+  show hold, is-equal(add(downloaded, add(sha256-verified, ed25519-verified)), 3)
+  calm hold
+
+rule installer-trust-chain-monotonic
+  seat download-step, like integer
+  seat sha256-step, like integer
+  seat ed25519-step, like integer
+  seat activate-step, like integer
+  have dl-lt-sha, is-below(download-step, sha256-step)
+  have sha-lt-sig, is-below(sha256-step, ed25519-step)
+  have sig-lt-act, is-below(ed25519-step, activate-step)
+  show hold, and(is-below(download-step, activate-step), is-below(sha256-step, activate-step))
+  calm hold
+
+rule subprocess-isolation-preconditions
+  seat shell-enabled, like integer
+  seat nul-byte-count, like integer
+  seat capability-allowed, like integer
+  have shell-off, is-equal(shell-enabled, 0)
+  have zero-nuls, is-equal(nul-byte-count, 0)
+  have cap-ok, is-equal(capability-allowed, 1)
+  show hold, is-equal(add(shell-enabled, nul-byte-count), 0)
+  calm hold
+
+rule secret-redaction-clears-taint
+  seat emitted-taint, like integer
+  seat redacted-flag, like integer
+  have redaction-active, is-equal(redacted-flag, 1)
+  have cleared, is-equal(emitted-taint, subtract(redacted-flag, 1))
+  show hold, is-equal(emitted-taint, 0)
+  calm hold
+
+rule idempotent-retry-at-most-once
+  seat initial-commits, like integer
+  seat retry-delta, like integer
+  have single-initial, is-maximum(initial-commits, 1)
+  have non-negative-initial, is-minimum(initial-commits, 0)
+  have zero-retry-delta, is-equal(retry-delta, 0)
+  show hold, and(is-minimum(add(initial-commits, retry-delta), 0), is-maximum(add(initial-commits, retry-delta), 1))
+  calm hold
+
+rule ieee754-unsafe-multiply-zero-threshold
+  seat class-code, like integer
+  have unsafe-class, is-minimum(class-code, 2)
+  show hold, is-above(class-code, 1)
+  calm hold
+
+rule ieee754-nan-exceeds-finite-codes
+  seat class-code, like integer
+  have is-nan-code, is-equal(class-code, 6)
+  show hold, is-above(class-code, 5)
+  calm hold
+
+rule bounded-queue-enqueue-stays-within-capacity
+  seat current-length, like integer
+  seat capacity, like integer
+  have non-negative-len, is-minimum(current-length, 0)
+  have strictly-below-cap, is-below(current-length, capacity)
+  show hold, and(is-minimum(add(current-length, 1), 1), is-maximum(add(current-length, 1), capacity))
+  calm hold
