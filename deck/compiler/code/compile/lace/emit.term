@@ -1,0 +1,1287 @@
+# Four-backend zero-copy code emitter for Term's `lace` DSL.
+# Lowers any `lace-declaration` (after template decomposition
+# and literal coalescing) into idiomatic streaming generators
+# for Rust, TypeScript, Swift, and Kotlin.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text/unicode
+  find to-runes
+
+load @term/base/text
+  find replace-all
+  find split
+  find substring
+  find to-upper-case
+
+load @term/base/lace/sink
+  find text-sink
+  find make-text-sink
+  find write-text
+  find write-line
+  find push-indent
+  find pop-indent
+  find finish-text
+
+load ./form
+  find lace-mode
+  find lace-value-type
+  find lace-parameter
+  find lace-integer-kind
+  find lace-span-kind
+  find lace-expression
+  find lace-match-arm
+  find lace-step
+  find lace-declaration
+
+load ./lower
+  find lower-lace-declaration
+
+# Codegen backend target supported by `emit-lace`.
+form lace-target
+  case rust
+  case typescript
+  case swift
+  case kotlin
+
+task text-scalar-count, mark private
+  take value, like text
+  like number
+
+  firm scalars, to-runes(value)
+  back scalars.length
+
+# ---- Shared naming, escaping, and type-rendering helpers ----
+
+task to-snake-case, mark private
+  take identifier, like text
+  like text
+
+  back replace-all(identifier, '-', '_')
+
+task to-camel-case, mark private
+  take identifier, like text
+  like text
+
+  firm parts, split(identifier, '-')
+  flex output, make list
+  flex index, 0
+  firm part-count, parts.length
+
+  walk test
+    hook test, is-below(index, part-count)
+    hook step
+      firm part, parts.get(index)
+
+      fork test, is-equal(index, 0)
+        hold output.push(part)
+        miss
+          fork test, is-above(text-scalar-count(part), 0)
+            hold
+              firm head-rune, to-upper-case(substring(part, 0, 1))
+              firm tail-runes, substring(part, 1)
+              output.push('{head-rune}{tail-runes}')
+
+      save index, add(index, 1)
+
+  back output.join('')
+
+task to-pascal-case, mark private
+  take identifier, like text
+  like text
+
+  firm camel, to-camel-case(identifier)
+
+  fork test, is-equal(camel, '')
+    hold back ''
+
+  firm head-rune, to-upper-case(substring(camel, 0, 1))
+  firm tail-runes, substring(camel, 1)
+
+  back '{head-rune}{tail-runes}'
+
+task format-identifier, mark private
+  take target, like lace-target
+  take identifier, like text
+  like text
+
+  sift target
+    case rust
+      back to-snake-case(identifier)
+    case typescript
+      back to-camel-case(identifier)
+    case swift
+      back to-camel-case(identifier)
+    case kotlin
+      back to-camel-case(identifier)
+
+task escape-double-quoted, mark private
+  take value, like text
+  like text
+
+  flex escaped, replace-all(value, '\\', '\\\\')
+  save escaped, replace-all(escaped, '"', '\\"')
+  save escaped, replace-all(escaped, '\n', '\\n')
+  save escaped, replace-all(escaped, '\r', '\\r')
+  save escaped, replace-all(escaped, '\t', '\\t')
+
+  back escaped
+
+task escape-single-quoted, mark private
+  take value, like text
+  like text
+
+  flex escaped, replace-all(value, '\\', '\\\\')
+  save escaped, replace-all(escaped, '\'', '\\\'')
+  save escaped, replace-all(escaped, '\n', '\\n')
+  save escaped, replace-all(escaped, '\r', '\\r')
+  save escaped, replace-all(escaped, '\t', '\\t')
+
+  back escaped
+
+task quote-literal, mark private
+  take target, like lace-target
+  take value, like text
+  like text
+
+  sift target
+    case typescript
+      back '\'{escape-single-quoted(value)}\''
+    miss
+      back '"{escape-double-quoted(value)}"'
+
+task format-octet-literal, mark private
+  take target, like lace-target
+  take octets, like list, like number
+  like text
+
+  flex rendered, make list
+
+  walk octets
+    take octet
+
+    sift target
+      case rust
+        rendered.push('{octet}u8')
+      case kotlin
+        rendered.push('{octet}.toByte()')
+      miss
+        rendered.push('{octet}')
+
+  back rendered.join(', ')
+
+task format-value-type
+  mark private
+  mark roam
+  take target, like lace-target
+  take value-type, like lace-value-type
+  like text
+
+  sift target
+    case rust
+      sift value-type
+        case text-type
+          back '&str'
+        case bytes-type
+          back '&[u8]'
+        case number-type
+          back 'i64'
+        case boolean-type
+          back 'bool'
+        case void-type
+          back '()'
+        case list-type
+          link element-types, name inner-types
+          fork test, is-above(inner-types.length, 0)
+            hold back '&[{format-value-type(target, inner-types.get(0))}]'
+          back '&[String]'
+        case custom-type
+          link name, name custom-name
+          back '&{to-pascal-case(custom-name)}'
+    case typescript
+      sift value-type
+        case text-type
+          back 'string'
+        case bytes-type
+          back 'Uint8Array'
+        case number-type
+          back 'number'
+        case boolean-type
+          back 'boolean'
+        case void-type
+          back 'void'
+        case list-type
+          link element-types, name inner-types
+          fork test, is-above(inner-types.length, 0)
+            hold back '{format-value-type(target, inner-types.get(0))}[]'
+          back 'unknown[]'
+        case custom-type
+          link name, name custom-name
+          back to-pascal-case(custom-name)
+    case swift
+      sift value-type
+        case text-type
+          back 'String'
+        case bytes-type
+          back 'Data'
+        case number-type
+          back 'Int'
+        case boolean-type
+          back 'Bool'
+        case void-type
+          back 'Void'
+        case list-type
+          link element-types, name inner-types
+          fork test, is-above(inner-types.length, 0)
+            hold back '[{format-value-type(target, inner-types.get(0))}]'
+          back '[Any]'
+        case custom-type
+          link name, name custom-name
+          back to-pascal-case(custom-name)
+    case kotlin
+      sift value-type
+        case text-type
+          back 'String'
+        case bytes-type
+          back 'ByteArray'
+        case number-type
+          back 'Long'
+        case boolean-type
+          back 'Boolean'
+        case void-type
+          back 'Unit'
+        case list-type
+          link element-types, name inner-types
+          fork test, is-above(inner-types.length, 0)
+            hold back 'List<{format-value-type(target, inner-types.get(0))}>'
+          back 'List<Any>'
+        case custom-type
+          link name, name custom-name
+          back to-pascal-case(custom-name)
+
+task emit-expression-code
+  mark private
+  mark roam
+  take target, like lace-target
+  take mode, like lace-mode
+  take expression, like lace-expression
+  like text
+
+  sift expression
+    case text-literal
+      link content, name piece
+      back quote-literal(target, piece)
+    case number-literal
+      link value, name numeric
+      back '{numeric}'
+    case boolean-literal
+      link value, name flag
+      fork test, flag
+        hold back 'true'
+        miss back 'false'
+    case sink-offset
+      sift target
+        case rust
+          back '(sink.len() as i64)'
+        case typescript
+          sift mode
+            case text
+              back 'Buffer.byteLength(__lace.join(\'\'), \'utf8\')'
+            case bytes
+              back '__lace.offset'
+        case swift
+          sift mode
+            case text
+              back 'sink.utf8.count'
+            case bytes
+              back 'sink.count'
+        case kotlin
+          sift mode
+            case text
+              back 'sink.toString().toByteArray(Charsets.UTF_8).size.toLong()'
+            case bytes
+              back 'sink.size().toLong()'
+    case variable-read
+      link name, name variable-name
+      back format-identifier(target, variable-name)
+    case field-read
+      link owner, name owner-name
+      link path, name field-path
+      flex segments, make list
+      segments.push(format-identifier(target, owner-name))
+
+      walk field-path
+        take field-name
+        fork test, is-equal(field-name, 'length')
+          hold
+            sift target
+              case rust
+                segments.push('len()')
+              case typescript
+                segments.push('length')
+              case swift
+                segments.push('count')
+              case kotlin
+                segments.push('size')
+          miss
+            segments.push(format-identifier(target, field-name))
+
+      back segments.join('.')
+    case call-expression
+      link callee, name function-name
+      link arguments, name argument-nodes
+      flex rendered-arguments, make list
+
+      walk argument-nodes
+        take argument-node
+        rendered-arguments.push(emit-expression-code(target, mode, argument-node))
+
+      sift function-name
+        case 'to-text'
+          firm first-argument
+            fork test, is-above(rendered-arguments.length, 0)
+              hold rendered-arguments.get(0)
+              miss quote-literal(target, '')
+          sift target
+            case rust
+              back '({first-argument}).to_string()'
+            case typescript
+              back 'String({first-argument})'
+            case swift
+              back 'String(describing: {first-argument})'
+            case kotlin
+              back '({first-argument}).toString()'
+        case 'add'
+          back '({rendered-arguments.get(0)} + {rendered-arguments.get(1)})'
+        case 'subtract'
+          back '({rendered-arguments.get(0)} - {rendered-arguments.get(1)})'
+        case 'multiply'
+          back '({rendered-arguments.get(0)} * {rendered-arguments.get(1)})'
+        case 'is-equal'
+          sift target
+            case typescript
+              back '({rendered-arguments.get(0)} === {rendered-arguments.get(1)})'
+            miss
+              back '({rendered-arguments.get(0)} == {rendered-arguments.get(1)})'
+        case 'is-above'
+          back '({rendered-arguments.get(0)} > {rendered-arguments.get(1)})'
+        case 'is-below'
+          back '({rendered-arguments.get(0)} < {rendered-arguments.get(1)})'
+        case 'make-list'
+          sift target
+            case rust
+              back 'Vec::new()'
+            case typescript
+              back '[]'
+            case swift
+              back '[]'
+            case kotlin
+              back 'mutableListOf()'
+        miss
+          firm call-name, format-identifier(target, function-name)
+          firm joined-arguments, rendered-arguments.join(', ')
+          back '{call-name}({joined-arguments})'
+    case binary-expression
+      link operator, name operator-name
+      link operands, name operand-nodes
+      firm left-code, emit-expression-code(target, mode, operand-nodes.get(0))
+      firm right-code, emit-expression-code(target, mode, operand-nodes.get(1))
+      back '({left-code} {operator-name} {right-code})'
+
+task sink-argument-name, mark private
+  take target, like lace-target
+  like text
+
+  sift target
+    case rust
+      back 'sink'
+    case typescript
+      back '__lace'
+    case swift
+      back '&sink'
+    case kotlin
+      back 'sink'
+
+task emit-line-code, mark private
+  take sink, like text-sink
+  take code, like text
+  like text-sink
+
+  write-line(sink)
+  write-text(sink, code)
+  back sink
+
+task emit-integer-step, mark private
+  take target, like lace-target
+  take kind, like lace-integer-kind
+  take value-code, like text
+  take output, like text-sink
+  like text-sink
+
+  sift target
+    case rust
+      sift kind
+        case unsigned-8
+          emit-line-code(output, 'sink.push(({value-code}) as u8);')
+        case unsigned-16-little
+          emit-line-code(output, 'sink.extend_from_slice(&(({value-code}) as u16).to_le_bytes());')
+        case unsigned-16-big
+          emit-line-code(output, 'sink.extend_from_slice(&(({value-code}) as u16).to_be_bytes());')
+        case unsigned-32-little
+          emit-line-code(output, 'sink.extend_from_slice(&(({value-code}) as u32).to_le_bytes());')
+        case unsigned-32-big
+          emit-line-code(output, 'sink.extend_from_slice(&(({value-code}) as u32).to_be_bytes());')
+        case unsigned-64-little
+          emit-line-code(output, 'sink.extend_from_slice(&(({value-code}) as u64).to_le_bytes());')
+        case unsigned-64-big
+          emit-line-code(output, 'sink.extend_from_slice(&(({value-code}) as u64).to_be_bytes());')
+        case variable-integer
+          emit-line-code(output, '\{ let mut __value = ({value-code}) as u64; while __value >= 0x80 \{ sink.push(((__value & 0x7F) as u8) | 0x80); __value >>= 7; \} sink.push((__value & 0x7F) as u8); \}')
+    case typescript
+      sift kind
+        case unsigned-8
+          emit-line-code(output, '__lace.writeU8({value-code});')
+        case unsigned-16-little
+          emit-line-code(output, '__lace.writeU16Le({value-code});')
+        case unsigned-16-big
+          emit-line-code(output, '__lace.writeU16Be({value-code});')
+        case unsigned-32-little
+          emit-line-code(output, '__lace.writeU32Le({value-code});')
+        case unsigned-32-big
+          emit-line-code(output, '__lace.writeU32Be({value-code});')
+        case unsigned-64-little
+          emit-line-code(output, '__lace.writeU64Le({value-code});')
+        case unsigned-64-big
+          emit-line-code(output, '__lace.writeU64Be({value-code});')
+        case variable-integer
+          emit-line-code(output, '__lace.writeVarint({value-code});')
+    case swift
+      sift kind
+        case unsigned-8
+          emit-line-code(output, 'sink.append(UInt8(truncatingIfNeeded: {value-code}))')
+        case unsigned-16-little
+          emit-line-code(output, 'withUnsafeBytes(of: UInt16(truncatingIfNeeded: {value-code}).littleEndian) \{ sink.append(contentsOf: $0) \}')
+        case unsigned-16-big
+          emit-line-code(output, 'withUnsafeBytes(of: UInt16(truncatingIfNeeded: {value-code}).bigEndian) \{ sink.append(contentsOf: $0) \}')
+        case unsigned-32-little
+          emit-line-code(output, 'withUnsafeBytes(of: UInt32(truncatingIfNeeded: {value-code}).littleEndian) \{ sink.append(contentsOf: $0) \}')
+        case unsigned-32-big
+          emit-line-code(output, 'withUnsafeBytes(of: UInt32(truncatingIfNeeded: {value-code}).bigEndian) \{ sink.append(contentsOf: $0) \}')
+        case unsigned-64-little
+          emit-line-code(output, 'withUnsafeBytes(of: UInt64(truncatingIfNeeded: {value-code}).littleEndian) \{ sink.append(contentsOf: $0) \}')
+        case unsigned-64-big
+          emit-line-code(output, 'withUnsafeBytes(of: UInt64(truncatingIfNeeded: {value-code}).bigEndian) \{ sink.append(contentsOf: $0) \}')
+        case variable-integer
+          emit-line-code(output, 'do \{ var __value = UInt64({value-code}); while __value >= 0x80 \{ sink.append(UInt8((__value & 0x7F) | 0x80)); __value >>= 7 \}; sink.append(UInt8(__value & 0x7F)) \}')
+    case kotlin
+      sift kind
+        case unsigned-8
+          emit-line-code(output, 'sink.write((({value-code}) and 0xFFL).toInt())')
+        case unsigned-16-little
+          emit-line-code(output, 'run \{ val __v = ({value-code}); sink.write((__v and 0xFFL).toInt()); sink.write(((__v ushr 8) and 0xFFL).toInt()) \}')
+        case unsigned-16-big
+          emit-line-code(output, 'run \{ val __v = ({value-code}); sink.write(((__v ushr 8) and 0xFFL).toInt()); sink.write((__v and 0xFFL).toInt()) \}')
+        case unsigned-32-little
+          emit-line-code(output, 'run \{ val __v = ({value-code}); for (__shift in intArrayOf(0, 8, 16, 24)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case unsigned-32-big
+          emit-line-code(output, 'run \{ val __v = ({value-code}); for (__shift in intArrayOf(24, 16, 8, 0)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case unsigned-64-little
+          emit-line-code(output, 'run \{ val __v = ({value-code}); for (__shift in intArrayOf(0, 8, 16, 24, 32, 40, 48, 56)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case unsigned-64-big
+          emit-line-code(output, 'run \{ val __v = ({value-code}); for (__shift in intArrayOf(56, 48, 40, 32, 24, 16, 8, 0)) sink.write(((__v ushr __shift) and 0xFFL).toInt()) \}')
+        case variable-integer
+          emit-line-code(output, 'run \{ var __v = ({value-code}); while (__v >= 0x80L) \{ sink.write(((__v and 0x7FL) or 0x80L).toInt()); __v = __v ushr 7 \}; sink.write((__v and 0x7FL).toInt()) \}')
+
+  back output
+
+task emit-step-list
+  mark private
+  mark roam
+  take target, like lace-target
+  take mode, like lace-mode
+  take steps, like list, like lace-step
+  take output, like text-sink
+  like text-sink
+
+  walk steps
+    take step
+
+    sift step
+      case emit-literal
+        link content, name piece
+        firm quoted, quote-literal(target, piece)
+
+        sift mode
+          case text
+            sift target
+              case rust
+                emit-line-code(output, 'sink.push_str({quoted});')
+              case typescript
+                emit-line-code(output, '__lace.push({quoted});')
+              case swift
+                emit-line-code(output, 'sink.append({quoted})')
+              case kotlin
+                emit-line-code(output, 'sink.append({quoted})')
+          case bytes
+            sift target
+              case rust
+                emit-line-code(output, 'sink.extend_from_slice({quoted}.as_bytes());')
+              case typescript
+                emit-line-code(output, '__lace.writeUtf8({quoted});')
+              case swift
+                emit-line-code(output, 'sink.append(contentsOf: {quoted}.utf8)')
+              case kotlin
+                emit-line-code(output, 'sink.write({quoted}.toByteArray(Charsets.UTF_8))')
+      case emit-expression
+        link value, name emitted
+        firm value-code, emit-expression-code(target, mode, emitted)
+
+        sift mode
+          case text
+            sift target
+              case rust
+                emit-line-code(output, 'sink.push_str(&({value-code}));')
+              case typescript
+                emit-line-code(output, '__lace.push(String({value-code}));')
+              case swift
+                emit-line-code(output, 'sink.append({value-code})')
+              case kotlin
+                emit-line-code(output, 'sink.append({value-code})')
+          case bytes
+            sift target
+              case rust
+                emit-line-code(output, 'sink.extend_from_slice({value-code});')
+              case typescript
+                emit-line-code(output, '__lace.writeBytes({value-code});')
+              case swift
+                emit-line-code(output, 'sink.append({value-code})')
+              case kotlin
+                emit-line-code(output, 'sink.write({value-code})')
+      case emit-line
+        sift target
+          case rust
+            emit-line-code(output, 'sink.push(\'\\n\');')
+          case typescript
+            emit-line-code(output, '__lace.push(\'\\n\');')
+          case swift
+            emit-line-code(output, 'sink.append("\\n")')
+          case kotlin
+            emit-line-code(output, 'sink.append("\\n")')
+      case emit-soft
+        sift target
+          case rust
+            emit-line-code(output, 'sink.push(\' \');')
+          case typescript
+            emit-line-code(output, '__lace.push(\' \');')
+          case swift
+            emit-line-code(output, 'sink.append(" ")')
+          case kotlin
+            emit-line-code(output, 'sink.append(" ")')
+      case emit-indent
+        link body, name indent-body
+        emit-step-list(target, mode, indent-body, output)
+      case emit-group
+        link body, name group-body
+        emit-step-list(target, mode, group-body, output)
+      case emit-pad
+        link fill, name pad-fill
+        link width, name pad-width
+        link value, name pad-expression
+        firm value-code, emit-expression-code(target, mode, pad-expression)
+        firm fill-literal, quote-literal(target, pad-fill)
+
+        sift target
+          case rust
+            emit-line-code(output, '\{ let __text = ({value-code}).to_string(); for _ in __text.chars().count()..{pad-width} \{ sink.push_str({fill-literal}); \} sink.push_str(&__text); \}')
+          case typescript
+            emit-line-code(output, '__lace.push(String({value-code}).padStart({pad-width}, {fill-literal}));')
+          case swift
+            emit-line-code(output, 'do \{ let __text = String(describing: {value-code}); if __text.count < {pad-width} \{ sink.append(String(repeating: {fill-literal}, count: {pad-width} - __text.count)) \}; sink.append(__text) \}')
+          case kotlin
+            emit-line-code(output, 'sink.append(({value-code}).toString().padStart({pad-width}, {fill-literal}[0]))')
+      case emit-bytes
+        link octets, name raw-octets
+        firm literal-list, format-octet-literal(target, raw-octets)
+
+        sift target
+          case rust
+            sift mode
+              case bytes
+                emit-line-code(output, 'sink.extend_from_slice(&[{literal-list}]);')
+              case text
+                emit-line-code(output, 'for __octet in [{literal-list}] \{ sink.push(__octet as char); \}')
+          case typescript
+            sift mode
+              case bytes
+                emit-line-code(output, '__lace.writeBytes(new Uint8Array([{literal-list}]));')
+              case text
+                emit-line-code(output, '__lace.push(String.fromCharCode({literal-list}));')
+          case swift
+            sift mode
+              case bytes
+                emit-line-code(output, 'sink.append(contentsOf: [{literal-list}])')
+              case text
+                emit-line-code(output, 'for __octet: UInt8 in [{literal-list}] \{ sink.append(Character(UnicodeScalar(__octet))) \}')
+          case kotlin
+            sift mode
+              case bytes
+                emit-line-code(output, 'sink.write(byteArrayOf({literal-list}))')
+              case text
+                emit-line-code(output, 'for (__octet in byteArrayOf({literal-list})) \{ sink.append((__octet.toInt() and 0xFF).toChar()) \}')
+      case emit-bytes-expression
+        link value, name byte-expression
+        firm value-code, emit-expression-code(target, mode, byte-expression)
+
+        sift target
+          case rust
+            emit-line-code(output, 'sink.extend_from_slice({value-code});')
+          case typescript
+            emit-line-code(output, '__lace.writeBytes({value-code});')
+          case swift
+            emit-line-code(output, 'sink.append({value-code})')
+          case kotlin
+            emit-line-code(output, 'sink.write({value-code})')
+      case emit-utf8
+        link value, name utf8-expression
+        firm value-code, emit-expression-code(target, mode, utf8-expression)
+
+        sift target
+          case rust
+            emit-line-code(output, 'sink.extend_from_slice(({value-code}).as_bytes());')
+          case typescript
+            emit-line-code(output, '__lace.writeUtf8({value-code});')
+          case swift
+            emit-line-code(output, 'sink.append(contentsOf: ({value-code}).utf8)')
+          case kotlin
+            emit-line-code(output, 'sink.write(({value-code}).toByteArray(Charsets.UTF_8))')
+      case emit-integer
+        link kind, name integer-kind
+        link value, name integer-expression
+        firm value-code, emit-expression-code(target, mode, integer-expression)
+        emit-integer-step(target, integer-kind, value-code, output)
+      case emit-span
+        link kind, name span-kind
+        link body, name span-body
+
+        sift target
+          case rust
+            sift span-kind
+              case unsigned-32-little
+                emit-line-code(output, '{')
+                push-indent(output)
+                emit-line-code(output, 'let __span_start = sink.len();')
+                emit-line-code(output, 'sink.extend_from_slice(&[0u8; 4]);')
+                emit-step-list(target, mode, span-body, output)
+                emit-line-code(output, 'let __span_length = (sink.len() - __span_start - 4) as u32;')
+                emit-line-code(output, 'sink[__span_start..__span_start + 4].copy_from_slice(&__span_length.to_le_bytes());')
+                pop-indent(output)
+                emit-line-code(output, '}')
+              case unsigned-32-big
+                emit-line-code(output, '{')
+                push-indent(output)
+                emit-line-code(output, 'let __span_start = sink.len();')
+                emit-line-code(output, 'sink.extend_from_slice(&[0u8; 4]);')
+                emit-step-list(target, mode, span-body, output)
+                emit-line-code(output, 'let __span_length = (sink.len() - __span_start - 4) as u32;')
+                emit-line-code(output, 'sink[__span_start..__span_start + 4].copy_from_slice(&__span_length.to_be_bytes());')
+                pop-indent(output)
+                emit-line-code(output, '}')
+              case variable-integer
+                emit-line-code(output, '{')
+                push-indent(output)
+                emit-line-code(output, 'let __outer_sink = sink;')
+                emit-line-code(output, 'let mut __span_sink: Vec<u8> = Vec::new();')
+                emit-line-code(output, '{')
+                push-indent(output)
+                emit-line-code(output, 'let sink = &mut __span_sink;')
+                emit-step-list(target, mode, span-body, output)
+                pop-indent(output)
+                emit-line-code(output, '}')
+                emit-line-code(output, 'let mut __span_length = __span_sink.len() as u64;')
+                emit-line-code(output, 'while __span_length >= 0x80 \{ __outer_sink.push(((__span_length & 0x7F) as u8) | 0x80); __span_length >>= 7; \}')
+                emit-line-code(output, '__outer_sink.push((__span_length & 0x7F) as u8);')
+                emit-line-code(output, '__outer_sink.extend_from_slice(&__span_sink);')
+                pop-indent(output)
+                emit-line-code(output, '\}')
+          case typescript
+            emit-line-code(output, '__lace.beginSpan();')
+            emit-step-list(target, mode, span-body, output)
+            sift span-kind
+              case unsigned-32-little
+                emit-line-code(output, '__lace.endSpanU32Le();')
+              case unsigned-32-big
+                emit-line-code(output, '__lace.endSpanU32Be();')
+              case variable-integer
+                emit-line-code(output, '__lace.endSpanVarint();')
+          case swift
+            emit-line-code(output, 'do \{')
+            push-indent(output)
+            emit-line-code(output, 'var __spanSink = Data()')
+            emit-step-list(target, mode, span-body, output)
+            sift span-kind
+              case unsigned-32-little
+                emit-line-code(output, 'withUnsafeBytes(of: UInt32(__spanSink.count).littleEndian) \{ sink.append(contentsOf: $0) \}')
+              case unsigned-32-big
+                emit-line-code(output, 'withUnsafeBytes(of: UInt32(__spanSink.count).bigEndian) \{ sink.append(contentsOf: $0) \}')
+              case variable-integer
+                emit-line-code(output, 'var __spanLength = UInt64(__spanSink.count); while __spanLength >= 0x80 \{ sink.append(UInt8((__spanLength & 0x7F) | 0x80)); __spanLength >>= 7 \}; sink.append(UInt8(__spanLength & 0x7F))')
+            emit-line-code(output, 'sink.append(__spanSink)')
+            pop-indent(output)
+            emit-line-code(output, '\}')
+          case kotlin
+            emit-line-code(output, 'run \{')
+            push-indent(output)
+            emit-line-code(output, 'val __spanSink = ByteArrayOutputStream()')
+            emit-step-list(target, mode, span-body, output)
+            emit-line-code(output, 'val __spanBytes = __spanSink.toByteArray()')
+            sift span-kind
+              case unsigned-32-little
+                emit-line-code(output, 'for (__shift in intArrayOf(0, 8, 16, 24)) sink.write(((__spanBytes.size ushr __shift) and 0xFF))')
+              case unsigned-32-big
+                emit-line-code(output, 'for (__shift in intArrayOf(24, 16, 8, 0)) sink.write(((__spanBytes.size ushr __shift) and 0xFF))')
+              case variable-integer
+                emit-line-code(output, 'var __spanLength = __spanBytes.size; while (__spanLength >= 0x80) \{ sink.write((__spanLength and 0x7F) or 0x80); __spanLength = __spanLength ushr 7 \}; sink.write(__spanLength and 0x7F)')
+            emit-line-code(output, 'sink.write(__spanBytes)')
+            pop-indent(output)
+            emit-line-code(output, '\}')
+      case emit-call
+        link target, name callee-name
+        link arguments, name argument-nodes
+        flex call-arguments, make list
+        call-arguments.push(sink-argument-name(target))
+
+        walk argument-nodes
+          take argument-node
+          call-arguments.push(emit-expression-code(target, mode, argument-node))
+
+        firm emitted-callee, format-identifier(target, callee-name)
+        firm joined, call-arguments.join(', ')
+
+        sift target
+          case rust
+            emit-line-code(output, '{emitted-callee}({joined});')
+          case typescript
+            emit-line-code(output, '{emitted-callee}({joined});')
+          case swift
+            emit-line-code(output, '{emitted-callee}({joined})')
+          case kotlin
+            emit-line-code(output, '{emitted-callee}({joined})')
+      case walk-step
+        link collection, name walk-collection
+        link item-name, name walk-item
+        link separator, name walk-separator
+        link body, name walk-body
+        firm collection-code, emit-expression-code(target, mode, walk-collection)
+        firm item-code, format-identifier(target, walk-item)
+
+        sift target
+          case rust
+            emit-line-code(output, 'for (__index, {item-code}) in ({collection-code}).iter().enumerate() {')
+          case typescript
+            emit-line-code(output, 'for (let __index = 0; __index < ({collection-code}).length; __index++) {')
+          case swift
+            emit-line-code(output, 'for (__index, {item-code}) in ({collection-code}).enumerated() {')
+          case kotlin
+            emit-line-code(output, 'for ((__index, {item-code}) in ({collection-code}).withIndex()) {')
+
+        push-indent(output)
+
+        sift target
+          case typescript
+            emit-line-code(output, 'const {item-code} = ({collection-code})[__index];')
+          miss
+            save output, output
+
+        sift walk-separator
+          case some
+            link value, name separator-text
+            firm quoted-separator, quote-literal(target, separator-text)
+
+            sift target
+              case rust
+                emit-line-code(output, 'if __index > 0 \{ sink.push_str({quoted-separator}); \}')
+              case typescript
+                emit-line-code(output, 'if (__index > 0) \{ __lace.push({quoted-separator}); \}')
+              case swift
+                emit-line-code(output, 'if __index > 0 \{ sink.append({quoted-separator}) \}')
+              case kotlin
+                emit-line-code(output, 'if (__index > 0) \{ sink.append({quoted-separator}) \}')
+          case none
+            save output, output
+
+        emit-step-list(target, mode, walk-body, output)
+        pop-indent(output)
+        emit-line-code(output, '}')
+      case fork-step
+        link condition, name fork-condition
+        link hold-body, name hold-steps
+        link miss-body, name miss-steps
+        firm condition-code, emit-expression-code(target, mode, fork-condition)
+
+        sift target
+          case rust
+            emit-line-code(output, 'if {condition-code} {')
+          case swift
+            emit-line-code(output, 'if {condition-code} {')
+          miss
+            emit-line-code(output, 'if ({condition-code}) {')
+
+        push-indent(output)
+        emit-step-list(target, mode, hold-steps, output)
+        pop-indent(output)
+
+        fork test, is-above(miss-steps.length, 0)
+          hold
+            emit-line-code(output, '} else {')
+            push-indent(output)
+            emit-step-list(target, mode, miss-steps, output)
+            pop-indent(output)
+            emit-line-code(output, '}')
+          miss
+            emit-line-code(output, '}')
+      case sift-step
+        link subject, name sift-subject
+        link arms, name sift-arms
+        link fallback, name sift-fallback
+        firm subject-code, emit-expression-code(target, mode, sift-subject)
+
+        sift target
+          case rust
+            emit-line-code(output, 'match {subject-code} {')
+            push-indent(output)
+
+            walk sift-arms
+              take arm
+              firm arm-pattern
+                fork test, is-unequal(arm.binding, '')
+                  hold '{to-pascal-case(arm.tag)}({format-identifier(target, arm.binding)})'
+                  miss to-pascal-case(arm.tag)
+              emit-line-code(output, '{arm-pattern} => {')
+              push-indent(output)
+              emit-step-list(target, mode, arm.body, output)
+              pop-indent(output)
+              emit-line-code(output, '}')
+
+            fork test, is-above(sift-fallback.length, 0)
+              hold
+                emit-line-code(output, '_ => {')
+                push-indent(output)
+                emit-step-list(target, mode, sift-fallback, output)
+                pop-indent(output)
+                emit-line-code(output, '}')
+
+            pop-indent(output)
+            emit-line-code(output, '}')
+          case typescript
+            emit-line-code(output, 'switch (({subject-code}).tag) {')
+            push-indent(output)
+
+            walk sift-arms
+              take arm
+              emit-line-code(output, 'case \'{escape-single-quoted(arm.tag)}\': {')
+              push-indent(output)
+              fork test, is-unequal(arm.binding, '')
+                hold emit-line-code(output, 'const {format-identifier(target, arm.binding)} = ({subject-code}).value;')
+              emit-step-list(target, mode, arm.body, output)
+              emit-line-code(output, 'break;')
+              pop-indent(output)
+              emit-line-code(output, '}')
+
+            fork test, is-above(sift-fallback.length, 0)
+              hold
+                emit-line-code(output, 'default: {')
+                push-indent(output)
+                emit-step-list(target, mode, sift-fallback, output)
+                emit-line-code(output, 'break;')
+                pop-indent(output)
+                emit-line-code(output, '}')
+
+            pop-indent(output)
+            emit-line-code(output, '}')
+          case swift
+            emit-line-code(output, 'switch {subject-code} {')
+            push-indent(output)
+
+            walk sift-arms
+              take arm
+              firm arm-pattern
+                fork test, is-unequal(arm.binding, '')
+                  hold '.{to-camel-case(arm.tag)}(let {format-identifier(target, arm.binding)})'
+                  miss '.{to-camel-case(arm.tag)}'
+              emit-line-code(output, 'case {arm-pattern}:')
+              push-indent(output)
+              emit-step-list(target, mode, arm.body, output)
+              pop-indent(output)
+
+            fork test, is-above(sift-fallback.length, 0)
+              hold
+                emit-line-code(output, 'default:')
+                push-indent(output)
+                emit-step-list(target, mode, sift-fallback, output)
+                pop-indent(output)
+
+            pop-indent(output)
+            emit-line-code(output, '}')
+          case kotlin
+            emit-line-code(output, 'when ({subject-code}) {')
+            push-indent(output)
+
+            walk sift-arms
+              take arm
+              emit-line-code(output, 'is {to-pascal-case(arm.tag)} -> {')
+              push-indent(output)
+              fork test, is-unequal(arm.binding, '')
+                hold emit-line-code(output, 'val {format-identifier(target, arm.binding)} = ({subject-code}).value')
+              emit-step-list(target, mode, arm.body, output)
+              pop-indent(output)
+              emit-line-code(output, '}')
+
+            fork test, is-above(sift-fallback.length, 0)
+              hold
+                emit-line-code(output, 'else -> {')
+                push-indent(output)
+                emit-step-list(target, mode, sift-fallback, output)
+                pop-indent(output)
+                emit-line-code(output, '}')
+
+            pop-indent(output)
+            emit-line-code(output, '}')
+      case meet-step
+        link condition, name meet-condition
+        link body, name meet-body
+        firm condition-code, emit-expression-code(target, mode, meet-condition)
+
+        sift target
+          case rust
+            emit-line-code(output, 'while {condition-code} {')
+          case swift
+            emit-line-code(output, 'while {condition-code} {')
+          miss
+            emit-line-code(output, 'while ({condition-code}) {')
+
+        push-indent(output)
+        emit-step-list(target, mode, meet-body, output)
+        pop-indent(output)
+        emit-line-code(output, '}')
+      case bind-local
+        link name, name local-name
+        link mutable, name is-mutable
+        link value, name local-expression
+        firm identifier, format-identifier(target, local-name)
+        firm value-code, emit-expression-code(target, mode, local-expression)
+
+        sift target
+          case rust
+            fork test, is-mutable
+              hold emit-line-code(output, 'let mut {identifier} = {value-code};')
+              miss emit-line-code(output, 'let {identifier} = {value-code};')
+          case typescript
+            fork test, is-mutable
+              hold emit-line-code(output, 'let {identifier} = {value-code};')
+              miss emit-line-code(output, 'const {identifier} = {value-code};')
+          case swift
+            fork test, is-mutable
+              hold emit-line-code(output, 'var {identifier} = {value-code}')
+              miss emit-line-code(output, 'let {identifier} = {value-code}')
+          case kotlin
+            fork test, is-mutable
+              hold emit-line-code(output, 'var {identifier} = {value-code}')
+              miss emit-line-code(output, 'val {identifier} = {value-code}')
+      case save-local
+        link name, name local-name
+        link value, name local-expression
+        firm identifier, format-identifier(target, local-name)
+        firm value-code, emit-expression-code(target, mode, local-expression)
+
+        sift target
+          case rust
+            emit-line-code(output, '{identifier} = {value-code};')
+          case typescript
+            emit-line-code(output, '{identifier} = {value-code};')
+          miss
+            emit-line-code(output, '{identifier} = {value-code}')
+      case call-void
+        link callee, name function-name
+        link arguments, name argument-nodes
+        flex rendered-arguments, make list
+
+        walk argument-nodes
+          take argument-node
+          rendered-arguments.push(emit-expression-code(target, mode, argument-node))
+
+        fork test, and(is-equal(function-name, 'push'), is-minimum(rendered-arguments.length, 2))
+          hold
+            firm list-code, rendered-arguments.get(0)
+            firm item-code, rendered-arguments.get(1)
+
+            sift target
+              case rust
+                emit-line-code(output, '{list-code}.push({item-code});')
+              case typescript
+                emit-line-code(output, '{list-code}.push({item-code});')
+              case swift
+                emit-line-code(output, '{list-code}.append({item-code})')
+              case kotlin
+                emit-line-code(output, '{list-code}.add({item-code})')
+          miss
+            firm call-name, format-identifier(target, function-name)
+            firm joined-arguments, rendered-arguments.join(', ')
+
+            sift target
+              case rust
+                emit-line-code(output, '{call-name}({joined-arguments});')
+              case typescript
+                emit-line-code(output, '{call-name}({joined-arguments});')
+              miss
+                emit-line-code(output, '{call-name}({joined-arguments})')
+      case capture-offset
+        link name, name offset-name
+        link push-into, name target-list
+        firm offset-code, emit-expression-code(target, mode, make lace-expression.sink-offset)
+
+        fork test, is-unequal(offset-name, '')
+          hold
+            firm identifier, format-identifier(target, offset-name)
+
+            sift target
+              case rust
+                emit-line-code(output, 'let {identifier} = {offset-code};')
+              case typescript
+                emit-line-code(output, 'const {identifier} = {offset-code};')
+              case swift
+                emit-line-code(output, 'let {identifier} = {offset-code}')
+              case kotlin
+                emit-line-code(output, 'val {identifier} = {offset-code}')
+
+        sift target-list
+          case some
+            link value, name list-name
+            firm list-identifier, format-identifier(target, list-name)
+
+            sift target
+              case rust
+                emit-line-code(output, '{list-identifier}.push({offset-code});')
+              case typescript
+                emit-line-code(output, '{list-identifier}.push({offset-code});')
+              case swift
+                emit-line-code(output, '{list-identifier}.append({offset-code})')
+              case kotlin
+                emit-line-code(output, '{list-identifier}.add({offset-code})')
+          case none
+            save output, output
+      case emit-template
+        save output, output
+
+  back output
+
+task format-parameter-list
+  mark private
+  mark roam
+  take target, like lace-target
+  take parameters, like list, like lace-parameter
+  like text
+
+  flex rendered, make list
+
+  walk parameters
+    take parameter
+    firm name-code, format-identifier(target, parameter.name)
+    firm type-code, format-value-type(target, parameter.value-type)
+
+    sift target
+      case swift
+        rendered.push('_ {name-code}: {type-code}')
+      miss
+        rendered.push('{name-code}: {type-code}')
+
+  back rendered.join(', ')
+
+task format-forwarding-arguments, mark private
+  take target, like lace-target
+  take parameters, like list, like lace-parameter
+  like text
+
+  flex rendered, make list
+
+  walk parameters
+    take parameter
+    rendered.push(format-identifier(target, parameter.name))
+
+  back rendered.join(', ')
+
+# Emit idiomatic zero-copy streaming code plus a materializing
+# wrapper for `declaration` on `target`.
+task emit-lace, mark roam
+  take declaration, like lace-declaration
+  take target, like lace-target
+  like text
+
+  firm lowered, lower-lace-declaration(declaration)
+  firm clean, lowered.declaration
+  firm function-name, format-identifier(target, clean.name)
+  firm parameters-code, format-parameter-list(target, clean.parameters)
+  firm forward-arguments, format-forwarding-arguments(target, clean.parameters)
+  firm comma-parameters
+    fork test, is-equal(parameters-code, '')
+      hold ''
+      miss ', {parameters-code}'
+  firm comma-forward
+    fork test, is-equal(forward-arguments, '')
+      hold ''
+      miss ', {forward-arguments}'
+
+  firm output, make-text-sink()
+
+  sift target
+    case rust
+      sift clean.mode
+        case text
+          write-text(output, 'pub fn {function-name}(sink: &mut String{comma-parameters}) {')
+        case bytes
+          write-text(output, 'pub fn {function-name}(sink: &mut Vec<u8>{comma-parameters}) {')
+
+      push-indent(output)
+      emit-step-list(target, clean.mode, clean.body, output)
+      pop-indent(output)
+      emit-line-code(output, '}')
+      write-line(output)
+
+      sift clean.mode
+        case text
+          emit-line-code(output, 'pub fn {function-name}_to_string({parameters-code}) -> String {')
+          push-indent(output)
+          emit-line-code(output, 'let mut sink = String::new();')
+          emit-line-code(output, '{function-name}(&mut sink{comma-forward});')
+          emit-line-code(output, 'sink')
+          pop-indent(output)
+          emit-line-code(output, '}')
+        case bytes
+          emit-line-code(output, 'pub fn {function-name}_to_bytes({parameters-code}) -> Vec<u8> {')
+          push-indent(output)
+          emit-line-code(output, 'let mut sink = Vec::new();')
+          emit-line-code(output, '{function-name}(&mut sink{comma-forward});')
+          emit-line-code(output, 'sink')
+          pop-indent(output)
+          emit-line-code(output, '}')
+    case typescript
+      sift clean.mode
+        case text
+          write-text(output, 'export function {function-name}(__lace: string[]{comma-parameters}): void {')
+        case bytes
+          write-text(output, 'export function {function-name}(__lace: ByteSink{comma-parameters}): void {')
+
+      push-indent(output)
+      emit-step-list(target, clean.mode, clean.body, output)
+      pop-indent(output)
+      emit-line-code(output, '}')
+      write-line(output)
+
+      sift clean.mode
+        case text
+          emit-line-code(output, 'export function {function-name}Text({parameters-code}): string {')
+          push-indent(output)
+          emit-line-code(output, 'const __lace: string[] = [];')
+          emit-line-code(output, '{function-name}(__lace{comma-forward});')
+          emit-line-code(output, 'return __lace.join(\'\');')
+          pop-indent(output)
+          emit-line-code(output, '}')
+        case bytes
+          emit-line-code(output, 'export function {function-name}Bytes({parameters-code}): Uint8Array {')
+          push-indent(output)
+          emit-line-code(output, 'const __lace = new ByteSink();')
+          emit-line-code(output, '{function-name}(__lace{comma-forward});')
+          emit-line-code(output, 'return __lace.finish();')
+          pop-indent(output)
+          emit-line-code(output, '}')
+    case swift
+      sift clean.mode
+        case text
+          write-text(output, 'public func {function-name}(_ sink: inout String{comma-parameters}) {')
+        case bytes
+          write-text(output, 'public func {function-name}(_ sink: inout Data{comma-parameters}) {')
+
+      push-indent(output)
+      emit-step-list(target, clean.mode, clean.body, output)
+      pop-indent(output)
+      emit-line-code(output, '}')
+      write-line(output)
+
+      sift clean.mode
+        case text
+          emit-line-code(output, 'public func {function-name}Text({parameters-code}) -> String {')
+          push-indent(output)
+          emit-line-code(output, 'var sink = ""')
+          emit-line-code(output, '{function-name}(&sink{comma-forward})')
+          emit-line-code(output, 'return sink')
+          pop-indent(output)
+          emit-line-code(output, '}')
+        case bytes
+          emit-line-code(output, 'public func {function-name}Bytes({parameters-code}) -> Data {')
+          push-indent(output)
+          emit-line-code(output, 'var sink = Data()')
+          emit-line-code(output, '{function-name}(&sink{comma-forward})')
+          emit-line-code(output, 'return sink')
+          pop-indent(output)
+          emit-line-code(output, '}')
+    case kotlin
+      sift clean.mode
+        case text
+          write-text(output, 'fun {function-name}(sink: StringBuilder{comma-parameters}) {')
+        case bytes
+          write-text(output, 'fun {function-name}(sink: ByteArrayOutputStream{comma-parameters}) {')
+
+      push-indent(output)
+      emit-step-list(target, clean.mode, clean.body, output)
+      pop-indent(output)
+      emit-line-code(output, '}')
+      write-line(output)
+
+      sift clean.mode
+        case text
+          emit-line-code(output, 'fun {function-name}Text({parameters-code}): String {')
+          push-indent(output)
+          emit-line-code(output, 'val sink = StringBuilder()')
+          emit-line-code(output, '{function-name}(sink{comma-forward})')
+          emit-line-code(output, 'return sink.toString()')
+          pop-indent(output)
+          emit-line-code(output, '}')
+        case bytes
+          emit-line-code(output, 'fun {function-name}Bytes({parameters-code}): ByteArray {')
+          push-indent(output)
+          emit-line-code(output, 'val sink = ByteArrayOutputStream()')
+          emit-line-code(output, '{function-name}(sink{comma-forward})')
+          emit-line-code(output, 'return sink.toByteArray()')
+          pop-indent(output)
+          emit-line-code(output, '}')
+
+  back finish-text(output)
+
+# Convenience wrappers per backend target.
+task emit-lace-rust, mark roam
+  take declaration, like lace-declaration
+  like text
+
+  back emit-lace(declaration, make lace-target.rust)
+
+task emit-lace-typescript, mark roam
+  take declaration, like lace-declaration
+  like text
+
+  back emit-lace(declaration, make lace-target.typescript)
+
+task emit-lace-swift, mark roam
+  take declaration, like lace-declaration
+  like text
+
+  back emit-lace(declaration, make lace-target.swift)
+
+task emit-lace-kotlin, mark roam
+  take declaration, like lace-declaration
+  like text
+
+  back emit-lace(declaration, make lace-target.kotlin)
