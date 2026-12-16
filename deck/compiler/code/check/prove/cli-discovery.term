@@ -1,0 +1,728 @@
+# Full `term prove` CLI discovery, search, audit, explain, and
+# `--strict` gate engine (`check/prove/cli-discovery.term`).
+#
+# Implements every user-facing `term prove` sub-report from
+# `rule-math-proofs.md` Need 16:
+#
+# - `--search <query>` (by name, expression, type, domain, rewrite
+#   target, AND modulo alpha-renaming!)
+# - `--dependencies <rule>` (full transitive dependency closure)
+# - `--unused` (unreferenced private/helper lemmas)
+# - `--open` (every `mark open` rule + every downstream tainted rule)
+# - `--axioms` (transitive `mark base` axiom ledger per rule)
+# - `--stats` (proved/cached/open/refuted/axiom/oracle counts,
+#   proof sizes, verification timings, cache hit rate)
+# - `--explain <rule>` (goal trace, solver engine, cert size, axioms)
+# - `--audit` (delegates directly to independent second kernel verifier)
+# - `--strict` (fails closed on ANY `mark open`, uncertified oracle,
+#   or `inconsistent-premises` vacuous rule!)
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find trim
+  find rune-count
+  find rune-at
+  find rune-code-at
+
+load ../cert-tcb
+  find verification-verdict
+  find verification-verdict-name
+
+load ../kernel/independent-verifier
+  find portable-certificate-bundle
+  find independent-audit-report
+  find independently-verify-proof-artifact
+
+# ---- 1. Catalog entries & index ----
+
+form theorem-catalog-entry
+  link name, like text
+  link domain, like text
+  link signature-text, like text
+  link rewrite-target, like text
+  link verdict, like verification-verdict
+  link is-exported, like boolean
+  link is-mark-open, like boolean
+  link is-mark-base, like boolean
+  link cached, like boolean
+  link solver-engine, like text
+  link certificate-bytes, like number
+  link verify-milliseconds, like number
+  link oracle-count, like number
+  link direct-dependencies, like list, like text
+  link direct-axioms, like list, like text
+  link goal-trace, like list, like text
+
+form theorem-catalog, mark shared
+  link entries
+    like hash
+      like text
+      like theorem-catalog-entry
+  link order, like list, like text
+
+task make-theorem-catalog
+  like theorem-catalog
+
+  back
+    make theorem-catalog
+      bind entries, make hash
+      bind order, make list
+
+task add-theorem-entry
+  take catalog, like theorem-catalog
+  take entry, like theorem-catalog-entry
+
+  fork test, not(catalog.entries.has(entry.name))
+    hold
+      catalog.order.push(entry.name)
+
+  catalog.entries.set(entry.name, entry)
+
+# ---- 2. Alpha-renaming canonicalizer (`a + b = b + a` == `x + y = y + x`) ----
+
+task is-ident-rune, mark private
+  take ch, like text
+  like boolean
+
+  fork test, is-equal(ch, '_')
+    hold back true
+  fork test, is-equal(ch, '-')
+    hold back true
+
+  firm code, rune-code-at(ch, 0)
+  firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+  firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+  firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+  firm is-alpha, or(is-lower, is-upper)
+
+  back or(is-alpha, is-digit)
+
+task is-reserved-math-word, mark private
+  take word, like text
+  like boolean
+
+  sift word
+    case 'and'
+      back true
+    case 'or'
+      back true
+    case 'not'
+      back true
+    case 'in'
+      back true
+    case 'sum'
+      back true
+    case 'product'
+      back true
+    case 'true'
+      back true
+    case 'false'
+      back true
+    case 'integer'
+      back true
+    case 'natural'
+      back true
+    case 'real'
+      back true
+    case 'list'
+      back true
+    case 'append'
+      back true
+    case 'reverse'
+      back true
+    case 'combine'
+      back true
+    case 'inverse'
+      back true
+    case 'identity'
+      back true
+    miss back false
+
+task is-numeric-word, mark private
+  take word, like text
+  like boolean
+
+  firm len, rune-count(word)
+
+  fork test, is-equal(len, 0)
+    hold back false
+
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, len)
+    hook hold
+      firm code, rune-code-at(word, idx)
+      firm is-d, and(is-minimum(code, 48), is-maximum(code, 57))
+
+      fork test, not(is-d)
+        hold back false
+
+      save idx, add(idx, 1)
+
+  back true
+
+# Canonicalize free/bound variable names in order of first
+# appearance (`a + b = b + a` -> `$0+$1=$1+$0`, `x + y = y + x`
+# -> `$0+$1=$1+$0`).
+task alpha-normalize-signature
+  take source, like text
+  like text
+
+  firm total, rune-count(source)
+
+  flex var-map, make hash
+  flex next-id, 0
+  flex out, ''
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      firm ch, rune-at(source, idx)
+
+      fork test, or(is-equal(ch, ' '), is-equal(ch, '\t'))
+        hold
+          save idx, add(idx, 1)
+          turn next
+
+      fork test, is-ident-rune(ch)
+        hold
+          flex word, ch
+          save idx, add(idx, 1)
+
+          walk test
+            hook test, is-below(idx, total)
+            hook hold
+              firm next-ch, rune-at(source, idx)
+
+              fork test, is-ident-rune(next-ch)
+                hold
+                  save word, '{word}{next-ch}'
+                  save idx, add(idx, 1)
+                miss halt
+
+          firm keep-literal
+            or
+              is-reserved-math-word(word)
+              is-numeric-word(word)
+
+          fork test, keep-literal
+            hold
+              save out, '{out}{word}'
+            miss
+              fork test, not(var-map.has(word))
+                hold
+                  var-map.set(word, '${next-id}')
+
+                  save next-id, add(next-id, 1)
+
+              save out, '{out}{var-map.get(word)}'
+        miss
+          save out, '{out}{ch}'
+          save idx, add(idx, 1)
+
+  back out
+
+# ---- 3. `--search` theorem discovery ----
+
+form theorem-search-query
+  link query-text, like text
+  link domain-filter, like text
+  link rewrite-target-filter, like text
+
+form theorem-search-hit
+  link theorem-name, like text
+  link domain, like text
+  link signature-text, like text
+  link match-kind, like text
+
+task search-theorem-index
+  take catalog, like theorem-catalog
+  take query, like theorem-search-query
+  like list, like theorem-search-hit
+
+  flex hits, like list, like theorem-search-hit
+    make list
+  firm trimmed-q, trim(query.query-text)
+  firm alpha-q, alpha-normalize-signature(trimmed-q)
+  firm has-domain, is-above(query.domain-filter.length, 0)
+  firm has-rewrite, is-above(query.rewrite-target-filter.length, 0)
+
+  walk catalog.order
+    take thm-name
+    firm entry, catalog.entries.get(thm-name)
+    fork test, has-domain
+      hold
+        fork test, is-unequal(entry.domain, query.domain-filter)
+          hold turn next
+
+    fork test, has-rewrite
+      hold
+        fork test, not(contains(entry.rewrite-target, query.rewrite-target-filter))
+          hold turn next
+
+    flex matched-kind, ''
+
+    fork test, is-equal(trimmed-q, '')
+      hold
+        save matched-kind, 'filter'
+
+    fork test
+      and
+        is-equal(matched-kind, '')
+        contains(entry.name, trimmed-q)
+      hold
+        save matched-kind, 'name'
+
+    fork test, is-equal(matched-kind, '')
+      hold
+        firm alpha-sig, alpha-normalize-signature(entry.signature-text)
+
+        fork test, is-equal(alpha-sig, alpha-q)
+          hold
+            save matched-kind, 'alpha-exact'
+
+        fork test
+          and
+            is-equal(matched-kind, '')
+            contains(alpha-sig, alpha-q)
+          hold
+            save matched-kind, 'alpha-substring'
+
+        fork test
+          and
+            is-equal(matched-kind, '')
+            contains(entry.signature-text, trimmed-q)
+          hold
+            save matched-kind, 'expression'
+
+    fork test, is-unequal(matched-kind, '')
+      hold
+        hits.push
+          make theorem-search-hit
+            bind theorem-name, entry.name
+            bind domain, entry.domain
+            bind signature-text, entry.signature-text
+            bind match-kind, matched-kind
+
+  back hits
+
+# ---- 4. Transitive `--dependencies`, `--open`, `--axioms`, and `--unused` ----
+
+task collect-transitive-deps, mark roam
+  take catalog, like theorem-catalog
+  take current-name, like text
+  take seen
+    like hash
+      like text
+      like boolean
+  take out, like list, like text
+  like list, like text
+
+  fork test, not(catalog.entries.has(current-name))
+    hold back out
+
+  firm entry, catalog.entries.get(current-name)
+
+  walk entry.direct-dependencies
+    take dep-name
+
+    fork test, not(seen.has(dep-name))
+      hold
+        seen.set(dep-name, true)
+        out.push(dep-name)
+
+        save out
+          collect-transitive-deps
+            bind catalog, catalog
+            bind current-name, dep-name
+            bind seen, seen
+            bind out, out
+
+  back out
+
+task theorem-dependencies
+  take catalog, like theorem-catalog
+  take theorem-name, like text
+  like list, like text
+
+  flex seen, make hash
+
+  seen.set(theorem-name, true)
+
+  flex out, like list, like text
+    make list
+
+  back
+    collect-transitive-deps
+      bind catalog, catalog
+      bind current-name, theorem-name
+      bind seen, seen
+      bind out, out
+
+form open-taint-record
+  link theorem-name, like text
+  link is-root-open, like boolean
+  link tainting-open-rules, like list, like text
+
+task list-open-taint
+  take catalog, like theorem-catalog
+  like list, like open-taint-record
+
+  flex results, like list, like open-taint-record
+    make list
+
+  walk catalog.order
+    take thm-name
+    firm entry, catalog.entries.get(thm-name)
+    flex open-sources, like list, like text
+      make list
+
+    fork test, entry.is-mark-open
+      hold
+        open-sources.push(entry.name)
+
+    firm trans-deps, theorem-dependencies(catalog, thm-name)
+
+    walk trans-deps
+      take dep-name
+
+      fork test, catalog.entries.has(dep-name)
+        hold
+          firm dep-entry, catalog.entries.get(dep-name)
+
+          fork test, dep-entry.is-mark-open
+            hold
+              open-sources.push(dep-entry.name)
+
+    fork test, is-above(open-sources.length, 0)
+      hold
+        results.push
+          make open-taint-record
+            bind theorem-name, thm-name
+            bind is-root-open, entry.is-mark-open
+            bind tainting-open-rules, open-sources
+
+  back results
+
+form axiom-ledger-item
+  link theorem-name, like text
+  link transitive-axioms, like list, like text
+
+task build-axiom-ledger-report
+  take catalog, like theorem-catalog
+  like list, like axiom-ledger-item
+
+  flex report, like list, like axiom-ledger-item
+    make list
+
+  walk catalog.order
+    take thm-name
+    firm entry, catalog.entries.get(thm-name)
+    flex ax-seen, make hash
+    flex ax-list, like list, like text
+      make list
+
+    fork test, entry.is-mark-base
+      hold
+        ax-seen.set(entry.name, true)
+        ax-list.push(entry.name)
+
+    walk entry.direct-axioms
+      take ax
+
+      fork test, not(ax-seen.has(ax))
+        hold
+          ax-seen.set(ax, true)
+          ax-list.push(ax)
+
+    firm trans-deps, theorem-dependencies(catalog, thm-name)
+
+    walk trans-deps
+      take dep-name
+
+      fork test, catalog.entries.has(dep-name)
+        hold
+          firm dep-entry, catalog.entries.get(dep-name)
+
+          fork test, dep-entry.is-mark-base
+            hold
+              fork test, not(ax-seen.has(dep-entry.name))
+                hold
+                  ax-seen.set(dep-entry.name, true)
+                  ax-list.push(dep-entry.name)
+
+          walk dep-entry.direct-axioms
+            take dep-ax
+
+            fork test, not(ax-seen.has(dep-ax))
+              hold
+                ax-seen.set(dep-ax, true)
+                ax-list.push(dep-ax)
+
+    report.push
+      make axiom-ledger-item
+        bind theorem-name, thm-name
+        bind transitive-axioms, ax-list
+
+  back report
+
+task find-unused-lemmas
+  take catalog, like theorem-catalog
+  like list, like text
+
+  flex referenced, make hash
+
+  walk catalog.order
+    take thm-name
+    firm entry, catalog.entries.get(thm-name)
+
+    walk entry.direct-dependencies
+      take dep-name
+      referenced.set(dep-name, true)
+
+  flex unused, like list, like text
+    make list
+
+  walk catalog.order
+    take thm-name
+    firm entry, catalog.entries.get(thm-name)
+    firm is-private-helper, not(entry.is-exported)
+    firm not-used, not(referenced.has(thm-name))
+
+    fork test, and(is-private-helper, not-used)
+      hold
+        unused.push(thm-name)
+
+  back unused
+
+# ---- 5. `--stats`, `--explain`, `--audit`, and `--strict` gate ----
+
+form prove-stats-report
+  link total-rules, like number
+  link cached-count, like number
+  link proved-count, like number
+  link open-count, like number
+  link refuted-count, like number
+  link axiom-count, like number
+  link oracle-count, like number
+  link total-certificate-bytes, like number
+  link total-verify-milliseconds, like number
+  link cache-hit-percent, like number
+
+task build-prove-stats
+  take catalog, like theorem-catalog
+  like prove-stats-report
+
+  flex cached-n, 0
+  flex proved-n, 0
+  flex open-n, 0
+  flex refuted-n, 0
+  flex axiom-n, 0
+  flex oracle-n, 0
+  flex total-bytes, 0
+  flex total-ms, 0
+
+  walk catalog.order
+    take thm-name
+    firm entry, catalog.entries.get(thm-name)
+    fork test, entry.cached
+      hold
+        save cached-n, add(cached-n, 1)
+
+    sift entry.verdict
+      case verified
+        save proved-n, add(proved-n, 1)
+      case open
+        save open-n, add(open-n, 1)
+      case refuted
+        save refuted-n, add(refuted-n, 1)
+      case axiomatic
+        save axiom-n, add(axiom-n, 1)
+      miss void
+
+    save oracle-n, add(oracle-n, entry.oracle-count)
+    save total-bytes, add(total-bytes, entry.certificate-bytes)
+    save total-ms, add(total-ms, entry.verify-milliseconds)
+
+  firm total, catalog.order.length
+  flex hit-pct, 0
+
+  fork test, is-above(total, 0)
+    hold
+      save hit-pct, divide(multiply(cached-n, 100), total)
+
+  back
+    make prove-stats-report
+      bind total-rules, total
+      bind cached-count, cached-n
+      bind proved-count, proved-n
+      bind open-count, open-n
+      bind refuted-count, refuted-n
+      bind axiom-count, axiom-n
+      bind oracle-count, oracle-n
+      bind total-certificate-bytes, total-bytes
+      bind total-verify-milliseconds, total-ms
+      bind cache-hit-percent, hit-pct
+
+form prove-explain-report
+  link found, like boolean
+  link theorem-name, like text
+  link verdict-name, like text
+  link solver-engine, like text
+  link certificate-bytes, like number
+  link goal-trace, like list, like text
+  link transitive-axioms, like list, like text
+  link tainting-open-rules, like list, like text
+
+task explain-theorem
+  take catalog, like theorem-catalog
+  take theorem-name, like text
+  like prove-explain-report
+
+  fork test, not(catalog.entries.has(theorem-name))
+    hold
+      back
+        make prove-explain-report
+          bind found, false
+          bind theorem-name, theorem-name
+          bind verdict-name, 'unknown'
+          bind solver-engine, ''
+          bind certificate-bytes, 0
+          bind goal-trace, make list
+          bind transitive-axioms, make list
+          bind tainting-open-rules, make list
+
+  firm entry, catalog.entries.get(theorem-name)
+  firm ledger, build-axiom-ledger-report(catalog)
+  flex ax-found, like list, like text
+    make list
+
+  walk ledger
+    take item
+
+    fork test, is-equal(item.theorem-name, theorem-name)
+      hold
+        save ax-found, item.transitive-axioms
+
+  firm open-list, list-open-taint(catalog)
+  flex open-found, like list, like text
+    make list
+
+  walk open-list
+    take item
+
+    fork test, is-equal(item.theorem-name, theorem-name)
+      hold
+        save open-found, item.tainting-open-rules
+
+  back
+    make prove-explain-report
+      bind found, true
+      bind theorem-name, entry.name
+      bind verdict-name, verification-verdict-name(entry.verdict)
+      bind solver-engine, entry.solver-engine
+      bind certificate-bytes, entry.certificate-bytes
+      bind goal-trace, entry.goal-trace
+      bind transitive-axioms, ax-found
+      bind tainting-open-rules, open-found
+
+task run-prove-audit
+  take raw-tproof-bytes, like bytes
+  take expected-kernel-abi-hash, like text
+  take expected-import-seals
+    like hash
+      like text
+      like text
+  take certificates, like list, like portable-certificate-bundle
+  like independent-audit-report
+
+  back
+    independently-verify-proof-artifact
+      bind raw-tproof-bytes, raw-tproof-bytes
+      bind expected-kernel-abi-hash, expected-kernel-abi-hash
+      bind expected-import-seals, expected-import-seals
+      bind certificates, certificates
+      bind enforce-pure-constructive, false
+      bind allowed-axioms, make list
+
+form prove-strict-report
+  link passed, like boolean
+  link open-violations, like list, like text
+  link oracle-violations, like list, like text
+  link vacuous-violations, like list, like text
+  link refuted-or-invalid, like list, like text
+  link summary, like text
+
+task run-prove-strict-gate
+  take catalog, like theorem-catalog
+  like prove-strict-report
+
+  flex open-v, like list, like text
+    make list
+  flex oracle-v, like list, like text
+    make list
+  flex vacuous-v, like list, like text
+    make list
+  flex bad-v, like list, like text
+    make list
+  firm open-taints, list-open-taint(catalog)
+
+  walk open-taints
+    take item
+    open-v.push(item.theorem-name)
+
+  walk catalog.order
+    take thm-name
+    firm entry, catalog.entries.get(thm-name)
+    fork test, is-above(entry.oracle-count, 0)
+      hold
+        oracle-v.push(thm-name)
+
+    sift entry.verdict
+      case inconsistent-premises
+        vacuous-v.push(thm-name)
+      case refuted
+        bad-v.push(thm-name)
+      case invalid
+        bad-v.push(thm-name)
+      case open
+        fork test, not(entry.is-mark-open)
+          hold
+            open-v.push(thm-name)
+      miss void
+
+  firm no-open, is-equal(open-v.length, 0)
+  firm no-oracle, is-equal(oracle-v.length, 0)
+  firm no-vacuous, is-equal(vacuous-v.length, 0)
+  firm no-bad, is-equal(bad-v.length, 0)
+  firm clean-a, and(no-open, no-oracle)
+  firm clean-b, and(no-vacuous, no-bad)
+  firm passed, and(clean-a, clean-b)
+  flex summary-text, 'FAIL (--strict): open/oracle/vacuous/refuted violations found'
+
+  fork test, passed
+    hold
+      save summary-text, 'PASS (--strict): 0 open, 0 oracles, 0 vacuous, 0 refuted'
+
+  back
+    make prove-strict-report
+      bind passed, passed
+      bind open-violations, open-v
+      bind oracle-violations, oracle-v
+      bind vacuous-violations, vacuous-v
+      bind refuted-or-invalid, bad-v
+      bind summary, summary-text

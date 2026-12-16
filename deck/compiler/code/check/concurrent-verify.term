@@ -1,0 +1,650 @@
+# Concurrent, Async, and Distributed Verification Engine
+# (`check/concurrent-verify.term`).
+#
+# Verifies four foundational concurrency & distributed-system
+# properties:
+#
+# 1. Heap ownership & data-race freedom (disjoint ownership or common
+#    lock protection; refutes unsynchronized write-write & read-write races)
+# 2. Lock-ordering acyclic deadlock freedom (refutes AB/BA lock cycles)
+# 3. Typed channel session duality & linearity (send/recv, offer/select,
+#    end, no unclosed or mismatched endpoints)
+# 4. Finite-state temporal safety (`always(P)`) and bounded fairness
+#    liveness (`eventually(Q)`) model checking with counterexample traces.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load ./cert-tcb
+  find verification-verdict
+
+# ---- 1. Data-race freedom (heap ownership + lock-set intersection) ----
+
+form access-kind
+  case access-read
+  case access-write
+
+form thread-memory-access
+  link thread-id, like text
+  link location, like text
+  link kind, like access-kind
+  link held-locks, like list, like text
+
+form data-race-report
+  link verdict, like verification-verdict
+  link race-free, like boolean
+  link conflicting-location, like text
+  link first-thread, like text
+  link second-thread, like text
+  link detail, like text
+
+task share-common-lock, mark private
+  take locks-a, like list, like text
+  take locks-b, like list, like text
+  like boolean
+
+  flex set-a, make hash
+
+  walk locks-a
+    take lock-name
+    set-a.set(lock-name, true)
+
+  walk locks-b
+    take lock-name
+
+    fork test, set-a.has(lock-name)
+      hold back true
+
+  back false
+
+task is-write-access, mark private
+  take kind, like access-kind
+  like boolean
+
+  sift kind
+    case access-write
+      back true
+    case access-read
+      back false
+
+task verify-data-race-freedom
+  take accesses, like list, like thread-memory-access
+  like data-race-report
+
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, accesses.length)
+    hook hold
+      firm first, accesses.get(i)
+      flex j, add(i, 1)
+
+      walk test
+        hook test, is-below(j, accesses.length)
+        hook hold
+          firm second, accesses.get(j)
+          firm diff-thread, is-unequal(first.thread-id, second.thread-id)
+          firm same-loc, is-equal(first.location, second.location)
+          firm at-least-one-write
+            or
+              is-write-access(first.kind)
+              is-write-access(second.kind)
+          firm potential-race
+            and
+              diff-thread
+              same-loc
+              at-least-one-write
+
+          fork test, potential-race
+            hold
+              fork test, not(share-common-lock(first.held-locks, second.held-locks))
+                hold
+                  back
+                    make data-race-report
+                      bind verdict, make verification-verdict.refuted
+                      bind race-free, false
+                      bind conflicting-location, first.location
+                      bind first-thread, first.thread-id
+                      bind second-thread, second.thread-id
+                      bind detail
+                        'Data race on {first.location}: {first.thread-id} vs {second.thread-id}'
+
+          save j, add(j, 1)
+
+      save i, add(i, 1)
+
+  back
+    make data-race-report
+      bind verdict, make verification-verdict.verified
+      bind race-free, true
+      bind conflicting-location, ''
+      bind first-thread, ''
+      bind second-thread, ''
+      bind detail
+        'All cross-thread memory accesses are disjoint or protected by a common lock'
+
+# ---- 2. Lock-ordering acyclic deadlock freedom ----
+
+form lock-order-edge
+  link thread-id, like text
+  link held-lock, like text
+  link acquired-lock, like text
+
+form deadlock-report
+  link verdict, like verification-verdict
+  link deadlock-free, like boolean
+  link cycle-witness, like text
+  link detail, like text
+
+task find-lock-cycle, mark roam
+  take node, like text
+  take adjacency
+    like hash
+      like text
+      like list, like text
+  take visiting
+    like hash
+      like text
+      like boolean
+  take visited
+    like hash
+      like text
+      like boolean
+  like text
+
+  fork test, visiting.has(node)
+    hold back node
+  fork test, visited.has(node)
+    hold back ''
+
+  visiting.set(node, true)
+
+  fork test, adjacency.has(node)
+    hold
+      firm next-list, adjacency.get(node)
+
+      walk next-list
+        take next-lock
+        firm hit
+          find-lock-cycle
+            bind node, next-lock
+            bind adjacency, adjacency
+            bind visiting, visiting
+            bind visited, visited
+
+        fork test, is-unequal(hit, '')
+          hold back '{node} -> {hit}'
+
+  visiting.remove(node)
+  visited.set(node, true)
+
+  back ''
+
+task verify-deadlock-freedom
+  take acquisitions, like list, like lock-order-edge
+  like deadlock-report
+
+  flex adjacency, make hash
+  flex all-locks, like list, like text
+    make list
+  flex seen-locks, make hash
+
+  walk acquisitions
+    take edge
+
+    fork test, not(seen-locks.has(edge.held-lock))
+      hold
+        seen-locks.set(edge.held-lock, true)
+        all-locks.push(edge.held-lock)
+
+    fork test, not(adjacency.has(edge.held-lock))
+      hold
+        adjacency.set(edge.held-lock, make list)
+
+    firm targets, adjacency.get(edge.held-lock)
+
+    targets.push(edge.acquired-lock)
+    adjacency.set(edge.held-lock, targets)
+
+  walk all-locks
+    take start-lock
+    flex visiting, make hash
+    flex visited, make hash
+    firm cycle
+      find-lock-cycle
+        bind node, start-lock
+        bind adjacency, adjacency
+        bind visiting, visiting
+        bind visited, visited
+
+    fork test, is-unequal(cycle, '')
+      hold
+        back
+          make deadlock-report
+            bind verdict, make verification-verdict.refuted
+            bind deadlock-free, false
+            bind cycle-witness, cycle
+            bind detail, 'Deadlock risk: lock acquisition cycle detected ({cycle})'
+
+  back
+    make deadlock-report
+      bind verdict, make verification-verdict.verified
+      bind deadlock-free, true
+      bind cycle-witness, ''
+      bind detail, 'Lock acquisition order is strictly acyclic (deadlock-free)'
+
+# ---- 3. Typed channel session duality & protocol compliance ----
+
+form session-protocol
+  mark tag, name kind
+  case session-end
+  case session-send
+    link payload-type, like text
+    link continuation, like session-protocol
+  case session-recv
+    link payload-type, like text
+    link continuation, like session-protocol
+  case session-select
+    link branch-labels, like list, like text
+    link branch-continuations, like list, like session-protocol
+  case session-offer
+    link branch-labels, like list, like text
+    link branch-continuations, like list, like session-protocol
+
+form session-check-report
+  link verdict, like verification-verdict
+  link dual-compliant, like boolean
+  link failure-step, like text
+  link detail, like text
+
+task check-protocols-dual, mark roam
+  take left, like session-protocol
+  take right, like session-protocol
+  take depth, like number
+  like text
+
+  sift left
+    case session-end
+      sift right
+        case session-end
+          back ''
+        miss back 'step {depth}: left ended while right still expects communication'
+
+    case session-send
+      link payload-type, name send-type
+      link continuation, name send-next
+
+      sift right
+        case session-recv
+          link payload-type, name recv-type
+          link continuation, name recv-next
+
+          fork test, is-unequal(send-type, recv-type)
+            hold
+              back 'step {depth}: type mismatch ({send-type} vs {recv-type})'
+
+          back
+            check-protocols-dual
+              bind left, send-next
+              bind right, recv-next
+              bind depth, add(depth, 1)
+
+        miss back 'step {depth}: left sends {send-type} but right does not receive'
+
+    case session-recv
+      link payload-type, name recv-type
+      link continuation, name recv-next
+
+      sift right
+        case session-send
+          link payload-type, name send-type
+          link continuation, name send-next
+
+          fork test, is-unequal(recv-type, send-type)
+            hold
+              back 'step {depth}: type mismatch ({recv-type} vs {send-type})'
+
+          back
+            check-protocols-dual
+              bind left, recv-next
+              bind right, send-next
+              bind depth, add(depth, 1)
+
+        miss back 'step {depth}: left receives {recv-type} but right does not send'
+
+    case session-select
+      link branch-labels, name sel-labels
+      link branch-continuations, name sel-conts
+
+      sift right
+        case session-offer
+          link branch-labels, name off-labels
+          link branch-continuations, name off-conts
+
+          fork test, is-unequal(sel-labels.length, off-labels.length)
+            hold
+              back 'step {depth}: select/offer branch count mismatch'
+
+          flex idx, 0
+
+          walk test
+            hook test, is-below(idx, sel-labels.length)
+            hook hold
+              fork test, is-unequal(sel-labels.get(idx), off-labels.get(idx))
+                hold
+                  firm s-lbl, sel-labels.get(idx)
+                  firm o-lbl, off-labels.get(idx)
+
+                  back 'step {depth}: branch label mismatch ({s-lbl} vs {o-lbl})'
+
+              firm sub-err
+                check-protocols-dual
+                  bind left, sel-conts.get(idx)
+                  bind right, off-conts.get(idx)
+                  bind depth, add(depth, 1)
+
+              fork test, is-unequal(sub-err, '')
+                hold back sub-err
+
+              save idx, add(idx, 1)
+
+          back ''
+
+        miss back 'step {depth}: left selects branch but right does not offer'
+
+    case session-offer
+      link branch-labels, name off-labels
+      link branch-continuations, name off-conts
+
+      sift right
+        case session-select
+          link branch-labels, name sel-labels
+          link branch-continuations, name sel-conts
+
+          fork test, is-unequal(off-labels.length, sel-labels.length)
+            hold
+              back 'step {depth}: offer/select branch count mismatch'
+
+          flex idx, 0
+
+          walk test
+            hook test, is-below(idx, off-labels.length)
+            hook hold
+              fork test, is-unequal(off-labels.get(idx), sel-labels.get(idx))
+                hold
+                  firm o-lbl, off-labels.get(idx)
+                  firm s-lbl, sel-labels.get(idx)
+
+                  back 'step {depth}: branch label mismatch ({o-lbl} vs {s-lbl})'
+
+              firm sub-err
+                check-protocols-dual
+                  bind left, off-conts.get(idx)
+                  bind right, sel-conts.get(idx)
+                  bind depth, add(depth, 1)
+
+              fork test, is-unequal(sub-err, '')
+                hold back sub-err
+
+              save idx, add(idx, 1)
+
+          back ''
+
+        miss back 'step {depth}: left offers branch but right does not select'
+
+task verify-session-duality
+  take client-protocol, like session-protocol
+  take server-protocol, like session-protocol
+  like session-check-report
+
+  firm err
+    check-protocols-dual
+      bind left, client-protocol
+      bind right, server-protocol
+      bind depth, 0
+
+  fork test, is-equal(err, '')
+    hold
+      back
+        make session-check-report
+          bind verdict, make verification-verdict.verified
+          bind dual-compliant, true
+          bind failure-step, ''
+          bind detail, 'Session protocols are strictly dual and terminate cleanly'
+
+  back
+    make session-check-report
+      bind verdict, make verification-verdict.refuted
+      bind dual-compliant, false
+      bind failure-step, err
+      bind detail, 'Session protocol violation: {err}'
+
+# ---- 4. Finite-state temporal safety & fairness liveness ----
+
+form temporal-state
+  link name, like text
+  link satisfies-safety, like boolean
+  link satisfies-liveness, like boolean
+  link transitions, like list, like text
+
+form temporal-model
+  link initial-state, like text
+  link states, like list, like temporal-state
+
+form temporal-check-report
+  link verdict, like verification-verdict
+  link safety-verified, like boolean
+  link liveness-verified, like boolean
+  link counterexample-trace, like list, like text
+  link detail, like text
+
+task find-non-live-cycle, mark roam
+  take node, like text
+  take state-map
+    like hash
+      like text
+      like temporal-state
+  take visiting
+    like hash
+      like text
+      like boolean
+  take visited
+    like hash
+      like text
+      like boolean
+  like list, like text
+
+  fork test, not(state-map.has(node))
+    hold back make list
+
+  firm st, state-map.get(node)
+
+  # States already satisfying Q break any non-Q lasso.
+  fork test, st.satisfies-liveness
+    hold back make list
+
+  fork test, visiting.has(node)
+    hold
+      flex hit, like list, like text
+        make list
+
+      hit.push(node)
+      back hit
+
+  fork test, visited.has(node)
+    hold back make list
+
+  visiting.set(node, true)
+
+  walk st.transitions
+    take next-name
+    firm sub-trace
+      find-non-live-cycle
+        bind node, next-name
+        bind state-map, state-map
+        bind visiting, visiting
+        bind visited, visited
+
+    fork test, is-above(sub-trace.length, 0)
+      hold
+        flex full, like list, like text
+          make list
+
+        full.push(node)
+
+        walk sub-trace
+          take step-item
+          full.push(step-item)
+
+        back full
+
+  visiting.remove(node)
+  visited.set(node, true)
+
+  back make list
+
+task verify-temporal-model
+  take model, like temporal-model
+  like temporal-check-report
+
+  flex state-map, make hash
+
+  walk model.states
+    take st
+    state-map.set(st.name, st)
+
+  # 1. BFS reachability check for safety `always(P)` with shortest trace reconstruction.
+  flex queue, like list, like text
+    make list
+  flex seen, make hash
+  flex parent-map, make hash
+
+  queue.push(model.initial-state)
+  seen.set(model.initial-state, true)
+
+  flex q-idx, 0
+  flex safety-bad-state, ''
+
+  walk test
+    hook test, is-below(q-idx, queue.length)
+    hook hold
+      firm cur-name, queue.get(q-idx)
+      save q-idx, add(q-idx, 1)
+
+      fork test, state-map.has(cur-name)
+        hold
+          firm st, state-map.get(cur-name)
+
+          fork test, not(st.satisfies-safety)
+            hold
+              save safety-bad-state, cur-name
+
+              halt
+
+          walk st.transitions
+            take nxt
+
+            fork test, not(seen.has(nxt))
+              hold
+                seen.set(nxt, true)
+                parent-map.set(nxt, cur-name)
+                queue.push(nxt)
+
+  fork test, is-unequal(safety-bad-state, '')
+    hold
+      # Reconstruct counterexample trace from `initial-state` to
+      # `safety-bad-state`.
+      flex rev-trace, like list, like text
+        make list
+      flex cursor, safety-bad-state
+      flex steps, 0
+
+      walk test
+        hook test, is-below(steps, 64)
+        hook hold
+          rev-trace.push(cursor)
+
+          fork test, not(parent-map.has(cursor))
+            hold halt
+
+          save cursor, parent-map.get(cursor)
+          save steps, add(steps, 1)
+
+      flex trace, like list, like text
+        make list
+      flex r-idx, subtract(rev-trace.length, 1)
+
+      walk test
+        hook test, is-minimum(r-idx, 0)
+        hook hold
+          trace.push(rev-trace.get(r-idx))
+
+          save r-idx, subtract(r-idx, 1)
+
+      back
+        make temporal-check-report
+          bind verdict, make verification-verdict.refuted
+          bind safety-verified, false
+          bind liveness-verified, false
+          bind counterexample-trace, trace
+          bind detail, 'Safety always(P) violated at state "{safety-bad-state}"'
+
+  # 2. Liveness check `eventually(Q)`: fail on reachable non-Q cycles.
+  flex visiting, make hash
+  flex visited, make hash
+  firm lasso
+    find-non-live-cycle
+      bind node, model.initial-state
+      bind state-map, state-map
+      bind visiting, visiting
+      bind visited, visited
+
+  fork test, is-above(lasso.length, 0)
+    hold
+      back
+        make temporal-check-report
+          bind verdict, make verification-verdict.refuted
+          bind safety-verified, true
+          bind liveness-verified, false
+          bind counterexample-trace, lasso
+          bind detail, 'Liveness eventually(Q) violated by non-Q cycle'
+
+  # Also check reachable dead-end states that never satisfy Q.
+  walk queue
+    take r-name
+
+    fork test, state-map.has(r-name)
+      hold
+        firm st, state-map.get(r-name)
+        firm stuck-non-live
+          and
+            is-equal(st.transitions.length, 0)
+            not(st.satisfies-liveness)
+
+        fork test, stuck-non-live
+          hold
+            flex stuck-trace, like list, like text
+              make list
+
+            stuck-trace.push(r-name)
+
+            back
+              make temporal-check-report
+                bind verdict, make verification-verdict.refuted
+                bind safety-verified, true
+                bind liveness-verified, false
+                bind counterexample-trace, stuck-trace
+                bind detail
+                  'Liveness eventually(Q) violated by terminal non-Q state "{r-name}"'
+
+  back
+    make temporal-check-report
+      bind verdict, make verification-verdict.verified
+      bind safety-verified, true
+      bind liveness-verified, true
+      bind counterexample-trace, make list
+      bind detail
+        'All reachable states satisfy always(P) and every fair path reaches Q'

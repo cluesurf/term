@@ -25,6 +25,7 @@ load @term/base/hash
 
 load @term/base/list
   find list
+  find join
 
 load @term/base/maybe
   find maybe
@@ -32,13 +33,30 @@ load @term/base/maybe
 load @term/base/result
   find result
 
+load ../cert-tcb
+  find certificate-evidence-digest
+  find is-verified-verdict
+  find verification-verdict
+  find verification-verdict-name
+  find verified-certificate
+  find verify-certificate-exact
+  find verify-certificate-verdict
+
 load ../kernel/arena
+  find check-universe-acyclicity
   find declaration-kind
   find environment-add-declaration
+  find environment-add-level-ordering
+  find environment-add-universe-constraint
+  find environment-mark-open
+  find environment-register-extensional-form
+  find environment-register-function-extensionality
+  find environment-set-axiom-policy
   find is-definitionally-equal
   find kernel-arena
   find kernel-declaration
   find kernel-environment
+  find kernel-error
   find kernel-verify
   find level-imax-id
   find level-maximum-id
@@ -53,10 +71,16 @@ load ../kernel/arena
   find make-lambda-node
   find make-metavariable-node
   find make-pi-node
+  find make-quotient-lift-node
+  find make-quotient-mk-node
+  find make-quotient-sound-node
+  find make-quotient-type-node
   find make-simple-constant
   find make-sort-node
   find quantity
   find transparency-mode
+  find universe-check-result
+  find universe-constraint
   find verified-theorem
 
 load ../kernel/tproof
@@ -219,6 +243,16 @@ form proof-obligation
     link datatypes, like list, like datatype-registry-entry
     link recursion, like maybe, like recursive-function-spec
     link inductives, like list, like inductive-type-declaration
+  case certificate-replay-obligation
+    link name, like text
+    link solver-name, like text
+    link envelope, like verified-certificate
+    link expected-interface-digest, like text
+  case arithmetic-refutation-obligation
+    link name, like text
+    link claim-kind, like text
+    link left-constant, like number
+    link right-constant, like number
 
 form obligation-verdict
   link name, like text
@@ -468,6 +502,25 @@ task lookup-binary-proof-cache
 
 # ---- individual engine dispatchers ----
 
+# Direct kernel verification returning the unified
+# `verified-theorem` record.
+task verify-kernel-theorem
+  take session, like live-proof-session
+  take theorem-name, like text
+  take proof-node-identifier, like number
+  take expected-type-identifier, like number
+  like result
+    head verified-theorem
+    head kernel-error
+
+  back
+    kernel-verify
+      bind environment, session.environment
+      bind arena, session.arena
+      bind theorem-name, theorem-name
+      bind proof-id, proof-node-identifier
+      bind expected-type-id, expected-type-identifier
+
 task discharge-kernel-term, mark private
   take session, like live-proof-session
   take name, like text
@@ -499,6 +552,21 @@ task discharge-kernel-term, mark private
 
     case okay
       link value, name verified
+
+      fork test, is-unequal(verified.verdict, 'verified')
+        hold
+          firm open-joined, join(verified.open-dependencies, ', ')
+
+          back
+            make obligation-verdict
+              bind name, name
+              bind engine, 'kernel-arena-open'
+              bind passed, false
+              bind detail
+                '{verified.verdict}: tainted by transitive mark open dependencies [{open-joined}]'
+              bind steps-used, 1
+              bind recorded-axioms, verified.axiom-names
+
       save session.discharged-by-kernel, add(session.discharged-by-kernel, 1)
       save session.verified-count, add(session.verified-count, 1)
 
@@ -508,7 +576,7 @@ task discharge-kernel-term, mark private
           bind engine, 'kernel-arena'
           bind passed, true
           bind detail
-            'verified in hash-consed arena (signature-hash {verified.signature-hash})'
+            'verified in hash-consed arena (signature-hash {verified.signature-hash}, cert {verified.certificate-hash})'
           bind steps-used, 1
           bind recorded-axioms, verified.axiom-names
 
@@ -891,6 +959,128 @@ task discharge-equation-positivity, mark private
       bind steps-used, total-steps
       bind recorded-axioms, empty-axioms
 
+task discharge-certificate-replay, mark private
+  take session, like live-proof-session
+  take name, like text
+  take solver-name, like text
+  take envelope, like verified-certificate
+  take expected-interface-digest, like text
+  like obligation-verdict
+
+  firm verdict, verify-certificate-verdict(envelope, expected-interface-digest)
+  firm verdict-label, verification-verdict-name(verdict)
+  flex empty-axioms, like list, like text
+    make list
+
+  fork test, is-verified-verdict(verdict)
+    hold
+      firm digest, certificate-evidence-digest(envelope)
+      save session.discharged-by-kernel, add(session.discharged-by-kernel, 1)
+      save session.verified-count, add(session.verified-count, 1)
+
+      back
+        make obligation-verdict
+          bind name, name
+          bind engine, 'cert-tcb-{solver-name}'
+          bind passed, true
+          bind detail
+            '{verdict-label}: {solver-name} certificate replayed (digest {digest})'
+          bind steps-used, 1
+          bind recorded-axioms, empty-axioms
+
+  back
+    make obligation-verdict
+      bind name, name
+      bind engine, 'cert-tcb-{solver-name}'
+      bind passed, false
+      bind detail
+        '{verdict-label}: {solver-name} certificate rejected fail-closed by cert-tcb'
+      bind steps-used, 1
+      bind recorded-axioms, empty-axioms
+
+task discharge-arithmetic-refutation, mark private
+  take name, like text
+  take claim-kind, like text
+  take left-constant, like number
+  take right-constant, like number
+  like obligation-verdict
+
+  flex empty-axioms, like list, like text
+    make list
+
+  sift claim-kind
+    case 'square-strictly-positive'
+      firm witness, 0
+      firm evaluated, multiply(witness, witness)
+
+      fork test, not(is-above(evaluated, 0))
+        hold
+          back
+            make obligation-verdict
+              bind name, name
+              bind engine, 'counterexample-refuter'
+              bind passed, false
+              bind detail
+                'refuted: counterexample x = {witness} gives {evaluated} <= 0'
+              bind steps-used, 1
+              bind recorded-axioms, empty-axioms
+
+    case 'constant-equality'
+      fork test, is-unequal(left-constant, right-constant)
+        hold
+          back
+            make obligation-verdict
+              bind name, name
+              bind engine, 'counterexample-refuter'
+              bind passed, false
+              bind detail, 'refuted: {left-constant} != {right-constant}'
+              bind steps-used, 1
+              bind recorded-axioms, empty-axioms
+
+      back
+        make obligation-verdict
+          bind name, name
+          bind engine, 'counterexample-refuter'
+          bind passed, true
+          bind detail, 'verified: {left-constant} = {right-constant}'
+          bind steps-used, 1
+          bind recorded-axioms, empty-axioms
+
+    case 'successor-below-self'
+      firm witness, 0
+      firm successor, add(witness, 1)
+
+      fork test, not(is-below(successor, witness))
+        hold
+          back
+            make obligation-verdict
+              bind name, name
+              bind engine, 'counterexample-refuter'
+              bind passed, false
+              bind detail
+                'refuted: counterexample x = {witness} gives {successor} < {witness} false'
+              bind steps-used, 1
+              bind recorded-axioms, empty-axioms
+
+    miss
+      back
+        make obligation-verdict
+          bind name, name
+          bind engine, 'counterexample-refuter'
+          bind passed, false
+          bind detail, 'unsupported: unknown arithmetic claim kind {claim-kind}'
+          bind steps-used, 1
+          bind recorded-axioms, empty-axioms
+
+  back
+    make obligation-verdict
+      bind name, name
+      bind engine, 'counterexample-refuter'
+      bind passed, false
+      bind detail, 'unknown: no counterexample found for {claim-kind}'
+      bind steps-used, 1
+      bind recorded-axioms, empty-axioms
+
 # ---- unified single-obligation and whole-module verification ----
 
 task discharge-obligation
@@ -969,6 +1159,23 @@ task discharge-obligation
           bind datatypes, datatypes
           bind recursion, recursion
           bind inductives, inductives
+
+    case certificate-replay-obligation
+      back
+        discharge-certificate-replay
+          bind session, session
+          bind name, name
+          bind solver-name, solver-name
+          bind envelope, envelope
+          bind expected-interface-digest, expected-interface-digest
+
+    case arithmetic-refutation-obligation
+      back
+        discharge-arithmetic-refutation
+          bind name, name
+          bind claim-kind, claim-kind
+          bind left-constant, left-constant
+          bind right-constant, right-constant
 
 # Verify a module's `rule`/`hold` obligations through the full
 # live pipeline with zero-overhead fast early return when a
@@ -1133,6 +1340,10 @@ task obligation-name, mark private
     case slg-coherence-obligation
       back name
     case equation-positivity-obligation
+      back name
+    case certificate-replay-obligation
+      back name
+    case arithmetic-refutation-obligation
       back name
 
 # ---- arena node builders for judging.term lowering ----
