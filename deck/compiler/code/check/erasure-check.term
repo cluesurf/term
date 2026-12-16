@@ -193,9 +193,7 @@ task is-spec-width-word
       is-equal(word, 'ghost')
     hold back true
   fork test
-    or
-      is-equal(word, '0')
-      is-equal(word, 'erased')
+    or(is-equal(word, '0'), is-equal(word, 'erased'))
     hold back true
 
   back is-equal(word, 'mult-zero')
@@ -3243,3 +3241,394 @@ task check-erasure
   like list, like diagnostic
 
   back check-erasure-wall(program, file).diagnostics
+
+# ---- Verified Proof Erasure Strip & Equivalence Gate ----
+#
+# Runs `check-erasure-wall` fail-closed first, then strips 100%
+# of proof-only declarations (`claim`, `axiom`, `theorem`,
+# `open`, `spec`/`evidence` tasks), ghost/proof parameters,
+# contract clauses (`have`/`lead`, `must`/`land`, `down`/`fall`,
+# `universals`), and in-body `hold` / ghost bindings so
+# annotated tasks erase identically to plain unannotated runtime
+# tasks across all 4 backends.
+
+form erased-runtime-task
+  link name, like text
+  link runtime-parameters, like list, like text
+  link body-fingerprint, like text
+
+form erasure-strip-counters, mark shared
+  link removed-declarations, like number
+  link removed-parameters, like number
+  link removed-statements, like number
+  link removed-contracts, like number
+
+form erased-program-artifact
+  link wall-ok, like boolean
+  link diagnostics, like list, like diagnostic
+  link removed-proof-declarations, like number
+  link removed-proof-parameters, like number
+  link removed-proof-statements, like number
+  link removed-contract-clauses, like number
+  link tasks, like list, like erased-runtime-task
+  link program-fingerprint, like text
+
+form erasure-equivalence-report
+  link wall-ok, like boolean
+  link erased-identical, like boolean
+  link annotated-fingerprint, like text
+  link plain-fingerprint, like text
+  link removed-proof-items, like number
+  link diagnostics, like list, like diagnostic
+
+task fingerprint-erased-expression
+  mark private
+  take expr, like expression
+  like text
+  mark roam
+
+  sift expr
+    case integer
+      back 'int:{value}'
+    case float
+      back 'flt:{value}'
+    case boolean
+      back 'bool:{value}'
+    case string
+      back 'str:{value}'
+    case variable
+      back 'var:{name}'
+    case unary
+      back 'un({op},{fingerprint-erased-expression(operand)})'
+    case binary
+      firm l-fp, fingerprint-erased-expression(left)
+      firm r-fp, fingerprint-erased-expression(right)
+
+      back 'bin({op},{l-fp},{r-fp})'
+
+    case call
+      flex arg-parts, ''
+      flex idx, 0
+
+      walk args
+        take arg-item
+
+        fork test, is-above(idx, 0)
+          hold
+            save arg-parts, '{arg-parts},'
+
+        save arg-parts, '{arg-parts}{fingerprint-erased-expression(arg-item)}'
+        save idx, add(idx, 1)
+
+      back 'call({fingerprint-erased-expression(callee)},[{arg-parts}])'
+
+    case member
+      back 'mem({fingerprint-erased-expression(target)}.{name})'
+
+    case record
+      flex field-parts, ''
+      flex idx, 0
+
+      walk fields
+        take field-item
+
+        fork test, is-above(idx, 0)
+          hold
+            save field-parts, '{field-parts},'
+
+        save field-parts
+          '{field-parts}{field-item.name}={fingerprint-erased-expression(field-item.value)}'
+        save idx, add(idx, 1)
+
+      back 'rec({name},{field-parts})'
+
+    case array
+      flex elem-parts, ''
+      flex idx, 0
+
+      walk items
+        take elem-item
+
+        fork test, is-above(idx, 0)
+          hold
+            save elem-parts, '{elem-parts},'
+
+        save elem-parts, '{elem-parts}{fingerprint-erased-expression(elem-item)}'
+        save idx, add(idx, 1)
+
+      back 'arr([{elem-parts}])'
+
+    miss back 'expr'
+
+task fingerprint-erased-statements
+  mark private
+  take statements, like list, like statement
+  take ghost-locals
+    like hash
+      like text
+      like boolean
+  take counters, like erasure-strip-counters
+  like text
+  mark roam
+
+  flex local-ghosts, copy-name-map(ghost-locals)
+  flex out, ''
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case hold
+        save counters.removed-statements, add(counters.removed-statements, 1)
+
+      case let
+        flex is-ghost-binding, false
+
+        sift type
+          case some
+            link declared-t
+
+            sift declared-t
+              case named
+                link name, name t-name
+
+                fork test, is-erased-type-marker(t-name)
+                  hold
+                    save is-ghost-binding, true
+              miss save is-ghost-binding, is-ghost-binding
+
+          case none
+            save is-ghost-binding, false
+
+        fork test, is-ghost-binding
+          hold
+            save local-ghosts.{name}, true
+            save counters.removed-statements, add(counters.removed-statements, 1)
+          miss
+            save out, '{out}let({name}={fingerprint-erased-expression(init)});'
+
+      case assign
+        flex is-ghost-target, false
+
+        sift target
+          case variable
+            link name, name t-var
+
+            fork test, local-ghosts.has(t-var)
+              hold
+                save is-ghost-target, true
+          miss save is-ghost-target, false
+
+        fork test, is-ghost-target
+          hold
+            save counters.removed-statements, add(counters.removed-statements, 1)
+          miss
+            firm t-fp, fingerprint-erased-expression(target)
+            firm v-fp, fingerprint-erased-expression(value)
+            save out, '{out}set({t-fp},{op},{v-fp});'
+
+      case expression
+        save out, '{out}expr({fingerprint-erased-expression(expr)});'
+
+      case return
+        sift value
+          case some
+            link ret-expr
+            save out, '{out}ret({fingerprint-erased-expression(ret-expr)});'
+          case none
+            save out, '{out}ret();'
+
+      case throw
+        save out, '{out}halt({fingerprint-erased-expression(value)});'
+
+      case if
+        flex branch-parts, ''
+
+        walk branches
+          take br
+          firm c-fp, fingerprint-erased-expression(br.cond)
+          firm b-fp, fingerprint-erased-statements(br.body, local-ghosts, counters)
+          save branch-parts, '{branch-parts}[{c-fp}=>{b-fp}]'
+
+        flex else-fp, ''
+
+        sift otherwise
+          case some
+            link else-body
+            save else-fp
+              fingerprint-erased-statements(else-body, local-ghosts, counters)
+          case none
+            save else-fp, ''
+
+        save out, '{out}if({branch-parts}|else:{else-fp});'
+
+      case while
+        # Strip loop invariants (`must`) and loop termination
+        # measure (`down`).
+        save counters.removed-contracts, add(counters.removed-contracts, must.length)
+
+        sift down
+          case some
+            save counters.removed-contracts, add(counters.removed-contracts, 1)
+          case none
+            save counters.removed-contracts, counters.removed-contracts
+
+        firm c-fp, fingerprint-erased-expression(cond)
+        firm b-fp, fingerprint-erased-statements(body, local-ghosts, counters)
+        save out, '{out}while({c-fp}){{{b-fp}}};'
+
+      case for-each
+        save counters.removed-contracts, add(counters.removed-contracts, must.length)
+        firm it-fp, fingerprint-erased-expression(iterable)
+        firm b-fp, fingerprint-erased-statements(body, local-ghosts, counters)
+        save out, '{out}for({item} in {it-fp}){{{b-fp}}};'
+
+      case match
+        firm s-fp, fingerprint-erased-expression(subject)
+        flex arms-fp, ''
+
+        walk cases
+          take arm
+          firm b-fp, fingerprint-erased-statements(arm.body, local-ghosts, counters)
+          save arms-fp, '{arms-fp}[{arm.label}=>{b-fp}]'
+
+        save out, '{out}match({s-fp},{arms-fp});'
+
+      case break
+        save out, '{out}break;'
+      case continue
+        save out, '{out}continue;'
+      miss save out, out
+
+  back out
+
+task erase-program-to-runtime
+  take program, like list, like statement
+  take file, like text
+  like erased-program-artifact
+
+  # 1. Fail-closed non-interference audit across the 3-layer erasure wall.
+  firm wall, check-erasure-wall(program, file)
+  firm context, build-erasure-context(program)
+  firm counters
+    make erasure-strip-counters
+      bind removed-declarations, 0
+      bind removed-parameters, 0
+      bind removed-statements, 0
+      bind removed-contracts, 0
+
+  flex runtime-tasks, like list, like erased-runtime-task
+    make list
+  flex full-fp, ''
+
+  # 2. Strip every proof-only declaration, parameter, contract clause, and ghost statement.
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        firm is-proof-decl, or(claim, or(axiom, or(theorem, open)))
+        firm is-erased-phase-task
+          or
+            context.spec-tasks.has(name)
+            context.evidence-tasks.has(name)
+
+        fork test, or(is-proof-decl, is-erased-phase-task)
+          hold
+            save counters.removed-declarations, add(counters.removed-declarations, 1)
+            turn next
+
+        # Count and strip task-level contracts (`have`/`lead`,
+        # `must`/`land`, `down`/`fall`, `universals`).
+        save counters.removed-contracts, add(counters.removed-contracts, have.length)
+        save counters.removed-contracts, add(counters.removed-contracts, must.length)
+        save counters.removed-contracts
+          add(counters.removed-contracts, universals.length)
+
+        sift down
+          case some
+            save counters.removed-contracts, add(counters.removed-contracts, 1)
+          case none
+            save counters.removed-contracts, counters.removed-contracts
+
+        # Filter out `mark ghost` / `spec` / `evidence`
+        # parameters.
+        flex kept-params, like list, like text
+          make list
+        flex ghost-locals, make hash
+        flex param-sig, ''
+
+        walk params
+          take param
+          firm width-erased, is-erased-width-word(param.width)
+          firm type-spec, maybe-type-is-spec(param.type, context.spec-forms)
+          flex empty-prop-heads, make hash
+          firm type-ev
+            maybe-type-is-erased(param.type, context.prop-forms, empty-prop-heads)
+          firm is-erased-param, or(width-erased, or(type-spec, type-ev))
+
+          fork test, is-erased-param
+            hold
+              save ghost-locals.{param.name}, true
+              save counters.removed-parameters, add(counters.removed-parameters, 1)
+            miss
+              fork test, is-above(kept-params.length, 0)
+                hold
+                  save param-sig, '{param-sig},'
+
+              kept-params.push(param.name)
+
+              save param-sig, '{param-sig}{param.name}'
+
+        firm body-fp, fingerprint-erased-statements(body, ghost-locals, counters)
+
+        runtime-tasks.push
+          make erased-runtime-task
+            bind name, name
+            bind runtime-parameters, kept-params
+            bind body-fingerprint, body-fp
+
+        save full-fp, '{full-fp}task({name},{param-sig}){{{body-fp}}}|'
+
+      miss save full-fp, full-fp
+
+  back
+    make erased-program-artifact
+      bind wall-ok, wall.ok
+      bind diagnostics, wall.diagnostics
+      bind removed-proof-declarations, counters.removed-declarations
+      bind removed-proof-parameters, counters.removed-parameters
+      bind removed-proof-statements, counters.removed-statements
+      bind removed-contract-clauses, counters.removed-contracts
+      bind tasks, runtime-tasks
+      bind program-fingerprint, full-fp
+
+task verify-proof-erasure-equivalence
+  take annotated-program, like list, like statement
+  take plain-program, like list, like statement
+  take file, like text
+  like erasure-equivalence-report
+
+  firm erased-annotated, erase-program-to-runtime(annotated-program, file)
+  firm erased-plain, erase-program-to-runtime(plain-program, file)
+  firm both-walls-ok
+    and
+      erased-annotated.wall-ok
+      erased-plain.wall-ok
+  firm same-runtime
+    is-equal(erased-annotated.program-fingerprint, erased-plain.program-fingerprint)
+  firm removed-sum-a
+    add erased-annotated.removed-proof-declarations
+      erased-annotated.removed-proof-parameters
+  firm removed-sum-b
+    add erased-annotated.removed-proof-statements
+      erased-annotated.removed-contract-clauses
+
+  back
+    make erasure-equivalence-report
+      bind wall-ok, both-walls-ok
+      bind erased-identical, and(both-walls-ok, same-runtime)
+      bind annotated-fingerprint, erased-annotated.program-fingerprint
+      bind plain-fingerprint, erased-plain.program-fingerprint
+      bind removed-proof-items, add(removed-sum-a, removed-sum-b)
+      bind diagnostics, erased-annotated.diagnostics

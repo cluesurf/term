@@ -32,6 +32,10 @@ load ../compile/node
 load ../compile/node/reach
   find reach-statements
 
+load ./cert-tcb
+  find verification-verdict
+  find verification-verdict-name
+
 # one `base true` axiom and every rule/task that transitively
 # depends on it
 form axiom-entry
@@ -46,7 +50,15 @@ form axiom-entry
   link origin, like text
     need false
 
-# the full transitive axiom attribution for one program
+# one `mark open` claim and every downstream rule/task tainted by it
+form open-entry
+  link name, like text
+  link written, like text
+  link used-by, like list, like text
+  link origin, like text
+    need false
+
+# the full transitive axiom and open-claim attribution for one program
 form axiom-ledger
   link axioms, like list, like axiom-entry
   # maps both raw program name and stripped written name ->
@@ -55,6 +67,28 @@ form axiom-ledger
     like hash
       like text
       like list, like text
+  link open-claims, like list, like open-entry
+  # maps both raw program name and stripped written name ->
+  # sorted transitive `mark open` dependency names
+  link open-by-item
+    like hash
+      like text
+      like list, like text
+
+form axiom-policy
+  link name, like text
+  link allow-standard-axioms, like boolean
+  link allowed-axioms, like list, like text
+  link allow-open-claims, like boolean
+
+form trust-audit-verdict
+  link item-name, like text
+  link verdict, like verification-verdict
+  link verdict-name, like text
+  link axiom-dependencies, like list, like text
+  link unapproved-axioms, like list, like text
+  link open-dependencies, like list, like text
+  link detail, like text
 
 # ---- name stripping (`__in<g>_<k>`, matching compile/rolling.tree) ----
 task is-digit-char, mark private
@@ -378,7 +412,7 @@ task cites-in-reached, mark private
       case function
         fork test
           and
-            is-equal(axiom, true)
+            or(is-equal(axiom, true), is-equal(open, true))
             is-unequal(name, owner-name)
           hold
             push-unique(out, seen, name)
@@ -496,15 +530,17 @@ task axiom-ledger-of
   flex known, make hash
   flex by-written, make hash
   flex is-axiom, make hash
+  flex is-open, make hash
   flex axiom-standard, make hash
   flex axiom-order, make list
+  flex open-order, make list
   flex fn-order, make list
   flex fn-written, make hash
   flex fn-origin, make hash
   flex skip-all, make list
 
-  push(skip-all, 'span')
-  push(skip-all, 'binding')
+  skip-all.push('span')
+  skip-all.push('binding')
 
   firm all-reached, reach-statements(program, skip-all)
   flex tracked-statements, make list
@@ -516,8 +552,9 @@ task axiom-ledger-of
       case function
         link name
         link axiom
+        link open
         link span
-        push(tracked-statements, s)
+        tracked-statements.push(s)
 
         firm w, strip-in-suffix(name)
         flex origin-file, ''
@@ -532,7 +569,7 @@ task axiom-ledger-of
         fork test, is-equal(known.has(name), false)
           hold
             known.set(name, true)
-            push(fn-order, name)
+            fn-order.push(name)
             fn-written.set(name, w)
             fn-origin.set(name, origin-file)
 
@@ -542,7 +579,7 @@ task axiom-ledger-of
 
                 by-written.set(w, bucket)
 
-            push(by-written.get(w), name)
+            by-written.get(w).push(name)
 
         fork test, is-equal(axiom, true)
           hold
@@ -550,13 +587,20 @@ task axiom-ledger-of
               hold
                 is-axiom.set(name, true)
                 axiom-standard.set(name, is-standard-axiom-in(name, span.file))
-                push(axiom-order, name)
+                axiom-order.push(name)
               miss
                 # if any duplicate declaration is non-standard,
                 # mark non-standard
                 fork test, not(is-standard-axiom-in(name, span.file))
                   hold
                     axiom-standard.set(name, false)
+
+        fork test, is-equal(open, true)
+          hold
+            fork test, is-equal(is-open.has(name), false)
+              hold
+                is-open.set(name, true)
+                open-order.push(name)
 
       miss turn next
 
@@ -565,14 +609,14 @@ task axiom-ledger-of
 
     sift s
       case let
-        push(tracked-statements, s)
+        tracked-statements.push(s)
 
         firm w, strip-in-suffix(name)
 
         fork test, is-equal(known.has(name), false)
           hold
             known.set(name, true)
-            push(fn-order, name)
+            fn-order.push(name)
             fn-written.set(name, w)
 
             fork test, is-equal(by-written.has(w), false)
@@ -581,7 +625,7 @@ task axiom-ledger-of
 
                 by-written.set(w, bucket)
 
-            push(by-written.get(w), name)
+            by-written.get(w).push(name)
 
       miss turn next
 
@@ -598,7 +642,13 @@ task axiom-ledger-of
           take p
           pset.set(p.name, true)
 
-        firm found, direct-deps-of-statement(s, name, pset, known, by-written)
+        firm found
+          direct-deps-of-statement
+            bind target, s
+            bind owner-name, name
+            bind params-set, pset
+            bind known, known
+            bind by-written, by-written
 
         fork test, is-equal(deps.has(name), false)
           hold
@@ -608,11 +658,17 @@ task axiom-ledger-of
 
             walk found
               take d
-              push(existing, d)
+              existing.push(d)
 
       case let
         flex empty-params, make hash
-        firm found, direct-deps-of-statement(s, name, empty-params, known, by-written)
+        firm found
+          direct-deps-of-statement
+            bind target, s
+            bind owner-name, name
+            bind params-set, empty-params
+            bind known, known
+            bind by-written, by-written
 
         fork test, is-equal(deps.has(name), false)
           hold
@@ -622,14 +678,16 @@ task axiom-ledger-of
 
             walk found
               take d
-              push(existing, d)
+              existing.push(d)
 
       miss turn next
 
   # transitive closure from every function and top-level binding
-  # to reachable `base true` axioms
+  # to reachable `mark base` axioms AND `mark open` claims
   flex by-item, make hash
+  flex open-by-item, make hash
   flex reverse, make hash
+  flex open-reverse, make hash
 
   walk axiom-order
     take ax
@@ -637,30 +695,45 @@ task axiom-ledger-of
 
     reverse.set(ax, users)
 
+  walk open-order
+    take open-item
+    flex open-users, make list
+
+    open-reverse.set(open-item, open-users)
+
   walk fn-order
     take start
     flex visited, make hash
     flex queue, make list
     flex reached-axioms, make list
+    flex reached-open, make list
 
     visited.set(start, true)
-    push(queue, start)
+    queue.push(start)
 
     flex head, 0
 
     walk test
       hook test, is-below(head, queue.length)
       hook hold
-        firm cur, get(queue, head)
+        firm cur, queue.get(head)
         save head, add(head, 1)
 
         fork test, is-axiom.has(cur)
           hold
-            push(reached-axioms, fn-written.get(cur))
+            reached-axioms.push(fn-written.get(cur))
 
             fork test, is-unequal(cur, start)
               hold
-                push(reverse.get(cur), fn-written.get(start))
+                reverse.get(cur).push(fn-written.get(start))
+
+        fork test, is-open.has(cur)
+          hold
+            reached-open.push(fn-written.get(cur))
+
+            fork test, is-unequal(cur, start)
+              hold
+                open-reverse.get(cur).push(fn-written.get(start))
 
         fork test, deps.has(cur)
           hold
@@ -670,11 +743,13 @@ task axiom-ledger-of
               fork test, is-equal(visited.has(nxt), false)
                 hold
                   visited.set(nxt, true)
-                  push(queue, nxt)
+                  queue.push(nxt)
 
     firm sorted-ax, sorted-unique(reached-axioms)
+    firm sorted-open, sorted-unique(reached-open)
 
     by-item.set(start, sorted-ax)
+    open-by-item.set(start, sorted-open)
 
     firm w-start, fn-written.get(start)
 
@@ -682,17 +757,31 @@ task axiom-ledger-of
       hold
         by-item.set(w-start, sorted-ax)
       miss
-        # merge if two module-scoped items share a written name
         flex merged, make list
         walk by-item.get(w-start)
           take a
-          push(merged, a)
+          merged.push(a)
 
         walk sorted-ax
           take a
-          push(merged, a)
+          merged.push(a)
 
         by-item.set(w-start, sorted-unique(merged))
+
+    fork test, is-equal(open-by-item.has(w-start), false)
+      hold
+        open-by-item.set(w-start, sorted-open)
+      miss
+        flex merged-open, make list
+        walk open-by-item.get(w-start)
+          take o
+          merged-open.push(o)
+
+        walk sorted-open
+          take o
+          merged-open.push(o)
+
+        open-by-item.set(w-start, sorted-unique(merged-open))
 
   flex entries, make list
 
@@ -723,12 +812,34 @@ task axiom-ledger-of
             is-standard-axiom-from-origin(ax, origin-file)
         bind origin, origin-file
 
-    push(entries, entry)
+    entries.push(entry)
+
+  flex open-entries, make list
+
+  walk open-order
+    take open-item
+    firm w, fn-written.get(open-item)
+    flex origin-file, ''
+
+    fork test, fn-origin.has(open-item)
+      hold
+        save origin-file, fn-origin.get(open-item)
+
+    firm entry
+      make open-entry
+        bind name, open-item
+        bind written, w
+        bind used-by, sorted-unique(open-reverse.get(open-item))
+        bind origin, origin-file
+
+    open-entries.push(entry)
 
   back
     make axiom-ledger
       bind axioms, entries
       bind by-item, by-item
+      bind open-claims, open-entries
+      bind open-by-item, open-by-item
 
 # transitive axioms a named theorem, rule, or task depends on
 task axioms-of
@@ -746,6 +857,216 @@ task axioms-of
 
   flex empty, make list
   back empty
+
+# transitive `mark open` claims a named theorem, rule, or task depends on
+task open-dependencies-of
+  take ledger, like axiom-ledger
+  take name, like text
+  like list, like text
+
+  fork test, ledger.open-by-item.has(name)
+    hold back ledger.open-by-item.get(name)
+
+  firm stripped, strip-in-suffix(name)
+
+  fork test, ledger.open-by-item.has(stripped)
+    hold back ledger.open-by-item.get(stripped)
+
+  flex empty, make list
+  back empty
+
+task is-tainted-by-open
+  take ledger, like axiom-ledger
+  take name, like text
+  like boolean
+
+  back is-above(open-dependencies-of(ledger, name).length, 0)
+
+# ---- configurable allowed-axiom policies and 9-state trust audit ----
+
+task pure-constructive-policy
+  like axiom-policy
+
+  flex empty-allowed, like list, like text
+    make list
+
+  back
+    make axiom-policy
+      bind name, 'pure-constructive'
+      bind allow-standard-axioms, false
+      bind allowed-axioms, empty-allowed
+      bind allow-open-claims, false
+
+task classical-policy
+  like axiom-policy
+
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('prop-ext')
+  allowed.push('quotient-sound')
+  allowed.push('choice')
+  allowed.push('excluded-middle')
+
+  back
+    make axiom-policy
+      bind name, 'classical'
+      bind allow-standard-axioms, true
+      bind allowed-axioms, allowed
+      bind allow-open-claims, false
+
+task custom-axiom-policy
+  take name, like text
+  take allowed-axioms, like list, like text
+  take allow-open-claims, like boolean
+  like axiom-policy
+
+  back
+    make axiom-policy
+      bind name, name
+      bind allow-standard-axioms, false
+      bind allowed-axioms, allowed-axioms
+      bind allow-open-claims, allow-open-claims
+
+task policy-allows-axiom, mark private
+  take policy, like axiom-policy
+  take axiom-name, like text
+  like boolean
+
+  firm stripped, strip-in-suffix(axiom-name)
+
+  fork test
+    and
+      policy.allow-standard-axioms
+      is-standard-axiom-base-name(last-path-segment(stripped))
+    hold back true
+
+  walk policy.allowed-axioms
+    take allowed
+
+    fork test
+      or
+        is-equal(allowed, axiom-name)
+        is-equal(allowed, stripped)
+      hold back true
+
+  back false
+
+task item-is-declared-axiom, mark private
+  take ledger, like axiom-ledger
+  take name, like text
+  like boolean
+
+  firm stripped, strip-in-suffix(name)
+
+  walk ledger.axioms
+    take entry
+
+    fork test
+      or
+        is-equal(entry.name, name)
+        is-equal(entry.written, stripped)
+      hold back true
+
+  back false
+
+# Audit a rule or theorem against transitive `mark open` tainting
+# and the active `axiom-policy`. A theorem depending transitively on
+# ANY `mark open` claim NEVER receives `verified` status.
+task audit-item-trust
+  take ledger, like axiom-ledger
+  take name, like text
+  take policy, like axiom-policy
+  take kernel-checked, like boolean
+  like trust-audit-verdict
+
+  firm axiom-deps, axioms-of(ledger, name)
+  firm open-deps, open-dependencies-of(ledger, name)
+
+  flex unapproved, like list, like text
+    make list
+
+  walk axiom-deps
+    take axiom-name
+
+    fork test, not(policy-allows-axiom(policy, axiom-name))
+      hold
+        unapproved.push(axiom-name)
+
+  # 1. Transitive `mark open` tainting always blocks `verified`.
+  fork test, is-above(open-deps.length, 0)
+    hold
+      firm verdict-value, make verification-verdict.open
+
+      back
+        make trust-audit-verdict
+          bind item-name, name
+          bind verdict, verdict-value
+          bind verdict-name, verification-verdict-name(verdict-value)
+          bind axiom-dependencies, axiom-deps
+          bind unapproved-axioms, unapproved
+          bind open-dependencies, open-deps
+          bind detail
+            'tainted by transitive mark open dependencies ({open-deps.length})'
+
+  # 2. Unapproved `mark base` axioms fail closed under policy.
+  fork test, is-above(unapproved.length, 0)
+    hold
+      firm verdict-value, make verification-verdict.invalid
+
+      back
+        make trust-audit-verdict
+          bind item-name, name
+          bind verdict, verdict-value
+          bind verdict-name, verification-verdict-name(verdict-value)
+          bind axiom-dependencies, axiom-deps
+          bind unapproved-axioms, unapproved
+          bind open-dependencies, open-deps
+          bind detail
+            'policy {policy.name} refused {unapproved.length} unapproved axiom dependencies'
+
+  # 3. Declared `mark base` axioms report `axiomatic` when allowed.
+  fork test, item-is-declared-axiom(ledger, name)
+    hold
+      firm verdict-value, make verification-verdict.axiomatic
+
+      back
+        make trust-audit-verdict
+          bind item-name, name
+          bind verdict, verdict-value
+          bind verdict-name, verification-verdict-name(verdict-value)
+          bind axiom-dependencies, axiom-deps
+          bind unapproved-axioms, unapproved
+          bind open-dependencies, open-deps
+          bind detail, 'declared foundational axiom under policy {policy.name}'
+
+  # 4. Unchecked claims report `unknown`.
+  fork test, not(kernel-checked)
+    hold
+      firm verdict-value, make verification-verdict.unknown
+
+      back
+        make trust-audit-verdict
+          bind item-name, name
+          bind verdict, verdict-value
+          bind verdict-name, verification-verdict-name(verdict-value)
+          bind axiom-dependencies, axiom-deps
+          bind unapproved-axioms, unapproved
+          bind open-dependencies, open-deps
+          bind detail, 'no kernel verification certificate attached'
+
+  # 5. Cleanly verified!
+  firm verified-value, make verification-verdict.verified
+
+  back
+    make trust-audit-verdict
+      bind item-name, name
+      bind verdict, verified-value
+      bind verdict-name, verification-verdict-name(verified-value)
+      bind axiom-dependencies, axiom-deps
+      bind unapproved-axioms, unapproved
+      bind open-dependencies, open-deps
+      bind detail, 'verified cleanly under policy {policy.name}'
 
 # every non-standard axiom in the ledger (anything outside
 # prop-ext, quotient-sound, choice)
