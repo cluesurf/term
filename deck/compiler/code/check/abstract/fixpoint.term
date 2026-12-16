@@ -1,0 +1,1953 @@
+# Chaotic Iteration Fixpoint Engine with Widening Delay and
+# Narrowing Descent over Interval, Octagon, and Polyhedra
+# abstract domains.
+#
+# Automatically infers loop invariants on unannotated loops
+# (`walk` / `abstract-loop`) without requiring manual `hold`
+# annotations, and verifies array-bounds safety, non-negativity,
+# integer overflow freedom, and relational linear invariants.
+# Supports both standalone abstract IR and direct lowering from
+# Term compiler AST statements.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load ../../compile/node
+  find expression
+  find statement
+  find binary-op
+  find unary-op
+  find assign-op
+
+load ./interval
+  find interval-bound
+  find interval-value
+  find interval-environment
+  find make-finite-bound
+  find interval-bottom
+  find interval-top
+  find interval-constant
+  find interval-is-bottom
+  find interval-add
+  find interval-subtract
+  find interval-negate
+  find interval-multiply
+  find interval-divide
+  find interval-refine-less-equal
+  find interval-refine-less
+  find interval-refine-equal
+  find interval-environment-top
+  find interval-environment-bottom
+  find interval-environment-copy
+  find interval-environment-get
+  find interval-environment-set
+  find interval-environment-less-equal
+  find interval-environment-join
+  find interval-environment-widen
+  find interval-environment-narrow
+  find interval-to-text
+  find bound-less-equal
+
+load ./octagon
+  find octagon-state
+  find octagon-top
+  find octagon-bottom
+  find octagon-copy
+  find octagon-is-bottom
+  find octagon-ensure-variable
+  find octagon-add-upper-bound
+  find octagon-add-lower-bound
+  find octagon-add-constant-equal
+  find octagon-add-difference-upper
+  find octagon-add-sum-upper
+  find octagon-add-sum-lower
+  find octagon-add-less-equal
+  find octagon-add-less
+  find octagon-add-equal
+  find octagon-forget
+  find octagon-assign-increment
+  find octagon-assign-constant
+  find octagon-assign-offset
+  find octagon-assign-negated-offset
+  find octagon-less-equal
+  find octagon-join
+  find octagon-widen
+  find octagon-narrow
+  find octagon-query-interval
+  find octagon-query-difference-upper
+  find octagon-entails-less-equal
+  find octagon-entails-less
+  find octagon-describe-constraints
+
+load ./polyhedra
+  find linear-expression
+  find polyhedron-constraint
+  find polyhedron-state
+  find linear-constant
+  find linear-variable
+  find linear-scale
+  find linear-add
+  find linear-subtract
+  find constraint-from-less-equal
+  find polyhedron-top
+  find polyhedron-bottom
+  find polyhedron-is-bottom
+  find polyhedron-add-less-equal
+  find polyhedron-add-less
+  find polyhedron-add-equal
+  find polyhedron-entails-constraint
+  find polyhedron-less-equal
+  find polyhedron-assign-affine
+  find polyhedron-query-interval
+  find polyhedron-join
+  find polyhedron-widen
+  find polyhedron-narrow
+  find polyhedron-describe-constraints
+
+# ---- Abstract program IR ----
+
+form abstract-expression
+  case abstract-constant
+    link value, like number
+  case abstract-variable
+    link name, like text
+  case abstract-negate
+    link operand, like abstract-expression
+  case abstract-add
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case abstract-subtract
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case abstract-multiply
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case abstract-divide
+    link left, like abstract-expression
+    link right, like abstract-expression
+
+form abstract-condition
+  case condition-true
+  case condition-false
+  case condition-less
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case condition-less-equal
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case condition-greater
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case condition-greater-equal
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case condition-equal
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case condition-not-equal
+    link left, like abstract-expression
+    link right, like abstract-expression
+  case condition-and
+    link left, like abstract-condition
+    link right, like abstract-condition
+  case condition-or
+    link left, like abstract-condition
+    link right, like abstract-condition
+  case condition-not
+    link operand, like abstract-condition
+
+form abstract-statement
+  case abstract-let
+    link name, like text
+    link value, like abstract-expression
+  case abstract-assign
+    link name, like text
+    link value, like abstract-expression
+  case abstract-assume
+    link condition, like abstract-condition
+  case abstract-branch
+    link condition, like abstract-condition
+    link then-body, like list, like abstract-statement
+    link else-body, like list, like abstract-statement
+  case abstract-loop
+    link label, like text
+    link condition, like abstract-condition
+    link body, like list, like abstract-statement
+  case abstract-check-bounds
+    link label, like text
+    link index-variable, like text
+    link length-variable, like text
+  case abstract-check-non-negative
+    link label, like text
+    link variable-name, like text
+  case abstract-check-range
+    link label, like text
+    link variable-name, like text
+    link minimum-value, like number
+    link maximum-value, like number
+  case abstract-check-difference
+    link label, like text
+    link left-variable, like text
+    link right-variable, like text
+    link upper-bound, like number
+  case abstract-check-linear
+    link label, like text
+    link left, like abstract-expression
+    link right, like abstract-expression
+
+# ---- Unified abstract domain wrapper ----
+
+form abstract-domain-state
+  case interval-domain
+    link state, like interval-environment
+  case octagon-domain
+    link state, like octagon-state
+  case polyhedra-domain
+    link state, like polyhedron-state
+
+form fixpoint-configuration
+  # 'interval', 'octagon', or 'polyhedra'
+  link domain-kind, like text
+  link widening-delay, like number
+  link narrowing-iterations, like number
+  link maximum-iterations, like number
+
+form inferred-loop-invariant
+  link label, like text
+  link domain-kind, like text
+  link iterations-used, like number
+  link constraints, like list, like text
+  link state, like abstract-domain-state
+
+form safety-check-result
+  link label, like text
+  link kind, like text
+  link proved, like boolean
+  link detail, like text
+
+form fixpoint-report
+  link domain-kind, like text
+  link final-state, like abstract-domain-state
+  link loop-invariants, like list, like inferred-loop-invariant
+  link safety-checks, like list, like safety-check-result
+  link all-proved, like boolean
+
+task default-fixpoint-configuration
+  take domain-kind, like text
+  like fixpoint-configuration
+
+  back
+    make fixpoint-configuration
+      bind domain-kind, domain-kind
+      bind widening-delay, 2
+      bind narrowing-iterations, 3
+      bind maximum-iterations, 64
+
+task make-initial-domain-state
+  take domain-kind, like text
+  take variables, like list, like text
+  like abstract-domain-state
+
+  sift domain-kind
+    case 'interval'
+      back
+        make abstract-domain-state.interval-domain
+          bind state, interval-environment-top()
+    case 'octagon'
+      back make abstract-domain-state.octagon-domain, bind state, octagon-top(variables)
+    miss back make abstract-domain-state.polyhedra-domain, bind state, polyhedron-top()
+
+task domain-is-bottom
+  take wrapped, like abstract-domain-state
+  like boolean
+
+  sift wrapped
+    case interval-domain
+      link state, name env
+      back env.bottom
+    case octagon-domain
+      link state, name oct
+      back octagon-is-bottom(oct)
+    case polyhedra-domain
+      link state, name poly
+      back polyhedron-is-bottom(poly)
+
+task domain-less-equal
+  take left, like abstract-domain-state
+  take right, like abstract-domain-state
+  like boolean
+
+  sift left
+    case interval-domain
+      link state, name left-env
+
+      sift right
+        case interval-domain
+          link state, name right-env
+          back interval-environment-less-equal(left-env, right-env)
+        case octagon-domain
+          back false
+        case polyhedra-domain
+          back false
+
+    case octagon-domain
+      link state, name left-oct
+
+      sift right
+        case octagon-domain
+          link state, name right-oct
+          back octagon-less-equal(left-oct, right-oct)
+        case interval-domain
+          back false
+        case polyhedra-domain
+          back false
+
+    case polyhedra-domain
+      link state, name left-poly
+
+      sift right
+        case polyhedra-domain
+          link state, name right-poly
+          back polyhedron-less-equal(left-poly, right-poly)
+        case interval-domain
+          back false
+        case octagon-domain
+          back false
+
+task domain-join
+  take left, like abstract-domain-state
+  take right, like abstract-domain-state
+  like abstract-domain-state
+
+  sift left
+    case interval-domain
+      link state, name left-env
+
+      sift right
+        case interval-domain
+          link state, name right-env
+          back
+            make abstract-domain-state.interval-domain
+              bind state, interval-environment-join(left-env, right-env)
+        case octagon-domain
+          back left
+        case polyhedra-domain
+          back left
+
+    case octagon-domain
+      link state, name left-oct
+
+      sift right
+        case octagon-domain
+          link state, name right-oct
+          back
+            make abstract-domain-state.octagon-domain
+              bind state, octagon-join(left-oct, right-oct)
+        case interval-domain
+          back left
+        case polyhedra-domain
+          back left
+
+    case polyhedra-domain
+      link state, name left-poly
+
+      sift right
+        case polyhedra-domain
+          link state, name right-poly
+          back
+            make abstract-domain-state.polyhedra-domain
+              bind state, polyhedron-join(left-poly, right-poly)
+        case interval-domain
+          back left
+        case octagon-domain
+          back left
+
+task domain-widen
+  take previous, like abstract-domain-state
+  take next, like abstract-domain-state
+  like abstract-domain-state
+
+  sift previous
+    case interval-domain
+      link state, name prev-env
+
+      sift next
+        case interval-domain
+          link state, name next-env
+          back
+            make abstract-domain-state.interval-domain
+              bind state, interval-environment-widen(prev-env, next-env)
+        case octagon-domain
+          back previous
+        case polyhedra-domain
+          back previous
+
+    case octagon-domain
+      link state, name prev-oct
+
+      sift next
+        case octagon-domain
+          link state, name next-oct
+          back
+            make abstract-domain-state.octagon-domain
+              bind state, octagon-widen(prev-oct, next-oct)
+        case interval-domain
+          back previous
+        case polyhedra-domain
+          back previous
+
+    case polyhedra-domain
+      link state, name prev-poly
+
+      sift next
+        case polyhedra-domain
+          link state, name next-poly
+          back
+            make abstract-domain-state.polyhedra-domain
+              bind state, polyhedron-widen(prev-poly, next-poly)
+        case interval-domain
+          back previous
+        case octagon-domain
+          back previous
+
+task domain-narrow
+  take previous, like abstract-domain-state
+  take next, like abstract-domain-state
+  like abstract-domain-state
+
+  sift previous
+    case interval-domain
+      link state, name prev-env
+
+      sift next
+        case interval-domain
+          link state, name next-env
+          back
+            make abstract-domain-state.interval-domain
+              bind state, interval-environment-narrow(prev-env, next-env)
+        case octagon-domain
+          back previous
+        case polyhedra-domain
+          back previous
+
+    case octagon-domain
+      link state, name prev-oct
+
+      sift next
+        case octagon-domain
+          link state, name next-oct
+          back
+            make abstract-domain-state.octagon-domain
+              bind state, octagon-narrow(prev-oct, next-oct)
+        case interval-domain
+          back previous
+        case polyhedra-domain
+          back previous
+
+    case polyhedra-domain
+      link state, name prev-poly
+
+      sift next
+        case polyhedra-domain
+          link state, name next-poly
+          back
+            make abstract-domain-state.polyhedra-domain
+              bind state, polyhedron-narrow(prev-poly, next-poly)
+        case interval-domain
+          back previous
+        case octagon-domain
+          back previous
+
+task domain-query-interval
+  take wrapped, like abstract-domain-state
+  take variable-name, like text
+  like interval-value
+
+  sift wrapped
+    case interval-domain
+      link state, name env
+      back interval-environment-get(env, variable-name)
+    case octagon-domain
+      link state, name oct
+      back octagon-query-interval(oct, variable-name)
+    case polyhedra-domain
+      link state, name poly
+      back polyhedron-query-interval(poly, variable-name)
+
+task domain-describe
+  take wrapped, like abstract-domain-state
+  like list, like text
+
+  sift wrapped
+    case interval-domain
+      link state, name env
+      flex lines, like list, like text
+        make list
+
+      fork test, env.bottom
+        hold
+          lines.push('bottom')
+          back lines
+
+      walk env.bindings.keys()
+        take var-name
+        firm text-range, interval-to-text(interval-environment-get(env, var-name))
+
+        lines.push('{var-name} in {text-range}')
+
+      back lines
+
+    case octagon-domain
+      link state, name oct
+      back octagon-describe-constraints(oct)
+    case polyhedra-domain
+      link state, name poly
+      back polyhedron-describe-constraints(poly)
+
+# ---- Expression evaluation and affine extraction ----
+
+task eval-interval-expression, mark roam
+  take environment, like interval-environment
+  take expr, like abstract-expression
+  like interval-value
+
+  sift expr
+    case abstract-constant
+      link value, name constant-val
+      back interval-constant(constant-val)
+    case abstract-variable
+      link name, name var-name
+      back interval-environment-get(environment, var-name)
+    case abstract-negate
+      link operand, name inner
+      back interval-negate(eval-interval-expression(environment, inner))
+
+    case abstract-add
+      link left, name lhs
+      link right, name rhs
+      back
+        interval-add eval-interval-expression(environment, lhs)
+          eval-interval-expression(environment, rhs)
+
+    case abstract-subtract
+      link left, name lhs
+      link right, name rhs
+      back
+        interval-subtract eval-interval-expression(environment, lhs)
+          eval-interval-expression(environment, rhs)
+
+    case abstract-multiply
+      link left, name lhs
+      link right, name rhs
+      back
+        interval-multiply eval-interval-expression(environment, lhs)
+          eval-interval-expression(environment, rhs)
+
+    case abstract-divide
+      link left, name lhs
+      link right, name rhs
+      back
+        interval-divide eval-interval-expression(environment, lhs)
+          eval-interval-expression(environment, rhs)
+
+task try-linearize-expression, mark roam
+  take expr, like abstract-expression
+  like maybe, like linear-expression
+
+  sift expr
+    case abstract-constant
+      link value, name constant-val
+      back make some, bind value, linear-constant(constant-val)
+    case abstract-variable
+      link name, name var-name
+      back make some, bind value, linear-variable(var-name)
+
+    case abstract-negate
+      link operand, name inner
+
+      sift try-linearize-expression(inner)
+        case some
+          link value, name inner-lin
+          back make some, bind value, linear-scale(inner-lin, -1)
+        case none
+          back make none
+
+    case abstract-add
+      link left, name lhs
+      link right, name rhs
+
+      sift try-linearize-expression(lhs)
+        case some
+          link value, name left-lin
+
+          sift try-linearize-expression(rhs)
+            case some
+              link value, name right-lin
+              back make some, bind value, linear-add(left-lin, right-lin)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case abstract-subtract
+      link left, name lhs
+      link right, name rhs
+
+      sift try-linearize-expression(lhs)
+        case some
+          link value, name left-lin
+
+          sift try-linearize-expression(rhs)
+            case some
+              link value, name right-lin
+              back make some, bind value, linear-subtract(left-lin, right-lin)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case abstract-multiply
+      link left, name lhs
+      link right, name rhs
+
+      sift try-linearize-expression(lhs)
+        case some
+          link value, name left-lin
+
+          sift try-linearize-expression(rhs)
+            case some
+              link value, name right-lin
+
+              fork test, is-equal(left-lin.coefficients.length, 0)
+                hold
+                  back make some, bind value, linear-scale(right-lin, left-lin.constant)
+              fork test, is-equal(right-lin.coefficients.length, 0)
+                hold
+                  back make some, bind value, linear-scale(left-lin, right-lin.constant)
+
+              back make none
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case abstract-divide
+      back make none
+
+# ---- Assignment transfer across all 3 domains ----
+
+task domain-assign
+  take wrapped, like abstract-domain-state
+  take target-variable, like text
+  take expr, like abstract-expression
+  like abstract-domain-state
+
+  sift wrapped
+    case interval-domain
+      link state, name env
+      firm evaluated, eval-interval-expression(env, expr)
+
+      back
+        make abstract-domain-state.interval-domain
+          bind state, interval-environment-set(env, target-variable, evaluated)
+
+    case octagon-domain
+      link state, name oct
+      firm updated, octagon-assign-expression(oct, target-variable, expr)
+
+      back make abstract-domain-state.octagon-domain, bind state, updated
+
+    case polyhedra-domain
+      link state, name poly
+
+      sift try-linearize-expression(expr)
+        case some
+          link value, name linear-rhs
+          back
+            make abstract-domain-state.polyhedra-domain
+              bind state, polyhedron-assign-affine(poly, target-variable, linear-rhs)
+        case none
+          # Sound fallback: forget target variable when RHS is
+          # nonlinear.
+          back
+            make abstract-domain-state.polyhedra-domain
+              bind state, polyhedron-assign-unknown(poly, target-variable)
+
+task polyhedron-assign-unknown
+  take poly, like polyhedron-state
+  take target-variable, like text
+  like polyhedron-state
+
+  # Non-invertible forget via assigning an unconstrained fresh
+  # name is equivalent to projection.
+  firm fresh-linear, linear-variable('__unknown_rhs__')
+  firm step-one, polyhedron-assign-affine(poly, target-variable, fresh-linear)
+
+  # Project out the dummy variable so target becomes
+  # unconstrained.
+  flex kept, like list, like polyhedron-constraint
+    make list
+
+  walk step-one.constraints
+    take constraint
+
+    fork test, not(constraint.coefficients.has('__unknown_rhs__'))
+      hold
+        kept.push(constraint)
+
+  back
+    make polyhedron-state
+      bind constraints, kept
+      bind bottom, step-one.bottom
+
+task octagon-assign-expression
+  take oct, like octagon-state
+  take target-variable, like text
+  take expr, like abstract-expression
+  like octagon-state
+
+  fork test, octagon-is-bottom(oct)
+    hold back oct
+
+  sift try-linearize-expression(expr)
+    case some
+      link value, name lin
+      firm count, lin.coefficients.length
+
+      # Constant assignment `x := c`
+      fork test, is-equal(count, 0)
+        hold
+          back octagon-assign-constant(oct, target-variable, lin.constant)
+
+      # Single-variable affine `x := +-y + c`
+      fork test, is-equal(count, 1)
+        hold
+          firm var-keys, lin.coefficients.keys()
+          firm source-var, get(var-keys, 0)
+          firm coeff, lin.coefficients.get-or(source-var, 0)
+
+          fork test, is-equal(coeff, 1)
+            hold
+              back octagon-assign-offset(oct, target-variable, source-var, lin.constant)
+          fork test, is-equal(coeff, -1)
+            hold
+              back
+                octagon-assign-negated-offset oct
+                  target-variable
+                  source-var
+                  lin.constant
+
+      # Sound interval fallback for general linear forms like
+      # `x := 2*y + z`
+      flex env, interval-environment-top()
+
+      walk oct.variables
+        take var-name
+        save env
+          interval-environment-set(env, var-name, octagon-query-interval(oct, var-name))
+
+      firm evaluated, eval-interval-expression(env, expr)
+      flex next-oct, octagon-forget(oct, target-variable)
+
+      sift evaluated
+        case bottom
+          back octagon-bottom(next-oct.variables)
+
+        case range
+          link lower, name lo
+          link upper, name hi
+
+          sift lo
+            case finite
+              link value, name lo-val
+              save next-oct, octagon-add-lower-bound(next-oct, target-variable, lo-val)
+            case negative-infinity
+              save next-oct, next-oct
+            case positive-infinity
+              save next-oct, next-oct
+
+          sift hi
+            case finite
+              link value, name hi-val
+              save next-oct, octagon-add-upper-bound(next-oct, target-variable, hi-val)
+            case positive-infinity
+              save next-oct, next-oct
+            case negative-infinity
+              save next-oct, next-oct
+
+          back next-oct
+
+    case none
+      back octagon-forget(oct, target-variable)
+
+# ---- Guard (condition) transfer across all 3 domains ----
+
+task negate-abstract-condition, mark roam
+  take condition, like abstract-condition
+  like abstract-condition
+
+  sift condition
+    case condition-true
+      back make abstract-condition.condition-false
+    case condition-false
+      back make abstract-condition.condition-true
+
+    case condition-less
+      link left, name lhs
+      link right, name rhs
+      back
+        make abstract-condition.condition-greater-equal
+          bind left, lhs
+          bind right, rhs
+
+    case condition-less-equal
+      link left, name lhs
+      link right, name rhs
+      back
+        make abstract-condition.condition-greater
+          bind left, lhs
+          bind right, rhs
+
+    case condition-greater
+      link left, name lhs
+      link right, name rhs
+      back
+        make abstract-condition.condition-less-equal
+          bind left, lhs
+          bind right, rhs
+
+    case condition-greater-equal
+      link left, name lhs
+      link right, name rhs
+      back
+        make abstract-condition.condition-less
+          bind left, lhs
+          bind right, rhs
+
+    case condition-equal
+      link left, name lhs
+      link right, name rhs
+      back
+        make abstract-condition.condition-not-equal
+          bind left, lhs
+          bind right, rhs
+
+    case condition-not-equal
+      link left, name lhs
+      link right, name rhs
+      back
+        make abstract-condition.condition-equal
+          bind left, lhs
+          bind right, rhs
+
+    case condition-and
+      link left, name lhs
+      link right, name rhs
+      back
+        make abstract-condition.condition-or
+          bind left, negate-abstract-condition(lhs)
+          bind right, negate-abstract-condition(rhs)
+
+    case condition-or
+      link left, name lhs
+      link right, name rhs
+      back
+        make abstract-condition.condition-and
+          bind left, negate-abstract-condition(lhs)
+          bind right, negate-abstract-condition(rhs)
+
+    case condition-not
+      link operand, name inner
+      back inner
+
+task octagon-apply-linear-le
+  take oct, like octagon-state
+  take lhs, like linear-expression
+  take rhs, like linear-expression
+  like octagon-state
+
+  # `lhs <= rhs` <=>
+  # `(lhs - rhs).coefficients <= -(lhs - rhs).constant`
+  firm diff, linear-subtract(lhs, rhs)
+  firm bound, subtract(0, diff.constant)
+  firm count, diff.coefficients.length
+
+  fork test, is-equal(count, 0)
+    hold
+      fork test, is-below(bound, 0)
+        hold back octagon-bottom(oct.variables)
+
+      back oct
+
+  fork test, is-equal(count, 1)
+    hold
+      firm keys, diff.coefficients.keys()
+      firm var-name, get(keys, 0)
+      firm coeff, diff.coefficients.get-or(var-name, 0)
+
+      fork test, is-equal(coeff, 1)
+        hold back octagon-add-upper-bound(oct, var-name, bound)
+      fork test, is-equal(coeff, -1)
+        hold
+          back octagon-add-lower-bound(oct, var-name, subtract(0, bound))
+
+      back oct
+
+  fork test, is-equal(count, 2)
+    hold
+      firm keys, diff.coefficients.keys()
+      firm var-a, get(keys, 0)
+      firm var-b, get(keys, 1)
+      firm ca, diff.coefficients.get-or(var-a, 0)
+      firm cb, diff.coefficients.get-or(var-b, 0)
+
+      fork test, and(is-equal(ca, 1), is-equal(cb, -1))
+        hold
+          back octagon-add-difference-upper(oct, var-a, var-b, bound)
+      fork test, and(is-equal(ca, -1), is-equal(cb, 1))
+        hold
+          back octagon-add-difference-upper(oct, var-b, var-a, bound)
+      fork test, and(is-equal(ca, 1), is-equal(cb, 1))
+        hold
+          back octagon-add-sum-upper(oct, var-a, var-b, bound)
+      fork test, and(is-equal(ca, -1), is-equal(cb, -1))
+        hold
+          back octagon-add-sum-lower(oct, var-a, var-b, subtract(0, bound))
+
+  back oct
+
+task interval-apply-comparison
+  take env, like interval-environment
+  take lhs, like abstract-expression
+  take rhs, like abstract-expression
+  take strict, like boolean
+  like interval-environment
+
+  fork test, env.bottom
+    hold back env
+
+  firm left-val, eval-interval-expression(env, lhs)
+  firm right-val, eval-interval-expression(env, rhs)
+  flex refined-pair, interval-refine-less-equal(left-val, right-val)
+
+  fork test, strict
+    hold
+      save refined-pair, interval-refine-less(left-val, right-val)
+
+  fork test
+    or
+      interval-is-bottom(refined-pair.left)
+      interval-is-bottom(refined-pair.right)
+    hold back interval-environment-bottom()
+
+  flex next-env, interval-environment-copy(env)
+
+  sift lhs
+    case abstract-variable
+      link name, name left-var
+      save next-env, interval-environment-set(next-env, left-var, refined-pair.left)
+    miss save next-env, next-env
+
+  sift rhs
+    case abstract-variable
+      link name, name right-var
+      save next-env, interval-environment-set(next-env, right-var, refined-pair.right)
+    miss save next-env, next-env
+
+  back next-env
+
+task domain-guard-less-equal
+  take wrapped, like abstract-domain-state
+  take lhs, like abstract-expression
+  take rhs, like abstract-expression
+  take strict, like boolean
+  like abstract-domain-state
+
+  sift wrapped
+    case interval-domain
+      link state, name env
+      back
+        make abstract-domain-state.interval-domain
+          bind state, interval-apply-comparison(env, lhs, rhs, strict)
+
+    case octagon-domain
+      link state, name oct
+
+      sift try-linearize-expression(lhs)
+        case some
+          link value, name lin-l
+
+          sift try-linearize-expression(rhs)
+            case some
+              link value, name lin-r
+              flex adjusted-l, lin-l
+
+              fork test, strict
+                hold
+                  save adjusted-l, linear-add(lin-l, linear-constant(1))
+
+              back
+                make abstract-domain-state.octagon-domain
+                  bind state, octagon-apply-linear-le(oct, adjusted-l, lin-r)
+
+            case none
+              back wrapped
+
+        case none
+          back wrapped
+
+    case polyhedra-domain
+      link state, name poly
+
+      sift try-linearize-expression(lhs)
+        case some
+          link value, name lin-l
+
+          sift try-linearize-expression(rhs)
+            case some
+              link value, name lin-r
+
+              fork test, strict
+                hold
+                  back
+                    make abstract-domain-state.polyhedra-domain
+                      bind state, polyhedron-add-less(poly, lin-l, lin-r)
+
+              back
+                make abstract-domain-state.polyhedra-domain
+                  bind state, polyhedron-add-less-equal(poly, lin-l, lin-r)
+
+            case none
+              back wrapped
+
+        case none
+          back wrapped
+
+task domain-guard, mark roam
+  take wrapped, like abstract-domain-state
+  take condition, like abstract-condition
+  like abstract-domain-state
+
+  fork test, domain-is-bottom(wrapped)
+    hold back wrapped
+
+  sift condition
+    case condition-true
+      back wrapped
+
+    case condition-false
+      sift wrapped
+        case interval-domain
+          back
+            make abstract-domain-state.interval-domain
+              bind state, interval-environment-bottom()
+        case octagon-domain
+          link state, name oct
+          back
+            make abstract-domain-state.octagon-domain
+              bind state, octagon-bottom(oct.variables)
+        case polyhedra-domain
+          back
+            make abstract-domain-state.polyhedra-domain, bind state, polyhedron-bottom()
+
+    case condition-less
+      link left, name lhs
+      link right, name rhs
+      back domain-guard-less-equal(wrapped, lhs, rhs, true)
+    case condition-less-equal
+      link left, name lhs
+      link right, name rhs
+      back domain-guard-less-equal(wrapped, lhs, rhs, false)
+    case condition-greater
+      link left, name lhs
+      link right, name rhs
+      back domain-guard-less-equal(wrapped, rhs, lhs, true)
+    case condition-greater-equal
+      link left, name lhs
+      link right, name rhs
+      back domain-guard-less-equal(wrapped, rhs, lhs, false)
+    case condition-equal
+      link left, name lhs
+      link right, name rhs
+      firm step-one, domain-guard-less-equal(wrapped, lhs, rhs, false)
+
+      back domain-guard-less-equal(step-one, rhs, lhs, false)
+
+    case condition-not-equal
+      link left, name lhs
+      link right, name rhs
+      firm less-branch, domain-guard-less-equal(wrapped, lhs, rhs, true)
+      firm greater-branch, domain-guard-less-equal(wrapped, rhs, lhs, true)
+
+      back domain-join(less-branch, greater-branch)
+
+    case condition-and
+      link left, name lhs
+      link right, name rhs
+      firm after-left, domain-guard(wrapped, lhs)
+
+      back domain-guard(after-left, rhs)
+
+    case condition-or
+      link left, name lhs
+      link right, name rhs
+      firm left-state, domain-guard(wrapped, lhs)
+      firm right-state, domain-guard(wrapped, rhs)
+
+      back domain-join(left-state, right-state)
+
+    case condition-not
+      link operand, name inner
+      back domain-guard(wrapped, negate-abstract-condition(inner))
+
+# ---- Safety assertion checks against inferred abstract state ----
+
+task check-non-negative-in-domain
+  take wrapped, like abstract-domain-state
+  take variable-name, like text
+  like boolean
+
+  fork test, domain-is-bottom(wrapped)
+    hold back true
+
+  firm range, domain-query-interval(wrapped, variable-name)
+
+  sift range
+    case bottom
+      back true
+    case range
+      link lower, name lo
+      back bound-less-equal(make-finite-bound(0), lo)
+
+task check-range-in-domain
+  take wrapped, like abstract-domain-state
+  take variable-name, like text
+  take minimum-value, like number
+  take maximum-value, like number
+  like boolean
+
+  fork test, domain-is-bottom(wrapped)
+    hold back true
+
+  firm range, domain-query-interval(wrapped, variable-name)
+
+  sift range
+    case bottom
+      back true
+
+    case range
+      link lower, name lo
+      link upper, name hi
+      back
+        and
+          bound-less-equal(make-finite-bound(minimum-value), lo)
+          bound-less-equal(hi, make-finite-bound(maximum-value))
+
+task check-difference-in-domain
+  take wrapped, like abstract-domain-state
+  take left-variable, like text
+  take right-variable, like text
+  take upper-bound, like number
+  like boolean
+
+  fork test, domain-is-bottom(wrapped)
+    hold back true
+
+  sift wrapped
+    case interval-domain
+      link state, name env
+      firm left-range, interval-environment-get(env, left-variable)
+      firm right-range, interval-environment-get(env, right-variable)
+      firm diff-range, interval-subtract(left-range, right-range)
+
+      sift diff-range
+        case bottom
+          back true
+        case range
+          link upper, name diff-hi
+          back bound-less-equal(diff-hi, make-finite-bound(upper-bound))
+
+    case octagon-domain
+      link state, name oct
+      firm diff-hi, octagon-query-difference-upper(oct, left-variable, right-variable)
+
+      back bound-less-equal(diff-hi, make-finite-bound(upper-bound))
+
+    case polyhedra-domain
+      link state, name poly
+      firm diff-expr
+        linear-subtract(linear-variable(left-variable), linear-variable(right-variable))
+      firm target-c, constraint-from-less-equal(diff-expr, linear-constant(upper-bound))
+
+      back polyhedron-entails-constraint(poly, target-c)
+
+task check-bounds-in-domain
+  take wrapped, like abstract-domain-state
+  take index-variable, like text
+  take length-variable, like text
+  like boolean
+
+  # `0 <= index < length` <=> `index >= 0` AND
+  # `index - length <= -1`.
+  back
+    and
+      check-non-negative-in-domain(wrapped, index-variable)
+      check-difference-in-domain(wrapped, index-variable, length-variable, -1)
+
+task check-linear-in-domain
+  take wrapped, like abstract-domain-state
+  take left-expr, like abstract-expression
+  take right-expr, like abstract-expression
+  like boolean
+
+  fork test, domain-is-bottom(wrapped)
+    hold back true
+
+  sift wrapped
+    case polyhedra-domain
+      link state, name poly
+
+      sift try-linearize-expression(left-expr)
+        case some
+          link value, name lin-l
+
+          sift try-linearize-expression(right-expr)
+            case some
+              link value, name lin-r
+              back
+                polyhedron-entails-constraint poly
+                  constraint-from-less-equal(lin-l, lin-r)
+            case none
+              back false
+
+        case none
+          back false
+
+    case octagon-domain
+      # Check via adding negation and testing emptiness.
+      firm negated-state, domain-guard-less-equal(wrapped, right-expr, left-expr, true)
+      back domain-is-bottom(negated-state)
+    case interval-domain
+      firm negated-state, domain-guard-less-equal(wrapped, right-expr, left-expr, true)
+      back domain-is-bottom(negated-state)
+
+# ---- Chaotic iteration execution engine ----
+
+form execution-accumulator
+  link state, like abstract-domain-state
+  link invariants, like list, like inferred-loop-invariant
+  link checks, like list, like safety-check-result
+
+task execute-abstract-statements, mark roam
+  take statements, like list, like abstract-statement
+  take initial-state, like abstract-domain-state
+  take configuration, like fixpoint-configuration
+  take record-checks, like boolean
+  like execution-accumulator
+
+  flex current-state, initial-state
+  flex invariants, like list, like inferred-loop-invariant
+    make list
+  flex checks, like list, like safety-check-result
+    make list
+
+  walk statements
+    take stmt
+
+    fork test, domain-is-bottom(current-state)
+      hold
+        save current-state, current-state
+      miss
+        sift stmt
+          case abstract-let
+            link name, name var-name
+            link value, name rhs
+            save current-state, domain-assign(current-state, var-name, rhs)
+          case abstract-assign
+            link name, name var-name
+            link value, name rhs
+            save current-state, domain-assign(current-state, var-name, rhs)
+          case abstract-assume
+            link condition, name cond
+            save current-state, domain-guard(current-state, cond)
+
+          case abstract-branch
+            link condition, name cond
+            link then-body, name then-stmts
+            link else-body, name else-stmts
+            firm then-in, domain-guard(current-state, cond)
+            firm else-in, domain-guard(current-state, negate-abstract-condition(cond))
+            firm then-res
+              execute-abstract-statements then-stmts
+                then-in
+                configuration
+                record-checks
+            firm else-res
+              execute-abstract-statements else-stmts
+                else-in
+                configuration
+                record-checks
+
+            walk then-res.invariants
+              take inv
+              invariants.push(inv)
+
+            walk else-res.invariants
+              take inv
+              invariants.push(inv)
+
+            walk then-res.checks
+              take chk
+              checks.push(chk)
+
+            walk else-res.checks
+              take chk
+              checks.push(chk)
+
+            save current-state, domain-join(then-res.state, else-res.state)
+
+          case abstract-loop
+            link label, name loop-label
+            link condition, name loop-cond
+            link body, name loop-body
+            firm entry-state, current-state
+            flex head-state, entry-state
+            flex iteration, 0
+            flex converged, false
+
+            # Ascending chaotic iteration with widening delay.
+            walk test
+              hook test
+                and
+                  is-below(iteration, configuration.maximum-iterations)
+                  not(converged)
+              hook hold
+                firm body-in, domain-guard(head-state, loop-cond)
+                firm body-res
+                  execute-abstract-statements(loop-body, body-in, configuration, false)
+                firm next-joined, domain-join(entry-state, body-res.state)
+
+                fork test, domain-less-equal(next-joined, head-state)
+                  hold
+                    save converged, true
+                  miss
+                    fork test, is-below(iteration, configuration.widening-delay)
+                      hold
+                        save head-state, next-joined
+                      miss
+                        save head-state, domain-widen(head-state, next-joined)
+
+                save iteration, add(iteration, 1)
+
+            # Descending narrowing phase to recover tight
+            # upper/lower bounds.
+            flex narrow-step, 0
+
+            walk test
+              hook test, is-below(narrow-step, configuration.narrowing-iterations)
+              hook hold
+                firm body-in, domain-guard(head-state, loop-cond)
+                firm body-res
+                  execute-abstract-statements(loop-body, body-in, configuration, false)
+                firm next-joined, domain-join(entry-state, body-res.state)
+                firm narrowed, domain-narrow(head-state, next-joined)
+                save head-state, narrowed
+                save narrow-step, add(narrow-step, 1)
+
+            fork test, record-checks
+              hold
+                invariants.push
+                  make inferred-loop-invariant
+                    bind label, loop-label
+                    bind domain-kind, configuration.domain-kind
+                    bind iterations-used, iteration
+                    bind constraints, domain-describe(head-state)
+                    bind state, head-state
+
+                # Final verification pass over the loop body
+                # under the inferred invariant.
+                firm verified-body-in, domain-guard(head-state, loop-cond)
+                firm verified-body
+                  execute-abstract-statements loop-body
+                    verified-body-in
+                    configuration
+                    true
+
+                walk verified-body.invariants
+                  take nested-inv
+                  invariants.push(nested-inv)
+
+                walk verified-body.checks
+                  take nested-chk
+                  checks.push(nested-chk)
+
+            # Exit state after loop terminates
+            # (`not(loop-cond)`).
+            save current-state
+              domain-guard(head-state, negate-abstract-condition(loop-cond))
+
+          case abstract-check-bounds
+            link label, name check-label
+            link index-variable, name idx-var
+            link length-variable, name len-var
+
+            fork test, record-checks
+              hold
+                firm ok, check-bounds-in-domain(current-state, idx-var, len-var)
+
+                checks.push
+                  make safety-check-result
+                    bind label, check-label
+                    bind kind, 'array-bounds'
+                    bind proved, ok
+                    bind detail, '0 <= {idx-var} < {len-var}'
+
+          case abstract-check-non-negative
+            link label, name check-label
+            link variable-name, name target-var
+
+            fork test, record-checks
+              hold
+                firm ok, check-non-negative-in-domain(current-state, target-var)
+
+                checks.push
+                  make safety-check-result
+                    bind label, check-label
+                    bind kind, 'non-negative'
+                    bind proved, ok
+                    bind detail, '{target-var} >= 0'
+
+          case abstract-check-range
+            link label, name check-label
+            link variable-name, name target-var
+            link minimum-value, name min-val
+            link maximum-value, name max-val
+
+            fork test, record-checks
+              hold
+                firm ok
+                  check-range-in-domain(current-state, target-var, min-val, max-val)
+
+                checks.push
+                  make safety-check-result
+                    bind label, check-label
+                    bind kind, 'overflow-range'
+                    bind proved, ok
+                    bind detail, '{min-val} <= {target-var} <= {max-val}'
+
+          case abstract-check-difference
+            link label, name check-label
+            link left-variable, name left-var
+            link right-variable, name right-var
+            link upper-bound, name bound-val
+
+            fork test, record-checks
+              hold
+                firm ok
+                  check-difference-in-domain current-state
+                    left-var
+                    right-var
+                    bound-val
+
+                checks.push
+                  make safety-check-result
+                    bind label, check-label
+                    bind kind, 'relational-difference'
+                    bind proved, ok
+                    bind detail, '{left-var} - {right-var} <= {bound-val}'
+
+          case abstract-check-linear
+            link label, name check-label
+            link left, name left-expr
+            link right, name right-expr
+
+            fork test, record-checks
+              hold
+                firm ok, check-linear-in-domain(current-state, left-expr, right-expr)
+
+                checks.push
+                  make safety-check-result
+                    bind label, check-label
+                    bind kind, 'linear-invariant'
+                    bind proved, ok
+                    bind detail, check-label
+
+  back
+    make execution-accumulator
+      bind state, current-state
+      bind invariants, invariants
+      bind checks, checks
+
+task run-abstract-analysis
+  take statements, like list, like abstract-statement
+  take initial-variables, like list, like text
+  take configuration, like fixpoint-configuration
+  like fixpoint-report
+
+  firm initial-state
+    make-initial-domain-state(configuration.domain-kind, initial-variables)
+  firm result
+    execute-abstract-statements(statements, initial-state, configuration, true)
+  flex all-ok, true
+
+  walk result.checks
+    take check-item
+
+    fork test, not(check-item.proved)
+      hold
+        save all-ok, false
+
+  back
+    make fixpoint-report
+      bind domain-kind, configuration.domain-kind
+      bind final-state, result.state
+      bind loop-invariants, result.invariants
+      bind safety-checks, result.checks
+      bind all-proved, all-ok
+
+# ---- Direct lowering from Term compiler AST (`statement` / `expression`) ----
+
+task lower-term-expression-to-abstract, mark roam
+  take node, like expression
+  like maybe, like abstract-expression
+
+  sift node
+    case integer
+      link value, name int-val
+      back
+        make some
+          bind value, make abstract-expression.abstract-constant, bind value, int-val
+    case variable
+      link name, name var-name
+      back
+        make some
+          bind value, make abstract-expression.abstract-variable, bind name, var-name
+
+    case unary
+      link op, name unary-operator
+      link operand, name inner
+
+      sift unary-operator
+        case negate
+          sift lower-term-expression-to-abstract(inner)
+            case some
+              link value, name lowered-inner
+              back
+                make some
+                  bind value
+                    make abstract-expression.abstract-negate
+                      bind operand, lowered-inner
+
+            case none
+              back make none
+
+        case not
+          back make none
+
+    case binary
+      link op, name binary-operator
+      link left, name lhs
+      link right, name rhs
+
+      sift lower-term-expression-to-abstract(lhs)
+        case none
+          back make none
+
+        case some
+          link value, name lowered-l
+
+          sift lower-term-expression-to-abstract(rhs)
+            case none
+              back make none
+
+            case some
+              link value, name lowered-r
+
+              sift binary-operator
+                case plus
+                  back
+                    make some
+                      bind value
+                        make abstract-expression.abstract-add
+                          bind left, lowered-l
+                          bind right, lowered-r
+
+                case minus
+                  back
+                    make some
+                      bind value
+                        make abstract-expression.abstract-subtract
+                          bind left, lowered-l
+                          bind right, lowered-r
+
+                case times
+                  back
+                    make some
+                      bind value
+                        make abstract-expression.abstract-multiply
+                          bind left, lowered-l
+                          bind right, lowered-r
+
+                case divide
+                  back
+                    make some
+                      bind value
+                        make abstract-expression.abstract-divide
+                          bind left, lowered-l
+                          bind right, lowered-r
+
+                miss back make none
+
+    miss back make none
+
+task lower-term-condition-to-abstract, mark roam
+  take node, like expression
+  like maybe, like abstract-condition
+
+  sift node
+    case boolean
+      link value, name flag
+
+      fork test, flag
+        hold
+          back make some, bind value, make abstract-condition.condition-true
+
+      back make some, bind value, make abstract-condition.condition-false
+
+    case unary
+      link op, name unary-operator
+      link operand, name inner
+
+      sift unary-operator
+        case not
+          sift lower-term-condition-to-abstract(inner)
+            case some
+              link value, name lowered
+              back
+                make some
+                  bind value
+                    make abstract-condition.condition-not, bind operand, lowered
+
+            case none
+              back make none
+
+        case negate
+          back make none
+
+    case binary
+      link op, name binary-operator
+      link left, name lhs
+      link right, name rhs
+
+      sift binary-operator
+        case both
+          sift lower-term-condition-to-abstract(lhs)
+            case some
+              link value, name cond-l
+
+              sift lower-term-condition-to-abstract(rhs)
+                case some
+                  link value, name cond-r
+                  back
+                    make some
+                      bind value
+                        make abstract-condition.condition-and
+                          bind left, cond-l
+                          bind right, cond-r
+
+                case none
+                  back make none
+
+            case none
+              back make none
+
+        case either
+          sift lower-term-condition-to-abstract(lhs)
+            case some
+              link value, name cond-l
+
+              sift lower-term-condition-to-abstract(rhs)
+                case some
+                  link value, name cond-r
+                  back
+                    make some
+                      bind value
+                        make abstract-condition.condition-or
+                          bind left, cond-l
+                          bind right, cond-r
+
+                case none
+                  back make none
+
+            case none
+              back make none
+
+        miss
+          sift lower-term-expression-to-abstract(lhs)
+            case none
+              back make none
+
+            case some
+              link value, name expr-l
+
+              sift lower-term-expression-to-abstract(rhs)
+                case none
+                  back make none
+
+                case some
+                  link value, name expr-r
+
+                  sift binary-operator
+                    case below
+                      back
+                        make some
+                          bind value
+                            make abstract-condition.condition-less
+                              bind left, expr-l
+                              bind right, expr-r
+
+                    case at-most
+                      back
+                        make some
+                          bind value
+                            make abstract-condition.condition-less-equal
+                              bind left, expr-l
+                              bind right, expr-r
+
+                    case above
+                      back
+                        make some
+                          bind value
+                            make abstract-condition.condition-greater
+                              bind left, expr-l
+                              bind right, expr-r
+
+                    case at-least
+                      back
+                        make some
+                          bind value
+                            make abstract-condition.condition-greater-equal
+                              bind left, expr-l
+                              bind right, expr-r
+
+                    case equal
+                      back
+                        make some
+                          bind value
+                            make abstract-condition.condition-equal
+                              bind left, expr-l
+                              bind right, expr-r
+
+                    case unequal
+                      back
+                        make some
+                          bind value
+                            make abstract-condition.condition-not-equal
+                              bind left, expr-l
+                              bind right, expr-r
+
+                    miss back make none
+
+    miss back make none
+
+task lower-term-statements-to-abstract, mark roam
+  take statements, like list, like statement
+  like list, like abstract-statement
+
+  flex lowered, like list, like abstract-statement
+    make list
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case let
+        link name, name var-name
+        link init, name init-expr
+
+        sift lower-term-expression-to-abstract(init-expr)
+          case some
+            link value, name abs-expr
+            lowered.push
+              make abstract-statement.abstract-let
+                bind name, var-name
+                bind value, abs-expr
+
+          case none
+            save lowered, lowered
+
+      case assign
+        link target, name target-expr
+        link op, name operator
+        link value, name value-expr
+
+        sift target-expr
+          case variable
+            link name, name target-name
+
+            sift lower-term-expression-to-abstract(value-expr)
+              case some
+                link value, name abs-val
+                firm target-var-expr
+                  make abstract-expression.abstract-variable, bind name, target-name
+                flex rhs-expr, abs-val
+
+                sift operator
+                  case set
+                    save rhs-expr, abs-val
+                  case add
+                    save rhs-expr
+                      make abstract-expression.abstract-add
+                        bind left, target-var-expr
+                        bind right, abs-val
+                  case subtract
+                    save rhs-expr
+                      make abstract-expression.abstract-subtract
+                        bind left, target-var-expr
+                        bind right, abs-val
+                  case multiply
+                    save rhs-expr
+                      make abstract-expression.abstract-multiply
+                        bind left, target-var-expr
+                        bind right, abs-val
+                  case divide
+                    save rhs-expr
+                      make abstract-expression.abstract-divide
+                        bind left, target-var-expr
+                        bind right, abs-val
+
+                lowered.push
+                  make abstract-statement.abstract-assign
+                    bind name, target-name
+                    bind value, rhs-expr
+
+              case none
+                save lowered, lowered
+
+          miss save lowered, lowered
+
+      case if
+        link branches, name if-branches
+        link otherwise, name maybe-else
+
+        fork test, is-above(if-branches.length, 0)
+          hold
+            firm first-branch, get(if-branches, 0)
+
+            sift lower-term-condition-to-abstract(first-branch.cond)
+              case some
+                link value, name abs-cond
+                firm then-stmts, lower-term-statements-to-abstract(first-branch.body)
+                flex else-stmts, like list, like abstract-statement
+                  make list
+
+                sift maybe-else
+                  case some
+                    link value, name raw-else
+                    save else-stmts, lower-term-statements-to-abstract(raw-else)
+                  case none
+                    save else-stmts, else-stmts
+
+                lowered.push
+                  make abstract-statement.abstract-branch
+                    bind condition, abs-cond
+                    bind then-body, then-stmts
+                    bind else-body, else-stmts
+
+              case none
+                save lowered, lowered
+
+      case while
+        link cond, name loop-cond
+        link body, name loop-body
+        link label, name loop-label
+
+        sift lower-term-condition-to-abstract(loop-cond)
+          case some
+            link value, name abs-cond
+            flex resolved-label, 'loop'
+
+            fork test, is-unequal(loop-label, '')
+              hold
+                save resolved-label, loop-label
+
+            lowered.push
+              make abstract-statement.abstract-loop
+                bind label, resolved-label
+                bind condition, abs-cond
+                bind body, lower-term-statements-to-abstract(loop-body)
+
+          case none
+            save lowered, lowered
+
+      case hold
+        link expr, name hold-expr
+        link name, name hold-name
+
+        sift lower-term-condition-to-abstract(hold-expr)
+          case some
+            link value, name abs-cond
+
+            sift abs-cond
+              case condition-less-equal
+                link left, name lhs
+                link right, name rhs
+                flex label-text, 'hold'
+
+                fork test, is-unequal(hold-name, '')
+                  hold
+                    save label-text, hold-name
+
+                lowered.push
+                  make abstract-statement.abstract-check-linear
+                    bind label, label-text
+                    bind left, lhs
+                    bind right, rhs
+
+              case condition-less
+                link left, name lhs
+                link right, name rhs
+                flex label-text, 'hold'
+
+                fork test, is-unequal(hold-name, '')
+                  hold
+                    save label-text, hold-name
+
+                lowered.push
+                  make abstract-statement.abstract-check-linear
+                    bind label, label-text
+                    bind left
+                      make abstract-expression.abstract-add
+                        bind left, lhs
+                        bind right
+                          make abstract-expression.abstract-constant, bind value, 1
+                    bind right, rhs
+
+              miss save lowered, lowered
+
+          case none
+            save lowered, lowered
+
+      miss save lowered, lowered
+
+  back lowered
+
+task analyze-term-statements
+  take statements, like list, like statement
+  take initial-variables, like list, like text
+  take configuration, like fixpoint-configuration
+  like fixpoint-report
+
+  firm lowered, lower-term-statements-to-abstract(statements)
+  back run-abstract-analysis(lowered, initial-variables, configuration)

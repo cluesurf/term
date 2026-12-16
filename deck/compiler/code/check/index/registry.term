@@ -1,0 +1,484 @@
+# Extensible named rule-attribute registry backed by `discrimination-tree`.
+#
+# Pre-registers standard Term rule sets (`simplify`, `extensional`,
+# `congruence`, `cast`, `property`, `instance`), allows any deck to
+# declare custom rule sets (`register-rule-set`), enforces `global`,
+# `scoped`, and `local` activation scopes, and exports/imports compact
+# `.tproof` delta lists in O(delta).
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../kernel/arena
+  find kernel-arena
+
+load ../kernel/tproof
+  find tproof-rule-key-token
+  find tproof-rule-delta
+
+load ./discrimination-tree
+  find discrimination-key
+  find discrimination-entry
+  find discrimination-tree
+  find make-discrimination-tree
+  find linearize-term-keys
+  find compute-key-specificity
+  find insert-rule
+  find query-matching
+
+form rule-scope
+  case global-scope
+  case scoped-module
+    link module-name, like text
+  case local-file
+    link file-name, like text
+
+form rewrite-rule-record
+  link name, like text
+  link rule-set, like text
+  link priority, like number
+  link scope, like rule-scope
+  link left-id, like number
+  link right-id, like number
+  link reverse, like boolean
+  link condition-ids, like list, like number
+  link declaration-order, like number
+  link payload-tag, like text
+
+form rule-registry, mark shared
+  link sets
+    like hash
+      like text
+      like discrimination-tree
+  link registered-sets, like list, like text
+  link active-modules
+    like hash
+      like text
+      like boolean
+  link active-file, like text
+  link next-order, like number
+  link all-rules, like list, like rewrite-rule-record
+  link rules-by-name
+    like hash
+      like text
+      like rewrite-rule-record
+
+task register-rule-set
+  take registry, like rule-registry
+  take set-name, like text
+  like boolean
+
+  fork test, registry.sets.has(set-name)
+    hold back false
+
+  registry.sets.set set-name, make-discrimination-tree()
+  registry.registered-sets.push set-name
+  back true
+
+task make-rule-registry
+  like rule-registry
+
+  flex sets
+    like hash
+      like text
+      like discrimination-tree
+    make hash
+  flex names, like list, like text
+    make list
+  flex active-mods
+    like hash
+      like text
+      like boolean
+    make hash
+  flex all-rules, like list, like rewrite-rule-record
+    make list
+  flex by-name
+    like hash
+      like text
+      like rewrite-rule-record
+    make hash
+
+  firm registry
+    make rule-registry
+      bind sets, sets
+      bind registered-sets, names
+      bind active-modules, active-mods
+      bind active-file, ''
+      bind next-order, 0
+      bind all-rules, all-rules
+      bind rules-by-name, by-name
+
+  # Built-in standard Term rule sets.
+  register-rule-set registry, 'simplify'
+  register-rule-set registry, 'extensional'
+  register-rule-set registry, 'congruence'
+  register-rule-set registry, 'cast'
+  register-rule-set registry, 'property'
+  register-rule-set registry, 'instance'
+  back registry
+
+task activate-scoped-module
+  take registry, like rule-registry
+  take module-name, like text
+  like void
+
+  registry.active-modules.set module-name, true
+
+task deactivate-scoped-module
+  take registry, like rule-registry
+  take module-name, like text
+  like void
+
+  registry.active-modules.remove module-name
+
+task set-active-file
+  take registry, like rule-registry
+  take file-name, like text
+  like void
+
+  save registry.active-file, file-name
+
+task is-rule-active
+  take registry, like rule-registry
+  take record, like rewrite-rule-record
+  like boolean
+
+  sift record.scope
+    case global-scope
+      back true
+    case scoped-module
+      back registry.active-modules.has(module-name)
+    case local-file
+      back is-equal(registry.active-file, file-name)
+
+task register-rule
+  take registry, like rule-registry
+  take arena, like kernel-arena
+  take name, like text
+  take rule-set, like text
+  take priority, like number
+  take scope, like rule-scope
+  take left-id, like number
+  take right-id, like number
+  take reverse, like boolean
+  take payload-tag, like text, fall ''
+  like rewrite-rule-record
+
+  fork test, not(registry.sets.has(rule-set))
+    hold
+      register-rule-set registry, rule-set
+
+  firm order, registry.next-order
+  save registry.next-order, add(order, 1)
+
+  # Orient rule according to `reverse` (`mark simplify, reverse`).
+  firm effective-left
+    fork test, reverse
+      hold right-id
+      miss left-id
+  firm effective-right
+    fork test, reverse
+      hold left-id
+      miss right-id
+
+  flex empty-conditions, like list, like number
+    make list
+
+  firm record
+    make rewrite-rule-record
+      bind name, name
+      bind rule-set, rule-set
+      bind priority, priority
+      bind scope, scope
+      bind left-id, effective-left
+      bind right-id, effective-right
+      bind reverse, reverse
+      bind condition-ids, empty-conditions
+      bind declaration-order, order
+      bind payload-tag, payload-tag
+
+  firm keys, linearize-term-keys(arena, effective-left)
+  firm specificity, compute-key-specificity(keys)
+  firm entry
+    make discrimination-entry
+      bind rule-name, name
+      bind rule-set, rule-set
+      bind priority, priority
+      bind specificity, specificity
+      bind declaration-order, order
+      bind key-sequence, keys
+      bind left-id, effective-left
+      bind right-id, effective-right
+      bind reverse, reverse
+      bind payload-tag, payload-tag
+
+  firm tree, registry.sets.get(rule-set)
+  insert-rule tree, entry
+  registry.all-rules.push record
+  registry.rules-by-name.set name, record
+  back record
+
+task get-rule-by-name
+  take registry, like rule-registry
+  take rule-name, like text
+  like maybe, head rewrite-rule-record
+
+  fork test, registry.rules-by-name.has(rule-name)
+    hold back make some, bind value, registry.rules-by-name.get(rule-name)
+
+  back make none
+
+task query-rule-set
+  take registry, like rule-registry
+  take arena, like kernel-arena
+  take set-name, like text
+  take target-term-id, like number
+  like list, like rewrite-rule-record
+
+  flex active-matches, like list, like rewrite-rule-record
+    make list
+
+  fork test, not(registry.sets.has(set-name))
+    hold back active-matches
+
+  firm tree, registry.sets.get(set-name)
+  firm entries, query-matching(tree, arena, target-term-id)
+  flex idx, 0
+  firm count, entries.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm entry, entries.get(idx)
+
+      fork test, registry.rules-by-name.has(entry.rule-name)
+        hold
+          firm record, registry.rules-by-name.get(entry.rule-name)
+
+          fork test, is-rule-active(registry, record)
+            hold
+              active-matches.push record
+
+      save idx, add(idx, 1)
+
+  back active-matches
+
+# ---- .tproof DiscrTree delta export & import ----
+
+task encode-key-to-token, mark private
+  take key, like discrimination-key
+  like tproof-rule-key-token
+
+  sift key
+    case constant-key
+      back
+        make tproof-rule-key-token
+          bind tag, 0
+          bind text-value, name
+          bind primary-number, arity
+          bind secondary-number, 0
+    case literal-number-key
+      back
+        make tproof-rule-key-token
+          bind tag, 1
+          bind text-value, ''
+          bind primary-number, value
+          bind secondary-number, 0
+    case literal-text-key
+      back
+        make tproof-rule-key-token
+          bind tag, 2
+          bind text-value, value
+          bind primary-number, 0
+          bind secondary-number, 0
+    case projection-key
+      back
+        make tproof-rule-key-token
+          bind tag, 3
+          bind text-value, form-name
+          bind primary-number, field-index
+          bind secondary-number, 0
+    case arrow-key
+      back
+        make tproof-rule-key-token
+          bind tag, 4
+          bind text-value, ''
+          bind primary-number, 0
+          bind secondary-number, 0
+    case wildcard-key
+      back
+        make tproof-rule-key-token
+          bind tag, 5
+          bind text-value, ''
+          bind primary-number, 0
+          bind secondary-number, 0
+
+task decode-token-to-key, mark private
+  take token, like tproof-rule-key-token
+  like discrimination-key
+
+  sift token.tag
+    case 0
+      back
+        make constant-key
+          bind name, token.text-value
+          bind arity, token.primary-number
+    case 1
+      back make literal-number-key, bind value, token.primary-number
+    case 2
+      back make literal-text-key, bind value, token.text-value
+    case 3
+      back
+        make projection-key
+          bind form-name, token.text-value
+          bind field-index, token.primary-number
+    case 4
+      back make arrow-key
+    miss
+      back make wildcard-key
+
+task export-registry-deltas
+  take registry, like rule-registry
+  take arena, like kernel-arena
+  like list, like tproof-rule-delta
+
+  flex deltas, like list, like tproof-rule-delta
+    make list
+  flex idx, 0
+  firm count, registry.all-rules.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm record, registry.all-rules.get(idx)
+      flex scope-kind, 0
+      flex scope-owner, ''
+
+      sift record.scope
+        case global-scope
+          save scope-kind, 0
+          save scope-owner, ''
+        case scoped-module
+          save scope-kind, 1
+          save scope-owner, module-name
+        case local-file
+          save scope-kind, 2
+          save scope-owner, file-name
+
+      # Skip file-local rules when exporting `.tproof` module deltas.
+      fork test, is-unequal(scope-kind, 2)
+        hold
+          firm keys, linearize-term-keys(arena, record.left-id)
+          flex tokens, like list, like tproof-rule-key-token
+            make list
+          flex k-idx, 0
+          firm k-count, keys.length
+
+          walk test
+            hook test, is-below(k-idx, k-count)
+            hook hold
+              tokens.push encode-key-to-token(keys.get(k-idx))
+              save k-idx, add(k-idx, 1)
+
+          deltas.push
+            make tproof-rule-delta
+              bind registry-tag, record.rule-set
+              bind rule-name, record.name
+              bind priority, record.priority
+              bind scope-kind, scope-kind
+              bind scope-owner, scope-owner
+              bind left-id, record.left-id
+              bind right-id, record.right-id
+              bind reverse, record.reverse
+              bind key-tokens, tokens
+
+      save idx, add(idx, 1)
+
+  back deltas
+
+task import-registry-deltas
+  take registry, like rule-registry
+  take deltas, like list, like tproof-rule-delta
+  like number
+
+  flex imported, 0
+  flex idx, 0
+  firm count, deltas.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm delta, deltas.get(idx)
+
+      fork test, not(registry.sets.has(delta.registry-tag))
+        hold
+          register-rule-set registry, delta.registry-tag
+
+      flex scope, like rule-scope
+        make global-scope
+
+      sift delta.scope-kind
+        case 1
+          save scope, make scoped-module, bind module-name, delta.scope-owner
+        case 2
+          save scope, make local-file, bind file-name, delta.scope-owner
+        miss
+          save scope, make global-scope
+
+      flex keys, like list, like discrimination-key
+        make list
+      flex tok-idx, 0
+      firm tok-count, delta.key-tokens.length
+
+      walk test
+        hook test, is-below(tok-idx, tok-count)
+        hook hold
+          keys.push decode-token-to-key(delta.key-tokens.get(tok-idx))
+          save tok-idx, add(tok-idx, 1)
+
+      firm order, registry.next-order
+      save registry.next-order, add(order, 1)
+
+      flex empty-conditions, like list, like number
+        make list
+
+      firm record
+        make rewrite-rule-record
+          bind name, delta.rule-name
+          bind rule-set, delta.registry-tag
+          bind priority, delta.priority
+          bind scope, scope
+          bind left-id, delta.left-id
+          bind right-id, delta.right-id
+          bind reverse, delta.reverse
+          bind condition-ids, empty-conditions
+          bind declaration-order, order
+          bind payload-tag, ''
+
+      firm entry
+        make discrimination-entry
+          bind rule-name, delta.rule-name
+          bind rule-set, delta.registry-tag
+          bind priority, delta.priority
+          bind specificity, compute-key-specificity(keys)
+          bind declaration-order, order
+          bind key-sequence, keys
+          bind left-id, delta.left-id
+          bind right-id, delta.right-id
+          bind reverse, delta.reverse
+          bind payload-tag, ''
+
+      firm tree, registry.sets.get(delta.registry-tag)
+      insert-rule tree, entry
+      registry.all-rules.push record
+      registry.rules-by-name.set delta.rule-name, record
+      save imported, add(imported, 1)
+      save idx, add(idx, 1)
+
+  back imported
