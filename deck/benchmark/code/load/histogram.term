@@ -1,0 +1,303 @@
+# HDR-style logarithmic-linear latency histogram in pure Term.
+#
+# Quantizes latencies (in milliseconds) into integer microsecond
+# ticks across 1,024 slots (exact 1-microsecond resolution for
+# 0..63 microseconds, then 32 linear sub-buckets per
+# power-of-two magnitude up to 19+ hours, bounding quantization
+# error below 1.56% across 6+ orders of magnitude).
+mark stable
+
+load @term/base/float
+  find round
+  find round-up
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find set, name list-set
+
+# Total HDR bucket slots: 64 linear base slots + 30 * 32
+# logarithmic slots.
+firm total-slots, 1024
+
+# Maximum logarithmic bucket index (`1..30`).
+firm maximum-bucket, 30
+
+# Compute 2^exponent as an exact integer for
+# `0 <= exponent <= 30`.
+task power-of-two, mark private
+  take exponent, like number
+  like number
+
+  flex result, 1
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, exponent)
+    hook hold
+      save result, multiply(result, 2)
+      save step, add(step, 1)
+
+  back result
+
+# Map a non-negative microsecond tick count to an HDR slot
+# index.
+task slot-for-ticks, mark private
+  take ticks, like number
+  like number
+
+  fork test, is-below(ticks, 64)
+    hold back ticks
+
+  flex shifted, ticks
+  flex highest-bit, 0
+
+  walk test
+    hook test, is-above(shifted, 1)
+    hook hold
+      save shifted, divide(shifted, 2)
+      save highest-bit, add(highest-bit, 1)
+
+  firm bucket, subtract(highest-bit, 5)
+
+  fork test, is-above(bucket, maximum-bucket)
+    hold back subtract(total-slots, 1)
+
+  firm step-size, power-of-two(bucket)
+  firm offset, subtract(divide(ticks, step-size), 32)
+  firm slot-index, add(64, add(multiply(subtract(bucket, 1), 32), offset))
+
+  fork test, is-minimum(slot-index, total-slots)
+    hold back subtract(total-slots, 1)
+
+  back slot-index
+
+# Reconstruct the representative microsecond value for an HDR
+# slot.
+task ticks-for-slot, mark private
+  take slot-index, like number
+  like float
+
+  fork test, is-below(slot-index, 64)
+    hold back to-decimal(slot-index)
+
+  firm relative, subtract(slot-index, 64)
+  firm bucket-zero, divide(relative, 32)
+  firm offset, modulo(relative, 32)
+  firm step-size, power-of-two(add(bucket-zero, 1))
+  firm lower-bound, multiply(add(32, offset), step-size)
+  firm half-step, divide(to-decimal(step-size), 2.0)
+
+  back add(to-decimal(lower-bound), half-step)
+
+# Allocate an empty 1,024-slot HDR bucket table.
+task empty-slots, mark private
+  like list, like number
+
+  flex slots, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total-slots)
+    hook hold
+      slots.push(0)
+
+      save index, add(index, 1)
+
+  back slots
+
+# HDR-style latency histogram storing millisecond measurements.
+form histogram, mark shared
+  link slots, like list, like number
+  link sample-count, like number
+  link total-milliseconds, like float
+  link minimum-milliseconds, like float
+  link maximum-milliseconds, like float
+
+  # Record one non-negative latency sample in milliseconds.
+  task record
+    take self
+    take milliseconds, like float
+    like histogram
+
+    flex clamped, milliseconds
+
+    fork test, is-below(clamped, 0.0)
+      hold
+        save clamped, 0.0
+
+    firm ticks, to-number(round(multiply(clamped, 1000.0)))
+    firm slot-index, slot-for-ticks(ticks)
+    firm previous-count, list-get(self.slots, slot-index)
+
+    list-set(self.slots, slot-index, add(previous-count, 1))
+
+    fork test, is-equal(self.sample-count, 0)
+      hold
+        save self.minimum-milliseconds, clamped
+        save self.maximum-milliseconds, clamped
+      miss
+        fork test, is-below(clamped, self.minimum-milliseconds)
+          hold
+            save self.minimum-milliseconds, clamped
+
+        fork test, is-above(clamped, self.maximum-milliseconds)
+          hold
+            save self.maximum-milliseconds, clamped
+
+    save self.sample-count, add(self.sample-count, 1)
+    save self.total-milliseconds, add(self.total-milliseconds, clamped)
+
+    back self
+
+  # Total number of recorded latency samples.
+  task length
+    take self
+    like number
+
+    back self.sample-count
+
+  # Minimum recorded latency in milliseconds (0.0 when empty).
+  task minimum
+    take self
+    like float
+
+    fork test, is-equal(self.sample-count, 0)
+      hold back 0.0
+
+    back self.minimum-milliseconds
+
+  # Maximum recorded latency in milliseconds (0.0 when empty).
+  task maximum
+    take self
+    like float
+
+    fork test, is-equal(self.sample-count, 0)
+      hold back 0.0
+
+    back self.maximum-milliseconds
+
+  # Arithmetic mean latency in milliseconds (0.0 when empty).
+  task mean
+    take self
+    like float
+
+    fork test, is-equal(self.sample-count, 0)
+      hold back 0.0
+
+    back divide(self.total-milliseconds, to-decimal(self.sample-count))
+
+  # Compute latency percentile for `rank` in `[0.0, 100.0]`
+  # (e.g. 50, 95, 99, 99.9).
+  task percentile
+    take self
+    take rank, like float
+    like float
+
+    fork test, is-equal(self.sample-count, 0)
+      hold back 0.0
+    fork test, is-maximum(rank, 0.0)
+      hold back self.minimum-milliseconds
+    fork test, is-minimum(rank, 100.0)
+      hold back self.maximum-milliseconds
+
+    firm scaled, multiply(divide(rank, 100.0), to-decimal(self.sample-count))
+    flex target-rank, to-number(round-up(scaled))
+
+    fork test, is-below(target-rank, 1)
+      hold
+        save target-rank, 1
+
+    flex accumulated, 0
+    flex slot-index, 0
+
+    walk test
+      hook test, is-below(slot-index, total-slots)
+      hook hold
+        firm bucket-count, list-get(self.slots, slot-index)
+        save accumulated, add(accumulated, bucket-count)
+
+        fork test, is-minimum(accumulated, target-rank)
+          hold
+            flex estimate, divide(ticks-for-slot(slot-index), 1000.0)
+
+            fork test, is-below(estimate, self.minimum-milliseconds)
+              hold
+                save estimate, self.minimum-milliseconds
+
+            fork test, is-above(estimate, self.maximum-milliseconds)
+              hold
+                save estimate, self.maximum-milliseconds
+
+            back estimate
+
+        save slot-index, add(slot-index, 1)
+
+    back self.maximum-milliseconds
+
+  # Merge `self` and `other` into a new combined histogram.
+  task merge
+    take self
+    take other, like histogram
+    like histogram
+
+    flex combined-slots, make list
+    flex index, 0
+
+    walk test
+      hook test, is-below(index, total-slots)
+      hook hold
+        firm sum-slot, add(list-get(self.slots, index), list-get(other.slots, index))
+
+        combined-slots.push(sum-slot)
+
+        save index, add(index, 1)
+
+    firm combined-count, add(self.sample-count, other.sample-count)
+    firm combined-total, add(self.total-milliseconds, other.total-milliseconds)
+
+    flex combined-minimum, 0.0
+    flex combined-maximum, 0.0
+
+    fork test, is-equal(self.sample-count, 0)
+      hold
+        save combined-minimum, other.minimum-milliseconds
+        save combined-maximum, other.maximum-milliseconds
+      hook test, is-equal(other.sample-count, 0)
+      hold
+        save combined-minimum, self.minimum-milliseconds
+        save combined-maximum, self.maximum-milliseconds
+      miss
+        fork test, is-below(self.minimum-milliseconds, other.minimum-milliseconds)
+          hold
+            save combined-minimum, self.minimum-milliseconds
+          miss
+            save combined-minimum, other.minimum-milliseconds
+
+        fork test, is-above(self.maximum-milliseconds, other.maximum-milliseconds)
+          hold
+            save combined-maximum, self.maximum-milliseconds
+          miss
+            save combined-maximum, other.maximum-milliseconds
+
+    back
+      make histogram
+        bind slots, combined-slots
+        bind sample-count, combined-count
+        bind total-milliseconds, combined-total
+        bind minimum-milliseconds, combined-minimum
+        bind maximum-milliseconds, combined-maximum
+
+# Create an empty HDR latency histogram.
+task make
+  like histogram
+
+  back
+    make histogram
+      bind slots, empty-slots()
+      bind sample-count, 0
+      bind total-milliseconds, 0.0
+      bind minimum-milliseconds, 0.0
+      bind maximum-milliseconds, 0.0

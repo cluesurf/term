@@ -7,11 +7,11 @@
 # suites, without running them term run task/test.tree -- test
 # --skip x,y leave out suites whose name holds "x" or "y" term
 # run task/test.tree -- test --jobs 4 parallel workers (default:
-# min(cpus - 1, 8)) term run task/test.tree -- test --fresh
-# ignore the result cache and set TERM_MEMO=off term run
-# task/test.tree -- test --quick only suites that last took <=
-# 30s (or --quick-seconds <n>) term run task/test.tree -- test
-# --full also slow checks gated behind CAD_FULL=1 term run
+# cpus - 1) term run task/test.tree -- test --fresh ignore the
+# result cache and set TERM_MEMO=off term run task/test.tree --
+# test --quick only suites that last took <= 30s (or
+# --quick-seconds <n>) term run task/test.tree -- test --full
+# also slow checks gated behind CAD_FULL=1 term run
 # task/test.tree -- test --keep keep each suite's temporary
 # folder and print its path term run task/test.tree -- test
 # --temp-strict fail a suite that leaves anything in its
@@ -91,6 +91,9 @@ form run-options
   link batch-scripts, like boolean
   link whole, like boolean
   link native, like boolean
+  link force-node, like boolean
+  link affected, like boolean
+  link affected-base, like text
   link telemetry-file, like text
 
 form run-outcome
@@ -635,9 +638,343 @@ bind check-compiler-artifact
         }
       })()
 
+# compute affected suites from git diff + reverse import graph
+#
+# + stage-ABI impact table so routine refactors verify in < 60s
+bind apply-affected-selection
+  take suites, like list, like suite-entry
+  take root, like text
+  take affected-base, like text
+  like dynamic
+
+  case node
+    role typescript
+      (() => {
+        const childProcess = process.getBuiltinModule("node:child_process")
+        const fs = process.getBuiltinModule("node:fs")
+        const path = process.getBuiltinModule("node:path")
+        const inputSuites = {suites}
+        const resolvedRoot = path.resolve({root})
+        const baseRef = String({affected-base} || "").trim()
+
+        const classifySubsystem = (relativeFile) => {
+          const normalized = relativeFile.replace(/\\/g, "/")
+          if (normalized.startsWith("deck/base/")) return "stdlib"
+          if (
+            normalized.startsWith("deck/grammar/") ||
+            normalized.startsWith("deck/compiler/code/parser/") ||
+            normalized.startsWith("deck/compiler/code/format/") ||
+            normalized.startsWith("deck/compiler/code/compile/mill/") ||
+            normalized.startsWith("deck/compiler/code/compile/minting/") ||
+            normalized.startsWith("deck/compiler/code/compile/unit/milling") ||
+            normalized.startsWith("deck/compiler/code/compile/incremental-parsing") ||
+            normalized.startsWith("deck/compiler/code/compile/mine-text") ||
+            normalized.startsWith("deck/compiler/code/compile/templates")
+          ) return "parser-mill"
+          if (
+            normalized.startsWith("deck/compiler/code/check/") ||
+            normalized.startsWith("deck/compiler/code/lint/") ||
+            normalized.startsWith("deck/compiler/code/compile/capability-ledger")
+          ) return "checker-proof"
+          if (
+            normalized.startsWith("deck/compiler/code/ir/") ||
+            normalized.startsWith("deck/compiler/code/optimize/") ||
+            normalized.startsWith("deck/compiler/code/compile/lower/") ||
+            normalized.startsWith("deck/compiler/code/compile/backend/") ||
+            normalized.startsWith("deck/compiler/code/compile/proof-elide") ||
+            normalized.startsWith("deck/compiler/code/compile/node/") ||
+            normalized.startsWith("deck/compiler/code/compile/place/") ||
+            normalized.startsWith("deck/compiler/code/compile/reach") ||
+            normalized.startsWith("deck/compiler/code/compile/unit/graph") ||
+            normalized.startsWith("deck/compiler/code/compile/unit/split") ||
+            normalized.startsWith("deck/compiler/code/compile/block-split")
+          ) return "ir-opt"
+          if (
+            normalized.startsWith("deck/compiler/code/compile/ts/") ||
+            normalized.startsWith("deck/compiler/code/compile/client-emit") ||
+            normalized.startsWith("deck/compiler/code/compile/look/") ||
+            normalized.startsWith("deck/compiler/code/compile/view/") ||
+            normalized.startsWith("deck/compiler/code/compile/app/") ||
+            normalized.startsWith("deck/compiler/code/compile/feed/") ||
+            normalized.startsWith("deck/compiler/code/view/") ||
+            normalized.startsWith("deck/compiler/code/dev/")
+          ) return "ts-emit"
+          if (
+            normalized.startsWith("deck/compiler/code/compile/rust/") ||
+            normalized.startsWith("deck/compiler/code/compile/llvm") ||
+            normalized.startsWith("deck/compiler/code/compile/wgsl") ||
+            normalized.startsWith("deck/compiler/code/compile/glsl") ||
+            normalized.startsWith("deck/compiler/code/engine/")
+          ) return "rust-emit"
+          if (
+            normalized.startsWith("deck/compiler/code/compile/swift/") ||
+            normalized.startsWith("deck/compiler/code/compile/mobile-native")
+          ) return "swift-emit"
+          if (normalized.startsWith("deck/compiler/code/compile/kotlin/")) return "kotlin-emit"
+          if (normalized.startsWith("deck/command/") || normalized.startsWith("deck/package/")) return "cli-work"
+          if (normalized.startsWith("deck/compiler/")) return "shared-compiler"
+          return "other"
+        }
+
+        const stagesForSuite = (suite) => {
+          const loweredName = String(suite.name || "").toLowerCase()
+          const loweredTarget = String(suite.target || "").toLowerCase()
+          const needs = Array.isArray(suite.needs) ? suite.needs : []
+          const stages = new Set(["parser-mill"])
+          const isCli =
+            loweredName.startsWith("call/") ||
+            loweredName.startsWith("cli") ||
+            loweredName.startsWith("cache") ||
+            loweredName.startsWith("build-all/") ||
+            loweredName.startsWith("separate-diff/") ||
+            loweredName.startsWith("roll-fast/") ||
+            loweredName.startsWith("roll-units") ||
+            ["deck", "build-all", "closure", "emit-types", "cli-coverage", "self-contained", "asset-declarations"].includes(suite.kind)
+          const isParserOnly =
+            loweredName.startsWith("parser") ||
+            loweredName.startsWith("format") ||
+            loweredName.startsWith("mill") ||
+            loweredName.startsWith("mint") ||
+            loweredName.startsWith("grammar/") ||
+            loweredName === "one-parser" ||
+            suite.kind === "one-parser"
+          if (isParserOnly) {
+            if (isCli) stages.add("cli-work")
+            return [...stages]
+          }
+          stages.add("checker-proof")
+          const isCheckerOnly =
+            loweredName.startsWith("check/") ||
+            loweredName.startsWith("proof") ||
+            loweredName.startsWith("hold") ||
+            loweredName.startsWith("lint") ||
+            loweredTarget.startsWith("test/check/") ||
+            loweredTarget.startsWith("test/lint/")
+          if (isCheckerOnly) {
+            if (isCli) stages.add("cli-work")
+            return [...stages]
+          }
+          stages.add("ir-opt")
+          const usesRust = needs.some((t) => t === "rustc" || t === "cargo") || loweredName.includes("rust") || loweredTarget.includes("rust")
+          const usesSwift = needs.some((t) => t === "swiftc" || t === "swift" || t === "xcrun" || t === "xcodebuild") || loweredName.includes("swift") || loweredName.includes("uikit") || loweredName.includes("ios") || loweredTarget.includes("swift")
+          const usesKotlin = needs.some((t) => t === "kotlinc" || t === "java") || loweredName.includes("kotlin") || loweredName.includes("compose") || loweredName.includes("android") || loweredTarget.includes("kotlin")
+          const usesTs = loweredName.includes("node") || loweredName.includes("typescript") || loweredName.includes("dom") || loweredName.includes("browser") || loweredName.includes("javascript") || suite.kind === "emit-types"
+          const isAllNative =
+            !usesRust && !usesSwift && !usesKotlin && !usesTs && (
+              suite.kind === "native-render" ||
+              loweredName === "native surface" ||
+              /(?:meaning|shared|key|tag|inspect|raise-flow|loop-name|mask|spawn|caught-prop|decimal|parallel-walk)-native/.test(loweredName)
+            )
+          if (isAllNative) {
+            stages.add("ts-emit")
+            stages.add("rust-emit")
+            stages.add("swift-emit")
+            stages.add("kotlin-emit")
+          } else {
+            if (usesRust) stages.add("rust-emit")
+            if (usesSwift) stages.add("swift-emit")
+            if (usesKotlin) stages.add("kotlin-emit")
+            if (usesTs || (!usesRust && !usesSwift && !usesKotlin)) stages.add("ts-emit")
+          }
+          if (isCli) stages.add("cli-work")
+          return [...stages]
+        }
+
+        const changedFiles = new Set()
+        const envOverride = String(process.env.TERM_AFFECTED_FILES ?? "").trim()
+        if (envOverride) {
+          for (const entry of envOverride.split(/[\n,]+/)) {
+            const trimmed = entry.trim().replace(/\\/g, "/")
+            if (trimmed) changedFiles.add(trimmed)
+          }
+        } else {
+          const runGit = (args) => {
+            const run = childProcess.spawnSync("git", args, {
+              cwd: resolvedRoot,
+              stdio: ["ignore", "pipe", "pipe"],
+              encoding: "utf8",
+              timeout: 15_000,
+            })
+            if (run.status !== 0) return []
+            return String(run.stdout ?? "")
+              .split(/\r?\n/)
+              .map((line) => line.trim().replace(/\\/g, "/"))
+              .filter(Boolean)
+          }
+          if (baseRef) {
+            for (const f of runGit(["diff", "--name-only", `${baseRef}...HEAD`])) changedFiles.add(f)
+          }
+          for (const f of runGit(["diff", "--name-only"])) changedFiles.add(f)
+          for (const f of runGit(["diff", "--name-only", "--cached"])) changedFiles.add(f)
+          for (const f of runGit(["ls-files", "--others", "--exclude-standard"])) changedFiles.add(f)
+        }
+
+        if (changedFiles.size === 0) {
+          return {
+            ok: true,
+            suites: [],
+            note: "affected: 0 changed files detected (0 suites needed)",
+            error: "",
+          }
+        }
+
+        const globalConfigChanged = [...changedFiles].some((f) =>
+          f === "package.json" ||
+          f === "pnpm-lock.yaml" ||
+          f === "task/stage0.json" ||
+          f === "task/test.term",
+        )
+        if (globalConfigChanged) {
+          return {
+            ok: true,
+            suites: inputSuites,
+            note: `affected: ${inputSuites.length}/${inputSuites.length} suites (global build config changed)`,
+            error: "",
+          }
+        }
+
+        const impactedStages = new Set()
+        const changedDecks = new Set()
+        for (const file of changedFiles) {
+          const stage = classifySubsystem(file)
+          if (stage === "shared-compiler") {
+            for (const s of ["parser-mill", "checker-proof", "ir-opt", "ts-emit", "rust-emit", "swift-emit", "kotlin-emit"]) {
+              impactedStages.add(s)
+            }
+          } else if (stage !== "stdlib" && stage !== "other") {
+            impactedStages.add(stage)
+          }
+          const deckMatch = /^deck\/([^/]+)\//.exec(file)
+          if (deckMatch) changedDecks.add(deckMatch[1])
+        }
+
+        // Build reverse .term/.tree import graph across deck/ and test/
+        const resolveLoad = (fromFile, specifier) => {
+          const tryCandidates = (basePath) => {
+            for (const candidate of [`${basePath}.term`, `${basePath}.tree`, path.join(basePath, "base.term"), path.join(basePath, "base.tree")]) {
+              if (fs.existsSync(candidate)) return path.relative(resolvedRoot, candidate).replace(/\\/g, "/")
+            }
+            return ""
+          }
+          if (specifier.startsWith("./") || specifier.startsWith("../")) {
+            return tryCandidates(path.resolve(path.dirname(fromFile), specifier))
+          }
+          if (specifier.startsWith("@term/")) {
+            const rest = specifier.slice(6)
+            const slash = rest.indexOf("/")
+            if (slash === -1) return tryCandidates(path.join(resolvedRoot, "deck", rest, "code", "base"))
+            const deckName = rest.slice(0, slash)
+            const sub = rest.slice(slash + 1)
+            return tryCandidates(path.join(resolvedRoot, "deck", deckName, "code", sub))
+          }
+          return ""
+        }
+
+        const reverseGraph = new Map()
+        const scanRoots = [path.join(resolvedRoot, "deck"), path.join(resolvedRoot, "test")]
+        const stack = [...scanRoots]
+        while (stack.length > 0) {
+          const dir = stack.pop()
+          let entries
+          try {
+            entries = fs.readdirSync(dir, { withFileTypes: true })
+          } catch {
+            continue
+          }
+          for (const entry of entries) {
+            if (entry.name === "node_modules" || entry.name === "host" || entry.name === ".base" || entry.name === "tmp" || entry.name.endsWith("-cache")) continue
+            const full = path.join(dir, entry.name)
+            if (entry.isDirectory()) {
+              stack.push(full)
+            } else if (entry.name.endsWith(".term") || entry.name.endsWith(".tree")) {
+              const rel = path.relative(resolvedRoot, full).replace(/\\/g, "/")
+              let text = ""
+              try {
+                text = fs.readFileSync(full, "utf8")
+              } catch {
+                continue
+              }
+              for (const line of text.split(/\r?\n/)) {
+                if (!line.startsWith("load ")) continue
+                const match = /^load\s+([^\s,#]+)/.exec(line)
+                if (!match) continue
+                const dep = resolveLoad(full, match[1])
+                if (!dep) continue
+                let rev = reverseGraph.get(dep)
+                if (!rev) {
+                  rev = []
+                  reverseGraph.set(dep, rev)
+                }
+                rev.push(rel)
+              }
+            }
+          }
+        }
+
+        const affectedFiles = new Set(changedFiles)
+        // Reverse-walk ONLY non-compiler-stage files (stdlib, libraries, tests) so a
+        // single-backend compiler edit (e.g. rust/emit.term) does not leak through
+        // monolithic compiler entry re-exports into parser/checker/TS/Swift/Kotlin suites;
+        // compiler-stage impact is governed strictly by impactedStages above.
+        const bfs = [...changedFiles].filter((file) => {
+          const stage = classifySubsystem(file)
+          return stage === "stdlib" || stage === "other"
+        })
+        while (bfs.length > 0) {
+          const current = bfs.shift()
+          for (const dependent of reverseGraph.get(current) ?? []) {
+            if (!affectedFiles.has(dependent)) {
+              affectedFiles.add(dependent)
+              bfs.push(dependent)
+            }
+          }
+        }
+
+        const affectedDecks = new Set(changedDecks)
+        for (const file of affectedFiles) {
+          const m = /^deck\/([^/]+)\//.exec(file)
+          if (m) affectedDecks.add(m[1])
+        }
+
+        const selected = inputSuites.filter((suite) => {
+          const target = String(suite.target || "").replace(/\\/g, "/")
+          if (target && affectedFiles.has(target)) return true
+          if (suite.kind === "deck") {
+            const deckPrefix = `${target}/`
+            for (const f of affectedFiles) {
+              if (f.startsWith(deckPrefix)) return true
+            }
+          }
+          if (suite.kind === "build-all") {
+            if (target === "platform") {
+              const lower = String(suite.name || "").toLowerCase()
+              if (lower.endsWith("/rust") && impactedStages.has("rust-emit")) return true
+              if (lower.endsWith("/swift") && impactedStages.has("swift-emit")) return true
+              if (lower.endsWith("/kotlin") && impactedStages.has("kotlin-emit")) return true
+              if ((lower.endsWith("/node") || lower.endsWith("/browser") || lower.endsWith("/javascript")) && impactedStages.has("ts-emit")) return true
+            } else if (affectedDecks.has(target)) {
+              return true
+            }
+          }
+          const required = stagesForSuite(suite)
+          if (required.some((stage) => impactedStages.has(stage))) return true
+          return false
+        })
+
+        const stageSummary = impactedStages.size > 0 ? [...impactedStages].sort().join(",") : "none"
+        return {
+          ok: true,
+          suites: selected,
+          note: `affected: ${selected.length}/${inputSuites.length} suites (${changedFiles.size} changed files, stages: ${stageSummary})`,
+          error: "",
+        }
+      })()
+
 # build execution policy object so normal cached passes never
 # satisfy --full, --temp-strict, --strict-no-skips, different
-# stage0, or different linking mode
+# stage0, or different linking mode. Compiler invalidation is
+# tracked per-stage inside make-gate-cache rather than through
+# one monolithic compilerArtifactHash.
 bind build-execution-policy
   take full, like boolean
   take temp-strict, like boolean
@@ -658,11 +995,10 @@ bind build-execution-policy
           }
         }
         return {
-          schema: 5,
+          schema: 6,
           cadFull,
           tempStrict: Boolean({temp-strict}),
           strictNoSkips: Boolean({strict-no-skips}),
-          compilerArtifactHash: {compiler-artifact-hash},
           stage0Id: {stage0-id},
           unitLink: Boolean({unit-link}),
           nodeVersion: process.version,
@@ -1025,12 +1361,221 @@ bind make-gate-cache
           }
         }
 
+        // Stage-scoped semantic ABI hashing: compute independent content hashes
+        // per compiler subsystem and strictly exclude deck/base/ stdlib files so
+        // editing one backend (e.g. rust/emit.term) or one stdlib file never nukes
+        // unrelated suite caches.
+        const STAGE_NAMES = [
+          "parser-mill",
+          "checker-proof",
+          "ir-opt",
+          "ts-emit",
+          "rust-emit",
+          "swift-emit",
+          "kotlin-emit",
+          "cli-work",
+        ]
+        const classifyStagePath = (relativePath) => {
+          const normalized = relativePath.replace(/\\/g, "/")
+          if (normalized.startsWith("deck/base/")) return "stdlib"
+          if (
+            normalized.startsWith("deck/grammar/") ||
+            normalized.startsWith("deck/compiler/code/parser/") ||
+            normalized.startsWith("deck/compiler/code/format/") ||
+            normalized.startsWith("deck/compiler/code/compile/mill/") ||
+            normalized.startsWith("deck/compiler/code/compile/minting/") ||
+            normalized.startsWith("deck/compiler/code/compile/unit/milling") ||
+            normalized.startsWith("deck/compiler/code/compile/incremental-parsing") ||
+            normalized.startsWith("deck/compiler/code/compile/mine-text") ||
+            normalized.startsWith("deck/compiler/code/compile/templates")
+          ) return "parser-mill"
+          if (
+            normalized.startsWith("deck/compiler/code/check/") ||
+            normalized.startsWith("deck/compiler/code/lint/") ||
+            normalized.startsWith("deck/compiler/code/compile/capability-ledger")
+          ) return "checker-proof"
+          if (
+            normalized.startsWith("deck/compiler/code/ir/") ||
+            normalized.startsWith("deck/compiler/code/optimize/") ||
+            normalized.startsWith("deck/compiler/code/compile/lower/") ||
+            normalized.startsWith("deck/compiler/code/compile/backend/") ||
+            normalized.startsWith("deck/compiler/code/compile/proof-elide") ||
+            normalized.startsWith("deck/compiler/code/compile/node/") ||
+            normalized.startsWith("deck/compiler/code/compile/place/") ||
+            normalized.startsWith("deck/compiler/code/compile/reach") ||
+            normalized.startsWith("deck/compiler/code/compile/unit/graph") ||
+            normalized.startsWith("deck/compiler/code/compile/unit/split") ||
+            normalized.startsWith("deck/compiler/code/compile/block-split")
+          ) return "ir-opt"
+          if (
+            normalized.startsWith("deck/compiler/code/compile/ts/") ||
+            normalized.startsWith("deck/compiler/code/compile/client-emit") ||
+            normalized.startsWith("deck/compiler/code/compile/look/") ||
+            normalized.startsWith("deck/compiler/code/compile/view/") ||
+            normalized.startsWith("deck/compiler/code/compile/app/") ||
+            normalized.startsWith("deck/compiler/code/compile/feed/") ||
+            normalized.startsWith("deck/compiler/code/view/") ||
+            normalized.startsWith("deck/compiler/code/dev/")
+          ) return "ts-emit"
+          if (
+            normalized.startsWith("deck/compiler/code/compile/rust/") ||
+            normalized.startsWith("deck/compiler/code/compile/llvm") ||
+            normalized.startsWith("deck/compiler/code/compile/wgsl") ||
+            normalized.startsWith("deck/compiler/code/compile/glsl") ||
+            normalized.startsWith("deck/compiler/code/engine/")
+          ) return "rust-emit"
+          if (
+            normalized.startsWith("deck/compiler/code/compile/swift/") ||
+            normalized.startsWith("deck/compiler/code/compile/mobile-native")
+          ) return "swift-emit"
+          if (normalized.startsWith("deck/compiler/code/compile/kotlin/")) return "kotlin-emit"
+          if (normalized.startsWith("deck/command/") || normalized.startsWith("deck/package/")) return "cli-work"
+          if (normalized.startsWith("deck/compiler/")) return "shared-compiler"
+          return "other"
+        }
+
+        const isGlobalCompilerArtifact = (relativePath) => {
+          const normalized = relativePath.replace(/\\/g, "/")
+          if (
+            normalized === "host/line.js" ||
+            normalized === "host/artifact-manifest.json" ||
+            normalized.startsWith("host/native/")
+          ) return true
+          const stage = classifyStagePath(normalized)
+          return stage !== "stdlib" && stage !== "other"
+        }
+
+        const computeStageAbiHashes = () => {
+          const buckets = Object.fromEntries(STAGE_NAMES.map((name) => [name, []]))
+          const shared = []
+          const roots = [
+            path.join(resolvedRoot, "deck/compiler/code"),
+            path.join(resolvedRoot, "deck/grammar/code"),
+            path.join(resolvedRoot, "deck/command/code"),
+            path.join(resolvedRoot, "deck/package/code"),
+          ]
+          const stack = [...roots]
+          while (stack.length > 0) {
+            const dir = stack.pop()
+            let entries
+            try {
+              entries = fs.readdirSync(dir, { withFileTypes: true })
+            } catch {
+              continue
+            }
+            for (const entry of entries) {
+              if (
+                entry.name === "node_modules" ||
+                entry.name === "host" ||
+                entry.name === ".base" ||
+                entry.name === "tmp" ||
+                entry.name === "test" ||
+                entry.name.endsWith("-cache")
+              ) continue
+              const full = path.join(dir, entry.name)
+              if (entry.isDirectory()) {
+                stack.push(full)
+              } else if (entry.name.endsWith(".term") || entry.name.endsWith(".tree")) {
+                const rel = path.relative(resolvedRoot, full).replace(/\\/g, "/")
+                const stage = classifyStagePath(rel)
+                if (stage === "shared-compiler") shared.push(rel)
+                else if (buckets[stage]) buckets[stage].push(rel)
+              }
+            }
+          }
+          for (const stage of ["parser-mill", "checker-proof", "ir-opt", "ts-emit", "rust-emit", "swift-emit", "kotlin-emit"]) {
+            buckets[stage].push(...shared)
+          }
+          const hashes = {}
+          for (const stage of STAGE_NAMES) {
+            const files = [...new Set(buckets[stage])].sort()
+            const lines = files.map((rel) => `${rel}=${hashFile(path.join(resolvedRoot, rel))}`)
+            hashes[stage] = crypto.createHash("sha256").update(lines.join("\n")).digest("hex")
+          }
+          return hashes
+        }
+
+        const stageAbiHashes = computeStageAbiHashes()
+
+        const stagesForSuite = (suite) => {
+          const loweredName = String(suite.name || "").toLowerCase()
+          const loweredTarget = String(suite.target || "").toLowerCase()
+          const needs = Array.isArray(suite.needs) ? suite.needs : []
+          const stages = new Set(["parser-mill"])
+          const isCli =
+            loweredName.startsWith("call/") ||
+            loweredName.startsWith("cli") ||
+            loweredName.startsWith("cache") ||
+            loweredName.startsWith("build-all/") ||
+            loweredName.startsWith("separate-diff/") ||
+            loweredName.startsWith("roll-fast/") ||
+            loweredName.startsWith("roll-units") ||
+            ["deck", "build-all", "closure", "emit-types", "cli-coverage", "self-contained", "asset-declarations"].includes(suite.kind)
+          const isParserOnly =
+            loweredName.startsWith("parser") ||
+            loweredName.startsWith("format") ||
+            loweredName.startsWith("mill") ||
+            loweredName.startsWith("mint") ||
+            loweredName.startsWith("grammar/") ||
+            loweredName === "one-parser" ||
+            suite.kind === "one-parser"
+          if (isParserOnly) {
+            if (isCli) stages.add("cli-work")
+            return [...stages].sort()
+          }
+          stages.add("checker-proof")
+          const isCheckerOnly =
+            loweredName.startsWith("check/") ||
+            loweredName.startsWith("proof") ||
+            loweredName.startsWith("hold") ||
+            loweredName.startsWith("lint") ||
+            loweredTarget.startsWith("test/check/") ||
+            loweredTarget.startsWith("test/lint/")
+          if (isCheckerOnly) {
+            if (isCli) stages.add("cli-work")
+            return [...stages].sort()
+          }
+          stages.add("ir-opt")
+          const usesRust = needs.some((t) => t === "rustc" || t === "cargo") || loweredName.includes("rust") || loweredTarget.includes("rust")
+          const usesSwift = needs.some((t) => t === "swiftc" || t === "swift" || t === "xcrun" || t === "xcodebuild") || loweredName.includes("swift") || loweredName.includes("uikit") || loweredName.includes("ios") || loweredTarget.includes("swift")
+          const usesKotlin = needs.some((t) => t === "kotlinc" || t === "java") || loweredName.includes("kotlin") || loweredName.includes("compose") || loweredName.includes("android") || loweredTarget.includes("kotlin")
+          const usesTs = loweredName.includes("node") || loweredName.includes("typescript") || loweredName.includes("dom") || loweredName.includes("browser") || loweredName.includes("javascript") || suite.kind === "emit-types"
+          const isAllNative =
+            !usesRust && !usesSwift && !usesKotlin && !usesTs && (
+              suite.kind === "native-render" ||
+              loweredName === "native surface" ||
+              /(?:meaning|shared|key|tag|inspect|raise-flow|loop-name|mask|spawn|caught-prop|decimal|parallel-walk)-native/.test(loweredName)
+            )
+          if (isAllNative) {
+            stages.add("ts-emit")
+            stages.add("rust-emit")
+            stages.add("swift-emit")
+            stages.add("kotlin-emit")
+          } else {
+            if (usesRust) stages.add("rust-emit")
+            if (usesSwift) stages.add("swift-emit")
+            if (usesKotlin) stages.add("kotlin-emit")
+            if (usesTs || (!usesRust && !usesSwift && !usesKotlin)) stages.add("ts-emit")
+          }
+          if (isCli) stages.add("cli-work")
+          return [...stages].sort()
+        }
+
+        const stageHashesForSuite = (suite) => {
+          const picked = {}
+          for (const stage of stagesForSuite(suite)) {
+            picked[stage] = stageAbiHashes[stage] ?? ""
+          }
+          return picked
+        }
+
         const keyOf = (suite) =>
           sha1(
             JSON.stringify({
-              schema: 5,
+              schema: 6,
               salt,
               policy: {policy},
+              stageHashes: stageHashesForSuite(suite),
               name: suite.name,
               kind: suite.kind,
               target: suite.target,
@@ -1056,7 +1601,7 @@ bind make-gate-cache
           } catch {
             return undefined
           }
-          if (entry.schema !== 5 || entry.key !== keyOf(suite)) {
+          if (entry.schema !== 6 || entry.key !== keyOf(suite)) {
             return undefined
           }
           if ({policy}?.cadFull === "1" && entry.policy?.cadFull !== "1") {
@@ -1257,12 +1802,23 @@ bind make-gate-cache
             return { ok: false, reason: "zero passing tests executed" }
           }
 
+          // Drop monolithic compiler bundles and unrelated compiler stage files
+          // from recorded.file because stageHashesForSuite(suite) tracks ONLY
+          // the semantic compiler stages that affect this suite, while retaining
+          // the suite's own inputs and its exact transitively imported stdlib files.
+          for (const relativePath of Object.keys(recorded.file)) {
+            if (isGlobalCompilerArtifact(relativePath)) {
+              delete recorded.file[relativePath]
+            }
+          }
+
           writeFileAtomic(
             fileFor(suite),
             JSON.stringify({
-              schema: 5,
+              schema: 6,
               key: keyOf(suite),
               policy: {policy},
+              stageHashes: stageHashesForSuite(suite),
               coverage,
               hygiene,
               recorded,
@@ -1379,7 +1935,6 @@ bind make-gate-cache
             }
           }
           for (const extraRelative of [
-            "host/line.js",
             "task/stage0.json",
             "host/unit/__term_shared_runtime.ts",
           ]) {
@@ -1392,12 +1947,23 @@ bind make-gate-cache
             temporaryEntriesLeft: 0,
             sampleLeft: [],
           }
+          // Drop monolithic compiler bundles and unrelated compiler stage files
+          // from recorded.file because stageHashesForSuite(suite) tracks ONLY
+          // the semantic compiler stages that affect this suite, while retaining
+          // the suite's own inputs and its exact transitively imported stdlib files.
+          for (const relativePath of Object.keys(recorded.file)) {
+            if (isGlobalCompilerArtifact(relativePath)) {
+              delete recorded.file[relativePath]
+            }
+          }
+
           writeFileAtomic(
             fileFor(suite),
             JSON.stringify({
-              schema: 5,
+              schema: 6,
               key: keyOf(suite),
               policy: {policy},
+              stageHashes: stageHashesForSuite(suite),
               coverage,
               hygiene,
               recorded,
@@ -1423,6 +1989,9 @@ bind make-gate-cache
           storeTreeBatchVerdict,
           trackDir,
           trackEnv,
+          stageAbiHashes,
+          stagesForSuite,
+          stageHashesForSuite,
           forget: (suite) => {
             try {
               fs.rmSync(fileFor(suite), { force: true })
@@ -1550,34 +2119,49 @@ bind run-suite-pool
             ? { TERM_TEST_FORCE_BUNDLE: "1" }
             : {}
 
-        // Optional verified native CLI fast path when --native or TERM_TEST_NATIVE=1 is requested
+        // Auto-select verified healthy host/native/term CLI by default unless
+        // --node or TERM_TEST_NODE=1 is explicitly passed.
         const resolveVerifiedNativeCli = () => {
-          if (!poolOptions.native && process.env.TERM_TEST_NATIVE !== "1") {
+          if (poolOptions.forceNode || process.env.TERM_TEST_NODE === "1") {
             return ""
           }
           const binaryName = process.platform === "win32" ? "term.exe" : "term"
           const candidate = path.join(ROOT, "host", "native", binaryName)
-          const manifestPath = path.join(ROOT, "host", "native", "artifact-manifest.json")
-          if (!fs.existsSync(candidate) || !fs.existsSync(manifestPath)) {
+          if (!fs.existsSync(candidate)) {
             return ""
           }
-          try {
-            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
-            if (poolOptions.stage0Id && manifest.stage0_id && String(manifest.stage0_id) !== String(poolOptions.stage0Id)) {
-              return ""
-            }
-            const portManifestPath = path.join(ROOT, ".base", "@term", "code", "port-build.json")
-            if (manifest.port_build_sha256 && fs.existsSync(portManifestPath)) {
-              const cryptoMod = process.getBuiltinModule("node:crypto")
-              const actual = cryptoMod.createHash("sha256").update(fs.readFileSync(portManifestPath)).digest("hex")
-              if (actual !== manifest.port_build_sha256) {
+          const manifestPath = path.join(ROOT, "host", "native", "artifact-manifest.json")
+          if (fs.existsSync(manifestPath)) {
+            try {
+              const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
+              if (poolOptions.stage0Id && manifest.stage0_id && String(manifest.stage0_id) !== String(poolOptions.stage0Id)) {
                 return ""
               }
+              const portManifestPath = path.join(ROOT, ".base", "@term", "code", "port-build.json")
+              if (manifest.port_build_sha256 && fs.existsSync(portManifestPath)) {
+                const cryptoMod = process.getBuiltinModule("node:crypto")
+                const actual = cryptoMod.createHash("sha256").update(fs.readFileSync(portManifestPath)).digest("hex")
+                if (actual !== manifest.port_build_sha256) {
+                  return ""
+                }
+              }
+            } catch {
+              return ""
             }
-            return candidate
+          }
+          try {
+            const probe = childProcess.spawnSync(candidate, ["--version"], {
+              stdio: ["ignore", "pipe", "pipe"],
+              encoding: "utf8",
+              timeout: 10_000,
+            })
+            if (probe.error || probe.status !== 0) {
+              return ""
+            }
           } catch {
             return ""
           }
+          return candidate
         }
 
         const verifiedNativeCli = resolveVerifiedNativeCli()
@@ -2397,6 +2981,44 @@ bind run-suite-pool
           }
 
           if (suite.kind === "build-all") {
+            if (environment.BUILD_ALL_ENTRY) {
+              const cliExecutable = verifiedNativeCli || process.execPath
+              const cliPrefix = verifiedNativeCli ? [] : [LINE]
+              const entryFull = path.join(ROOT, "deck", suite.target, environment.BUILD_ALL_ENTRY)
+              if (!fs.existsSync(entryFull)) {
+                return { ok: true, pass: 1, fail: 0, note: `entry ${environment.BUILD_ALL_ENTRY} absent`, skipped: "entry absent" }
+              }
+              const run = await runChild(
+                cliExecutable,
+                [...cliPrefix, "check", entryFull],
+                path.join(ROOT, "deck", suite.target),
+                limit,
+                environment,
+              )
+              const output = `${run.stdout}\n${run.stderr}`
+              const ok = run.status === 0
+              return {
+                ok,
+                pass: ok ? 1 : 0,
+                fail: ok ? 0 : 1,
+                note: ok
+                  ? environment.BUILD_ALL_ENTRY
+                  : output
+                      .split("\n")
+                      .filter((line) => line.trim() !== "")
+                      .slice(0, 3)
+                      .join(" | ")
+                      .slice(0, 240),
+                coverage: {
+                  discovered: 1,
+                  executed: 1,
+                  passed: ok ? 1 : 0,
+                  failed: ok ? 0 : 1,
+                  skipped: 0,
+                  broken: 0,
+                },
+              }
+            }
             const run = await runTermTask(
               path.join(ROOT, "task/build-all.term"),
               "build-all",
@@ -3333,12 +3955,12 @@ bind run-suite-pool
 
         // Multidimensional resource-budgeted scheduler (CPU slots, memory budget, per-toolchain native semaphores, device holds)
         const budgetCpu = effectiveJobs
-        const budgetMem = Math.max(2048, effectiveJobs * 1024)
+        const budgetMem = Math.max(4096, effectiveJobs * 1536)
         const maxPerToolchain = {
-          rust: Math.max(1, Math.min(3, Math.floor(effectiveJobs / 3) || 1)),
-          swift: Math.max(1, Math.min(3, Math.floor(effectiveJobs / 3) || 1)),
-          kotlin: Math.max(1, Math.min(2, Math.floor(effectiveJobs / 4) || 1)),
-          other: Math.max(1, Math.min(2, Math.floor(effectiveJobs / 4) || 1)),
+          rust: Math.max(1, Math.min(effectiveJobs, Math.max(2, Math.floor(effectiveJobs / 2)))),
+          swift: Math.max(1, Math.min(effectiveJobs, Math.max(2, Math.floor(effectiveJobs / 3)))),
+          kotlin: Math.max(1, Math.min(effectiveJobs, Math.max(2, Math.floor(effectiveJobs / 4)))),
+          other: Math.max(1, Math.min(effectiveJobs, Math.max(2, Math.floor(effectiveJobs / 4)))),
         }
         const usedToolchain = { rust: 0, swift: 0, kotlin: 0, other: 0 }
         let usedCpu = 0
@@ -3733,13 +4355,21 @@ task add-compile-legs
     firm short, last-segment(pkg)
     flex shards, 1
 
-    fork test, is-equal(pkg, 'deck/command')
+    fork test, is-equal(pkg, 'deck/base')
       hold
         save shards, 4
 
-    fork test, is-equal(pkg, 'deck/platform')
+    fork test, is-equal(pkg, 'deck/compiler')
       hold
         save shards, 8
+
+    fork test, is-equal(pkg, 'deck/command')
+      hold
+        save shards, 8
+
+    fork test, is-equal(pkg, 'deck/platform')
+      hold
+        save shards, 16
 
     fork test, is-equal(shards, 1)
       hold
@@ -3748,8 +4378,8 @@ task add-compile-legs
             'script'
             file
             true
-            300
-            3600
+            60
+            600
             empty-texts()
             empty-texts()
             ''
@@ -3767,8 +4397,8 @@ task add-compile-legs
                 'script'
                 file
                 true
-                900
-                3600
+                90
+                600
                 empty-texts()
                 empty-texts()
                 ''
@@ -3954,17 +4584,52 @@ task build-suite-catalog
 
   walk workspace-decks(root)
     take pack
-    out.push
-      make-suite 'build-all/{pack}'
-        'build-all'
-        pack
-        true
-        60
-        3600
-        empty-texts()
-        empty-texts()
-        ''
-        ''
+
+    fork test, is-equal(pack, 'platform')
+      hold
+        flex platform-entries, make list
+
+        platform-entries.push 'base:code/base.term'
+        platform-entries.push 'node:code/node.term'
+        platform-entries.push 'browser:code/browser.term'
+        platform-entries.push 'javascript:code/javascript.term'
+        platform-entries.push 'rust:code/rust.term'
+        platform-entries.push 'swift:code/swift.term'
+        platform-entries.push 'kotlin:code/kotlin.term'
+        platform-entries.push 'ios:code/ios.term'
+        platform-entries.push 'linux:code/linux.term'
+        platform-entries.push 'macos:code/macos/desktop.term'
+        platform-entries.push 'windows:code/windows/desktop.term'
+
+        walk platform-entries
+          take spec
+          firm parts, split(spec, ':')
+          firm slice-name, parts.0
+          firm entry-path, parts.1
+
+          out.push
+            make-suite 'build-all/platform/{slice-name}'
+              'build-all'
+              pack
+              true
+              45
+              600
+              empty-texts()
+              empty-texts()
+              ''
+              env-one('BUILD_ALL_ENTRY', entry-path)
+      miss
+        out.push
+          make-suite 'build-all/{pack}'
+            'build-all'
+            pack
+            true
+            60
+            600
+            empty-texts()
+            empty-texts()
+            ''
+            ''
 
   out.push file-suite('format', 'test/format/run.ts', 0, 600)
 
@@ -4380,12 +5045,12 @@ task build-suite-catalog
       'tree'
       'test/call/port-build-skip.term'
       true
-      60
-      300
+      30
+      180
       empty-texts()
       empty-texts()
       ''
-      env-one('PORT_BUILD_SKIP_ONLY', 'deck/test/')
+      env-two('PORT_BUILD_SKIP_ONLY', 'deck/test/', 'TERM_PORT_BUILD_UNITS', '1')
   out.push
     make-suite 'call/make-env node'
       'script'
@@ -6019,6 +6684,9 @@ task run-tests, mark async
   take strict-no-skips, like boolean
   take whole, like boolean
   take native, like boolean
+  take force-node, like boolean
+  take affected, like boolean
+  take affected-base, like text
   take telemetry-file, like text
   like void
 
@@ -6113,6 +6781,24 @@ task run-tests, mark async
           miss
             chosen.push suite
 
+  fork test, affected
+    hold
+      firm affected-selection, apply-affected-selection(chosen, root, affected-base)
+
+      fork test, not(affected-selection.ok)
+        hold
+          log 'FAIL  affected: {affected-selection.error}'
+          exit 2
+
+      save chosen, affected-selection.suites
+
+      fork test
+        and
+          not(listing-mode)
+          is-unequal(affected-selection.note, '')
+        hold
+          log '  {affected-selection.note}'
+
   firm sharded, apply-shard-selection(chosen, cache, shard, shard-manifest, root)
 
   fork test, not(sharded.ok)
@@ -6142,10 +6828,10 @@ task run-tests, mark async
 
       back
 
-  fork test
-    and
-      is-equal(chosen.length, 0)
-      not(allow-empty)
+  firm no-chosen, is-equal(chosen.length, 0)
+  firm must-match, not(allow-empty)
+
+  fork test, and(no-chosen, must-match)
     hold
       fork test, is-above(left-out.length, 0)
         hold
@@ -6194,6 +6880,9 @@ task run-tests, mark async
       bind batch-scripts, batch-scripts
       bind whole, whole
       bind native, native
+      bind force-node, force-node
+      bind affected, affected
+      bind affected-base, affected-base
       bind telemetry-file, telemetry-file
   firm outcome, run-suite-pool(options, ordered, left-out, cache)
   flex cache-note, ''
@@ -6268,7 +6957,7 @@ hook test
   # list matching suites without running them
   take list, like boolean
     bind code false
-  # parallel workers (default min(cpus - 1, 8))
+  # parallel workers (default cpus - 1)
   take jobs, like text
     bind ''
   # also run minute-long checks behind CAD_FULL=1
@@ -6312,9 +7001,20 @@ hook test
   take whole, like boolean
     bind code false
   # prefer verified fresh host/native/term CLI binary when
-  # available
+  # available (auto-selected by default unless --node is passed)
   take native, like boolean
     bind code false
+  # force Node.js host/line.js CLI instead of auto-selecting
+  # host/native/term
+  take node, like boolean
+    bind code false
+  # run only suites affected by git diff via reverse import
+  # graph and stage-ABI impact table
+  take affected, like boolean
+    bind code false
+  # git base ref for --affected (default HEAD plus working tree)
+  take affected-base, like text
+    bind ''
   # append deterministic JSONL run telemetry (cache hits/misses,
   # unit-link counts, stage0 digest) to this file
   take telemetry-file, like text

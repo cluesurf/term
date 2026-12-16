@@ -456,6 +456,45 @@ task resolve-rust-profile
 
   back 'release'
 
+# Resolve whether Swift compiles unoptimized (`-Onone` / debug):
+# explicit `TERM_SWIFT_OPTIMIZE=1` or `--release` optimizes with
+# `-O`; `dev`, `standard`, `TERM_SWIFT_OPTIMIZE=0`, and test
+# runs default to `-Onone` so functional tests avoid release
+# optimizer overhead.
+task resolve-swift-unoptimized
+  take requested, like text
+    fall ''
+  like boolean
+
+  firm optimize-override, trim(variable-or('TERM_SWIFT_OPTIMIZE', ''))
+
+  fork test
+    or
+      is-equal(optimize-override, '1')
+      is-equal(optimize-override, 'true')
+    hold back false
+  fork test
+    or
+      is-equal(optimize-override, '0')
+      is-equal(optimize-override, 'false')
+    hold back true
+
+  firm explicit, trim(requested)
+
+  fork test, is-equal(explicit, 'release')
+    hold back false
+  fork test
+    or
+      is-equal(explicit, 'dev')
+      is-equal(explicit, 'debug')
+      is-equal(explicit, 'standard')
+    hold back true
+  fork test, has-variable('TERM_TEST_REPORT')
+    hold back true
+
+  firm resolved, resolve-rust-profile(requested)
+  back is-unequal(resolved, 'release')
+
 # Valid Rust crate identifier derived from a program name so
 # `--crate-name` stays stable across atomic `.tmp.<pid>` output
 # paths and `-C incremental` sessions.
@@ -1664,133 +1703,102 @@ task leading-rust-ident, mark private
 
   back fragment
 
-# Scan one Rust unit source in a single O(N) pass, skipping `//` line
-# comments and `"..."` string literals, and return its distinct
-# identifiers joined by newlines.
-bind scan-rust-code-identifiers-joined
-  mark private
+# Scan one Rust unit source in a single O(N) pass, skipping `//`
+# line comments and `"..."` string literals, and return its
+# distinct identifiers joined by newlines.
+task scan-rust-code-identifiers-joined, mark private
   take source, like text
   like text
 
-  case node
-    role typescript
-      ((src) => {
-        const out = new Set();
-        const n = src.length;
-        let i = 0;
-        let inString = false;
-        let escaped = false;
-        let inComment = false;
-        while (i < n) {
-          const c = src.charCodeAt(i);
-          if (inComment) {
-            if (c === 10) inComment = false;
-            i++;
-            continue;
-          }
-          if (inString) {
-            if (escaped) {
-              escaped = false;
-            } else if (c === 92) {
-              escaped = true;
-            } else if (c === 34) {
-              inString = false;
-            } else if (c === 10) {
-              inString = false;
-            }
-            i++;
-            continue;
-          }
-          if (c === 47 && i + 1 < n && src.charCodeAt(i + 1) === 47) {
-            inComment = true;
-            i += 2;
-            continue;
-          }
-          if (c === 34) {
-            inString = true;
-            i++;
-            continue;
-          }
-          if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
-            const start = i;
-            i++;
-            while (i < n) {
-              const k = src.charCodeAt(i);
-              if ((k >= 65 && k <= 90) || (k >= 97 && k <= 122) || (k >= 48 && k <= 57) || k === 95) {
-                i++;
-              } else {
-                break;
-              }
-            }
-            out.add(src.slice(start, i));
-            continue;
-          }
-          i++;
-        }
-        return Array.from(out).join("\n");
-      })({source})
-  case browser
-    text ''
-  case rust
-    role rust
-      {
-        let src: &str = &({source});
-        let bytes = src.as_bytes();
-        let n = bytes.len();
-        let mut i = 0usize;
-        let mut in_string = false;
-        let mut escaped = false;
-        let mut in_comment = false;
-        let mut seen = std::collections::HashSet::<&str>::new();
-        let mut list = Vec::<&str>::new();
-        while i < n {
-          let b = bytes[i];
-          if in_comment {
-            if b == b'\n' { in_comment = false; }
-            i += 1;
-            continue;
-          }
-          if in_string {
-            if escaped {
-              escaped = false;
-            } else if b == b'\\' {
-              escaped = true;
-            } else if b == b'"' || b == b'\n' {
-              in_string = false;
-            }
-            i += 1;
-            continue;
-          }
-          if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-            in_comment = true;
-            i += 2;
-            continue;
-          }
-          if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-          }
-          if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-              i += 1;
-            }
-            let ident = &src[start..i];
-            if seen.insert(ident) {
-              list.push(ident);
-            }
-            continue;
-          }
-          i += 1;
-        }
-        list.join("\n")
-      }
-  case swift
-    text ''
-  case kotlin
-    text ''
+  firm total, rune-count(source)
+
+  flex index, 0
+  flex in-string, false
+  flex escaped, false
+  flex in-comment, false
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex out, like list, like text
+    make list
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(source, index)
+
+      fork test, in-comment
+        hold
+          fork test, is-equal(code, 10)
+            hold
+              save in-comment, false
+
+          save index, add(index, 1)
+          turn next
+
+      fork test, in-string
+        hold
+          fork test, escaped
+            hold
+              save escaped, false
+            miss
+              fork test, is-equal(code, 92)
+                hold
+                  save escaped, true
+                miss
+                  fork test, or(is-equal(code, 34), is-equal(code, 10))
+                    hold
+                      save in-string, false
+
+          save index, add(index, 1)
+          turn next
+
+      fork test
+        and
+          is-equal(code, 47)
+          is-below(add(index, 1), total)
+          is-equal(rune-code-at(source, add(index, 1)), 47)
+        hold
+          save in-comment, true
+          save index, add(index, 2)
+
+          turn next
+
+      fork test, is-equal(code, 34)
+        hold
+          save in-string, true
+          save index, add(index, 1)
+
+          turn next
+
+      fork test, is-rust-ident-start(code)
+        hold
+          firm start, index
+          save index, add(index, 1)
+
+          walk test
+            hook test
+              and
+                is-below(index, total)
+                is-rust-ident-code(rune-code-at(source, index))
+            hook hold
+              save index, add(index, 1)
+
+          firm token, substring(source, start, index)
+
+          fork test, not(seen.has(token))
+            hold
+              save seen.{token}, true
+
+              out.push(token)
+
+          turn next
+
+      save index, add(index, 1)
+
+  back join(out, '\n')
 
 task declared-unit-symbol, mark private
   take trimmed, like text
@@ -1802,9 +1810,13 @@ task declared-unit-symbol, mark private
     hold
       save rest, substring(rest, 11, rune-count(rest))
     miss
-      fork test, starts-with(rest, 'pub ')
+      fork test, starts-with(rest, 'pub(super) ')
         hold
-          save rest, substring(rest, 4, rune-count(rest))
+          save rest, substring(rest, 11, rune-count(rest))
+        miss
+          fork test, starts-with(rest, 'pub ')
+            hold
+              save rest, substring(rest, 4, rune-count(rest))
 
   fork test, starts-with(rest, 'async ')
     hold
@@ -1823,6 +1835,7 @@ task declared-unit-symbol, mark private
       'const '
       'static '
       'trait '
+      'macro_rules! '
     take prefix, like text
 
     fork test, starts-with(rest, prefix)
@@ -1854,7 +1867,6 @@ task derive-unit-dependency-edges, mark private
     walk split(entry.text, '\n')
       take line, like text
       firm trimmed, trim(line)
-
       fork test
         or
           is-equal(trimmed, '')
@@ -1904,6 +1916,7 @@ task derive-unit-dependency-edges, mark private
               fork test, not(seen.has(edge-key))
                 hold
                   save seen.{edge-key}, true
+
                   edges.push
                     make module-edge
                       bind from, entry.name
@@ -2147,7 +2160,10 @@ task build-native-typed
                           save multi-edges, derive-unit-dependency-edges(typed-units)
 
                       firm multi-layout
-                        prepare-rust-multi-crate-plan(typed-units, binary, main, multi-edges)
+                        prepare-rust-multi-crate-plan typed-units
+                          binary
+                          main
+                          multi-edges
 
                       fork test, is-above(multi-layout.crates.length, 0)
                         hold
@@ -2491,6 +2507,7 @@ task build-native-typed
   fork test, is-equal(target, 'swift')
     hold
       firm main, native-main('swift', combined-source, entry, true)
+      firm swift-unoptimized, resolve-swift-unoptimized(input.profile)
 
       # a program importing swift-nio or Hummingbird is a
       # SwiftPM package (item 1218): the flags give swiftc their
@@ -2502,7 +2519,9 @@ task build-native-typed
           text-holds(combined-source, 'import Hummingbird')
         hold
           back
-            swift-package-build(stem, 'import Foundation\n{combined-source}\n{main}\n')
+            swift-package-build stem
+              'import Foundation\n{combined-source}\n{main}\n'
+              swift-unoptimized
 
       flex swift-files, make list
 
@@ -2529,11 +2548,6 @@ task build-native-typed
           write-text-if-changed(file, 'import Foundation\n{source}\n{main}\n')
           swift-files.push(file)
 
-      firm swift-profile, resolve-rust-profile(input.profile)
-      firm swift-unoptimized
-        or
-          is-equal(swift-profile, 'dev')
-          is-equal(variable-or('TERM_SWIFT_OPTIMIZE', ''), '0')
       firm tmp-bin, '{stem}.tmp.{read-process().id}'
       flex args, make list
       walk swift-flags()
@@ -2716,6 +2730,8 @@ task kotlin-classpath, mark private
 task swift-package-build, mark private
   take stem, like text
   take program, like text
+  take unoptimized, like boolean
+    fall false
   like built
 
   fork test, not(have('swift'))
@@ -2760,6 +2776,12 @@ task swift-package-build, mark private
   make-folder(cache)
 
   firm scratch, path-join(path-join(resolve-real(cache), 'swift'), 'programs')
+  flex swift-configuration, 'release'
+
+  fork test, unoptimized
+    hold
+      save swift-configuration, 'debug'
+
   flex args, make list
 
   args.push('build')
@@ -2768,7 +2790,7 @@ task swift-package-build, mark private
   args.push('--scratch-path')
   args.push(scratch)
   args.push('-c')
-  args.push('release')
+  args.push(swift-configuration)
   args.push('--product')
   args.push(product)
 
@@ -2777,7 +2799,9 @@ task swift-package-build, mark private
   fork test, is-unequal(failed, '')
     hold back refused-build(failed)
 
-  install-binary-atomic(path-join(path-join(scratch, 'release'), product), stem, false)
+  install-binary-atomic path-join(path-join(scratch, swift-configuration), product)
+    stem
+    false
 
   flex command, make list
   command.push(stem)

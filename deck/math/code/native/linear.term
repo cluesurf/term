@@ -1,1431 +1,103 @@
-# Native-accelerated dense and sparse linear algebra kernels for
-# `@term/math`. Routes dot product, GEMM, GEMV, LU, Cholesky,
-# QR, symmetric eigen, and CSR sparse matrix-vector multiply to
-# contiguous Float64Array / Int32Array blocked kernels on
-# Node/Browser, `faer` SIMD BLAS/LAPACK on Rust, Apple
-# Accelerate (vDSP / BLAS / LAPACK) on Swift, and unboxed
-# DoubleArray / IntArray kernels on Kotlin/JVM. Internal:
-# reached only through `@term/math/linear/*`.
+# Pure provable Term dense and sparse linear algebra kernels for
+# `@term/math`: 4-way unrolled dot product, 32x32 cache-blocked
+# GEMM, GEMV, partial-pivot LU, Cholesky, Householder QR, Jacobi
+# symmetric eigendecomposition, and CSR SpMV. Runs over
+# contiguous `float-64-array` / `int-32-array` buffers with
+# hardware `fused-multiply-add` across every backend.
 mark unstable
+
+load @term/base/float
+  find absolute
+  find square-root
+  find to-decimal
+
+load @term/base/float/array
+  find float-64-array
+  find float-64-array-from-list
+  find int-32-array
+  find make-float-64-array
+  find make-int-32-array
 
 load @term/base/list
   find list
 
-bind host-dot
-  mark private
-  take left, like list, like float
-  take right, like list, like float
-  like float
+load @term/math/base
+  find fused-multiply-add
 
-  case node
-    role typescript
-      ((a: number[], b: number[]): number => {
-        const n = a.length
-        const fa = Float64Array.from(a)
-        const fb = Float64Array.from(b)
-        let s0 = 0
-        let s1 = 0
-        let s2 = 0
-        let s3 = 0
-        let i = 0
-        const limit = n - 3
-        for (; i < limit; i += 4) {
-          s0 += fa[i] * fb[i]
-          s1 += fa[i + 1] * fb[i + 1]
-          s2 += fa[i + 2] * fb[i + 2]
-          s3 += fa[i + 3] * fb[i + 3]
-        }
-        let total = (s0 + s1) + (s2 + s3)
-        for (; i < n; i++) total += fa[i] * fb[i]
-        return total
-      })({left}, {right})
-  case browser
-    role typescript
-      ((a: number[], b: number[]): number => {
-        const n = a.length
-        const fa = Float64Array.from(a)
-        const fb = Float64Array.from(b)
-        let s0 = 0
-        let s1 = 0
-        let s2 = 0
-        let s3 = 0
-        let i = 0
-        const limit = n - 3
-        for (; i < limit; i += 4) {
-          s0 += fa[i] * fb[i]
-          s1 += fa[i + 1] * fb[i + 1]
-          s2 += fa[i + 2] * fb[i + 2]
-          s3 += fa[i + 3] * fb[i + 3]
-        }
-        let total = (s0 + s1) + (s2 + s3)
-        for (; i < n; i++) total += fa[i] * fb[i]
-        return total
-      })({left}, {right})
-  case rust
-    role rust
-      {
-        let a = {left}.borrow();
-        let b = {right}.borrow();
-        let n = a.len();
-        let col_a = faer::ColRef::from_slice(&a[..n]);
-        let col_b = faer::ColRef::from_slice(&b[..n]);
-        col_a.transpose() * col_b
-      }
-  case swift
-    load 'Accelerate'
-    role swift
-      ({ () -> Double in
-        let a = ({left}).data
-        let b = ({right}).data
-        let n = a.count
-        if n == 0 { return 0.0 }
-        var out = 0.0
-        vDSP_dotprD(a, 1, b, 1, &out, vDSP_Length(n))
-        return out
-      })()
-  case kotlin
-    role kotlin
-      run {
-        val a = ({left}).toDoubleArray()
-        val b = ({right}).toDoubleArray()
-        val n = a.size
-        var s0 = 0.0
-        var s1 = 0.0
-        var s2 = 0.0
-        var s3 = 0.0
-        var i = 0
-        val limit = n - 3
-        while (i < limit) {
-          s0 = java.lang.Math.fma(a[i], b[i], s0)
-          s1 = java.lang.Math.fma(a[i + 1], b[i + 1], s1)
-          s2 = java.lang.Math.fma(a[i + 2], b[i + 2], s2)
-          s3 = java.lang.Math.fma(a[i + 3], b[i + 3], s3)
-          i += 4
-        }
-        var total = (s0 + s1) + (s2 + s3)
-        while (i < n) {
-          total = java.lang.Math.fma(a[i], b[i], total)
-          i++
-        }
-        total
-      }
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
 
-bind host-gemm
-  mark private
-  take left, like list, like float
-  take right, like list, like float
-  take left-rows, like number
-  take inner-size, like number
-  take right-columns, like number
+  fork test
+    hook test, is-below(left, right)
+    hold back left
+
+  back right
+
+task singular-result, mark private
   like list, like float
 
-  case node
-    role typescript
-      ((aList: number[], bList: number[], m: number, kLen: number, n: number): number[] => {
-        const a = Float64Array.from(aList)
-        const b = Float64Array.from(bList)
-        const c = new Float64Array(m * n)
-        const block = 32
-        for (let ii = 0; ii < m; ii += block) {
-          const iMax = ii + block < m ? ii + block : m
-          for (let kk = 0; kk < kLen; kk += block) {
-            const kMax = kk + block < kLen ? kk + block : kLen
-            for (let jj = 0; jj < n; jj += block) {
-              const jMax = jj + block < n ? jj + block : n
-              for (let i = ii; i < iMax; i++) {
-                const aRow = i * kLen
-                const cRow = i * n
-                for (let k = kk; k < kMax; k++) {
-                  const aik = a[aRow + k]
-                  if (aik === 0) continue
-                  const bRow = k * n
-                  for (let j = jj; j < jMax; j++) {
-                    c[cRow + j] += aik * b[bRow + j]
-                  }
-                }
-              }
-            }
-          }
-        }
-        return Array.from(c)
-      })({left}, {right}, {left-rows}, {inner-size}, {right-columns})
-  case browser
-    role typescript
-      ((aList: number[], bList: number[], m: number, kLen: number, n: number): number[] => {
-        const a = Float64Array.from(aList)
-        const b = Float64Array.from(bList)
-        const c = new Float64Array(m * n)
-        const block = 32
-        for (let ii = 0; ii < m; ii += block) {
-          const iMax = ii + block < m ? ii + block : m
-          for (let kk = 0; kk < kLen; kk += block) {
-            const kMax = kk + block < kLen ? kk + block : kLen
-            for (let jj = 0; jj < n; jj += block) {
-              const jMax = jj + block < n ? jj + block : n
-              for (let i = ii; i < iMax; i++) {
-                const aRow = i * kLen
-                const cRow = i * n
-                for (let k = kk; k < kMax; k++) {
-                  const aik = a[aRow + k]
-                  if (aik === 0) continue
-                  const bRow = k * n
-                  for (let j = jj; j < jMax; j++) {
-                    c[cRow + j] += aik * b[bRow + j]
-                  }
-                }
-              }
-            }
-          }
-        }
-        return Array.from(c)
-      })({left}, {right}, {left-rows}, {inner-size}, {right-columns})
-  case rust
-    role rust
-      {
-        let a_vec = {left}.borrow();
-        let b_vec = {right}.borrow();
-        let m = ({left-rows}) as usize;
-        let k = ({inner-size}) as usize;
-        let n = ({right-columns}) as usize;
-        let a_mat = faer::Mat::<f64>::from_fn(m, k, |r, c| a_vec[r * k + c]);
-        let b_mat = faer::Mat::<f64>::from_fn(k, n, |r, c| b_vec[r * n + c]);
-        let mut c_mat = faer::Mat::<f64>::zeros(m, n);
-        faer::linalg::matmul::matmul(
-          c_mat.as_mut(),
-          faer::Accum::Replace,
-          a_mat.as_ref(),
-          b_mat.as_ref(),
-          1.0_f64,
-          faer::Par::Seq,
-        );
-        let mut out = Vec::with_capacity(m * n);
-        for r in 0..m {
-          for c in 0..n {
-            out.push(c_mat[(r, c)]);
-          }
-        }
-        std::rc::Rc::new(std::cell::RefCell::new(out))
-      }
-  case swift
-    load 'Accelerate'
-    role swift
-      ({ () -> SeedList<Double> in
-        let m = Int({left-rows})
-        let k = Int({inner-size})
-        let n = Int({right-columns})
-        if m == 0 || n == 0 { return SeedList<Double>([]) }
-        var c = Array(repeating: 0.0, count: m * n)
-        if k > 0 {
-          let a = ({left}).data
-          let b = ({right}).data
-          cblas_dgemm(
-            CblasRowMajor,
-            CblasNoTrans,
-            CblasNoTrans,
-            Int32(m),
-            Int32(n),
-            Int32(k),
-            1.0,
-            a,
-            Int32(k),
-            b,
-            Int32(n),
-            0.0,
-            &c,
-            Int32(n)
-          )
-        }
-        return SeedList<Double>(c)
-      })()
-  case kotlin
-    role kotlin
-      run {
-        val m = ({left-rows}).toInt()
-        val kLen = ({inner-size}).toInt()
-        val n = ({right-columns}).toInt()
-        val a = ({left}).toDoubleArray()
-        val b = ({right}).toDoubleArray()
-        val c = DoubleArray(m * n)
-        val block = 32
-        var ii = 0
-        while (ii < m) {
-          val iMax = if (ii + block < m) ii + block else m
-          var kk = 0
-          while (kk < kLen) {
-            val kMax = if (kk + block < kLen) kk + block else kLen
-            var jj = 0
-            while (jj < n) {
-              val jMax = if (jj + block < n) jj + block else n
-              for (i in ii until iMax) {
-                val aRow = i * kLen
-                val cRow = i * n
-                for (k in kk until kMax) {
-                  val aik = a[aRow + k]
-                  if (aik == 0.0) continue
-                  val bRow = k * n
-                  for (j in jj until jMax) {
-                    c[cRow + j] = java.lang.Math.fma(aik, b[bRow + j], c[cRow + j])
-                  }
-                }
-              }
-              jj += block
-            }
-            kk += block
-          }
-          ii += block
-        }
-        c.toMutableList()
-      }
+  flex output, make list
+  output.push(0.0)
 
-bind host-gemv
-  mark private
-  take values, like list, like float
-  take vector, like list, like float
-  take rows, like number
-  take columns, like number
-  like list, like float
+  back output
 
-  case node
-    role typescript
-      ((aList: number[], xList: number[], m: number, n: number): number[] => {
-        const a = Float64Array.from(aList)
-        const x = Float64Array.from(xList)
-        const y = new Float64Array(m)
-        const limit = n - 3
-        for (let i = 0; i < m; i++) {
-          const row = i * n
-          let s0 = 0
-          let s1 = 0
-          let s2 = 0
-          let s3 = 0
-          let j = 0
-          for (; j < limit; j += 4) {
-            s0 += a[row + j] * x[j]
-            s1 += a[row + j + 1] * x[j + 1]
-            s2 += a[row + j + 2] * x[j + 2]
-            s3 += a[row + j + 3] * x[j + 3]
-          }
-          let sum = (s0 + s1) + (s2 + s3)
-          for (; j < n; j++) sum += a[row + j] * x[j]
-          y[i] = sum
-        }
-        return Array.from(y)
-      })({values}, {vector}, {rows}, {columns})
-  case browser
-    role typescript
-      ((aList: number[], xList: number[], m: number, n: number): number[] => {
-        const a = Float64Array.from(aList)
-        const x = Float64Array.from(xList)
-        const y = new Float64Array(m)
-        const limit = n - 3
-        for (let i = 0; i < m; i++) {
-          const row = i * n
-          let s0 = 0
-          let s1 = 0
-          let s2 = 0
-          let s3 = 0
-          let j = 0
-          for (; j < limit; j += 4) {
-            s0 += a[row + j] * x[j]
-            s1 += a[row + j + 1] * x[j + 1]
-            s2 += a[row + j + 2] * x[j + 2]
-            s3 += a[row + j + 3] * x[j + 3]
-          }
-          let sum = (s0 + s1) + (s2 + s3)
-          for (; j < n; j++) sum += a[row + j] * x[j]
-          y[i] = sum
-        }
-        return Array.from(y)
-      })({values}, {vector}, {rows}, {columns})
-  case rust
-    role rust
-      {
-        let a_vec = {values}.borrow();
-        let x_vec = {vector}.borrow();
-        let m = ({rows}) as usize;
-        let n = ({columns}) as usize;
-        let a_mat = faer::Mat::<f64>::from_fn(m, n, |r, c| a_vec[r * n + c]);
-        let x_col = faer::ColRef::from_slice(&x_vec[..n]);
-        let y_col = &a_mat * x_col;
-        let mut out = Vec::with_capacity(m);
-        for i in 0..m { out.push(y_col[i]); }
-        std::rc::Rc::new(std::cell::RefCell::new(out))
-      }
-  case swift
-    load 'Accelerate'
-    role swift
-      ({ () -> SeedList<Double> in
-        let m = Int({rows})
-        let n = Int({columns})
-        if m == 0 { return SeedList<Double>([]) }
-        var y = Array(repeating: 0.0, count: m)
-        if n > 0 {
-          let a = ({values}).data
-          let x = ({vector}).data
-          cblas_dgemv(
-            CblasRowMajor,
-            CblasNoTrans,
-            Int32(m),
-            Int32(n),
-            1.0,
-            a,
-            Int32(n),
-            x,
-            1,
-            0.0,
-            &y,
-            1
-          )
-        }
-        return SeedList<Double>(y)
-      })()
-  case kotlin
-    role kotlin
-      run {
-        val m = ({rows}).toInt()
-        val n = ({columns}).toInt()
-        val a = ({values}).toDoubleArray()
-        val x = ({vector}).toDoubleArray()
-        val y = DoubleArray(m)
-        for (i in 0 until m) {
-          val row = i * n
-          var sum = 0.0
-          for (j in 0 until n) {
-            sum = java.lang.Math.fma(a[row + j], x[j], sum)
-          }
-          y[i] = sum
-        }
-        y.toMutableList()
-      }
-
-# Packed LU factorization with partial pivoting: [status (1=ok,
-# 0=singular), parity (+1/-1), perm[0..n], L[0..n*n], U[0..n*n]]
-# satisfies P * A = L * U where (P * A)[i, j] = A[perm[i], j].
-bind host-lu-factor
-  mark private
-  take values, like list, like float
-  take size, like number
-  like list, like float
-
-  case node
-    role typescript
-      ((aList: number[], n: number): number[] => {
-        const work = Float64Array.from(aList)
-        const perm = new Int32Array(n)
-        for (let i = 0; i < n; i++) perm[i] = i
-        let parity = 1
-        for (let k = 0; k < n; k++) {
-          let pivotRow = k
-          let pivotAbs = Math.abs(work[k * n + k])
-          for (let i = k + 1; i < n; i++) {
-            const candidate = Math.abs(work[i * n + k])
-            if (candidate > pivotAbs) {
-              pivotAbs = candidate
-              pivotRow = i
-            }
-          }
-          if (pivotAbs <= 1e-14) {
-            return [0]
-          }
-          if (pivotRow !== k) {
-            parity = -parity
-            const tmpP = perm[k]
-            perm[k] = perm[pivotRow]
-            perm[pivotRow] = tmpP
-            const rowK = k * n
-            const rowP = pivotRow * n
-            for (let j = 0; j < n; j++) {
-              const tmp = work[rowK + j]
-              work[rowK + j] = work[rowP + j]
-              work[rowP + j] = tmp
-            }
-          }
-          const diag = work[k * n + k]
-          const rowK = k * n
-          for (let i = k + 1; i < n; i++) {
-            const rowI = i * n
-            const factor = work[rowI + k] / diag
-            work[rowI + k] = factor
-            for (let j = k + 1; j < n; j++) {
-              work[rowI + j] -= factor * work[rowK + j]
-            }
-          }
-        }
-        const out = new Float64Array(2 + n + 2 * n * n)
-        out[0] = 1
-        out[1] = parity
-        for (let i = 0; i < n; i++) out[2 + i] = perm[i]
-        const lOffset = 2 + n
-        const uOffset = lOffset + n * n
-        for (let i = 0; i < n; i++) {
-          for (let j = 0; j < n; j++) {
-            const idx = i * n + j
-            if (i > j) {
-              out[lOffset + idx] = work[idx]
-            } else if (i === j) {
-              out[lOffset + idx] = 1
-              out[uOffset + idx] = work[idx]
-            } else {
-              out[uOffset + idx] = work[idx]
-            }
-          }
-        }
-        return Array.from(out)
-      })({values}, {size})
-  case browser
-    role typescript
-      ((aList: number[], n: number): number[] => {
-        const work = Float64Array.from(aList)
-        const perm = new Int32Array(n)
-        for (let i = 0; i < n; i++) perm[i] = i
-        let parity = 1
-        for (let k = 0; k < n; k++) {
-          let pivotRow = k
-          let pivotAbs = Math.abs(work[k * n + k])
-          for (let i = k + 1; i < n; i++) {
-            const candidate = Math.abs(work[i * n + k])
-            if (candidate > pivotAbs) {
-              pivotAbs = candidate
-              pivotRow = i
-            }
-          }
-          if (pivotAbs <= 1e-14) {
-            return [0]
-          }
-          if (pivotRow !== k) {
-            parity = -parity
-            const tmpP = perm[k]
-            perm[k] = perm[pivotRow]
-            perm[pivotRow] = tmpP
-            const rowK = k * n
-            const rowP = pivotRow * n
-            for (let j = 0; j < n; j++) {
-              const tmp = work[rowK + j]
-              work[rowK + j] = work[rowP + j]
-              work[rowP + j] = tmp
-            }
-          }
-          const diag = work[k * n + k]
-          const rowK = k * n
-          for (let i = k + 1; i < n; i++) {
-            const rowI = i * n
-            const factor = work[rowI + k] / diag
-            work[rowI + k] = factor
-            for (let j = k + 1; j < n; j++) {
-              work[rowI + j] -= factor * work[rowK + j]
-            }
-          }
-        }
-        const out = new Float64Array(2 + n + 2 * n * n)
-        out[0] = 1
-        out[1] = parity
-        for (let i = 0; i < n; i++) out[2 + i] = perm[i]
-        const lOffset = 2 + n
-        const uOffset = lOffset + n * n
-        for (let i = 0; i < n; i++) {
-          for (let j = 0; j < n; j++) {
-            const idx = i * n + j
-            if (i > j) {
-              out[lOffset + idx] = work[idx]
-            } else if (i === j) {
-              out[lOffset + idx] = 1
-              out[uOffset + idx] = work[idx]
-            } else {
-              out[uOffset + idx] = work[idx]
-            }
-          }
-        }
-        return Array.from(out)
-      })({values}, {size})
-  case rust
-    role rust
-      {
-        let a_vec = {values}.borrow();
-        let n = ({size}) as usize;
-        let a_mat = faer::Mat::<f64>::from_fn(n, n, |r, c| a_vec[r * n + c]);
-        let lu = a_mat.partial_piv_lu();
-        let u = lu.U();
-        let mut singular = false;
-        for i in 0..n {
-          if u[(i, i)].abs() <= 1e-14 {
-            singular = true;
-            break;
-          }
-        }
-        if singular {
-          std::rc::Rc::new(std::cell::RefCell::new(vec![0.0_f64]))
-        } else {
-          let l = lu.L();
-          let (fwd, _) = lu.P().arrays();
-          let mut visited = vec![false; n];
-          let mut swaps = 0usize;
-          for i in 0..n {
-            if !visited[i] {
-              let mut cur = i;
-              let mut len = 0usize;
-              while !visited[cur] {
-                visited[cur] = true;
-                cur = fwd[cur];
-                len += 1;
-              }
-              if len > 1 { swaps += len - 1; }
-            }
-          }
-          let parity = if (swaps & 1) == 0 { 1.0_f64 } else { -1.0_f64 };
-          let mut out = Vec::with_capacity(2 + n + 2 * n * n);
-          out.push(1.0_f64);
-          out.push(parity);
-          for i in 0..n { out.push(fwd[i] as f64); }
-          for r in 0..n {
-            for c in 0..n { out.push(l[(r, c)]); }
-          }
-          for r in 0..n {
-            for c in 0..n { out.push(u[(r, c)]); }
-          }
-          std::rc::Rc::new(std::cell::RefCell::new(out))
-        }
-      }
-  case swift
-    load 'Accelerate'
-    role swift
-      ({ () -> SeedList<Double> in
-        let n = Int({size})
-        let src = ({values}).data
-        var colMajor = Array(repeating: 0.0, count: n * n)
-        for r in 0..<n {
-          for c in 0..<n {
-            colMajor[c * n + r] = src[r * n + c]
-          }
-        }
-        var mVar = __CLPK_integer(n)
-        var nVar = __CLPK_integer(n)
-        var lda = __CLPK_integer(n)
-        var ipiv = Array(repeating: __CLPK_integer(0), count: n)
-        var info: __CLPK_integer = 0
-        dgetrf_(&mVar, &nVar, &colMajor, &lda, &ipiv, &info)
-        if info != 0 { return SeedList<Double>([0.0]) }
-        var perm = Array(0..<n)
-        var parity = 1.0
-        for i in 0..<n {
-          let p = Int(ipiv[i]) - 1
-          if p != i {
-            perm.swapAt(i, p)
-            parity = -parity
-          }
-        }
-        var out = Array(repeating: 0.0, count: 2 + n + 2 * n * n)
-        out[0] = 1.0
-        out[1] = parity
-        for i in 0..<n { out[2 + i] = Double(perm[i]) }
-        let lOffset = 2 + n
-        let uOffset = lOffset + n * n
-        for r in 0..<n {
-          for c in 0..<n {
-            let val = colMajor[c * n + r]
-            if r > c {
-              out[lOffset + r * n + c] = val
-            } else if r == c {
-              if Swift.abs(val) <= 1e-14 { return SeedList<Double>([0.0]) }
-              out[lOffset + r * n + c] = 1.0
-              out[uOffset + r * n + c] = val
-            } else {
-              out[uOffset + r * n + c] = val
-            }
-          }
-        }
-        return SeedList<Double>(out)
-      })()
-  case kotlin
-    role kotlin
-      run {
-        val n = ({size}).toInt()
-        val work = ({values}).toDoubleArray()
-        val perm = IntArray(n) { it }
-        var parity = 1.0
-        for (k in 0 until n) {
-          var pivotRow = k
-          var pivotAbs = kotlin.math.abs(work[k * n + k])
-          for (i in (k + 1) until n) {
-            val cand = kotlin.math.abs(work[i * n + k])
-            if (cand > pivotAbs) {
-              pivotAbs = cand
-              pivotRow = i
-            }
-          }
-          if (pivotAbs <= 1e-14) return@run mutableListOf(0.0)
-          if (pivotRow != k) {
-            parity = -parity
-            val tmpP = perm[k]
-            perm[k] = perm[pivotRow]
-            perm[pivotRow] = tmpP
-            val rowK = k * n
-            val rowP = pivotRow * n
-            for (j in 0 until n) {
-              val tmp = work[rowK + j]
-              work[rowK + j] = work[rowP + j]
-              work[rowP + j] = tmp
-            }
-          }
-          val diag = work[k * n + k]
-          val rowK = k * n
-          for (i in (k + 1) until n) {
-            val rowI = i * n
-            val factor = work[rowI + k] / diag
-            work[rowI + k] = factor
-            for (j in (k + 1) until n) {
-              work[rowI + j] = java.lang.Math.fma(-factor, work[rowK + j], work[rowI + j])
-            }
-          }
-        }
-        val out = DoubleArray(2 + n + 2 * n * n)
-        out[0] = 1.0
-        out[1] = parity
-        for (i in 0 until n) out[2 + i] = perm[i].toDouble()
-        val lOffset = 2 + n
-        val uOffset = lOffset + n * n
-        for (i in 0 until n) {
-          for (j in 0 until n) {
-            val idx = i * n + j
-            if (i > j) out[lOffset + idx] = work[idx]
-            else if (i == j) {
-              out[lOffset + idx] = 1.0
-              out[uOffset + idx] = work[idx]
-            } else out[uOffset + idx] = work[idx]
-          }
-        }
-        out.toMutableList()
-      }
-
-# Packed Cholesky factorization L * L^T = A: [status (1=ok,
-# 0=not-spd), L[0..n*n]]
-bind host-cholesky-factor
-  mark private
-  take values, like list, like float
-  take size, like number
-  like list, like float
-
-  case node
-    role typescript
-      ((aList: number[], n: number): number[] => {
-        const a = Float64Array.from(aList)
-        const out = new Float64Array(1 + n * n)
-        out[0] = 1
-        for (let i = 0; i < n; i++) {
-          for (let j = 0; j <= i; j++) {
-            let sum = a[i * n + j]
-            for (let k = 0; k < j; k++) {
-              sum -= out[1 + i * n + k] * out[1 + j * n + k]
-            }
-            if (i === j) {
-              if (sum <= 1e-14) return [0]
-              out[1 + i * n + j] = Math.sqrt(sum)
-            } else {
-              out[1 + i * n + j] = sum / out[1 + j * n + j]
-            }
-          }
-        }
-        return Array.from(out)
-      })({values}, {size})
-  case browser
-    role typescript
-      ((aList: number[], n: number): number[] => {
-        const a = Float64Array.from(aList)
-        const out = new Float64Array(1 + n * n)
-        out[0] = 1
-        for (let i = 0; i < n; i++) {
-          for (let j = 0; j <= i; j++) {
-            let sum = a[i * n + j]
-            for (let k = 0; k < j; k++) {
-              sum -= out[1 + i * n + k] * out[1 + j * n + k]
-            }
-            if (i === j) {
-              if (sum <= 1e-14) return [0]
-              out[1 + i * n + j] = Math.sqrt(sum)
-            } else {
-              out[1 + i * n + j] = sum / out[1 + j * n + j]
-            }
-          }
-        }
-        return Array.from(out)
-      })({values}, {size})
-  case rust
-    role rust
-      {
-        let a_vec = {values}.borrow();
-        let n = ({size}) as usize;
-        let a_mat = faer::Mat::<f64>::from_fn(n, n, |r, c| a_vec[r * n + c]);
-        match a_mat.llt(faer::Side::Lower) {
-          Err(_) => std::rc::Rc::new(std::cell::RefCell::new(vec![0.0_f64])),
-          Ok(llt) => {
-            let l = llt.L();
-            let mut out = Vec::with_capacity(1 + n * n);
-            out.push(1.0_f64);
-            for r in 0..n {
-              for c in 0..n {
-                out.push(if c <= r { l[(r, c)] } else { 0.0_f64 });
-              }
-            }
-            std::rc::Rc::new(std::cell::RefCell::new(out))
-          }
-        }
-      }
-  case swift
-    load 'Accelerate'
-    role swift
-      ({ () -> SeedList<Double> in
-        let n = Int({size})
-        var buf = ({values}).data
-        var uplo: Int8 = 85
-        var nVar = __CLPK_integer(n)
-        var lda = __CLPK_integer(n)
-        var info: __CLPK_integer = 0
-        dpotrf_(&uplo, &nVar, &buf, &lda, &info)
-        if info != 0 { return SeedList<Double>([0.0]) }
-        var out = Array(repeating: 0.0, count: 1 + n * n)
-        out[0] = 1.0
-        for r in 0..<n {
-          for c in 0...r {
-            out[1 + r * n + c] = buf[r * n + c]
-          }
-        }
-        return SeedList<Double>(out)
-      })()
-  case kotlin
-    role kotlin
-      run {
-        val n = ({size}).toInt()
-        val a = ({values}).toDoubleArray()
-        val out = DoubleArray(1 + n * n)
-        out[0] = 1.0
-        for (i in 0 until n) {
-          for (j in 0..i) {
-            var sum = a[i * n + j]
-            for (k in 0 until j) {
-              sum = java.lang.Math.fma(-out[1 + i * n + k], out[1 + j * n + k], sum)
-            }
-            if (i == j) {
-              if (sum <= 1e-14) return@run mutableListOf(0.0)
-              out[1 + i * n + j] = kotlin.math.sqrt(sum)
-            } else {
-              out[1 + i * n + j] = sum / out[1 + j * n + j]
-            }
-          }
-        }
-        out.toMutableList()
-      }
-
-# Packed Householder QR factorization A (m x n) = Q (m x m) * R
-# (m x n): [Q[0..m*m], R[0..m*n]]
-bind host-qr-factor
-  mark private
-  take values, like list, like float
-  take rows, like number
-  take columns, like number
-  like list, like float
-
-  case node
-    role typescript
-      ((aList: number[], m: number, n: number): number[] => {
-        const r = Float64Array.from(aList)
-        const q = new Float64Array(m * m)
-        for (let i = 0; i < m; i++) q[i * m + i] = 1
-        const steps = m < n ? m : n
-        const v = new Float64Array(m)
-        for (let k = 0; k < steps; k++) {
-          let normSq = 0
-          for (let i = k; i < m; i++) {
-            const val = r[i * n + k]
-            normSq += val * val
-          }
-          const norm = Math.sqrt(normSq)
-          if (norm <= 1e-15) continue
-          const x0 = r[k * n + k]
-          const alpha = x0 >= 0 ? -norm : norm
-          v[k] = x0 - alpha
-          for (let i = k + 1; i < m; i++) v[i] = r[i * n + k]
-          let vNormSq = 0
-          for (let i = k; i < m; i++) vNormSq += v[i] * v[i]
-          if (vNormSq <= 1e-30) continue
-          const beta = 2 / vNormSq
-          for (let j = k; j < n; j++) {
-            let dot = 0
-            for (let i = k; i < m; i++) dot += v[i] * r[i * n + j]
-            const scale = beta * dot
-            for (let i = k; i < m; i++) r[i * n + j] -= scale * v[i]
-          }
-          for (let i = k + 1; i < m; i++) r[i * n + k] = 0
-          for (let i = 0; i < m; i++) {
-            const qRow = i * m
-            let dot = 0
-            for (let j = k; j < m; j++) dot += q[qRow + j] * v[j]
-            const scale = beta * dot
-            for (let j = k; j < m; j++) q[qRow + j] -= scale * v[j]
-          }
-        }
-        const out = new Float64Array(m * m + m * n)
-        out.set(q, 0)
-        out.set(r, m * m)
-        return Array.from(out)
-      })({values}, {rows}, {columns})
-  case browser
-    role typescript
-      ((aList: number[], m: number, n: number): number[] => {
-        const r = Float64Array.from(aList)
-        const q = new Float64Array(m * m)
-        for (let i = 0; i < m; i++) q[i * m + i] = 1
-        const steps = m < n ? m : n
-        const v = new Float64Array(m)
-        for (let k = 0; k < steps; k++) {
-          let normSq = 0
-          for (let i = k; i < m; i++) {
-            const val = r[i * n + k]
-            normSq += val * val
-          }
-          const norm = Math.sqrt(normSq)
-          if (norm <= 1e-15) continue
-          const x0 = r[k * n + k]
-          const alpha = x0 >= 0 ? -norm : norm
-          v[k] = x0 - alpha
-          for (let i = k + 1; i < m; i++) v[i] = r[i * n + k]
-          let vNormSq = 0
-          for (let i = k; i < m; i++) vNormSq += v[i] * v[i]
-          if (vNormSq <= 1e-30) continue
-          const beta = 2 / vNormSq
-          for (let j = k; j < n; j++) {
-            let dot = 0
-            for (let i = k; i < m; i++) dot += v[i] * r[i * n + j]
-            const scale = beta * dot
-            for (let i = k; i < m; i++) r[i * n + j] -= scale * v[i]
-          }
-          for (let i = k + 1; i < m; i++) r[i * n + k] = 0
-          for (let i = 0; i < m; i++) {
-            const qRow = i * m
-            let dot = 0
-            for (let j = k; j < m; j++) dot += q[qRow + j] * v[j]
-            const scale = beta * dot
-            for (let j = k; j < m; j++) q[qRow + j] -= scale * v[j]
-          }
-        }
-        const out = new Float64Array(m * m + m * n)
-        out.set(q, 0)
-        out.set(r, m * m)
-        return Array.from(out)
-      })({values}, {rows}, {columns})
-  case rust
-    role rust
-      {
-        let a_vec = {values}.borrow();
-        let m = ({rows}) as usize;
-        let n = ({columns}) as usize;
-        let a_mat = faer::Mat::<f64>::from_fn(m, n, |r, c| a_vec[r * n + c]);
-        let qr = a_mat.qr();
-        let q = qr.compute_Q();
-        let r = qr.compute_R();
-        let mut out = Vec::with_capacity(m * m + m * n);
-        for i in 0..m {
-          for j in 0..m { out.push(q[(i, j)]); }
-        }
-        for i in 0..m {
-          for j in 0..n { out.push(r[(i, j)]); }
-        }
-        std::rc::Rc::new(std::cell::RefCell::new(out))
-      }
-  case swift
-    load 'Accelerate'
-    role swift
-      ({ () -> SeedList<Double> in
-        let m = Int({rows})
-        let n = Int({columns})
-        let src = ({values}).data
-        var aCol = Array(repeating: 0.0, count: m * n)
-        for r in 0..<m {
-          for c in 0..<n { aCol[c * m + r] = src[r * n + c] }
-        }
-        let k = Swift.min(m, n)
-        var tau = Array(repeating: 0.0, count: k)
-        var mVar = __CLPK_integer(m)
-        var nVar = __CLPK_integer(n)
-        var lda = __CLPK_integer(m)
-        var lwork = __CLPK_integer(Swift.max(1, m * 64))
-        var work = Array(repeating: 0.0, count: Int(lwork))
-        var info: __CLPK_integer = 0
-        dgeqrf_(&mVar, &nVar, &aCol, &lda, &tau, &work, &lwork, &info)
-        var rOut = Array(repeating: 0.0, count: m * n)
-        for r in 0..<m {
-          for c in r..<n { rOut[r * n + c] = aCol[c * m + r] }
-        }
-        var qCol = Array(repeating: 0.0, count: m * m)
-        for c in 0..<k {
-          for r in 0..<m { qCol[c * m + r] = aCol[c * m + r] }
-        }
-        var kVar = __CLPK_integer(k)
-        var mVar2 = __CLPK_integer(m)
-        var mVar3 = __CLPK_integer(m)
-        dorgqr_(&mVar2, &mVar3, &kVar, &qCol, &lda, &tau, &work, &lwork, &info)
-        var out = Array(repeating: 0.0, count: m * m + m * n)
-        for r in 0..<m {
-          for c in 0..<m { out[r * m + c] = qCol[c * m + r] }
-        }
-        for idx in 0..<(m * n) { out[m * m + idx] = rOut[idx] }
-        return SeedList<Double>(out)
-      })()
-  case kotlin
-    role kotlin
-      run {
-        val m = ({rows}).toInt()
-        val n = ({columns}).toInt()
-        val r = ({values}).toDoubleArray()
-        val q = DoubleArray(m * m)
-        for (i in 0 until m) q[i * m + i] = 1.0
-        val steps = if (m < n) m else n
-        val v = DoubleArray(m)
-        for (k in 0 until steps) {
-          var normSq = 0.0
-          for (i in k until m) {
-            val valR = r[i * n + k]
-            normSq = java.lang.Math.fma(valR, valR, normSq)
-          }
-          val norm = kotlin.math.sqrt(normSq)
-          if (norm <= 1e-15) continue
-          val x0 = r[k * n + k]
-          val alpha = if (x0 >= 0.0) -norm else norm
-          v[k] = x0 - alpha
-          for (i in (k + 1) until m) v[i] = r[i * n + k]
-          var vNormSq = 0.0
-          for (i in k until m) vNormSq = java.lang.Math.fma(v[i], v[i], vNormSq)
-          if (vNormSq <= 1e-30) continue
-          val beta = 2.0 / vNormSq
-          for (j in k until n) {
-            var dot = 0.0
-            for (i in k until m) dot = java.lang.Math.fma(v[i], r[i * n + j], dot)
-            val scale = beta * dot
-            for (i in k until m) r[i * n + j] = java.lang.Math.fma(-scale, v[i], r[i * n + j])
-          }
-          for (i in (k + 1) until m) r[i * n + k] = 0.0
-          for (i in 0 until m) {
-            val qRow = i * m
-            var dot = 0.0
-            for (j in k until m) dot = java.lang.Math.fma(q[qRow + j], v[j], dot)
-            val scale = beta * dot
-            for (j in k until m) q[qRow + j] = java.lang.Math.fma(-scale, v[j], q[qRow + j])
-          }
-        }
-        val out = DoubleArray(m * m + m * n)
-        System.arraycopy(q, 0, out, 0, m * m)
-        System.arraycopy(r, 0, out, m * m, m * n)
-        out.toMutableList()
-      }
-
-# Packed symmetric eigendecomposition A * V = V * diag(lambda):
-# [eigenvalues[0..n] ascending, eigenvectors[0..n*n] row-major
-# (col j = eigenvector j)]
-bind host-symmetric-eigen
-  mark private
-  take values, like list, like float
-  take size, like number
-  like list, like float
-
-  case node
-    role typescript
-      ((aList: number[], n: number): number[] => {
-        const a = Float64Array.from(aList)
-        for (let i = 0; i < n; i++) {
-          for (let j = i + 1; j < n; j++) {
-            const avg = 0.5 * (a[i * n + j] + a[j * n + i])
-            a[i * n + j] = avg
-            a[j * n + i] = avg
-          }
-        }
-        const v = new Float64Array(n * n)
-        for (let i = 0; i < n; i++) v[i * n + i] = 1
-        const maxSweeps = 100
-        for (let sweep = 0; sweep < maxSweeps; sweep++) {
-          let maxOff = 0
-          for (let p = 0; p < n; p++) {
-            for (let q = p + 1; q < n; q++) {
-              const apq = Math.abs(a[p * n + q])
-              if (apq > maxOff) maxOff = apq
-            }
-          }
-          if (maxOff <= 1e-14) break
-          for (let p = 0; p < n; p++) {
-            for (let q = p + 1; q < n; q++) {
-              const apq = a[p * n + q]
-              if (Math.abs(apq) <= 1e-15) continue
-              const app = a[p * n + p]
-              const aqq = a[q * n + q]
-              const tau = (aqq - app) / (2 * apq)
-              const t = tau >= 0
-                ? 1 / (tau + Math.sqrt(1 + tau * tau))
-                : -1 / (-tau + Math.sqrt(1 + tau * tau))
-              const c = 1 / Math.sqrt(1 + t * t)
-              const s = t * c
-              a[p * n + p] = app - t * apq
-              a[q * n + q] = aqq + t * apq
-              a[p * n + q] = 0
-              a[q * n + p] = 0
-              for (let k = 0; k < n; k++) {
-                if (k === p || k === q) continue
-                const akp = a[k * n + p]
-                const akq = a[k * n + q]
-                const newP = c * akp - s * akq
-                const newQ = s * akp + c * akq
-                a[k * n + p] = newP
-                a[p * n + k] = newP
-                a[k * n + q] = newQ
-                a[q * n + k] = newQ
-              }
-              for (let k = 0; k < n; k++) {
-                const vkp = v[k * n + p]
-                const vkq = v[k * n + q]
-                v[k * n + p] = c * vkp - s * vkq
-                v[k * n + q] = s * vkp + c * vkq
-              }
-            }
-          }
-        }
-        const order = new Int32Array(n)
-        for (let i = 0; i < n; i++) order[i] = i
-        for (let i = 0; i < n; i++) {
-          for (let j = i + 1; j < n; j++) {
-            if (a[order[j] * n + order[j]] < a[order[i] * n + order[i]]) {
-              const tmp = order[i]
-              order[i] = order[j]
-              order[j] = tmp
-            }
-          }
-        }
-        const out = new Float64Array(n + n * n)
-        for (let j = 0; j < n; j++) {
-          const srcCol = order[j]
-          out[j] = a[srcCol * n + srcCol]
-          for (let i = 0; i < n; i++) {
-            out[n + i * n + j] = v[i * n + srcCol]
-          }
-        }
-        return Array.from(out)
-      })({values}, {size})
-  case browser
-    role typescript
-      ((aList: number[], n: number): number[] => {
-        const a = Float64Array.from(aList)
-        for (let i = 0; i < n; i++) {
-          for (let j = i + 1; j < n; j++) {
-            const avg = 0.5 * (a[i * n + j] + a[j * n + i])
-            a[i * n + j] = avg
-            a[j * n + i] = avg
-          }
-        }
-        const v = new Float64Array(n * n)
-        for (let i = 0; i < n; i++) v[i * n + i] = 1
-        const maxSweeps = 100
-        for (let sweep = 0; sweep < maxSweeps; sweep++) {
-          let maxOff = 0
-          for (let p = 0; p < n; p++) {
-            for (let q = p + 1; q < n; q++) {
-              const apq = Math.abs(a[p * n + q])
-              if (apq > maxOff) maxOff = apq
-            }
-          }
-          if (maxOff <= 1e-14) break
-          for (let p = 0; p < n; p++) {
-            for (let q = p + 1; q < n; q++) {
-              const apq = a[p * n + q]
-              if (Math.abs(apq) <= 1e-15) continue
-              const app = a[p * n + p]
-              const aqq = a[q * n + q]
-              const tau = (aqq - app) / (2 * apq)
-              const t = tau >= 0
-                ? 1 / (tau + Math.sqrt(1 + tau * tau))
-                : -1 / (-tau + Math.sqrt(1 + tau * tau))
-              const c = 1 / Math.sqrt(1 + t * t)
-              const s = t * c
-              a[p * n + p] = app - t * apq
-              a[q * n + q] = aqq + t * apq
-              a[p * n + q] = 0
-              a[q * n + p] = 0
-              for (let k = 0; k < n; k++) {
-                if (k === p || k === q) continue
-                const akp = a[k * n + p]
-                const akq = a[k * n + q]
-                const newP = c * akp - s * akq
-                const newQ = s * akp + c * akq
-                a[k * n + p] = newP
-                a[p * n + k] = newP
-                a[k * n + q] = newQ
-                a[q * n + k] = newQ
-              }
-              for (let k = 0; k < n; k++) {
-                const vkp = v[k * n + p]
-                const vkq = v[k * n + q]
-                v[k * n + p] = c * vkp - s * vkq
-                v[k * n + q] = s * vkp + c * vkq
-              }
-            }
-          }
-        }
-        const order = new Int32Array(n)
-        for (let i = 0; i < n; i++) order[i] = i
-        for (let i = 0; i < n; i++) {
-          for (let j = i + 1; j < n; j++) {
-            if (a[order[j] * n + order[j]] < a[order[i] * n + order[i]]) {
-              const tmp = order[i]
-              order[i] = order[j]
-              order[j] = tmp
-            }
-          }
-        }
-        const out = new Float64Array(n + n * n)
-        for (let j = 0; j < n; j++) {
-          const srcCol = order[j]
-          out[j] = a[srcCol * n + srcCol]
-          for (let i = 0; i < n; i++) {
-            out[n + i * n + j] = v[i * n + srcCol]
-          }
-        }
-        return Array.from(out)
-      })({values}, {size})
-  case rust
-    role rust
-      {
-        let a_vec = {values}.borrow();
-        let n = ({size}) as usize;
-        let a_mat = faer::Mat::<f64>::from_fn(n, n, |r, c| 0.5 * (a_vec[r * n + c] + a_vec[c * n + r]));
-        let eig = a_mat.self_adjoint_eigen(faer::Side::Lower).expect("symmetric eigen failed");
-        let s = eig.S().column_vector();
-        let u = eig.U();
-        let mut out = Vec::with_capacity(n + n * n);
-        for i in 0..n { out.push(s[i]); }
-        for r in 0..n {
-          for c in 0..n { out.push(u[(r, c)]); }
-        }
-        std::rc::Rc::new(std::cell::RefCell::new(out))
-      }
-  case swift
-    load 'Accelerate'
-    role swift
-      ({ () -> SeedList<Double> in
-        let n = Int({size})
-        let src = ({values}).data
-        var aCol = Array(repeating: 0.0, count: n * n)
-        for r in 0..<n {
-          for c in 0..<n {
-            aCol[c * n + r] = 0.5 * (src[r * n + c] + src[c * n + r])
-          }
-        }
-        var jobz: Int8 = 86
-        var uplo: Int8 = 76
-        var nVar = __CLPK_integer(n)
-        var lda = __CLPK_integer(n)
-        var w = Array(repeating: 0.0, count: n)
-        var lwork = __CLPK_integer(Swift.max(1, n * 64))
-        var work = Array(repeating: 0.0, count: Int(lwork))
-        var info: __CLPK_integer = 0
-        dsyev_(&jobz, &uplo, &nVar, &aCol, &lda, &w, &work, &lwork, &info)
-        var out = Array(repeating: 0.0, count: n + n * n)
-        for i in 0..<n { out[i] = w[i] }
-        for r in 0..<n {
-          for c in 0..<n { out[n + r * n + c] = aCol[c * n + r] }
-        }
-        return SeedList<Double>(out)
-      })()
-  case kotlin
-    role kotlin
-      run {
-        val n = ({size}).toInt()
-        val a = ({values}).toDoubleArray()
-        for (i in 0 until n) {
-          for (j in (i + 1) until n) {
-            val avg = 0.5 * (a[i * n + j] + a[j * n + i])
-            a[i * n + j] = avg
-            a[j * n + i] = avg
-          }
-        }
-        val v = DoubleArray(n * n)
-        for (i in 0 until n) v[i * n + i] = 1.0
-        for (sweep in 0 until 100) {
-          var maxOff = 0.0
-          for (p in 0 until n) {
-            for (q in (p + 1) until n) {
-              val apq = kotlin.math.abs(a[p * n + q])
-              if (apq > maxOff) maxOff = apq
-            }
-          }
-          if (maxOff <= 1e-14) break
-          for (p in 0 until n) {
-            for (q in (p + 1) until n) {
-              val apq = a[p * n + q]
-              if (kotlin.math.abs(apq) <= 1e-15) continue
-              val app = a[p * n + p]
-              val aqq = a[q * n + q]
-              val tau = (aqq - app) / (2.0 * apq)
-              val t = if (tau >= 0.0) 1.0 / (tau + kotlin.math.sqrt(1.0 + tau * tau))
-                else -1.0 / (-tau + kotlin.math.sqrt(1.0 + tau * tau))
-              val c = 1.0 / kotlin.math.sqrt(1.0 + t * t)
-              val s = t * c
-              a[p * n + p] = app - t * apq
-              a[q * n + q] = aqq + t * apq
-              a[p * n + q] = 0.0
-              a[q * n + p] = 0.0
-              for (k in 0 until n) {
-                if (k == p || k == q) continue
-                val akp = a[k * n + p]
-                val akq = a[k * n + q]
-                val newP = c * akp - s * akq
-                val newQ = s * akp + c * akq
-                a[k * n + p] = newP
-                a[p * n + k] = newP
-                a[k * n + q] = newQ
-                a[q * n + k] = newQ
-              }
-              for (k in 0 until n) {
-                val vkp = v[k * n + p]
-                val vkq = v[k * n + q]
-                v[k * n + p] = c * vkp - s * vkq
-                v[k * n + q] = s * vkp + c * vkq
-              }
-            }
-          }
-        }
-        val order = IntArray(n) { it }
-        for (i in 0 until n) {
-          for (j in (i + 1) until n) {
-            if (a[order[j] * n + order[j]] < a[order[i] * n + order[i]]) {
-              val tmp = order[i]
-              order[i] = order[j]
-              order[j] = tmp
-            }
-          }
-        }
-        val out = DoubleArray(n + n * n)
-        for (j in 0 until n) {
-          val srcCol = order[j]
-          out[j] = a[srcCol * n + srcCol]
-          for (i in 0 until n) {
-            out[n + i * n + j] = v[i * n + srcCol]
-          }
-        }
-        out.toMutableList()
-      }
-
-bind host-csr-apply
-  mark private
-  take values, like list, like float
-  take column-indices, like list, like number
-  take row-pointers, like list, like number
-  take vector, like list, like float
-  take rows, like number
-  like list, like float
-
-  case node
-    role typescript
-      ((vals: number[], cols: number[], ptrs: number[], xList: number[], m: number): number[] => {
-        const fv = Float64Array.from(vals)
-        const ic = Int32Array.from(cols)
-        const ip = Int32Array.from(ptrs)
-        const fx = Float64Array.from(xList)
-        const out = new Float64Array(m)
-        for (let r = 0; r < m; r++) {
-          const start = ip[r]
-          const end = ip[r + 1]
-          let sum = 0
-          for (let k = start; k < end; k++) {
-            sum += fv[k] * fx[ic[k]]
-          }
-          out[r] = sum
-        }
-        return Array.from(out)
-      })({values}, {column-indices}, {row-pointers}, {vector}, {rows})
-  case browser
-    role typescript
-      ((vals: number[], cols: number[], ptrs: number[], xList: number[], m: number): number[] => {
-        const fv = Float64Array.from(vals)
-        const ic = Int32Array.from(cols)
-        const ip = Int32Array.from(ptrs)
-        const fx = Float64Array.from(xList)
-        const out = new Float64Array(m)
-        for (let r = 0; r < m; r++) {
-          const start = ip[r]
-          const end = ip[r + 1]
-          let sum = 0
-          for (let k = start; k < end; k++) {
-            sum += fv[k] * fx[ic[k]]
-          }
-          out[r] = sum
-        }
-        return Array.from(out)
-      })({values}, {column-indices}, {row-pointers}, {vector}, {rows})
-  case rust
-    role rust
-      {
-        let vals = {values}.borrow();
-        let cols = {column-indices}.borrow();
-        let ptrs = {row-pointers}.borrow();
-        let x = {vector}.borrow();
-        let m = ({rows}) as usize;
-        let mut out = vec![0.0_f64; m];
-        for r in 0..m {
-          let start = ptrs[r] as usize;
-          let end = ptrs[r + 1] as usize;
-          let mut sum = 0.0_f64;
-          for k in start..end {
-            sum = vals[k].mul_add(x[cols[k] as usize], sum);
-          }
-          out[r] = sum;
-        }
-        std::rc::Rc::new(std::cell::RefCell::new(out))
-      }
-  case swift
-    load 'Foundation'
-    role swift
-      ({ () -> SeedList<Double> in
-        let vals = ({values}).data
-        let cols = ({column-indices}).data
-        let ptrs = ({row-pointers}).data
-        let x = ({vector}).data
-        let m = Int({rows})
-        var out = Array(repeating: 0.0, count: m)
-        for r in 0..<m {
-          let start = ptrs[r]
-          let end = ptrs[r + 1]
-          var sum = 0.0
-          var k = start
-          while k < end {
-            sum = Foundation.fma(vals[k], x[cols[k]], sum)
-            k += 1
-          }
-          out[r] = sum
-        }
-        return SeedList<Double>(out)
-      })()
-  case kotlin
-    role kotlin
-      run {
-        val vals = ({values}).toDoubleArray()
-        val cols = IntArray(({column-indices}).size) { ({column-indices})[it].toInt() }
-        val ptrs = IntArray(({row-pointers}).size) { ({row-pointers})[it].toInt() }
-        val x = ({vector}).toDoubleArray()
-        val m = ({rows}).toInt()
-        val out = DoubleArray(m)
-        for (r in 0 until m) {
-          val start = ptrs[r]
-          val end = ptrs[r + 1]
-          var sum = 0.0
-          for (k in start until end) {
-            sum = java.lang.Math.fma(vals[k], x[cols[k]], sum)
-          }
-          out[r] = sum
-        }
-        out.toMutableList()
-      }
-
+# 4-way unrolled dot product with hardware FMA.
 task native-dot
   take left, like list, like float
   take right, like list, like float
   like float
 
-  back host-dot(left, right)
+  firm count, left.length
+  firm limit, subtract(count, 3)
 
+  flex sum-0, 0.0
+  flex sum-1, 0.0
+  flex sum-2, 0.0
+  flex sum-3, 0.0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, limit)
+    hook hold
+      save sum-0
+        fused-multiply-add
+          bind a, left.at(index)
+          bind b, right.at(index)
+          bind c, sum-0
+      save sum-1
+        fused-multiply-add
+          bind a, left.at(add(index, 1))
+          bind b, right.at(add(index, 1))
+          bind c, sum-1
+      save sum-2
+        fused-multiply-add
+          bind a, left.at(add(index, 2))
+          bind b, right.at(add(index, 2))
+          bind c, sum-2
+      save sum-3
+        fused-multiply-add
+          bind a, left.at(add(index, 3))
+          bind b, right.at(add(index, 3))
+          bind c, sum-3
+      save index, add(index, 4)
+
+  flex total, add(add(sum-0, sum-1), add(sum-2, sum-3))
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      save total
+        fused-multiply-add
+          bind a, left.at(index)
+          bind b, right.at(index)
+          bind c, total
+      save index, add(index, 1)
+
+  back total
+
+# 32x32 cache-blocked row-major dense matrix multiplication.
 task native-gemm
   take left, like list, like float
   take right, like list, like float
@@ -1434,8 +106,82 @@ task native-gemm
   take right-columns, like number
   like list, like float
 
-  back host-gemm(left, right, left-rows, inner-size, right-columns)
+  fork test
+    hook test
+      or
+        is-equal(left-rows, 0)
+        is-equal(right-columns, 0)
+    hold back make list
 
+  firm a, float-64-array-from-list(left)
+  firm b, float-64-array-from-list(right)
+  firm c, make-float-64-array(multiply(left-rows, right-columns))
+  flex row-block, 0
+
+  walk test
+    hook test, is-below(row-block, left-rows)
+    hook hold
+      firm row-end, minimum-number(add(row-block, 32), left-rows)
+      flex inner-block, 0
+
+      walk test
+        hook test, is-below(inner-block, inner-size)
+        hook hold
+          firm inner-end, minimum-number(add(inner-block, 32), inner-size)
+          flex column-block, 0
+
+          walk test
+            hook test, is-below(column-block, right-columns)
+            hook hold
+              firm column-end, minimum-number(add(column-block, 32), right-columns)
+              flex row, row-block
+
+              walk test
+                hook test, is-below(row, row-end)
+                hook hold
+                  firm a-row, multiply(row, inner-size)
+                  firm c-row, multiply(row, right-columns)
+                  flex inner, inner-block
+
+                  walk test
+                    hook test, is-below(inner, inner-end)
+                    hook hold
+                      firm a-entry, a.get(add(a-row, inner))
+
+                      fork test
+                        hook test, is-unequal(a-entry, 0.0)
+                        hold
+                          firm b-row, multiply(inner, right-columns)
+                          flex column, column-block
+
+                          walk test
+                            hook test, is-below(column, column-end)
+                            hook hold
+                              firm slot, add(c-row, column)
+                              firm b-entry, b.get(add(b-row, column))
+                              firm updated
+                                fused-multiply-add
+                                  bind a, a-entry
+                                  bind b, b-entry
+                                  bind c, c.get(slot)
+
+                              c.set(slot, updated)
+
+                              save column, add(column, 1)
+
+                      save inner, add(inner, 1)
+
+                  save row, add(row, 1)
+
+              save column-block, add(column-block, 32)
+
+          save inner-block, add(inner-block, 32)
+
+      save row-block, add(row-block, 32)
+
+  back c.to-list()
+
+# Row-major dense matrix-vector product with 4-way unrolling.
 task native-gemv
   take values, like list, like float
   take vector, like list, like float
@@ -1443,37 +189,706 @@ task native-gemv
   take columns, like number
   like list, like float
 
-  back host-gemv(values, vector, rows, columns)
+  firm limit, subtract(columns, 3)
 
+  flex output, make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      firm row-offset, multiply(row, columns)
+      flex sum-0, 0.0
+      flex sum-1, 0.0
+      flex sum-2, 0.0
+      flex sum-3, 0.0
+      flex column, 0
+
+      walk test
+        hook test, is-below(column, limit)
+        hook hold
+          save sum-0
+            fused-multiply-add
+              bind a, values.at(add(row-offset, column))
+              bind b, vector.at(column)
+              bind c, sum-0
+          save sum-1
+            fused-multiply-add
+              bind a, values.at(add(row-offset, add(column, 1)))
+              bind b, vector.at(add(column, 1))
+              bind c, sum-1
+          save sum-2
+            fused-multiply-add
+              bind a, values.at(add(row-offset, add(column, 2)))
+              bind b, vector.at(add(column, 2))
+              bind c, sum-2
+          save sum-3
+            fused-multiply-add
+              bind a, values.at(add(row-offset, add(column, 3)))
+              bind b, vector.at(add(column, 3))
+              bind c, sum-3
+          save column, add(column, 4)
+
+      flex total, add(add(sum-0, sum-1), add(sum-2, sum-3))
+
+      walk test
+        hook test, is-below(column, columns)
+        hook hold
+          save total
+            fused-multiply-add
+              bind a, values.at(add(row-offset, column))
+              bind b, vector.at(column)
+              bind c, total
+          save column, add(column, 1)
+
+      output.push(total)
+
+      save row, add(row, 1)
+
+  back output
+
+# Packed LU factorization with partial pivoting: [status (1=ok,
+# 0=singular), parity (+1/-1), perm[0..n], L[0..n*n], U[0..n*n]]
+# satisfies P * A = L * U where (P * A)[i, j] = A[perm[i], j].
 task native-lu-factor
   take values, like list, like float
   take size, like number
   like list, like float
 
-  back host-lu-factor(values, size)
+  firm work, float-64-array-from-list(values)
+  firm permutation, make-int-32-array(size)
+  flex init, 0
 
+  walk test
+    hook test, is-below(init, size)
+    hook hold
+      permutation.set(init, init)
+
+      save init, add(init, 1)
+
+  flex parity, 1.0
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, size)
+    hook hold
+      flex pivot-row, step
+      flex pivot-magnitude, absolute(work.get(add(multiply(step, size), step)))
+      flex scan, add(step, 1)
+
+      walk test
+        hook test, is-below(scan, size)
+        hook hold
+          firm candidate, absolute(work.get(add(multiply(scan, size), step)))
+
+          fork test
+            hook test, is-above(candidate, pivot-magnitude)
+            hold
+              save pivot-magnitude, candidate
+              save pivot-row, scan
+
+          save scan, add(scan, 1)
+
+      fork test
+        hook test, is-maximum(pivot-magnitude, 0.00000000000001)
+        hold back singular-result()
+
+      fork test
+        hook test, is-unequal(pivot-row, step)
+        hold
+          save parity, subtract(0.0, parity)
+          firm saved-index, permutation.get(step)
+
+          permutation.set(step, permutation.get(pivot-row))
+          permutation.set(pivot-row, saved-index)
+
+          firm step-offset, multiply(step, size)
+          firm pivot-offset, multiply(pivot-row, size)
+          flex column, 0
+
+          walk test
+            hook test, is-below(column, size)
+            hook hold
+              firm saved-value, work.get(add(step-offset, column))
+
+              work.set(add(step-offset, column), work.get(add(pivot-offset, column)))
+              work.set(add(pivot-offset, column), saved-value)
+
+              save column, add(column, 1)
+
+      firm step-offset, multiply(step, size)
+      firm diagonal, work.get(add(step-offset, step))
+      flex row, add(step, 1)
+
+      walk test
+        hook test, is-below(row, size)
+        hook hold
+          firm row-offset, multiply(row, size)
+          firm factor, divide(work.get(add(row-offset, step)), diagonal)
+          firm negative-factor, subtract(0.0, factor)
+
+          work.set(add(row-offset, step), factor)
+
+          flex column, add(step, 1)
+
+          walk test
+            hook test, is-below(column, size)
+            hook hold
+              firm slot, add(row-offset, column)
+              firm updated
+                fused-multiply-add
+                  bind a, negative-factor
+                  bind b, work.get(add(step-offset, column))
+                  bind c, work.get(slot)
+
+              work.set(slot, updated)
+
+              save column, add(column, 1)
+
+          save row, add(row, 1)
+
+      save step, add(step, 1)
+
+  flex output, make list
+
+  output.push(1.0)
+  output.push(parity)
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, size)
+    hook hold
+      output.push(to-decimal(permutation.get(index)))
+
+      save index, add(index, 1)
+
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, size)
+    hook hold
+      flex column, 0
+
+      walk test
+        hook test, is-below(column, size)
+        hook hold
+          fork test
+            hook test, is-above(row, column)
+            hold
+              output.push(work.get(add(multiply(row, size), column)))
+            hook test, is-equal(row, column)
+            hold
+              output.push(1.0)
+            miss
+              output.push(0.0)
+
+          save column, add(column, 1)
+
+      save row, add(row, 1)
+
+  save row, 0
+
+  walk test
+    hook test, is-below(row, size)
+    hook hold
+      flex column, 0
+
+      walk test
+        hook test, is-below(column, size)
+        hook hold
+          fork test
+            hook test, is-maximum(row, column)
+            hold
+              output.push(work.get(add(multiply(row, size), column)))
+            miss
+              output.push(0.0)
+
+          save column, add(column, 1)
+
+      save row, add(row, 1)
+
+  back output
+
+# Packed Cholesky factorization L * L^T = A: [status (1=ok,
+# 0=not-spd), L[0..n*n]].
 task native-cholesky-factor
   take values, like list, like float
   take size, like number
   like list, like float
 
-  back host-cholesky-factor(values, size)
+  firm source, float-64-array-from-list(values)
+  firm output, make-float-64-array(add(1, multiply(size, size)))
 
+  output.set(0, 1.0)
+
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, size)
+    hook hold
+      firm row-offset, multiply(row, size)
+      flex column, 0
+
+      walk test
+        hook test, is-maximum(column, row)
+        hook hold
+          firm column-offset, multiply(column, size)
+          flex sum, source.get(add(row-offset, column))
+          flex inner, 0
+
+          walk test
+            hook test, is-below(inner, column)
+            hook hold
+              firm left-entry, output.get(add(1, add(row-offset, inner)))
+              firm right-entry, output.get(add(1, add(column-offset, inner)))
+              save sum
+                fused-multiply-add
+                  bind a, subtract(0.0, left-entry)
+                  bind b, right-entry
+                  bind c, sum
+              save inner, add(inner, 1)
+
+          fork test
+            hook test, is-equal(row, column)
+            hold
+              fork test
+                hook test, is-maximum(sum, 0.00000000000001)
+                hold back singular-result()
+
+              output.set(add(1, add(row-offset, column)), square-root(sum))
+            miss
+              firm diagonal, output.get(add(1, add(column-offset, column)))
+
+              output.set(add(1, add(row-offset, column)), divide(sum, diagonal))
+
+          save column, add(column, 1)
+
+      save row, add(row, 1)
+
+  back output.to-list()
+
+# Packed Householder QR factorization A (m x n) = Q (m x m) * R
+# (m x n): [Q[0..m*m], R[0..m*n]].
 task native-qr-factor
   take values, like list, like float
   take rows, like number
   take columns, like number
   like list, like float
 
-  back host-qr-factor(values, rows, columns)
+  firm r, float-64-array-from-list(values)
+  firm q-size, multiply(rows, rows)
+  firm r-size, multiply(rows, columns)
+  firm q, make-float-64-array(q-size)
+  flex init, 0
 
+  walk test
+    hook test, is-below(init, rows)
+    hook hold
+      q.set(add(multiply(init, rows), init), 1.0)
+
+      save init, add(init, 1)
+
+  firm steps, minimum-number(rows, columns)
+  firm vector, make-float-64-array(rows)
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, steps)
+    hook hold
+      flex norm-squared, 0.0
+      flex row, step
+
+      walk test
+        hook test, is-below(row, rows)
+        hook hold
+          firm entry, r.get(add(multiply(row, columns), step))
+          save norm-squared
+            fused-multiply-add
+              bind a, entry
+              bind b, entry
+              bind c, norm-squared
+          save row, add(row, 1)
+
+      firm norm, square-root(norm-squared)
+
+      fork test
+        hook test, is-above(norm, 0.000000000000001)
+        hold
+          firm leading, r.get(add(multiply(step, columns), step))
+          flex alpha, norm
+
+          fork test
+            hook test, is-minimum(leading, 0.0)
+            hold
+              save alpha, subtract(0.0, norm)
+
+          vector.set(step, subtract(leading, alpha))
+
+          save row, add(step, 1)
+
+          walk test
+            hook test, is-below(row, rows)
+            hook hold
+              vector.set(row, r.get(add(multiply(row, columns), step)))
+
+              save row, add(row, 1)
+
+          flex vector-norm-squared, 0.0
+          save row, step
+
+          walk test
+            hook test, is-below(row, rows)
+            hook hold
+              firm entry, vector.get(row)
+              save vector-norm-squared
+                fused-multiply-add
+                  bind a, entry
+                  bind b, entry
+                  bind c, vector-norm-squared
+              save row, add(row, 1)
+
+          fork test
+            hook test, is-above(vector-norm-squared, 0.000000000000000000000000000001)
+            hold
+              firm beta, divide(2.0, vector-norm-squared)
+              flex column, step
+
+              walk test
+                hook test, is-below(column, columns)
+                hook hold
+                  flex dot, 0.0
+                  save row, step
+
+                  walk test
+                    hook test, is-below(row, rows)
+                    hook hold
+                      save dot
+                        fused-multiply-add
+                          bind a, vector.get(row)
+                          bind b, r.get(add(multiply(row, columns), column))
+                          bind c, dot
+                      save row, add(row, 1)
+
+                  firm negative-scale, subtract(0.0, multiply(beta, dot))
+                  save row, step
+
+                  walk test
+                    hook test, is-below(row, rows)
+                    hook hold
+                      firm slot, add(multiply(row, columns), column)
+                      firm updated
+                        fused-multiply-add
+                          bind a, negative-scale
+                          bind b, vector.get(row)
+                          bind c, r.get(slot)
+
+                      r.set(slot, updated)
+
+                      save row, add(row, 1)
+
+                  save column, add(column, 1)
+
+              save row, add(step, 1)
+
+              walk test
+                hook test, is-below(row, rows)
+                hook hold
+                  r.set(add(multiply(row, columns), step), 0.0)
+
+                  save row, add(row, 1)
+
+              flex q-row, 0
+
+              walk test
+                hook test, is-below(q-row, rows)
+                hook hold
+                  firm q-offset, multiply(q-row, rows)
+                  flex dot, 0.0
+                  flex q-column, step
+
+                  walk test
+                    hook test, is-below(q-column, rows)
+                    hook hold
+                      save dot
+                        fused-multiply-add
+                          bind a, q.get(add(q-offset, q-column))
+                          bind b, vector.get(q-column)
+                          bind c, dot
+                      save q-column, add(q-column, 1)
+
+                  firm negative-scale, subtract(0.0, multiply(beta, dot))
+                  save q-column, step
+
+                  walk test
+                    hook test, is-below(q-column, rows)
+                    hook hold
+                      firm slot, add(q-offset, q-column)
+                      firm updated
+                        fused-multiply-add
+                          bind a, negative-scale
+                          bind b, vector.get(q-column)
+                          bind c, q.get(slot)
+
+                      q.set(slot, updated)
+
+                      save q-column, add(q-column, 1)
+
+                  save q-row, add(q-row, 1)
+
+      save step, add(step, 1)
+
+  flex output, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, q-size)
+    hook hold
+      output.push(q.get(index))
+
+      save index, add(index, 1)
+
+  save index, 0
+
+  walk test
+    hook test, is-below(index, r-size)
+    hook hold
+      output.push(r.get(index))
+
+      save index, add(index, 1)
+
+  back output
+
+# Packed symmetric eigendecomposition A * V = V * diag(lambda):
+# [eigenvalues[0..n] ascending, eigenvectors[0..n*n] row-major
+# (col j = eigenvector j)].
 task native-symmetric-eigen
   take values, like list, like float
   take size, like number
   like list, like float
 
-  back host-symmetric-eigen(values, size)
+  firm a, float-64-array-from-list(values)
+  flex row, 0
 
+  walk test
+    hook test, is-below(row, size)
+    hook hold
+      flex column, add(row, 1)
+
+      walk test
+        hook test, is-below(column, size)
+        hook hold
+          firm upper-slot, add(multiply(row, size), column)
+          firm lower-slot, add(multiply(column, size), row)
+          firm average, multiply(0.5, add(a.get(upper-slot), a.get(lower-slot)))
+
+          a.set(upper-slot, average)
+          a.set(lower-slot, average)
+
+          save column, add(column, 1)
+
+      save row, add(row, 1)
+
+  firm v, make-float-64-array(multiply(size, size))
+  flex init, 0
+
+  walk test
+    hook test, is-below(init, size)
+    hook hold
+      v.set(add(multiply(init, size), init), 1.0)
+
+      save init, add(init, 1)
+
+  flex sweep, 0
+  flex converged, false
+
+  walk test
+    hook test, and(not(converged), is-below(sweep, 100))
+    hook hold
+      flex maximum-off-diagonal, 0.0
+      flex p, 0
+
+      walk test
+        hook test, is-below(p, size)
+        hook hold
+          flex q, add(p, 1)
+
+          walk test
+            hook test, is-below(q, size)
+            hook hold
+              firm magnitude, absolute(a.get(add(multiply(p, size), q)))
+
+              fork test
+                hook test, is-above(magnitude, maximum-off-diagonal)
+                hold
+                  save maximum-off-diagonal, magnitude
+
+              save q, add(q, 1)
+
+          save p, add(p, 1)
+
+      fork test
+        hook test, is-maximum(maximum-off-diagonal, 0.00000000000001)
+        hold
+          save converged, true
+        miss
+          save p, 0
+
+          walk test
+            hook test, is-below(p, size)
+            hook hold
+              flex q, add(p, 1)
+
+              walk test
+                hook test, is-below(q, size)
+                hook hold
+                  firm pq-slot, add(multiply(p, size), q)
+                  firm qp-slot, add(multiply(q, size), p)
+                  firm apq, a.get(pq-slot)
+
+                  fork test
+                    hook test, is-above(absolute(apq), 0.000000000000001)
+                    hold
+                      firm pp-slot, add(multiply(p, size), p)
+                      firm qq-slot, add(multiply(q, size), q)
+                      firm app, a.get(pp-slot)
+                      firm aqq, a.get(qq-slot)
+                      firm tau, divide(subtract(aqq, app), multiply(2.0, apq))
+                      firm root, square-root(add(1.0, multiply(tau, tau)))
+                      flex tangent, 0.0
+
+                      fork test
+                        hook test, is-minimum(tau, 0.0)
+                        hold
+                          save tangent, divide(1.0, add(tau, root))
+                        miss
+                          save tangent, divide(-1.0, add(subtract(0.0, tau), root))
+
+                      firm cosine
+                        divide(1.0, square-root(add(1.0, multiply(tangent, tangent))))
+                      firm sine, multiply(tangent, cosine)
+
+                      a.set(pp-slot, subtract(app, multiply(tangent, apq)))
+                      a.set(qq-slot, add(aqq, multiply(tangent, apq)))
+                      a.set(pq-slot, 0.0)
+                      a.set(qp-slot, 0.0)
+
+                      flex index, 0
+
+                      walk test
+                        hook test, is-below(index, size)
+                        hook hold
+                          fork test
+                            hook test, and(is-unequal(index, p), is-unequal(index, q))
+                            hold
+                              firm kp-slot, add(multiply(index, size), p)
+                              firm pk-slot, add(multiply(p, size), index)
+                              firm kq-slot, add(multiply(index, size), q)
+                              firm qk-slot, add(multiply(q, size), index)
+                              firm akp, a.get(kp-slot)
+                              firm akq, a.get(kq-slot)
+                              firm next-p
+                                subtract(multiply(cosine, akp), multiply(sine, akq))
+                              firm next-q
+                                add(multiply(sine, akp), multiply(cosine, akq))
+
+                              a.set(kp-slot, next-p)
+                              a.set(pk-slot, next-p)
+                              a.set(kq-slot, next-q)
+                              a.set(qk-slot, next-q)
+
+                          save index, add(index, 1)
+
+                      save index, 0
+
+                      walk test
+                        hook test, is-below(index, size)
+                        hook hold
+                          firm kp-slot, add(multiply(index, size), p)
+                          firm kq-slot, add(multiply(index, size), q)
+                          firm vkp, v.get(kp-slot)
+                          firm vkq, v.get(kq-slot)
+
+                          v.set kp-slot
+                            subtract(multiply(cosine, vkp), multiply(sine, vkq))
+                          v.set kq-slot, add(multiply(sine, vkp), multiply(cosine, vkq))
+
+                          save index, add(index, 1)
+
+                  save q, add(q, 1)
+
+              save p, add(p, 1)
+
+      save sweep, add(sweep, 1)
+
+  firm order, make-int-32-array(size)
+  flex sort-row, 0
+
+  walk test
+    hook test, is-below(sort-row, size)
+    hook hold
+      order.set(sort-row, sort-row)
+
+      save sort-row, add(sort-row, 1)
+
+  save sort-row, 0
+
+  walk test
+    hook test, is-below(sort-row, size)
+    hook hold
+      flex sort-column, add(sort-row, 1)
+
+      walk test
+        hook test, is-below(sort-column, size)
+        hook hold
+          firm left-column, order.get(sort-row)
+          firm right-column, order.get(sort-column)
+          firm left-value, a.get(add(multiply(left-column, size), left-column))
+          firm right-value, a.get(add(multiply(right-column, size), right-column))
+
+          fork test
+            hook test, is-below(right-value, left-value)
+            hold
+              order.set(sort-row, right-column)
+              order.set(sort-column, left-column)
+
+          save sort-column, add(sort-column, 1)
+
+      save sort-row, add(sort-row, 1)
+
+  flex output, make list
+  flex eigen-index, 0
+
+  walk test
+    hook test, is-below(eigen-index, size)
+    hook hold
+      firm source-column, order.get(eigen-index)
+
+      output.push(a.get(add(multiply(source-column, size), source-column)))
+
+      save eigen-index, add(eigen-index, 1)
+
+  flex out-row, 0
+
+  walk test
+    hook test, is-below(out-row, size)
+    hook hold
+      flex out-column, 0
+
+      walk test
+        hook test, is-below(out-column, size)
+        hook hold
+          firm source-column, order.get(out-column)
+
+          output.push(v.get(add(multiply(out-row, size), source-column)))
+
+          save out-column, add(out-column, 1)
+
+      save out-row, add(out-row, 1)
+
+  back output
+
+# Compressed Sparse Row (CSR) sparse matrix-vector multiply.
 task native-csr-apply
   take values, like list, like float
   take column-indices, like list, like number
@@ -1482,4 +897,31 @@ task native-csr-apply
   take rows, like number
   like list, like float
 
-  back host-csr-apply(values, column-indices, row-pointers, vector, rows)
+  flex output, make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      firm start, row-pointers.at(row)
+      firm end, row-pointers.at(add(row, 1))
+      flex sum, 0.0
+      flex cursor, start
+
+      walk test
+        hook test, is-below(cursor, end)
+        hook hold
+          firm entry, values.at(cursor)
+          firm column, column-indices.at(cursor)
+          save sum
+            fused-multiply-add
+              bind a, entry
+              bind b, vector.at(column)
+              bind c, sum
+          save cursor, add(cursor, 1)
+
+      output.push(sum)
+
+      save row, add(row, 1)
+
+  back output

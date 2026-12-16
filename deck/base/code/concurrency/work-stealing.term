@@ -1,0 +1,776 @@
+# Chase-Lev work-stealing `work-deque` (LIFO owner bottom, FIFO
+# thief top) and deterministic multi-worker `scheduler` with
+# `submit`, `step`, `drain`, `parallel-map`, `parallel-reduce`,
+# and work-stealing load balance metrics.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/compute/error
+  find compute-error
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# Internal no-op for empty match arms.
+task noop, mark private
+  like void
+
+  back
+
+# Typed empty slot constructor preserving exact generic type
+# across all backends.
+task empty-slot, mark private
+  suit item
+  like maybe, head item
+
+  back make none
+
+# Round `requested >= 1` up to the smallest power of two at
+# least as large as `requested`.
+task next-power-of-two, mark private
+  take requested, like number
+  like number
+
+  fork test
+    hook test, is-maximum(requested, 1)
+    hold back 1
+
+  flex power, 1
+  flex step, 0
+
+  walk test
+    hook test
+      and
+        is-below(power, requested)
+        is-below(step, 52)
+    hook hold
+      save power, multiply(power, 2)
+      save step, add(step, 1)
+
+  back power
+
+# Chase-Lev work-stealing deque backed by a dynamically growing
+# power-of-2 ring buffer. The owning worker pushes and pops LIFO
+# at `bottom`; stealing workers pop FIFO from `top`.
+form work-deque, mark shared
+  suit item
+  link slots, like list, like maybe, head item
+  link limit, like number
+  link mask, like number
+  link top, like number
+    fall 0
+  link bottom, like number
+    fall 0
+
+  # Map a monotonic deque index into `[0, self.slots.length)`.
+  task slot-index, mark private
+    take self
+    take sequence, like number
+
+    have call is-above, read(self.slots.length), code 0
+
+    like number
+
+    must call is-minimum, read(back), code 0
+    must call is-below, read(back), read self.slots.length
+
+    firm total, self.slots.length
+    firm masked, bitwise-and(sequence, self.mask)
+
+    fork test
+      hook test
+        and
+          is-minimum(masked, 0)
+          is-below(masked, total)
+      hold back masked
+
+    flex wrapped, modulo(sequence, total)
+
+    fork test
+      hook test, is-below(wrapped, 0)
+      hold
+        save wrapped, add(wrapped, total)
+
+    back wrapped
+
+  # Double the backing ring buffer when full while preserving
+  # exact `[top .. bottom)` ordering.
+  task grow, mark private
+    take self
+    like void
+
+    firm current-length, subtract(self.bottom, self.top)
+    firm next-limit, multiply(self.limit, 2)
+
+    flex next-slots, make list
+    flex offset, 0
+
+    walk test
+      hook test, is-below(offset, current-length)
+      hook hold
+        firm source-index, self.slot-index(add(self.top, offset))
+
+        next-slots.push(get(self.slots, source-index))
+
+        save offset, add(offset, 1)
+
+    firm pad-count, subtract(next-limit, current-length)
+    flex pad-index, 0
+
+    walk test
+      hook test, is-below(pad-index, pad-count)
+      hook hold
+        firm blank, like maybe, head item
+          empty-slot()
+
+        next-slots.push(blank)
+
+        save pad-index, add(pad-index, 1)
+
+    save self.slots, next-slots
+    save self.limit, next-limit
+    save self.mask, subtract(next-limit, 1)
+    save self.top, 0
+    save self.bottom, current-length
+
+  # Number of tasks currently queued in this deque.
+  task length
+    take self
+    like number
+
+    back subtract(self.bottom, self.top)
+
+  # True when the deque holds zero tasks.
+  task is-empty
+    take self
+    like boolean
+
+    back is-equal(self.top, self.bottom)
+
+  # Push `value` onto the owner's bottom end (LIFO for owner).
+  task push-local
+    take self
+    take value, like item
+    like void
+
+    fork test
+      hook test, is-minimum(subtract(self.bottom, self.top), self.limit)
+      hold
+        self.grow()
+
+    fork test
+      hook test, is-equal(self.slots.length, 0)
+      hold back
+
+    firm index, self.slot-index(self.bottom)
+
+    self.slots.set index, make some, bind value, value
+
+    save self.bottom, add(self.bottom, 1)
+
+  # Pop the most recently pushed task from the owner's bottom
+  # end (LIFO), or return `none` when empty.
+  task pop-local
+    take self
+    like maybe, head item
+
+    fork test
+      hook test
+        or
+          self.is-empty()
+          is-equal(self.slots.length, 0)
+      hold back make none
+
+    firm next-bottom, subtract(self.bottom, 1)
+    firm index, self.slot-index(next-bottom)
+    firm found, get(self.slots, index)
+
+    self.slots.set(index, empty-slot())
+
+    save self.bottom, next-bottom
+    back found
+
+  # Steal the oldest task from the top end (FIFO), or return
+  # `none` when empty.
+  task steal
+    take self
+    like maybe, head item
+
+    fork test
+      hook test
+        or
+          self.is-empty()
+          is-equal(self.slots.length, 0)
+      hold back make none
+
+    firm index, self.slot-index(self.top)
+    firm found, get(self.slots, index)
+
+    self.slots.set(index, empty-slot())
+
+    save self.top, add(self.top, 1)
+    back found
+
+# Construct a Chase-Lev `work-deque` with power-of-2 capacity at
+# least `initial-capacity`.
+task make-deque
+  suit item
+  take initial-capacity, like number
+    fall 16
+  like work-deque item
+
+  firm safe-capacity, next-power-of-two(initial-capacity)
+
+  flex slots, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, safe-capacity)
+    hook hold
+      firm blank, like maybe, head item
+        empty-slot()
+
+      slots.push(blank)
+
+      save index, add(index, 1)
+
+  back
+    make work-deque
+      bind slots, slots
+      bind limit, safe-capacity
+      bind mask, subtract(safe-capacity, 1)
+      bind top, 0
+      bind bottom, 0
+
+# Load-balance and execution metrics for a work-stealing
+# scheduler.
+form scheduler-metrics
+  link worker-count, like number
+  link submitted-count, like number
+  link completed-count, like number
+  link local-pop-count, like number
+  link steal-count, like number
+  link steal-attempt-count, like number
+  link pending-count, like number
+  link per-worker-completed, like list, like number
+
+# Deterministic multi-worker work-stealing scheduler. Each
+# worker owns a Chase-Lev `work-deque` and steals FIFO from peer
+# deques whenever its own deque is empty.
+form scheduler, mark shared
+  suit item
+  link deques, like list, like work-deque item
+  link next-worker, like number
+    fall 0
+  link submitted-count, like number
+    fall 0
+  link completed-count, like number
+    fall 0
+  link local-pop-count, like number
+    fall 0
+  link steal-count, like number
+    fall 0
+  link steal-attempt-count, like number
+    fall 0
+  link per-worker-completed, like list, like number
+
+  # Number of workers managed by this scheduler.
+  task worker-count
+    take self
+    like number
+
+    back self.deques.length
+
+  # Total pending tasks across all worker deques.
+  task pending-count
+    take self
+    like number
+
+    flex total, 0
+    flex index, 0
+    firm workers, self.deques.length
+
+    walk test
+      hook test, is-below(index, workers)
+      hook hold
+        firm worker-deque, get(self.deques, index)
+        save total, add(total, worker-deque.length())
+        save index, add(index, 1)
+
+    back total
+
+  # True when every worker deque is empty.
+  task is-idle
+    take self
+    like boolean
+
+    back is-equal(self.pending-count(), 0)
+
+  # Submit `task-item` to the next worker in round-robin order.
+  task submit
+    take self
+    take task-item, like item
+    like void
+
+    firm workers, self.deques.length
+
+    fork test
+      hook test, is-equal(workers, 0)
+      hold back
+
+    firm target, modulo(self.next-worker, workers)
+    firm deque-slot, get(self.deques, target)
+
+    deque-slot.push-local(task-item)
+
+    save self.next-worker, modulo(add(target, 1), workers)
+    save self.submitted-count, add(self.submitted-count, 1)
+
+  # Submit `task-item` directly onto `worker-index`'s local
+  # deque.
+  task submit-to
+    take self
+    take worker-index, like number
+    take task-item, like item
+    like result
+      like boolean
+      like compute-error
+
+    fork test
+      hook test
+        or
+          is-below(worker-index, 0)
+          is-minimum(worker-index, self.deques.length)
+      hold
+        back
+          make error
+            bind value
+              make compute-error.invalid-argument
+                bind reason, 'worker index out of bounds'
+
+    firm deque-slot, get(self.deques, worker-index)
+
+    deque-slot.push-local(task-item)
+
+    save self.submitted-count, add(self.submitted-count, 1)
+    back make okay, bind value, true
+
+  # Record one completed task on `worker-index`.
+  task record-completion, mark private
+    take self
+    take worker-index, like number
+    like void
+
+    save self.completed-count, add(self.completed-count, 1)
+    firm previous-count, get(self.per-worker-completed, worker-index)
+
+    self.per-worker-completed.set(worker-index, add(previous-count, 1))
+
+  # Execute at most one task for `worker-index`: first popping
+  # LIFO from its own deque, otherwise stealing FIFO from the
+  # first non-empty peer deque.
+  task step
+    suit output
+    take self
+    take worker-index, like number
+    take processor
+      like task
+        take payload, like item
+        like output
+    like maybe, head output
+
+    firm workers, self.deques.length
+
+    fork test
+      hook test
+        or
+          is-below(worker-index, 0)
+          is-minimum(worker-index, workers)
+      hold back make none
+
+    firm local-deque, get(self.deques, worker-index)
+    firm local-item, local-deque.pop-local()
+
+    sift local-item
+      case some
+        link value, name payload
+        save self.local-pop-count, add(self.local-pop-count, 1)
+
+        self.record-completion(worker-index)
+        back make some, bind value, call processor, payload
+      case none
+        noop()
+
+    flex offset, 1
+
+    walk test
+      hook test, is-below(offset, workers)
+      hook hold
+        firm victim-index, modulo(add(worker-index, offset), workers)
+        firm victim-deque, get(self.deques, victim-index)
+        save self.steal-attempt-count, add(self.steal-attempt-count, 1)
+        firm stolen, victim-deque.steal()
+
+        sift stolen
+          case some
+            link value, name payload
+            save self.steal-count, add(self.steal-count, 1)
+
+            self.record-completion(worker-index)
+            back make some, bind value, call processor, payload
+          case none
+            noop()
+
+        save offset, add(offset, 1)
+
+    back make none
+
+  # Deterministically step every worker in round-robin order
+  # until all deques are empty, returning all processed outputs.
+  task drain
+    suit output
+    take self
+    take processor
+      like task
+        take payload, like item
+        like output
+    like list, like output
+
+    flex outputs, make list
+    firm workers, self.deques.length
+
+    fork test
+      hook test, is-equal(workers, 0)
+      hold back outputs
+
+    firm budget, self.pending-count()
+    flex round, 0
+
+    walk test
+      hook test, is-below(round, budget)
+      hook hold
+        fork test
+          hook test, self.is-idle()
+          hold back outputs
+
+        flex worker-index, 0
+
+        walk test
+          hook test, is-below(worker-index, workers)
+          hook hold
+            firm produced, self.step(worker-index, processor)
+
+            sift produced
+              case some
+                link value, name result-value
+                outputs.push(result-value)
+              case none
+                noop()
+
+            save worker-index, add(worker-index, 1)
+
+        save round, add(round, 1)
+
+    back outputs
+
+  # Snapshot current work-stealing load-balance metrics.
+  task metrics
+    take self
+    like scheduler-metrics
+
+    flex worker-counts, make list
+    flex index, 0
+    firm total, self.per-worker-completed.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        worker-counts.push(get(self.per-worker-completed, index))
+
+        save index, add(index, 1)
+
+    back
+      make scheduler-metrics
+        bind worker-count, self.deques.length
+        bind submitted-count, self.submitted-count
+        bind completed-count, self.completed-count
+        bind local-pop-count, self.local-pop-count
+        bind steal-count, self.steal-count
+        bind steal-attempt-count, self.steal-attempt-count
+        bind pending-count, self.pending-count()
+        bind per-worker-completed, worker-counts
+
+# Construct a work-stealing `scheduler` with
+# `worker-count >= 1`.
+task make-scheduler
+  suit item
+  take worker-count, like number
+  like result
+    like scheduler item
+    like compute-error
+
+  fork test
+    hook test, is-below(worker-count, 1)
+    hold
+      back
+        make error
+          bind value
+            make compute-error.invalid-argument
+              bind reason, 'scheduler requires at least 1 worker'
+
+  flex deques, make list
+  flex completed, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, worker-count)
+    hook hold
+      firm worker-deque, like work-deque item
+        make-deque(16)
+
+      deques.push(worker-deque)
+      completed.push(0)
+
+      save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make scheduler
+          bind deques, deques
+          bind next-worker, 0
+          bind submitted-count, 0
+          bind completed-count, 0
+          bind local-pop-count, 0
+          bind steal-count, 0
+          bind steal-attempt-count, 0
+          bind per-worker-completed, completed
+
+# Internal indexed work packet preserving exact output order
+# across work-stealing execution.
+form indexed-work
+  suit value
+  link position, like number
+  link payload, like value
+
+# Map `items` across `worker-count` work-stealing workers while
+# preserving exact input element order.
+task parallel-map
+  suit input
+  suit output
+  take items, like list, like input
+  take worker-count, like number
+  take transform
+    like task
+      take element, like input
+      like output
+  like list, like output
+
+  flex ordered, make list
+  firm total, items.length
+
+  fork test
+    hook test, is-equal(total, 0)
+    hold back ordered
+
+  flex safe-workers, worker-count
+
+  fork test
+    hook test, is-below(safe-workers, 1)
+    hold
+      save safe-workers, 1
+
+  firm built, make-scheduler(safe-workers)
+
+  sift built
+    case error
+      back ordered
+
+    case okay
+      link value, name pool
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          firm packet
+            make indexed-work
+              bind position, index
+              bind payload, get(items, index)
+
+          pool.submit-to(0, packet)
+
+          save index, add(index, 1)
+
+      flex slots, make list
+      save index, 0
+
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          firm blank, like maybe, head output
+            empty-slot()
+
+          slots.push(blank)
+
+          save index, add(index, 1)
+
+      flex round, 0
+
+      walk test
+        hook test, and(not(pool.is-idle()), is-below(round, total))
+        hook hold
+          flex worker-index, 0
+
+          walk test
+            hook test, is-below(worker-index, safe-workers)
+            hook hold
+              firm stepped
+                pool.step
+                  bind worker-index, worker-index
+                  bind processor
+                    task
+                      take packet, like indexed-work input
+                      like indexed-work output
+
+                      back
+                        make indexed-work
+                          bind position, packet.position
+                          bind payload, call transform, packet.payload
+
+              sift stepped
+                case some
+                  link value, name finished
+                  slots.set finished.position, make some, bind value, finished.payload
+                case none
+                  noop()
+
+              save worker-index, add(worker-index, 1)
+
+          save round, add(round, 1)
+
+      save index, 0
+
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          firm slot, get(slots, index)
+
+          sift slot
+            case some
+              link value, name element
+              ordered.push(element)
+            case none
+              noop()
+
+          save index, add(index, 1)
+
+      back ordered
+
+# Reduce `items` across `worker-count` work-stealing workers
+# using an associative monoid `(identity, combine)`.
+task parallel-reduce
+  suit item
+  take items, like list, like item
+  take identity, like item
+  take combine
+    like task
+      take left, like item
+      take right, like item
+      like item
+  take worker-count, like number
+    fall 4
+  like item
+
+  firm total, items.length
+
+  fork test
+    hook test, is-equal(total, 0)
+    hold back identity
+
+  flex safe-workers, worker-count
+
+  fork test
+    hook test, is-below(safe-workers, 1)
+    hold
+      save safe-workers, 1
+
+  firm built, make-scheduler(safe-workers)
+
+  sift built
+    case error
+      back identity
+
+    case okay
+      link value, name pool
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          pool.submit-to(0, get(items, index))
+
+          save index, add(index, 1)
+
+      flex partials, make list
+      save index, 0
+
+      walk test
+        hook test, is-below(index, safe-workers)
+        hook hold
+          partials.push(identity)
+
+          save index, add(index, 1)
+
+      flex round, 0
+
+      walk test
+        hook test, and(not(pool.is-idle()), is-below(round, total))
+        hook hold
+          flex worker-index, 0
+
+          walk test
+            hook test, is-below(worker-index, safe-workers)
+            hook hold
+              firm stepped
+                pool.step
+                  bind worker-index, worker-index
+                  bind processor
+                    task
+                      take element, like item
+                      like item
+
+                      back element
+
+              sift stepped
+                case some
+                  link value, name element
+                  firm current, get(partials, worker-index)
+
+                  partials.set worker-index, call combine, current, element
+                case none
+                  noop()
+
+              save worker-index, add(worker-index, 1)
+
+          save round, add(round, 1)
+
+      flex combined, identity
+      save index, 0
+
+      walk test
+        hook test, is-below(index, safe-workers)
+        hook hold
+          save combined, call combine, combined, get(partials, index)
+          save index, add(index, 1)
+
+      back combined
