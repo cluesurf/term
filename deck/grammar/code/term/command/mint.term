@@ -1,0 +1,532 @@
+# Declarative `mint` tree builder for the `command` dialect:
+# transforms `@term/grammar/engine` `grammar-match` trees into
+# typed `command-dialect-document` and `command-unit-literal`
+# values via structural recursion with zero character-scanning
+# loops.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find substring
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/grammar/diagnostic
+  find parse-outcome
+
+load @term/grammar/engine
+  find grammar-match
+
+load ./form
+  find command-dialect-diagnostic
+  find command-dialect-document
+  find command-dialect-stage
+  find command-token
+  find command-token-part
+  find command-unit-kind
+  find command-unit-literal
+
+load ./mine
+  find mine-command
+  find mine-unit-literal
+
+# ---- Match Tree Structural Helpers ----
+
+task collect-named, mark private
+  take node, like grammar-match
+  take target-rule, like text
+  take output, like list, like grammar-match
+  like void
+
+  fork test, is-equal(node.rule-name, target-rule)
+    hold
+      output.push(node)
+      back
+
+  walk node.children
+    take child
+
+    collect-named(child, target-rule, output)
+
+task first-named, mark private
+  take node, like grammar-match
+  take target-rule, like text
+  like maybe, like grammar-match
+
+  flex found, like list, like grammar-match
+    make list
+
+  collect-named(node, target-rule, found)
+
+  fork test, is-above(found.length, 0)
+    hold back make some, found.get(0)
+
+  back make none
+
+task decode-escape, mark private
+  take raw, like text
+  like text
+
+  firm escaped, substring(raw, 1, 2)
+
+  sift escaped
+    case 'n'
+      back '\n'
+    case 't'
+      back '\t'
+    case 'r'
+      back '\r'
+    miss
+      back escaped
+
+task append-literal-part, mark private
+  take parts, like list, like command-token-part
+  take chunk, like text
+  like void
+
+  fork test, is-equal(chunk, '')
+    hold back
+
+  parts.push(make token-literal, bind text, chunk)
+
+task coalesce-token-parts, mark private
+  take raw-parts, like list, like command-token-part
+  like list, like command-token-part
+
+  flex merged, like list, like command-token-part
+    make list
+  flex pending, ''
+
+  walk raw-parts
+    take part
+
+    sift part
+      case token-literal
+        link text, name piece
+        save pending, '{pending}{piece}'
+      case token-interpolation
+        link expression
+        append-literal-part(merged, pending)
+        save pending, ''
+        merged.push(make token-interpolation, bind expression, expression)
+      case token-raw-interpolation
+        link expression
+        append-literal-part(merged, pending)
+        save pending, ''
+        merged.push(make token-raw-interpolation, bind expression, expression)
+
+  append-literal-part(merged, pending)
+  back merged
+
+# ---- Minting Command Tokens ----
+
+form token-build-state, mark hide
+  link parts, like list, like command-token-part
+  link quoted, like boolean
+  link quote-style, like text
+  link has-nul-byte, like boolean
+
+task mint-parts-into, mark private
+  take node, like grammar-match
+  take state, like token-build-state
+  like token-build-state
+
+  flex current, state
+
+  sift node.rule-name
+    case 'single-quoted'
+      flex style, current.quote-style
+
+      fork test, is-equal(style, '')
+        hold save style, '\''
+
+      save current
+        make token-build-state
+          bind parts, current.parts
+          bind quoted, true
+          bind quote-style, style
+          bind has-nul-byte, current.has-nul-byte
+
+      walk node.children
+        take child
+        save current, mint-parts-into(child, current)
+
+      back current
+
+    case 'double-quoted'
+      flex style, current.quote-style
+
+      fork test, is-equal(style, '')
+        hold save style, '"'
+
+      save current
+        make token-build-state
+          bind parts, current.parts
+          bind quoted, true
+          bind quote-style, style
+          bind has-nul-byte, current.has-nul-byte
+
+      walk node.children
+        take child
+        save current, mint-parts-into(child, current)
+
+      back current
+
+    case 'raw-interpolation'
+      sift first-named(node, 'expr-name')
+        case some
+          link expr-node
+          current.parts.push(make token-raw-interpolation, bind expression, expr-node.matched-text)
+        case none
+          void
+
+      back current
+
+    case 'interpolation'
+      sift first-named(node, 'expr-name')
+        case some
+          link expr-node
+          current.parts.push(make token-interpolation, bind expression, expr-node.matched-text)
+        case none
+          void
+
+      back current
+
+    case 'escape-seq'
+      current.parts.push(make token-literal, bind text, decode-escape(node.matched-text))
+      back current
+
+    case 'nul-byte'
+      current.parts.push(make token-literal, bind text, node.matched-text)
+
+      back
+        make token-build-state
+          bind parts, current.parts
+          bind quoted, current.quoted
+          bind quote-style, current.quote-style
+          bind has-nul-byte, true
+
+    case 'single-plain'
+      current.parts.push(make token-literal, bind text, node.matched-text)
+      back current
+
+    case 'double-plain'
+      current.parts.push(make token-literal, bind text, node.matched-text)
+      back current
+
+    case 'bare-run'
+      current.parts.push(make token-literal, bind text, node.matched-text)
+      back current
+
+    case 'bare-equal'
+      current.parts.push(make token-literal, bind text, '=')
+      back current
+
+    case 'literal-brace'
+      current.parts.push(make token-literal, bind text, node.matched-text)
+      back current
+
+    case 'single-fallback'
+      current.parts.push(make token-literal, bind text, node.matched-text)
+      back current
+
+    case 'double-fallback'
+      current.parts.push(make token-literal, bind text, node.matched-text)
+      back current
+
+    miss
+      walk node.children
+        take child
+        save current, mint-parts-into(child, current)
+
+      back current
+
+task mint-command-token, mark private
+  take node, like grammar-match
+  like command-token
+
+  flex raw-parts, like list, like command-token-part
+    make list
+  firm initial
+    make token-build-state
+      bind parts, raw-parts
+      bind quoted, false
+      bind quote-style, ''
+      bind has-nul-byte, false
+
+  firm state, mint-parts-into(node, initial)
+
+  firm coalesced, coalesce-token-parts(state.parts)
+
+  back
+    make command-token
+      bind parts, coalesced
+      bind quoted, state.quoted
+      bind quote-style, state.quote-style
+      bind has-nul-byte, state.has-nul-byte
+      bind start-offset, node.start-offset
+      bind end-offset, node.end-offset
+
+# ---- Minting Stages from Grammar Match Stream ----
+
+form dialect-stream-item, mark hide
+  case stream-token
+    link token, like command-token
+  case stream-pipe
+    link offset, like number
+
+task collect-stream-items, mark private
+  take node, like grammar-match
+  take items, like list, like dialect-stream-item
+  like void
+
+  sift node.rule-name
+    case 'pipe-command-head'
+      items.push(make stream-pipe, bind offset, node.start-offset)
+      walk node.children
+        take child
+        collect-stream-items(child, items)
+
+    case 'pipe-bar'
+      items.push(make stream-pipe, bind offset, node.start-offset)
+
+    case 'command-token'
+      items.push(make stream-token, bind token, mint-command-token(node))
+
+    case 'comment'
+      void
+
+    miss
+      walk node.children
+        take child
+        collect-stream-items(child, items)
+
+task finalize-stage, mark private
+  take tokens, like list, like command-token
+  like maybe, like command-dialect-stage
+
+  fork test, is-equal(tokens.length, 0)
+    hold back make none
+
+  firm program, tokens.get(0)
+  flex arguments, like list, like command-token
+    make list
+  flex end-offset, program.end-offset
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, tokens.length)
+    hook hold
+      firm token, tokens.get(index)
+
+      arguments.push(token)
+      save end-offset, token.end-offset
+      save index, add(index, 1)
+
+  back
+    make some
+      make command-dialect-stage
+        bind program, program
+        bind arguments, arguments
+        bind start-offset, program.start-offset
+        bind end-offset, end-offset
+
+# Mint a matched `command-document` CST into typed stages and
+# diagnostics.
+task mint-command-document
+  take source, like text
+  take root, like grammar-match
+  like command-dialect-document
+
+  flex items, like list, like dialect-stream-item
+    make list
+
+  collect-stream-items(root, items)
+
+  flex stages, like list, like command-dialect-stage
+    make list
+  flex diagnostics, like list, like command-dialect-diagnostic
+    make list
+  flex current, like list, like command-token
+    make list
+
+  walk items
+    take item
+
+    sift item
+      case stream-pipe
+        link offset
+        sift finalize-stage(current)
+          case some
+            link built-stage
+            stages.push(built-stage)
+          case none
+            diagnostics.push
+              make command-dialect-diagnostic
+                bind code, 'CMD004'
+                bind message, 'empty command stage before pipe separator'
+                bind hint, 'place a program name before `pipe command` or `|`'
+                bind offset, offset
+        save current, make list
+
+      case stream-token
+        link token
+        fork test, token.has-nul-byte
+          hold
+            diagnostics.push
+              make command-dialect-diagnostic
+                bind code, 'CMD003'
+                bind message, 'command token contains a forbidden NUL byte'
+                bind hint, 'remove NUL bytes from static command arguments'
+                bind offset, token.start-offset
+        current.push(token)
+
+  sift finalize-stage(current)
+    case some
+      link final-stage
+      stages.push(final-stage)
+    case none
+      fork test, is-equal(stages.length, 0)
+        hold
+          diagnostics.push
+            make command-dialect-diagnostic
+              bind code, 'CMD005'
+              bind message, 'command block has no program name'
+              bind hint, 'provide a program executable such as `kubectl` or `pg_dump`'
+              bind offset, 0
+
+  back
+    make command-dialect-document
+      bind ok, is-equal(diagnostics.length, 0)
+      bind source, source
+      bind stages, stages
+      bind diagnostics, diagnostics
+
+# End-to-end declarative parser for the `command` dialect
+# (`role command` / `command`).
+task parse-command-dialect
+  take source, like text
+  like command-dialect-document
+
+  firm outcome, mine-command(source)
+
+  sift outcome.value
+    case some
+      link matched
+      back mint-command-document(source, matched)
+
+    case none
+      flex diagnostics, like list, like command-dialect-diagnostic
+        make list
+
+      walk outcome.diagnostics
+        take item
+
+        diagnostics.push
+          make command-dialect-diagnostic
+            bind code, item.code
+            bind message, item.message
+            bind hint, 'check command quoting and syntax'
+            bind offset, item.span.start-offset
+
+      back
+        make command-dialect-document
+          bind ok, false
+          bind source, source
+          bind stages, make list
+          bind diagnostics, diagnostics
+
+# ---- Minting Unit Literals (`120s`, `30s`, `500ms`, `16mb`) ----
+
+task unit-kind-from-suffix, mark private
+  take suffix, like text
+  like command-unit-kind
+
+  sift suffix
+    case 'ms'
+      back make unit-milliseconds
+    case 's'
+      back make unit-seconds
+    case 'm'
+      back make unit-minutes
+    case 'b'
+      back make unit-bytes
+    case 'kb'
+      back make unit-kilobytes
+    case 'mb'
+      back make unit-megabytes
+    miss
+      back make unit-gigabytes
+
+task normalize-unit-amount, mark private
+  take amount, like number
+  take unit, like command-unit-kind
+  like number
+
+  sift unit
+    case unit-milliseconds
+      back amount
+    case unit-seconds
+      back multiply(amount, 1000)
+    case unit-minutes
+      back multiply(amount, 60000)
+    case unit-bytes
+      back amount
+    case unit-kilobytes
+      back multiply(amount, 1024)
+    case unit-megabytes
+      back multiply(amount, 1048576)
+    case unit-gigabytes
+      back multiply(amount, 1073741824)
+
+# Mint a matched `unit-literal` tree into a normalized
+# `command-unit-literal`.
+task mint-unit-literal
+  take raw, like text
+  take root, like grammar-match
+  like maybe, like command-unit-literal
+
+  sift first-named(root, 'digits')
+    case none
+      back make none
+    case some
+      link digits-node
+      sift first-named(root, 'unit-suffix')
+        case none
+          back make none
+        case some
+          link suffix-node
+          firm amount, parse-integer(digits-node.matched-text, 10)
+          firm kind, unit-kind-from-suffix(suffix-node.matched-text)
+          firm normalized, normalize-unit-amount(amount, kind)
+
+          back
+            make some
+              make command-unit-literal
+                bind amount, amount
+                bind unit, kind
+                bind normalized, normalized
+                bind raw, raw
+
+# Parse a duration or byte-size unit literal via the
+# declarative `unit-literal` grammar.
+task parse-unit-literal
+  take source, like text
+  like maybe, like command-unit-literal
+
+  firm trimmed, trim(source)
+  firm outcome, mine-unit-literal(trimmed)
+
+  sift outcome.value
+    case some
+      link matched
+      back mint-unit-literal(trimmed, matched)
+    case none
+      back make none
