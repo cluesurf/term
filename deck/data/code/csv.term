@@ -16,21 +16,37 @@ load @term/base/list
   find join
 
 load @term/base/text
-  find rune-at
+  find rune-code-at
   find rune-count
-  find substring
+  find ends-with
   find contains
   find replace-all
-
-load @term/base/text/string
-  find concat
 
 load @term/base/text/number
   find plain-decimal
 
+load @term/grammar/engine
+  find grammar-rule
+  find grammar-match
+  find grammar-engine
+  find make-grammar-engine
+  find run-grammar-engine
+
 load ./base
   find data
   find data-entry
+
+load ./grammar
+  find pattern-literal
+  find pattern-reference
+  find pattern-optional
+  find pattern-zero-or-more
+  find pattern-choice-two
+  find pattern-sequence-two
+  find pattern-sequence-three
+  find pattern-except-code
+  find pattern-except-codes
+  find make-rule
 
 load ./node
   find integer-text
@@ -49,79 +65,159 @@ task make-csv-options
       bind delimiter, delimiter
       bind has-header, has-header
 
+task csv-grammar-engine, mark private
+  take delimiter, like text
+  like grammar-engine
+
+  flex delimiter-code, 44
+
+  fork test, is-above(rune-count(delimiter), 0)
+    hold
+      save delimiter-code, rune-code-at(delimiter, 0)
+
+  flex unquoted-excluded, like list, like number
+    make list
+
+  push(unquoted-excluded, delimiter-code)
+  push(unquoted-excluded, 10)
+
+  firm quoted-item
+    pattern-choice-two pattern-reference('escaped-quote')
+      pattern-reference('quoted-character')
+  firm quoted-field-pattern
+    pattern-sequence-three
+      bind first, pattern-literal('"')
+      bind second, pattern-reference('quoted-body')
+      bind third, pattern-optional(pattern-literal('"'))
+  firm field-pattern
+    pattern-choice-two pattern-reference('quoted-field')
+      pattern-reference('unquoted-field')
+  firm delimiter-field-pattern
+    pattern-sequence-two(pattern-literal(delimiter), pattern-reference('field'))
+  firm row-pattern
+    pattern-sequence-two pattern-reference('field')
+      pattern-zero-or-more(pattern-reference('delimiter-field'))
+  firm next-row-pattern
+    pattern-sequence-two(pattern-literal('\n'), pattern-reference('row'))
+  firm document-pattern
+    pattern-sequence-two pattern-reference('row')
+      pattern-zero-or-more(pattern-reference('next-row'))
+  flex rules, like list, like grammar-rule
+    make list
+
+  push(rules, make-rule('escaped-quote', pattern-literal('""')))
+  push(rules, make-rule('quoted-character', pattern-except-code(34)))
+  push(rules, make-rule('quoted-body', pattern-zero-or-more(quoted-item)))
+  push(rules, make-rule('quoted-field', quoted-field-pattern))
+  push rules
+    make-rule('unquoted-field', pattern-zero-or-more(pattern-except-codes(unquoted-excluded)))
+  push(rules, make-rule('field', field-pattern))
+  push(rules, make-rule('delimiter-field', delimiter-field-pattern))
+  push(rules, make-rule('row', row-pattern))
+  push(rules, make-rule('next-row', next-row-pattern))
+  push(rules, make-rule('document', document-pattern))
+
+  back make-grammar-engine('document', rules)
+
+task extract-csv-field, mark private
+  take field-node, like grammar-match
+  like text
+
+  fork test, is-minimum(length(field-node.children), 2)
+    hold
+      firm body-node, get(field-node.children, 1)
+
+      fork test, is-equal(body-node.rule-name, 'quoted-body')
+        hold
+          flex pieces, like list, like text
+            make list
+
+          walk body-node.children
+            take piece
+
+            fork test, is-equal(piece.rule-name, 'escaped-quote')
+              hold
+                push(pieces, '"')
+              miss
+                push(pieces, piece.matched-text)
+
+          back join(pieces, '')
+
+  back field-node.matched-text
+
+task extract-csv-row, mark private
+  take row-node, like grammar-match
+  like list, like text
+
+  flex cells, like list, like text
+    make list
+
+  fork test, is-below(length(row-node.children), 2)
+    hold back cells
+
+  push(cells, extract-csv-field(get(row-node.children, 0)))
+
+  firm rest-node, get(row-node.children, 1)
+
+  walk rest-node.children
+    take pair-node
+
+    fork test, is-minimum(length(pair-node.children), 2)
+      hold
+        push(cells, extract-csv-field(get(pair-node.children, 1)))
+
+  back cells
+
 task parse-rows
   take input, like text
   take delimiter, like text, fall ','
   like list, like list, like text
 
   firm normalized, replace-all(replace-all(input, '\r\n', '\n'), '\r', '\n')
-  firm total, rune-count(normalized)
   flex rows, like list, like list, like text
     make list
 
-  fork test, is-equal(total, 0)
+  fork test, is-equal(rune-count(normalized), 0)
     hold back rows
 
-  flex current-row, like list, like text
-    make list
-  flex current-field, ''
-  flex in-quotes, false
-  flex index, 0
+  firm outcome, run-grammar-engine(csv-grammar-engine(delimiter), normalized)
 
-  walk test
-    hook test, is-below(index, total)
-    hook hold
-      firm ch, rune-at(normalized, index)
+  sift outcome.value
+    case none
+      back rows
 
-      fork test, in-quotes
-        hold
-          fork test, is-equal(ch, '"')
-            hold
-              fork test
-                and
-                  is-below(add(index, 1), total)
-                  is-equal(rune-at(normalized, add(index, 1)), '"')
-                hold
-                  save current-field, concat(current-field, '"')
-                  save index, add(index, 2)
-                miss
-                  save in-quotes, false
-                  save index, add(index, 1)
-            miss
-              save current-field, concat(current-field, ch)
-              save index, add(index, 1)
-        miss
-          fork test, and(is-equal(ch, '"'), is-equal(current-field, ''))
-            hold
-              save in-quotes, true
-              save index, add(index, 1)
-            miss
-              fork test, is-equal(ch, delimiter)
-                hold
-                  push(current-row, current-field)
-                  save current-field, ''
-                  save index, add(index, 1)
-                miss
-                  fork test, is-equal(ch, '\n')
-                    hold
-                      push(current-row, current-field)
-                      push(rows, current-row)
-                      save current-row, make list
-                      save current-field, ''
-                      save index, add(index, 1)
-                    miss
-                      save current-field, concat(current-field, ch)
-                      save index, add(index, 1)
+    case some
+      link value, name root-match
 
-  fork test
-    or
-      is-above(length(current-row), 0)
-      is-unequal(current-field, '')
-    hold
-      push(current-row, current-field)
-      push(rows, current-row)
+      fork test, is-below(length(root-match.children), 2)
+        hold back rows
 
-  back rows
+      push(rows, extract-csv-row(get(root-match.children, 0)))
+
+      firm trailing-rows, get(root-match.children, 1)
+      firm trailing-count, length(trailing-rows.children)
+      firm has-trailing-newline, ends-with(normalized, '\n')
+      flex index, 0
+
+      walk trailing-rows.children
+        take next-row-node
+        firm is-last, is-equal(add(index, 1), trailing-count)
+        firm row-match, get(next-row-node.children, 1)
+
+        fork test
+          and
+            is-last
+            has-trailing-newline
+            is-equal(row-match.matched-text, '')
+          hold
+            save index, add(index, 1)
+            turn next
+
+        push(rows, extract-csv-row(row-match))
+
+        save index, add(index, 1)
+
+      back rows
 
 task parse
   take input, like text
@@ -135,6 +231,7 @@ task parse
     hold
       flex empty, like list, like data
         make list
+
       back make array, bind list, empty
 
   fork test, options.has-header
@@ -161,16 +258,20 @@ task parse
               flex cell-text, ''
 
               fork test, is-below(col-index, col-count)
-                hold save cell-text, get(row, col-index)
+                hold
+                  save cell-text, get(row, col-index)
 
               firm cell-value, make text, bind value, cell-text
+
               push entries
                 make data-entry
                   bind name, key
                   bind base, cell-value
+
               save col-index, add(col-index, 1)
 
-          push(records, make hash, bind list, entries)
+          push records, make hash, bind list, entries
+
           save row-index, add(row-index, 1)
 
       back make array, bind list, records
@@ -182,10 +283,12 @@ task parse
     take row
     flex cells, like list, like data
       make list
+
     walk row
       take cell
-      push(cells, make text, bind value, cell)
-    push(out-rows, make array, bind list, cells)
+      push cells, make text, bind value, cell
+
+    push out-rows, make array, bind list, cells
 
   back make array, bind list, out-rows
 
@@ -223,9 +326,11 @@ task csv-cell-text, mark private
       back plain-decimal('{dec}')
     case flag
       link value, name state
+
       fork test, state
         hold back 'true'
-        miss back 'false'
+
+      back 'false'
     case blank
       back ''
     case graft
@@ -248,9 +353,11 @@ task format-rows
     take row
     flex escaped, like list, like text
       make list
+
     walk row
       take cell
       push(escaped, csv-escape-field(cell, delimiter))
+
     push(lines, join(escaped, delimiter))
 
   back join(lines, '\n')
@@ -283,27 +390,37 @@ task format
             make list
 
           fork test, options.has-header
-            hold push(rows, headers)
+            hold
+              push(rows, headers)
 
           walk records
             take record
+
             sift record
               case hash
                 link list, name entries
                 flex row, like list, like text
                   make list
+
                 walk headers
                   take column-name
                   flex found, ''
+
                   walk entries
                     take entry
+
                     fork test, is-equal(entry.name, column-name)
-                      hold save found, csv-cell-text(entry.base)
+                      hold
+                        save found, csv-cell-text(entry.base)
+
                   push(row, found)
+
                 push(rows, row)
+
               miss
                 flex fallback-row, like list, like text
                   make list
+
                 push(fallback-row, csv-cell-text(record))
                 push(rows, fallback-row)
 
@@ -312,34 +429,43 @@ task format
         case array
           flex rows, like list, like list, like text
             make list
+
           walk records
             take record
+
             sift record
               case array
                 link list, name cells
                 flex row, like list, like text
                   make list
+
                 walk cells
                   take cell
                   push(row, csv-cell-text(cell))
+
                 push(rows, row)
+
               miss
                 flex single, like list, like text
                   make list
+
                 push(single, csv-cell-text(record))
                 push(rows, single)
+
           back format-rows(rows, options.delimiter)
 
         miss
           flex single-row, like list, like text
             make list
+
           walk records
             take record
             push(single-row, csv-cell-text(record))
+
           flex rows, like list, like list, like text
             make list
+
           push(rows, single-row)
           back format-rows(rows, options.delimiter)
 
-    miss
-      back csv-escape-field(csv-cell-text(value), options.delimiter)
+    miss back csv-escape-field(csv-cell-text(value), options.delimiter)

@@ -23,6 +23,13 @@ load @term/base/text
 load @term/base/text-builder
   find make-text-builder
 
+load @term/grammar/engine
+  find grammar-pattern
+  find grammar-rule
+  find grammar-engine
+  find make-grammar-engine
+  find run-grammar-engine
+
 # Snapshot comparison mode (`verify` fails on mismatch, `update`
 # accepts new output).
 form snapshot-mode
@@ -101,58 +108,134 @@ task format-block
   builder.append('=== end ===\n')
   back builder.finish()
 
+task snapshot-range-pattern, mark private
+  take minimum-code, like number
+  take maximum-code, like number
+  like grammar-pattern
+
+  back
+    make match-range
+      bind minimum-code, minimum-code
+      bind maximum-code, maximum-code
+
+task snapshot-repeat-pattern, mark private
+  take inner, like grammar-pattern
+  take minimum-count, like number
+  like grammar-pattern
+
+  back
+    make match-repeat
+      bind inner, inner
+      bind minimum-count, minimum-count
+
+task snapshot-rule, mark private
+  take name, like text
+  take pattern, like grammar-pattern
+  like grammar-rule
+
+  back
+    make grammar-rule
+      bind name, name
+      bind pattern, pattern
+
+task snapshot-grammar-engine, mark private
+  like grammar-engine
+
+  flex non-newline-branches, like list, like grammar-pattern
+    make list
+
+  non-newline-branches.push(snapshot-range-pattern(0, 9))
+  non-newline-branches.push(snapshot-range-pattern(11, 1114111))
+
+  firm non-newline, make match-choice, bind branches, non-newline-branches
+  flex header-items, like list, like grammar-pattern
+    make list
+
+  header-items.push make match-literal, bind value, '=== snapshot: '
+  header-items.push make match-reference, bind rule-name, 'header-rest'
+
+  flex next-line-items, like list, like grammar-pattern
+    make list
+
+  next-line-items.push make match-literal, bind value, '\n'
+  next-line-items.push make match-reference, bind rule-name, 'line-text'
+
+  firm next-line-reference, make match-reference, bind rule-name, 'next-line'
+  flex document-items, like list, like grammar-pattern
+    make list
+
+  document-items.push make match-reference, bind rule-name, 'header-line'
+  document-items.push(snapshot-repeat-pattern(next-line-reference, 1))
+
+  firm header-sequence, make match-sequence, bind items, header-items
+  firm next-line-sequence, make match-sequence, bind items, next-line-items
+  firm document-sequence, make match-sequence, bind items, document-items
+  flex rules, like list, like grammar-rule
+    make list
+
+  rules.push(snapshot-rule('header-rest', snapshot-repeat-pattern(non-newline, 0)))
+  rules.push(snapshot-rule('header-line', header-sequence))
+  rules.push(snapshot-rule('line-text', snapshot-repeat-pattern(non-newline, 0)))
+  rules.push(snapshot-rule('next-line', next-line-sequence))
+  rules.push(snapshot-rule('document', document-sequence))
+
+  back make-grammar-engine('document', rules)
+
 # Parse a serialized golden snapshot block back into a
 # `snapshot-entry`.
 task parse-block
   take serialized, like text
   like maybe, like snapshot-entry
 
-  firm all-lines, split-lines(normalize-endings(serialized))
-  firm total, list-length(all-lines)
+  firm normalized, normalize-endings(serialized)
+  firm outcome, run-grammar-engine(snapshot-grammar-engine(), normalized)
 
-  fork test, is-below(total, 2)
-    hold back make none
+  sift outcome.value
+    case none
+      back make none
 
-  firm header, list-get(all-lines, 0)
-  firm header-prefix, '=== snapshot: '
-  firm header-suffix, ' ==='
+    case some
+      link value, name root-match
 
-  fork test
-    or
-      not(starts-with(header, header-prefix))
-      not(ends-with(header, header-suffix))
-    hold back make none
+      fork test, is-below(list-length(root-match.children), 2)
+        hold back make none
 
-  firm name-end, subtract(rune-count(header), rune-count(header-suffix))
-  firm snapshot-name, substring(header, rune-count(header-prefix), name-end)
+      firm header-node, list-get(root-match.children, 0)
+      firm header-rest, list-get(header-node.children, 1).matched-text
+      firm header-suffix, ' ==='
 
-  flex body-lines, make list
-  flex index, 1
-  flex found-end, false
+      fork test, not(ends-with(header-rest, header-suffix))
+        hold back make none
 
-  walk test
-    hook test, is-below(index, total)
-    hook hold
-      firm current-line, list-get(all-lines, index)
+      firm name-end, subtract(rune-count(header-rest), rune-count(header-suffix))
+      firm snapshot-name, substring(header-rest, 0, name-end)
+      firm trailing-node, list-get(root-match.children, 1)
+      flex body-lines, make list
+      flex found-end, false
 
-      fork test, is-equal(current-line, '=== end ===')
-        hold
-          save found-end, true
-          save index, total
-        miss
-          body-lines.push(unescape-fence-line(current-line))
+      walk trailing-node.children
+        take next-line-node
 
-          save index, add(index, 1)
+        fork test, found-end
+          hold turn next
 
-  fork test, not(found-end)
-    hold back make none
+        firm current-line, list-get(next-line-node.children, 1).matched-text
 
-  back
-    make some
-      bind value
-        make snapshot-entry
-          bind name, snapshot-name
-          bind content, list-join(body-lines, '\n')
+        fork test, is-equal(current-line, '=== end ===')
+          hold
+            save found-end, true
+          miss
+            body-lines.push(unescape-fence-line(current-line))
+
+      fork test, not(found-end)
+        hold back make none
+
+      back
+        make some
+          bind value
+            make snapshot-entry
+              bind name, snapshot-name
+              bind content, list-join(body-lines, '\n')
 
 # Compute a unified line diff between `expected` and `actual`
 # using LCS DP.

@@ -169,6 +169,8 @@ form lint-facts
   # the linted file path, for path-scoped rules
   # (no-algorithmic-bind)
   link file, like text
+  # the source lines of the linted file, for exact arm spans
+  link lines, like list, like text
 
 # what the tell advice reads of a program: whether it makes
 # decisions (declares a `tell` or a `dock`), each exception's
@@ -1195,12 +1197,177 @@ task is-empty-block
     case none
       back false
 
+# a single-line span over the trimmed content of `line-number`
+task empty-block-line-span
+  take lines, like list, like text
+  take line-number, like number
+  like span
+  mark private
+
+  firm line-text, get(lines, line-number)
+  firm start-column, utf16-units(style-leading-indent(line-text)).length
+  firm end-column, utf16-units(trim-end(line-text)).length
+
+  back
+    make span
+      bind start
+        make position
+          bind line, line-number
+          bind column, start-column
+      bind end
+        make position
+          bind line, line-number
+          bind column, end-column
+
+task is-case-arm-line
+  take trimmed, like text
+  like boolean
+  mark private
+
+  back or(is-equal(trimmed, 'case'), starts-with(trimmed, 'case '))
+
+task is-miss-arm-line
+  take trimmed, like text
+  like boolean
+  mark private
+
+  back
+    or
+      is-equal(trimmed, 'miss')
+      starts-with(trimmed, 'miss ')
+      is-equal(trimmed, 'hook miss')
+      starts-with(trimmed, 'hook miss ')
+
+# indentation column of direct `case` / `miss` arms of a `sift`
+task match-arm-indent
+  take lines, like list, like text
+  take match-span, like span
+  like number
+  mark private
+
+  fork test, is-equal(lines.length, 0)
+    hold back subtract(0, 1)
+
+  flex sift-indent, 0
+
+  fork test, is-below(match-span.start.line, lines.length)
+    hold
+      save sift-indent
+        utf16-units(style-leading-indent(get(lines, match-span.start.line))).length
+
+  flex last-line, match-span.end.line
+
+  fork test, is-minimum(last-line, lines.length)
+    hold
+      save last-line, subtract(lines.length, 1)
+
+  flex row, add(match-span.start.line, 1)
+
+  walk test
+    hook test, is-maximum(row, last-line)
+    hook hold
+      firm line-text, get(lines, row)
+      firm trimmed, trim(line-text)
+
+      fork test, and(is-unequal(trimmed, ''), not(starts-with(trimmed, '#')))
+        hold
+          firm indent, utf16-units(style-leading-indent(line-text)).length
+
+          fork test
+            and
+              is-above(indent, sift-indent)
+              or(is-case-arm-line(trimmed), is-miss-arm-line(trimmed))
+            hold back indent
+
+      save row, add(row, 1)
+
+  back subtract(0, 1)
+
+# 0-based line indices of every direct `case` arm of a `sift`
+task collect-direct-case-lines
+  take lines, like list, like text
+  take match-span, like span
+  take arm-indent, like number
+  like list, like number
+  mark private
+
+  flex found, like list, like number
+    make list
+
+  fork test, or(is-below(arm-indent, 0), is-equal(lines.length, 0))
+    hold back found
+
+  flex last-line, match-span.end.line
+
+  fork test, is-minimum(last-line, lines.length)
+    hold
+      save last-line, subtract(lines.length, 1)
+
+  flex row, add(match-span.start.line, 1)
+
+  walk test
+    hook test, is-maximum(row, last-line)
+    hook hold
+      firm line-text, get(lines, row)
+      firm trimmed, trim(line-text)
+
+      fork test, is-case-arm-line(trimmed)
+        hold
+          firm indent, utf16-units(style-leading-indent(line-text)).length
+
+          fork test, is-equal(indent, arm-indent)
+            hold
+              push(found, row)
+
+      save row, add(row, 1)
+
+  back found
+
+# 0-based line index of the direct `miss` arm of a `sift`, or -1
+task find-direct-miss-line
+  take lines, like list, like text
+  take match-span, like span
+  take arm-indent, like number
+  like number
+  mark private
+
+  fork test, or(is-below(arm-indent, 0), is-equal(lines.length, 0))
+    hold back subtract(0, 1)
+
+  flex last-line, match-span.end.line
+
+  fork test, is-minimum(last-line, lines.length)
+    hold
+      save last-line, subtract(lines.length, 1)
+
+  flex found, subtract(0, 1)
+  flex row, add(match-span.start.line, 1)
+
+  walk test
+    hook test, is-maximum(row, last-line)
+    hook hold
+      firm line-text, get(lines, row)
+      firm trimmed, trim(line-text)
+
+      fork test, is-miss-arm-line(trimmed)
+        hold
+          firm indent, utf16-units(style-leading-indent(line-text)).length
+
+          fork test, is-equal(indent, arm-indent)
+            hold
+              save found, row
+
+      save row, add(row, 1)
+
+  back found
+
 # L005: a control-flow block with no body (an empty `fork`
 # branch or `walk` loop) is almost always a mistake or dead
 # scaffolding. Report only: the right fix (fill it in or delete
 # it) is the author's call.
 task no-empty-block
   take node, like statement
+  take facts, like lint-facts
   like list, like rule-report
 
   flex empty, false
@@ -1241,16 +1408,47 @@ task no-empty-block
       save empty, is-equal(body.length, 0)
 
     case match
+      firm match-span, statement-span(node)
+      firm arm-indent, match-arm-indent(facts.lines, match-span)
+      firm case-lines
+        collect-direct-case-lines
+          bind lines, facts.lines
+          bind match-span, match-span
+          bind arm-indent, arm-indent
+      flex reports, like list, like rule-report
+        make list
+      flex arm-index, 0
+
       walk cases
         take arm
 
         fork test, is-equal(arm.body.length, 0)
           hold
-            save empty, true
+            fork test, is-below(arm-index, case-lines.length)
+              hold
+                firm arm-span, empty-block-line-span(facts.lines, get(case-lines, arm-index))
+                push(reports, report('this block has no body', arm-span))
+              miss
+                push(reports, report('this block has no body', match-span))
+
+        save arm-index, add(arm-index, 1)
 
       fork test, is-empty-block(otherwise)
         hold
-          save empty, true
+          firm miss-line
+            find-direct-miss-line
+              bind lines, facts.lines
+              bind match-span, match-span
+              bind arm-indent, arm-indent
+
+          fork test, is-minimum(miss-line, 0)
+            hold
+              firm miss-span, empty-block-line-span(facts.lines, miss-line)
+              push(reports, report('this block has no body', miss-span))
+            miss
+              push(reports, report('this block has no body', match-span))
+
+      back reports
 
     case guard
       fork test, is-equal(body.length, 0)
@@ -3258,7 +3456,7 @@ task check-statement
     case kebab-names
       back kebab-names(node)
     case no-empty-block
-      back no-empty-block(node)
+      back no-empty-block(node, facts)
     case no-constant-condition
       back no-constant-condition(node)
     case no-unused-load

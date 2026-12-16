@@ -45,6 +45,24 @@ load @term/base/text/string
   find concat
   find repeat
 
+load @term/grammar/engine
+  find grammar-rule
+  find grammar-match
+  find grammar-engine
+  find make-grammar-engine
+  find run-grammar-engine
+
+load ./grammar
+  find pattern-literal
+  find pattern-reference
+  find pattern-zero-or-more
+  find pattern-one-or-more
+  find pattern-sequence-two
+  find pattern-sequence-three
+  find pattern-choice-two
+  find pattern-except-code
+  find make-rule
+
 load @term/base/text/number
   find parse-float
   find plain-decimal
@@ -275,6 +293,59 @@ form schema-cursor, mark shared
   link lines, like list, like text
   link at, like number
 
+form schema-form-site, mark hide
+  link line-index, like number
+  link form-name, like text
+
+task schema-grammar-engine, mark private
+  like grammar-engine
+
+  firm space-character, pattern-choice-two(pattern-literal(' '), pattern-literal('\t'))
+  firm non-newline, pattern-except-code(10)
+  firm header-pattern
+    pattern-sequence-three
+      bind first, pattern-literal('form')
+      bind second, pattern-one-or-more(space-character)
+      bind third, pattern-reference('form-name')
+  firm line-pattern
+    pattern-choice-two pattern-reference('form-header'), pattern-reference('plain-line')
+  firm next-line-pattern
+    pattern-sequence-two(pattern-literal('\n'), pattern-reference('line'))
+  firm document-pattern
+    pattern-sequence-two pattern-reference('line')
+      pattern-zero-or-more(pattern-reference('next-line'))
+  flex rules, like list, like grammar-rule
+    make list
+
+  push(rules, make-rule('form-name', pattern-one-or-more(non-newline)))
+  push(rules, make-rule('form-header', header-pattern))
+  push(rules, make-rule('plain-line', pattern-zero-or-more(non-newline)))
+  push(rules, make-rule('line', line-pattern))
+  push(rules, make-rule('next-line', next-line-pattern))
+  push(rules, make-rule('document', document-pattern))
+
+  back make-grammar-engine('document', rules)
+
+task schema-extract-header, mark private
+  take line-node, like grammar-match
+  take line-index, like number
+  like maybe, like schema-form-site
+
+  fork test, is-minimum(length(line-node.children), 3)
+    hold
+      firm name-node, get(line-node.children, 2)
+
+      fork test, is-equal(name-node.rule-name, 'form-name')
+        hold
+          back
+            make some
+              bind value
+                make schema-form-site
+                  bind line-index, line-index
+                  bind form-name, trim(name-node.matched-text)
+
+  back make none
+
 # parse Term `form` definitions from `.tree` source into a
 # `schema-doc`
 task parse-form-schema
@@ -282,30 +353,70 @@ task parse-form-schema
   like schema-doc
 
   firm normalized, replace-all(replace-all(source, '\r\n', '\n'), '\r', '\n')
-  firm cursor
-    make schema-cursor
-      bind lines, split(normalized, '\n')
-      bind at, 0
-  flex forms, like list, like schema-form
+
+  flex raw-lines, like list, like text
     make list
+  flex headers, like list, like schema-form-site
+    make list
+  firm outcome, run-grammar-engine(schema-grammar-engine(), normalized)
 
-  walk test
-    hook test, is-below(cursor.at, length(cursor.lines))
-    hook hold
-      firm raw, get(cursor.lines, cursor.at)
-      firm trimmed, trim(raw)
-      firm indent, schema-line-indent(raw)
+  sift outcome.value
+    case none
+      back make schema-doc, bind forms, make list
 
-      fork test, and(is-equal(indent, 0), starts-with(trimmed, 'form '))
+    case some
+      link value, name root-match
+
+      fork test, is-minimum(length(root-match.children), 2)
         hold
-          firm form-name, trim(substring(trimmed, 5))
-          save cursor.at, add(cursor.at, 1)
+          firm first-node, get(root-match.children, 0)
+          firm first-index, length(raw-lines)
 
-          forms.push schema-parse-form-body(cursor, form-name, indent)
-        miss
-          save cursor.at, add(cursor.at, 1)
+          push(raw-lines, first-node.matched-text)
 
-  back make schema-doc, bind forms, forms
+          sift schema-extract-header(first-node, first-index)
+            case some
+              link value, name found-site
+              push(headers, found-site)
+            case none
+              void
+
+          firm rest-lines, get(root-match.children, 1)
+
+          walk rest-lines.children
+            take next-node
+
+            fork test, is-minimum(length(next-node.children), 2)
+              hold
+                firm line-node, get(next-node.children, 1)
+                firm current-index, length(raw-lines)
+
+                push(raw-lines, line-node.matched-text)
+
+                sift schema-extract-header(line-node, current-index)
+                  case some
+                    link value, name found-site
+                    push(headers, found-site)
+                  case none
+                    void
+
+      firm cursor
+        make schema-cursor
+          bind lines, raw-lines
+          bind at, 0
+      flex forms, like list, like schema-form
+        make list
+
+      walk headers
+        take site
+
+        fork test, is-minimum(site.line-index, cursor.at)
+          hold
+            save cursor.at, add(site.line-index, 1)
+
+            push(forms, schema-parse-form-body(cursor, site.form-name, 0))
+
+      back make schema-doc, bind forms, forms
 
 task schema-line-indent, mark private
   take line, like text
@@ -315,7 +426,10 @@ task schema-line-indent, mark private
   firm n, rune-count(line)
 
   walk test
-    hook test, and(is-below(i, n), is-equal(rune-at(line, i), ' '))
+    hook test
+      and
+        is-below(i, n)
+        is-equal(rune-at(line, i), ' ')
     hook hold
       save i, add(i, 1)
 
@@ -454,7 +568,10 @@ task schema-parse-child-type, mark private
       firm raw, get(cursor.lines, cursor.at)
       firm trimmed, trim(raw)
 
-      fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+      fork test
+        or
+          is-equal(trimmed, '')
+          starts-with(trimmed, '#')
         hold
           save cursor.at, add(cursor.at, 1)
           turn next
@@ -590,7 +707,10 @@ task schema-parse-form-body, mark private
       firm raw, get(cursor.lines, cursor.at)
       firm trimmed, trim(raw)
 
-      fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+      fork test
+        or
+          is-equal(trimmed, '')
+          starts-with(trimmed, '#')
         hold
           save cursor.at, add(cursor.at, 1)
           turn next
@@ -647,7 +767,10 @@ task schema-parse-case, mark private
       firm raw, get(cursor.lines, cursor.at)
       firm trimmed, trim(raw)
 
-      fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+      fork test
+        or
+          is-equal(trimmed, '')
+          starts-with(trimmed, '#')
         hold
           save cursor.at, add(cursor.at, 1)
           turn next
@@ -742,7 +865,10 @@ task schema-parse-field, mark private
       firm raw, get(cursor.lines, cursor.at)
       firm trimmed, trim(raw)
 
-      fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+      fork test
+        or
+          is-equal(trimmed, '')
+          starts-with(trimmed, '#')
         hold
           save cursor.at, add(cursor.at, 1)
           turn next
@@ -985,55 +1111,53 @@ task schema-json-form-body, mark private
 
           out.push '{pad}"enum": [{join(vals, ', ')}]'
           back out
-        miss
-          # tagged union with payload cases
-          fork test, is-unequal(f.note, '')
+
+      # tagged union with payload cases
+      fork test, is-unequal(f.note, '')
+        hold
+          out.push '{pad}"description": {schema-escape-json(f.note)},'
+
+      out.push '{pad}"oneOf": ['
+
+      flex ci, 0
+
+      walk f.cases
+        take c
+        flex comma, ','
+        fork test, is-equal(ci, subtract(length(f.cases), 1))
+          hold
+            save comma, ''
+
+        out.push '{pad}  \{'
+        out.push '{pad}    "type": "object",'
+        out.push '{pad}    "properties": \{'
+        out.push '{pad}      "kind": \{ "const": {schema-escape-json(c.name)} \}'
+
+        walk c.fields
+          take cf
+          out.push '{pad}      , {schema-escape-json(cf.name)}: {schema-json-field-inline(cf)}'
+
+        out.push '{pad}    \},'
+
+        flex reqs, like list, like text
+          make list
+
+        reqs.push '"kind"'
+
+        walk c.fields
+          take cf
+
+          fork test, cf.required
             hold
-              out.push '{pad}"description": {schema-escape-json(f.note)},'
+              reqs.push schema-escape-json(cf.name)
 
-          out.push '{pad}"oneOf": ['
+        out.push '{pad}    "required": [{join(reqs, ', ')}]'
+        out.push '{pad}  \}{comma}'
 
-          flex ci, 0
+        save ci, add(ci, 1)
 
-          walk f.cases
-            take c
-            flex comma, ','
-            fork test, is-equal(ci, subtract(length(f.cases), 1))
-              hold
-                save comma, ''
-
-            out.push '{pad}  \{'
-            out.push '{pad}    "type": "object",'
-            out.push '{pad}    "properties": \{'
-            out.push '{pad}      "kind": \{ "const": {schema-escape-json(c.name)} \}'
-
-            walk c.fields
-              take cf
-              firm last-idx, subtract(length(out), 1)
-
-              out.push '{pad}      , {schema-escape-json(cf.name)}: {schema-json-field-inline(cf)}'
-
-            out.push '{pad}    \},'
-
-            flex reqs, like list, like text
-              make list
-
-            reqs.push '"kind"'
-
-            walk c.fields
-              take cf
-
-              fork test, cf.required
-                hold
-                  reqs.push schema-escape-json(cf.name)
-
-            out.push '{pad}    "required": [{join(reqs, ', ')}]'
-            out.push '{pad}  \}{comma}'
-
-            save ci, add(ci, 1)
-
-          out.push '{pad}]'
-          back out
+      out.push '{pad}]'
+      back out
 
   # record object form
   out.push '{pad}"type": "object",'
@@ -1143,17 +1267,26 @@ task schema-json-type-props, mark private
           props.push '"type": "string"'
           back
 
-      fork test, or(is-equal(t.name, 'number'), is-equal(t.name, 'integer'))
+      fork test
+        or
+          is-equal(t.name, 'number')
+          is-equal(t.name, 'integer')
         hold
           props.push '"type": "integer"'
           back
 
-      fork test, or(is-equal(t.name, 'float'), is-equal(t.name, 'decimal'))
+      fork test
+        or
+          is-equal(t.name, 'float')
+          is-equal(t.name, 'decimal')
         hold
           props.push '"type": "number"'
           back
 
-      fork test, or(is-equal(t.name, 'boolean'), is-equal(t.name, 'flag'))
+      fork test
+        or
+          is-equal(t.name, 'boolean')
+          is-equal(t.name, 'flag')
         hold
           props.push '"type": "boolean"'
           back
@@ -1363,7 +1496,10 @@ task schema-ts-type, mark private
           is-equal(t.name, 'float')
           is-equal(t.name, 'decimal')
         hold back 'number'
-      fork test, or(is-equal(t.name, 'boolean'), is-equal(t.name, 'flag'))
+      fork test
+        or
+          is-equal(t.name, 'boolean')
+          is-equal(t.name, 'flag')
         hold back 'boolean'
 
       back 'unknown'
@@ -1430,7 +1566,10 @@ task schema-ts-parse-field, mark private
   # emit `must` bound checks
   walk fld.bounds
     take b
-    firm check-wrap, or(is-maybe, and(not(fld.required), not(fld.has-default)))
+    firm check-wrap
+      or
+        is-maybe
+        and(not(fld.required), not(fld.has-default))
     flex inner-pad, pad
 
     fork test, check-wrap
@@ -1477,21 +1616,30 @@ task schema-ts-parse-value, mark private
 
           back
 
-      fork test, or(is-equal(t.name, 'number'), is-equal(t.name, 'integer'))
+      fork test
+        or
+          is-equal(t.name, 'number')
+          is-equal(t.name, 'integer')
         hold
           lines.push '{pad}if (typeof {src-var} !== \'number\' || !Number.isInteger({src-var})) throw new Error(\`{fpath}: expected integer\`);'
           lines.push '{pad}{dst-var} = {src-var};'
 
           back
 
-      fork test, or(is-equal(t.name, 'float'), is-equal(t.name, 'decimal'))
+      fork test
+        or
+          is-equal(t.name, 'float')
+          is-equal(t.name, 'decimal')
         hold
           lines.push '{pad}if (typeof {src-var} !== \'number\' || Number.isNaN({src-var})) throw new Error(\`{fpath}: expected number\`);'
           lines.push '{pad}{dst-var} = {src-var};'
 
           back
 
-      fork test, or(is-equal(t.name, 'boolean'), is-equal(t.name, 'flag'))
+      fork test
+        or
+          is-equal(t.name, 'boolean')
+          is-equal(t.name, 'flag')
         hold
           lines.push '{pad}if (typeof {src-var} !== \'boolean\') throw new Error(\`{fpath}: expected boolean\`);'
           lines.push '{pad}{dst-var} = {src-var};'
@@ -1671,11 +1819,20 @@ task schema-rust-type, mark private
     hold
       fork test, is-equal(t.name, 'text')
         hold back 'String'
-      fork test, or(is-equal(t.name, 'number'), is-equal(t.name, 'integer'))
+      fork test
+        or
+          is-equal(t.name, 'number')
+          is-equal(t.name, 'integer')
         hold back 'i64'
-      fork test, or(is-equal(t.name, 'float'), is-equal(t.name, 'decimal'))
+      fork test
+        or
+          is-equal(t.name, 'float')
+          is-equal(t.name, 'decimal')
         hold back 'f64'
-      fork test, or(is-equal(t.name, 'boolean'), is-equal(t.name, 'flag'))
+      fork test
+        or
+          is-equal(t.name, 'boolean')
+          is-equal(t.name, 'flag')
         hold back 'bool'
 
       back 'String'
@@ -1698,7 +1855,9 @@ task schema-rust-validate-field, mark private
 
   firm rname, schema-snake(fld.name)
   firm is-opt
-    or(is-equal(fld.kind.kind, 'maybe'), and(not(fld.required), not(fld.has-default)))
+    or
+      is-equal(fld.kind.kind, 'maybe')
+      and(not(fld.required), not(fld.has-default))
   flex eff, fld.kind
 
   fork test, is-equal(fld.kind.kind, 'maybe')
@@ -1779,7 +1938,9 @@ task schema-rust-validate-field, mark private
         lines.push '{pad}\}'
 
   fork test
-    and(is-equal(eff.kind, 'ref'), not(schema-find-form-is-enum(doc, eff.name)))
+    and
+      is-equal(eff.kind, 'ref')
+      not(schema-find-form-is-enum(doc, eff.name))
     hold
       lines.push '{pad}{target}.validate().map_err(|e| format!("{fld.name}.\{\}", e))?;'
 
@@ -1933,11 +2094,20 @@ task schema-swift-type, mark private
     hold
       fork test, is-equal(t.name, 'text')
         hold back 'String'
-      fork test, or(is-equal(t.name, 'number'), is-equal(t.name, 'integer'))
+      fork test
+        or
+          is-equal(t.name, 'number')
+          is-equal(t.name, 'integer')
         hold back 'Int'
-      fork test, or(is-equal(t.name, 'float'), is-equal(t.name, 'decimal'))
+      fork test
+        or
+          is-equal(t.name, 'float')
+          is-equal(t.name, 'decimal')
         hold back 'Double'
-      fork test, or(is-equal(t.name, 'boolean'), is-equal(t.name, 'flag'))
+      fork test
+        or
+          is-equal(t.name, 'boolean')
+          is-equal(t.name, 'flag')
         hold back 'Bool'
 
       back 'String'
@@ -1960,7 +2130,9 @@ task schema-swift-validate-field, mark private
 
   firm cname, schema-camel(fld.name)
   firm is-opt
-    or(is-equal(fld.kind.kind, 'maybe'), and(not(fld.required), not(fld.has-default)))
+    or
+      is-equal(fld.kind.kind, 'maybe')
+      and(not(fld.required), not(fld.has-default))
   flex eff, fld.kind
 
   fork test, is-equal(fld.kind.kind, 'maybe')
@@ -2013,7 +2185,9 @@ task schema-swift-validate-field, mark private
         lines.push '{pad}\}'
 
   fork test
-    and(is-equal(eff.kind, 'ref'), not(schema-find-form-is-enum(doc, eff.name)))
+    and
+      is-equal(eff.kind, 'ref')
+      not(schema-find-form-is-enum(doc, eff.name))
     hold
       lines.push '{pad}try {target}.validate()'
 
@@ -2104,7 +2278,10 @@ task emit-kotlin-loader
             hold
               save def-suffix, ' = {schema-kotlin-default(fld.kind, fld.default-value)}'
             miss
-              fork test, or(is-equal(fld.kind.kind, 'maybe'), not(fld.required))
+              fork test
+                or
+                  is-equal(fld.kind.kind, 'maybe')
+                  not(fld.required)
                 hold
                   save def-suffix, ' = null'
 
@@ -2146,11 +2323,20 @@ task schema-kotlin-type, mark private
     hold
       fork test, is-equal(t.name, 'text')
         hold back 'String'
-      fork test, or(is-equal(t.name, 'number'), is-equal(t.name, 'integer'))
+      fork test
+        or
+          is-equal(t.name, 'number')
+          is-equal(t.name, 'integer')
         hold back 'Long'
-      fork test, or(is-equal(t.name, 'float'), is-equal(t.name, 'decimal'))
+      fork test
+        or
+          is-equal(t.name, 'float')
+          is-equal(t.name, 'decimal')
         hold back 'Double'
-      fork test, or(is-equal(t.name, 'boolean'), is-equal(t.name, 'flag'))
+      fork test
+        or
+          is-equal(t.name, 'boolean')
+          is-equal(t.name, 'flag')
         hold back 'Boolean'
 
       back 'String'
@@ -2178,7 +2364,10 @@ task schema-kotlin-default, mark private
 
   fork test, is-equal(eff.kind, 'primitive')
     hold
-      fork test, or(is-equal(eff.name, 'number'), is-equal(eff.name, 'integer'))
+      fork test
+        or
+          is-equal(eff.name, 'number')
+          is-equal(eff.name, 'integer')
         hold back '{raw}L'
       fork test
         or
@@ -2198,7 +2387,9 @@ task schema-kotlin-validate-field, mark private
 
   firm cname, schema-camel(fld.name)
   firm is-opt
-    or(is-equal(fld.kind.kind, 'maybe'), and(not(fld.required), not(fld.has-default)))
+    or
+      is-equal(fld.kind.kind, 'maybe')
+      and(not(fld.required), not(fld.has-default))
   flex eff, fld.kind
 
   fork test, is-equal(fld.kind.kind, 'maybe')
@@ -2275,7 +2466,9 @@ task schema-kotlin-validate-field, mark private
         lines.push '{pad}require({target}.isNotEmpty()) \{ "{fld.name}: must not be empty" \}'
 
   fork test
-    and(is-equal(eff.kind, 'ref'), not(schema-find-form-is-enum(doc, eff.name)))
+    and
+      is-equal(eff.kind, 'ref')
+      not(schema-find-form-is-enum(doc, eff.name))
     hold
       lines.push '{pad}{target}.validate()'
 
