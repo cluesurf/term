@@ -1,0 +1,436 @@
+# Generic call spies, queued function stubs, and in-memory HTTP
+# mock server for deterministic unit and integration testing in
+# `@term/test`.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+  find set
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find starts-with
+  find upper
+
+# Single recorded invocation captured by a `call-spy`.
+form spy-call
+  link sequence, like number
+  link argument-text, like text
+
+# Generic invocation recorder for asserting call counts and
+# argument history.
+form call-spy, mark shared
+  link name, like text
+  link calls, like list, like spy-call
+
+  # Record a new invocation with `argument-text`.
+  task record
+    take self
+    take argument-text, like text
+    like call-spy
+
+    self.calls.push
+      make spy-call
+        bind sequence, self.calls.length
+        bind argument-text, argument-text
+
+    back self
+
+  # Total number of recorded invocations.
+  task call-count
+    take self
+    like number
+
+    back self.calls.length
+
+  # True when invoked at least once.
+  task was-called
+    take self
+    like boolean
+
+    back is-above(self.calls.length, 0)
+
+  # True when any recorded call matched `argument-text`.
+  task called-with
+    take self
+    take argument-text, like text
+    like boolean
+
+    flex index, 0
+    firm total, self.calls.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm entry, get(self.calls, index)
+
+        fork test, is-equal(entry.argument-text, argument-text)
+          hold back true
+
+        save index, add(index, 1)
+
+    back false
+
+  # Argument text of the most recent recorded invocation.
+  task last-argument
+    take self
+    like maybe, head text
+
+    fork test, is-equal(self.calls.length, 0)
+      hold back make none
+
+    firm entry, get(self.calls, subtract(self.calls.length, 1))
+    back make some, bind value, entry.argument-text
+
+  # Clear all recorded calls.
+  task reset
+    take self
+    like call-spy
+
+    save self.calls, make list
+    back self
+
+# Construct an empty `call-spy`.
+task make-call-spy
+  take name, like text
+    fall 'spy'
+  like call-spy
+
+  back
+    make call-spy
+      bind name, name
+      bind calls, make list
+
+# Queued text-returning stub paired with an internal `call-spy`.
+form text-stub, mark shared
+  link spy, like call-spy
+  link fallback-value, like text
+  link queued-values, like list, like text
+  link cursor, like number
+
+  # Queue a one-shot return value consumed in FIFO order.
+  task returns-once
+    take self
+    take value, like text
+    like text-stub
+
+    self.queued-values.push(value)
+    back self
+
+  # Set the default fallback value used after the queue drains.
+  task returns-default
+    take self
+    take value, like text
+    like text-stub
+
+    save self.fallback-value, value
+    back self
+
+  # Invoke the stub, recording `argument-text` and returning the
+  # next queued value (or `fallback-value`).
+  task invoke
+    take self
+    take argument-text, like text
+    like text
+
+    self.spy.record(argument-text)
+
+    fork test, is-below(self.cursor, self.queued-values.length)
+      hold
+        firm value, get(self.queued-values, self.cursor)
+        save self.cursor, add(self.cursor, 1)
+        back value
+
+    back self.fallback-value
+
+  # Total invocations recorded on this stub.
+  task call-count
+    take self
+    like number
+
+    back self.spy.call-count()
+
+  # True when invoked with `argument-text`.
+  task called-with
+    take self
+    take argument-text, like text
+    like boolean
+
+    back self.spy.called-with(argument-text)
+
+  # Argument text of the most recent invocation.
+  task last-argument
+    take self
+    like maybe, head text
+
+    back self.spy.last-argument()
+
+  # Clear call history and rewind the queued return cursor.
+  task reset
+    take self
+    like text-stub
+
+    self.spy.reset()
+    save self.cursor, 0
+    back self
+
+# Construct a `text-stub` with a fallback value.
+task make-text-stub
+  take name, like text
+    fall 'stub'
+  take fallback-value, like text
+    fall ''
+  like text-stub
+
+  back
+    make text-stub
+      bind spy, make-call-spy(name)
+      bind fallback-value, fallback-value
+      bind queued-values, make list
+      bind cursor, 0
+
+# Inbound HTTP request recorded by `http-mock-server`.
+form http-mock-request
+  link sequence, like number
+  link method, like text
+  link url, like text
+  link headers
+    like hash
+      like text
+      like text
+  link body, like text
+
+# Synthetic HTTP response returned by `http-mock-server`.
+form http-mock-response
+  link status, like number
+  link body, like text
+  link headers
+    like hash
+      like text
+      like text
+
+# Construct an `http-mock-response` with optional headers.
+task make-http-mock-response
+  take status, like number
+  take body, like text
+  take headers
+    like hash
+      like text
+      like text
+    fall make hash
+  like http-mock-response
+
+  back
+    make http-mock-response
+      bind status, status
+      bind body, body
+      bind headers, headers
+
+# Registered route matcher inside `http-mock-server`.
+form http-route-stub
+  link method, like text
+  link url-pattern, like text
+  link match-prefix, like boolean
+  link response, like http-mock-response
+  link once, like boolean
+  link consumed, like boolean
+
+# Deterministic in-memory HTTP mock server for testing provider
+# clients, retries, auth headers, and SSE responses without
+# network sockets.
+form http-mock-server, mark shared
+  link routes, like list, like http-route-stub
+  link requests, like list, like http-mock-request
+
+  # Register a persistent exact-URL route stub.
+  task on-route
+    take self
+    take method, like text
+    take url-pattern, like text
+    take response, like http-mock-response
+    like http-mock-server
+
+    self.routes.push
+      make http-route-stub
+        bind method, upper(method)
+        bind url-pattern, url-pattern
+        bind match-prefix, false
+        bind response, response
+        bind once, false
+        bind consumed, false
+
+    back self
+
+  # Register a one-shot exact-URL route stub (FIFO sequence for
+  # retry tests such as 429 -> 429 -> 200).
+  task on-route-once
+    take self
+    take method, like text
+    take url-pattern, like text
+    take response, like http-mock-response
+    like http-mock-server
+
+    self.routes.push
+      make http-route-stub
+        bind method, upper(method)
+        bind url-pattern, url-pattern
+        bind match-prefix, false
+        bind response, response
+        bind once, true
+        bind consumed, false
+
+    back self
+
+  # Register a prefix-matching route stub (useful when URLs
+  # carry dynamic query parameters).
+  task on-prefix
+    take self
+    take method, like text
+    take url-prefix, like text
+    take response, like http-mock-response
+    take once, like boolean
+      fall false
+    like http-mock-server
+
+    self.routes.push
+      make http-route-stub
+        bind method, upper(method)
+        bind url-pattern, url-prefix
+        bind match-prefix, true
+        bind response, response
+        bind once, once
+        bind consumed, false
+
+    back self
+
+  # Record an inbound HTTP request and return the first matching
+  # unconsumed stub response (or 404 JSON if no route matched).
+  task dispatch
+    take self
+    take method, like text
+    take url, like text
+    take headers
+      like hash
+        like text
+        like text
+    take body, like text
+      fall ''
+    like http-mock-response
+
+    firm normalized-method, upper(method)
+
+    self.requests.push
+      make http-mock-request
+        bind sequence, self.requests.length
+        bind method, normalized-method
+        bind url, url
+        bind headers, headers
+        bind body, body
+
+    flex index, 0
+    firm total, self.routes.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm route, get(self.routes, index)
+
+        fork test, not(route.consumed)
+          hold
+            firm method-matches
+              or
+                is-equal(route.method, '*')
+                is-equal(route.method, normalized-method)
+            firm url-matches
+              fork test, route.match-prefix
+                hold
+                  starts-with(url, route.url-pattern)
+                miss
+                  is-equal(url, route.url-pattern)
+
+            fork test, and(method-matches, url-matches)
+              hold
+                fork test, route.once
+                  hold
+                    set self.routes
+                      index
+                      make http-route-stub
+                        bind method, route.method
+                        bind url-pattern, route.url-pattern
+                        bind match-prefix, route.match-prefix
+                        bind response, route.response
+                        bind once, true
+                        bind consumed, true
+
+                back route.response
+
+        save index, add(index, 1)
+
+    back
+      make-http-mock-response
+        bind status, 404
+        bind body, '\{"error":"unmatched mock route"\}'
+
+  # Total number of requests dispatched to this mock server.
+  task request-count
+    take self
+    like number
+
+    back self.requests.length
+
+  # Most recent recorded HTTP request.
+  task last-request
+    take self
+    like maybe, head http-mock-request
+
+    fork test, is-equal(self.requests.length, 0)
+      hold back make none
+
+    firm entry, get(self.requests, subtract(self.requests.length, 1))
+    back make some, bind value, entry
+
+  # True when any recorded request URL contains `substring`.
+  task called-url
+    take self
+    take substring, like text
+    like boolean
+
+    flex index, 0
+    firm total, self.requests.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm entry, get(self.requests, index)
+
+        fork test, contains(entry.url, substring)
+          hold back true
+
+        save index, add(index, 1)
+
+    back false
+
+  # Clear all recorded requests and registered routes.
+  task reset
+    take self
+    like http-mock-server
+
+    save self.routes, make list
+    save self.requests, make list
+    back self
+
+# Construct an empty `http-mock-server`.
+task make-http-mock-server
+  like http-mock-server
+
+  back
+    make http-mock-server
+      bind routes, make list
+      bind requests, make list

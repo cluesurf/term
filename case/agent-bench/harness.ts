@@ -681,7 +681,7 @@ export function createOwnerSpecLock(options: {
   mkdirSync(ownerDir, { recursive: true })
   writeFileSync(
     path.join(ownerDir, 'deck.term'),
-    "deck agent-bench-owner-lock\n  mark '0.0.1'\n  link @term/base, mark '0.0.x'\n",
+    "deck agent-bench-owner-lock\n  mark '0.0.1'\n  link @term/code, mark '3.8.x'\n",
     'utf8',
   )
   const ownerSpecPath = path.join(ownerDir, 'spec.term')
