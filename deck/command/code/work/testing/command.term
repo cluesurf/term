@@ -735,10 +735,9 @@ task parse-positive-integer-option
 
   firm parsed, number-given(raw-text)
 
-  fork test
-    or
-      not(is-finite(parsed))
-      is-below(parsed, 1.0)
+  fork test, not(is-finite(parsed))
+    hold back fallback-value
+  fork test, is-below(parsed, 1.0)
     hold back fallback-value
 
   back float-to-number(round-down(parsed))
@@ -1586,26 +1585,21 @@ task number-of
 
 # ---- the run pool (decision 022 T5, item 0158) ----
 #
-# A round's pool: `jobs` run slots and the one build turn. Every
-# file of the round is handed to it in run order, and its builds
-# go one at a time in that order, in the one session: a file's
-# build starts once the file before it calls its turn's gate (it
-# is built) or ends. The gate then waits for a free slot, first
-# come first served, and the run holds it to its end. The slots
-# are a channel of their numbers, and each file's build turn a
-# channel the file after it waits on, sent once. Each file runs
+# A round's pool: `jobs` concurrent compile slots and `jobs` run
+# slots. Up to `jobs` test files compile in parallel with no
+# serial chaining; once a file finishes compiling and enters its
+# gate, it releases its compile slot immediately (so the next
+# waiting file starts compiling at once) and acquires a run
+# slot, holding it until its test run completes. Each file runs
 # as a task of its own, all of them gathered (@term/base/task
-# gather) one file's turn in the pool: when it started, how long
-# it waited for a slot, the slot it holds (-1 for none), and
-# whether the file after it may build
+# gather).
 form pool-turn, mark shared
   link file, like text
   link rel, like text
   link started, like number
   link waited, like number
   link slot, like number
-  link opened, like boolean
-  link open, like channel, like boolean
+  link compile-slot, like number
 
 # a file's milliseconds, waiting left out
 form timed-ms
@@ -1614,9 +1608,9 @@ form timed-ms
 
 form run-pool, mark shared
   link slots, like channel, like number
-  # the build turn of the file handed last, which the next file
-  # handed waits on
-  link last, like channel, like boolean
+  # concurrent compile slots so multi-suite runs compile test
+  # modules in parallel up to `jobs`
+  link compile-slots, like channel, like number
   # each file's run, in the order handed, started together by
   # `pool-drain`
   link works
@@ -1629,23 +1623,16 @@ form run-pool, mark shared
   link raised, like list, like exception
   link timed, like list, like timed-ms
 
-task slot-channel
+task slot-channel, mark private
   like channel, like number
-  mark private
-
-  back make-channel()
-
-task turn-channel
-  like channel, like boolean
-  mark private
 
   back make-channel()
 
 task make-pool
-  take jobs, like number
-  like run-pool
   mark async
   mark private
+  take jobs, like number
+  like run-pool
 
   flex size, jobs
 
@@ -1654,18 +1641,16 @@ task make-pool
       save size, 1
 
   flex slots, slot-channel()
+  flex compile-slots, slot-channel()
   flex at, 0
 
   walk test
     hook test, is-below(at, size)
     hook hold
       slots.send(at)
+      compile-slots.send(at)
 
       save at, add(at, 1)
-
-  flex first, turn-channel()
-
-  first.send(true)
 
   flex works, make list
   flex raised, make list
@@ -1674,34 +1659,37 @@ task make-pool
   back
     make run-pool
       bind slots, slots
-      bind last, first
+      bind compile-slots, compile-slots
       bind works, works
       bind raised, raised
       bind timed, timed
 
-# the file after this one may build: said once
-task turn-opened
-  take turn, like pool-turn
-  like void
+# release this turn's compile slot once compilation ends or
+# fails
+task compile-slot-released
   mark async
   mark private
-
-  fork test, not(turn.opened)
-    hold
-      save turn.opened, true
-
-      turn.open.send true
-
-# a file's run is over: its build turn given on when it was not,
-# its slot freed for the next waiter, its time kept
-task turn-ended
   take pool, like run-pool
   take turn, like pool-turn
   like void
+
+  fork test, is-unequal(turn.compile-slot, -1)
+    hold
+      flex freed-compile, turn.compile-slot
+      save turn.compile-slot, -1
+
+      pool.compile-slots.send(freed-compile)
+
+# a file's run is over: its compile slot and run slot are freed
+# for waiting turns, and its elapsed time is recorded
+task turn-ended
   mark async
   mark private
+  take pool, like run-pool
+  take turn, like pool-turn
+  like void
 
-  turn-opened(turn)
+  compile-slot-released(pool, turn)
 
   fork test, is-unequal(turn.slot, -1)
     hold
@@ -1715,9 +1703,10 @@ task turn-ended
       bind rel, turn.rel
       bind ms, turn-ms(turn)
 
-# one file handed to the pool: run once the build before it is
-# done. Never waits for it
-task pool-start
+# one file handed to the pool: acquires a compile slot so up to
+# `jobs` test files compile concurrently, then releases the
+# compile slot before taking a run slot
+task pool-start, mark private
   take pool, like run-pool
   take context, like test-context
   take tally, like round-count
@@ -1725,11 +1714,7 @@ task pool-start
   take file, like text
   take rel, like text
   like void
-  mark private
 
-  flex before, pool.last
-  flex open, turn-channel()
-  save pool.last, open
   flex turn
     make pool-turn
       bind file, file
@@ -1737,11 +1722,11 @@ task pool-start
       bind started, 0
       bind waited, 0
       bind slot, -1
-      bind opened, false
-      bind open, open
+      bind compile-slot, -1
 
-  # called once the file is built: the next file may build, and
-  # this one waits for a run slot, which it answers
+  # called once the file is built: releases its compile slot so
+  # another module can compile immediately, then acquires a run
+  # slot (idempotent if already holding one)
   flex gate
     task
       mark async
@@ -1749,7 +1734,9 @@ task pool-start
 
       fork
         mark unsafe
-        turn-opened(turn)
+        compile-slot-released(pool, turn)
+        fork test, is-unequal(turn.slot, -1)
+          hold back turn.slot
         flex asked, now-monotonic().to-milliseconds()
         flex slot, pool.slots.receive()
         save turn.slot, slot
@@ -1763,8 +1750,9 @@ task pool-start
 
         back -1
 
-  # the file's run: once the build before it is done, the file
-  # built and run, and what it raised kept for the drain
+  # the file's run: acquires one of `jobs` concurrent compile
+  # slots, compiles and executes the file, and always releases
+  # both slots in `turn-ended`
   flex work
     task
       mark async
@@ -1772,7 +1760,8 @@ task pool-start
 
       fork
         mark unsafe
-        before.receive()
+        flex compile-slot, pool.compile-slots.receive()
+        save turn.compile-slot, compile-slot
         save turn.started, now-monotonic().to-milliseconds()
         run-turn(context, tally, resolve, turn, gate)
 
@@ -1792,15 +1781,15 @@ task pool-start
 
   pool.works.push(work)
 
-# every file handed to the pool run together (@term/base/task
-# gather), each starting once the one before it is built, and
-# all of them ended. The first that raised raises here, once all
-# of them are over
+# every file handed to the pool runs concurrently
+# (@term/base/task gather) up to `jobs` parallel compiles and
+# `jobs` parallel executions. The first exception raised is
+# re-raised once all turns finish.
 task pool-drain
-  take pool, like run-pool
-  like void
   mark async
   mark private
+  take pool, like run-pool
+  like void
 
   flex ended, gather(pool.works)
 
@@ -2711,9 +2700,9 @@ form script-run
   link code, like number
   link lines, like list, like text
 
-# `pnpm <args>` executed directly via argv (portable across POSIX
-# and Windows, safe for paths containing spaces). `raw` passes
-# streams through untouched.
+# `pnpm <args>` executed directly via argv (portable across
+# POSIX and Windows, safe for paths containing spaces). `raw`
+# passes streams through untouched.
 task run-script
   take args, like list, like text
   take cwd, like text
@@ -2723,6 +2712,7 @@ task run-script
   mark private
 
   flex executable, 'pnpm'
+
   fork test, is-equal(read-platform(), 'win32')
     hold
       save executable, 'pnpm.cmd'
@@ -3400,8 +3390,8 @@ task run-round
 
     save member-index, add(member-index, 1)
 
-  # built one at a time in that order, and run `jobs` at once,
-  # each item printed as its file ends
+  # compiled and executed up to `jobs` concurrently in run
+  # order, each item printed as its file ends
   flex pool, make-pool(jobs)
 
   walk run-order(timed)
@@ -4673,12 +4663,11 @@ task run-seed-tests
   flex env, default-execution-backend(input.env)
   flex native, ''
 
-  fork test
-    and
-      is-unequal(env, '')
-      is-unequal(env, 'node')
+  fork test, is-unequal(env, '')
     hold
-      save native, env
+      fork test, is-unequal(env, 'node')
+        hold
+          save native, env
 
   flex chosen, input.case
 

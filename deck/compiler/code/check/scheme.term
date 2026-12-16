@@ -44,6 +44,84 @@ form scheme
   link binding, like number
     need false
 
+# one reversible mutation recorded on a type environment so
+# block, branch, loop, match-arm, and closure scopes restore in
+# O(delta) instead of copying the entire O(|env|) hash
+form env-undo-entry
+  link key, like text
+  link had-previous, like boolean
+  link previous, like maybe, like scheme
+
+# bind `key` to `value` in `env` while recording its prior slot
+# onto `undo-log` for O(1) LIFO rollback on scope exit; answers
+# whether `key` previously had a binding in `env`
+task scoped-env-set
+  take env
+    like hash
+      like text
+      like scheme
+  take undo-log, like list, like env-undo-entry
+  take key, like text
+  take value, like scheme
+  like boolean
+
+  flex had-previous, env.has(key)
+
+  fork test, had-previous
+    hold
+      firm previous-scheme, make some, env.get(key)
+
+      push undo-log
+        make env-undo-entry
+          bind key, key
+          bind had-previous, true
+          bind previous, previous-scheme
+    miss
+      push undo-log
+        make env-undo-entry
+          bind key, key
+          bind had-previous, false
+          bind previous, make none
+
+  save env.{key}, value
+  back had-previous
+
+# unwind every mutation recorded in `undo-log` in reverse LIFO
+# order so repeated shadows of the same key restore identically
+# to the original pre-scope environment; answers how many
+# entries were unwound
+task restore-env-undo
+  take env
+    like hash
+      like text
+      like scheme
+  take undo-log, like list, like env-undo-entry
+  like number
+
+  flex index, undo-log.length
+  flex restored, 0
+
+  walk test
+    hook test, is-above(index, 0)
+    hook hold
+      save index, subtract(index, 1)
+      firm entry, get(undo-log, index)
+
+      fork test, entry.had-previous
+        hold
+          sift entry.previous
+            case some
+              link saved-scheme
+              save env.{entry.key}, saved-scheme
+            case none
+              save restored, restored
+        miss
+          env.remove(entry.key)
+
+      save restored, add(restored, 1)
+
+  back restored
+
 # freshen a scheme's quantified variables, so a polymorphic
 # binding can be used at several types
 task instantiate-scheme
@@ -364,9 +442,38 @@ task generalize-at-level
 
         fork test, levels.variable-levels.has(variable-id)
           hold
-            save variable-level, levels.variable-levels.get(variable-id)
+            firm table-level, levels.variable-levels.get(variable-id)
+
+            fork test
+              and
+                sub.level-used
+                is-below(variable-level, table-level)
+              hold
+                save variable-level, variable-level
+              miss
+                save variable-level, table-level
 
         fork test, is-above(variable-level, outer-level)
+          hold
+            push(out, variable-id)
+
+  back out
+
+task generalize-free-vars-at-level, mark private
+  take in-type, like list, like number
+  take outer-level, like number
+  take sub, like substitution
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  walk in-type
+    take variable-id
+
+    fork test, not(sub.rigid.has(variable-id))
+      hold
+        fork test, is-above(level-of(sub, variable-id), outer-level)
           hold
             push(out, variable-id)
 
@@ -385,25 +492,13 @@ task generalize-sub-at-level
   fork test, is-equal(in-type.length, 0)
     hold back make list
 
-  flex out, like list, like number
-    make list
-
-  walk in-type
-    take variable-id
-
-    fork test, not(sub.rigid.has(variable-id))
-      hold
-        fork test, is-above(level-of(sub, variable-id), outer-level)
-          hold
-            push(out, variable-id)
-
-  back out
+  back generalize-free-vars-at-level(in-type, outer-level, sub)
 
 # the variables free in `type` but not free anywhere in the
 # environment: those may be generalized. Fast-paths concrete
 # types (zero free variables) in O(1), uses O(|type|)
-# `generalize-sub-at-level` whenever lexical levels are active on
-# `sub`, and otherwise scans `env` with early exit
+# `generalize-sub-at-level` whenever lexical levels are active
+# on `sub`, and otherwise scans `env` with early exit
 task generalize
   take given, like type
   take env
@@ -425,7 +520,8 @@ task generalize
   # `sub`, every variable in `env` has level <= `sub.level`, so
   # generalization needs zero environment traversal
   fork test, sub.level-used
-    hold back generalize-sub-at-level(given, sub.level, sub)
+    hold
+      back generalize-free-vars-at-level(in-type, sub.level, sub)
 
   flex wanted
     like hash
@@ -490,7 +586,7 @@ task generalize
   walk in-type
     take v
 
-    fork test, not(in-env.has(v))
+    fork test, and(not(in-env.has(v)), not(sub.rigid.has(v)))
       hold
         push(out, v)
 

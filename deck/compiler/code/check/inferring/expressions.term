@@ -128,6 +128,9 @@ load ../../compile/import-scope
 
 load ../scheme
   find scheme
+  find env-undo-entry
+  find scoped-env-set
+  find restore-env-undo
   find free-type-vars
   find is-value-expression
 
@@ -160,6 +163,9 @@ load ../substitution
   find rollback-substitution
   find unify-types-deep
   find effective-value-args
+  find enter-level
+  find leave-level
+  find adjust-levels
 
 load ../type/transform
   find map-type-children
@@ -280,11 +286,6 @@ task check-body
 
   back check-body-at(st, body, env, result, true)
 
-form env-undo-entry
-  link key, like text
-  link had-previous, like boolean
-  link previous, like maybe, like scheme
-
 task collect-direct-body-bindings, mark private
   take body, like list, like statement
   like list, like text
@@ -321,7 +322,8 @@ task check-body-at
   # Scoped undo-log environment: snapshot only the keys directly bound in `body`
   # instead of copying the entire O(|env|) module environment per block.
   flex bound-names, collect-direct-body-bindings(body)
-  flex undo-log, make list
+  flex undo-log, like list, like env-undo-entry
+    make list
   walk bound-names
     take bound-name
     fork test, env.has(bound-name)
@@ -368,18 +370,7 @@ task check-body-at
     push(out, check-statement-at(st, kept, body-env, result, stmt-tail))
     save idx, add(idx, 1)
 
-  walk undo-log
-    take entry
-    fork test, entry.had-previous
-      hold
-        sift entry.previous
-          case some
-            link saved-scheme
-            save body-env.{entry.key}, saved-scheme
-          case none
-            flex no-saved, 0
-      miss
-        body-env.remove(entry.key)
+  restore-env-undo(body-env, undo-log)
 
   back out
 
@@ -5530,16 +5521,18 @@ task collect-branch-narrowings
           fork test, truthy
             hold
               flex saved-narrowing, copy-text-hash(st.narrowing)
-              flex scratch-env, copy-env(env)
-              flex left-facts, collect-branch-narrowings(st, scratch-env, binary-left, true)
+              flex env-undo, like list, like env-undo-entry
+                make list
+              flex left-facts, collect-branch-narrowings(st, env, binary-left, true)
               walk left-facts
                 take fact
                 push(out, fact)
-              apply-narrowing-facts(st, scratch-env, left-facts)
-              flex right-facts, collect-branch-narrowings(st, scratch-env, binary-right, true)
+              apply-narrowing-facts-scoped(st, env, left-facts, env-undo)
+              flex right-facts, collect-branch-narrowings(st, env, binary-right, true)
               walk right-facts
                 take fact
                 push(out, fact)
+              restore-env-undo(env, env-undo)
               save st.narrowing, saved-narrowing
               back out
           back out
@@ -5547,16 +5540,18 @@ task collect-branch-narrowings
           fork test, not(truthy)
             hold
               flex saved-narrowing, copy-text-hash(st.narrowing)
-              flex scratch-env, copy-env(env)
-              flex left-facts, collect-branch-narrowings(st, scratch-env, binary-left, false)
+              flex env-undo, like list, like env-undo-entry
+                make list
+              flex left-facts, collect-branch-narrowings(st, env, binary-left, false)
               walk left-facts
                 take fact
                 push(out, fact)
-              apply-narrowing-facts(st, scratch-env, left-facts)
-              flex right-facts, collect-branch-narrowings(st, scratch-env, binary-right, false)
+              apply-narrowing-facts-scoped(st, env, left-facts, env-undo)
+              flex right-facts, collect-branch-narrowings(st, env, binary-right, false)
               walk right-facts
                 take fact
                 push(out, fact)
+              restore-env-undo(env, env-undo)
               save st.narrowing, saved-narrowing
               back out
           back out
@@ -5591,35 +5586,39 @@ task collect-branch-narrowings
               fork test, and(is-equal(callee-identifier, 'and'), truthy)
                 hold
                   flex saved-narrowing, copy-text-hash(st.narrowing)
-                  flex scratch-env, copy-env(env)
+                  flex env-undo, like list, like env-undo-entry
+                    make list
                   flex left-facts
-                    collect-branch-narrowings(st, scratch-env, first-argument, true)
+                    collect-branch-narrowings(st, env, first-argument, true)
                   walk left-facts
                     take fact
                     push(out, fact)
-                  apply-narrowing-facts(st, scratch-env, left-facts)
+                  apply-narrowing-facts-scoped(st, env, left-facts, env-undo)
                   flex right-facts
-                    collect-branch-narrowings(st, scratch-env, second-argument, true)
+                    collect-branch-narrowings(st, env, second-argument, true)
                   walk right-facts
                     take fact
                     push(out, fact)
+                  restore-env-undo(env, env-undo)
                   save st.narrowing, saved-narrowing
                   back out
               fork test, and(is-equal(callee-identifier, 'or'), not(truthy))
                 hold
                   flex saved-narrowing, copy-text-hash(st.narrowing)
-                  flex scratch-env, copy-env(env)
+                  flex env-undo, like list, like env-undo-entry
+                    make list
                   flex left-facts
-                    collect-branch-narrowings(st, scratch-env, first-argument, false)
+                    collect-branch-narrowings(st, env, first-argument, false)
                   walk left-facts
                     take fact
                     push(out, fact)
-                  apply-narrowing-facts(st, scratch-env, left-facts)
+                  apply-narrowing-facts-scoped(st, env, left-facts, env-undo)
                   flex right-facts
-                    collect-branch-narrowings(st, scratch-env, second-argument, false)
+                    collect-branch-narrowings(st, env, second-argument, false)
                   walk right-facts
                     take fact
                     push(out, fact)
+                  restore-env-undo(env, env-undo)
                   save st.narrowing, saved-narrowing
                   back out
               fork test, is-equal(callee-identifier, 'is-equal')
@@ -5718,14 +5717,16 @@ task collect-branch-narrowings
     miss back out
   back out
 
-# apply extracted narrowing facts to `st/narrowing` and `branch-env`
-task apply-narrowing-facts
+# apply extracted narrowing facts to `st/narrowing` and `branch-env`, recording
+# env mutations on `undo-log` so the caller restores `branch-env` in O(delta)
+task apply-narrowing-facts-scoped
   take st, like infer-state
   take branch-env
     like hash
       like text
       like scheme
   take facts, like list, like narrowing-fact
+  take undo-log, like list, like env-undo-entry
 
   mark private
 
@@ -5739,7 +5740,7 @@ task apply-narrowing-facts
       case type-fact
         link local-name
         link narrowed-type
-        save branch-env.{local-name}, plain-scheme(st, narrowed-type)
+        scoped-env-set(branch-env, undo-log, local-name, plain-scheme(st, narrowed-type))
 
 # fold a guard `if` whose branches all exit (with no `miss`) over the remaining statements
 # of the enclosing body whenever negating its condition yields at least one narrowing fact
@@ -5929,7 +5930,22 @@ task check-let
           save annotated, make some, seeded
         case none
           flex nothing, 0
+      # Enter a deeper lexical level before inferring an unannotated immutable
+      # binding so `generalize` runs O(|type|) `generalize-sub-at-level` instead
+      # of walking the entire environment.
+      flex entered-level, false
+      sift annotated
+        case none
+          fork test, not(let-mutable)
+            hold
+              enter-level(st.sub)
+              save entered-level, true
+        case some
+          flex nothing, 0
       flex init-found, infer-wanted(st, let-init, annotated, env)
+      fork test, entered-level
+        hold
+          leave-level(st.sub)
       flex init-node, init-found.node
       flex init-type, init-found.type
       save node.init, init-node
@@ -5971,6 +5987,13 @@ task check-let
         and(not(let-mutable), and(is-function-value, is-value-expression(init-node)))
         hold
           save vars, generalize-held(st, init-type, env)
+        miss
+          # Monomorphic binding: lower any free variables minted at the inner
+          # level back to `st.sub.level` so they stay anchored in `env` and are
+          # never over-generalized by a sibling `firm` binding.
+          fork test, entered-level
+            hold
+              adjust-levels(st.sub, st.sub.level, init-type)
       save env.{let-name}, bound-scheme(st, vars, init-type)
       save node.type, make some, init-type
       back node
@@ -6163,7 +6186,8 @@ task check-if
       link span, name if-span
       flex before-narrowing, copy-text-hash(st.narrowing)
       flex running-narrowing, copy-text-hash(before-narrowing)
-      flex running-env, copy-env(env)
+      flex running-undo, like list, like env-undo-entry
+        make list
       flex survived-narrowing, copy-text-hash(before-narrowing)
       flex has-survived, false
       flex branches-out, make list
@@ -6171,7 +6195,7 @@ task check-if
       walk if-branches
         take branch
         save st.narrowing, copy-text-hash(running-narrowing)
-        flex cond-found, infer-expression(st, branch.cond, running-env)
+        flex cond-found, infer-expression(st, branch.cond, env)
         save branch.cond, cond-found.node
         expect st
           cond-found.type
@@ -6181,11 +6205,13 @@ task check-if
         fork test, is-above(branch.body.length, 0)
           hold
             save any-body, true
-        flex positive-facts, collect-branch-narrowings(st, running-env, branch.cond, true)
-        flex negative-facts, collect-branch-narrowings(st, running-env, branch.cond, false)
-        flex branch-env, copy-env(running-env)
-        apply-narrowing-facts(st, branch-env, positive-facts)
-        save branch.body, check-body-at(st, branch.body, branch-env, result, in-tail)
+        flex positive-facts, collect-branch-narrowings(st, env, branch.cond, true)
+        flex negative-facts, collect-branch-narrowings(st, env, branch.cond, false)
+        flex branch-undo, like list, like env-undo-entry
+          make list
+        apply-narrowing-facts-scoped(st, env, positive-facts, branch-undo)
+        save branch.body, check-body-at(st, branch.body, env, result, in-tail)
+        restore-env-undo(env, branch-undo)
         fork test, not(body-always-exits(branch.body))
           hold
             fork test, has-survived
@@ -6196,7 +6222,7 @@ task check-if
                 save has-survived, true
         # update running state with negated condition facts for later branches and `miss`
         save st.narrowing, copy-text-hash(running-narrowing)
-        apply-narrowing-facts(st, running-env, negative-facts)
+        apply-narrowing-facts-scoped(st, env, negative-facts, running-undo)
         save running-narrowing, copy-text-hash(st.narrowing)
         push(branches-out, branch)
       save current.branches, branches-out
@@ -6208,7 +6234,7 @@ task check-if
             hold
               save any-body, true
           flex otherwise-checked
-            check-body-at(st, otherwise-body, running-env, result, in-tail)
+            check-body-at(st, otherwise-body, env, result, in-tail)
           fork test, not(body-always-exits(otherwise-checked))
             hold
               fork test, has-survived
@@ -6227,6 +6253,7 @@ task check-if
             miss
               save survived-narrowing, copy-text-hash(running-narrowing)
               save has-survived, true
+      restore-env-undo(env, running-undo)
       save st.narrowing, survived-narrowing
       fork test, not(any-body)
         hold
@@ -6267,9 +6294,10 @@ task check-guard
       sift guarded-catch
         case some
           link handler
-          flex inner, copy-env(env)
+          flex handler-undo, like list, like env-undo-entry
+            make list
           flex caught-type, fresh-type-or-exception(st)
-          save inner.{handler.name}, plain-scheme(st, caught-type)
+          scoped-env-set(env, handler-undo, handler.name, plain-scheme(st, caught-type))
           flex raises, program-raises-of(st)
           # the set is the caught name's only inside its handler (item
           # term-self-host-001-1892): a value of the same
@@ -6286,7 +6314,8 @@ task check-guard
               save outer-caught, st.caught-raises.get(caught-name)
           save st.caught-raises.{caught-name}, body-raises(body-checked, raises)
           flex handler-checked
-            check-body-at(st, handler.body, inner, result, in-tail)
+            check-body-at(st, handler.body, env, result, in-tail)
+          restore-env-undo(env, handler-undo)
           fork test, had-caught
             hold
               save st.caught-raises.{caught-name}, outer-caught
@@ -6387,11 +6416,12 @@ task check-for-each
               save item-type, given
             miss flex nothing, 0
         miss flex nothing, 0
-      flex inner, copy-env(env)
-      save inner.{each-item}, plain-scheme(st, item-type)
+      flex loop-undo, like list, like env-undo-entry
+        make list
+      scoped-env-set(env, loop-undo, each-item, plain-scheme(st, item-type))
       fork test, is-unequal(each-index, '')
         hold
-          save inner.{each-index}, plain-scheme(st, number-type())
+          scoped-env-set(env, loop-undo, each-index, plain-scheme(st, number-type()))
       invalidate-assigned-narrowings(st, each-body)
       flex saved-narrowing, copy-text-hash(st.narrowing)
       invalidate-narrowing-prefix(st, each-item)
@@ -6399,7 +6429,8 @@ task check-for-each
         hold
           invalidate-narrowing-prefix(st, each-index)
       enter-loop(st, label-of(each-label), each-span)
-      flex checked, check-body-at(st, each-body, inner, result, false)
+      flex checked, check-body-at(st, each-body, env, result, false)
+      restore-env-undo(env, loop-undo)
       save node.body, checked
       leave-loop(st)
       save st.narrowing, saved-narrowing
@@ -6794,7 +6825,8 @@ task check-unknown-match
       flex checked, make list
       walk cases-out
         take branch
-        flex inner, copy-env(env)
+        flex arm-undo, like list, like env-undo-entry
+          make list
         flex arm-type, unknown-type()
         sift primitive-arm(branch.label)
           case some
@@ -6816,12 +6848,13 @@ task check-unknown-match
               save bound-name, one
         fork test, is-unequal(bound-name, '')
           hold
-            save inner.{bound-name}, plain-scheme(st, arm-type)
+            scoped-env-set(env, arm-undo, bound-name, plain-scheme(st, arm-type))
           miss
             fork test, is-unequal(subject-name, '')
               hold
-                save inner.{subject-name}, plain-scheme(st, arm-type)
-        save branch.body, check-body(st, branch.body, inner, result)
+                scoped-env-set(env, arm-undo, subject-name, plain-scheme(st, arm-type))
+        save branch.body, check-body(st, branch.body, env, result)
+        restore-env-undo(env, arm-undo)
         push(checked, branch)
       save node.cases, checked
       sift match-otherwise
@@ -6983,7 +7016,8 @@ task check-exception-match
       flex checked, make list
       walk match-cases
         take branch
-        flex inner, copy-env(env)
+        flex arm-undo, like list, like env-undo-entry
+          make list
         flex fields, make hash
         flex has-exception, st.records.has('exception')
         walk exception-shared()
@@ -7019,10 +7053,13 @@ task check-exception-match
         walk arm-locals-mapped(field-names, binds-of(branch), bind-fields-of(branch))
           take pair
           flex no-generics, make hash
-          save inner.{pair.local}
-            plain-scheme st
-              seed-given-type(st, fields.get(pair.field), no-generics)
-        save branch.body, check-body(st, branch.body, inner, result)
+          scoped-env-set
+            env
+            arm-undo
+            pair.local
+            plain-scheme(st, seed-given-type(st, fields.get(pair.field), no-generics))
+        save branch.body, check-body(st, branch.body, env, result)
+        restore-env-undo(env, arm-undo)
         push(checked, branch)
       save node.cases, checked
       sift match-otherwise
@@ -8243,7 +8280,8 @@ task checked-arms
                     and(is-unequal(subject-name, ''), st.records.has(label))
                   hold
                     save fields, make some, st.records.get(label)
-    flex inner, copy-env(env)
+    flex arm-undo, like list, like env-undo-entry
+      make list
     flex branch-result, result
     flex family-owner, subject-name
     fork test, and(is-equal(family-owner, ''), st.variant-enum.has(label))
@@ -8294,7 +8332,7 @@ task checked-arms
         flex no-arm-fields, 0
     # Dependent index refinement: unify the subject's value indices against this
     # variant's output indices, then apply outer-variable refinements to outer
-    # locals in `inner` (before binding arm locals) and to `branch-result`.
+    # locals in `env` (recorded on `arm-undo`) and to `branch-result`.
     flex arm-field-refinements
       like hash
         like text
@@ -8348,12 +8386,12 @@ task checked-arms
                 fork test, has-outer-refinements
                   hold
                     flex inner-keys, make list
-                    walk inner.keys()
+                    walk env.keys()
                       take inner-key
                       push(inner-keys, inner-key)
                     walk inner-keys
                       take inner-key
-                      firm existing-scheme, inner.get(inner-key)
+                      firm existing-scheme, env.get(inner-key)
                       fork test, is-equal(existing-scheme.vars.length, 0)
                         hold
                           firm refined-local-type
@@ -8361,7 +8399,10 @@ task checked-arms
                               resolve-held(st, existing-scheme.type)
                               outer-refinements
                           flex empty-vars, make list
-                          save inner.{inner-key}
+                          scoped-env-set
+                            env
+                            arm-undo
+                            inner-key
                             make scheme
                               bind vars, empty-vars
                               bind type, refined-local-type
@@ -8390,6 +8431,7 @@ task checked-arms
             hold
               save arg-map.{param}, get(subject-args, param-at)
           save param-at, add(param-at, 1)
+        flex arm-local-types, make list
         walk mapped-locals
           take pair
           flex local, pair.local
@@ -8424,15 +8466,25 @@ task checked-arms
             hold
               save seeded-field-type
                 substitute-type-value-args(seeded-field-type, arm-field-refinements)
-          save inner.{local}, plain-scheme(st, seeded-field-type)
+          push(arm-local-types, seeded-field-type)
           # the name IS the field for the whole arm, so a path off it is the field's
           # own
           fork test, is-equal(local, subject-var)
             hold
               st.narrowing.remove(subject-var)
+        flex arm-local-index, 0
+        walk mapped-locals
+          take pair
+          scoped-env-set
+            env
+            arm-undo
+            pair.local
+            plain-scheme(st, get(arm-local-types, arm-local-index))
+          save arm-local-index, add(arm-local-index, 1)
       case none
         flex nothing, 0
-    save branch.body, check-body-at(st, branch.body, inner, branch-result, in-tail)
+    save branch.body, check-body-at(st, branch.body, env, branch-result, in-tail)
+    restore-env-undo(env, arm-undo)
     push(checked, branch)
     # preserve outer narrowings that survived this arm; drop any outer narrowing
     # reassigned inside it
@@ -10527,10 +10579,12 @@ task infer-conditional-with
           expression-span(cond-found.node)
           'conditional condition'
         flex saved-narrowing, copy-text-hash(st.narrowing)
-        flex branch-env, copy-env(env)
+        flex branch-undo, like list, like env-undo-entry
+          make list
         flex positive-facts, collect-branch-narrowings(st, env, branch.cond, true)
-        apply-narrowing-facts(st, branch-env, positive-facts)
-        flex value-found, infer-wanted(st, branch.value, wanted, branch-env)
+        apply-narrowing-facts-scoped(st, env, positive-facts, branch-undo)
+        flex value-found, infer-wanted(st, branch.value, wanted, env)
+        restore-env-undo(env, branch-undo)
         save st.narrowing, saved-narrowing
         save saw-branch, true
         fork test, not(is-never-type(resolve-held(st, value-found.type)))
@@ -11017,7 +11071,8 @@ task infer-closure-with
         case none
           save expected-result, make none
       flex generics, active-generics(st)
-      flex inner, copy-env(env)
+      flex closure-undo, like list, like env-undo-entry
+        make list
       flex params, make list
       flex params-out, make list
       flex parameter-index, 0
@@ -11084,7 +11139,7 @@ task infer-closure-with
                 save closure-has-rest, true
         push(params, param-type)
         push(params-out, param)
-        save inner.{param.name}, plain-scheme(st, param-type)
+        scoped-env-set(env, closure-undo, param.name, plain-scheme(st, param-type))
         save parameter-index, add(parameter-index, 1)
       save node.params, params-out
       flex outer-depth, st.loop-depth
@@ -11109,7 +11164,8 @@ task infer-closure-with
                   save body-result, resolve-deep(st, contextual-result)
                 case none
                   save declared-result, false
-      flex checked, check-body(st, closure-body, inner, body-result)
+      flex checked, check-body(st, closure-body, env, body-result)
+      restore-env-undo(env, closure-undo)
       save node.body, checked
       save st.loop-depth, outer-depth
       save st.loop-labels, outer-labels
