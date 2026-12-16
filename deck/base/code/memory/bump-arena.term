@@ -1,0 +1,350 @@
+# Typed `bump-arena` for fast arena-scoped bulk allocations with
+# O(1) pointer-bump `allocate`, contiguous `slice`,
+# `checkpoint`, scoped `rewind`, and epoch-checked `reset`.
+mark stable
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# Typed error variants for `bump-arena` operations.
+form arena-error
+  case out-of-memory
+    link reason, like text
+  case invalid-argument
+    link reason, like text
+  case invalid-checkpoint
+    link reason, like text
+  case invalid-range
+    link reason, like text
+
+# Saved allocation cursor enabling scoped O(k) rollback via
+# `rewind`.
+form bump-checkpoint
+  link offset, like number
+  link epoch, like number
+
+# Contiguous range handle returned by `allocate-many`.
+form bump-slice
+  link start, like number
+  link length, like number
+  link epoch, like number
+
+# Internal no-op for empty match arms.
+task noop, mark private
+  like void
+
+  back
+
+# Typed empty slot constructor preserving exact generic type
+# across all backends.
+task empty-slot, mark private
+  suit item
+  like maybe, head item
+
+  back make none
+
+# Fixed-capacity typed bump allocator supporting bulk
+# allocation, contiguous slicing, checkpointing, rewinding, and
+# bulk reset.
+form bump-arena, mark shared
+  suit item
+  link buffer, like list, like maybe, head item
+  link limit, like number
+  link cursor, like number
+    fall 0
+  link epoch, like number
+    fall 1
+
+  # Total element capacity of this bump arena.
+  task capacity
+    take self
+    like number
+
+    back self.limit
+
+  # Number of elements currently allocated from the arena.
+  task used
+    take self
+    like number
+
+    back self.cursor
+
+  # Number of elements still available before capacity is
+  # exhausted.
+  task remaining
+    take self
+    like number
+
+    back subtract(self.limit, self.cursor)
+
+  # True when zero elements are allocated.
+  task is-empty
+    take self
+    like boolean
+
+    back is-equal(self.cursor, 0)
+
+  # True when no remaining capacity is left.
+  task is-full
+    take self
+    like boolean
+
+    back is-minimum(self.cursor, self.limit)
+
+  # Allocate one element in O(1) time and return its arena
+  # offset, or fail with `out-of-memory` if full.
+  task allocate
+    take self
+    take value, like item
+    like result
+      like number
+      like arena-error
+
+    fork test
+      hook test, is-minimum(self.cursor, self.limit)
+      hold
+        back
+          make error
+            bind value
+              make arena-error.out-of-memory
+                bind reason, 'bump arena capacity exhausted'
+
+    firm offset, self.cursor
+
+    self.buffer.set offset, make some, bind value, value
+
+    save self.cursor, add(offset, 1)
+    back make okay, bind value, offset
+
+  # Atomically allocate a contiguous run of `values`. Leaves the
+  # arena unchanged and returns `out-of-memory` if capacity
+  # would be exceeded.
+  task allocate-many
+    take self
+    take values, like list, like item
+    like result
+      like bump-slice
+      like arena-error
+
+    firm batch-length, values.length
+
+    fork test
+      hook test, is-above(add(self.cursor, batch-length), self.limit)
+      hold
+        back
+          make error
+            bind value
+              make arena-error.out-of-memory
+                bind reason, 'bump arena cannot fit contiguous batch'
+
+    firm start, self.cursor
+    flex index, 0
+
+    walk test
+      hook test, is-below(index, batch-length)
+      hook hold
+        self.buffer.set add(start, index), make some, bind value, get(values, index)
+
+        save index, add(index, 1)
+
+    save self.cursor, add(start, batch-length)
+
+    back
+      make okay
+        bind value
+          make bump-slice
+            bind start, start
+            bind length, batch-length
+            bind epoch, self.epoch
+
+  # Read the element at allocated `offset`, or `none` if out of
+  # range or beyond `used`.
+  task get
+    take self
+    take offset, like number
+    like maybe, head item
+
+    fork test
+      hook test
+        or
+          is-below(offset, 0)
+          is-minimum(offset, self.cursor)
+      hold back make none
+
+    back get(self.buffer, offset)
+
+  # Extract a contiguous slice of `count` elements starting at
+  # `start` within the currently allocated prefix `[0, used)`.
+  task slice
+    take self
+    take start, like number
+    take count, like number
+    like result
+      like list, like item
+      like arena-error
+
+    fork test
+      hook test
+        or
+          is-below(start, 0)
+          is-below(count, 0)
+          is-above(add(start, count), self.cursor)
+      hold
+        back
+          make error
+            bind value
+              make arena-error.invalid-range
+                bind reason, 'bump arena slice lies outside allocated region'
+
+    flex output, make list
+    flex offset, 0
+
+    walk test
+      hook test, is-below(offset, count)
+      hook hold
+        firm found, get(self.buffer, add(start, offset))
+
+        sift found
+          case some
+            link value, name element
+            output.push(element)
+          case none
+            noop()
+
+        save offset, add(offset, 1)
+
+    back make okay, bind value, output
+
+  # Read a previously allocated `bump-slice`, rejecting slices
+  # invalidated by `reset` or `rewind`.
+  task read-slice
+    take self
+    take region, like bump-slice
+    like result
+      like list, like item
+      like arena-error
+
+    fork test
+      hook test, is-unequal(region.epoch, self.epoch)
+      hold
+        back
+          make error
+            bind value
+              make arena-error.invalid-range
+                bind reason, 'bump slice epoch was invalidated by reset'
+
+    back self.slice(region.start, region.length)
+
+  # Capture the current cursor as a rollback `bump-checkpoint`.
+  task checkpoint
+    take self
+    like bump-checkpoint
+
+    back
+      make bump-checkpoint
+        bind offset, self.cursor
+        bind epoch, self.epoch
+
+  # Roll the arena back to `saved`, clearing reclaimed slots and
+  # returning how many allocations were released. Rejects stale
+  # epochs or checkpoints ahead of the current cursor.
+  task rewind
+    take self
+    take saved, like bump-checkpoint
+    like result
+      like number
+      like arena-error
+
+    fork test
+      hook test
+        or
+          is-unequal(saved.epoch, self.epoch)
+          is-below(saved.offset, 0)
+          is-above(saved.offset, self.cursor)
+      hold
+        back
+          make error
+            bind value
+              make arena-error.invalid-checkpoint
+                bind reason, 'checkpoint does not belong to current arena state'
+
+    firm end, self.cursor
+    firm reclaimed, subtract(end, saved.offset)
+    flex index, saved.offset
+
+    walk test
+      hook test, is-below(index, end)
+      hook hold
+        self.buffer.set(index, empty-slot())
+
+        save index, add(index, 1)
+
+    save self.cursor, saved.offset
+    back make okay, bind value, reclaimed
+
+  # Clear every allocated slot, reset `used` to zero, and
+  # advance the arena epoch so prior checkpoints and slices are
+  # invalidated.
+  task reset
+    take self
+    like void
+
+    firm end, self.cursor
+    flex index, 0
+
+    walk test
+      hook test, is-below(index, end)
+      hook hold
+        self.buffer.set(index, empty-slot())
+
+        save index, add(index, 1)
+
+    save self.cursor, 0
+    save self.epoch, add(self.epoch, 1)
+
+# Open a fixed-capacity `bump-arena` holding up to
+# `capacity >= 1` elements.
+task open
+  suit item
+  take capacity, like number
+  like result
+    like bump-arena item
+    like arena-error
+
+  fork test
+    hook test, is-below(capacity, 1)
+    hold
+      back
+        make error
+          bind value
+            make arena-error.invalid-argument
+              bind reason, 'bump arena capacity must be at least 1'
+
+  flex buffer, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, capacity)
+    hook hold
+      firm blank, like maybe, head item
+        empty-slot()
+
+      buffer.push(blank)
+
+      save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make bump-arena
+          bind buffer, buffer
+          bind limit, capacity
+          bind cursor, 0
+          bind epoch, 1
