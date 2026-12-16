@@ -1,0 +1,1167 @@
+# End-to-end verification suite for self-formalization live
+# judging:
+#
+# 1. Zero-overhead fast early return in `judging.term` when a module
+#    carries zero `rule`/`hold` obligations.
+# 2. Live `prove/live-bridge.term` routing through all 7 engines:
+#    hash-consed `kernel-arena` + `judging.term` lowering, 15-opcode
+#    `kernel-vm` `decide`, discrimination-tree `simplify`, `grind`,
+#    `superposition` + Alethe certificate check, `slg-instance`
+#    diamond coherence, and `equation-compiler` WF/positivity.
+# 3. Binary proof cache `.base/@term/code/cache/proof/<seal>.bin`
+#    round-trip write -> verified disk cache hit -> single-byte flip
+#    tamper rejection + fail-closed recomputation.
+# 4. `lean/cross-check.term` Lean 4 source emission and deterministic
+#    axiom-ledger validation (`no sorry`, `no unapproved axioms`) on
+#    real `deck/proof` and `deck/math` laws.
+
+load @term/base/bytes
+  find bytes
+  find from-byte-list
+  find length, name bytes-length
+  find to-byte-list
+
+load @term/base/native/{platform}/file
+  find write-file-bytes, name write-bytes
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read-bytes, name blocking-read-bytes
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/file/temporary
+  find make, name make-temporary
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find ends-with
+
+load @term/compiler/check/judging
+  find arena-register-constant-declaration
+  find ensure-live-proof-session
+  find has-live-proof-session
+  find judge-check-term-via-live-arena
+  find judge-verify-module-obligations
+  find kernel-term
+  find lit-level
+  find new-state
+
+load @term/compiler/check/kernel/arena
+  find declaration-kind
+  find environment-add-declaration
+  find kernel-arena
+  find kernel-declaration
+  find kernel-environment
+  find level-zero-id
+  find make-application-spine
+  find make-bound-node
+  find make-number-node
+  find make-simple-constant
+  find make-sort-node
+  find transparency-mode
+
+load @term/compiler/check/kernel/tproof
+  find tproof-import-seal
+
+load @term/compiler/check/kernel/vm
+  find decide-mode
+
+load @term/compiler/check/index/registry
+  find register-rule
+  find rule-scope
+
+load @term/compiler/check/index/simplify
+  find default-simplify-options
+
+load @term/compiler/check/prove/base
+  find alethe-step
+  find alethe-term
+  find datatype-constructor-spec
+  find datatype-registry-entry
+  find equation-clause
+  find equation-pattern
+  find first-order-clause
+  find first-order-literal
+  find first-order-term
+  find grind-formula
+  find grind-quantified-rule
+  find grind-term
+  find inductive-constructor-spec
+  find inductive-field-spec
+  find inductive-type-declaration
+  find inductive-type-expression
+  find make-alethe-atom
+  find make-alethe-equal
+  find make-alethe-false
+  find make-alethe-not
+  find make-alethe-step
+  find make-datatype-constructor-spec
+  find make-datatype-registry-entry
+  find make-equation-clause
+  find make-first-order-clause
+  find make-first-order-constant
+  find make-first-order-function
+  find make-first-order-literal
+  find make-first-order-variable
+  find make-grind-apply
+  find make-grind-equal
+  find make-grind-less-equal
+  find make-grind-number
+  find make-grind-quantified-rule
+  find make-grind-symbol
+  find make-guard-positive
+  find make-inductive-constructor-spec
+  find make-inductive-field-spec
+  find make-inductive-type-arrow
+  find make-inductive-type-declaration
+  find make-inductive-type-named
+  find make-measure-constant
+  find make-measure-parameter
+  find make-measure-subtract
+  find make-pattern-constructor
+  find make-pattern-variable
+  find make-recursive-branch-spec
+  find make-recursive-call-site
+  find make-recursive-function-spec
+  find make-slg-atom
+  find make-slg-environment
+  find make-slg-goal
+  find make-slg-instance
+  find make-slg-mask
+  find make-slg-super-edge
+  find make-slg-variable
+  find make-termination-arithmetic
+  find measure-expression
+  find measure-guard
+  find recursive-branch-spec
+  find recursive-call-site
+  find recursive-function-spec
+  find slg-goal
+  find slg-register-instance
+  find slg-register-mask
+  find slg-super-edge
+  find slg-type
+
+load @term/compiler/check/prove/live-bridge
+  find discharge-obligation
+  find make-live-proof-session
+  find proof-obligation
+  find write-binary-proof-cache
+
+load @term/compiler/check/lean/base
+  find cross-check-lean-transcript
+  find cross-check-term-sources
+  find standard-deck-law-targets
+
+load @term/compiler/check/lean/exporting
+  find lean-source
+
+# ---- local helpers ----
+
+task binary-application, mark private
+  take arena, like kernel-arena
+  take operator-name, like text
+  take left-identifier, like number
+  take right-identifier, like number
+  like number
+
+  firm head-identifier, make-simple-constant(arena, operator-name)
+  flex arguments, like list, like number
+    make list
+
+  arguments.push(left-identifier)
+  arguments.push(right-identifier)
+
+  back make-application-spine(arena, head-identifier, arguments)
+
+task flip-single-byte, mark private
+  take source-bytes, like bytes
+  take offset, like number
+  like bytes
+
+  flex octets, to-byte-list(source-bytes)
+  firm original, octets.get(offset)
+  firm flipped
+    fork test, is-equal(original, 255)
+      hold
+        0
+      miss
+        add(original, 1)
+
+  octets.set(offset, flipped)
+  back from-byte-list(octets)
+
+task make-empty-import-seals, mark private
+  like list, like tproof-import-seal
+
+  flex empty-seals, like list, like tproof-import-seal
+    make list
+
+  back empty-seals
+
+task make-empty-expected-seals, mark private
+  like hash
+    like text
+    like text
+
+  flex empty-map
+    like hash
+      like text
+      like text
+    make hash
+
+  back empty-map
+
+# ---- Test 1: Zero-overhead fast early return in judging.term ----
+
+test 'judging fast-skips modules with zero obligations without allocating live-proof-session'
+  firm state, new-state()
+  flex empty-declarations, like list, like kernel-declaration
+    make list
+  flex empty-obligations, like list, like proof-obligation
+    make list
+  firm report
+    judge-verify-module-obligations
+      bind state, state
+      bind workspace-root, ''
+      bind kernel-abi-hash, 'term-kernel-abi-v1'
+      bind pure-kernel-only, true
+      bind module-name, 'plain-no-proofs'
+      bind declarations, empty-declarations
+      bind import-seals, make-empty-import-seals()
+      bind expected-import-seals, make-empty-expected-seals()
+      bind obligations, empty-obligations
+
+  want hold, report.fast-skipped
+  want hold, report.passed
+  want miss, report.from-cache
+  want hold, is-equal(report.total-obligations, 0)
+  want miss, has-live-proof-session(state)
+
+# ---- Test 2: Judging lowering + live arena + VM decide + DiscrTree simplify ----
+
+test 'judging lowers kernel terms to arena and live-bridge discharges vm decide and simplify'
+  firm state, new-state()
+  firm session
+    ensure-live-proof-session
+      bind state, state
+      bind workspace-root, ''
+      bind kernel-abi-hash, 'term-kernel-abi-v1'
+      bind pure-kernel-only, true
+  firm sort-zero, make-sort-node(session.arena, level-zero-id(session.arena))
+  firm nat-declaration, arena-register-constant-declaration(session, 'Nat', sort-zero)
+
+  want hold, is-equal(nat-declaration.name, 'Nat')
+
+  # 1. Verify `lam(x, x) : Pi (_ : Nat), Nat` lowered from `judging.term` AST!
+  firm nat-const, make kernel-term.const, bind name, 'Nat'
+  firm identity-type
+    make kernel-term.pi
+      bind mult, 'many'
+      bind domain, nat-const
+      bind codomain, nat-const
+  firm identity-body
+    make kernel-term.lam
+      bind body, make kernel-term.var, bind index, 0
+      bind name, make some, bind value, 'x'
+  firm arena-verdict
+    judge-check-term-via-live-arena
+      bind state, state
+      bind workspace-root, ''
+      bind kernel-abi-hash, 'term-kernel-abi-v1'
+      bind pure-kernel-only, true
+      bind theorem-name, 'nat-identity-law'
+      bind proof-term, identity-body
+      bind expected-type-term, identity-type
+
+  want hold, arena-verdict.passed
+  want hold, is-equal(arena-verdict.engine, 'kernel-arena')
+  want hold, is-equal(arena-verdict.recorded-axioms.length, 0)
+
+  # Negative control: mismatched constant `Prop` cannot prove
+  # `Nat -> Nat`.
+  firm bad-arena-verdict
+    judge-check-term-via-live-arena
+      bind state, state
+      bind workspace-root, ''
+      bind kernel-abi-hash, 'term-kernel-abi-v1'
+      bind pure-kernel-only, true
+      bind theorem-name, 'bad-identity-law'
+      bind proof-term, make kernel-term.prop
+      bind expected-type-term, identity-type
+
+  want miss, bad-arena-verdict.passed
+
+  # 2. 15-opcode `kernel-vm` bytecode `decide`: `equal(add(17, 25), 42)` -> true (0 axioms).
+  firm sum-node
+    binary-application
+      bind arena, session.arena
+      bind operator-name, 'add'
+      bind left-identifier, make-number-node(session.arena, 17)
+      bind right-identifier, make-number-node(session.arena, 25)
+  firm true-eq-node
+    binary-application
+      bind arena, session.arena
+      bind operator-name, 'equal'
+      bind left-identifier, sum-node
+      bind right-identifier, make-number-node(session.arena, 42)
+  firm vm-pass
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.vm-decide-obligation
+          bind name, 'ground-addition-decide'
+          bind term-node-identifier, true-eq-node
+          bind mode, make decide-mode.kernel-bytecode
+          bind fuel, 10000
+
+  want hold, vm-pass.passed
+  want hold, is-equal(vm-pass.engine, 'kernel-vm-decide')
+  want hold, is-equal(vm-pass.recorded-axioms.length, 0)
+
+  # Negative control: `equal(add(17, 25), 43)` MUST be rejected.
+  firm false-eq-node
+    binary-application
+      bind arena, session.arena
+      bind operator-name, 'equal'
+      bind left-identifier, sum-node
+      bind right-identifier, make-number-node(session.arena, 43)
+  firm vm-fail
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.vm-decide-obligation
+          bind name, 'ground-addition-false'
+          bind term-node-identifier, false-eq-node
+          bind mode, make decide-mode.kernel-bytecode
+          bind fuel, 10000
+
+  want miss, vm-fail.passed
+
+  # 3. Discrimination-tree `simplify`: register `add(x, 0) -> x`, prove `add(add(a, 0), 0) = a`.
+  firm pattern-x, make-bound-node(session.arena, 0)
+  firm zero-node, make-number-node(session.arena, 0)
+  firm add-zero-left, binary-application(session.arena, 'add', pattern-x, zero-node)
+
+  register-rule
+    bind registry, session.rules
+    bind arena, session.arena
+    bind name, 'add-zero-right'
+    bind rule-set, 'simplify'
+    bind priority, 100
+    bind scope, make rule-scope.global-scope
+    bind left-id, add-zero-left
+    bind right-id, pattern-x
+    bind reverse, false
+    bind payload-tag, ''
+
+  firm symbol-a, make-simple-constant(session.arena, 'a')
+  firm nested-add
+    binary-application
+      bind arena, session.arena
+      bind operator-name, 'add'
+      bind left-identifier
+        binary-application
+          bind arena, session.arena
+          bind operator-name, 'add'
+          bind left-identifier, symbol-a
+          bind right-identifier, zero-node
+      bind right-identifier, zero-node
+  firm simp-verdict
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.simplify-equality-obligation
+          bind name, 'nested-add-zero-simplify'
+          bind left-node-identifier, nested-add
+          bind right-node-identifier, symbol-a
+          bind options, default-simplify-options()
+
+  want hold, simp-verdict.passed
+  want hold, is-equal(simp-verdict.engine, 'discrimination-tree-simplify')
+  want hold, is-minimum(simp-verdict.steps-used, 2)
+
+# ---- Test 3: Automated provers (grind, superposition + Alethe, SLG diamond, equation WF/positivity) ----
+
+test 'live-bridge routes grind, superposition with Alethe, slg diamond coherence, and equation WF/positivity'
+  firm session, make-live-proof-session('', 'term-kernel-abi-v1', true)
+
+  # 1. `grind`: E-graph congruence + E-matching + cutsat.
+  firm term-a, make-grind-symbol('a')
+  firm term-b, make-grind-symbol('b')
+  flex arguments-a, like list, like grind-term
+    make list
+
+  arguments-a.push(term-a)
+
+  flex arguments-b, like list, like grind-term
+    make list
+
+  arguments-b.push(term-b)
+
+  firm f-of-a, make-grind-apply('f', arguments-a)
+  firm f-of-b, make-grind-apply('f', arguments-b)
+  flex grind-assumptions, like list, like grind-formula
+    make list
+
+  grind-assumptions.push(make-grind-less-equal(term-a, term-b, 0, 'a-le-b'))
+  grind-assumptions.push(make-grind-less-equal(term-b, term-a, 0, 'b-le-a'))
+
+  flex no-quantified-rules, like list, like grind-quantified-rule
+    make list
+  firm grind-verdict
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.grind-obligation
+          bind name, 'antisymmetry-congruence'
+          bind assumptions, grind-assumptions
+          bind quantified-rules, no-quantified-rules
+          bind target-left, f-of-a
+          bind target-right, f-of-b
+          bind maximum-generation, 3
+          bind maximum-splits, 4
+
+  want hold, grind-verdict.passed
+  want hold, is-equal(grind-verdict.engine, 'grind')
+
+  # 2. `superposition` + Alethe certificate check: `a = b`, `b = c`, `a != c` -> refuted + Alethe verified!
+  firm fo-a, make-first-order-constant('a')
+  firm fo-b, make-first-order-constant('b')
+  firm fo-c, make-first-order-constant('c')
+  flex lits-1, like list, like first-order-literal
+    make list
+
+  lits-1.push(make-first-order-literal(fo-a, fo-b, true))
+
+  flex lits-2, like list, like first-order-literal
+    make list
+
+  lits-2.push(make-first-order-literal(fo-b, fo-c, true))
+
+  flex lits-3, like list, like first-order-literal
+    make list
+
+  lits-3.push(make-first-order-literal(fo-a, fo-c, false))
+
+  flex no-parents, like list, like number
+    make list
+  flex fo-clauses, like list, like first-order-clause
+    make list
+
+  fo-clauses.push(make-first-order-clause(1, lits-1, 'input', no-parents))
+  fo-clauses.push(make-first-order-clause(2, lits-2, 'input', no-parents))
+  fo-clauses.push(make-first-order-clause(3, lits-3, 'input', no-parents))
+
+  flex precedence
+    like hash
+      like text
+      like number
+    make hash
+
+  precedence.set('a', 3)
+  precedence.set('b', 2)
+  precedence.set('c', 1)
+
+  firm al-a, make-alethe-atom('a')
+  firm al-b, make-alethe-atom('b')
+  firm al-c, make-alethe-atom('c')
+  firm eq-ab, make-alethe-equal(al-a, al-b)
+  firm eq-bc, make-alethe-equal(al-b, al-c)
+  firm eq-ac, make-alethe-equal(al-a, al-c)
+  firm neq-ac, make-alethe-not(eq-ac)
+  flex al-premises, like list, like alethe-term
+    make list
+
+  al-premises.push(eq-ab)
+  al-premises.push(eq-bc)
+  al-premises.push(neq-ac)
+
+  flex empty-clause-lits, like list, like alethe-term
+    make list
+  flex empty-step-premises, like list, like text
+    make list
+  flex empty-weights, like list, like number
+    make list
+  flex trans-premises, like list, like text
+    make list
+
+  trans-premises.push('s1')
+  trans-premises.push('s2')
+
+  flex res-premises, like list, like text
+    make list
+
+  res-premises.push('s4')
+  res-premises.push('s3')
+
+  flex al-steps, like list, like alethe-step
+    make list
+
+  al-steps.push
+    make-alethe-step('s1', 'assume', eq-ab, empty-clause-lits, empty-step-premises, empty-weights)
+  al-steps.push
+    make-alethe-step('s2', 'assume', eq-bc, empty-clause-lits, empty-step-premises, empty-weights)
+  al-steps.push
+    make-alethe-step('s3', 'assume', neq-ac, empty-clause-lits, empty-step-premises, empty-weights)
+  al-steps.push
+    make-alethe-step('s4', 'trans', eq-ac, empty-clause-lits, trans-premises, empty-weights)
+  al-steps.push
+    make-alethe-step('s5', 'resolution', make-alethe-false(), empty-clause-lits, res-premises, empty-weights)
+
+  firm sup-verdict
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.superposition-obligation
+          bind name, 'transitivity-superposition-alethe'
+          bind clauses, fo-clauses
+          bind precedence, precedence
+          bind maximum-iterations, 64
+          bind alethe-premises, al-premises
+          bind alethe-steps, al-steps
+
+  want hold, sup-verdict.passed
+  want hold, is-equal(sup-verdict.engine, 'superposition-alethe')
+
+  # Negative control: forged Alethe certificate skipping
+  # transitivity MUST fail closed!
+  flex forged-steps, like list, like alethe-step
+    make list
+
+  forged-steps.push
+    make-alethe-step('s1', 'assume', eq-ab, empty-clause-lits, empty-step-premises, empty-weights)
+  forged-steps.push
+    make-alethe-step('s2', 'refl', eq-ac, empty-clause-lits, empty-step-premises, empty-weights)
+
+  firm forged-sup
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.superposition-obligation
+          bind name, 'forged-alethe-rejected'
+          bind clauses, fo-clauses
+          bind precedence, precedence
+          bind maximum-iterations, 64
+          bind alethe-premises, al-premises
+          bind alethe-steps, forged-steps
+
+  want miss, forged-sup.passed
+
+  # 3. `slg-instance` cycle-safe tabled synthesis + diamond coherence.
+  flex slg-env, make-slg-environment()
+  flex single-input, like list, like text
+    make list
+
+  single-input.push('input')
+
+  flex no-supers, like list, like slg-super-edge
+    make list
+  flex monoid-supers, like list, like slg-super-edge
+    make list
+
+  monoid-supers.push(make-slg-super-edge('Semigroup', 'to-semigroup', 'canonical-mul'))
+
+  flex group-supers, like list, like slg-super-edge
+    make list
+
+  group-supers.push(make-slg-super-edge('Monoid', 'to-monoid', 'canonical-mul'))
+
+  flex ring-supers, like list, like slg-super-edge
+    make list
+
+  ring-supers.push(make-slg-super-edge('Monoid', 'ring-to-monoid', 'canonical-mul'))
+  ring-supers.push(make-slg-super-edge('Group', 'ring-to-group', 'canonical-mul'))
+
+  save slg-env
+    slg-register-mask(slg-env, make-slg-mask('Semigroup', single-input, no-supers))
+  save slg-env
+    slg-register-mask(slg-env, make-slg-mask('Monoid', single-input, monoid-supers))
+  save slg-env
+    slg-register-mask(slg-env, make-slg-mask('Group', single-input, group-supers))
+  save slg-env
+    slg-register-mask(slg-env, make-slg-mask('Ring', single-input, ring-supers))
+  flex int-args, like list, like slg-type
+    make list
+
+  int-args.push(make-slg-atom('Int'))
+
+  flex no-prereqs, like list, like slg-goal
+    make list
+  save slg-env
+    slg-register-instance
+      bind environment, slg-env
+      bind declaration
+        make-slg-instance
+          bind name, 'int-ring'
+          bind mask-name, 'Ring'
+          bind head-arguments, int-args
+          bind prerequisites, no-prereqs
+          bind priority, 100
+          bind is-default, false
+          bind witness-tag, 'canonical-mul'
+  firm slg-verdict
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.slg-coherence-obligation
+          bind name, 'ring-semigroup-diamond'
+          bind instance-environment, slg-env
+          bind goal, make-slg-goal('Ring', int-args)
+          bind diamond-start-mask, 'Ring'
+          bind diamond-target-mask, 'Semigroup'
+          bind diamond-type-arguments, int-args
+
+  want hold, slg-verdict.passed
+  want hold, is-equal(slg-verdict.engine, 'slg-instance-diamond')
+
+  # Negative control: incoherent diamond with conflicting
+  # witness tag MUST fail closed!
+  flex bad-slg-env, make-slg-environment()
+  flex bad-ring-supers, like list, like slg-super-edge
+    make list
+
+  bad-ring-supers.push(make-slg-super-edge('Monoid', 'ring-to-monoid', 'alt-mul'))
+  bad-ring-supers.push(make-slg-super-edge('Group', 'ring-to-group', 'canonical-mul'))
+
+  save bad-slg-env
+    slg-register-mask(bad-slg-env, make-slg-mask('Semigroup', single-input, no-supers))
+  save bad-slg-env
+    slg-register-mask(bad-slg-env, make-slg-mask('Monoid', single-input, monoid-supers))
+  save bad-slg-env
+    slg-register-mask(bad-slg-env, make-slg-mask('Group', single-input, group-supers))
+  save bad-slg-env
+    slg-register-mask(bad-slg-env, make-slg-mask('Ring', single-input, bad-ring-supers))
+  save bad-slg-env
+    slg-register-instance
+      bind environment, bad-slg-env
+      bind declaration
+        make-slg-instance
+          bind name, 'int-ring'
+          bind mask-name, 'Ring'
+          bind head-arguments, int-args
+          bind prerequisites, no-prereqs
+          bind priority, 100
+          bind is-default, false
+          bind witness-tag, 'canonical-mul'
+  save bad-slg-env
+    slg-register-instance
+      bind environment, bad-slg-env
+      bind declaration
+        make-slg-instance
+          bind name, 'int-semigroup-rogue'
+          bind mask-name, 'Semigroup'
+          bind head-arguments, int-args
+          bind prerequisites, no-prereqs
+          bind priority, 100
+          bind is-default, false
+          bind witness-tag, 'rogue-mul'
+  firm bad-slg-verdict
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.slg-coherence-obligation
+          bind name, 'incoherent-diamond-rejected'
+          bind instance-environment, bad-slg-env
+          bind goal, make-slg-goal('Ring', int-args)
+          bind diamond-start-mask, 'Ring'
+          bind diamond-target-mask, 'Semigroup'
+          bind diamond-type-arguments, int-args
+
+  want miss, bad-slg-verdict.passed
+
+  # 4. `equation-compiler` exhaustiveness + WF recursion + strict positivity.
+  flex bool-constructors, like list, like datatype-constructor-spec
+    make list
+
+  bool-constructors.push(make-datatype-constructor-spec('true', 0))
+  bool-constructors.push(make-datatype-constructor-spec('false', 0))
+
+  flex datatypes, like list, like datatype-registry-entry
+    make list
+
+  datatypes.push(make-datatype-registry-entry('Bool', bool-constructors))
+
+  flex no-sub-patterns, like list, like equation-pattern
+    make list
+  flex true-pats, like list, like equation-pattern
+    make list
+
+  true-pats.push(make-pattern-constructor('true', no-sub-patterns))
+
+  flex false-pats, like list, like equation-pattern
+    make list
+
+  false-pats.push(make-pattern-constructor('false', no-sub-patterns))
+
+  firm no-guard, like maybe, like text
+    make none
+  flex eq-clauses, like list, like equation-clause
+    make list
+
+  eq-clauses.push(make-equation-clause(0, true-pats, no-guard, 'false'))
+  eq-clauses.push(make-equation-clause(1, false-pats, no-guard, 'true'))
+
+  flex countdown-params, like list, like text
+    make list
+
+  countdown-params.push('n')
+
+  flex call-guards, like list, like measure-guard
+    make list
+
+  call-guards.push(make-guard-positive('n'))
+
+  flex call-bindings
+    like hash
+      like text
+      like measure-expression
+    make hash
+
+  call-bindings.set 'n'
+    make-measure-subtract(make-measure-parameter('n'), make-measure-constant(1))
+
+  flex call-sites, like list, like recursive-call-site
+    make list
+
+  call-sites.push(make-recursive-call-site('step', call-guards, call-bindings))
+
+  flex no-branches, like list, like recursive-branch-spec
+    make list
+  firm wf-spec
+    make-recursive-function-spec
+      bind function-name, 'countdown'
+      bind parameter-names, countdown-params
+      bind measure, make-termination-arithmetic(make-measure-parameter('n'))
+      bind call-sites, call-sites
+      bind branches, no-branches
+  flex nat-zero-fields, like list, like inductive-field-spec
+    make list
+  flex nat-succ-fields, like list, like inductive-field-spec
+    make list
+
+  nat-succ-fields.push
+    make-inductive-field-spec('pred', make-inductive-type-named('Nat'))
+
+  flex nat-ctors, like list, like inductive-constructor-spec
+    make list
+
+  nat-ctors.push(make-inductive-constructor-spec('zero', nat-zero-fields))
+  nat-ctors.push(make-inductive-constructor-spec('succ', nat-succ-fields))
+
+  flex good-inductives, like list, like inductive-type-declaration
+    make list
+
+  good-inductives.push(make-inductive-type-declaration('Nat', nat-ctors))
+
+  firm eq-verdict
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.equation-positivity-obligation
+          bind name, 'bool-nat-wf-positive'
+          bind function-name, 'negate-bool'
+          bind clauses, eq-clauses
+          bind datatypes, datatypes
+          bind recursion, make some, bind value, wf-spec
+          bind inductives, good-inductives
+
+  want hold, eq-verdict.passed
+  want hold, is-equal(eq-verdict.engine, 'equation-compiler')
+
+  # Negative control: non-strictly-positive `Bad -> Bad`
+  # inductive MUST be rejected!
+  flex bad-fields, like list, like inductive-field-spec
+    make list
+
+  bad-fields.push
+    make-inductive-field-spec
+      bind field-name, 'self-fn'
+      bind field-type
+        make-inductive-type-arrow
+          bind domain, make-inductive-type-named('Bad')
+          bind codomain, make-inductive-type-named('Bad')
+
+  flex bad-ctors, like list, like inductive-constructor-spec
+    make list
+
+  bad-ctors.push(make-inductive-constructor-spec('mk', bad-fields))
+
+  flex bad-inductives, like list, like inductive-type-declaration
+    make list
+
+  bad-inductives.push(make-inductive-type-declaration('Bad', bad-ctors))
+
+  firm no-recursion, like maybe, like recursive-function-spec
+    make none
+  firm bad-eq-verdict
+    discharge-obligation
+      bind session, session
+      bind obligation
+        make proof-obligation.equation-positivity-obligation
+          bind name, 'non-positive-bad-rejected'
+          bind function-name, 'negate-bool'
+          bind clauses, eq-clauses
+          bind datatypes, datatypes
+          bind recursion, no-recursion
+          bind inductives, bad-inductives
+
+  want miss, bad-eq-verdict.passed
+  want hold, is-equal(bad-eq-verdict.engine, 'equation-compiler-positivity')
+
+# ---- Test 4: Binary proof cache round-trip + disk hit + single-byte tamper rejection ----
+
+test 'binary proof cache writes .base/@term/code/cache/proof/<seal>.bin, hits on reload, and rejects single-byte flip'
+  firm scratch, make-temporary('directory', 'term-live-proof-cache-', '', wait true)
+  firm kernel-abi, 'term-kernel-abi-v1'
+  firm first-state, new-state()
+  firm first-session
+    ensure-live-proof-session
+      bind state, first-state
+      bind workspace-root, scratch
+      bind kernel-abi-hash, kernel-abi
+      bind pure-kernel-only, true
+  firm sort-zero
+    make-sort-node(first-session.arena, level-zero-id(first-session.arena))
+  firm nat-decl, arena-register-constant-declaration(first-session, 'Nat', sort-zero)
+  flex declarations, like list, like kernel-declaration
+    make list
+
+  declarations.push(nat-decl)
+
+  firm sum-node
+    binary-application
+      bind arena, first-session.arena
+      bind operator-name, 'add'
+      bind left-identifier, make-number-node(first-session.arena, 10)
+      bind right-identifier, make-number-node(first-session.arena, 32)
+  firm eq-node
+    binary-application
+      bind arena, first-session.arena
+      bind operator-name, 'equal'
+      bind left-identifier, sum-node
+      bind right-identifier, make-number-node(first-session.arena, 42)
+  flex obligations, like list, like proof-obligation
+    make list
+
+  obligations.push
+    make proof-obligation.vm-decide-obligation
+      bind name, 'cached-decide-42'
+      bind term-node-identifier, eq-node
+      bind mode, make decide-mode.kernel-bytecode
+      bind fuel, 10000
+
+  # 1. Cold run: cache miss, discharges obligation, writes `.base/@term/code/cache/proof/<seal>.bin`.
+  firm cold-report
+    judge-verify-module-obligations
+      bind state, first-state
+      bind workspace-root, scratch
+      bind kernel-abi-hash, kernel-abi
+      bind pure-kernel-only, true
+      bind module-name, 'cached-math-module'
+      bind declarations, declarations
+      bind import-seals, make-empty-import-seals()
+      bind expected-import-seals, make-empty-expected-seals()
+      bind obligations, obligations
+
+  want hold, cold-report.passed
+  want miss, cold-report.fast-skipped
+  want miss, cold-report.from-cache
+  want miss, cold-report.cache-tampered
+  want hold, contains(cold-report.cache-path, '.base/@term/code/cache/proof/')
+  want hold, ends-with(cold-report.cache-path, '.bin')
+
+  firm written
+    write-binary-proof-cache
+      bind session, first-session
+      bind module-name, 'cached-math-module'
+      bind declarations, declarations
+      bind import-seals, make-empty-import-seals()
+      wait true
+
+  want hold, path-exists(written.cache-path)
+  want hold, is-equal(written.signature-seal, cold-report.signature-seal)
+  want hold, is-above(written.byte-count, 108)
+
+  # 2. Warm reload into a fresh `judge-state` MUST hit the verified disk `.bin` cache!
+  firm warm-state, new-state()
+  firm warm-session
+    ensure-live-proof-session
+      bind state, warm-state
+      bind workspace-root, scratch
+      bind kernel-abi-hash, kernel-abi
+      bind pure-kernel-only, true
+  firm warm-sort-zero
+    make-sort-node(warm-session.arena, level-zero-id(warm-session.arena))
+  firm warm-nat-decl
+    arena-register-constant-declaration(warm-session, 'Nat', warm-sort-zero)
+  flex warm-declarations, like list, like kernel-declaration
+    make list
+
+  warm-declarations.push(warm-nat-decl)
+
+  firm warm-report
+    judge-verify-module-obligations
+      bind state, warm-state
+      bind workspace-root, scratch
+      bind kernel-abi-hash, kernel-abi
+      bind pure-kernel-only, true
+      bind module-name, 'cached-math-module'
+      bind declarations, warm-declarations
+      bind import-seals, make-empty-import-seals()
+      bind expected-import-seals, make-empty-expected-seals()
+      bind obligations, obligations
+
+  want hold, warm-report.passed
+  want hold, warm-report.from-cache
+  want miss, warm-report.cache-tampered
+  want hold, is-equal(warm-session.cache-hits, 1)
+
+  # 3. Single-byte flip on disk MUST trigger SHA-256 tamper rejection + fail-closed recompute!
+  firm disk-bytes, blocking-read-bytes(written.cache-path)
+  firm tampered-bytes, flip-single-byte(disk-bytes, 44)
+
+  write-bytes(written.cache-path, tampered-bytes, wait true)
+
+  firm tampered-state, new-state()
+  firm tampered-session
+    ensure-live-proof-session
+      bind state, tampered-state
+      bind workspace-root, scratch
+      bind kernel-abi-hash, kernel-abi
+      bind pure-kernel-only, true
+  firm tampered-sort-zero
+    make-sort-node(tampered-session.arena, level-zero-id(tampered-session.arena))
+  firm tampered-nat-decl
+    arena-register-constant-declaration(tampered-session, 'Nat', tampered-sort-zero)
+  flex tampered-declarations, like list, like kernel-declaration
+    make list
+
+  tampered-declarations.push(tampered-nat-decl)
+
+  firm tampered-sum
+    binary-application
+      bind arena, tampered-session.arena
+      bind operator-name, 'add'
+      bind left-identifier, make-number-node(tampered-session.arena, 10)
+      bind right-identifier, make-number-node(tampered-session.arena, 32)
+  firm tampered-eq
+    binary-application
+      bind arena, tampered-session.arena
+      bind operator-name, 'equal'
+      bind left-identifier, tampered-sum
+      bind right-identifier, make-number-node(tampered-session.arena, 42)
+  flex tampered-obligations, like list, like proof-obligation
+    make list
+
+  tampered-obligations.push
+    make proof-obligation.vm-decide-obligation
+      bind name, 'cached-decide-42'
+      bind term-node-identifier, tampered-eq
+      bind mode, make decide-mode.kernel-bytecode
+      bind fuel, 10000
+
+  firm tampered-report
+    judge-verify-module-obligations
+      bind state, tampered-state
+      bind workspace-root, scratch
+      bind kernel-abi-hash, kernel-abi
+      bind pure-kernel-only, true
+      bind module-name, 'cached-math-module'
+      bind declarations, tampered-declarations
+      bind import-seals, make-empty-import-seals()
+      bind expected-import-seals, make-empty-expected-seals()
+      bind obligations, tampered-obligations
+
+  want hold, tampered-report.cache-tampered
+  want miss, tampered-report.from-cache
+  want hold, contains(tampered-report.tamper-reason, 'tamper-detected')
+  want hold, is-equal(tampered-session.tamper-rejections, 1)
+  want hold, tampered-report.passed
+  want hold, is-equal(tampered-report.discharged-obligations, 1)
+
+  remove-all(scratch)
+
+  want miss, path-exists(scratch)
+
+# ---- Test 5: Lean 4 cross-check source emission & axiom-ledger validation ----
+
+test 'lean cross-check emits verified Lean 4 source for proof and math laws and rejects sorry or unapproved axioms'
+  # 1. Verify standard 6-deck target registry covers math, proof, grammar, data, runtime, compiler.
+  firm targets, standard-deck-law-targets('/workspace/term')
+
+  want hold, is-equal(targets.length, 6)
+
+  # 2. Export real `deck/proof` equality rules + `deck/math` algebraic `rule`/`hold` laws to Lean 4!
+  firm proof-laws-source
+    text
+      form equal
+        suit a
+        suit x, like a
+        suit y, like a
+        case refl
+          link c, like a
+          suit read c
+          suit read c
+
+      rule equality-reflexive
+        suit a
+        take value, like a
+        like
+          equal a
+          head read value
+          head read value
+
+      task equality-reflexive
+        take value
+        back make equal.refl, bind c, value
+
+      rule equality-symmetric
+        suit a
+        take left, like a
+        take right, like a
+        take evidence
+          like
+            equal a
+            head read left
+            head read right
+        like
+          equal a
+          head read right
+          head read left
+
+      task equality-symmetric
+        take left
+        take right
+        take evidence
+        sift evidence
+          case refl
+            link c
+            back make equal.refl, bind c, c
+  flex proof-sources, like list, like lean-source
+    make list
+
+  proof-sources.push
+    make lean-source
+      bind file, 'deck/proof/code/laws.term'
+      bind text, proof-laws-source
+
+  flex empty-approved, like list, like text
+    make list
+  firm proof-report, cross-check-term-sources('proof', proof-sources, empty-approved)
+
+  want hold, proof-report.passed
+  want hold, proof-report.hygiene-passed
+  want miss, proof-report.sorry-detected
+  want hold, is-equal(proof-report.exported-claim-count, 2)
+  want hold, is-equal(proof-report.refused-claim-count, 0)
+  want hold, is-equal(proof-report.unapproved-axioms.length, 0)
+  want hold, contains(proof-report.lean-source-text, 'TermExport.')
+  want hold, contains(proof-report.lean-source-text, '#print axioms')
+  want hold, is-equal(proof-report.lean-source-sha256.length, 64)
+
+  # 3. Export algebraic `deck/math` rules (`math-add-zero-right`,
+  # `math-add-commutative`, `math-norm-squared-nonnegative`) via
+  # `show hold`!
+  firm math-laws-source
+    role code
+      rule math-add-zero-right
+        show hold $∀ x ∈ ℤ, x + 0 = x$
+
+      rule math-add-commutative
+        show hold $∀ x y ∈ ℤ, x + y = y + x$
+
+      rule math-norm-squared-nonnegative
+        show hold $∀ x y ∈ ℤ, x^2 + y^2 >= 0$
+  flex math-sources, like list, like lean-source
+    make list
+
+  math-sources.push
+    make lean-source
+      bind file, 'deck/math/code/laws.term'
+      bind text, math-laws-source
+
+  firm math-report
+    cross-check-term-sources
+      bind deck-name, 'math'
+      bind sources, math-sources
+      bind approved-axioms, empty-approved
+
+  want hold, math-report.passed
+  want hold, math-report.hygiene-passed
+  want miss, math-report.sorry-detected
+  want hold, is-equal(math-report.exported-claim-count, 3)
+  want hold, is-equal(math-report.unapproved-axioms.length, 0)
+  want hold, contains(math-report.lean-source-text, 'theorem TermExport.')
+
+  # 4. Transcript axiom-ledger validation: clean transcript passes; sorryAx and rogue axiom fail closed!
+  flex claim-names, like list, like text
+    make list
+
+  claim-names.push('equality-reflexive')
+  claim-names.push('equality-symmetric')
+
+  firm clean-stdout
+    text
+      'TermExport.«equality-reflexive»' does not depend on any axioms
+      'TermExport.«equality-symmetric»' depends on axioms: [propext, Quot.sound]
+  firm clean-transcript
+    cross-check-lean-transcript
+      bind deck-name, 'proof'
+      bind lean-source-text, proof-report.lean-source-text
+      bind claim-names, claim-names
+      bind stdout-text, clean-stdout
+      bind stderr-text, ''
+      bind exit-code, 0
+      bind approved-axioms, empty-approved
+
+  want hold, clean-transcript.passed
+  want hold, clean-transcript.hygiene-passed
+  want miss, clean-transcript.sorry-detected
+  want hold, is-equal(clean-transcript.checked-claim-count, 2)
+
+  firm sorry-stdout
+    text
+      'TermExport.«equality-reflexive»' depends on axioms: [sorryAx]
+      'TermExport.«equality-symmetric»' does not depend on any axioms
+  firm sorry-transcript
+    cross-check-lean-transcript
+      bind deck-name, 'proof'
+      bind lean-source-text, proof-report.lean-source-text
+      bind claim-names, claim-names
+      bind stdout-text, sorry-stdout
+      bind stderr-text, ''
+      bind exit-code, 0
+      bind approved-axioms, empty-approved
+
+  want miss, sorry-transcript.passed
+  want hold, sorry-transcript.sorry-detected
+  want hold, is-above(sorry-transcript.refused-claim-count, 0)
+
+  firm rogue-stdout
+    text
+      'TermExport.«equality-reflexive»' depends on axioms: [rogue_unapproved_axiom]
+      'TermExport.«equality-symmetric»' does not depend on any axioms
+  firm rogue-transcript
+    cross-check-lean-transcript
+      bind deck-name, 'proof'
+      bind lean-source-text, proof-report.lean-source-text
+      bind claim-names, claim-names
+      bind stdout-text, rogue-stdout
+      bind stderr-text, ''
+      bind exit-code, 0
+      bind approved-axioms, empty-approved
+
+  want miss, rogue-transcript.passed
+  want hold, is-above(rogue-transcript.unapproved-axioms.length, 0)
