@@ -162,6 +162,7 @@ load ./names
 load ./tables
   find empty-of
   find cond-bare
+  find is-path
   find impl-fn-arg
   find impl-fn-type
   find empty-annotation
@@ -442,6 +443,10 @@ form rust-facts
       like text
       like list, like text
   link async-functions
+    like hash
+      like text
+      like boolean
+  link recursive-async-calls
     like hash
       like text
       like boolean
@@ -5679,6 +5684,16 @@ task slot-adapter
             hold
               save spelled-answer, 'std::result::Result<{answer}, TermException>'
 
+          flex held-value, '({rendered}).clone()'
+
+          fork test, ends-with(rendered, '.clone()')
+            hold
+              save held-value, rendered
+            miss
+              fork test, is-path(rendered)
+                hold
+                  save held-value, '{rendered}.clone()'
+
           fork test, is-async
             hold
               flex inner
@@ -5688,7 +5703,7 @@ task slot-adapter
                 hold
                   save inner, 'std::result::Result::Ok(__slot_inner({args}).await)'
 
-              back '\{ let __slot_value = {rendered}; std::rc::Rc::new(move |{params}| -> std::pin::Pin<std::boxed::Box<dyn std::future::Future<Output = {spelled-answer}\>\>\> \{ let __slot_inner = __slot_value.clone(); std::boxed::Box::pin(async move \{ {inner} \}) \}) \}'
+              back '\{ let __slot_value = {held-value}; std::rc::Rc::new(move |{params}| -> std::pin::Pin<std::boxed::Box<dyn std::future::Future<Output = {spelled-answer}\>\>\> \{ let __slot_inner = __slot_value.clone(); std::boxed::Box::pin(async move \{ {inner} \}) \}) \}'
 
           flex inner, '__slot_value({args}).unwrap_or_else(|e| __term_unhandled(e))'
 
@@ -5696,7 +5711,7 @@ task slot-adapter
             hold
               save inner, 'std::result::Result::Ok(__slot_value({args}))'
 
-          back '\{ let __slot_value = {rendered}; std::rc::Rc::new(move |{params}| -> {spelled-answer} \{ {inner} \}) \}'
+          back '\{ let __slot_value = {held-value}; std::rc::Rc::new(move |{params}| -> {spelled-answer} \{ {inner} \}) \}'
 
         miss back rendered
 
@@ -7469,13 +7484,29 @@ task is-some-expression
     case none
       back false
 
-# a direct self-recursive async call must be boxed in
+task base-async-name
+  mark private
+  take name, like text
+  take facts, like rust-facts
+  like text
+
+  fork test, ends-with(name, '-raising')
+    hold
+      firm base-name, substring(name, 0, subtract(name.length, 8))
+
+      fork test, facts.passes.has(base-name)
+        hold back base-name
+
+  back name
+
+# a direct or mutually recursive async call must be boxed in
 # `Box::pin(...)` before `.await` so rustc can size the future
 # (E0733)
 task pin-await
   take inner, like text
   take await-expr, like expression
   take st, like rust-state
+  take facts, like rust-facts
   like text
   mark private
 
@@ -7485,11 +7516,23 @@ task pin-await
         case call
           link callee, name call-callee
 
-          fork test
-            and
-              is-variable(call-callee)
-              is-equal(variable-name-of(call-callee), st.current-fn)
-            hold back 'std::boxed::Box::pin({inner})'
+          fork test, is-variable(call-callee)
+            hold
+              firm callee-name, variable-name-of(call-callee)
+
+              fork test
+                and
+                  not(st.current-params.has(callee-name))
+                  not(st.local-names.has(callee-name))
+                hold
+                  firm caller-base, base-async-name(st.current-fn, facts)
+                  firm callee-base, base-async-name(callee-name, facts)
+
+                  fork test
+                    or
+                      is-equal(callee-name, st.current-fn)
+                      facts.recursive-async-calls.has('{caller-base}/{callee-base}')
+                    hold back 'std::boxed::Box::pin({inner})'
 
         miss flex nothing, 0
 
@@ -7514,7 +7557,7 @@ task emit-await
         hold
           push(st.awaited-calls, await-expr)
 
-          flex inner, pin-await(emit-expr(await-expr, st, facts), await-expr, st)
+          flex inner, pin-await(emit-expr(await-expr, st, facts), await-expr, st, facts)
           back unwrap-raising('{inner}.await', st, frames-of(await-expr))
 
       sift await-expr
@@ -7533,7 +7576,7 @@ task emit-await
                   push(st.awaited-calls, await-expr)
 
                   flex inner
-                    pin-await(emit-expr(await-expr, st, facts), await-expr, st)
+                    pin-await(emit-expr(await-expr, st, facts), await-expr, st, facts)
 
                   back unwrap-raising('{inner}.await', st, frames-of(await-expr))
 
@@ -7556,7 +7599,7 @@ task emit-await
 
         miss flex nothing, 0
 
-      back '{pin-await(emit-expr(await-expr, st, facts), await-expr, st)}.await'
+      back '{pin-await(emit-expr(await-expr, st, facts), await-expr, st, facts)}.await'
 
     miss back ''
 

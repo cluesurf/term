@@ -1,38 +1,47 @@
 # Renderers for the Typst-based `math` AST
-# (@term/grammar/text/math):
-#   - `to-latex(doc)`  -> canonical LaTeX
-#   - `to-typst(doc)`  -> canonical Typst math string
-# - `to-mathml(doc)` -> valid Presentation MathML (`<math
-# xmlns="http://www.w3.org/1998/Math/MathML">...</math>`)
-#   - `to-svg(doc)`    -> standalone `<svg>` math representation
+# (`@term/grammar/text/math`), streaming directly into a
+# `@term/base/lace` `text-sink` with zero intermediate chunk
+# arrays:
+#
+# - `to-latex(doc)` -> canonical LaTeX
+# - `to-typst(doc)` -> canonical Typst math string
+# - `to-mathml(doc)` -> valid Presentation MathML
+# - `to-svg(doc)` -> standalone `<svg>` math representation
+# - `to-accessible-label(doc)` -> spoken accessible ARIA label
+# - `render-math-reactive(doc, bindings, include-svg)` -> bundled
+#   reactive snapshot
+
 load @term/base/hash
-  find hash
   find get-or
+  find hash
+
+load @term/base/lace
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
 
 load @term/base/list
-  find list
   find get
-  find join
+  find list
 
 load @term/base/maybe
   find maybe
 
 load @term/base/text
-  find rune-count
+  find rune-at
   find rune-code-at
+  find rune-count
   find trim
 
-load @term/base/text/unicode
-  find to-runes
-  find from-runes
-
 load ./form
-  find math-row
   find math-binder
-  find math-node
   find math-document
+  find math-node
+  find math-row
 
 # ---- public document renderers ----
+
 task to-latex
   take doc, like math-document
   like text
@@ -59,34 +68,100 @@ task to-mathml
   take doc, like math-document
   like text
 
+  firm sink, make-text-sink()
+
+  write-text(sink, '<math xmlns="http://www.w3.org/1998/Math/MathML">')
+
   sift doc.body
     case some
       link root
-      back '\<math xmlns="http://www.w3.org/1998/Math/MathML">{node-to-mathml(root)}\</math>'
+      write-math-mathml-into(sink, root)
     case none
-      back '\<math xmlns="http://www.w3.org/1998/Math/MathML"></math>'
+      sink
+
+  write-text(sink, '</math>')
+  back finish-text(sink)
 
 task to-svg
   take doc, like math-document
   like text
 
+  firm sink, make-text-sink()
+
   sift doc.body
     case some
       link root
       firm rendered, node-to-svg-text(root)
-      flex approx-width, add(multiply(rune-count(rendered), 10), 24)
+      flex approximate-width, add(multiply(rune-count(rendered), 10), 24)
 
-      fork test, is-below(approx-width, 60)
+      fork test, is-below(approximate-width, 60)
         hold
-          save approx-width, 60
+          save approximate-width, 60
 
-      firm escaped, escape-xml(rendered)
-      back '\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {approx-width} 36" width="{approx-width}" height="36"><text x="12" y="24" font-family="serif" font-size="18">{escaped}\</text></svg>'
+      write-text(sink, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ')
+      write-text(sink, '{approximate-width}')
+      write-text(sink, ' 36" width="')
+      write-text(sink, '{approximate-width}')
+      write-text sink
+        '" height="36"><text x="12" y="24" font-family="serif" font-size="18">'
+      write-escaped-xml-into(sink, rendered)
+      write-text(sink, '</text></svg>')
+
+      back finish-text(sink)
 
     case none
-      back '\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 36" width="60" height="36"></svg>'
+      write-text(sink, '<svg xmlns="http://www.w3.org/2000/svg"')
+      write-text(sink, ' viewBox="0 0 60 36" width="60" height="36"></svg>')
 
-# ---- LaTeX renderer ----
+      back finish-text(sink)
+
+# ---- shared sink helpers ----
+
+task write-repeated-into, mark private
+  take sink, like text-sink
+  take piece, like text
+  take times, like number
+  like text-sink
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, times)
+    hook hold
+      write-text(sink, piece)
+
+      save index, add(index, 1)
+
+  back sink
+
+task write-escaped-xml-into, mark private
+  take sink, like text-sink
+  take value, like text
+  like text-sink
+
+  flex index, 0
+
+  walk test
+    hook test, is-unequal(rune-at(value, index), '')
+    hook hold
+      firm character, rune-at(value, index)
+      firm code, rune-code-at(value, index)
+
+      sift code
+        case 38
+          write-text(sink, '&amp;')
+        case 60
+          write-text(sink, '&lt;')
+        case 62
+          write-text(sink, '&gt;')
+        case 34
+          write-text(sink, '&quot;')
+        miss write-text(sink, character)
+
+      save index, add(index, 1)
+
+  back sink
+
 task unwrap-paren-group, mark private
   take node, like math-node
   like math-node
@@ -99,461 +174,651 @@ task unwrap-paren-group, mark private
       back node
     miss back node
 
+# ---- LaTeX lookup tables and renderer ----
+
 task is-latex-accent, mark private
   take name, like text
   like boolean
 
-  fork test
-    or
-      is-equal(name, 'hat')
-      is-equal(name, 'bar')
-      is-equal(name, 'tilde')
-      is-equal(name, 'overline')
-      is-equal(name, 'underline')
-      is-equal(name, 'acute')
-      is-equal(name, 'grave')
-      is-equal(name, 'breve')
-      is-equal(name, 'check')
-      is-equal(name, 'ddot')
-    hold back true
+  sift name
+    case 'hat'
+      back true
+    case 'bar'
+      back true
+    case 'tilde'
+      back true
+    case 'overline'
+      back true
+    case 'underline'
+      back true
+    case 'acute'
+      back true
+    case 'grave'
+      back true
+    case 'breve'
+      back true
+    case 'check'
+      back true
+    case 'ddot'
+      back true
+    miss back false
 
-  back false
+task is-trig-function, mark private
+  take name, like text
+  like boolean
 
-task is-latex-func, mark private
+  sift name
+    case 'sin'
+      back true
+    case 'cos'
+      back true
+    case 'tan'
+      back true
+    case 'cot'
+      back true
+    case 'sec'
+      back true
+    case 'csc'
+      back true
+    case 'arcsin'
+      back true
+    case 'arccos'
+      back true
+    case 'arctan'
+      back true
+    case 'sinh'
+      back true
+    case 'cosh'
+      back true
+    case 'tanh'
+      back true
+    miss back false
+
+task is-algebra-function, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'det'
+      back true
+    case 'dim'
+      back true
+    case 'ker'
+      back true
+    case 'gcd'
+      back true
+    case 'deg'
+      back true
+    case 'hom'
+      back true
+    miss back false
+
+task is-latex-function, mark private
   take name, like text
   like boolean
 
   fork test
     or
-      is-equal(name, 'sin')
-      is-equal(name, 'cos')
-      is-equal(name, 'tan')
-      is-equal(name, 'cot')
-      is-equal(name, 'sec')
-      is-equal(name, 'csc')
-      is-equal(name, 'arcsin')
-      is-equal(name, 'arccos')
-      is-equal(name, 'arctan')
-    hold back true
-  fork test
-    or
-      is-equal(name, 'sinh')
-      is-equal(name, 'cosh')
-      is-equal(name, 'tanh')
-      is-equal(name, 'log')
-      is-equal(name, 'ln')
-      is-equal(name, 'exp')
-      is-equal(name, 'det')
-      is-equal(name, 'dim')
-      is-equal(name, 'ker')
-    hold back true
-  fork test
-    or
-      is-equal(name, 'max')
-      is-equal(name, 'min')
-      is-equal(name, 'sup')
-      is-equal(name, 'inf')
-      is-equal(name, 'arg')
-      is-equal(name, 'gcd')
-      is-equal(name, 'deg')
-      is-equal(name, 'hom')
+      is-trig-function(name)
+      is-algebra-function(name)
     hold back true
 
-  back false
+  sift name
+    case 'log'
+      back true
+    case 'ln'
+      back true
+    case 'exp'
+      back true
+    case 'max'
+      back true
+    case 'min'
+      back true
+    case 'sup'
+      back true
+    case 'inf'
+      back true
+    case 'arg'
+      back true
+    miss back false
 
-task latex-binary-op, mark private
-  take op, like text
+task latex-arrow-operator, mark private
+  take operator, like text
   like text
 
-  fork test, is-equal(op, 'dot')
-    hold back '\\cdot'
-  fork test, is-equal(op, 'times')
-    hold back '\\times'
-  fork test, is-equal(op, 'div')
-    hold back '\\div'
-  fork test, is-equal(op, 'compose')
-    hold back '\\circ'
-  fork test, is-equal(op, 'otimes')
-    hold back '\\otimes'
-  fork test, is-equal(op, 'oplus')
-    hold back '\\oplus'
-  fork test, is-equal(op, 'in')
-    hold back '\\in'
-  fork test, is-equal(op, 'notin')
-    hold back '\\notin'
-  fork test, is-equal(op, '=>')
-    hold back '\\Rightarrow'
-  fork test, is-equal(op, '\<==')
-    hold back '\\Leftarrow'
-  fork test, is-equal(op, '\<=>')
-    hold back '\\Leftrightarrow'
-  fork test, is-equal(op, '->')
-    hold back '\\to'
-  fork test, is-equal(op, '\<-')
-    hold back '\\leftarrow'
-  fork test, is-equal(op, '\<->')
-    hold back '\\leftrightarrow'
-  fork test, is-equal(op, '|->')
-    hold back '\\mapsto'
-  fork test, is-equal(op, '\<=')
-    hold back '\\le'
-  fork test, is-equal(op, '\>=')
-    hold back '\\ge'
-  fork test, is-equal(op, '!=')
-    hold back '\\neq'
-  fork test, is-equal(op, 'approx')
-    hold back '\\approx'
-  fork test, is-equal(op, 'equiv')
-    hold back '\\equiv'
-  fork test, is-equal(op, 'sim')
-    hold back '\\sim'
-  fork test, is-equal(op, 'prop')
-    hold back '\\propto'
-  fork test, is-equal(op, 'subset')
-    hold back '\\subset'
-  fork test, is-equal(op, 'supset')
-    hold back '\\supset'
-  fork test, is-equal(op, 'subseteq')
-    hold back '\\subseteq'
-  fork test, is-equal(op, 'supseteq')
-    hold back '\\supseteq'
-  fork test, is-equal(op, 'union')
-    hold back '\\cup'
-  fork test, is-equal(op, 'sect')
-    hold back '\\cap'
-  fork test, is-equal(op, 'setminus')
-    hold back '\\setminus'
-  fork test, is-equal(op, 'mod')
-    hold back '\\bmod'
-  fork test, is-equal(op, 'and')
-    hold back '\\land'
-  fork test, is-equal(op, 'or')
-    hold back '\\lor'
-  fork test, is-equal(op, 'plus.minus')
-    hold back '\\pm'
-  fork test, is-equal(op, 'minus.plus')
-    hold back '\\mp'
-  fork test, is-equal(op, 'perp')
-    hold back '\\perp'
-  fork test, is-equal(op, 'parallel')
-    hold back '\\parallel'
-  fork test, is-equal(op, '|')
-    hold back '\\mid'
+  sift operator
+    case '=>'
+      back '\\Rightarrow'
+    case '<=='
+      back '\\Leftarrow'
+    case '<=>'
+      back '\\Leftrightarrow'
+    case '->'
+      back '\\to'
+    case '<-'
+      back '\\leftarrow'
+    case '<->'
+      back '\\leftrightarrow'
+    case '|->'
+      back '\\mapsto'
+    miss back ''
 
-  back op
-
-task latex-unary-op, mark private
-  take op, like text
+task latex-relation-operator, mark private
+  take operator, like text
   like text
 
-  fork test, is-equal(op, 'not')
-    hold back '\\neg '
-  fork test, is-equal(op, 'plus.minus')
-    hold back '\\pm '
-  fork test, is-equal(op, 'minus.plus')
-    hold back '\\mp '
+  sift operator
+    case '<='
+      back '\\le'
+    case '>='
+      back '\\ge'
+    case '!='
+      back '\\neq'
+    case 'approx'
+      back '\\approx'
+    case 'equiv'
+      back '\\equiv'
+    case 'sim'
+      back '\\sim'
+    case 'prop'
+      back '\\propto'
+    case 'in'
+      back '\\in'
+    case 'notin'
+      back '\\notin'
+    case 'subset'
+      back '\\subset'
+    case 'supset'
+      back '\\supset'
+    case 'subseteq'
+      back '\\subseteq'
+    case 'supseteq'
+      back '\\supseteq'
+    miss back ''
 
-  back op
+task latex-logic-or-geometry-operator, mark private
+  take operator, like text
+  like text
 
-task latex-big-op, mark private
+  sift operator
+    case 'and'
+      back '\\land'
+    case 'or'
+      back '\\lor'
+    case 'plus.minus'
+      back '\\pm'
+    case 'minus.plus'
+      back '\\mp'
+    case 'perp'
+      back '\\perp'
+    case 'parallel'
+      back '\\parallel'
+    case '|'
+      back '\\mid'
+    miss back ''
+
+task latex-binary-operator, mark private
+  take operator, like text
+  like text
+
+  firm arrow, latex-arrow-operator(operator)
+
+  fork test, is-unequal(arrow, '')
+    hold back arrow
+
+  firm relation, latex-relation-operator(operator)
+
+  fork test, is-unequal(relation, '')
+    hold back relation
+
+  firm extra, latex-logic-or-geometry-operator(operator)
+
+  fork test, is-unequal(extra, '')
+    hold back extra
+
+  sift operator
+    case 'dot'
+      back '\\cdot'
+    case 'times'
+      back '\\times'
+    case 'div'
+      back '\\div'
+    case 'compose'
+      back '\\circ'
+    case 'otimes'
+      back '\\otimes'
+    case 'oplus'
+      back '\\oplus'
+    case 'union'
+      back '\\cup'
+    case 'sect'
+      back '\\cap'
+    case 'setminus'
+      back '\\setminus'
+    case 'mod'
+      back '\\bmod'
+    miss back operator
+
+task latex-unary-operator, mark private
+  take operator, like text
+  like text
+
+  sift operator
+    case 'not'
+      back '\\neg '
+    case 'plus.minus'
+      back '\\pm '
+    case 'minus.plus'
+      back '\\mp '
+    miss back operator
+
+task latex-big-operator, mark private
   take name, like text
   like text
 
-  fork test, is-equal(name, 'sum')
-    hold back '\\sum'
-  fork test, is-equal(name, 'product')
-    hold back '\\prod'
-  fork test, is-equal(name, 'integral')
-    hold back '\\int'
-  fork test, is-equal(name, 'integral.double')
-    hold back '\\iint'
-  fork test, is-equal(name, 'integral.triple')
-    hold back '\\iiint'
-  fork test, is-equal(name, 'integral.cont')
-    hold back '\\oint'
-  fork test, is-equal(name, 'lim')
-    hold back '\\lim'
+  sift name
+    case 'sum'
+      back '\\sum'
+    case 'product'
+      back '\\prod'
+    case 'integral'
+      back '\\int'
+    case 'integral.double'
+      back '\\iint'
+    case 'integral.triple'
+      back '\\iiint'
+    case 'integral.cont'
+      back '\\oint'
+    case 'lim'
+      back '\\lim'
+    miss back '\\{name}'
 
-  back '\\{name}'
+task write-latex-joined, mark private
+  take sink, like text-sink
+  take items, like list, like math-node
+  take separator, like text
+  like text-sink
 
-task repeat-text, mark private
-  take piece, like text
-  take times, like number
-  like text
+  flex first, true
 
-  flex parts, make list
-  flex k, 0
+  walk items
+    take item
 
-  walk test
-    hook test, is-below(k, times)
-    hook hold
-      push(parts, piece)
+    fork test, not(first)
+      hold
+        write-text(sink, separator)
 
-      save k, add(k, 1)
+    write-math-latex-into(sink, item)
 
-  back join(parts, '')
+    save first, false
+
+  back sink
+
+# Stream a `math-node` directly into `sink` as canonical LaTeX.
+task write-math-latex-into
+  take sink, like text-sink
+  take node, like math-node
+  like text-sink
+
+  sift node
+    case sequence
+      write-latex-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ' \\\\ '
+    case symbol
+      write-text(sink, latex)
+    case number
+      write-text(sink, value)
+    case ident
+      write-text(sink, name)
+    case superscript
+      write-math-latex-into(sink, base)
+      write-text(sink, '^\{')
+      write-math-latex-into(sink, unwrap-paren-group(sup))
+      write-text(sink, '\}')
+    case subscript
+      write-math-latex-into(sink, base)
+      write-text(sink, '_\{')
+      write-math-latex-into(sink, unwrap-paren-group(sub))
+      write-text(sink, '\}')
+
+    case attach
+      write-math-latex-into(sink, base)
+      write-text(sink, '_\{')
+      write-math-latex-into(sink, unwrap-paren-group(sub))
+      write-text(sink, '\}^\{')
+      write-math-latex-into(sink, unwrap-paren-group(sup))
+      write-text(sink, '\}')
+
+    case fraction
+      write-text(sink, '\\frac\{')
+      write-math-latex-into(sink, unwrap-paren-group(numerator))
+      write-text(sink, '\}\{')
+      write-math-latex-into(sink, unwrap-paren-group(denominator))
+      write-text(sink, '\}')
+
+    case group
+      sift open
+        case '\{'
+          sift body
+            case sequence
+              fork test, is-equal(items.length, 0)
+                hold
+                  write-text(sink, '\\\{\\\}')
+                miss
+                  write-text(sink, '\\\{ ')
+                  write-latex-joined
+                    bind sink, sink
+                    bind items, items
+                    bind separator, ', '
+                  write-text(sink, ' \\\}')
+
+            miss
+              write-text(sink, '\\\{ ')
+              write-math-latex-into(sink, body)
+              write-text(sink, ' \\\}')
+
+        case '⟨'
+          write-text(sink, '\\langle ')
+
+          sift body
+            case sequence
+              write-latex-joined
+                bind sink, sink
+                bind items, items
+                bind separator, ', '
+            miss write-math-latex-into(sink, body)
+
+          write-text(sink, ' \\rangle')
+
+        case '‖'
+          write-text(sink, '\\| ')
+          write-math-latex-into(sink, body)
+          write-text(sink, ' \\|')
+        case '⌊'
+          write-text(sink, '\\lfloor ')
+          write-math-latex-into(sink, body)
+          write-text(sink, ' \\rfloor')
+        case '⌈'
+          write-text(sink, '\\lceil ')
+          write-math-latex-into(sink, body)
+          write-text(sink, ' \\rceil')
+        case '|'
+          write-text(sink, '|')
+          write-math-latex-into(sink, body)
+          write-text(sink, '|')
+        case '['
+          write-text(sink, '[')
+          write-math-latex-into(sink, body)
+          write-text(sink, ']')
+
+        miss
+          write-text(sink, '(')
+
+          sift body
+            case sequence
+              write-latex-joined
+                bind sink, sink
+                bind items, items
+                bind separator, ', '
+            miss write-math-latex-into(sink, body)
+
+          write-text(sink, ')')
+
+    case juxtapose
+      write-latex-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ' '
+    case unary
+      write-text(sink, latex-unary-operator(operator))
+      write-math-latex-into(sink, operand)
+
+    case binary
+      write-math-latex-into(sink, left)
+      write-text(sink, ' ')
+      write-text(sink, latex-binary-operator(operator))
+      write-text(sink, ' ')
+      write-math-latex-into(sink, right)
+
+    case sqrt
+      write-text(sink, '\\sqrt\{')
+      write-math-latex-into(sink, radicand)
+      write-text(sink, '\}')
+
+    case root
+      write-text(sink, '\\sqrt[')
+      write-math-latex-into(sink, degree)
+      write-text(sink, ']\{')
+      write-math-latex-into(sink, radicand)
+      write-text(sink, '\}')
+
+    case apply
+      fork test
+        and
+          is-latex-accent(name)
+          is-equal(arguments.length, 1)
+        hold
+          write-text(sink, '\\')
+          write-text(sink, name)
+          write-text(sink, '\{')
+          write-math-latex-into(sink, get(arguments, 0))
+          write-text(sink, '\}')
+        miss
+          fork test, is-latex-function(name)
+            hold
+              write-text(sink, '\\')
+
+          write-text(sink, name)
+          write-text(sink, '(')
+          write-latex-joined
+            bind sink, sink
+            bind items, arguments
+            bind separator, ', '
+          write-text(sink, ')')
+
+    case prime
+      write-math-latex-into(sink, base)
+      write-repeated-into
+        bind sink, sink
+        bind piece, '\''
+        bind times, count
+
+      sift arguments
+        case some
+          link argument-list
+          write-text(sink, '(')
+          write-latex-joined
+            bind sink, sink
+            bind items, argument-list
+            bind separator, ', '
+          write-text(sink, ')')
+
+        case none
+          sink
+
+    case big-op
+      write-text(sink, latex-big-operator(name))
+
+      sift sub
+        case some
+          link subscript-node
+          write-text(sink, '_\{')
+          write-math-latex-into(sink, unwrap-paren-group(subscript-node))
+          write-text(sink, '\}')
+        case none
+          sink
+
+      sift sup
+        case some
+          link superscript-node
+          write-text(sink, '^\{')
+          write-math-latex-into(sink, unwrap-paren-group(superscript-node))
+          write-text(sink, '\}')
+        case none
+          sink
+
+    case vector
+      write-text(sink, '\\begin\{pmatrix\} ')
+      write-latex-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ' \\\\ '
+      write-text(sink, ' \\end\{pmatrix\}')
+
+    case matrix
+      write-text(sink, '\\begin\{pmatrix\} ')
+
+      flex first-row, true
+
+      walk rows
+        take row
+
+        fork test, not(first-row)
+          hold
+            write-text(sink, ' \\\\ ')
+
+        write-latex-joined
+          bind sink, sink
+          bind items, row.cells
+          bind separator, ' & '
+
+        save first-row, false
+
+      write-text(sink, ' \\end\{pmatrix\}')
+
+    case quantifier
+      write-text(sink, '\\')
+      write-text(sink, name)
+    case differential
+      write-text(sink, '\\, d')
+      write-math-latex-into(sink, variable)
+    case interp
+      write-text(sink, '\{')
+      write-text(sink, expression)
+      write-text(sink, '\}')
+
+    case quantified
+      write-text(sink, '\\')
+      write-text(sink, quantifier)
+      write-text(sink, ' ')
+
+      flex first-binder, true
+
+      walk binders
+        take binder
+
+        fork test, not(first-binder)
+          hold
+            write-text(sink, ', ')
+
+        write-text(sink, binder.name)
+
+        sift binder.domain
+          case some
+            link domain
+            write-text(sink, ' \\in ')
+            write-math-latex-into(sink, domain)
+          case none
+            sink
+
+        save first-binder, false
+
+      write-text(sink, ', ')
+      write-math-latex-into(sink, body)
+
+    case chain
+      write-math-latex-into(sink, get(operands, 0))
+
+      flex index, 0
+
+      walk operators
+        take operator
+        write-text(sink, ' ')
+        write-text(sink, latex-binary-operator(operator))
+        write-text(sink, ' ')
+        write-math-latex-into(sink, get(operands, add(index, 1)))
+
+        save index, add(index, 1)
+
+    case interval
+      fork test, low-open
+        hold
+          write-text(sink, '(')
+        miss
+          write-text(sink, '[')
+
+      write-math-latex-into(sink, low)
+      write-text(sink, ', ')
+      write-math-latex-into(sink, high)
+
+      fork test, high-open
+        hold
+          write-text(sink, ')')
+        miss
+          write-text(sink, ']')
+
+    case postfix-op
+      write-math-latex-into(sink, operand)
+      write-text(sink, operator)
+    case member
+      write-math-latex-into(sink, target)
+      write-text(sink, '.')
+      write-text(sink, name)
+    case index
+      write-math-latex-into(sink, target)
+      write-text(sink, '[')
+      write-math-latex-into(sink, index)
+      write-text(sink, ']')
+
+    case quantity
+      write-text(sink, amount)
+
+      fork test, is-equal(unit, '%')
+        hold
+          write-text(sink, '\\%')
+        miss
+          write-text(sink, '\\,\\mathrm\{')
+          write-text(sink, unit)
+          write-text(sink, '\}')
+
+  back sink
 
 task node-to-latex
   take node, like math-node
   like text
 
-  sift node
-    case sequence
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-latex(item))
+  firm sink, make-text-sink()
 
-      back join(parts, ' \\\\ ')
-
-    case symbol
-      back latex
-    case number
-      back value
-    case ident
-      back name
-    case superscript
-      firm s, node-to-latex(unwrap-paren-group(sup))
-      back '{node-to-latex(base)}^\{{s}\}'
-    case subscript
-      firm s, node-to-latex(unwrap-paren-group(sub))
-      back '{node-to-latex(base)}_\{{s}\}'
-    case attach
-      firm sb, node-to-latex(unwrap-paren-group(sub))
-      firm sp, node-to-latex(unwrap-paren-group(sup))
-
-      back '{node-to-latex(base)}_\{{sb}\}^\{{sp}\}'
-    case fraction
-      firm num, node-to-latex(unwrap-paren-group(numerator))
-      firm den, node-to-latex(unwrap-paren-group(denominator))
-
-      back '\\frac\{{num}\}\{{den}\}'
-
-    case group
-      fork test, is-equal(open, '\{')
-        hold
-          sift body
-            case sequence
-              fork test, is-equal(items.length, 0)
-                hold back '\\\{\\\}'
-
-              flex parts, make list
-              walk items
-                take item
-                push(parts, node-to-latex(item))
-
-              back '\\\{ {join(parts, ', ')} \\\}'
-
-            miss back '\\\{ {node-to-latex(body)} \\\}'
-
-      fork test, is-equal(open, '⟨')
-        hold
-          sift body
-            case sequence
-              flex parts, make list
-              walk items
-                take item
-                push(parts, node-to-latex(item))
-
-              back '\\langle {join(parts, ', ')} \\rangle'
-
-            miss back '\\langle {node-to-latex(body)} \\rangle'
-
-      fork test, is-equal(open, '‖')
-        hold back '\\| {node-to-latex(body)} \\|'
-      fork test, is-equal(open, '⌊')
-        hold back '\\lfloor {node-to-latex(body)} \\rfloor'
-      fork test, is-equal(open, '⌈')
-        hold back '\\lceil {node-to-latex(body)} \\rceil'
-      fork test, is-equal(open, '|')
-        hold back '|{node-to-latex(body)}|'
-      fork test, is-equal(open, '[')
-        hold back '[{node-to-latex(body)}]'
-
-      sift body
-        case sequence
-          flex parts, make list
-          walk items
-            take item
-            push(parts, node-to-latex(item))
-
-          back '({join(parts, ', ')})'
-
-        miss back '({node-to-latex(body)})'
-
-    case juxtapose
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-latex(item))
-
-      back join(parts, ' ')
-
-    case unary
-      back '{latex-unary-op(operator)}{node-to-latex(operand)}'
-    case binary
-      back '{node-to-latex(left)} {latex-binary-op(operator)} {node-to-latex(right)}'
-    case sqrt
-      back '\\sqrt\{{node-to-latex(radicand)}\}'
-    case root
-      back '\\sqrt[{node-to-latex(degree)}]\{{node-to-latex(radicand)}\}'
-
-    case apply
-      fork test, and(is-latex-accent(name), is-equal(arguments.length, 1))
-        hold
-          back '\\{name}\{{node-to-latex(get(arguments, 0))}\}'
-
-      flex args, make list
-      walk arguments
-        take arg
-        push(args, node-to-latex(arg))
-
-      fork test, is-latex-func(name)
-        hold back '\\{name}({join(args, ', ')})'
-
-      back '{name}({join(args, ', ')})'
-
-    case prime
-      flex marks, repeat-text('\'', count)
-
-      sift arguments
-        case some
-          link arg-list
-          flex args, make list
-          walk arg-list
-            take arg
-            push(args, node-to-latex(arg))
-
-          back '{node-to-latex(base)}{marks}({join(args, ', ')})'
-
-        case none
-          back '{node-to-latex(base)}{marks}'
-
-    case big-op
-      flex out, latex-big-op(name)
-
-      sift sub
-        case some
-          link sub-v
-          save out, '{out}_\{{node-to-latex(unwrap-paren-group(sub-v))}\}'
-        case none
-          firm nothing, 0
-
-      sift sup
-        case some
-          link sup-v
-          save out, '{out}^\{{node-to-latex(unwrap-paren-group(sup-v))}\}'
-        case none
-          firm nothing, 0
-
-      back out
-
-    case vector
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-latex(item))
-
-      back '\\begin\{pmatrix\} {join(parts, ' \\\\ ')} \\end\{pmatrix\}'
-
-    case matrix
-      flex row-parts, make list
-
-      walk rows
-        take row
-        flex cell-parts, make list
-        walk row.cells
-          take cell
-          push(cell-parts, node-to-latex(cell))
-
-        push(row-parts, join(cell-parts, ' & '))
-
-      back '\\begin\{pmatrix\} {join(row-parts, ' \\\\ ')} \\end\{pmatrix\}'
-
-    case quantifier
-      back '\\{name}'
-    case differential
-      back '\\, d{node-to-latex(variable)}'
-    case interp
-      back '\{{expression}\}'
-
-    case quantified
-      flex parts, make list
-
-      walk binders
-        take binder
-
-        sift binder.domain
-          case some
-            link dom
-            push(parts, '{binder.name} \\in {node-to-latex(dom)}')
-          case none
-            push(parts, binder.name)
-
-      back '\\{quantifier} {join(parts, ', ')}, {node-to-latex(body)}'
-
-    case chain
-      flex parts, make list
-
-      push(parts, node-to-latex(get(operands, 0)))
-
-      flex i, 0
-
-      walk operators
-        take op
-        push(parts, latex-binary-op(op))
-        push(parts, node-to-latex(get(operands, add(i, 1))))
-
-        save i, add(i, 1)
-
-      back join(parts, ' ')
-
-    case interval
-      flex open-delim, '['
-
-      fork test, low-open
-        hold
-          save open-delim, '('
-
-      flex close-delim, ']'
-
-      fork test, high-open
-        hold
-          save close-delim, ')'
-
-      back '{open-delim}{node-to-latex(low)}, {node-to-latex(high)}{close-delim}'
-
-    case postfix-op
-      back '{node-to-latex(operand)}{operator}'
-    case member
-      back '{node-to-latex(target)}.{name}'
-    case index
-      back '{node-to-latex(target)}[{node-to-latex(index)}]'
-    case quantity
-      fork test, is-equal(unit, '%')
-        hold back '{amount}\\%'
-
-      back '{amount}\\,\\mathrm\{{unit}\}'
+  write-math-latex-into(sink, node)
+  back finish-text(sink)
 
 # ---- Typst renderer ----
-task typst-script-arg, mark private
+
+task write-typst-script-argument, mark private
+  take sink, like text-sink
   take node, like math-node
-  like text
+  like text-sink
 
   sift node
     case group
-      back node-to-typst(node)
+      write-math-typst-into(sink, node)
     case number
-      back value
+      write-text(sink, value)
     case ident
-      back name
+      write-text(sink, name)
     case symbol
-      back typst
+      write-text(sink, typst)
     case interp
-      back '\{{expression}\}'
-    miss back '({node-to-typst(node)})'
+      write-text(sink, '\{')
+      write-text(sink, expression)
+      write-text(sink, '\}')
+    miss write-text(sink, '('), write-math-typst-into(sink, node), write-text(sink, ')')
 
-task typst-binary-op, mark private
+  back sink
+
+task typst-binary-operator, mark private
   take operator, like text
   like text
 
@@ -562,792 +827,1167 @@ task typst-binary-op, mark private
 
   back operator
 
-task node-to-typst
+task write-typst-joined, mark private
+  take sink, like text-sink
+  take items, like list, like math-node
+  take separator, like text
+  like text-sink
+
+  flex first, true
+
+  walk items
+    take item
+
+    fork test, not(first)
+      hold
+        write-text(sink, separator)
+
+    write-math-typst-into(sink, item)
+
+    save first, false
+
+  back sink
+
+# Stream a `math-node` directly into `sink` as canonical Typst.
+task write-math-typst-into
+  take sink, like text-sink
   take node, like math-node
-  like text
+  like text-sink
 
   sift node
     case sequence
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-typst(item))
-
-      back join(parts, ' \\ ')
-
+      write-typst-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ' \\ '
     case symbol
-      back typst
+      write-text(sink, typst)
     case number
-      back value
+      write-text(sink, value)
     case ident
-      back name
+      write-text(sink, name)
     case superscript
-      back '{node-to-typst(base)}^{typst-script-arg(sup)}'
+      write-math-typst-into(sink, base)
+      write-text(sink, '^')
+      write-typst-script-argument(sink, sup)
     case subscript
-      back '{node-to-typst(base)}_{typst-script-arg(sub)}'
+      write-math-typst-into(sink, base)
+      write-text(sink, '_')
+      write-typst-script-argument(sink, sub)
+
     case attach
-      back '{node-to-typst(base)}_{typst-script-arg(sub)}^{typst-script-arg(sup)}'
+      write-math-typst-into(sink, base)
+      write-text(sink, '_')
+      write-typst-script-argument(sink, sub)
+      write-text(sink, '^')
+      write-typst-script-argument(sink, sup)
+
     case fraction
-      back '{node-to-typst(numerator)} / {node-to-typst(denominator)}'
+      write-math-typst-into(sink, numerator)
+      write-text(sink, ' / ')
+      write-math-typst-into(sink, denominator)
 
     case group
-      fork test, is-equal(open, '\{')
-        hold
+      sift open
+        case '\{'
+          write-text(sink, '\{')
+
           sift body
             case sequence
-              flex parts, make list
-              walk items
-                take item
-                push(parts, node-to-typst(item))
+              write-typst-joined
+                bind sink, sink
+                bind items, items
+                bind separator, ', '
+            miss write-math-typst-into(sink, body)
 
-              back '\{{join(parts, ', ')}\}'
+          write-text(sink, '\}')
 
-            miss back '\{{node-to-typst(body)}\}'
+        case '⟨'
+          write-text(sink, '⟨')
 
-      fork test, is-equal(open, '⟨')
-        hold
           sift body
             case sequence
-              flex parts, make list
-              walk items
-                take item
-                push(parts, node-to-typst(item))
+              write-typst-joined
+                bind sink, sink
+                bind items, items
+                bind separator, ', '
+            miss write-math-typst-into(sink, body)
 
-              back '⟨{join(parts, ', ')}⟩'
+          write-text(sink, '⟩')
 
-            miss back '⟨{node-to-typst(body)}⟩'
+        case '‖'
+          write-text(sink, '‖')
+          write-math-typst-into(sink, body)
+          write-text(sink, '‖')
+        case '⌊'
+          write-text(sink, '⌊')
+          write-math-typst-into(sink, body)
+          write-text(sink, '⌋')
+        case '⌈'
+          write-text(sink, '⌈')
+          write-math-typst-into(sink, body)
+          write-text(sink, '⌉')
+        case '|'
+          write-text(sink, '|')
+          write-math-typst-into(sink, body)
+          write-text(sink, '|')
+        case '['
+          write-text(sink, '[')
+          write-math-typst-into(sink, body)
+          write-text(sink, ']')
 
-      fork test, is-equal(open, '‖')
-        hold back '‖{node-to-typst(body)}‖'
-      fork test, is-equal(open, '⌊')
-        hold back '⌊{node-to-typst(body)}⌋'
-      fork test, is-equal(open, '⌈')
-        hold back '⌈{node-to-typst(body)}⌉'
-      fork test, is-equal(open, '|')
-        hold back '|{node-to-typst(body)}|'
-      fork test, is-equal(open, '[')
-        hold back '[{node-to-typst(body)}]'
+        miss
+          write-text(sink, '(')
 
-      sift body
-        case sequence
-          flex parts, make list
-          walk items
-            take item
-            push(parts, node-to-typst(item))
+          sift body
+            case sequence
+              write-typst-joined
+                bind sink, sink
+                bind items, items
+                bind separator, ', '
+            miss write-math-typst-into(sink, body)
 
-          back '({join(parts, ', ')})'
-
-        miss back '({node-to-typst(body)})'
+          write-text(sink, ')')
 
     case juxtapose
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-typst(item))
-
-      back join(parts, ' ')
+      write-typst-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ' '
 
     case unary
       fork test, is-equal(operator, 'not')
-        hold back '¬{node-to-typst(operand)}'
+        hold
+          write-text(sink, '¬')
+        miss
+          write-text(sink, operator)
 
-      back '{operator}{node-to-typst(operand)}'
+      write-math-typst-into(sink, operand)
+
     case binary
-      back '{node-to-typst(left)} {typst-binary-op(operator)} {node-to-typst(right)}'
+      write-math-typst-into(sink, left)
+      write-text(sink, ' ')
+      write-text(sink, typst-binary-operator(operator))
+      write-text(sink, ' ')
+      write-math-typst-into(sink, right)
+
     case sqrt
-      back 'sqrt({node-to-typst(radicand)})'
+      write-text(sink, 'sqrt(')
+      write-math-typst-into(sink, radicand)
+      write-text(sink, ')')
+
     case root
-      back 'root({node-to-typst(degree)}, {node-to-typst(radicand)})'
+      write-text(sink, 'root(')
+      write-math-typst-into(sink, degree)
+      write-text(sink, ', ')
+      write-math-typst-into(sink, radicand)
+      write-text(sink, ')')
 
     case apply
-      flex args, make list
-      walk arguments
-        take arg
-        push(args, node-to-typst(arg))
-
-      back '{name}({join(args, ', ')})'
+      write-text(sink, name)
+      write-text(sink, '(')
+      write-typst-joined
+        bind sink, sink
+        bind items, arguments
+        bind separator, ', '
+      write-text(sink, ')')
 
     case prime
-      flex marks, repeat-text('\'', count)
+      write-math-typst-into(sink, base)
+      write-repeated-into
+        bind sink, sink
+        bind piece, '\''
+        bind times, count
 
       sift arguments
         case some
-          link arg-list
-          flex args, make list
-          walk arg-list
-            take arg
-            push(args, node-to-typst(arg))
-
-          back '{node-to-typst(base)}{marks}({join(args, ', ')})'
+          link argument-list
+          write-text(sink, '(')
+          write-typst-joined
+            bind sink, sink
+            bind items, argument-list
+            bind separator, ', '
+          write-text(sink, ')')
 
         case none
-          back '{node-to-typst(base)}{marks}'
+          sink
 
     case big-op
-      flex out, name
+      write-text(sink, name)
 
       sift sub
         case some
-          link sub-v
-          save out, '{out}_{typst-script-arg(sub-v)}'
+          link subscript-node
+          write-text(sink, '_')
+          write-typst-script-argument(sink, subscript-node)
         case none
-          firm nothing, 0
+          sink
 
       sift sup
         case some
-          link sup-v
-          save out, '{out}^{typst-script-arg(sup-v)}'
+          link superscript-node
+          write-text(sink, '^')
+          write-typst-script-argument(sink, superscript-node)
         case none
-          firm nothing, 0
-
-      back out
+          sink
 
     case vector
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-typst(item))
-
-      back 'vec({join(parts, ', ')})'
+      write-text(sink, 'vec(')
+      write-typst-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ', '
+      write-text(sink, ')')
 
     case matrix
-      flex row-parts, make list
+      write-text(sink, 'mat(')
+
+      flex first-row, true
 
       walk rows
         take row
-        flex cell-parts, make list
-        walk row.cells
-          take cell
-          push(cell-parts, node-to-typst(cell))
 
-        push(row-parts, join(cell-parts, ', '))
+        fork test, not(first-row)
+          hold
+            write-text(sink, '; ')
 
-      back 'mat({join(row-parts, '; ')})'
+        write-typst-joined
+          bind sink, sink
+          bind items, row.cells
+          bind separator, ', '
+
+        save first-row, false
+
+      write-text(sink, ')')
 
     case quantifier
-      back name
+      write-text(sink, name)
     case differential
-      back 'dif {node-to-typst(variable)}'
+      write-text(sink, 'dif ')
+      write-math-typst-into(sink, variable)
     case interp
-      back '\{{expression}\}'
+      write-text(sink, '\{')
+      write-text(sink, expression)
+      write-text(sink, '\}')
 
     case quantified
-      flex parts, make list
+      write-text(sink, quantifier)
+      write-text(sink, ' ')
+
+      flex first-binder, true
 
       walk binders
         take binder
 
+        fork test, not(first-binder)
+          hold
+            write-text(sink, ', ')
+
+        write-text(sink, binder.name)
+
         sift binder.domain
           case some
             link domain
-            push(parts, '{binder.name} in {node-to-typst(domain)}')
+            write-text(sink, ' in ')
+            write-math-typst-into(sink, domain)
           case none
-            push(parts, binder.name)
+            sink
 
-      back '{quantifier} {join(parts, ', ')}, {node-to-typst(body)}'
+        save first-binder, false
+
+      write-text(sink, ', ')
+      write-math-typst-into(sink, body)
 
     case chain
-      flex parts, make list
-
-      push(parts, node-to-typst(get(operands, 0)))
+      write-math-typst-into(sink, get(operands, 0))
 
       flex index, 0
 
       walk operators
         take operator
-        push(parts, typst-binary-op(operator))
-        push(parts, node-to-typst(get(operands, add(index, 1))))
+        write-text(sink, ' ')
+        write-text(sink, typst-binary-operator(operator))
+        write-text(sink, ' ')
+        write-math-typst-into(sink, get(operands, add(index, 1)))
 
         save index, add(index, 1)
 
-      back join(parts, ' ')
-
     case interval
-      flex open-mark, '['
-
       fork test, low-open
         hold
-          save open-mark, '('
+          write-text(sink, '(')
+        miss
+          write-text(sink, '[')
 
-      flex close-mark, ']'
+      write-math-typst-into(sink, low)
+      write-text(sink, ', ')
+      write-math-typst-into(sink, high)
 
       fork test, high-open
         hold
-          save close-mark, ')'
-
-      back '{open-mark}{node-to-typst(low)}, {node-to-typst(high)}{close-mark}'
+          write-text(sink, ')')
+        miss
+          write-text(sink, ']')
 
     case postfix-op
-      back '{node-to-typst(operand)}{operator}'
+      write-math-typst-into(sink, operand)
+      write-text(sink, operator)
     case member
-      back '{node-to-typst(target)}.{name}'
+      write-math-typst-into(sink, target)
+      write-text(sink, '.')
+      write-text(sink, name)
     case index
-      back '{node-to-typst(target)}[{node-to-typst(index)}]'
+      write-math-typst-into(sink, target)
+      write-text(sink, '[')
+      write-math-typst-into(sink, index)
+      write-text(sink, ']')
     case quantity
-      back '{amount}{unit}'
+      write-text(sink, amount)
+      write-text(sink, unit)
+
+  back sink
+
+task node-to-typst
+  take node, like math-node
+  like text
+
+  firm sink, make-text-sink()
+
+  write-math-typst-into(sink, node)
+  back finish-text(sink)
 
 # ---- MathML renderer ----
-task escape-xml, mark private
-  take value, like text
+
+task unicode-arrow-operator, mark private
+  take operator, like text
   like text
 
-  flex out, make list
+  sift operator
+    case '=>'
+      back '⇒'
+    case '<=='
+      back '⇐'
+    case '<=>'
+      back '⇔'
+    case '->'
+      back '→'
+    case '<-'
+      back '←'
+    case '<->'
+      back '↔'
+    case '|->'
+      back '↦'
+    miss back ''
 
-  walk to-runes(value)
-    take r
+task unicode-relation-operator, mark private
+  take operator, like text
+  like text
 
-    fork test, is-equal(r, 38)
-      hold
-        push(out, '&amp;')
-      miss
-        fork test, is-equal(r, 60)
-          hold
-            push(out, '&lt;')
-          miss
-            fork test, is-equal(r, 62)
-              hold
-                push(out, '&gt;')
-              miss
-                fork test, is-equal(r, 34)
-                  hold
-                    push(out, '&quot;')
-                  miss
-                    flex one, make list
+  sift operator
+    case '<='
+      back '≤'
+    case '>='
+      back '≥'
+    case '!='
+      back '≠'
+    case 'approx'
+      back '≈'
+    case 'equiv'
+      back '≡'
+    case 'sim'
+      back '∼'
+    case 'prop'
+      back '∝'
+    case 'in'
+      back '∈'
+    case 'notin'
+      back '∉'
+    case 'subset'
+      back '⊂'
+    case 'supset'
+      back '⊃'
+    case 'subseteq'
+      back '⊆'
+    case 'supseteq'
+      back '⊇'
+    miss back ''
 
-                    push(one, r)
-                    push(out, from-runes(one))
+task unicode-logic-or-geometry-operator, mark private
+  take operator, like text
+  like text
 
-  back join(out, '')
+  sift operator
+    case 'and'
+      back '∧'
+    case 'or'
+      back '∨'
+    case 'not'
+      back '¬'
+    case 'plus.minus'
+      back '±'
+    case 'minus.plus'
+      back '∓'
+    case 'perp'
+      back '⊥'
+    case 'parallel'
+      back '∥'
+    miss back ''
 
 task unicode-operator, mark private
-  take op, like text
+  take operator, like text
   like text
 
-  fork test, is-equal(op, 'dot')
-    hold back '·'
-  fork test, is-equal(op, 'times')
-    hold back '×'
-  fork test, is-equal(op, 'div')
-    hold back '÷'
-  fork test, is-equal(op, 'compose')
-    hold back '∘'
-  fork test, is-equal(op, 'otimes')
-    hold back '⊗'
-  fork test, is-equal(op, 'oplus')
-    hold back '⊕'
-  fork test, is-equal(op, 'in')
-    hold back '∈'
-  fork test, is-equal(op, 'notin')
-    hold back '∉'
-  fork test, is-equal(op, '=>')
-    hold back '⇒'
-  fork test, is-equal(op, '\<==')
-    hold back '⇐'
-  fork test, is-equal(op, '\<=>')
-    hold back '⇔'
-  fork test, is-equal(op, '->')
-    hold back '→'
-  fork test, is-equal(op, '\<-')
-    hold back '←'
-  fork test, is-equal(op, '\<->')
-    hold back '↔'
-  fork test, is-equal(op, '|->')
-    hold back '↦'
-  fork test, is-equal(op, '\<=')
-    hold back '≤'
-  fork test, is-equal(op, '\>=')
-    hold back '≥'
-  fork test, is-equal(op, '!=')
-    hold back '≠'
-  fork test, is-equal(op, 'approx')
-    hold back '≈'
-  fork test, is-equal(op, 'equiv')
-    hold back '≡'
-  fork test, is-equal(op, 'sim')
-    hold back '∼'
-  fork test, is-equal(op, 'prop')
-    hold back '∝'
-  fork test, is-equal(op, 'subset')
-    hold back '⊂'
-  fork test, is-equal(op, 'supset')
-    hold back '⊃'
-  fork test, is-equal(op, 'subseteq')
-    hold back '⊆'
-  fork test, is-equal(op, 'supseteq')
-    hold back '⊇'
-  fork test, is-equal(op, 'union')
-    hold back '∪'
-  fork test, is-equal(op, 'sect')
-    hold back '∩'
-  fork test, is-equal(op, 'setminus')
-    hold back '∖'
-  fork test, is-equal(op, 'mod')
-    hold back 'mod'
-  fork test, is-equal(op, 'and')
-    hold back '∧'
-  fork test, is-equal(op, 'or')
-    hold back '∨'
-  fork test, is-equal(op, 'not')
-    hold back '¬'
-  fork test, is-equal(op, 'plus.minus')
-    hold back '±'
-  fork test, is-equal(op, 'minus.plus')
-    hold back '∓'
-  fork test, is-equal(op, 'perp')
-    hold back '⊥'
-  fork test, is-equal(op, 'parallel')
-    hold back '∥'
+  firm arrow, unicode-arrow-operator(operator)
 
-  back op
+  fork test, is-unequal(arrow, '')
+    hold back arrow
 
-task mathml-op, mark private
-  take op, like text
-  like text
+  firm relation, unicode-relation-operator(operator)
 
-  back escape-xml(unicode-operator(op))
+  fork test, is-unequal(relation, '')
+    hold back relation
 
-task mathml-big-op-glyph, mark private
+  firm extra, unicode-logic-or-geometry-operator(operator)
+
+  fork test, is-unequal(extra, '')
+    hold back extra
+
+  sift operator
+    case 'dot'
+      back '·'
+    case 'times'
+      back '×'
+    case 'div'
+      back '÷'
+    case 'compose'
+      back '∘'
+    case 'otimes'
+      back '⊗'
+    case 'oplus'
+      back '⊕'
+    case 'union'
+      back '∪'
+    case 'sect'
+      back '∩'
+    case 'setminus'
+      back '∖'
+    case 'mod'
+      back 'mod'
+    miss back operator
+
+task write-mathml-big-operator-into, mark private
+  take sink, like text-sink
   take name, like text
-  like text
+  like text-sink
 
-  fork test, is-equal(name, 'sum')
-    hold back '∑'
-  fork test, is-equal(name, 'product')
-    hold back '∏'
-  fork test, is-equal(name, 'integral')
-    hold back '∫'
-  fork test, is-equal(name, 'integral.double')
-    hold back '∬'
-  fork test, is-equal(name, 'integral.triple')
-    hold back '∭'
-  fork test, is-equal(name, 'integral.cont')
-    hold back '∮'
+  sift name
+    case 'sum'
+      write-text(sink, '∑')
+    case 'product'
+      write-text(sink, '∏')
+    case 'integral'
+      write-text(sink, '∫')
+    case 'integral.double'
+      write-text(sink, '∬')
+    case 'integral.triple'
+      write-text(sink, '∭')
+    case 'integral.cont'
+      write-text(sink, '∮')
+    miss write-escaped-xml-into(sink, name)
 
-  back escape-xml(name)
+  back sink
 
-task mathml-accent-glyph, mark private
+task write-mathml-accent-into, mark private
+  take sink, like text-sink
   take name, like text
-  like text
+  like text-sink
 
-  fork test, is-equal(name, 'hat')
-    hold back '^'
-  fork test, is-equal(name, 'bar')
-    hold back '¯'
-  fork test, is-equal(name, 'overline')
-    hold back '¯'
-  fork test, is-equal(name, 'tilde')
-    hold back '~'
-  fork test, is-equal(name, 'acute')
-    hold back '´'
-  fork test, is-equal(name, 'grave')
-    hold back '`'
+  sift name
+    case 'hat'
+      write-text(sink, '^')
+    case 'bar'
+      write-text(sink, '¯')
+    case 'overline'
+      write-text(sink, '¯')
+    case 'tilde'
+      write-text(sink, '~')
+    case 'acute'
+      write-text(sink, '´')
+    case 'grave'
+      write-text(sink, '`')
+    miss write-escaped-xml-into(sink, name)
 
-  back escape-xml(name)
+  back sink
+
+task write-mathml-joined, mark private
+  take sink, like text-sink
+  take items, like list, like math-node
+  take separator, like text
+  like text-sink
+
+  flex first, true
+
+  walk items
+    take item
+
+    fork test, not(first)
+      hold
+        write-text(sink, separator)
+
+    write-math-mathml-into(sink, item)
+
+    save first, false
+
+  back sink
+
+# Stream a `math-node` directly into `sink` as Presentation
+# MathML.
+task write-math-mathml-into
+  take sink, like text-sink
+  take node, like math-node
+  like text-sink
+
+  sift node
+    case sequence
+      write-text(sink, '<mtable><mtr>')
+
+      flex first-item, true
+
+      walk items
+        take item
+
+        fork test, not(first-item)
+          hold
+            write-text(sink, '</mtr><mtr>')
+
+        write-text(sink, '<mtd>')
+        write-math-mathml-into(sink, item)
+        write-text(sink, '</mtd>')
+
+        save first-item, false
+
+      write-text(sink, '</mtr></mtable>')
+
+    case symbol
+      write-text(sink, '<mi>')
+      write-escaped-xml-into(sink, unicode)
+      write-text(sink, '</mi>')
+    case number
+      write-text(sink, '<mn>')
+      write-escaped-xml-into(sink, value)
+      write-text(sink, '</mn>')
+    case ident
+      write-text(sink, '<mi>')
+      write-escaped-xml-into(sink, name)
+      write-text(sink, '</mi>')
+    case superscript
+      write-text(sink, '<msup>')
+      write-math-mathml-into(sink, base)
+      write-math-mathml-into(sink, unwrap-paren-group(sup))
+      write-text(sink, '</msup>')
+    case subscript
+      write-text(sink, '<msub>')
+      write-math-mathml-into(sink, base)
+      write-math-mathml-into(sink, unwrap-paren-group(sub))
+      write-text(sink, '</msub>')
+
+    case attach
+      write-text(sink, '<msubsup>')
+      write-math-mathml-into(sink, base)
+      write-math-mathml-into(sink, unwrap-paren-group(sub))
+      write-math-mathml-into(sink, unwrap-paren-group(sup))
+      write-text(sink, '</msubsup>')
+
+    case fraction
+      write-text(sink, '<mfrac>')
+      write-math-mathml-into(sink, unwrap-paren-group(numerator))
+      write-math-mathml-into(sink, unwrap-paren-group(denominator))
+      write-text(sink, '</mfrac>')
+
+    case group
+      write-text(sink, '<mrow><mo>')
+      write-escaped-xml-into(sink, open)
+      write-text(sink, '</mo>')
+
+      sift body
+        case sequence
+          write-mathml-joined
+            bind sink, sink
+            bind items, items
+            bind separator, '<mo>,</mo>'
+        miss write-math-mathml-into(sink, body)
+
+      write-text(sink, '<mo>')
+      write-escaped-xml-into(sink, close)
+      write-text(sink, '</mo></mrow>')
+
+    case juxtapose
+      write-text(sink, '<mrow>')
+      write-mathml-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ''
+      write-text(sink, '</mrow>')
+
+    case unary
+      write-text(sink, '<mrow><mo>')
+      write-escaped-xml-into(sink, unicode-operator(operator))
+      write-text(sink, '</mo>')
+      write-math-mathml-into(sink, operand)
+      write-text(sink, '</mrow>')
+
+    case binary
+      write-text(sink, '<mrow>')
+      write-math-mathml-into(sink, left)
+      write-text(sink, '<mo>')
+      write-escaped-xml-into(sink, unicode-operator(operator))
+      write-text(sink, '</mo>')
+      write-math-mathml-into(sink, right)
+      write-text(sink, '</mrow>')
+
+    case sqrt
+      write-text(sink, '<msqrt>')
+      write-math-mathml-into(sink, radicand)
+      write-text(sink, '</msqrt>')
+    case root
+      write-text(sink, '<mroot>')
+      write-math-mathml-into(sink, radicand)
+      write-math-mathml-into(sink, degree)
+      write-text(sink, '</mroot>')
+
+    case apply
+      fork test
+        and
+          is-latex-accent(name)
+          is-equal(arguments.length, 1)
+        hold
+          write-text(sink, '<mover accent="true">')
+          write-math-mathml-into(sink, get(arguments, 0))
+          write-text(sink, '<mo>')
+          write-mathml-accent-into(sink, name)
+          write-text(sink, '</mo></mover>')
+        miss
+          write-text(sink, '<mrow><mi>')
+          write-escaped-xml-into(sink, name)
+          write-text(sink, '</mi><mo>(</mo>')
+          write-mathml-joined
+            bind sink, sink
+            bind items, arguments
+            bind separator, '<mo>,</mo>'
+          write-text(sink, '<mo>)</mo></mrow>')
+
+    case prime
+      sift arguments
+        case some
+          link argument-list
+          write-text(sink, '<mrow><msup>')
+          write-math-mathml-into(sink, base)
+          write-text(sink, '<mo>')
+          write-repeated-into
+            bind sink, sink
+            bind piece, '′'
+            bind times, count
+          write-text(sink, '</mo></msup><mo>(</mo>')
+          write-mathml-joined
+            bind sink, sink
+            bind items, argument-list
+            bind separator, '<mo>,</mo>'
+          write-text(sink, '<mo>)</mo></mrow>')
+
+        case none
+          write-text(sink, '<msup>')
+          write-math-mathml-into(sink, base)
+          write-text(sink, '<mo>')
+          write-repeated-into
+            bind sink, sink
+            bind piece, '′'
+            bind times, count
+          write-text(sink, '</mo></msup>')
+
+    case big-op
+      sift sub
+        case some
+          link subscript-node
+
+          sift sup
+            case some
+              link superscript-node
+              write-text(sink, '<msubsup><mo>')
+              write-mathml-big-operator-into(sink, name)
+              write-text(sink, '</mo>')
+              write-math-mathml-into(sink, unwrap-paren-group(subscript-node))
+              write-math-mathml-into(sink, unwrap-paren-group(superscript-node))
+              write-text(sink, '</msubsup>')
+
+            case none
+              write-text(sink, '<msub><mo>')
+              write-mathml-big-operator-into(sink, name)
+              write-text(sink, '</mo>')
+              write-math-mathml-into(sink, unwrap-paren-group(subscript-node))
+              write-text(sink, '</msub>')
+
+        case none
+          sift sup
+            case some
+              link superscript-node
+              write-text(sink, '<msup><mo>')
+              write-mathml-big-operator-into(sink, name)
+              write-text(sink, '</mo>')
+              write-math-mathml-into(sink, unwrap-paren-group(superscript-node))
+              write-text(sink, '</msup>')
+
+            case none
+              write-text(sink, '<mo>')
+              write-mathml-big-operator-into(sink, name)
+              write-text(sink, '</mo>')
+
+    case vector
+      write-text(sink, '<mrow><mo>(</mo><mtable>')
+
+      walk items
+        take item
+        write-text(sink, '<mtr><mtd>')
+        write-math-mathml-into(sink, item)
+        write-text(sink, '</mtd></mtr>')
+
+      write-text(sink, '</mtable><mo>)</mo></mrow>')
+
+    case matrix
+      write-text(sink, '<mrow><mo>(</mo><mtable>')
+
+      walk rows
+        take row
+        write-text(sink, '<mtr>')
+
+        walk row.cells
+          take cell
+          write-text(sink, '<mtd>')
+          write-math-mathml-into(sink, cell)
+          write-text(sink, '</mtd>')
+
+        write-text(sink, '</mtr>')
+
+      write-text(sink, '</mtable><mo>)</mo></mrow>')
+
+    case quantifier
+      write-text(sink, '<mo>')
+
+      fork test, is-equal(name, 'exists')
+        hold
+          write-text(sink, '∃')
+        miss
+          write-text(sink, '∀')
+
+      write-text(sink, '</mo>')
+
+    case differential
+      write-text(sink, '<mrow><mspace width="0.167em"/><mi>d</mi>')
+      write-math-mathml-into(sink, variable)
+      write-text(sink, '</mrow>')
+    case interp
+      write-text(sink, '<mtext>\{')
+      write-escaped-xml-into(sink, expression)
+      write-text(sink, '\}</mtext>')
+
+    case quantified
+      write-text(sink, '<mrow><mo>')
+
+      fork test, is-equal(quantifier, 'exists')
+        hold
+          write-text(sink, '∃')
+        miss
+          write-text(sink, '∀')
+
+      write-text(sink, '</mo>')
+
+      flex first-binder, true
+
+      walk binders
+        take binder
+
+        fork test, not(first-binder)
+          hold
+            write-text(sink, '<mo>,</mo>')
+
+        sift binder.domain
+          case some
+            link domain
+            write-text(sink, '<mrow><mi>')
+            write-escaped-xml-into(sink, binder.name)
+            write-text(sink, '</mi><mo>∈</mo>')
+            write-math-mathml-into(sink, domain)
+            write-text(sink, '</mrow>')
+
+          case none
+            write-text(sink, '<mi>')
+            write-escaped-xml-into(sink, binder.name)
+            write-text(sink, '</mi>')
+
+        save first-binder, false
+
+      write-text(sink, '<mo>,</mo>')
+      write-math-mathml-into(sink, body)
+      write-text(sink, '</mrow>')
+
+    case chain
+      write-text(sink, '<mrow>')
+      write-math-mathml-into(sink, get(operands, 0))
+
+      flex index, 0
+
+      walk operators
+        take operator
+        write-text(sink, '<mo>')
+        write-escaped-xml-into(sink, unicode-operator(operator))
+        write-text(sink, '</mo>')
+        write-math-mathml-into(sink, get(operands, add(index, 1)))
+
+        save index, add(index, 1)
+
+      write-text(sink, '</mrow>')
+
+    case interval
+      write-text(sink, '<mrow><mo>')
+
+      fork test, low-open
+        hold
+          write-text(sink, '(')
+        miss
+          write-text(sink, '[')
+
+      write-text(sink, '</mo>')
+      write-math-mathml-into(sink, low)
+      write-text(sink, '<mo>,</mo>')
+      write-math-mathml-into(sink, high)
+      write-text(sink, '<mo>')
+
+      fork test, high-open
+        hold
+          write-text(sink, ')')
+        miss
+          write-text(sink, ']')
+
+      write-text(sink, '</mo></mrow>')
+
+    case postfix-op
+      write-text(sink, '<mrow>')
+      write-math-mathml-into(sink, operand)
+      write-text(sink, '<mo>')
+      write-escaped-xml-into(sink, operator)
+      write-text(sink, '</mo></mrow>')
+
+    case member
+      write-text(sink, '<mrow>')
+      write-math-mathml-into(sink, target)
+      write-text(sink, '<mo>.</mo><mi>')
+      write-escaped-xml-into(sink, name)
+      write-text(sink, '</mi></mrow>')
+
+    case index
+      write-text(sink, '<mrow>')
+      write-math-mathml-into(sink, target)
+      write-text(sink, '<mo>[</mo>')
+      write-math-mathml-into(sink, index)
+      write-text(sink, '<mo>]</mo></mrow>')
+
+    case quantity
+      write-text(sink, '<mrow><mn>')
+      write-escaped-xml-into(sink, amount)
+      write-text(sink, '</mn><mi mathvariant="normal">')
+      write-escaped-xml-into(sink, unit)
+      write-text(sink, '</mi></mrow>')
+
+  back sink
 
 task node-to-mathml
   take node, like math-node
   like text
 
+  firm sink, make-text-sink()
+
+  write-math-mathml-into(sink, node)
+  back finish-text(sink)
+
+# ---- SVG text projection ----
+
+task write-svg-text-joined, mark private
+  take sink, like text-sink
+  take items, like list, like math-node
+  take separator, like text
+  like text-sink
+
+  flex first, true
+
+  walk items
+    take item
+
+    fork test, not(first)
+      hold
+        write-text(sink, separator)
+
+    write-math-svg-text-into(sink, item)
+
+    save first, false
+
+  back sink
+
+task write-math-svg-text-into
+  take sink, like text-sink
+  take node, like math-node
+  like text-sink
+
   sift node
     case sequence
-      flex parts, make list
-      walk items
-        take item
-        push(parts, '\<mtd>{node-to-mathml(item)}\</mtd>')
-
-      back '\<mtable><mtr>{join(parts, '\</mtr><mtr>')}\</mtr></mtable>'
-
+      write-svg-text-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ' ; '
     case symbol
-      back '\<mi>{escape-xml(unicode)}\</mi>'
+      write-text(sink, unicode)
     case number
-      back '\<mn>{escape-xml(value)}\</mn>'
+      write-text(sink, value)
     case ident
-      back '\<mi>{escape-xml(name)}\</mi>'
+      write-text(sink, name)
     case superscript
-      back '\<msup>{node-to-mathml(base)}{node-to-mathml(unwrap-paren-group(sup))}\</msup>'
+      write-math-svg-text-into(sink, base)
+      write-text(sink, '^')
+      write-math-svg-text-into(sink, sup)
     case subscript
-      back '\<msub>{node-to-mathml(base)}{node-to-mathml(unwrap-paren-group(sub))}\</msub>'
+      write-math-svg-text-into(sink, base)
+      write-text(sink, '_')
+      write-math-svg-text-into(sink, sub)
+
     case attach
-      back '\<msubsup>{node-to-mathml(base)}{node-to-mathml(unwrap-paren-group(sub))}{node-to-mathml(unwrap-paren-group(sup))}\</msubsup>'
+      write-math-svg-text-into(sink, base)
+      write-text(sink, '_')
+      write-math-svg-text-into(sink, sub)
+      write-text(sink, '^')
+      write-math-svg-text-into(sink, sup)
+
     case fraction
-      back '\<mfrac>{node-to-mathml(unwrap-paren-group(numerator))}{node-to-mathml(unwrap-paren-group(denominator))}\</mfrac>'
+      write-math-svg-text-into(sink, numerator)
+      write-text(sink, '/')
+      write-math-svg-text-into(sink, denominator)
 
     case group
-      flex inner-ml, node-to-mathml(body)
+      write-text(sink, open)
 
       sift body
         case sequence
-          flex parts, make list
-          walk items
-            take item
-            push(parts, node-to-mathml(item))
+          write-svg-text-joined
+            bind sink, sink
+            bind items, items
+            bind separator, ', '
+        miss write-math-svg-text-into(sink, body)
 
-          save inner-ml, join(parts, '\<mo>,</mo>')
-
-        miss firm nothing, 0
-
-      back '\<mrow><mo>{escape-xml(open)}\</mo>{inner-ml}\<mo>{escape-xml(close)}\</mo></mrow>'
+      write-text(sink, close)
 
     case juxtapose
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-mathml(item))
-
-      back '\<mrow>{join(parts, '')}\</mrow>'
-
+      write-svg-text-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ' '
     case unary
-      back '\<mrow><mo>{mathml-op(operator)}\</mo>{node-to-mathml(operand)}\</mrow>'
+      write-text(sink, unicode-operator(operator))
+      write-math-svg-text-into(sink, operand)
+
     case binary
-      back '\<mrow>{node-to-mathml(left)}\<mo>{mathml-op(operator)}\</mo>{node-to-mathml(right)}\</mrow>'
+      write-math-svg-text-into(sink, left)
+      write-text(sink, ' ')
+      write-text(sink, unicode-operator(operator))
+      write-text(sink, ' ')
+      write-math-svg-text-into(sink, right)
+
     case sqrt
-      back '\<msqrt>{node-to-mathml(radicand)}\</msqrt>'
+      write-text(sink, '√(')
+      write-math-svg-text-into(sink, radicand)
+      write-text(sink, ')')
     case root
-      back '\<mroot>{node-to-mathml(radicand)}{node-to-mathml(degree)}\</mroot>'
+      write-math-svg-text-into(sink, degree)
+      write-text(sink, '√(')
+      write-math-svg-text-into(sink, radicand)
+      write-text(sink, ')')
 
     case apply
-      fork test, and(is-latex-accent(name), is-equal(arguments.length, 1))
-        hold
-          back '\<mover accent="true">{node-to-mathml(get(arguments, 0))}\<mo>{mathml-accent-glyph(name)}\</mo></mover>'
-
-      flex args, make list
-      walk arguments
-        take arg
-        push(args, node-to-mathml(arg))
-
-      back '\<mrow><mi>{escape-xml(name)}\</mi><mo>(</mo>{join(args, '\<mo>,</mo>')}\<mo>)</mo></mrow>'
+      write-text(sink, name)
+      write-text(sink, '(')
+      write-svg-text-joined
+        bind sink, sink
+        bind items, arguments
+        bind separator, ', '
+      write-text(sink, ')')
 
     case prime
-      flex marks, repeat-text('′', count)
-      firm primed, '\<msup>{node-to-mathml(base)}\<mo>{marks}\</mo></msup>'
+      write-math-svg-text-into(sink, base)
+      write-repeated-into
+        bind sink, sink
+        bind piece, '′'
+        bind times, count
 
       sift arguments
         case some
-          link arg-list
-          flex args, make list
-          walk arg-list
-            take arg
-            push(args, node-to-mathml(arg))
-
-          back '\<mrow>{primed}\<mo>(</mo>{join(args, '\<mo>,</mo>')}\<mo>)</mo></mrow>'
+          link argument-list
+          write-text(sink, '(')
+          write-svg-text-joined
+            bind sink, sink
+            bind items, argument-list
+            bind separator, ', '
+          write-text(sink, ')')
 
         case none
-          back primed
+          sink
 
     case big-op
-      firm op-ml, '\<mo>{mathml-big-op-glyph(name)}\</mo>'
+      write-mathml-big-operator-into(sink, name)
 
       sift sub
         case some
-          link sub-v
-          firm sub-ml, node-to-mathml(unwrap-paren-group(sub-v))
-
-          sift sup
-            case some
-              link sup-v
-              back '\<msubsup>{op-ml}{sub-ml}{node-to-mathml(unwrap-paren-group(sup-v))}\</msubsup>'
-            case none
-              back '\<msub>{op-ml}{sub-ml}\</msub>'
-
+          link subscript-node
+          write-text(sink, '_')
+          write-math-svg-text-into(sink, subscript-node)
         case none
-          sift sup
-            case some
-              link sup-v
-              back '\<msup>{op-ml}{node-to-mathml(unwrap-paren-group(sup-v))}\</msup>'
-            case none
-              back op-ml
+          sink
+
+      sift sup
+        case some
+          link superscript-node
+          write-text(sink, '^')
+          write-math-svg-text-into(sink, superscript-node)
+        case none
+          sink
 
     case vector
-      flex rows-ml, make list
-      walk items
-        take item
-        push(rows-ml, '\<mtr><mtd>{node-to-mathml(item)}\</mtd></mtr>')
-
-      back '\<mrow><mo>(</mo><mtable>{join(rows-ml, '')}\</mtable><mo>)</mo></mrow>'
+      write-text(sink, '(')
+      write-svg-text-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ', '
+      write-text(sink, ')')
 
     case matrix
-      flex rows-ml, make list
+      write-text(sink, '[ ')
+
+      flex first-row, true
 
       walk rows
         take row
-        flex cells-ml, make list
-        walk row.cells
-          take cell
-          push(cells-ml, '\<mtd>{node-to-mathml(cell)}\</mtd>')
 
-        push(rows-ml, '\<mtr>{join(cells-ml, '')}\</mtr>')
+        fork test, not(first-row)
+          hold
+            write-text(sink, ' ; ')
 
-      back '\<mrow><mo>(</mo><mtable>{join(rows-ml, '')}\</mtable><mo>)</mo></mrow>'
+        write-svg-text-joined
+          bind sink, sink
+          bind items, row.cells
+          bind separator, ', '
+
+        save first-row, false
+
+      write-text(sink, ' ]')
 
     case quantifier
-      flex glyph, '∀'
-
       fork test, is-equal(name, 'exists')
         hold
-          save glyph, '∃'
-
-      back '\<mo>{glyph}\</mo>'
+          write-text(sink, '∃')
+        miss
+          write-text(sink, '∀')
 
     case differential
-      back '\<mrow><mspace width="0.167em"/><mi>d</mi>{node-to-mathml(variable)}\</mrow>'
+      write-text(sink, 'd')
+      write-math-svg-text-into(sink, variable)
     case interp
-      back '\<mtext>\{{escape-xml(expression)}\}</mtext>'
+      write-text(sink, '\{')
+      write-text(sink, expression)
+      write-text(sink, '\}')
 
     case quantified
-      flex glyph, '∀'
-
       fork test, is-equal(quantifier, 'exists')
         hold
-          save glyph, '∃'
+          write-text(sink, '∃ ')
+        miss
+          write-text(sink, '∀ ')
 
-      flex parts, make list
+      flex first-binder, true
 
       walk binders
         take binder
 
+        fork test, not(first-binder)
+          hold
+            write-text(sink, ', ')
+
+        write-text(sink, binder.name)
+
         sift binder.domain
           case some
             link domain
-            push parts
-              '\<mrow><mi>{escape-xml(binder.name)}\</mi><mo>∈</mo>{node-to-mathml(domain)}\</mrow>'
+            write-text(sink, ' ∈ ')
+            write-math-svg-text-into(sink, domain)
           case none
-            push(parts, '\<mi>{escape-xml(binder.name)}\</mi>')
+            sink
 
-      back '\<mrow><mo>{glyph}\</mo>{join(parts, '\<mo>,</mo>')}\<mo>,</mo>{node-to-mathml(body)}\</mrow>'
+        save first-binder, false
+
+      write-text(sink, ', ')
+      write-math-svg-text-into(sink, body)
 
     case chain
-      flex parts, make list
-
-      push(parts, node-to-mathml(get(operands, 0)))
+      write-math-svg-text-into(sink, get(operands, 0))
 
       flex index, 0
 
       walk operators
         take operator
-        push(parts, '\<mo>{mathml-op(operator)}\</mo>')
-        push(parts, node-to-mathml(get(operands, add(index, 1))))
+        write-text(sink, ' ')
+        write-text(sink, unicode-operator(operator))
+        write-text(sink, ' ')
+        write-math-svg-text-into(sink, get(operands, add(index, 1)))
 
         save index, add(index, 1)
 
-      back '\<mrow>{join(parts, '')}\</mrow>'
-
     case interval
-      flex open-mark, '['
-
       fork test, low-open
         hold
-          save open-mark, '('
+          write-text(sink, '(')
+        miss
+          write-text(sink, '[')
 
-      flex close-mark, ']'
+      write-math-svg-text-into(sink, low)
+      write-text(sink, ', ')
+      write-math-svg-text-into(sink, high)
 
       fork test, high-open
         hold
-          save close-mark, ')'
-
-      back '\<mrow><mo>{open-mark}\</mo>{node-to-mathml(low)}\<mo>,</mo>{node-to-mathml(high)}\<mo>{close-mark}\</mo></mrow>'
+          write-text(sink, ')')
+        miss
+          write-text(sink, ']')
 
     case postfix-op
-      back '\<mrow>{node-to-mathml(operand)}\<mo>{escape-xml(operator)}\</mo></mrow>'
+      write-math-svg-text-into(sink, operand)
+      write-text(sink, operator)
     case member
-      back '\<mrow>{node-to-mathml(target)}\<mo>.</mo><mi>{escape-xml(name)}\</mi></mrow>'
+      write-math-svg-text-into(sink, target)
+      write-text(sink, '.')
+      write-text(sink, name)
     case index
-      back '\<mrow>{node-to-mathml(target)}\<mo>[</mo>{node-to-mathml(index)}\<mo>]</mo></mrow>'
+      write-math-svg-text-into(sink, target)
+      write-text(sink, '[')
+      write-math-svg-text-into(sink, index)
+      write-text(sink, ']')
     case quantity
-      back '\<mrow><mn>{escape-xml(amount)}\</mn><mi mathvariant="normal">{escape-xml(unit)}\</mi></mrow>'
+      write-text(sink, amount)
+      write-text(sink, unit)
 
-# ---- SVG text projection ----
+  back sink
+
 task node-to-svg-text, mark private
   take node, like math-node
   like text
 
-  sift node
-    case sequence
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-svg-text(item))
+  firm sink, make-text-sink()
 
-      back join(parts, ' ; ')
-
-    case symbol
-      back unicode
-    case number
-      back value
-    case ident
-      back name
-    case superscript
-      back '{node-to-svg-text(base)}^{node-to-svg-text(sup)}'
-    case subscript
-      back '{node-to-svg-text(base)}_{node-to-svg-text(sub)}'
-    case attach
-      back '{node-to-svg-text(base)}_{node-to-svg-text(sub)}^{node-to-svg-text(sup)}'
-    case fraction
-      back '{node-to-svg-text(numerator)}/{node-to-svg-text(denominator)}'
-
-    case group
-      sift body
-        case sequence
-          flex parts, make list
-          walk items
-            take item
-            push(parts, node-to-svg-text(item))
-
-          back '{open}{join(parts, ', ')}{close}'
-
-        miss back '{open}{node-to-svg-text(body)}{close}'
-
-    case juxtapose
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-svg-text(item))
-
-      back join(parts, ' ')
-
-    case unary
-      back '{unicode-operator(operator)}{node-to-svg-text(operand)}'
-    case binary
-      back '{node-to-svg-text(left)} {unicode-operator(operator)} {node-to-svg-text(right)}'
-    case sqrt
-      back '√({node-to-svg-text(radicand)})'
-    case root
-      back '{node-to-svg-text(degree)}√({node-to-svg-text(radicand)})'
-
-    case apply
-      flex args, make list
-      walk arguments
-        take arg
-        push(args, node-to-svg-text(arg))
-
-      back '{name}({join(args, ', ')})'
-
-    case prime
-      flex marks, repeat-text('′', count)
-
-      sift arguments
-        case some
-          link arg-list
-          flex args, make list
-          walk arg-list
-            take arg
-            push(args, node-to-svg-text(arg))
-
-          back '{node-to-svg-text(base)}{marks}({join(args, ', ')})'
-
-        case none
-          back '{node-to-svg-text(base)}{marks}'
-
-    case big-op
-      flex out, mathml-big-op-glyph(name)
-
-      sift sub
-        case some
-          link sub-v
-          save out, '{out}_{node-to-svg-text(sub-v)}'
-        case none
-          firm nothing, 0
-
-      sift sup
-        case some
-          link sup-v
-          save out, '{out}^{node-to-svg-text(sup-v)}'
-        case none
-          firm nothing, 0
-
-      back out
-
-    case vector
-      flex parts, make list
-      walk items
-        take item
-        push(parts, node-to-svg-text(item))
-
-      back '({join(parts, ', ')})'
-
-    case matrix
-      flex row-parts, make list
-
-      walk rows
-        take row
-        flex cell-parts, make list
-        walk row.cells
-          take cell
-          push(cell-parts, node-to-svg-text(cell))
-
-        push(row-parts, join(cell-parts, ', '))
-
-      back '[ {join(row-parts, ' ; ')} ]'
-
-    case quantifier
-      fork test, is-equal(name, 'exists')
-        hold back '∃'
-
-      back '∀'
-    case differential
-      back 'd{node-to-svg-text(variable)}'
-    case interp
-      back '\{{expression}\}'
-
-    case quantified
-      flex glyph, '∀'
-
-      fork test, is-equal(quantifier, 'exists')
-        hold
-          save glyph, '∃'
-
-      flex parts, make list
-
-      walk binders
-        take binder
-
-        sift binder.domain
-          case some
-            link domain
-            push(parts, '{binder.name} ∈ {node-to-svg-text(domain)}')
-          case none
-            push(parts, binder.name)
-
-      back '{glyph} {join(parts, ', ')}, {node-to-svg-text(body)}'
-
-    case chain
-      flex parts, make list
-
-      push(parts, node-to-svg-text(get(operands, 0)))
-
-      flex index, 0
-
-      walk operators
-        take operator
-        push(parts, unicode-operator(operator))
-        push(parts, node-to-svg-text(get(operands, add(index, 1))))
-
-        save index, add(index, 1)
-
-      back join(parts, ' ')
-
-    case interval
-      flex open-mark, '['
-
-      fork test, low-open
-        hold
-          save open-mark, '('
-
-      flex close-mark, ']'
-
-      fork test, high-open
-        hold
-          save close-mark, ')'
-
-      back '{open-mark}{node-to-svg-text(low)}, {node-to-svg-text(high)}{close-mark}'
-
-    case postfix-op
-      back '{node-to-svg-text(operand)}{operator}'
-    case member
-      back '{node-to-svg-text(target)}.{name}'
-    case index
-      back '{node-to-svg-text(target)}[{node-to-svg-text(index)}]'
-    case quantity
-      back '{amount}{unit}'
+  write-math-svg-text-into(sink, node)
+  back finish-text(sink)
 
 # ---- Reactive parameter slot interpolation, ARIA labels & interactive MathML ----
 
@@ -1370,8 +2010,7 @@ task is-numeric-literal-text, mark private
   firm trimmed, trim(raw)
   firm length, rune-count(trimmed)
 
-  fork test
-    hook test, is-equal(length, 0)
+  fork test, is-equal(length, 0)
     hold back false
 
   flex position, 0
@@ -1384,12 +2023,18 @@ task is-numeric-literal-text, mark private
       firm code-point, rune-code-at(trimmed, position)
 
       fork test
-        hook test, and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+        hook test
+          and
+            is-minimum(code-point, 48)
+            is-maximum(code-point, 57)
         hold
           save has-digit, true
-        hook test, and(is-equal(code-point, 45), is-equal(position, 0))
+        hook test
+          and
+            is-equal(code-point, 45)
+            is-equal(position, 0)
         hold
-          read position
+          position
         hook test, and(is-equal(code-point, 46), not(seen-dot))
         hold
           save seen-dot, true
@@ -1407,14 +2052,14 @@ task substitute-node-list, mark private
       like text
   like list, like math-node
 
-  flex out, like list, like math-node
+  flex output, like list, like math-node
     make list
 
   walk nodes
-    take site, name item
-    out.push(substitute-node-slots(item, bindings))
+    take item
+    output.push(substitute-node-slots(item, bindings))
 
-  back out
+  back output
 
 task substitute-maybe-node, mark private
   take item, like maybe, like math-node
@@ -1544,16 +2189,16 @@ task substitute-node-slots, mark private
           bind arguments, substitute-node-list(arguments, bindings)
 
     case prime
-      flex next-args, like maybe, like list, like math-node
+      flex next-arguments, like maybe, like list, like math-node
         make none
 
       sift arguments
         case some
-          link arg-list
-          save next-args
-            make some, bind value, substitute-node-list(arg-list, bindings)
+          link argument-list
+          save next-arguments
+            make some, bind value, substitute-node-list(argument-list, bindings)
         case none
-          read count
+          count
 
       back
         make math-node.prime
@@ -1561,7 +2206,7 @@ task substitute-node-slots, mark private
           bind end, end
           bind base, substitute-node-slots(base, bindings)
           bind count, count
-          bind arguments, next-args
+          bind arguments, next-arguments
 
     case big-op
       back
@@ -1584,7 +2229,7 @@ task substitute-node-slots, mark private
         make list
 
       walk rows
-        take site, name row
+        take row
         next-rows.push
           make math-row, bind cells, substitute-node-list(row.cells, bindings)
 
@@ -1607,25 +2252,23 @@ task substitute-node-slots, mark private
     case interp
       firm slot-name, trim(expression)
 
-      fork test
-        hook test, bindings.has(slot-name)
+      fork test, bindings.has(slot-name)
         hold
           firm bound-value, trim(get-or(bindings, slot-name, ''))
 
-          fork test
-            hook test, is-numeric-literal-text(bound-value)
+          fork test, is-numeric-literal-text(bound-value)
             hold
               back
                 make math-node.number
                   bind start, start
                   bind end, end
                   bind value, bound-value
-            miss
-              back
-                make math-node.ident
-                  bind start, start
-                  bind end, end
-                  bind name, bound-value
+
+          back
+            make math-node.ident
+              bind start, start
+              bind end, end
+              bind name, bound-value
 
       back node
 
@@ -1634,7 +2277,7 @@ task substitute-node-slots, mark private
         make list
 
       walk binders
-        take site, name binder
+        take binder
         next-binders.push
           make math-binder
             bind name, binder.name
@@ -1726,7 +2369,9 @@ task push-unique-name, mark private
   firm cleaned, trim(candidate)
 
   fork test
-    hook test, and(is-unequal(cleaned, ''), not(target.contains(cleaned)))
+    and
+      is-unequal(cleaned, '')
+      not(target.contains(cleaned))
     hold
       target.push(cleaned)
 
@@ -1739,127 +2384,252 @@ task walk-math-symbols, mark private
   sift node
     case sequence
       walk items
-        take site, name item
-        walk-math-symbols(item, variables, slots)
+        take item
+        walk-math-symbols
+          bind node, item
+          bind variables, variables
+          bind slots, slots
+
     case symbol
-      read name
+      name
     case number
-      read value
+      value
     case ident
       push-unique-name(variables, name)
+
     case superscript
-      walk-math-symbols(base, variables, slots)
-      walk-math-symbols(sup, variables, slots)
+      walk-math-symbols
+        bind node, base
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, sup
+        bind variables, variables
+        bind slots, slots
+
     case subscript
-      walk-math-symbols(base, variables, slots)
-      walk-math-symbols(sub, variables, slots)
+      walk-math-symbols
+        bind node, base
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, sub
+        bind variables, variables
+        bind slots, slots
+
     case attach
-      walk-math-symbols(base, variables, slots)
-      walk-math-symbols(sub, variables, slots)
-      walk-math-symbols(sup, variables, slots)
+      walk-math-symbols
+        bind node, base
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, sub
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, sup
+        bind variables, variables
+        bind slots, slots
+
     case fraction
-      walk-math-symbols(numerator, variables, slots)
-      walk-math-symbols(denominator, variables, slots)
+      walk-math-symbols
+        bind node, numerator
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, denominator
+        bind variables, variables
+        bind slots, slots
+
     case group
-      walk-math-symbols(body, variables, slots)
+      walk-math-symbols
+        bind node, body
+        bind variables, variables
+        bind slots, slots
+
     case juxtapose
       walk items
-        take site, name item
-        walk-math-symbols(item, variables, slots)
+        take item
+        walk-math-symbols
+          bind node, item
+          bind variables, variables
+          bind slots, slots
+
     case unary
-      walk-math-symbols(operand, variables, slots)
+      walk-math-symbols
+        bind node, operand
+        bind variables, variables
+        bind slots, slots
+
     case binary
-      walk-math-symbols(left, variables, slots)
-      walk-math-symbols(right, variables, slots)
+      walk-math-symbols
+        bind node, left
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, right
+        bind variables, variables
+        bind slots, slots
+
     case sqrt
-      walk-math-symbols(radicand, variables, slots)
+      walk-math-symbols
+        bind node, radicand
+        bind variables, variables
+        bind slots, slots
+
     case root
-      walk-math-symbols(degree, variables, slots)
-      walk-math-symbols(radicand, variables, slots)
+      walk-math-symbols
+        bind node, degree
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, radicand
+        bind variables, variables
+        bind slots, slots
+
     case apply
       walk arguments
-        take site, name item
-        walk-math-symbols(item, variables, slots)
+        take item
+        walk-math-symbols
+          bind node, item
+          bind variables, variables
+          bind slots, slots
 
     case prime
-      walk-math-symbols(base, variables, slots)
+      walk-math-symbols
+        bind node, base
+        bind variables, variables
+        bind slots, slots
 
       sift arguments
         case some
-          link arg-list
+          link argument-list
 
-          walk arg-list
-            take site, name item
-            walk-math-symbols(item, variables, slots)
+          walk argument-list
+            take item
+            walk-math-symbols
+              bind node, item
+              bind variables, variables
+              bind slots, slots
+
         case none
-          read count
+          count
 
     case big-op
       sift sub
         case some
-          link sub-v
-          walk-math-symbols(sub-v, variables, slots)
+          link subscript-node
+          walk-math-symbols
+            bind node, subscript-node
+            bind variables, variables
+            bind slots, slots
+
         case none
-          read name
+          name
 
       sift sup
         case some
-          link sup-v
-          walk-math-symbols(sup-v, variables, slots)
+          link superscript-node
+          walk-math-symbols
+            bind node, superscript-node
+            bind variables, variables
+            bind slots, slots
+
         case none
-          read name
+          name
 
     case vector
       walk items
-        take site, name item
-        walk-math-symbols(item, variables, slots)
+        take item
+        walk-math-symbols
+          bind node, item
+          bind variables, variables
+          bind slots, slots
 
     case matrix
       walk rows
-        take site, name row
+        take row
 
         walk row.cells
-          take site, name cell
-          walk-math-symbols(cell, variables, slots)
+          take cell
+          walk-math-symbols
+            bind node, cell
+            bind variables, variables
+            bind slots, slots
 
     case quantifier
-      read name
+      name
     case differential
-      walk-math-symbols(variable, variables, slots)
+      walk-math-symbols
+        bind node, variable
+        bind variables, variables
+        bind slots, slots
     case interp
       push-unique-name(slots, expression)
       push-unique-name(variables, expression)
 
     case quantified
       walk binders
-        take site, name binder
+        take binder
         push-unique-name(variables, binder.name)
 
         sift binder.domain
           case some
-            link dom
-            walk-math-symbols(dom, variables, slots)
-          case none
-            read binder.name
+            link domain
+            walk-math-symbols
+              bind node, domain
+              bind variables, variables
+              bind slots, slots
 
-      walk-math-symbols(body, variables, slots)
+          case none
+            binder.name
+
+      walk-math-symbols
+        bind node, body
+        bind variables, variables
+        bind slots, slots
 
     case chain
       walk operands
-        take site, name item
-        walk-math-symbols(item, variables, slots)
+        take item
+        walk-math-symbols
+          bind node, item
+          bind variables, variables
+          bind slots, slots
+
     case interval
-      walk-math-symbols(low, variables, slots)
-      walk-math-symbols(high, variables, slots)
+      walk-math-symbols
+        bind node, low
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, high
+        bind variables, variables
+        bind slots, slots
+
     case postfix-op
-      walk-math-symbols(operand, variables, slots)
+      walk-math-symbols
+        bind node, operand
+        bind variables, variables
+        bind slots, slots
     case member
-      walk-math-symbols(target, variables, slots)
+      walk-math-symbols
+        bind node, target
+        bind variables, variables
+        bind slots, slots
+
     case index
-      walk-math-symbols(target, variables, slots)
-      walk-math-symbols(index, variables, slots)
+      walk-math-symbols
+        bind node, target
+        bind variables, variables
+        bind slots, slots
+      walk-math-symbols
+        bind node, index
+        bind variables, variables
+        bind slots, slots
+
     case quantity
-      read unit
+      unit
 
 # Collect all distinct identifier and interpolation slot names
 # in `doc`.
@@ -1875,9 +2645,13 @@ task collect-math-variables
   sift doc.body
     case some
       link body-node
-      walk-math-symbols(body-node, variables, slots)
+      walk-math-symbols
+        bind node, body-node
+        bind variables, variables
+        bind slots, slots
+
     case none
-      read doc.ok
+      doc.ok
 
   back variables
 
@@ -1895,9 +2669,13 @@ task collect-math-slots
   sift doc.body
     case some
       link body-node
-      walk-math-symbols(body-node, variables, slots)
+      walk-math-symbols
+        bind node, body-node
+        bind variables, variables
+        bind slots, slots
+
     case none
-      read doc.ok
+      doc.ok
 
   back slots
 
@@ -1911,7 +2689,7 @@ task count-node-occurrences, mark private
       flex total, 0
 
       walk items
-        take site, name item
+        take item
         save total, add(total, count-node-occurrences(item, target-name))
 
       back total
@@ -1939,9 +2717,10 @@ task count-node-occurrences, mark private
         add count-node-occurrences(base, target-name)
           count-node-occurrences(sub, target-name)
     case attach
-      back
-        add count-node-occurrences(base, target-name)
-          add(count-node-occurrences(sub, target-name), count-node-occurrences(sup, target-name))
+      firm sub-count, count-node-occurrences(sub, target-name)
+      firm sup-count, count-node-occurrences(sup, target-name)
+
+      back add(count-node-occurrences(base, target-name), add(sub-count, sup-count))
     case fraction
       back
         add count-node-occurrences(numerator, target-name)
@@ -1953,7 +2732,7 @@ task count-node-occurrences, mark private
       flex total, 0
 
       walk items
-        take site, name item
+        take item
         save total, add(total, count-node-occurrences(item, target-name))
 
       back total
@@ -1975,7 +2754,7 @@ task count-node-occurrences, mark private
       flex total, 0
 
       walk arguments
-        take site, name item
+        take item
         save total, add(total, count-node-occurrences(item, target-name))
 
       back total
@@ -1985,13 +2764,13 @@ task count-node-occurrences, mark private
 
       sift arguments
         case some
-          link arg-list
+          link argument-list
 
-          walk arg-list
-            take site, name item
+          walk argument-list
+            take item
             save total, add(total, count-node-occurrences(item, target-name))
         case none
-          read count
+          count
 
       back total
 
@@ -2000,17 +2779,17 @@ task count-node-occurrences, mark private
 
       sift sub
         case some
-          link sub-v
-          save total, add(total, count-node-occurrences(sub-v, target-name))
+          link subscript-node
+          save total, add(total, count-node-occurrences(subscript-node, target-name))
         case none
-          read name
+          name
 
       sift sup
         case some
-          link sup-v
-          save total, add(total, count-node-occurrences(sup-v, target-name))
+          link superscript-node
+          save total, add(total, count-node-occurrences(superscript-node, target-name))
         case none
-          read name
+          name
 
       back total
 
@@ -2018,7 +2797,7 @@ task count-node-occurrences, mark private
       flex total, 0
 
       walk items
-        take site, name item
+        take item
         save total, add(total, count-node-occurrences(item, target-name))
 
       back total
@@ -2027,10 +2806,10 @@ task count-node-occurrences, mark private
       flex total, 0
 
       walk rows
-        take site, name row
+        take row
 
         walk row.cells
-          take site, name cell
+          take cell
           save total, add(total, count-node-occurrences(cell, target-name))
 
       back total
@@ -2044,7 +2823,7 @@ task count-node-occurrences, mark private
       flex total, count-node-occurrences(body, target-name)
 
       walk binders
-        take site, name binder
+        take binder
 
         fork test, is-equal(binder.name, target-name)
           hold
@@ -2052,10 +2831,10 @@ task count-node-occurrences, mark private
 
         sift binder.domain
           case some
-            link dom
-            save total, add(total, count-node-occurrences(dom, target-name))
+            link domain
+            save total, add(total, count-node-occurrences(domain, target-name))
           case none
-            read binder.name
+            binder.name
 
       back total
 
@@ -2063,7 +2842,7 @@ task count-node-occurrences, mark private
       flex total, 0
 
       walk operands
-        take site, name item
+        take item
         save total, add(total, count-node-occurrences(item, target-name))
 
       back total
@@ -2097,250 +2876,329 @@ task count-math-variable-occurrences
     case none
       back 0
 
+task spoken-comparison-operator, mark private
+  take operator, like text
+  like text
+
+  sift operator
+    case '='
+      back 'equals'
+    case '!='
+      back 'not equal to'
+    case '<='
+      back 'less than or equal to'
+    case '>='
+      back 'greater than or equal to'
+    case '<'
+      back 'less than'
+    case '>'
+      back 'greater than'
+    miss back ''
+
 task spoken-operator, mark private
   take operator, like text
   like text
 
-  fork test, is-equal(operator, '+')
-    hold back 'plus'
-  fork test, is-equal(operator, '-')
-    hold back 'minus'
-  fork test, is-equal(operator, '=')
-    hold back 'equals'
-  fork test, or(is-equal(operator, 'times'), is-equal(operator, 'dot'))
-    hold back 'times'
-  fork test, is-equal(operator, 'div')
-    hold back 'divided by'
-  fork test, is-equal(operator, '!=')
-    hold back 'not equal to'
-  fork test, is-equal(operator, '<=')
-    hold back 'less than or equal to'
-  fork test, is-equal(operator, '>=')
-    hold back 'greater than or equal to'
-  fork test, is-equal(operator, '<')
-    hold back 'less than'
-  fork test, is-equal(operator, '>')
-    hold back 'greater than'
-  fork test, is-equal(operator, 'in')
-    hold back 'in'
-  fork test, is-equal(operator, '->')
-    hold back 'maps to'
-  fork test, is-equal(operator, '=>')
-    hold back 'implies'
-  fork test, is-equal(operator, 'plus.minus')
-    hold back 'plus or minus'
+  firm comparison, spoken-comparison-operator(operator)
 
-  back operator
+  fork test, is-unequal(comparison, '')
+    hold back comparison
+
+  sift operator
+    case '+'
+      back 'plus'
+    case '-'
+      back 'minus'
+    case 'times'
+      back 'times'
+    case 'dot'
+      back 'times'
+    case 'div'
+      back 'divided by'
+    case 'in'
+      back 'in'
+    case '->'
+      back 'maps to'
+    case '=>'
+      back 'implies'
+    case 'plus.minus'
+      back 'plus or minus'
+    miss back operator
+
+task write-accessible-joined, mark private
+  take sink, like text-sink
+  take items, like list, like math-node
+  take separator, like text
+  like text-sink
+
+  flex first, true
+
+  walk items
+    take item
+
+    fork test, not(first)
+      hold
+        write-text(sink, separator)
+
+    write-math-accessible-into(sink, item)
+
+    save first, false
+
+  back sink
 
 task node-to-accessible-label, mark private
   take node, like math-node
   like text
 
+  firm sink, make-text-sink()
+
+  write-math-accessible-into(sink, node)
+  back finish-text(sink)
+
+# Stream a spoken accessible English label for `node` into
+# `sink`.
+task write-math-accessible-into
+  take sink, like text-sink
+  take node, like math-node
+  like text-sink
+
   sift node
     case sequence
-      flex parts, like list, like text
-        make list
-
-      walk items
-        take site, name item
-        parts.push(node-to-accessible-label(item))
-
-      back join(parts, ', ')
-
+      write-accessible-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ', '
     case symbol
-      back name
+      write-text(sink, name)
     case number
-      back value
+      write-text(sink, value)
     case ident
-      back name
+      write-text(sink, name)
 
     case superscript
-      firm base-text, node-to-accessible-label(base)
-      firm sup-text, node-to-accessible-label(unwrap-paren-group(sup))
+      write-math-accessible-into(sink, base)
 
-      fork test, is-equal(sup-text, '2')
-        hold back '{base-text} squared'
-      fork test, is-equal(sup-text, '3')
-        hold back '{base-text} cubed'
+      firm exponent-text, node-to-accessible-label(unwrap-paren-group(sup))
 
-      back '{base-text} to the power of {sup-text}'
+      sift exponent-text
+        case '2'
+          write-text(sink, ' squared')
+        case '3'
+          write-text(sink, ' cubed')
+        miss write-text(sink, ' to the power of '), write-text(sink, exponent-text)
 
     case subscript
-      back '{node-to-accessible-label(base)} sub {node-to-accessible-label(unwrap-paren-group(sub))}'
+      write-math-accessible-into(sink, base)
+      write-text(sink, ' sub ')
+      write-math-accessible-into(sink, unwrap-paren-group(sub))
+
     case attach
-      back '{node-to-accessible-label(base)} sub {node-to-accessible-label(unwrap-paren-group(sub))} to the power of {node-to-accessible-label(unwrap-paren-group(sup))}'
+      write-math-accessible-into(sink, base)
+      write-text(sink, ' sub ')
+      write-math-accessible-into(sink, unwrap-paren-group(sub))
+      write-text(sink, ' to the power of ')
+      write-math-accessible-into(sink, unwrap-paren-group(sup))
+
     case fraction
-      back '{node-to-accessible-label(unwrap-paren-group(numerator))} divided by {node-to-accessible-label(unwrap-paren-group(denominator))}'
+      write-math-accessible-into(sink, unwrap-paren-group(numerator))
+      write-text(sink, ' divided by ')
+      write-math-accessible-into(sink, unwrap-paren-group(denominator))
     case group
-      back node-to-accessible-label(body)
-
+      write-math-accessible-into(sink, body)
     case juxtapose
-      flex parts, like list, like text
-        make list
-
-      walk items
-        take site, name item
-        parts.push(node-to-accessible-label(item))
-
-      back join(parts, ' ')
+      write-accessible-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ' '
 
     case unary
-      fork test, is-equal(operator, '-')
-        hold back 'negative {node-to-accessible-label(operand)}'
-      fork test, is-equal(operator, 'not')
-        hold back 'not {node-to-accessible-label(operand)}'
+      sift operator
+        case '-'
+          write-text(sink, 'negative ')
+        case 'not'
+          write-text(sink, 'not ')
+        miss write-text(sink, spoken-operator(operator)), write-text(sink, ' ')
 
-      back '{spoken-operator(operator)} {node-to-accessible-label(operand)}'
+      write-math-accessible-into(sink, operand)
 
     case binary
-      back '{node-to-accessible-label(left)} {spoken-operator(operator)} {node-to-accessible-label(right)}'
+      write-math-accessible-into(sink, left)
+      write-text(sink, ' ')
+      write-text(sink, spoken-operator(operator))
+      write-text(sink, ' ')
+      write-math-accessible-into(sink, right)
+
     case sqrt
-      back 'square root of {node-to-accessible-label(radicand)}'
+      write-text(sink, 'square root of ')
+      write-math-accessible-into(sink, radicand)
     case root
-      back '{node-to-accessible-label(degree)} root of {node-to-accessible-label(radicand)}'
+      write-math-accessible-into(sink, degree)
+      write-text(sink, ' root of ')
+      write-math-accessible-into(sink, radicand)
 
     case apply
-      flex args, like list, like text
-        make list
-
-      walk arguments
-        take site, name item
-        args.push(node-to-accessible-label(item))
-
-      back '{name} of {join(args, ', ')}'
+      write-text(sink, name)
+      write-text(sink, ' of ')
+      write-accessible-joined
+        bind sink, sink
+        bind items, arguments
+        bind separator, ', '
 
     case prime
-      flex marks, 'prime'
+      write-math-accessible-into(sink, base)
 
       fork test, is-equal(count, 2)
         hold
-          save marks, 'double prime'
+          write-text(sink, ' double prime')
+        miss
+          write-text(sink, ' prime')
 
       sift arguments
         case some
-          link arg-list
-          flex args, like list, like text
-            make list
-
-          walk arg-list
-            take site, name item
-            args.push(node-to-accessible-label(item))
-
-          back '{node-to-accessible-label(base)} {marks} of {join(args, ', ')}'
+          link argument-list
+          write-text(sink, ' of ')
+          write-accessible-joined
+            bind sink, sink
+            bind items, argument-list
+            bind separator, ', '
 
         case none
-          back '{node-to-accessible-label(base)} {marks}'
+          sink
 
     case big-op
-      flex label, name
+      write-text(sink, name)
 
       sift sub
         case some
-          link sub-v
-          save label
-            '{label} from {node-to-accessible-label(unwrap-paren-group(sub-v))}'
+          link subscript-node
+          write-text(sink, ' from ')
+          write-math-accessible-into(sink, unwrap-paren-group(subscript-node))
         case none
-          read name
+          sink
 
       sift sup
         case some
-          link sup-v
-          save label, '{label} to {node-to-accessible-label(unwrap-paren-group(sup-v))}'
+          link superscript-node
+          write-text(sink, ' to ')
+          write-math-accessible-into(sink, unwrap-paren-group(superscript-node))
         case none
-          read name
-
-      back label
+          sink
 
     case vector
-      flex parts, like list, like text
-        make list
-
-      walk items
-        take site, name item
-        parts.push(node-to-accessible-label(item))
-
-      back 'vector {join(parts, ', ')}'
+      write-text(sink, 'vector ')
+      write-accessible-joined
+        bind sink, sink
+        bind items, items
+        bind separator, ', '
 
     case matrix
-      flex row-parts, like list, like text
-        make list
+      write-text(sink, 'matrix ')
+
+      flex first-row, true
 
       walk rows
-        take site, name row
-        flex cell-parts, like list, like text
-          make list
+        take row
 
-        walk row.cells
-          take site, name cell
-          cell-parts.push(node-to-accessible-label(cell))
+        fork test, not(first-row)
+          hold
+            write-text(sink, ' ; ')
 
-        row-parts.push(join(cell-parts, ', '))
+        write-accessible-joined
+          bind sink, sink
+          bind items, row.cells
+          bind separator, ', '
 
-      back 'matrix {join(row-parts, ' ; ')}'
+        save first-row, false
 
     case quantifier
       fork test, is-equal(name, 'exists')
-        hold back 'there exists'
+        hold
+          write-text(sink, 'there exists')
+        miss
+          write-text(sink, 'for all')
 
-      back 'for all'
     case differential
-      back 'd {node-to-accessible-label(variable)}'
+      write-text(sink, 'd ')
+      write-math-accessible-into(sink, variable)
     case interp
-      back 'slot {trim(expression)}'
+      write-text(sink, 'slot ')
+      write-text(sink, trim(expression))
 
     case quantified
-      flex head-words, 'for all'
-
       fork test, is-equal(quantifier, 'exists')
         hold
-          save head-words, 'there exists'
+          write-text(sink, 'there exists ')
+        miss
+          write-text(sink, 'for all ')
 
-      flex parts, like list, like text
-        make list
+      flex first-binder, true
 
       walk binders
-        take site, name binder
+        take binder
+
+        fork test, not(first-binder)
+          hold
+            write-text(sink, ', ')
+
+        write-text(sink, binder.name)
 
         sift binder.domain
           case some
-            link dom
-            parts.push('{binder.name} in {node-to-accessible-label(dom)}')
+            link domain
+            write-text(sink, ' in ')
+            write-math-accessible-into(sink, domain)
           case none
-            parts.push(binder.name)
+            sink
 
-      back '{head-words} {join(parts, ', ')}, {node-to-accessible-label(body)}'
+        save first-binder, false
+
+      write-text(sink, ', ')
+      write-math-accessible-into(sink, body)
 
     case chain
-      flex parts, like list, like text
-        make list
-
-      parts.push(node-to-accessible-label(get(operands, 0)))
+      write-math-accessible-into(sink, get(operands, 0))
 
       flex position, 0
 
       walk operators
-        take site, name op
-        parts.push(spoken-operator(op))
-        parts.push(node-to-accessible-label(get(operands, add(position, 1))))
+        take operator
+        write-text(sink, ' ')
+        write-text(sink, spoken-operator(operator))
+        write-text(sink, ' ')
+        write-math-accessible-into(sink, get(operands, add(position, 1)))
 
         save position, add(position, 1)
 
-      back join(parts, ' ')
-
     case interval
-      back 'interval from {node-to-accessible-label(low)} to {node-to-accessible-label(high)}'
+      write-text(sink, 'interval from ')
+      write-math-accessible-into(sink, low)
+      write-text(sink, ' to ')
+      write-math-accessible-into(sink, high)
+
     case postfix-op
+      write-math-accessible-into(sink, operand)
+
       fork test, is-equal(operator, '!')
         hold
-          back '{node-to-accessible-label(operand)} factorial'
+          write-text(sink, ' factorial')
+        miss
+          write-text(sink, ' ')
+          write-text(sink, operator)
 
-      back '{node-to-accessible-label(operand)} {operator}'
     case member
-      back '{node-to-accessible-label(target)} dot {name}'
+      write-math-accessible-into(sink, target)
+      write-text(sink, ' dot ')
+      write-text(sink, name)
     case index
-      back '{node-to-accessible-label(target)} at {node-to-accessible-label(index)}'
+      write-math-accessible-into(sink, target)
+      write-text(sink, ' at ')
+      write-math-accessible-into(sink, index)
     case quantity
-      back '{amount} {unit}'
+      write-text(sink, amount)
+      write-text(sink, ' ')
+      write-text(sink, unit)
+
+  back sink
 
 # Render a clear spoken English accessible ARIA label for `doc`.
 task to-accessible-label
@@ -2373,22 +3231,26 @@ task render-math-reactive
   firm substituted, substitute-math-slots(doc, bindings)
   firm aria, to-accessible-label(substituted)
   firm latex, to-latex(substituted)
-  flex mathml-body, ''
+  firm sink, make-text-sink()
+
+  write-text sink
+    '<math xmlns="http://www.w3.org/1998/Math/MathML" role="math" aria-label="'
+  write-escaped-xml-into(sink, aria)
+  write-text(sink, '">')
 
   sift substituted.body
     case some
       link body-node
-      save mathml-body, node-to-mathml(body-node)
+      write-math-mathml-into(sink, body-node)
     case none
-      read doc.ok
+      sink
 
-  firm escaped-aria, escape-xml(aria)
-  firm mathml
-    '<math xmlns="http://www.w3.org/1998/Math/MathML" role="math" aria-label="{escaped-aria}">{mathml-body}</math>'
+  write-text(sink, '</math>')
+
+  firm mathml, finish-text(sink)
   flex svg-output, ''
 
-  fork test
-    hook test, include-svg
+  fork test, include-svg
     hold
       save svg-output, to-svg(substituted)
 
