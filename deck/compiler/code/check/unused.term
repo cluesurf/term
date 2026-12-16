@@ -21,6 +21,8 @@ load @term/base/maybe
 
 load @term/base/text
   find rune-at
+  find substring
+  find contains
 
 load ../parser/diagnostic
   find diagnostic
@@ -31,6 +33,10 @@ load ../parser/diagnostic
 load ../compile/node
   find expression
   find statement
+
+load ../compile/command/form
+  find send-pipeline-node
+  find command-argument
 
 # the names read so far
 form reads, mark shared
@@ -51,6 +57,166 @@ task mark-read, mark private
   like void
 
   save read.seen.{name}, true
+
+task is-identifier-rune, mark private
+  take value, like text
+  like boolean
+
+  firm alphabet
+    'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_'
+  back contains(alphabet, value)
+
+# Extract identifier tokens from a command interpolation or hook
+# expression string and mark each as read.
+task mark-expression-identifiers, mark private
+  take source, like text
+  take read, like reads
+  like void
+
+  flex index, 0
+  flex start, -1
+
+  walk test
+    hook test, is-below(index, source.length)
+    hook hold
+      firm ch, rune-at(source, index)
+
+      fork test, is-identifier-rune(ch)
+        hold
+          fork test, is-below(start, 0)
+            hold
+              save start, index
+        miss
+          fork test, is-minimum(start, 0)
+            hold
+              firm token, substring(source, start, index)
+
+              fork test, not(is-digit-text(rune-at(token, 0)))
+                hold
+                  mark-read(read, token)
+
+              save start, -1
+
+      save index, add(index, 1)
+
+  fork test, is-minimum(start, 0)
+    hold
+      firm token, substring(source, start, source.length)
+
+      fork test, not(is-digit-text(rune-at(token, 0)))
+        hold
+          mark-read(read, token)
+
+# Scan `{expr}` interpolation segments inside command option
+# text or environment values and mark referenced identifiers.
+task mark-interpolated-text, mark private
+  take source, like text
+  take read, like reads
+  like void
+
+  flex index, 0
+  flex open-at, -1
+
+  walk test
+    hook test, is-below(index, source.length)
+    hook hold
+      firm ch, rune-at(source, index)
+
+      fork test, is-equal(ch, '\{')
+        hold
+          save open-at, add(index, 1)
+        miss
+          fork test
+            and
+              is-equal(ch, '\}')
+              is-minimum(open-at, 0)
+            hold
+              firm inner, substring(source, open-at, index)
+              mark-expression-identifiers(inner, read)
+              save open-at, -1
+
+      save index, add(index, 1)
+
+task collect-command-argument-reads, mark private
+  take argument, like command-argument
+  take read, like reads
+  like void
+
+  walk argument.parts
+    take part
+
+    sift part
+      case literal-part
+        turn next
+      case interpolation-part
+        link expression, name expression-text
+        mark-expression-identifiers(expression-text, read)
+      case raw-interpolation-part
+        link expression, name expression-text
+        mark-expression-identifiers(expression-text, read)
+
+task collect-command-reads, mark private
+  take pipeline, like send-pipeline-node
+  take read, like reads
+  like void
+
+  walk pipeline.stages
+    take stage
+    collect-command-argument-reads(stage.program, read)
+
+    walk stage.arguments
+      take argument
+      collect-command-argument-reads(argument, read)
+
+    walk stage.options
+      take option
+
+      sift option.value
+        case option-identifier
+          link value, name identifier-name
+          mark-expression-identifiers(identifier-name, read)
+        case option-text
+          link value, name option-text-value
+          mark-interpolated-text(option-text-value, read)
+        case option-environment
+          link entries
+
+          walk entries
+            take entry
+            mark-interpolated-text(entry.value, read)
+
+        miss turn next
+
+    walk stage.hooks
+      take hook-entry
+
+      walk hook-entry.body-lines
+        take body-line
+        mark-expression-identifiers(body-line, read)
+
+task collect-maybe-reads, mark private
+  take maybe-value, like maybe, like expression
+  take read, like reads
+  like void
+
+  sift maybe-value
+    case some
+      link inner
+      collect-reads(inner, read)
+    case none
+      back
+
+task collect-maybe-command-reads, mark private
+  take maybe-pipeline, like maybe, like send-pipeline-node
+  take read, like reads
+  like void
+
+  sift maybe-pipeline
+    case some
+      link pipeline
+      collect-command-reads(pipeline, read)
+    case none
+      back
 
 task collect-reads, mark private
   take value, like expression
@@ -97,6 +263,9 @@ task collect-reads, mark private
       walk args
         take arg
         collect-reads(arg, read)
+
+      collect-maybe-reads(lace-into, read)
+      collect-maybe-command-reads(command-spec, read)
     case array
       walk items
         take item
@@ -110,6 +279,10 @@ task collect-reads, mark private
       walk fields
         take field
         collect-reads(field.value, read)
+
+      walk positional
+        take item
+        collect-reads(item, read)
 
     case conditional
       walk branches
@@ -218,6 +391,7 @@ task walk-body, mark private
 
         walk cases
           take arm
+          collect-maybe-reads(arm.guard, read)
           walk-body(arm.body, found, read)
 
         walk-maybe-block(otherwise, found, read)

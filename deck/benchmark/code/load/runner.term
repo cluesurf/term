@@ -2,13 +2,25 @@
 # HDR latency histograms, and pass/fail regression thresholds.
 mark stable
 
+load @term/base/boolean
+  find not
+
+load @term/base/clock
+  find read-nanoseconds
+  find sleep
+
 load @term/base/float
   find to-decimal
+  find to-number
 
 load @term/base/list
   find list
   find get, name list-get
   find length, name list-length
+
+load @term/base/task
+  find spawn
+  find wait-all
 
 load ./histogram
   find histogram
@@ -71,6 +83,214 @@ form threshold-violation
 form threshold-verdict
   link passed, like boolean
   link violations, like list, like threshold-violation
+
+# Per-worker summary returned by an async load worker.
+form worker-outcome, mark hide
+  link requests, like number
+  link errors, like number
+  link latency, like histogram
+
+# Execute one async worker's iterations, measuring real
+# monotonic wall-clock latency per sample and optionally pacing
+# each iteration to the stage duration.
+task run-worker-async
+  mark private
+  mark async
+  take stage-index, like number
+  take worker-index, like number
+  take sample-count, like number
+  take interval-milliseconds, like number
+  take workload
+    like task
+      mark async
+      take stage-index, like number
+      take worker-index, like number
+      take iteration, like number
+      like boolean
+  like worker-outcome
+
+  firm worker-latency, make-histogram()
+  flex requests, 0
+  flex errors, 0
+  flex iteration, 0
+
+  walk test
+    hook test, is-below(iteration, sample-count)
+    hook hold
+      firm started-nanoseconds, read-nanoseconds()
+      flex succeeded, false
+
+      fork
+        mark unsafe
+        save succeeded
+          workload
+            bind stage-index, stage-index
+            bind worker-index, worker-index
+            bind iteration, iteration
+
+      halt take
+        take problem
+        save succeeded, false
+
+      firm elapsed-nanoseconds, subtract(read-nanoseconds(), started-nanoseconds)
+      firm elapsed-milliseconds, divide(to-decimal(elapsed-nanoseconds), 1000000.0)
+
+      worker-latency.record(elapsed-milliseconds)
+
+      save requests, add(requests, 1)
+
+      fork test, not(succeeded)
+        hold
+          save errors, add(errors, 1)
+
+      fork test, is-above(interval-milliseconds, 0)
+        hold
+          firm elapsed-whole-milliseconds, to-number(elapsed-milliseconds)
+          firm remaining-milliseconds
+            subtract(interval-milliseconds, elapsed-whole-milliseconds)
+
+          fork test, is-above(remaining-milliseconds, 0)
+            hold
+              sleep(remaining-milliseconds)
+
+      save iteration, add(iteration, 1)
+
+  back
+    make worker-outcome
+      bind requests, requests
+      bind errors, errors
+      bind latency, worker-latency
+
+# Execute `scenario` asynchronously with concurrent workers per
+# stage, measuring real monotonic wall-clock latency per sample
+# via `@term/base/clock` and feeding the HDR histogram for
+# p50/p95/p99/p999 percentiles and real throughput (RPS).
+task run-scenario-async, mark async
+  take scenario, like load-scenario
+  take workload
+    like task
+      mark async
+      take stage-index, like number
+      take worker-index, like number
+      take iteration, like number
+      like boolean
+  like load-report
+
+  flex combined-latency, make-histogram()
+  flex outcomes, make list
+  flex total-requests, 0
+  flex total-errors, 0
+  flex total-duration, 0
+  firm scenario-start-nanoseconds, read-nanoseconds()
+  firm stage-total, scenario.stages.length
+  firm samples-per-worker, scenario.samples-per-worker
+  flex stage-index, 0
+
+  walk test
+    hook test, is-below(stage-index, stage-total)
+    hook hold
+      firm stage, scenario.stages.get(stage-index)
+      firm concurrency, stage.target-concurrency
+      firm stage-start-nanoseconds, read-nanoseconds()
+
+      flex interval-milliseconds, 0
+
+      fork test
+        and
+          is-above(stage.duration-milliseconds, 0)
+          is-above(samples-per-worker, 0)
+        hold
+          save interval-milliseconds
+            divide(stage.duration-milliseconds, samples-per-worker)
+
+      flex handles, make list
+      flex worker-index, 0
+
+      walk test
+        hook test, is-below(worker-index, concurrency)
+        hook hold
+          firm current-stage, stage-index
+          firm current-worker, worker-index
+          firm current-interval, interval-milliseconds
+          firm handle
+            spawn
+              task
+                mark async
+                like worker-outcome
+
+                back
+                  run-worker-async
+                    bind stage-index, current-stage
+                    bind worker-index, current-worker
+                    bind sample-count, samples-per-worker
+                    bind interval-milliseconds, current-interval
+                    bind workload, workload
+
+          handles.push(handle)
+
+          save worker-index, add(worker-index, 1)
+
+      firm worker-results, wait-all(handles)
+      flex stage-requests, 0
+      flex stage-errors, 0
+
+      walk worker-results
+        take result
+        save stage-requests, add(stage-requests, result.requests)
+        save stage-errors, add(stage-errors, result.errors)
+        save combined-latency, combined-latency.merge(result.latency)
+
+      firm stage-elapsed-nanoseconds
+        subtract(read-nanoseconds(), stage-start-nanoseconds)
+      firm stage-elapsed-milliseconds, divide(stage-elapsed-nanoseconds, 1000000)
+
+      outcomes.push
+        make stage-outcome
+          bind stage-name, stage.name
+          bind duration-milliseconds, stage-elapsed-milliseconds
+          bind target-concurrency, concurrency
+          bind requests, stage-requests
+          bind errors, stage-errors
+
+      save total-requests, add(total-requests, stage-requests)
+      save total-errors, add(total-errors, stage-errors)
+      save total-duration, add(total-duration, stage-elapsed-milliseconds)
+      save stage-index, add(stage-index, 1)
+
+  firm total-elapsed-nanoseconds
+    subtract(read-nanoseconds(), scenario-start-nanoseconds)
+
+  flex error-rate, 0.0
+
+  fork test, is-above(total-requests, 0)
+    hold
+      save error-rate, divide(to-decimal(total-errors), to-decimal(total-requests))
+
+  flex throughput, 0.0
+
+  fork test, is-above(total-elapsed-nanoseconds, 0)
+    hold
+      firm elapsed-seconds, divide(to-decimal(total-elapsed-nanoseconds), 1000000000.0)
+      save throughput, divide(to-decimal(total-requests), elapsed-seconds)
+    hook test, is-above(total-duration, 0)
+    hold
+      firm duration-seconds, divide(to-decimal(total-duration), 1000.0)
+      save throughput, divide(to-decimal(total-requests), duration-seconds)
+
+  back
+    make load-report
+      bind scenario-name, scenario.name
+      bind total-requests, total-requests
+      bind total-errors, total-errors
+      bind error-rate, error-rate
+      bind total-duration-milliseconds, total-duration
+      bind throughput-per-second, throughput
+      bind latency, combined-latency
+      bind p50-milliseconds, combined-latency.percentile(50.0)
+      bind p95-milliseconds, combined-latency.percentile(95.0)
+      bind p99-milliseconds, combined-latency.percentile(99.0)
+      bind p999-milliseconds, combined-latency.percentile(99.9)
+      bind stage-outcomes, outcomes
 
 # Execute `scenario` deterministically across all stages and
 # workers.

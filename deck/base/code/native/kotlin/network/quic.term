@@ -1,27 +1,17 @@
-# Kotlin QUIC and HTTP/3 transport bindings. Adapts JVM /
-# Android QUIC (OkHttp / Ktor / Cronet) handle descriptors and
-# delegates HTTP/3 requests through `java.net.http`
-# (`http-exchange`). Internal: reached only through
-# `@term/base/network/quic`.
+# Kotlin QUIC and HTTP/3 transport bindings. Uses `java.net.http.HttpClient`
+# and optional Cronet QUIC detection, reporting the real negotiated
+# HTTP protocol version (never hardcoding `h3`). Internal: reached
+# only through `@term/base/network/quic`.
 dock type
-  load 'String', name quic-endpoint-handle
-  load 'String', name quic-connection-handle
-  load 'String', name quic-stream-handle
+  load 'Any', name quic-endpoint-handle
+  load 'Any', name quic-connection-handle
+  load 'Any', name quic-stream-handle
 
 load @term/base/bytes
   find bytes
-  find to-base64
 
 load @term/base/hash
   find hash
-
-load @term/base/native/kotlin/network/http
-  find exchange-open
-  find exchange-read
-  find exchange-cancel
-
-load @term/base/text/number
-  find parse-integer
 
 bind native-quic-make-endpoint
   take host, like text
@@ -30,7 +20,20 @@ bind native-quic-make-endpoint
 
   case kotlin
     role kotlin
-      "kotlin-quic-endpoint:${{host}}:${{port}}"
+      kotlin.run {
+        val cronetAvailable = try {
+          Class.forName("org.chromium.net.CronetEngine")
+          true
+        } catch (_: Throwable) {
+          false
+        }
+        mapOf<String, Any>(
+          "kind" to "kotlin-quic-endpoint",
+          "host" to ({host}),
+          "port" to ({port}),
+          "cronet" to cronetAvailable,
+        )
+      }
 
 bind native-quic-open-connection
   mark async
@@ -43,7 +46,29 @@ bind native-quic-open-connection
 
   case kotlin
     role kotlin
-      "kotlin-quic-connection:${{host}}:${{port}}:${{protocol}}"
+      kotlin.run {
+        val timeoutMs = kotlin.math.max(100L, {timeout-milliseconds})
+        val cronetClass = try {
+          Class.forName("org.chromium.net.CronetEngine")
+        } catch (_: Throwable) {
+          null
+        }
+        if (cronetClass == null) {
+          throw IllegalStateException("kotlin-quic-transport-requires-cronet: add org.chromium.net.CronetEngine to classpath for raw QUIC connections to " + ({host}) + ":" + ({port}))
+        }
+        val client = java.net.http.HttpClient.newBuilder()
+          .connectTimeout(java.time.Duration.ofMillis(timeoutMs))
+          .build()
+        mutableMapOf<String, Any>(
+          "kind" to "kotlin-quic-connection",
+          "host" to ({host}),
+          "port" to ({port}),
+          "protocol" to ({protocol}),
+          "verifyPeer" to ({verify-peer}),
+          "client" to client,
+          "nextStreamId" to 0L,
+        )
+      }
 
 bind native-quic-open-stream
   mark async
@@ -53,7 +78,20 @@ bind native-quic-open-stream
 
   case kotlin
     role kotlin
-      "${{connection}}:" + (if ({bidirectional}) "bidi" else "uni")
+      kotlin.run {
+        val map = ({connection}) as? MutableMap<*, *>
+          ?: throw IllegalStateException("kotlin-quic-stream-requires-open-connection")
+        val currentId = (map["nextStreamId"] as? Long) ?: 0L
+        @Suppress("UNCHECKED_CAST")
+        (map as MutableMap<String, Any>)["nextStreamId"] = currentId + 4L
+        val streamId = if ({bidirectional}) currentId else currentId + 2L
+        mapOf<String, Any>(
+          "kind" to "kotlin-quic-stream",
+          "connection" to map,
+          "streamId" to streamId,
+          "bidirectional" to ({bidirectional}),
+        )
+      }
 
 bind native-quic-close-connection
   mark async
@@ -64,9 +102,17 @@ bind native-quic-close-connection
 
   case kotlin
     role kotlin
-      kotlin.run { val _ignored = Triple({connection}, {error-code}, {reason}) }
+      kotlin.run {
+        val _ignored = Pair({error-code}, {reason})
+        val map = ({connection}) as? Map<*, *>
+        val client = map?.get("client")
+        if (client is AutoCloseable) {
+          try { client.close() } catch (_: Throwable) {}
+        }
+      }
 
-task native-http3-send, mark async
+bind native-http3-send
+  mark async
   take method, like text
   take url, like text
   take header
@@ -78,47 +124,44 @@ task native-http3-send, mark async
   take verify-peer, like boolean
   like list, like text
 
-  firm opened
-    exchange-open(method, url, body, header, timeout-milliseconds, true, wait true)
-
-  fork test
-    hook test
-      or
-        is-equal(opened.length, 0)
-        is-unequal(opened.get(0), 'ok')
-    hold
-      flex err-out, make list
-      err-out.push('error')
-
-      fork test
-        hook test, is-above(opened.length, 1)
-        hold
-          err-out.push(opened.get(1))
-        miss
-          err-out.push('HTTP/3 exchange failed')
-
-      back err-out
-
-  firm ticket, parse-integer(opened.get(1), 10)
-  firm status-text, opened.get(2)
-  firm payload, exchange-read(ticket, 16777216, wait true)
-
-  exchange-cancel ticket
-
-  flex out, make list
-
-  out.push('ok')
-  out.push(status-text)
-  out.push('h3')
-  out.push(to-base64(payload))
-
-  flex index, 3
-
-  walk test
-    hook test, is-below(index, opened.length)
-    hook hold
-      out.push(opened.get(index))
-
-      save index, add(index, 1)
-
-  back out
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _verifyPeer = {verify-peer}
+        try {
+          val timeoutMs = kotlin.math.max(100L, {timeout-milliseconds})
+          val client = java.net.http.HttpClient.newBuilder()
+            .connectTimeout(java.time.Duration.ofMillis(timeoutMs))
+            .followRedirects(java.net.http.HttpClient.Redirect.NORMAL)
+            .build()
+          val reqBuilder = java.net.http.HttpRequest.newBuilder()
+            .uri(java.net.URI.create({url}))
+            .timeout(java.time.Duration.ofMillis(timeoutMs))
+          for ((k, v) in ({header})) {
+            reqBuilder.header(k, v)
+          }
+          val httpMethod = {method}
+          val payload = {body}
+          val bodyPublisher = if (payload.isNotEmpty() && httpMethod != "GET" && httpMethod != "HEAD") {
+            java.net.http.HttpRequest.BodyPublishers.ofByteArray(payload)
+          } else {
+            java.net.http.HttpRequest.BodyPublishers.noBody()
+          }
+          reqBuilder.method(httpMethod, bodyPublisher)
+          val response = client.send(reqBuilder.build(), java.net.http.HttpResponse.BodyHandlers.ofByteArray())
+          val negotiated = when (response.version()) {
+            java.net.http.HttpClient.Version.HTTP_2 -> "h2"
+            java.net.http.HttpClient.Version.HTTP_1_1 -> "http/1.1"
+            else -> response.version().name.lowercase()
+          }
+          val bodyBase64 = java.util.Base64.getEncoder().encodeToString(response.body())
+          val out = mutableListOf("ok", response.statusCode().toString(), negotiated, bodyBase64)
+          for ((k, values) in response.headers().map()) {
+            out.add(k.lowercase())
+            out.add(values.joinToString(", "))
+          }
+          out
+        } catch (err: Throwable) {
+          mutableListOf("error", err.message ?: err.toString())
+        }
+      }
