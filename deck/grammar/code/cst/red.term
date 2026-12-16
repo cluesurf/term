@@ -1,0 +1,633 @@
+# Positioned red concrete syntax tree views over immutable
+# `green-tree` arenas.
+#
+# Materializes flat arena-indexed `red-entry` records in a
+# single linear pass so parent, child, sibling, ancestor, span,
+# and offset queries run in O(1) or O(depth) with zero
+# recursion.
+
+load @term/base/list
+  find list
+  find get
+  find length
+  find push
+
+load @term/base/maybe
+  find maybe
+  find some
+  find none
+
+load @term/base/text/unicode
+  find to-runes
+
+load ./green
+  find syntax-kind
+  find green-tree
+  find element-at
+  find render-element
+
+# Exact source byte/rune offsets and 1-based line/column bounds.
+form text-span
+  link start, like number
+  link end, like number
+  link start-line, like number
+  link start-column, like number
+  link end-line, like number
+  link end-column, like number
+
+# Positioned concrete syntax node or token inside a `red-tree`.
+form red-node
+  link identifier, like number
+  link green-index, like number
+  link kind, like syntax-kind
+  link span, like text-span
+  link is-token, like boolean
+
+# Flat arena record storing a positioned node and its structural
+# links inside a `red-tree`.
+form red-entry
+  link node, like red-node
+  link parent-index, like number
+  link child-indices, like list, like number
+  link sibling-position, like number
+
+# Positioned view over an immutable `green-tree`.
+form red-tree
+  link green, like green-tree
+  link entries, like list, like red-entry
+  link root-index, like number
+
+task make-span, mark private
+  take start, like number
+  take end, like number
+  take start-line, like number
+  take start-column, like number
+  take end-line, like number
+  take end-column, like number
+  like text-span
+
+  back
+    make text-span
+      bind start, start
+      bind end, end
+      bind start-line, start-line
+      bind start-column, start-column
+      bind end-line, end-line
+      bind end-column, end-column
+
+task entry-at, mark private
+  take tree, like red-tree
+  take identifier, like number
+  like maybe, like red-entry
+
+  fork test
+    or
+      is-below(identifier, 0)
+      not(is-below(identifier, length(tree.entries)))
+    hold back make none
+
+  back make some, bind value, get(tree.entries, identifier)
+
+# Build a positioned `red-tree` view over an immutable
+# `green-tree` in a single linear pass.
+task from-green
+  take tree, like green-tree
+  like red-tree
+
+  flex entries, like list, like red-entry
+    make list
+  firm total-elements, length(tree.elements)
+
+  fork test
+    or
+      is-below(tree.root-index, 0)
+      not(is-below(tree.root-index, total-elements))
+    hold
+      back
+        make red-tree
+          bind green, tree
+          bind entries, entries
+          bind root-index, -1
+
+  flex work-green, like list, like number
+    make list
+  flex work-parent, like list, like number
+    make list
+  flex work-phase, like list, like number
+    make list
+  flex work-red, like list, like number
+    make list
+
+  push(work-green, tree.root-index)
+  push(work-parent, -1)
+  push(work-phase, 0)
+  push(work-red, -1)
+
+  flex offset, 0
+  flex line, 1
+  flex column, 1
+  firm step-limit, add(multiply(total-elements, 3), 1)
+  flex steps, 0
+
+  walk test, down subtract(step-limit, steps)
+    hook test
+      and
+        is-below(steps, step-limit)
+        is-above(length(work-green), 0)
+    hook hold
+      firm green-index, work-green.pop()
+      firm parent-index, work-parent.pop()
+      firm phase, work-phase.pop()
+      firm pending-red, work-red.pop()
+
+      fork test, is-equal(phase, 0)
+        hold
+          sift element-at(tree, green-index)
+            case none
+
+            case some
+              link value, name element
+              firm red-id, length(entries)
+              flex sibling-pos, 0
+
+              fork test, is-minimum(parent-index, 0)
+                hold
+                  firm parent-entry, get(entries, parent-index)
+                  save sibling-pos, length(parent-entry.child-indices)
+
+                  push(parent-entry.child-indices, red-id)
+
+              sift element
+                case element-token
+                  link token
+                  firm token-start, offset
+                  firm token-start-line, line
+                  firm token-start-column, column
+                  firm runes, to-runes(token.text)
+                  firm rune-limit, length(runes)
+                  flex rune-step, 0
+
+                  walk test
+                    hook test, is-below(rune-step, rune-limit)
+                    hook hold
+                      firm code, get(runes, rune-step)
+                      save offset, add(offset, 1)
+
+                      fork test, is-equal(code, 10)
+                        hold
+                          save line, add(line, 1)
+                          save column, 1
+                        miss
+                          fork test, is-equal(code, 13)
+                            hold
+                              firm next-step, add(rune-step, 1)
+
+                              fork test
+                                and
+                                  is-below(next-step, rune-limit)
+                                  is-equal(get(runes, next-step), 10)
+                                hold
+                                  save column, add(column, 1)
+                                miss
+                                  save line, add(line, 1)
+                                  save column, 1
+                            miss
+                              save column, add(column, 1)
+
+                      save rune-step, add(rune-step, 1)
+
+                  firm token-span
+                    make-span
+                      bind start, token-start
+                      bind end, offset
+                      bind start-line, token-start-line
+                      bind start-column, token-start-column
+                      bind end-line, line
+                      bind end-column, column
+                  firm leaf-node
+                    make red-node
+                      bind identifier, red-id
+                      bind green-index, green-index
+                      bind kind, token.kind
+                      bind span, token-span
+                      bind is-token, true
+                  flex no-children, like list, like number
+                    make list
+                  firm leaf-entry
+                    make red-entry
+                      bind node, leaf-node
+                      bind parent-index, parent-index
+                      bind child-indices, no-children
+                      bind sibling-position, sibling-pos
+
+                  push(entries, leaf-entry)
+
+                case element-node
+                  link node
+                  firm open-span
+                    make-span
+                      bind start, offset
+                      bind end, offset
+                      bind start-line, line
+                      bind start-column, column
+                      bind end-line, line
+                      bind end-column, column
+                  firm branch-node
+                    make red-node
+                      bind identifier, red-id
+                      bind green-index, green-index
+                      bind kind, node.kind
+                      bind span, open-span
+                      bind is-token, false
+                  flex child-slots, like list, like number
+                    make list
+                  firm branch-entry
+                    make red-entry
+                      bind node, branch-node
+                      bind parent-index, parent-index
+                      bind child-indices, child-slots
+                      bind sibling-position, sibling-pos
+
+                  push(entries, branch-entry)
+                  push(work-green, green-index)
+                  push(work-parent, parent-index)
+                  push(work-phase, 1)
+                  push(work-red, red-id)
+
+                  firm child-count, length(node.children)
+                  flex child-step, 0
+
+                  walk test
+                    hook test, is-below(child-step, child-count)
+                    hook hold
+                      firm reverse-slot, subtract(subtract(child-count, 1), child-step)
+
+                      push(work-green, get(node.children, reverse-slot))
+                      push(work-parent, red-id)
+                      push(work-phase, 0)
+                      push(work-red, -1)
+
+                      save child-step, add(child-step, 1)
+        miss
+          fork test
+            and
+              is-minimum(pending-red, 0)
+              is-below(pending-red, length(entries))
+            hold
+              firm existing, get(entries, pending-red)
+              firm closed-span
+                make-span
+                  bind start, existing.node.span.start
+                  bind end, offset
+                  bind start-line, existing.node.span.start-line
+                  bind start-column, existing.node.span.start-column
+                  bind end-line, line
+                  bind end-column, column
+              firm updated-node
+                make red-node
+                  bind identifier, existing.node.identifier
+                  bind green-index, existing.node.green-index
+                  bind kind, existing.node.kind
+                  bind span, closed-span
+                  bind is-token, existing.node.is-token
+              firm updated-entry
+                make red-entry
+                  bind node, updated-node
+                  bind parent-index, existing.parent-index
+                  bind child-indices, existing.child-indices
+                  bind sibling-position, existing.sibling-position
+
+              entries.set(pending-red, updated-entry)
+
+      save steps, add(steps, 1)
+
+  back
+    make red-tree
+      bind green, tree
+      bind entries, entries
+      bind root-index, 0
+
+# Return the root node of `tree`, or `none` when empty.
+task root
+  take tree, like red-tree
+  like maybe, like red-node
+
+  sift entry-at(tree, tree.root-index)
+    case none
+      back make none
+    case some
+      link value, name entry
+      back make some, bind value, entry.node
+
+# Look up a positioned node by arena `identifier`.
+task node-at-id
+  take tree, like red-tree
+  take identifier, like number
+  like maybe, like red-node
+
+  sift entry-at(tree, identifier)
+    case none
+      back make none
+    case some
+      link value, name entry
+      back make some, bind value, entry.node
+
+# Return the syntax kind of `node`.
+task kind
+  take node, like red-node
+  like syntax-kind
+
+  back node.kind
+
+# Return the source span of `node`.
+task span
+  take node, like red-node
+  like text-span
+
+  back node.span
+
+# Render the exact lossless source text covered by `node`.
+task text
+  take tree, like red-tree
+  take node, like red-node
+  like text
+
+  back render-element(tree.green, node.green-index)
+
+# Return the immediate parent of `node`, or `none` for the root.
+task parent
+  take tree, like red-tree
+  take node, like red-node
+  like maybe, like red-node
+
+  sift entry-at(tree, node.identifier)
+    case none
+      back make none
+    case some
+      link value, name entry
+      back node-at-id(tree, entry.parent-index)
+
+# Return the direct children of `node` in source order.
+task children
+  take tree, like red-tree
+  take node, like red-node
+  like list, like red-node
+
+  flex result, like list, like red-node
+    make list
+
+  sift entry-at(tree, node.identifier)
+    case none
+      back result
+
+    case some
+      link value, name entry
+
+      walk entry.child-indices
+        take child-id
+
+        sift entry-at(tree, child-id)
+          case none
+          case some
+            link value, name child-entry
+            push(result, child-entry.node)
+
+      back result
+
+# Return the first direct child of `node`, or `none` for leaves.
+task first-child
+  take tree, like red-tree
+  take node, like red-node
+  like maybe, like red-node
+
+  sift entry-at(tree, node.identifier)
+    case none
+      back make none
+    case some
+      link value, name entry
+
+      fork test, is-equal(length(entry.child-indices), 0)
+        hold back make none
+
+      back node-at-id(tree, get(entry.child-indices, 0))
+
+# Return the immediately following sibling of `node`, or `none`.
+task next-sibling
+  take tree, like red-tree
+  take node, like red-node
+  like maybe, like red-node
+
+  sift entry-at(tree, node.identifier)
+    case none
+      back make none
+
+    case some
+      link value, name entry
+
+      sift entry-at(tree, entry.parent-index)
+        case none
+          back make none
+
+        case some
+          link value, name parent-entry
+          firm next-slot, add(entry.sibling-position, 1)
+
+          fork test, not(is-below(next-slot, length(parent-entry.child-indices)))
+            hold back make none
+
+          back node-at-id(tree, get(parent-entry.child-indices, next-slot))
+
+# Return the immediately preceding sibling of `node`, or `none`.
+task previous-sibling
+  take tree, like red-tree
+  take node, like red-node
+  like maybe, like red-node
+
+  sift entry-at(tree, node.identifier)
+    case none
+      back make none
+
+    case some
+      link value, name entry
+
+      fork test, is-below(entry.sibling-position, 1)
+        hold back make none
+
+      sift entry-at(tree, entry.parent-index)
+        case none
+          back make none
+        case some
+          link value, name parent-entry
+          firm previous-slot, subtract(entry.sibling-position, 1)
+
+          back node-at-id(tree, get(parent-entry.child-indices, previous-slot))
+
+# Return all ancestors of `node` ordered from immediate parent
+# up to the document root.
+task ancestors
+  take tree, like red-tree
+  take node, like red-node
+  like list, like red-node
+
+  flex chain, like list, like red-node
+    make list
+  flex current-id, node.identifier
+  firm step-limit, add(length(tree.entries), 1)
+  flex steps, 0
+
+  walk test, down subtract(step-limit, steps)
+    hook test
+      and
+        is-below(steps, step-limit)
+        is-minimum(current-id, 0)
+    hook hold
+      sift entry-at(tree, current-id)
+        case none
+          save current-id, -1
+
+        case some
+          link value, name entry
+          save current-id, entry.parent-index
+
+          sift entry-at(tree, current-id)
+            case none
+            case some
+              link value, name parent-entry
+              push(chain, parent-entry.node)
+
+      save steps, add(steps, 1)
+
+  back chain
+
+# Locate the leaf token covering `offset`
+# (`start <= offset < end`).
+task token-at-offset
+  take tree, like red-tree
+  take offset, like number
+  like maybe, like red-node
+
+  sift entry-at(tree, tree.root-index)
+    case none
+      back make none
+
+    case some
+      link value, name root-entry
+
+      fork test
+        or
+          is-below(offset, root-entry.node.span.start)
+          not(is-below(offset, root-entry.node.span.end))
+        hold back make none
+
+      flex current-id, tree.root-index
+      firm step-limit, add(length(tree.entries), 1)
+      flex steps, 0
+
+      walk test, down subtract(step-limit, steps)
+        hook test, is-below(steps, step-limit)
+        hook hold
+          save steps, add(steps, 1)
+
+          sift entry-at(tree, current-id)
+            case none
+              back make none
+
+            case some
+              link value, name entry
+
+              fork test, entry.node.is-token
+                hold back make some, bind value, entry.node
+
+              flex next-id, -1
+
+              walk entry.child-indices
+                take child-id
+
+                fork test, is-below(next-id, 0)
+                  hold
+                    sift entry-at(tree, child-id)
+                      case none
+
+                      case some
+                        link value, name child-entry
+
+                        fork test
+                          hook test
+                            and
+                              is-minimum(offset, child-entry.node.span.start)
+                              is-below(offset, child-entry.node.span.end)
+                          hold
+                            save next-id, child-id
+
+              fork test, is-below(next-id, 0)
+                hold back make none
+
+              save current-id, next-id
+
+      back make none
+
+# Locate the deepest node whose span covers `[start, end]`.
+task node-at-span
+  take tree, like red-tree
+  take start, like number
+  take end, like number
+  like maybe, like red-node
+
+  fork test, is-below(end, start)
+    hold back make none
+
+  sift entry-at(tree, tree.root-index)
+    case none
+      back make none
+
+    case some
+      link value, name root-entry
+
+      fork test
+        or
+          is-below(start, root-entry.node.span.start)
+          is-above(end, root-entry.node.span.end)
+        hold back make none
+
+      flex current-id, tree.root-index
+      firm step-limit, add(length(tree.entries), 1)
+      flex steps, 0
+
+      walk test, down subtract(step-limit, steps)
+        hook test, is-below(steps, step-limit)
+        hook hold
+          save steps, add(steps, 1)
+
+          sift entry-at(tree, current-id)
+            case none
+              back make none
+
+            case some
+              link value, name entry
+              flex tighter-id, -1
+
+              walk entry.child-indices
+                take child-id
+
+                fork test, is-below(tighter-id, 0)
+                  hold
+                    sift entry-at(tree, child-id)
+                      case none
+
+                      case some
+                        link value, name child-entry
+
+                        fork test
+                          hook test
+                            and
+                              is-minimum(start, child-entry.node.span.start)
+                              is-maximum(end, child-entry.node.span.end)
+                          hold
+                            save tighter-id, child-id
+
+              fork test, is-below(tighter-id, 0)
+                hold back make some, bind value, entry.node
+
+              save current-id, tighter-id
+
+      back node-at-id(tree, current-id)
