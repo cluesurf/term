@@ -1,0 +1,899 @@
+# Comprehensive test suite for Layer 1 embeddable
+# `@term/runtime`:
+#
+# - Live WebAssembly module compilation, instantiation, export
+#   execution, fuel caps, and fail-closed binary validation
+# - WASI Preview 1/2 deny-by-default policy and path confinement
+# - WASI Component Model WIT rendering and import allow-list checks
+# - Bytecode IR binary encode/decode round-trip and static verifier
+# - Deterministic fuel-metered bytecode VM (arithmetic, loops,
+#   host dispatch, infinite-loop out-of-fuel termination, traps)
+# - Unified runtime sandbox capability and budget enforcement
+# - Unified `@term/runtime/foreign` ABI, bindgen, library, and bridge facade
+# - Embeddable plugin manifest verification and lifecycle registry
+
+load @term/base/bytes
+  find from-text
+
+load @term/base/hash
+  find hash
+  find set, name hash-set
+
+load @term/base/list
+  find list
+  find push
+  find get, name list-get
+  find length, name list-length
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/runtime/wasm/host
+  find wasm-limits
+  find wasm-error
+  find default-wasm-limits
+  find has-wasm-magic
+  find build-minimal-add-wasm
+  find build-minimal-multiply-wasm
+  find compile-wasm-bytes
+  find instantiate-wasm
+  find call-wasm-export
+
+load @term/runtime/wasm/wasi
+  find wasi-preopen
+  find wasi-clock-grant
+  find wasi-configuration
+  find wasi-path-error
+  find default-wasi-policy
+  find default-wasi-configuration
+  find validate-wasi-path
+
+load @term/runtime/wasm/component
+  find wit-type
+  find wit-parameter
+  find wit-function
+  find wit-interface
+  find wit-world
+  find render-wit-type
+  find render-wit-interface
+  find render-wit-world
+  find validate-component-imports
+
+load @term/runtime/vm/bytecode
+  find instruction
+  find bytecode-program
+  find bytecode-error
+  find encode-bytecode
+  find decode-bytecode
+  find verify-bytecode
+
+load @term/runtime/vm/interpreter
+  find vm-value
+  find vm-limits
+  find vm-error
+  find vm-host-binding
+  find default-vm-limits
+  find run-bytecode
+
+load @term/runtime/vm/sandbox
+  find runtime-capability
+  find runtime-sandbox-policy
+  find sandbox-usage
+  find sandbox-violation
+  find default-pure-sandbox
+  find sandbox-allows
+  find sandbox-allows-all
+  find enforce-sandbox-budget
+  find to-vm-limits
+
+load @term/runtime/foreign
+  find abi-data-model
+  find c-type
+  find c-struct-field
+  find foreign-struct
+  find foreign-parameter
+  find foreign-function
+  find compute-struct-layout
+  find emit-c-header
+  find make-library-loader
+  find registered-library
+  find register-library
+  find symbol-signature
+  find calling-convention
+  find library-descriptor
+  find open-library
+  find bridge-target
+  find bridge-ownership
+  find bridge-abi-type
+  find bridge-parameter
+  find bridge-operation
+  find bridge-contract
+  find validate-bridge-contract
+
+load @term/runtime/plugin/loader
+  find plugin-manifest
+  find plugin-error
+  find make-plugin-registry
+  find register-plugin
+  find resolve-plugin
+  find disable-plugin
+  find list-plugins
+
+# Helper host callback for bytecode VM host-call test.
+task host-double-value
+  take arguments, like list, like vm-value
+  like result
+    like vm-value
+    like text
+
+  fork test, is-unequal(list-length(arguments), 1)
+    hold
+      back make error, bind value, 'double expects exactly 1 argument'
+
+  firm input, list-get(arguments, 0)
+
+  sift input
+    case number-value
+      link value, name number-input
+      back
+        make okay
+          bind value, make vm-value.number-value, bind value, multiply(number-input, 2)
+    miss back make error, bind value, 'double expects a number'
+
+# ---- 1. Live WebAssembly host execution tests ----
+
+test 'wasm host: compiles and executes live add(19, 23) and multiply(6, 7) modules'
+  firm add-bytes, build-minimal-add-wasm()
+
+  want hold, has-wasm-magic(add-bytes)
+
+  firm limits, default-wasm-limits()
+
+  sift compile-wasm-bytes('math-add', add-bytes, limits)
+    case error
+      want hold, false
+
+    case okay
+      link value, name compiled
+      want hold, is-equal(compiled.name, 'math-add')
+      want hold, is-equal(list-length(compiled.export-names), 1)
+      want hold, is-equal(list-get(compiled.export-names, 0), 'add')
+
+      sift instantiate-wasm(compiled)
+        case error
+          want hold, false
+
+        case okay
+          link value, name instance
+          flex call-args, make list
+
+          push(call-args, 19)
+          push(call-args, 23)
+
+          sift call-wasm-export(instance, 'add', call-args)
+            case error
+              want hold, false
+            case okay
+              link value, name sum
+              want hold, is-equal(sum, 42)
+
+          sift call-wasm-export(instance, 'missing-export', call-args)
+            case okay
+              want hold, false
+
+            case error
+              link value, name failure
+
+              sift failure
+                case export-not-found
+                  want hold, true
+                miss want hold, false
+
+  firm multiply-bytes, build-minimal-multiply-wasm()
+
+  sift compile-wasm-bytes('math-multiply', multiply-bytes, limits)
+    case error
+      want hold, false
+
+    case okay
+      link value, name compiled
+
+      sift instantiate-wasm(compiled)
+        case error
+          want hold, false
+
+        case okay
+          link value, name instance
+          flex mul-args, make list
+
+          push(mul-args, 6)
+          push(mul-args, 7)
+
+          sift call-wasm-export(instance, 'multiply', mul-args)
+            case error
+              want hold, false
+            case okay
+              link value, name product
+              want hold, is-equal(product, 42)
+
+test 'wasm host: enforces fuel caps, size caps, and rejects invalid magic bytes'
+  firm invalid-bytes, from-text('not-a-wasm-module')
+
+  want hold, not(has-wasm-magic(invalid-bytes))
+
+  sift compile-wasm-bytes('bad', invalid-bytes, default-wasm-limits())
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case invalid-binary
+          want hold, true
+        miss want hold, false
+
+  firm tiny-size-limits
+    make wasm-limits
+      bind maximum-memory-pages, 1
+      bind maximum-table-elements, 16
+      bind fuel-budget, 10
+      bind maximum-module-bytes, 12
+
+  sift compile-wasm-bytes('oversized', build-minimal-add-wasm(), tiny-size-limits)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case limit-exceeded
+          want hold, true
+        miss want hold, false
+
+  firm one-shot-limits
+    make wasm-limits
+      bind maximum-memory-pages, 16
+      bind maximum-table-elements, 64
+      bind fuel-budget, 1
+      bind maximum-module-bytes, 4096
+
+  sift compile-wasm-bytes('one-shot', build-minimal-add-wasm(), one-shot-limits)
+    case error
+      want hold, false
+
+    case okay
+      link value, name compiled
+
+      sift instantiate-wasm(compiled)
+        case error
+          want hold, false
+
+        case okay
+          link value, name instance
+          flex call-args, make list
+
+          push(call-args, 2)
+          push(call-args, 3)
+
+          want hold, call-wasm-export(instance, 'add', call-args).is-okay()
+
+          sift call-wasm-export(instance, 'add', call-args)
+            case okay
+              want hold, false
+
+            case error
+              link value, name failure
+
+              sift failure
+                case limit-exceeded
+                  want hold, true
+                miss want hold, false
+
+# ---- 2. WASI configuration and fail-closed path confinement tests ----
+
+test 'wasi confinement: permits confined paths and blocks traversal and escapes'
+  firm default-configuration, default-wasi-configuration()
+
+  want hold, not(default-configuration.policy.allow-network)
+  want hold, not(default-configuration.policy.allow-random)
+  want hold, not(default-configuration.policy.allow-environment-variables)
+
+  flex preopens, make list
+
+  push preopens
+    make wasi-preopen
+      bind guest-path, '/data'
+      bind host-path, '/srv/sandbox/data'
+      bind read-only, true
+  push preopens
+    make wasi-preopen
+      bind guest-path, '/work'
+      bind host-path, '/srv/sandbox/work'
+      bind read-only, false
+
+  firm configuration
+    make wasi-configuration
+      bind preopens, preopens
+      bind arguments, make list
+      bind environment, make hash
+      bind policy, default-wasi-policy()
+
+  sift validate-wasi-path(configuration, '/data/schema.json', false)
+    case error
+      want hold, false
+    case okay
+      link value, name resolved
+      want hold, is-equal(resolved.preopen-host, '/srv/sandbox/data')
+      want hold, is-equal(resolved.relative-path, 'schema.json')
+      want hold, resolved.read-only
+
+  sift validate-wasi-path(configuration, '/data/schema.json', true)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case write-denied
+          want hold, true
+        miss want hold, false
+
+  want hold
+    validate-wasi-path(configuration, '/work/output/result.bin', true).is-okay()
+
+  sift validate-wasi-path(configuration, '/work/../etc/passwd', false)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case traversal-escape
+          want hold, true
+        miss want hold, false
+
+  sift validate-wasi-path(configuration, '/work\\..\\secret', false)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case traversal-escape
+          want hold, true
+        miss want hold, false
+
+  sift validate-wasi-path(configuration, '/work-secret/keys.txt', false)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case outside-preopen
+          want hold, true
+        miss want hold, false
+
+  sift validate-wasi-path(configuration, '', false)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case empty-path
+          want hold, true
+        miss want hold, false
+
+# ---- 3. WASI Component Model WIT rendering and validation tests ----
+
+test 'wasm component: renders WIT interfaces and validates import allow-lists'
+  flex parameters, make list
+
+  push parameters
+    make wit-parameter
+      bind name, 'payload'
+      bind parameter-type
+        make wit-type.list-type, bind element-type, make wit-type.u8-type
+
+  flex functions, make list
+
+  push functions
+    make wit-function
+      bind name, 'digest'
+      bind parameters, parameters
+      bind result-type
+        make some
+          bind value
+            make wit-type.result-type
+              bind okay-type, make some, bind value, make wit-type.string-type
+              bind error-type, make some, bind value, make wit-type.string-type
+
+  firm hash-interface
+    make wit-interface
+      bind package-namespace, 'term'
+      bind package-name, 'crypto'
+      bind interface-name, 'hasher'
+      bind version, '0.2.0'
+      bind functions, functions
+  firm rendered-interface, render-wit-interface(hash-interface)
+
+  want hold, text-contains(rendered-interface, 'package term:crypto@0.2.0;')
+  want hold, text-contains(rendered-interface, 'interface hasher {')
+  want hold
+    text-contains rendered-interface
+      'digest: func(payload: list<u8>) -> result<string, string>;'
+
+  flex imports, make list
+  push(imports, hash-interface)
+
+  firm world
+    make wit-world
+      bind name, 'plugin-worker'
+      bind imports, imports
+      bind exports, make list
+  firm rendered-world, render-wit-world(world)
+
+  want hold, text-contains(rendered-world, 'world plugin-worker {')
+  want hold, text-contains(rendered-world, 'import term:crypto/hasher@0.2.0;')
+
+  flex allowed, make list
+  push(allowed, 'term:crypto/hasher')
+
+  want hold, is-equal(list-length(validate-component-imports(world, allowed)), 0)
+
+  flex empty-allowed, make list
+
+  want hold, is-above(list-length(validate-component-imports(world, empty-allowed)), 0)
+
+# ---- 4. Bytecode IR encode/decode/verify and VM interpreter tests ----
+
+test 'vm bytecode: binary encode/decode round-trip and static verification checks'
+  flex instructions, make list
+
+  push instructions, make instruction.push-number, bind value, -125
+  push instructions, make instruction.store-local, bind slot, 0
+  push instructions, make instruction.load-local, bind slot, 0
+  push instructions, make instruction.push-number, bind value, 167
+  push(instructions, make instruction.add)
+  push(instructions, make instruction.return-value)
+
+  firm program
+    make bytecode-program
+      bind name, 'signed-roundtrip'
+      bind local-count, 1
+      bind instructions, instructions
+  firm encoded, encode-bytecode(program)
+
+  sift decode-bytecode(encoded)
+    case error
+      want hold, false
+
+    case okay
+      link value, name decoded
+      want hold, is-equal(decoded.name, 'signed-roundtrip')
+      want hold, is-equal(decoded.local-count, 1)
+      want hold, is-equal(list-length(decoded.instructions), 6)
+
+      sift verify-bytecode(decoded, 16)
+        case error
+          want hold, false
+        case okay
+          link value, name verification
+          want hold, is-equal(verification.instruction-count, 6)
+          want hold, is-equal(verification.maximum-stack-depth, 2)
+
+      sift run-bytecode(decoded, default-vm-limits(), make hash)
+        case error
+          want hold, false
+
+        case okay
+          link value, name outcome
+
+          sift outcome.value
+            case number-value
+              link value, name answer
+              want hold, is-equal(answer, 42)
+            miss want hold, false
+
+  # Bad header and out-of-bounds jump targets fail closed.
+  want hold, decode-bytecode(from-text('BAD!')).is-error()
+
+  flex bad-jump, make list
+
+  push bad-jump, make instruction.jump, bind target, 99
+
+  firm invalid-program
+    make bytecode-program
+      bind name, 'bad-jump'
+      bind local-count, 0
+      bind instructions, bad-jump
+
+  sift verify-bytecode(invalid-program, 16)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case invalid-jump-target
+          want hold, true
+        miss want hold, false
+
+test 'vm interpreter: runs loops, host calls, and halts infinite loop on fuel'
+  # Sum 1 + 2 + ... + 10 using local 0 (accumulator) and local 1
+  # (counter).
+  flex fixed-sum-code, make list
+
+  push fixed-sum-code, make instruction.push-number, bind value, 0
+  push fixed-sum-code, make instruction.store-local, bind slot, 0
+  push fixed-sum-code, make instruction.push-number, bind value, 1
+  push fixed-sum-code, make instruction.store-local, bind slot, 1
+  push fixed-sum-code, make instruction.load-local, bind slot, 1
+  push fixed-sum-code, make instruction.push-number, bind value, 11
+  push(fixed-sum-code, make instruction.less-than)
+  push fixed-sum-code, make instruction.jump-if-false, bind target, 17
+  push fixed-sum-code, make instruction.load-local, bind slot, 0
+  push fixed-sum-code, make instruction.load-local, bind slot, 1
+  push(fixed-sum-code, make instruction.add)
+  push fixed-sum-code, make instruction.store-local, bind slot, 0
+  push fixed-sum-code, make instruction.load-local, bind slot, 1
+  push fixed-sum-code, make instruction.push-number, bind value, 1
+  push(fixed-sum-code, make instruction.add)
+  push fixed-sum-code, make instruction.store-local, bind slot, 1
+  push fixed-sum-code, make instruction.jump, bind target, 4
+  push fixed-sum-code, make instruction.load-local, bind slot, 0
+  push(fixed-sum-code, make instruction.return-value)
+
+  firm loop-program
+    make bytecode-program
+      bind name, 'sum-one-to-ten'
+      bind local-count, 2
+      bind instructions, fixed-sum-code
+
+  sift run-bytecode(loop-program, default-vm-limits(), make hash)
+    case error
+      want hold, false
+
+    case okay
+      link value, name outcome
+      want hold, is-above(outcome.steps-executed, 100)
+
+      sift outcome.value
+        case number-value
+          link value, name sum
+          want hold, is-equal(sum, 55)
+        miss want hold, false
+
+  # Host-function call dispatch (`double(21) == 42`).
+  flex host-table
+    like hash
+      like text
+      like vm-host-binding
+    make hash
+
+  hash-set host-table
+    'double'
+    make vm-host-binding
+      bind name, 'double'
+      bind handler, host-double-value
+
+  flex host-code, make list
+
+  push host-code, make instruction.push-number, bind value, 21
+  push host-code
+    make instruction.call-host
+      bind host-name, 'double'
+      bind argument-count, 1
+  push host-code, make instruction.return-value
+
+  firm host-program
+    make bytecode-program
+      bind name, 'call-double'
+      bind local-count, 0
+      bind instructions, host-code
+
+  sift run-bytecode(host-program, default-vm-limits(), host-table)
+    case error
+      want hold, false
+
+    case okay
+      link value, name outcome
+
+      sift outcome.value
+        case number-value
+          link value, name answer
+          want hold, is-equal(answer, 42)
+        miss want hold, false
+
+  # Infinite loop deterministically terminates with
+  # `out-of-fuel`.
+  flex infinite-code, make list
+
+  push infinite-code, make instruction.jump, bind target, 0
+
+  firm infinite-program
+    make bytecode-program
+      bind name, 'infinite-spin'
+      bind local-count, 0
+      bind instructions, infinite-code
+  firm tight-limits
+    make vm-limits
+      bind fuel-budget, 25
+      bind maximum-stack-depth, 16
+      bind maximum-locals, 4
+
+  sift run-bytecode(infinite-program, tight-limits, make hash)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case out-of-fuel
+          link steps-executed
+          want hold, is-equal(steps-executed, 25)
+        miss want hold, false
+
+  # Division by zero traps cleanly.
+  flex div-zero-code, make list
+
+  push div-zero-code, make instruction.push-number, bind value, 10
+  push div-zero-code, make instruction.push-number, bind value, 0
+  push(div-zero-code, make instruction.divide)
+  push(div-zero-code, make instruction.return-value)
+
+  firm div-zero-program
+    make bytecode-program
+      bind name, 'div-zero'
+      bind local-count, 0
+      bind instructions, div-zero-code
+
+  sift run-bytecode(div-zero-program, default-vm-limits(), make hash)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case division-by-zero
+          want hold, true
+        miss want hold, false
+
+# ---- 5. Unified runtime sandbox policy tests ----
+
+test 'vm sandbox: enforces deny-by-default capabilities and resource budgets'
+  firm pure-policy, default-pure-sandbox()
+
+  want hold, sandbox-allows(pure-policy, make runtime-capability.pure-compute)
+  want hold, not(sandbox-allows(pure-policy, make runtime-capability.network-connect))
+  want hold, not(sandbox-allows(pure-policy, make runtime-capability.write-filesystem))
+
+  flex requested, make list
+
+  push(requested, make runtime-capability.pure-compute)
+  push(requested, make runtime-capability.network-connect)
+
+  want hold, is-equal(list-length(sandbox-allows-all(pure-policy, requested)), 1)
+
+  firm within-budget
+    make sandbox-usage
+      bind fuel-used, 500
+      bind memory-bytes-used, 4096
+      bind wall-milliseconds-used, 12
+      bind stack-depth-used, 8
+
+  want hold, enforce-sandbox-budget(pure-policy, within-budget).is-okay()
+
+  firm over-memory
+    make sandbox-usage
+      bind fuel-used, 500
+      bind memory-bytes-used, 99999999
+      bind wall-milliseconds-used, 12
+      bind stack-depth-used, 8
+
+  sift enforce-sandbox-budget(pure-policy, over-memory)
+    case okay
+      want hold, false
+
+    case error
+      link value, name violation
+
+      sift violation
+        case memory-budget-exceeded
+          want hold, true
+        miss want hold, false
+
+  firm derived-limits, to-vm-limits(pure-policy)
+
+  want hold, is-equal(derived-limits.fuel-budget, pure-policy.maximum-fuel)
+
+# ---- 6. Unified @term/runtime/foreign ABI and bridge facade tests ----
+
+test 'runtime foreign: re-exports C ABI, bindgen, library, and bridge contracts'
+  flex fields, make list
+
+  push fields
+    make c-struct-field
+      bind name, 'tag'
+      bind field-type, make c-type.uint8
+  push fields
+    make c-struct-field
+      bind name, 'payload'
+      bind field-type, make c-type.uint64
+
+  firm record
+    make foreign-struct
+      bind name, 'plugin-frame'
+      bind fields, fields
+      bind packed, false
+      bind minimum-alignment, 1
+  firm layout, compute-struct-layout(record, make abi-data-model.lp64)
+
+  want hold, is-equal(layout.total-size, 16)
+  want hold, is-equal(layout.alignment, 8)
+
+  flex structs, make list
+  push(structs, record)
+
+  firm header
+    emit-c-header
+      bind guard-name, 'term-runtime-frame-h'
+      bind structs, structs
+      bind functions, make list
+
+  want hold, text-contains(header, 'typedef struct plugin_frame {')
+
+  firm loader, make-library-loader()
+  flex symbols
+    like hash
+      like text
+      like number
+    make hash
+
+  hash-set(symbols, 'term_plugin_init', 2048)
+  register-library
+    bind loader, loader
+    bind entry
+      make registered-library
+        bind library-name, 'libplugin'
+        bind resolved-path, '/usr/lib/libplugin.dylib'
+        bind content-hash, 'sha256:cafe'
+        bind is-signed, true
+        bind symbol-addresses, symbols
+
+  flex required, make list
+
+  push required
+    make symbol-signature
+      bind name, 'term_plugin_init'
+      bind parameter-types, make list
+      bind return-type, make c-type.int32
+      bind convention, make calling-convention.c-default
+      bind variadic, false
+      bind floating-point-unsafe, false
+
+  firm descriptor
+    make library-descriptor
+      bind name, 'libplugin'
+      bind search-paths, make list
+      bind required-symbols, required
+      bind expected-hash, make some, bind value, 'sha256:cafe'
+      bind require-signature, true
+
+  want hold, open-library(loader, descriptor).is-okay()
+
+  flex targets, make list
+
+  push(targets, make bridge-target.rust)
+  push(targets, make bridge-target.node)
+
+  firm contract
+    make bridge-contract
+      bind name, 'runtime-plugin-host'
+      bind origin-deck, '@term/runtime'
+      bind targets, targets
+      bind unsupported, make list
+      bind operations, make list
+      bind dependencies, make list
+
+  want hold, is-equal(list-length(validate-bridge-contract(contract)), 0)
+
+# ---- 7. Embeddable plugin registry tests ----
+
+test 'plugin loader: verifies manifests, policy caps, duplicates, and disable'
+  firm policy, default-pure-sandbox()
+  firm registry, make-plugin-registry(policy)
+  flex pure-caps, make list
+
+  push(pure-caps, make runtime-capability.pure-compute)
+
+  flex exports, make list
+  push(exports, 'transform')
+
+  firm valid-manifest
+    make plugin-manifest
+      bind identifier, 'surf.term.markdown'
+      bind version, '1.0.0'
+      bind entry-point, 'transform'
+      bind content-digest, 'sha256:deadbeef'
+      bind required-capabilities, pure-caps
+      bind exported-functions, exports
+
+  sift register-plugin(registry, valid-manifest)
+    case error
+      want hold, false
+    case okay
+      link value, name admitted
+      want hold, is-equal(admitted.load-order, 1)
+
+  # Duplicate registration fails closed.
+  sift register-plugin(registry, valid-manifest)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case duplicate-plugin
+          want hold, true
+        miss want hold, false
+
+  # Requesting ungranted network capability fails closed.
+  flex net-caps, make list
+
+  push(net-caps, make runtime-capability.network-connect)
+
+  firm disallowed-manifest
+    make plugin-manifest
+      bind identifier, 'surf.term.crawler'
+      bind version, '1.0.0'
+      bind entry-point, 'fetch'
+      bind content-digest, 'sha256:1234'
+      bind required-capabilities, net-caps
+      bind exported-functions, exports
+
+  sift register-plugin(registry, disallowed-manifest)
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case capability-not-permitted
+          want hold, true
+        miss want hold, false
+
+  want hold, is-equal(list-length(list-plugins(registry)), 1)
+  want hold, resolve-plugin(registry, 'surf.term.markdown').is-okay()
+  want hold, disable-plugin(registry, 'surf.term.markdown').is-okay()
+
+  sift resolve-plugin(registry, 'surf.term.markdown')
+    case okay
+      want hold, false
+
+    case error
+      link value, name failure
+
+      sift failure
+        case plugin-disabled
+          want hold, true
+        miss want hold, false

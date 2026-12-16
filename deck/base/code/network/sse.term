@@ -1,0 +1,357 @@
+# Server-Sent Events (WHATWG HTML Living Standard Section 9.2)
+# streaming parser and wire formatter. Handles multi-line
+# `data:`, `event:`, `id:`, `retry:`, comment lines (`:`), CRLF
+# / CR / LF line endings, UTF-8 BOM stripping, and arbitrary
+# chunk boundaries.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find index-of
+  find split
+  find starts-with
+  find substring
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load @term/base/text-builder
+  find make-text-builder
+
+form sse-event
+  link event-type, like text
+  link data, like text
+  link identifier, like maybe, head text
+  link retry-milliseconds, like maybe, head number
+
+form sse-parser, mark shared
+  link buffer, like text
+  link pending-carriage-return, like boolean
+  link event-type-buffer, like text
+  link data-lines, like list, like text
+  link has-data, like boolean
+  link last-event-identifier, like maybe, head text
+  link retry-milliseconds, like maybe, head number
+  link started, like boolean
+
+# Create a fresh streaming Server-Sent Events parser.
+task make-sse-parser
+  like sse-parser
+
+  flex data-lines, like list, like text
+    make list
+  firm empty-id, like maybe, head text
+    make none
+  firm empty-retry, like maybe, head number
+    make none
+
+  back
+    make sse-parser
+      bind buffer, ''
+      bind pending-carriage-return, false
+      bind event-type-buffer, ''
+      bind data-lines, data-lines
+      bind has-data, false
+      bind last-event-identifier, empty-id
+      bind retry-milliseconds, empty-retry
+      bind started, false
+
+task is-all-ascii-digits, mark private
+  take value, like text
+  like boolean
+
+  firm runes, to-runes(value)
+  firm total, runes.length
+
+  fork test
+    hook test, is-equal(total, 0)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, runes.get(index)
+
+      fork test
+        hook test, or(is-below(code, 48), is-above(code, 57))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+task contains-nul-rune, mark private
+  take value, like text
+  like boolean
+
+  firm runes, to-runes(value)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, runes.length)
+    hook hold
+      fork test
+        hook test, is-equal(runes.get(index), 0)
+        hold back true
+
+      save index, add(index, 1)
+
+  back false
+
+task join-lines-with-lf, mark private
+  take lines, like list, like text
+  like text
+
+  firm builder, make-text-builder()
+  flex index, 0
+  firm total, lines.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      fork test
+        hook test, is-above(index, 0)
+        hold
+          builder.append('\n')
+
+      builder.append(lines.get(index))
+
+      save index, add(index, 1)
+
+  back builder.finish()
+
+task dispatch-sse-event, mark private
+  take parser, like sse-parser
+  take events, like list, like sse-event
+  like void
+
+  fork test
+    hook test, not(parser.has-data)
+    hold
+      save parser.event-type-buffer, ''
+      back
+
+  flex resolved-type, parser.event-type-buffer
+
+  fork test
+    hook test, is-equal(resolved-type, '')
+    hold
+      save resolved-type, 'message'
+
+  firm joined-data, join-lines-with-lf(parser.data-lines)
+
+  events.push
+    make sse-event
+      bind event-type, resolved-type
+      bind data, joined-data
+      bind identifier, parser.last-event-identifier
+      bind retry-milliseconds, parser.retry-milliseconds
+
+  flex fresh-lines, like list, like text
+    make list
+  save parser.data-lines, fresh-lines
+  save parser.has-data, false
+  save parser.event-type-buffer, ''
+
+task process-sse-line, mark private
+  take parser, like sse-parser
+  take line, like text
+  take events, like list, like sse-event
+  like void
+
+  fork test
+    hook test, is-equal(line, '')
+    hold
+      dispatch-sse-event parser, events
+      back
+
+  # Lines starting with ':' are comments and ignored.
+  fork test
+    hook test, starts-with(line, ':')
+    hold back
+
+  firm colon-index, index-of(line, ':')
+
+  flex field-name, line
+  flex field-value, ''
+
+  fork test
+    hook test, is-minimum(colon-index, 0)
+    hold
+      save field-name, substring(line, 0, colon-index)
+      save field-value, substring(line, add(colon-index, 1), line.length)
+
+      fork test
+        hook test, starts-with(field-value, ' ')
+        hold
+          save field-value, substring(field-value, 1, field-value.length)
+
+  fork test
+    hook test, is-equal(field-name, 'event')
+    hold
+      save parser.event-type-buffer, field-value
+    hook test, is-equal(field-name, 'data')
+    hold
+      parser.data-lines.push(field-value)
+
+      save parser.has-data, true
+    hook test, is-equal(field-name, 'id')
+    hold
+      fork test
+        hook test, not(contains-nul-rune(field-value))
+        hold
+          save parser.last-event-identifier, make some, bind value, field-value
+    hook test, is-equal(field-name, 'retry')
+    hold
+      fork test
+        hook test, is-all-ascii-digits(field-value)
+        hold
+          firm parsed-retry, parse-integer(field-value, 10)
+          save parser.retry-milliseconds, make some, bind value, parsed-retry
+
+# Feed the next UTF-8 text chunk into `parser` and return every
+# complete `sse-event` dispatched by blank-line boundaries in
+# this chunk.
+task feed-sse-chunk
+  take parser, like sse-parser
+  take chunk, like text
+  like list, like sse-event
+
+  flex events, like list, like sse-event
+    make list
+  firm runes, to-runes(chunk)
+  firm total, runes.length
+  flex index, 0
+
+  # Strip optional leading UTF-8 BOM (U+FEFF) on the first
+  # chunk.
+  fork test
+    hook test, not(parser.started)
+    hold
+      save parser.started, true
+
+      fork test
+        hook test
+          and
+            is-above(total, 0)
+            is-equal(runes.get(0), 65279)
+        hold
+          save index, 1
+
+  # If the previous chunk ended with CR and this chunk starts
+  # with LF, consume the LF as part of that CRLF terminator.
+  fork test
+    hook test
+      and
+        parser.pending-carriage-return
+        is-below(index, total)
+    hold
+      save parser.pending-carriage-return, false
+
+      fork test
+        hook test, is-equal(runes.get(index), 10)
+        hold
+          save index, add(index, 1)
+
+  firm current-line, make-text-builder()
+
+  current-line.append(parser.buffer)
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, runes.get(index)
+
+      fork test
+        hook test, is-equal(code, 10)
+        hold
+          process-sse-line parser, current-line.finish(), events
+          current-line.clear()
+
+          save index, add(index, 1)
+        hook test, is-equal(code, 13)
+        hold
+          process-sse-line parser, current-line.finish(), events
+          current-line.clear()
+
+          fork test
+            hook test, is-below(add(index, 1), total)
+            hold
+              fork test
+                hook test, is-equal(runes.get(add(index, 1)), 10)
+                hold
+                  save index, add(index, 2)
+                miss
+                  save index, add(index, 1)
+            miss
+              save parser.pending-carriage-return, true
+              save index, add(index, 1)
+        miss
+          current-line.append(rune-to-text(code))
+
+          save index, add(index, 1)
+
+  save parser.buffer, current-line.finish()
+  back events
+
+# Serialize an `sse-event` into a valid Server-Sent Events wire
+# block terminated by a blank line (`\n\n`).
+task format-sse-event
+  take event, like sse-event
+  like text
+
+  firm builder, make-text-builder()
+
+  fork test
+    hook test
+      and
+        is-unequal(event.event-type, '')
+        is-unequal(event.event-type, 'message')
+    hold
+      builder.append('event: ')
+      builder.append(event.event-type)
+      builder.append('\n')
+
+  sift event.identifier
+    case some
+      link value, name id-text
+      builder.append('id: ')
+      builder.append(id-text)
+      builder.append('\n')
+    case none
+      firm skip-id, 0
+
+  sift event.retry-milliseconds
+    case some
+      link value, name retry-ms
+      builder.append('retry: ')
+      builder.append('{retry-ms}')
+      builder.append('\n')
+    case none
+      firm skip-retry, 0
+
+  firm data-lines, split(event.data, '\n')
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, data-lines.length)
+    hook hold
+      builder.append('data: ')
+      builder.append(data-lines.get(index))
+      builder.append('\n')
+
+      save index, add(index, 1)
+
+  builder.append('\n')
+  back builder.finish()

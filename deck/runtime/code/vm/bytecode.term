@@ -1,0 +1,877 @@
+# Compact, deterministic stack-based bytecode IR, binary codec,
+# and static control-flow / stack-depth verifier for
+# `@term/runtime`.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find decode-utf8
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/list
+  find list
+  find push
+  find pop
+  find get, name list-get
+  find set, name list-set
+  find length, name list-length
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# Stack-based virtual machine instruction set.
+form instruction
+  case push-number
+    link value, like number
+  case push-text
+    link value, like text
+  case push-boolean
+    link value, like boolean
+  case load-local
+    link slot, like number
+  case store-local
+    link slot, like number
+  case add
+  case subtract
+  case multiply
+  case divide
+  case equal
+  case less-than
+  case jump
+    link target, like number
+  case jump-if-false
+    link target, like number
+  case call-host
+    link host-name, like text
+    link argument-count, like number
+  case return-value
+  case halt-vm
+
+# Self-contained bytecode program ready for verification and
+# execution.
+form bytecode-program
+  link name, like text
+  link local-count, like number
+  link instructions, like list, like instruction
+
+# Structured error returned by bytecode decoding or static
+# verification.
+form bytecode-error
+  case invalid-header
+    link message, like text
+  case unknown-opcode
+    link opcode, like number
+    link byte-offset, like number
+  case truncated-input
+    link byte-offset, like number
+  case invalid-jump-target
+    link instruction-index, like number
+    link target, like number
+  case invalid-local-slot
+    link instruction-index, like number
+    link slot, like number
+  case stack-underflow
+    link instruction-index, like number
+  case stack-overflow
+    link instruction-index, like number
+    link depth, like number
+    link maximum-depth, like number
+  case invalid-argument-count
+    link instruction-index, like number
+    link count, like number
+
+# Summary produced by static bytecode verification.
+form bytecode-verification
+  link instruction-count, like number
+  link maximum-stack-depth, like number
+
+# Mutable cursor used while decoding binary bytecode streams.
+form byte-cursor, mark shared
+  link source, like bytes
+  link total-length, like number
+  link position, like number
+
+# Write an unsigned 32-bit integer in big-endian byte order.
+task write-uint32, mark private
+  take builder, like byte-builder
+  take value, like number
+  like void
+
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(value, 255))
+
+# Write a signed 48-bit integer as 1 sign byte plus 6 magnitude
+# bytes.
+task write-signed-number, mark private
+  take builder, like byte-builder
+  take value, like number
+  like void
+
+  flex negative-flag, 0
+  flex magnitude, value
+
+  fork test, is-below(value, 0)
+    hold
+      save negative-flag, 1
+      save magnitude, subtract(0, value)
+
+  builder.append-byte(negative-flag)
+  builder.append-byte(bitwise-and(unsigned-shift-right(magnitude, 40), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(magnitude, 32), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(magnitude, 24), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(magnitude, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(magnitude, 8), 255))
+  builder.append-byte(bitwise-and(magnitude, 255))
+
+# Write a length-prefixed UTF-8 text value.
+task write-text-field, mark private
+  take builder, like byte-builder
+  take value, like text
+  like void
+
+  firm encoded, from-text(value)
+
+  write-uint32(builder, bytes-length(encoded))
+  builder.append(encoded)
+
+# Read one byte from `cursor`, failing closed if truncated.
+task read-byte, mark private
+  take cursor, like byte-cursor
+  like result
+    like number
+    like bytecode-error
+
+  fork test, is-minimum(cursor.position, cursor.total-length)
+    hold
+      back
+        make error
+          bind value
+            make bytecode-error.truncated-input, bind byte-offset, cursor.position
+
+  firm octet, byte-at-or(cursor.source, cursor.position, -1)
+  save cursor.position, add(cursor.position, 1)
+
+  back make okay, bind value, octet
+
+# Read a big-endian unsigned 32-bit integer from `cursor`.
+task read-uint32, mark private
+  take cursor, like byte-cursor
+  like result
+    like number
+    like bytecode-error
+
+  fork test, is-above(add(cursor.position, 4), cursor.total-length)
+    hold
+      back
+        make error
+          bind value
+            make bytecode-error.truncated-input, bind byte-offset, cursor.position
+
+  firm b0, byte-at-or(cursor.source, cursor.position, 0)
+  firm b1, byte-at-or(cursor.source, add(cursor.position, 1), 0)
+  firm b2, byte-at-or(cursor.source, add(cursor.position, 2), 0)
+  firm b3, byte-at-or(cursor.source, add(cursor.position, 3), 0)
+  save cursor.position, add(cursor.position, 4)
+  firm high, bitwise-or(shift-left(b0, 24), shift-left(b1, 16))
+  firm low, bitwise-or(shift-left(b2, 8), b3)
+
+  back make okay, bind value, bitwise-or(high, low)
+
+# Read a signed 48-bit integer (1 sign byte + 6 big-endian
+# magnitude bytes).
+task read-signed-number, mark private
+  take cursor, like byte-cursor
+  like result
+    like number
+    like bytecode-error
+
+  fork test, is-above(add(cursor.position, 7), cursor.total-length)
+    hold
+      back
+        make error
+          bind value
+            make bytecode-error.truncated-input, bind byte-offset, cursor.position
+
+  firm sign, byte-at-or(cursor.source, cursor.position, 0)
+  firm b0, byte-at-or(cursor.source, add(cursor.position, 1), 0)
+  firm b1, byte-at-or(cursor.source, add(cursor.position, 2), 0)
+  firm b2, byte-at-or(cursor.source, add(cursor.position, 3), 0)
+  firm b3, byte-at-or(cursor.source, add(cursor.position, 4), 0)
+  firm b4, byte-at-or(cursor.source, add(cursor.position, 5), 0)
+  firm b5, byte-at-or(cursor.source, add(cursor.position, 6), 0)
+
+  save cursor.position, add(cursor.position, 7)
+  flex magnitude, shift-left(b0, 40)
+  save magnitude, bitwise-or(magnitude, shift-left(b1, 32))
+  save magnitude, bitwise-or(magnitude, shift-left(b2, 24))
+  save magnitude, bitwise-or(magnitude, shift-left(b3, 16))
+  save magnitude, bitwise-or(magnitude, shift-left(b4, 8))
+  save magnitude, bitwise-or(magnitude, b5)
+
+  fork test, is-equal(sign, 1)
+    hold back make okay, bind value, subtract(0, magnitude)
+
+  back make okay, bind value, magnitude
+
+# Read a length-prefixed UTF-8 text field from `cursor`.
+task read-text-field, mark private
+  take cursor, like byte-cursor
+  like result
+    like text
+    like bytecode-error
+
+  firm size-result, read-uint32(cursor)
+
+  sift size-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name byte-count
+      firm end-offset, add(cursor.position, byte-count)
+
+      fork test, is-above(end-offset, cursor.total-length)
+        hold
+          back
+            make error
+              bind value
+                make bytecode-error.truncated-input, bind byte-offset, cursor.position
+
+      firm chunk, bytes-slice(cursor.source, cursor.position, end-offset)
+      save cursor.position, end-offset
+
+      sift decode-utf8(chunk)
+        case some
+          link value, name decoded
+          back make okay, bind value, decoded
+
+        case none
+          back
+            make error
+              bind value
+                make bytecode-error.invalid-header
+                  bind message, 'invalid UTF-8 string payload in bytecode'
+
+# Encode `program` into the deterministic `TBVM` version 1
+# binary format.
+task encode-bytecode
+  take program, like bytecode-program
+  like bytes
+
+  firm builder, make-byte-builder()
+
+  # Magic `TBVM` + format version 1.
+  builder.append-byte(84)
+  builder.append-byte(66)
+  builder.append-byte(86)
+  builder.append-byte(77)
+  builder.append-byte(1)
+  write-text-field(builder, program.name)
+  write-uint32(builder, program.local-count)
+  write-uint32(builder, list-length(program.instructions))
+
+  walk program.instructions
+    take item
+
+    sift item
+      case push-number
+        link value
+        builder.append-byte(1)
+        write-signed-number(builder, value)
+      case push-text
+        link value
+        builder.append-byte(2)
+        write-text-field(builder, value)
+
+      case push-boolean
+        link value
+        builder.append-byte(3)
+
+        fork test, value
+          hold
+            builder.append-byte(1)
+          miss
+            builder.append-byte(0)
+
+      case load-local
+        link slot
+        builder.append-byte(4)
+        write-uint32(builder, slot)
+      case store-local
+        link slot
+        builder.append-byte(5)
+        write-uint32(builder, slot)
+      case add
+        builder.append-byte(6)
+      case subtract
+        builder.append-byte(7)
+      case multiply
+        builder.append-byte(8)
+      case divide
+        builder.append-byte(9)
+      case equal
+        builder.append-byte(10)
+      case less-than
+        builder.append-byte(11)
+      case jump
+        link target
+        builder.append-byte(12)
+        write-uint32(builder, target)
+      case jump-if-false
+        link target
+        builder.append-byte(13)
+        write-uint32(builder, target)
+
+      case call-host
+        link host-name
+        link argument-count
+        builder.append-byte(14)
+        write-text-field(builder, host-name)
+        write-uint32(builder, argument-count)
+
+      case return-value
+        builder.append-byte(15)
+      case halt-vm
+        builder.append-byte(16)
+
+  back builder.finish()
+
+# Decode one instruction at the current cursor offset.
+task decode-single-instruction, mark private
+  take cursor, like byte-cursor
+  like result
+    like instruction
+    like bytecode-error
+
+  firm opcode-offset, cursor.position
+  firm opcode-result, read-byte(cursor)
+
+  sift opcode-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name opcode
+
+      fork test, is-equal(opcode, 1)
+        hold
+          sift read-signed-number(cursor)
+            case error
+              link value, name failure
+              back make error, bind value, failure
+            case okay
+              link value, name number-literal
+              back
+                make okay
+                  bind value, make instruction.push-number, bind value, number-literal
+
+      fork test, is-equal(opcode, 2)
+        hold
+          sift read-text-field(cursor)
+            case error
+              link value, name failure
+              back make error, bind value, failure
+            case okay
+              link value, name text-literal
+              back
+                make okay
+                  bind value, make instruction.push-text, bind value, text-literal
+
+      fork test, is-equal(opcode, 3)
+        hold
+          sift read-byte(cursor)
+            case error
+              link value, name failure
+              back make error, bind value, failure
+
+            case okay
+              link value, name flag-byte
+              back
+                make okay
+                  bind value
+                    make instruction.push-boolean, bind value, is-unequal(flag-byte, 0)
+
+      fork test, is-equal(opcode, 4)
+        hold
+          sift read-uint32(cursor)
+            case error
+              link value, name failure
+              back make error, bind value, failure
+            case okay
+              link value, name slot
+              back make okay, bind value, make instruction.load-local, bind slot, slot
+
+      fork test, is-equal(opcode, 5)
+        hold
+          sift read-uint32(cursor)
+            case error
+              link value, name failure
+              back make error, bind value, failure
+            case okay
+              link value, name slot
+              back make okay, bind value, make instruction.store-local, bind slot, slot
+
+      fork test, is-equal(opcode, 6)
+        hold back make okay, bind value, make instruction.add
+      fork test, is-equal(opcode, 7)
+        hold
+          back make okay, bind value, make instruction.subtract
+      fork test, is-equal(opcode, 8)
+        hold
+          back make okay, bind value, make instruction.multiply
+      fork test, is-equal(opcode, 9)
+        hold back make okay, bind value, make instruction.divide
+      fork test, is-equal(opcode, 10)
+        hold back make okay, bind value, make instruction.equal
+      fork test, is-equal(opcode, 11)
+        hold
+          back make okay, bind value, make instruction.less-than
+
+      fork test, is-equal(opcode, 12)
+        hold
+          sift read-uint32(cursor)
+            case error
+              link value, name failure
+              back make error, bind value, failure
+            case okay
+              link value, name target
+              back make okay, bind value, make instruction.jump, bind target, target
+
+      fork test, is-equal(opcode, 13)
+        hold
+          sift read-uint32(cursor)
+            case error
+              link value, name failure
+              back make error, bind value, failure
+            case okay
+              link value, name target
+              back
+                make okay
+                  bind value, make instruction.jump-if-false, bind target, target
+
+      fork test, is-equal(opcode, 14)
+        hold
+          sift read-text-field(cursor)
+            case error
+              link value, name failure
+              back make error, bind value, failure
+
+            case okay
+              link value, name host-name
+
+              sift read-uint32(cursor)
+                case error
+                  link value, name failure
+                  back make error, bind value, failure
+
+                case okay
+                  link value, name argument-count
+                  back
+                    make okay
+                      bind value
+                        make instruction.call-host
+                          bind host-name, host-name
+                          bind argument-count, argument-count
+
+      fork test, is-equal(opcode, 15)
+        hold
+          back make okay, bind value, make instruction.return-value
+      fork test, is-equal(opcode, 16)
+        hold
+          back make okay, bind value, make instruction.halt-vm
+
+      back
+        make error
+          bind value
+            make bytecode-error.unknown-opcode
+              bind opcode, opcode
+              bind byte-offset, opcode-offset
+
+# Decode binary `TBVM` bytecode back into a `bytecode-program`.
+task decode-bytecode
+  take source, like bytes
+  like result
+    like bytecode-program
+    like bytecode-error
+
+  firm total, bytes-length(source)
+
+  fork test, is-below(total, 5)
+    hold
+      back
+        make error
+          bind value
+            make bytecode-error.invalid-header
+              bind message, 'bytecode buffer shorter than 5-byte header'
+
+  firm valid-magic
+    and
+      is-equal(byte-at-or(source, 0, -1), 84)
+      is-equal(byte-at-or(source, 1, -1), 66)
+      is-equal(byte-at-or(source, 2, -1), 86)
+      is-equal(byte-at-or(source, 3, -1), 77)
+      is-equal(byte-at-or(source, 4, -1), 1)
+
+  fork test, not(valid-magic)
+    hold
+      back
+        make error
+          bind value
+            make bytecode-error.invalid-header
+              bind message, 'invalid TBVM magic or unsupported version'
+
+  firm cursor
+    make byte-cursor
+      bind source, source
+      bind total-length, total
+      bind position, 5
+  flex program-name, ''
+
+  sift read-text-field(cursor)
+    case error
+      link value, name failure
+      back make error, bind value, failure
+    case okay
+      link value, name decoded-name
+      save program-name, decoded-name
+
+  flex local-count, 0
+
+  sift read-uint32(cursor)
+    case error
+      link value, name failure
+      back make error, bind value, failure
+    case okay
+      link value, name decoded-locals
+      save local-count, decoded-locals
+
+  flex instruction-count, 0
+
+  sift read-uint32(cursor)
+    case error
+      link value, name failure
+      back make error, bind value, failure
+    case okay
+      link value, name decoded-count
+      save instruction-count, decoded-count
+
+  flex decoded-instructions, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, instruction-count)
+    hook hold
+      sift decode-single-instruction(cursor)
+        case error
+          link value, name failure
+          back make error, bind value, failure
+        case okay
+          link value, name item
+          push(decoded-instructions, item)
+
+      save index, add(index, 1)
+
+  fork test, is-unequal(cursor.position, cursor.total-length)
+    hold
+      back
+        make error
+          bind value
+            make bytecode-error.invalid-header
+              bind message, 'unexpected trailing bytes after bytecode stream'
+
+  back
+    make okay
+      bind value
+        make bytecode-program
+          bind name, program-name
+          bind local-count, local-count
+          bind instructions, decoded-instructions
+
+# Static bytecode verifier checking local slot bounds, jump
+# Validate operand bounds for a single instruction at
+# `scan-index`.
+task check-instruction-operands, mark private
+  take current, like instruction
+  take scan-index, like number
+  take local-count, like number
+  take total, like number
+  like maybe, like bytecode-error
+
+  sift current
+    case load-local
+      link slot
+
+      fork test
+        or
+          is-below(slot, 0)
+          is-minimum(slot, local-count)
+        hold
+          back
+            make some
+              bind value
+                make bytecode-error.invalid-local-slot
+                  bind instruction-index, scan-index
+                  bind slot, slot
+
+    case store-local
+      link slot
+
+      fork test
+        or
+          is-below(slot, 0)
+          is-minimum(slot, local-count)
+        hold
+          back
+            make some
+              bind value
+                make bytecode-error.invalid-local-slot
+                  bind instruction-index, scan-index
+                  bind slot, slot
+
+    case jump
+      link target
+
+      fork test
+        or
+          is-below(target, 0)
+          is-minimum(target, total)
+        hold
+          back
+            make some
+              bind value
+                make bytecode-error.invalid-jump-target
+                  bind instruction-index, scan-index
+                  bind target, target
+
+    case jump-if-false
+      link target
+
+      fork test
+        or
+          is-below(target, 0)
+          is-minimum(target, total)
+        hold
+          back
+            make some
+              bind value
+                make bytecode-error.invalid-jump-target
+                  bind instruction-index, scan-index
+                  bind target, target
+
+    case call-host
+      link argument-count
+
+      fork test, is-below(argument-count, 0)
+        hold
+          back
+            make some
+              bind value
+                make bytecode-error.invalid-argument-count
+                  bind instruction-index, scan-index
+                  bind count, argument-count
+
+    miss back make none
+
+  back make none
+
+# Static bytecode verifier checking local slot bounds, jump
+# targets, host call arities, and reachable stack depth without
+# overflow or underflow.
+task verify-bytecode
+  take program, like bytecode-program
+  take maximum-stack-depth, like number
+  like result
+    like bytecode-verification
+    like bytecode-error
+
+  firm total, list-length(program.instructions)
+
+  fork test, is-below(program.local-count, 0)
+    hold
+      back
+        make error
+          bind value
+            make bytecode-error.invalid-local-slot
+              bind instruction-index, 0
+              bind slot, program.local-count
+
+  # First pass: validate static operand bounds for every
+  # instruction.
+  flex scan-index, 0
+
+  walk test
+    hook test, is-below(scan-index, total)
+    hook hold
+      firm current, list-get(program.instructions, scan-index)
+      firm operand-error
+        check-instruction-operands
+          bind current, current
+          bind scan-index, scan-index
+          bind local-count, program.local-count
+          bind total, total
+
+      fork test, operand-error.is-some()
+        hold back make error, bind value, operand-error.unwrap()
+
+      save scan-index, add(scan-index, 1)
+
+  fork test, is-equal(total, 0)
+    hold
+      back
+        make okay
+          bind value
+            make bytecode-verification
+              bind instruction-count, 0
+              bind maximum-stack-depth, 0
+
+  # Second pass: control-flow worklist checking stack depth
+  # bounds.
+  flex recorded-depths, make list
+  flex fill-index, 0
+
+  walk test
+    hook test, is-below(fill-index, total)
+    hook hold
+      push(recorded-depths, -1)
+
+      save fill-index, add(fill-index, 1)
+
+  flex worklist-pc, make list
+  flex worklist-depth, make list
+
+  push(worklist-pc, 0)
+  push(worklist-depth, 0)
+  list-set(recorded-depths, 0, 0)
+
+  flex peak-depth, 0
+
+  walk test
+    hook test, is-above(list-length(worklist-pc), 0)
+    hook hold
+      firm current-pc, pop(worklist-pc)
+      firm depth, pop(worklist-depth)
+      firm current, list-get(program.instructions, current-pc)
+      flex popped, 0
+      flex pushed, 0
+      flex falls-through, true
+      flex branch-target, -1
+
+      sift current
+        case push-number
+          save pushed, 1
+        case push-text
+          save pushed, 1
+        case push-boolean
+          save pushed, 1
+        case load-local
+          save pushed, 1
+        case store-local
+          save popped, 1
+        case add
+          save popped, 2
+          save pushed, 1
+        case subtract
+          save popped, 2
+          save pushed, 1
+        case multiply
+          save popped, 2
+          save pushed, 1
+        case divide
+          save popped, 2
+          save pushed, 1
+        case equal
+          save popped, 2
+          save pushed, 1
+        case less-than
+          save popped, 2
+          save pushed, 1
+        case jump
+          link target
+          save falls-through, false
+          save branch-target, target
+        case jump-if-false
+          link target
+          save popped, 1
+          save branch-target, target
+        case call-host
+          link argument-count
+          save popped, argument-count
+          save pushed, 1
+        case return-value
+          save popped, 1
+          save falls-through, false
+        case halt-vm
+          save falls-through, false
+
+      fork test, is-below(depth, popped)
+        hold
+          back
+            make error
+              bind value
+                make bytecode-error.stack-underflow, bind instruction-index, current-pc
+
+      firm next-depth, add(subtract(depth, popped), pushed)
+
+      fork test, is-above(next-depth, maximum-stack-depth)
+        hold
+          back
+            make error
+              bind value
+                make bytecode-error.stack-overflow
+                  bind instruction-index, current-pc
+                  bind depth, next-depth
+                  bind maximum-depth, maximum-stack-depth
+
+      fork test, is-above(next-depth, peak-depth)
+        hold
+          save peak-depth, next-depth
+
+      fork test
+        and
+          falls-through
+          is-below(add(current-pc, 1), total)
+        hold
+          firm fall-pc, add(current-pc, 1)
+          firm seen-fall, list-get(recorded-depths, fall-pc)
+
+          fork test, is-equal(seen-fall, -1)
+            hold
+              list-set(recorded-depths, fall-pc, next-depth)
+              push(worklist-pc, fall-pc)
+              push(worklist-depth, next-depth)
+
+      fork test, is-minimum(branch-target, 0)
+        hold
+          firm seen-branch, list-get(recorded-depths, branch-target)
+
+          fork test, is-equal(seen-branch, -1)
+            hold
+              list-set(recorded-depths, branch-target, next-depth)
+              push(worklist-pc, branch-target)
+              push(worklist-depth, next-depth)
+
+  back
+    make okay
+      bind value
+        make bytecode-verification
+          bind instruction-count, total
+          bind maximum-stack-depth, peak-depth

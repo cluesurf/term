@@ -1,0 +1,362 @@
+# CLI verb plugin resolution, `Extensions` help section
+# formatting, and subprocess execution (direct binary for PATH
+# plugins, `term run <entry-path> -- <arguments...>` for `.term`
+# plugins) with clean exit-code pass-through.
+
+load @term/base/environment
+  find variable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find length, name list-length
+
+load @term/base/maybe
+  find maybe
+  find some
+  find none
+
+load @term/base/process/current
+  find is-single-executable
+  find program-file
+  find read, name read-process
+
+load @term/base/process/run
+  find run-attached
+
+load @term/base/text
+  find ends-with
+  find pad-right
+  find rune-count
+  find trim
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/command/work/plugin/verbs
+  find is-builtin-verb-in
+  find parse-qualified-verb
+  find plugin-catalog
+  find qualified-verb
+  find verb-conflict
+  find verb-plugin
+
+# Outcome of resolving a raw CLI verb token against discovered
+# plugins and built-in commands.
+form plugin-resolution
+  case plugin-resolution-found
+    link plugin, like verb-plugin
+  case plugin-resolution-conflict
+    link conflict, like verb-conflict
+  case plugin-resolution-builtin
+  case plugin-resolution-not-found
+
+# One display row for the `Extensions` help section.
+form help-extension-row
+  link label, like text
+  link description, like text
+
+# Resolve a raw verb token (`serve`, `irrigate`, or qualified
+# `@tree/web:serve`) against `catalog` and `builtin-verbs`.
+#
+# - Explicit qualified tokens (`@scope/package:verb`) match the
+#   exact `(package-name, verb)` pair to disambiguate collisions.
+# - Bare tokens matching `builtin-verbs` always return
+#   `plugin-resolution-builtin` so core verbs cannot be hijacked.
+# - Bare tokens with same-tier collisions fail closed with
+#   `plugin-resolution-conflict`.
+task resolve-plugin-verb
+  take catalog, like plugin-catalog
+  take raw-verb, like text
+  take builtin-verbs, like list, like text
+  like plugin-resolution
+
+  firm trimmed, trim(raw-verb)
+
+  fork test, is-equal(trimmed, '')
+    hold back make plugin-resolution-not-found
+
+  sift parse-qualified-verb(trimmed)
+    case some
+      link value, name qualified
+
+      walk catalog.plugins
+        take candidate
+
+        fork test
+          and
+            is-equal(candidate.package-name, qualified.package)
+            is-equal(candidate.verb, qualified.verb)
+          hold back make plugin-resolution-found, bind plugin, candidate
+
+      back make plugin-resolution-not-found
+
+    case none
+      fork test, is-builtin-verb-in(trimmed, builtin-verbs)
+        hold back make plugin-resolution-builtin
+
+      walk catalog.conflicts
+        take conflict
+
+        fork test, is-equal(conflict.verb, trimmed)
+          hold back make plugin-resolution-conflict, bind conflict, conflict
+
+      walk catalog.plugins
+        take candidate
+
+        fork test, is-equal(candidate.verb, trimmed)
+          hold back make plugin-resolution-found, bind plugin, candidate
+
+      back make plugin-resolution-not-found
+
+# Format a crisp fail-closed diagnostic message for a same-tier
+# verb collision showing all conflicting packages and exact
+# qualified invocation commands.
+task format-plugin-conflict-message
+  take conflict, like verb-conflict
+  like text
+
+  firm package-list, list-join(conflict.packages, ', ')
+  flex examples
+    like list, like text
+    make list
+
+  walk conflict.packages
+    take package-name
+    examples.push('term {package-name}:{conflict.verb}')
+
+  firm example-list, list-join(examples, ' or ')
+
+  back 'Command "{conflict.verb}" is declared by multiple packages ({package-list}). Run {example-list} to disambiguate.'
+
+# Return the first suggested disambiguation command for a
+# `verb-conflict`, suitable for the refusal `next` field.
+task plugin-conflict-next-command
+  take conflict, like verb-conflict
+  like text
+
+  fork test, is-above(list-length(conflict.packages), 0)
+    hold
+      firm first-package, list-get(conflict.packages, 0)
+      back 'term {first-package}:{conflict.verb}'
+
+  back 'term --help'
+
+# Check whether `verb-name` is recorded as a collision in
+# `catalog.conflicts`.
+task is-conflicted-verb, mark private
+  take catalog, like plugin-catalog
+  take verb-name, like text
+  like boolean
+
+  walk catalog.conflicts
+    take conflict
+
+    fork test, is-equal(conflict.verb, verb-name)
+      hold back true
+
+  back false
+
+# ANSI helpers aligned with `deck/command/code/work/help.term`.
+task escape-character, mark private
+  like text
+
+  back rune-to-text(27)
+
+task style-section-title, mark private
+  take color, like boolean
+  take title, like text
+  like text
+
+  fork test, not(color)
+    hold back title
+
+  firm escape, escape-character()
+  back '{escape}[95m{title}{escape}[39m'
+
+task style-verb-label, mark private
+  take color, like boolean
+  take label, like text
+  like text
+
+  fork test, not(color)
+    hold back label
+
+  firm escape, escape-character()
+  back '{escape}[96m{label}{escape}[39m'
+
+task style-package-tag, mark private
+  take color, like boolean
+  take tag, like text
+  like text
+
+  fork test, not(color)
+    hold back tag
+
+  firm escape, escape-character()
+  back '{escape}[90m{tag}{escape}[39m'
+
+# Format the `Extensions` section for `term --help` listing each
+# discovered plugin verb, its summary, and its owning package.
+# Returns empty text when no plugins are discovered.
+task render-plugin-help-section
+  take catalog, like plugin-catalog
+  take width, like number, fall 88
+  take color, like boolean, fall false
+  like text
+
+  fork test, is-equal(list-length(catalog.plugins), 0)
+    hold back ''
+
+  flex rows
+    like list, like help-extension-row
+    make list
+
+  flex shown-bare-verbs
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex widest, 0
+
+  walk catalog.plugins
+    take plugin
+    flex label, plugin.verb
+
+    fork test, or(is-conflicted-verb(catalog, plugin.verb), shown-bare-verbs.has(plugin.verb))
+      hold
+        save label, '{plugin.package-name}:{plugin.verb}'
+      miss
+        shown-bare-verbs.set(plugin.verb, true)
+
+    firm label-width, rune-count(label)
+
+    fork test, is-above(label-width, widest)
+      hold
+        save widest, label-width
+
+    firm package-tag, style-package-tag(color, '({plugin.package-name})')
+    flex description, package-tag
+
+    fork test, is-unequal(trim(plugin.summary), '')
+      hold
+        save description, '{trim(plugin.summary)} {package-tag}'
+
+    rows.push
+      make help-extension-row
+        bind label, label
+        bind description, description
+
+  flex column-width, add(widest, 2)
+  firm maximum-column, divide(subtract(width, modulo(width, 2)), 2)
+
+  fork test, and(is-minimum(maximum-column, 16), is-above(column-width, maximum-column))
+    hold
+      save column-width, maximum-column
+
+  flex lines
+    like list, like text
+    make list
+
+  lines.push('  {style-section-title(color, 'Extensions')}')
+
+  walk rows
+    take row
+    firm label-width, rune-count(row.label)
+    firm colored-label, style-verb-label(color, row.label)
+
+    fork test, is-maximum(label-width, subtract(column-width, 2))
+      hold
+        firm padding
+          pad-right
+            bind value, ''
+            bind length, subtract(column-width, label-width)
+            bind fill, ' '
+        lines.push('    {colored-label}{padding}{row.description}')
+      miss
+        lines.push('    {colored-label}')
+        firm indent
+          pad-right
+            bind value, ''
+            bind length, add(4, column-width)
+            bind fill, ' '
+        lines.push('{indent}{row.description}')
+
+  back list-join(lines, '\n')
+
+# Execute a discovered plugin verb, passing through its exit code
+# cleanly.
+#
+# - `source-kind == 'path'`: executes the `term-<verb>` binary
+#   directly with `argument-list`.
+# - `source-kind == 'project'` or `'global'`: executes the
+#   `.term` / `.tree` entry file through
+#   `term run <entry-path> -- <argument-list...>`.
+task execute-plugin-verb, mark async
+  take plugin, like verb-plugin
+  take argument-list, like list, like text
+  take working-directory, like text
+  like number
+
+  fork test, is-equal(plugin.source-kind, 'path')
+    hold
+      fork
+        mark unsafe
+        back
+          run-attached
+            bind command, plugin.entry-path
+            bind argument-list, argument-list
+            bind directory, working-directory
+            wait true
+
+      halt take
+        take problem
+        back 127
+
+  firm current-process, read-process()
+  firm running-file, program-file()
+  flex command, 'term'
+  flex child-arguments
+    like list, like text
+    make list
+
+  fork test, and(is-single-executable(), is-unequal(running-file, ''))
+    hold
+      save command, running-file
+    miss
+      fork test, and(is-unequal(running-file, ''), ends-with(running-file, 'line.js'))
+        hold
+          save command, current-process.executable
+          child-arguments.push(running-file)
+        miss
+          firm configured-executable, variable('TERM_EXECUTABLE')
+
+          fork test, is-unequal(configured-executable, '')
+            hold
+              save command, configured-executable
+
+  child-arguments.push('run')
+  child-arguments.push(plugin.entry-path)
+  child-arguments.push('--')
+
+  walk argument-list
+    take argument
+    child-arguments.push(argument)
+
+  fork
+    mark unsafe
+    back
+      run-attached
+        bind command, command
+        bind argument-list, child-arguments
+        bind directory, working-directory
+        wait true
+
+  halt take
+    take problem
+    back 127
