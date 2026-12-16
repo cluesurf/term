@@ -1,0 +1,635 @@
+# Pure stdlib and installed toolchain discovery for the Term
+# language server.
+#
+# Priority cascade for `@term/base`:
+# 1. `TERM_STDLIB` environment variable (when `honor-environment`
+#    is true and directory exists)
+# 2. Explicit document and workspace roots (climbing each root
+#    for `<dir>/deck/base/code`, `<dir>/../term/deck/base/code`,
+#    `<dir>/../deck/term/deck/base/code`, `<dir>/term/deck/base/code`,
+#    and `<dir>/deck/term/deck/base/code`)
+# 3. `program` and `module-url` ancestor checkouts (repo-local or
+#    bundled CLI layout)
+# 4. Installed Term toolchain under `<home>/.base/@term/code/`
+#    (`call/term` symlink or POSIX dev wrapper -> `need.term`/
+#    `need.tree` -> highest semver holding `deck/base/code`),
+#    falling back to legacy `<home>/.base/@cluesurf/term/`
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/boolean
+  find not
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find split
+  find substring
+  find trim
+  find rune-code-at
+  find replace-all
+
+load @term/base/environment
+  find variable, name environment-variable
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/file/blocking
+  find exists, name disk-exists
+  find list, name disk-list
+  find read, name disk-read
+  find resolve-real, name disk-real
+
+load @term/base/process/current
+  find program-file
+
+bind own-module-url, mark private
+  like text
+
+  case node
+    text 'import.meta.url'
+
+task is-letter-unit, mark private
+  take unit, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(unit, 65), is-maximum(unit, 90))
+      and(is-minimum(unit, 97), is-maximum(unit, 122))
+
+task file-path-from-uri, mark private
+  take uri, like text
+  like text
+
+  fork test, starts-with(uri, 'file://')
+    miss back ''
+
+  flex raw, substring(uri, 7)
+
+  fork test, starts-with(raw, 'localhost/')
+    hold
+      save raw, substring(raw, 9)
+
+  save raw, replace-all(raw, '%20', ' ')
+  save raw, replace-all(raw, '%25', '%')
+  save raw, replace-all(raw, '%3A', ':')
+  save raw, replace-all(raw, '%3a', ':')
+
+  fork test
+    and
+      is-minimum(raw.length, 3)
+      is-equal(rune-code-at(raw, 0), 47)
+      is-letter-unit(rune-code-at(raw, 1))
+      is-equal(rune-code-at(raw, 2), 58)
+    hold back substring(raw, 1)
+
+  back raw
+
+# parse a non-negative integer version segment, or -1 if
+# non-numeric
+task parse-version-part, mark private
+  take raw, like text
+  like number
+
+  firm clean, trim(raw)
+
+  fork test, is-equal(clean.length, 0)
+    hold back -1
+
+  flex total, 0
+  flex at, 0
+  firm limit, clean.length
+
+  walk test
+    hook test, is-below(at, limit)
+    hook hold
+      firm code, rune-code-at(clean, at)
+
+      fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+        hold
+          save total, add(multiply(total, 10), subtract(code, 48))
+        miss
+          # stop at pre-release suffix like `-rc.1` when digits
+          # already seen
+          fork test, is-above(at, 0)
+            hold back total
+
+          back -1
+
+      save at, add(at, 1)
+
+  back total
+
+task version-segment, mark private
+  take parts, like list, like text
+  take at, like number
+  like number
+
+  fork test, is-below(at, parts.length)
+    hold
+      firm parsed, parse-version-part(get(parts, at))
+
+      fork test, is-minimum(parsed, 0)
+        hold back parsed
+
+  back 0
+
+# whether semver string `candidate` is strictly newer than
+# `current`
+task is-higher-semver, mark private
+  take candidate, like text
+  take current, like text
+  like boolean
+
+  fork test, is-equal(current, '')
+    hold back true
+
+  firm candidate-parts, split(candidate, '.')
+  firm current-parts, split(current, '.')
+  firm candidate-major, parse-version-part(get(candidate-parts, 0))
+  firm current-major, parse-version-part(get(current-parts, 0))
+
+  fork test
+    and
+      is-below(candidate-major, 0)
+      is-minimum(current-major, 0)
+    hold back false
+  fork test
+    and
+      is-minimum(candidate-major, 0)
+      is-below(current-major, 0)
+    hold back true
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 3)
+    hook hold
+      firm candidate-number, version-segment(candidate-parts, index)
+      firm current-number, version-segment(current-parts, index)
+
+      fork test, is-above(candidate-number, current-number)
+        hold back true
+      fork test, is-below(candidate-number, current-number)
+        hold back false
+
+      save index, add(index, 1)
+
+  back false
+
+# whether a candidate stdlib directory looks like a valid
+# `@term/base` deck
+task is-stdlib-directory, mark private
+  take folder, like text
+  like boolean
+
+  fork test, is-equal(folder, '')
+    hold back false
+  fork test, disk-exists(path-join(folder, 'code'))
+    hold back true
+  fork test, disk-exists(path-join(folder, 'deck.term'))
+    hold back true
+
+  back disk-exists(path-join(folder, 'deck.tree'))
+
+# check `folder` and sibling/child Term checkouts for
+# `deck/base/code`: `<folder>/deck/base`,
+# `<folder>/../term/deck/base`,
+# `<folder>/../deck/term/deck/base`, `<folder>/term/deck/base`,
+# and `<folder>/deck/term/deck/base`
+task stdlib-at-directory, mark private
+  take folder, like text
+  like maybe, like text
+
+  fork test, is-equal(folder, '')
+    hold back make none
+
+  firm parent, path-directory(folder)
+  flex roots, make list
+
+  roots.push(folder)
+
+  fork test, is-unequal(parent, folder)
+    hold
+      roots.push(path-join(parent, 'term'))
+      roots.push(path-join(path-join(parent, 'deck'), 'term'))
+
+  roots.push(path-join(folder, 'term'))
+  roots.push(path-join(path-join(folder, 'deck'), 'term'))
+
+  walk roots
+    take root-folder
+    firm candidate, path-join(path-join(root-folder, 'deck'), 'base')
+
+    fork test, disk-exists(path-join(candidate, 'code'))
+      hold back make some, candidate
+
+  back make none
+
+# walk up from `start` up to `maximum-depth` ancestors for a
+# Term checkout (or sibling checkout) holding `deck/base/code`
+task stdlib-above-directory, mark private
+  take start, like text
+  take maximum-depth, like number
+  like maybe, like text
+
+  fork test, is-equal(start, '')
+    hold back make none
+
+  flex folder, start
+  flex depth, 0
+
+  walk test
+    hook test, is-below(depth, maximum-depth)
+    hook hold
+      sift stdlib-at-directory(folder)
+        case some
+          link found
+          back make some, found
+        case none
+          void
+
+      firm parent, path-directory(folder)
+
+      fork test, is-equal(parent, folder)
+        hold back make none
+
+      save folder, parent
+      save depth, add(depth, 1)
+
+  back make none
+
+# if a front binary is a tiny POSIX dev wrapper script pointing
+# at a checkout's `host/line.js` or `bin/term`, follow that
+# target path to locate its live `deck/base`
+task wrapper-stdlib-from-binary, mark private
+  take binary-path, like text
+  like maybe, like text
+
+  flex body, ''
+
+  fork
+    mark unsafe
+    save body, disk-read(binary-path)
+
+  halt take
+    take problem
+    back make none
+
+  fork test
+    or
+      not(starts-with(body, '#!'))
+      is-above(body.length, 4096)
+    hold back make none
+
+  walk split(body, '\n')
+    take row
+    firm line, trim(row)
+
+    fork test, or(is-equal(line, ''), starts-with(line, '#'))
+      hold turn next
+
+    walk split(line, '"')
+      take segment
+      firm clean, trim(segment)
+
+      fork test
+        and
+          starts-with(clean, '/')
+          or
+            ends-with(clean, '/host/line.js')
+            ends-with(clean, '/host/native/term')
+            ends-with(clean, '/bin/term')
+        hold
+          fork test, disk-exists(clean)
+            hold
+              sift stdlib-above-directory(path-directory(clean), 6)
+                case some
+                  link found
+                  back make some, found
+                case none
+                  void
+
+    walk split(line, ' ')
+      take token
+      firm clean, trim(token)
+
+      fork test
+        and
+          starts-with(clean, '/')
+          or
+            ends-with(clean, '/host/line.js')
+            ends-with(clean, '/host/native/term')
+            ends-with(clean, '/bin/term')
+        hold
+          fork test, disk-exists(clean)
+            hold
+              sift stdlib-above-directory(path-directory(clean), 6)
+                case some
+                  link found
+                  back make some, found
+                case none
+                  void
+
+  back make none
+
+# extract the version pin from `need @term/code, mark '3.4.0'`
+# (or `<3.4.0>`)
+task extract-need-version, mark private
+  take body, like text
+  like text
+
+  walk split(body, '\n')
+    take row
+    firm clean, trim(row)
+
+    fork test, or(is-equal(clean, ''), starts-with(clean, '#'))
+      hold turn next
+
+    fork test, starts-with(clean, 'need ')
+      hold
+        firm parts, split(clean, 'mark ')
+
+        fork test, is-above(parts.length, 1)
+          hold
+            firm rest, trim(get(parts, 1))
+
+            fork test, is-above(rest.length, 1)
+              hold
+                firm first, rune-code-at(rest, 0)
+                firm last, rune-code-at(rest, subtract(rest.length, 1))
+
+                fork test
+                  or
+                    and(is-equal(first, 39), is-equal(last, 39))
+                    and(is-equal(first, 34), is-equal(last, 34))
+                    and(is-equal(first, 60), is-equal(last, 62))
+                  hold
+                    back trim(substring(rest, 1, subtract(rest.length, 1)))
+
+                back rest
+
+  back ''
+
+task read-need-version, mark private
+  take file, like text
+  like text
+
+  fork test, disk-exists(file)
+    miss back ''
+
+  fork
+    mark unsafe
+    back extract-need-version(disk-read(file))
+
+  halt take
+    take problem
+    back ''
+
+# check a single toolchain home (`~/.base/@term/code` or legacy
+# `~/.base/@cluesurf/term`):
+# 1. active front binary symlink under `call/{term, term.exe, term.cmd}` via `resolve-real` or dev wrapper target
+# 2. pinned version in `need.term` / `need.tree`
+# 3. highest installed semver version under `code/*/term/deck/base`
+task resolve-stdlib-in-toolchain, mark private
+  take toolchain-home, like text
+  like maybe, like text
+
+  fork test, disk-exists(toolchain-home)
+    miss back make none
+
+  firm call-folder, path-join(toolchain-home, 'call')
+  firm binary-names, make list, 'term', 'term.exe', 'term.cmd'
+
+  walk binary-names
+    take binary-name
+    firm front-binary, path-join(call-folder, binary-name)
+
+    fork test, disk-exists(front-binary)
+      hold
+        flex real-binary, ''
+
+        fork
+          mark unsafe
+          save real-binary, disk-real(front-binary)
+
+        halt take
+          take problem
+          save real-binary, ''
+
+        fork test, is-unequal(real-binary, '')
+          hold
+            sift stdlib-above-directory(path-directory(real-binary), 5)
+              case some
+                link found
+                back make some, found
+              case none
+                sift wrapper-stdlib-from-binary(real-binary)
+                  case some
+                    link wrapped
+                    back make some, wrapped
+                  case none
+                    void
+
+  firm versions-folder, path-join(toolchain-home, 'code')
+  firm need-files, make list, 'need.term', 'need.tree'
+
+  walk need-files
+    take need-name
+    firm pinned-version, read-need-version(path-join(toolchain-home, need-name))
+
+    fork test, is-unequal(pinned-version, '')
+      hold
+        firm pinned-base
+          path-join
+            path-join(path-join(path-join(versions-folder, pinned-version), 'term'), 'deck')
+            'base'
+
+        fork test, disk-exists(path-join(pinned-base, 'code'))
+          hold back make some, pinned-base
+
+  fork test, disk-exists(versions-folder)
+    miss back make none
+
+  flex best-version, ''
+  flex best-base, ''
+  flex entries, make list
+
+  fork
+    mark unsafe
+    save entries, disk-list(versions-folder)
+
+  halt take
+    take problem
+    back make none
+
+  walk entries
+    take entry
+    firm version-name, entry.name
+    firm candidate
+      path-join path-join(path-join(path-join(versions-folder, version-name), 'term'), 'deck')
+        'base'
+
+    fork test, disk-exists(path-join(candidate, 'code'))
+      hold
+        fork test, is-higher-semver(version-name, best-version)
+          hold
+            save best-version, version-name
+            save best-base, candidate
+
+  fork test, is-unequal(best-base, '')
+    hold back make some, best-base
+
+  back make none
+
+# locate the installed Term stdlib under a user's home directory
+task resolve-installed-stdlib-in
+  take home-folder, like text
+  like maybe, like text
+
+  fork test, is-equal(home-folder, '')
+    hold back make none
+
+  firm primary, path-join(path-join(path-join(home-folder, '.base'), '@term'), 'code')
+
+  sift resolve-stdlib-in-toolchain(primary)
+    case some
+      link found
+      back make some, found
+    case none
+      void
+
+  firm legacy, path-join(path-join(path-join(home-folder, '.base'), '@cluesurf'), 'term')
+  back resolve-stdlib-in-toolchain(legacy)
+
+task user-home-folder
+  like text
+
+  firm home, environment-variable('HOME')
+
+  fork test, is-unequal(home, '')
+    hold back home
+
+  firm profile, environment-variable('USERPROFILE')
+
+  fork test, is-unequal(profile, '')
+    hold back profile
+
+  fork
+    mark unsafe
+    back known-directory('home')
+
+  halt take
+    take problem
+    back ''
+
+# priority cascade for `@term/base` stdlib discovery
+task resolve-stdlib-from
+  take program, like text
+  take module-url, like text
+  take home-folder, like text
+  take honor-environment, like boolean
+  take roots, like list, like text
+    fall make list
+  like maybe, like text
+
+  fork test, honor-environment
+    hold
+      firm pinned, environment-variable('TERM_STDLIB')
+
+      fork test, is-stdlib-directory(pinned)
+        hold back make some, pinned
+
+  walk roots
+    take workspace-root
+
+    fork test, is-unequal(workspace-root, '')
+      hold
+        fork
+          mark unsafe
+          sift stdlib-above-directory(workspace-root, 10)
+            case some
+              link from-root
+              back make some, from-root
+            case none
+              void
+
+        halt take
+          take problem
+          void
+
+  fork test, is-unequal(program, '')
+    hold
+      fork
+        mark unsafe
+        sift stdlib-above-directory(path-directory(program), 10)
+          case some
+            link from-program
+            back make some, from-program
+          case none
+            void
+
+      halt take
+        take problem
+        void
+
+  fork test, is-unequal(module-url, '')
+    hold
+      flex url-path, module-url
+
+      fork test, starts-with(module-url, 'file:')
+        hold
+          save url-path, file-path-from-uri(module-url)
+
+      fork test, is-unequal(url-path, '')
+        hold
+          fork
+            mark unsafe
+            sift stdlib-above-directory(path-directory(url-path), 10)
+              case some
+                link from-url
+                back make some, from-url
+              case none
+                void
+
+          halt take
+            take problem
+            void
+
+  back resolve-installed-stdlib-in(home-folder)
+
+# canonical stdlib directory lookup with explicit document and
+# workspace roots preferred before installed toolchains
+task resolve-stdlib-dir-for
+  take roots, like list, like text
+  like maybe, like text
+
+  flex program, ''
+
+  fork
+    mark unsafe
+    save program, program-file()
+
+  halt take
+    take problem
+    save program, ''
+
+  back resolve-stdlib-from(program, own-module-url(), user-home-folder(), true, roots)
+
+# canonical stdlib directory lookup shared by language-server,
+# navigation, completion, and code-actions
+task resolve-stdlib-dir
+  like maybe, like text
+
+  back resolve-stdlib-dir-for(make list)

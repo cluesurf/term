@@ -1,0 +1,2819 @@
+# Zero-CST resumable streaming parser runtime and selective
+# `want` projection engine (`@term/grammar/stream`).
+#
+# Executes flat state machines compiled directly from
+# declarative `mine.term` + `mint.term` grammars with:
+#
+# - 256-entry ASCII bitmask lookup tables (1 load + bitwise AND)
+# - Zero intermediate CST (`grammar-match`) allocation
+# - Exact split-token resumption across arbitrary chunk boundaries
+#   (including 1-byte-at-a-time feeds) via bounded `carry`
+# - Explicit `need-more`, `complete`, and `stopped-early` batch
+#   status reporting on every chunk
+# - Fail-closed enforcement of every `parse-limits` cap at exact
+#   byte `limit + 1`
+# - `want-projection` skip-validate mode and `early-stop` halt
+# - Random-access `mark seek` skipping in O(1)
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find decode-utf8-lossy
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+  find none
+  find some
+
+load @term/base/result
+  find error
+  find okay
+  find result
+
+load @term/base/rune
+  find rune-to-text
+
+# ---- Hard Security and DoS Limits ----
+
+form parse-limits
+  link max-line-bytes, like number
+    fall 8192
+  link max-header-bytes, like number
+    fall 65536
+  link max-header-count, like number
+    fall 128
+  link max-nesting-depth, like number
+    fall 64
+  link max-body-bytes, like number
+    fall 10485760
+  link max-token-bytes, like number
+    fall 16384
+
+task default-parse-limits
+  like parse-limits
+
+  back
+    make parse-limits
+      bind max-line-bytes, 8192
+      bind max-header-bytes, 65536
+      bind max-header-count, 128
+      bind max-nesting-depth, 64
+      bind max-body-bytes, 10485760
+      bind max-token-bytes, 16384
+
+# ---- 256-Entry ASCII Bitmask Lookup Table ----
+
+form byte-range
+  link low, like number
+  link high, like number
+
+form byte-class-definition
+  link name, like text
+  link bit-index, like number
+  link ranges, like list, like byte-range
+  link singles, like list, like number
+
+form byte-class-table
+  link masks, like list, like number
+  link class-names, like list, like text
+  link class-masks
+    like hash
+      like text
+      like number
+
+task build-byte-class-table
+  take definitions, like list, like byte-class-definition
+  like byte-class-table
+
+  flex masks, like list, like number
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 256)
+    hook hold
+      masks.push(0)
+
+      save index, add(index, 1)
+
+  flex class-names, like list, like text
+    make list
+  flex class-masks
+    like hash
+      like text
+      like number
+    make hash
+
+  walk definitions
+    take definition
+    firm mask, shift-left(1, definition.bit-index)
+
+    class-names.push(definition.name)
+    class-masks.set(definition.name, mask)
+
+    walk definition.ranges
+      take span-range
+      flex code, span-range.low
+      fork test, is-below(code, 0)
+        hold
+          save code, 0
+
+      flex stop, span-range.high
+
+      fork test, is-above(stop, 255)
+        hold
+          save stop, 255
+
+      walk test
+        hook test, is-maximum(code, stop)
+        hook hold
+          masks.set(code, bitwise-or(masks.get(code), mask))
+
+          save code, add(code, 1)
+
+    walk definition.singles
+      take single
+
+      fork test
+        and
+          is-minimum(single, 0)
+          is-maximum(single, 255)
+        hold
+          masks.set(single, bitwise-or(masks.get(single), mask))
+
+  back
+    make byte-class-table
+      bind masks, masks
+      bind class-names, class-names
+      bind class-masks, class-masks
+
+task byte-in-class
+  take table, like byte-class-table
+  take byte, like number
+  take mask, like number
+  like boolean
+
+  fork test, or(is-below(byte, 0), is-above(byte, 255))
+    hold back false
+
+  back is-unequal(bitwise-and(table.masks.get(byte), mask), 0)
+
+task byte-class-mask
+  take table, like byte-class-table
+  take class-name, like text
+  like number
+
+  fork test, table.class-masks.has(class-name)
+    hold back table.class-masks.get(class-name)
+
+  back 0
+
+# ---- Zero-Copy Byte Spans, Problems, Events, and Projections ----
+
+form byte-span
+  link start, like number
+  link end, like number
+
+task byte-span-length
+  take span, like byte-span
+  like number
+
+  fork test, is-maximum(span.end, span.start)
+    hold back 0
+
+  back subtract(span.end, span.start)
+
+task slice-byte-span
+  take data, like bytes
+  take span, like byte-span
+  like bytes
+
+  back
+    bytes-slice
+      bind value, data
+      bind start, span.start
+      bind end, span.end
+
+form stream-problem
+  link code, like text
+  link message, like text
+  link byte-offset, like number
+  link limit-name, like text
+
+form stream-event
+  link rule-name, like text
+  link tag, like text
+  link value-text, like text
+  link value-bytes, like bytes
+  link start-offset, like number
+  link end-offset, like number
+
+form stream-status
+  case need-more
+  case complete
+  case stopped-early
+
+form stream-batch
+  link status, like stream-status
+  link events, like list, like stream-event
+  link bytes-consumed, like number
+
+form stream-body-mode
+  case skip
+  case stream
+  case buffer
+
+form want-projection
+  link emit-rules, like list, like text
+  link selected-keys, like list, like text
+  link skip-validate-others, like boolean
+    fall true
+  link early-stop, like boolean
+    fall false
+  link body-mode, like stream-body-mode
+    fall make stream
+
+task default-want-projection
+  like want-projection
+
+  flex empty-rules, like list, like text
+    make list
+  flex empty-keys, like list, like text
+    make list
+
+  back
+    make want-projection
+      bind emit-rules, empty-rules
+      bind selected-keys, empty-keys
+      bind skip-validate-others, true
+      bind early-stop, false
+      bind body-mode, make stream
+
+task text-list-contains, mark private
+  take items, like list, like text
+  take target, like text
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, target)
+      hold back true
+
+  back false
+
+task want-includes-rule
+  take projection, like want-projection
+  take rule-name, like text
+  like boolean
+
+  fork test, is-equal(projection.emit-rules.length, 0)
+    hold back true
+
+  back text-list-contains(projection.emit-rules, rule-name)
+
+task want-includes-key
+  take projection, like want-projection
+  take key-name, like text
+  like boolean
+
+  fork test, is-equal(projection.selected-keys.length, 0)
+    hold back true
+
+  back text-list-contains(projection.selected-keys, key-name)
+
+# ---- Compiled Streaming State Machine Program IR ----
+
+form stream-step
+  case step-literal
+    link expected, like list, like number
+    link rule-name, like text
+    link tag, like text
+    link emit, like boolean
+    link is-line-counted, like boolean
+    link resets-line, like boolean
+    link next-state, like number
+  case step-class-run
+    link class-mask, like number
+    link minimum-count, like number
+    link rule-name, like text
+    link tag, like text
+    link emit, like boolean
+    link is-line-counted, like boolean
+    link next-state, like number
+  case step-until
+    link stop-bytes, like list, like number
+    link allowed-mask, like number
+    link rule-name, like text
+    link tag, like text
+    link emit, like boolean
+    link is-line-counted, like boolean
+    link resets-line, like boolean
+    link next-state, like number
+  case step-prefix-switch
+    link dispatch-bytes, like list, like number
+    link target-states, like list, like number
+    link default-state, like number
+    link rule-name, like text
+  case step-header-loop
+    link name-mask, like number
+    link value-mask, like number
+    link rule-name, like text
+    link tag, like text
+    link emit-headers, like boolean
+    link complete-rule-name, like text
+    link complete-tag, like text
+    link next-state, like number
+  case step-body
+    link fixed-length, like number
+    link rule-name, like text
+    link tag, like text
+    link emit, like boolean
+    link next-state, like number
+  case step-seek
+    link skip-bytes, like number
+    link rule-name, like text
+    link tag, like text
+    link emit-when-wanted, like boolean
+    link next-state, like number
+  case step-nested-block
+    link open-byte, like number
+    link close-byte, like number
+    link allowed-mask, like number
+    link rule-name, like text
+    link tag, like text
+    link emit, like boolean
+    link next-state, like number
+  case step-done
+    link emit-complete, like boolean
+    link rule-name, like text
+    link tag, like text
+    link allow-trailing, like boolean
+
+form stream-program
+  link name, like text
+  link byte-table, like byte-class-table
+  link steps, like list, like stream-step
+  link start-state, like number
+
+# ---- Resumable Streaming Machine State ----
+
+form stream-machine, mark shared
+  link program, like stream-program
+  link limits, like parse-limits
+  link want, like want-projection
+  link state-id, like number
+  link sub-state, like number
+    fall 0
+  link step-started, like boolean
+    fall false
+  link bytes-consumed, like number
+    fall 0
+  link token-start-offset, like number
+    fall 0
+  link token-bytes, like number
+    fall 0
+  link line-bytes, like number
+    fall 0
+  link header-bytes, like number
+    fall 0
+  link header-count, like number
+    fall 0
+  link body-bytes, like number
+    fall 0
+  link content-length, like number
+    fall -1
+  link nesting-depth, like number
+    fall 0
+  link seek-remaining, like number
+    fall -1
+  link carry, like list, like number
+  link secondary-carry, like list, like number
+  link header-name-lower, like text
+    fall ''
+  link header-selected, like boolean
+    fall false
+  link header-is-content-length, like boolean
+    fall false
+  link content-length-accumulator, like number
+    fall 0
+  link content-length-digits, like number
+    fall 0
+  link header-value-trailing-spaces, like number
+    fall 0
+  link satisfied-rules
+    like hash
+      like text
+      like boolean
+  link satisfied-keys
+    like hash
+      like text
+      like boolean
+  link failed, like boolean
+    fall false
+  link finished, like boolean
+    fall false
+  link stopped-early, like boolean
+    fall false
+  link failure-problem, like maybe, like stream-problem
+  link skip-validated-count, like number
+    fall 0
+  link emitted-event-count, like number
+    fall 0
+  link seek-skipped-bytes, like number
+    fall 0
+
+task open-stream-machine
+  take program, like stream-program
+  take want, like want-projection, fall default-want-projection()
+  take limits, like parse-limits, fall default-parse-limits()
+  like stream-machine
+
+  flex empty-carry, like list, like number
+    make list
+  flex empty-secondary, like list, like number
+    make list
+  flex satisfied-rules
+    like hash
+      like text
+      like boolean
+    make hash
+  flex satisfied-keys
+    like hash
+      like text
+      like boolean
+    make hash
+  firm no-problem, like maybe, like stream-problem
+    make none
+
+  back
+    make stream-machine
+      bind program, program
+      bind limits, limits
+      bind want, want
+      bind state-id, program.start-state
+      bind carry, empty-carry
+      bind secondary-carry, empty-secondary
+      bind satisfied-rules, satisfied-rules
+      bind satisfied-keys, satisfied-keys
+      bind failure-problem, no-problem
+
+# ---- Internal Helpers ----
+
+task clear-number-list
+  mark private
+  mark roam
+  take items, like list, like number
+  like boolean
+
+  walk test
+    hook test, is-above(items.length, 0)
+    hook hold
+      items.pop()
+
+  back true
+
+task read-chunk-byte, mark private
+  take chunk, like bytes
+  take index, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, chunk
+      bind index, index
+      bind fallback, -1
+
+task table-matches-byte, mark private
+  take machine, like stream-machine
+  take octet, like number
+  take mask, like number
+  like boolean
+
+  back
+    byte-in-class
+      bind table, machine.program.byte-table
+      bind byte, octet
+      bind mask, mask
+
+task fail-machine, mark private
+  take machine, like stream-machine
+  take code, like text
+  take message, like text
+  take byte-offset, like number
+  take limit-name, like text
+  like stream-problem
+
+  firm problem
+    make stream-problem
+      bind code, code
+      bind message, message
+      bind byte-offset, byte-offset
+      bind limit-name, limit-name
+
+  save machine.failed, true
+  save machine.failure-problem, make some, bind value, problem
+
+  back problem
+
+task fail-limit, mark private
+  take machine, like stream-machine
+  take limit-name, like text
+  take byte-offset, like number
+  like stream-problem
+
+  back
+    fail-machine
+      bind machine, machine
+      bind code, 'limit-exceeded'
+      bind message, 'exceeded {limit-name} limit'
+      bind byte-offset, byte-offset
+      bind limit-name, limit-name
+
+task decode-ascii-lowercase, mark private
+  take octets, like list, like number
+  like text
+
+  flex pieces, like list, like text
+    make list
+
+  walk octets
+    take octet
+    flex lowered, octet
+    fork test, is-minimum(octet, 65)
+      hold
+        fork test, is-maximum(octet, 90)
+          hold
+            save lowered, add(octet, 32)
+
+    pieces.push(rune-to-text(lowered))
+
+  back pieces.join('')
+
+task trim-trailing-header-space
+  mark private
+  mark roam
+  take octets, like list, like number
+  like boolean
+
+  flex trimming, true
+
+  walk test
+    hook test, and(trimming, is-above(octets.length, 0))
+    hook hold
+      firm last-byte, octets.get(subtract(octets.length, 1))
+
+      fork test
+        or
+          is-equal(last-byte, 32)
+          is-equal(last-byte, 9)
+        hold
+          octets.pop()
+        miss
+          save trimming, false
+
+  back true
+
+task check-early-stop, mark private
+  take machine, like stream-machine
+  take rule-name, like text
+  take tag, like text
+  like boolean
+
+  machine.satisfied-rules.set(rule-name, true)
+
+  fork test, is-unequal(tag, '')
+    hold
+      machine.satisfied-keys.set(tag, true)
+
+  fork test, not(machine.want.early-stop)
+    hold back false
+
+  firm has-rule-filter, is-above(machine.want.emit-rules.length, 0)
+  firm has-key-filter, is-above(machine.want.selected-keys.length, 0)
+
+  fork test, and(not(has-rule-filter), not(has-key-filter))
+    hold back false
+
+  walk machine.want.emit-rules
+    take required-rule
+
+    fork test, not(machine.satisfied-rules.has(required-rule))
+      hold back false
+
+  walk machine.want.selected-keys
+    take required-key
+
+    fork test, not(machine.satisfied-keys.has(required-key))
+      hold back false
+
+  save machine.stopped-early, true
+  save machine.finished, true
+
+  back true
+
+task record-event, mark private
+  take machine, like stream-machine
+  take events, like list, like stream-event
+  take rule-name, like text
+  take tag, like text
+  take raw-bytes, like bytes
+  take start-offset, like number
+  take end-offset, like number
+  like boolean
+
+  firm text-value, decode-utf8-lossy(raw-bytes)
+
+  events.push
+    make stream-event
+      bind rule-name, rule-name
+      bind tag, tag
+      bind value-text, text-value
+      bind value-bytes, raw-bytes
+      bind start-offset, start-offset
+      bind end-offset, end-offset
+
+  save machine.emitted-event-count, add(machine.emitted-event-count, 1)
+
+  back
+    check-early-stop
+      bind machine, machine
+      bind rule-name, rule-name
+      bind tag, tag
+
+task record-octet-event, mark private
+  take machine, like stream-machine
+  take events, like list, like stream-event
+  take rule-name, like text
+  take tag, like text
+  take octets, like list, like number
+  take start-offset, like number
+  take end-offset, like number
+  like boolean
+
+  back
+    record-event
+      bind machine, machine
+      bind events, events
+      bind rule-name, rule-name
+      bind tag, tag
+      bind raw-bytes, from-byte-list(octets)
+      bind start-offset, start-offset
+      bind end-offset, end-offset
+
+task record-empty-event, mark private
+  take machine, like stream-machine
+  take events, like list, like stream-event
+  take rule-name, like text
+  take tag, like text
+  take offset, like number
+  like boolean
+
+  back
+    record-event
+      bind machine, machine
+      bind events, events
+      bind rule-name, rule-name
+      bind tag, tag
+      bind raw-bytes, from-text('')
+      bind start-offset, offset
+      bind end-offset, offset
+
+task lookup-prefix-target, mark private
+  take dispatch-bytes, like list, like number
+  take target-states, like list, like number
+  take default-state, like number
+  take octet, like number
+  like number
+
+  flex index, 0
+  firm total, dispatch-bytes.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      fork test, is-equal(dispatch-bytes.get(index), octet)
+        hold back target-states.get(index)
+
+      save index, add(index, 1)
+
+  back default-state
+
+task saved-failure-problem, mark private
+  take machine, like stream-machine
+  like stream-problem
+
+  sift machine.failure-problem
+    case some
+      link value, name saved-problem
+      back saved-problem
+
+    case none
+      back
+        make stream-problem
+          bind code, 'stream-failed'
+          bind message, 'stream machine is already in a failed state'
+          bind byte-offset, machine.bytes-consumed
+          bind limit-name, ''
+
+# ---- Per-Step Execution Helpers ----
+
+form step-advance, mark hide
+  case advance-continue
+    link cursor, like number
+  case advance-need-more
+    link cursor, like number
+  case advance-error
+    link problem, like stream-problem
+
+task check-header-and-line-limits, mark private
+  take machine, like stream-machine
+  like maybe, like stream-problem
+
+  firm next-header, add(machine.header-bytes, 1)
+
+  fork test, is-above(next-header, machine.limits.max-header-bytes)
+    hold
+      firm problem
+        fail-limit
+          bind machine, machine
+          bind limit-name, 'max-header-bytes'
+          bind byte-offset, machine.bytes-consumed
+
+      back make some, bind value, problem
+
+  firm next-line, add(machine.line-bytes, 1)
+
+  fork test, is-above(next-line, machine.limits.max-line-bytes)
+    hold
+      firm problem
+        fail-limit
+          bind machine, machine
+          bind limit-name, 'max-line-bytes'
+          bind byte-offset, machine.bytes-consumed
+
+      back make some, bind value, problem
+
+  back make none
+
+task emit-or-skip-octets, mark private
+  take machine, like stream-machine
+  take events, like list, like stream-event
+  take emit, like boolean
+  take rule-name, like text
+  take tag, like text
+  take octets, like list, like number
+  take start-offset, like number
+  take end-offset, like number
+  like boolean
+
+  fork test
+    and
+      emit
+      want-includes-rule(machine.want, rule-name)
+    hold
+      back
+        record-octet-event
+          bind machine, machine
+          bind events, events
+          bind rule-name, rule-name
+          bind tag, tag
+          bind octets, octets
+          bind start-offset, start-offset
+          bind end-offset, end-offset
+    hook test, emit
+    hold
+      save machine.skip-validated-count, add(machine.skip-validated-count, 1)
+
+  back false
+
+task run-step-literal
+  mark private
+  mark roam
+  take machine, like stream-machine
+  take chunk, like bytes
+  take chunk-length, like number
+  take start-cursor, like number
+  take events, like list, like stream-event
+  take expected, like list, like number
+  take rule-name, like text
+  take tag, like text
+  take emit, like boolean
+  take is-line-counted, like boolean
+  take resets-line, like boolean
+  take next-state, like number
+  like step-advance
+
+  fork test, not(machine.step-started)
+    hold
+      save machine.step-started, true
+      save machine.token-start-offset, machine.bytes-consumed
+      save machine.token-bytes, 0
+      save machine.sub-state, 0
+
+  flex cursor, start-cursor
+  firm expected-length, expected.length
+  firm remaining-chunk, subtract(chunk-length, cursor)
+  firm next-line-total, add(machine.line-bytes, expected-length)
+  firm line-fits
+    or
+      not(is-line-counted)
+      is-maximum(next-line-total, machine.limits.max-line-bytes)
+  firm can-hoist
+    and
+      is-equal(machine.sub-state, 0)
+      is-above(expected-length, 0)
+      is-minimum(remaining-chunk, expected-length)
+      is-maximum(expected-length, machine.limits.max-token-bytes)
+      line-fits
+
+  # Hoisted single bounds check fast path for full in-chunk
+  # literals
+  fork test, can-hoist
+    hold
+      flex match-index, 0
+
+      walk test
+        hook test, is-below(match-index, expected-length)
+        hook hold
+          firm actual-byte, read-chunk-byte(chunk, add(cursor, match-index))
+          firm wanted-byte, expected.get(match-index)
+
+          fork test, is-unequal(actual-byte, wanted-byte)
+            hold
+              firm bad-offset, add(machine.bytes-consumed, match-index)
+              firm problem
+                fail-machine
+                  bind machine, machine
+                  bind code, 'unexpected-byte'
+                  bind message, 'expected byte {wanted-byte}, found {actual-byte}'
+                  bind byte-offset, bad-offset
+                  bind limit-name, ''
+
+              back make advance-error, bind problem, problem
+
+          save match-index, add(match-index, 1)
+
+      save cursor, add(cursor, expected-length)
+      save machine.bytes-consumed, add(machine.bytes-consumed, expected-length)
+
+      fork test, resets-line
+        hold
+          save machine.line-bytes, 0
+        hook test, is-line-counted
+        hold
+          save machine.line-bytes, next-line-total
+
+      emit-or-skip-octets
+        bind machine, machine
+        bind events, events
+        bind emit, emit
+        bind rule-name, rule-name
+        bind tag, tag
+        bind octets, expected
+        bind start-offset, machine.token-start-offset
+        bind end-offset, machine.bytes-consumed
+
+      save machine.step-started, false
+      save machine.sub-state, 0
+      save machine.token-bytes, 0
+      save machine.state-id, next-state
+
+      back make advance-continue, bind cursor, cursor
+
+  walk test
+    hook test, is-below(machine.sub-state, expected-length)
+    hook hold
+      fork test, is-minimum(cursor, chunk-length)
+        hold back make advance-need-more, bind cursor, cursor
+
+      firm octet, read-chunk-byte(chunk, cursor)
+      firm next-line, add(machine.line-bytes, 1)
+
+      fork test
+        and
+          is-line-counted
+          is-above(next-line, machine.limits.max-line-bytes)
+        hold
+          firm problem
+            fail-limit
+              bind machine, machine
+              bind limit-name, 'max-line-bytes'
+              bind byte-offset, machine.bytes-consumed
+
+          back make advance-error, bind problem, problem
+
+      firm next-token, add(machine.token-bytes, 1)
+
+      fork test, is-above(next-token, machine.limits.max-token-bytes)
+        hold
+          firm problem
+            fail-limit
+              bind machine, machine
+              bind limit-name, 'max-token-bytes'
+              bind byte-offset, machine.bytes-consumed
+
+          back make advance-error, bind problem, problem
+
+      firm expected-byte, expected.get(machine.sub-state)
+
+      fork test, is-unequal(octet, expected-byte)
+        hold
+          firm problem
+            fail-machine
+              bind machine, machine
+              bind code, 'unexpected-byte'
+              bind message, 'expected byte {expected-byte}, found {octet}'
+              bind byte-offset, machine.bytes-consumed
+              bind limit-name, ''
+
+          back make advance-error, bind problem, problem
+
+      save cursor, add(cursor, 1)
+      save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+      save machine.sub-state, add(machine.sub-state, 1)
+      save machine.token-bytes, next-token
+
+      fork test, is-line-counted
+        hold
+          save machine.line-bytes, next-line
+
+  fork test, resets-line
+    hold
+      save machine.line-bytes, 0
+
+  emit-or-skip-octets
+    bind machine, machine
+    bind events, events
+    bind emit, emit
+    bind rule-name, rule-name
+    bind tag, tag
+    bind octets, expected
+    bind start-offset, machine.token-start-offset
+    bind end-offset, machine.bytes-consumed
+
+  save machine.step-started, false
+  save machine.sub-state, 0
+  save machine.token-bytes, 0
+  save machine.state-id, next-state
+
+  back make advance-continue, bind cursor, cursor
+
+task run-step-class-run
+  mark private
+  mark roam
+  take machine, like stream-machine
+  take chunk, like bytes
+  take chunk-length, like number
+  take start-cursor, like number
+  take events, like list, like stream-event
+  take class-mask, like number
+  take minimum-count, like number
+  take rule-name, like text
+  take tag, like text
+  take emit, like boolean
+  take is-line-counted, like boolean
+  take next-state, like number
+  like step-advance
+
+  fork test, not(machine.step-started)
+    hold
+      save machine.step-started, true
+      save machine.token-start-offset, machine.bytes-consumed
+      save machine.token-bytes, 0
+
+      clear-number-list(machine.carry)
+
+  firm should-capture
+    and
+      emit
+      want-includes-rule(machine.want, rule-name)
+  flex cursor, start-cursor
+
+  walk test
+    hook test, is-below(cursor, chunk-length)
+    hook hold
+      firm octet, read-chunk-byte(chunk, cursor)
+      firm in-class
+        table-matches-byte
+          bind machine, machine
+          bind octet, octet
+          bind mask, class-mask
+
+      fork test, in-class
+        hold
+          firm next-line, add(machine.line-bytes, 1)
+
+          fork test
+            and
+              is-line-counted
+              is-above(next-line, machine.limits.max-line-bytes)
+            hold
+              firm problem
+                fail-limit
+                  bind machine, machine
+                  bind limit-name, 'max-line-bytes'
+                  bind byte-offset, machine.bytes-consumed
+
+              back make advance-error, bind problem, problem
+
+          firm next-token, add(machine.token-bytes, 1)
+
+          fork test, is-above(next-token, machine.limits.max-token-bytes)
+            hold
+              firm problem
+                fail-limit
+                  bind machine, machine
+                  bind limit-name, 'max-token-bytes'
+                  bind byte-offset, machine.bytes-consumed
+
+              back make advance-error, bind problem, problem
+
+          save cursor, add(cursor, 1)
+          save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+          save machine.token-bytes, next-token
+
+          fork test, is-line-counted
+            hold
+              save machine.line-bytes, next-line
+
+          fork test, should-capture
+            hold
+              machine.carry.push(octet)
+        miss
+          fork test, is-below(machine.token-bytes, minimum-count)
+            hold
+              firm problem
+                fail-machine
+                  bind machine, machine
+                  bind code, 'unexpected-byte'
+                  bind message, 'unexpected byte {octet} in rule {rule-name}'
+                  bind byte-offset, machine.bytes-consumed
+                  bind limit-name, ''
+
+              back make advance-error, bind problem, problem
+
+          emit-or-skip-octets
+            bind machine, machine
+            bind events, events
+            bind emit, emit
+            bind rule-name, rule-name
+            bind tag, tag
+            bind octets, machine.carry
+            bind start-offset, machine.token-start-offset
+            bind end-offset, machine.bytes-consumed
+          clear-number-list(machine.carry)
+
+          save machine.step-started, false
+          save machine.token-bytes, 0
+          save machine.state-id, next-state
+
+          back make advance-continue, bind cursor, cursor
+
+  back make advance-need-more, bind cursor, cursor
+
+task flush-partial-until-prefix
+  mark private
+  mark roam
+  take machine, like stream-machine
+  take stop-bytes, like list, like number
+  take allowed-mask, like number
+  take rule-name, like text
+  take should-capture, like boolean
+  like maybe, like stream-problem
+
+  flex prefix-index, 0
+  firm partial-start, subtract(machine.bytes-consumed, machine.sub-state)
+
+  walk test
+    hook test, is-below(prefix-index, machine.sub-state)
+    hook hold
+      firm prefix-byte, stop-bytes.get(prefix-index)
+      firm byte-offset, add(partial-start, prefix-index)
+
+      fork test, is-unequal(allowed-mask, 0)
+        hold
+          firm ok-byte
+            table-matches-byte
+              bind machine, machine
+              bind octet, prefix-byte
+              bind mask, allowed-mask
+
+          fork test, not(ok-byte)
+            hold
+              firm problem
+                fail-machine
+                  bind machine, machine
+                  bind code, 'unexpected-byte'
+                  bind message, 'disallowed byte {prefix-byte} in rule {rule-name}'
+                  bind byte-offset, byte-offset
+                  bind limit-name, ''
+
+              back make some, bind value, problem
+
+      firm next-token, add(machine.token-bytes, 1)
+
+      fork test, is-above(next-token, machine.limits.max-token-bytes)
+        hold
+          firm problem
+            fail-limit
+              bind machine, machine
+              bind limit-name, 'max-token-bytes'
+              bind byte-offset, byte-offset
+
+          back make some, bind value, problem
+
+      save machine.token-bytes, next-token
+
+      fork test, should-capture
+        hold
+          machine.carry.push(prefix-byte)
+
+      save prefix-index, add(prefix-index, 1)
+
+  save machine.sub-state, 0
+  back make none
+
+task run-step-until
+  mark private
+  mark roam
+  take machine, like stream-machine
+  take chunk, like bytes
+  take chunk-length, like number
+  take start-cursor, like number
+  take events, like list, like stream-event
+  take stop-bytes, like list, like number
+  take allowed-mask, like number
+  take rule-name, like text
+  take tag, like text
+  take emit, like boolean
+  take is-line-counted, like boolean
+  take resets-line, like boolean
+  take next-state, like number
+  like step-advance
+
+  fork test, not(machine.step-started)
+    hold
+      save machine.step-started, true
+      save machine.token-start-offset, machine.bytes-consumed
+      save machine.token-bytes, 0
+      save machine.sub-state, 0
+
+      clear-number-list(machine.carry)
+
+  firm should-capture
+    and
+      emit
+      want-includes-rule(machine.want, rule-name)
+  firm stop-length, stop-bytes.length
+  flex cursor, start-cursor
+
+  walk test
+    hook test, is-below(cursor, chunk-length)
+    hook hold
+      firm octet, read-chunk-byte(chunk, cursor)
+      firm next-line, add(machine.line-bytes, 1)
+
+      fork test
+        and
+          is-line-counted
+          is-above(next-line, machine.limits.max-line-bytes)
+        hold
+          firm problem
+            fail-limit
+              bind machine, machine
+              bind limit-name, 'max-line-bytes'
+              bind byte-offset, machine.bytes-consumed
+
+          back make advance-error, bind problem, problem
+
+      fork test, is-equal(octet, stop-bytes.get(machine.sub-state))
+        hold
+          save cursor, add(cursor, 1)
+          save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+          save machine.sub-state, add(machine.sub-state, 1)
+
+          fork test, is-line-counted
+            hold
+              save machine.line-bytes, next-line
+
+          fork test, is-equal(machine.sub-state, stop-length)
+            hold
+              firm value-end, subtract(machine.bytes-consumed, stop-length)
+
+              emit-or-skip-octets
+                bind machine, machine
+                bind events, events
+                bind emit, emit
+                bind rule-name, rule-name
+                bind tag, tag
+                bind octets, machine.carry
+                bind start-offset, machine.token-start-offset
+                bind end-offset, value-end
+
+              fork test, resets-line
+                hold
+                  save machine.line-bytes, 0
+
+              clear-number-list(machine.carry)
+
+              save machine.step-started, false
+              save machine.sub-state, 0
+              save machine.token-bytes, 0
+              save machine.state-id, next-state
+
+              back make advance-continue, bind cursor, cursor
+        hook test, is-above(machine.sub-state, 0)
+        hold
+          firm flush-error
+            flush-partial-until-prefix
+              bind machine, machine
+              bind stop-bytes, stop-bytes
+              bind allowed-mask, allowed-mask
+              bind rule-name, rule-name
+              bind should-capture, should-capture
+
+          sift flush-error
+            case some
+              link value, name problem
+              back make advance-error, bind problem, problem
+            case none
+              turn next
+        miss
+          fork test, is-unequal(allowed-mask, 0)
+            hold
+              firm ok-byte
+                table-matches-byte
+                  bind machine, machine
+                  bind octet, octet
+                  bind mask, allowed-mask
+
+              fork test, not(ok-byte)
+                hold
+                  firm problem
+                    fail-machine
+                      bind machine, machine
+                      bind code, 'unexpected-byte'
+                      bind message, 'disallowed byte {octet} in rule {rule-name}'
+                      bind byte-offset, machine.bytes-consumed
+                      bind limit-name, ''
+
+                  back make advance-error, bind problem, problem
+
+          firm next-token, add(machine.token-bytes, 1)
+
+          fork test, is-above(next-token, machine.limits.max-token-bytes)
+            hold
+              firm problem
+                fail-limit
+                  bind machine, machine
+                  bind limit-name, 'max-token-bytes'
+                  bind byte-offset, machine.bytes-consumed
+
+              back make advance-error, bind problem, problem
+
+          save cursor, add(cursor, 1)
+          save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+          save machine.token-bytes, next-token
+
+          fork test, is-line-counted
+            hold
+              save machine.line-bytes, next-line
+
+          fork test, should-capture
+            hold
+              machine.carry.push(octet)
+
+  back make advance-need-more, bind cursor, cursor
+
+task run-step-header-loop
+  mark private
+  mark roam
+  take machine, like stream-machine
+  take chunk, like bytes
+  take chunk-length, like number
+  take start-cursor, like number
+  take events, like list, like stream-event
+  take name-mask, like number
+  take value-mask, like number
+  take rule-name, like text
+  take emit-headers, like boolean
+  take complete-rule-name, like text
+  take complete-tag, like text
+  take next-state, like number
+  like step-advance
+
+  fork test, not(machine.step-started)
+    hold
+      save machine.step-started, true
+      save machine.sub-state, 0
+      save machine.line-bytes, 0
+      save machine.token-bytes, 0
+
+      clear-number-list(machine.carry)
+      clear-number-list(machine.secondary-carry)
+
+  flex cursor, start-cursor
+
+  walk test
+    hook test, is-below(cursor, chunk-length)
+    hook hold
+      firm octet, read-chunk-byte(chunk, cursor)
+
+      sift machine.sub-state
+        case 0
+          firm limit-problem, check-header-and-line-limits(machine)
+
+          sift limit-problem
+            case some
+              link value, name problem
+              back make advance-error, bind problem, problem
+
+            case none
+              fork test, is-equal(octet, 13)
+                hold
+                  save cursor, add(cursor, 1)
+                  save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+                  save machine.header-bytes, add(machine.header-bytes, 1)
+                  save machine.line-bytes, add(machine.line-bytes, 1)
+                  save machine.sub-state, 1
+                hook test, is-equal(octet, 10)
+                hold
+                  firm problem
+                    fail-machine
+                      bind machine, machine
+                      bind code, 'invalid-line-ending'
+                      bind message, 'bare LF at header line start'
+                      bind byte-offset, machine.bytes-consumed
+                      bind limit-name, ''
+
+                  back make advance-error, bind problem, problem
+                miss
+                  firm next-count, add(machine.header-count, 1)
+
+                  fork test, is-above(next-count, machine.limits.max-header-count)
+                    hold
+                      firm problem
+                        fail-limit
+                          bind machine, machine
+                          bind limit-name, 'max-header-count'
+                          bind byte-offset, machine.bytes-consumed
+
+                      back make advance-error, bind problem, problem
+
+                  firm ok-name
+                    table-matches-byte
+                      bind machine, machine
+                      bind octet, octet
+                      bind mask, name-mask
+
+                  fork test, not(ok-name)
+                    hold
+                      firm problem
+                        fail-machine
+                          bind machine, machine
+                          bind code, 'invalid-header-name'
+                          bind message, 'invalid byte {octet} in header name'
+                          bind byte-offset, machine.bytes-consumed
+                          bind limit-name, ''
+
+                      back make advance-error, bind problem, problem
+
+                  fork test, is-above(1, machine.limits.max-token-bytes)
+                    hold
+                      firm problem
+                        fail-limit
+                          bind machine, machine
+                          bind limit-name, 'max-token-bytes'
+                          bind byte-offset, machine.bytes-consumed
+
+                      back make advance-error, bind problem, problem
+
+                  save machine.header-count, next-count
+                  save machine.token-start-offset, machine.bytes-consumed
+                  save machine.token-bytes, 1
+                  save machine.line-bytes, 1
+                  save machine.header-bytes, add(machine.header-bytes, 1)
+
+                  clear-number-list(machine.secondary-carry)
+                  machine.secondary-carry.push(octet)
+
+                  save cursor, add(cursor, 1)
+                  save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+                  save machine.sub-state, 2
+
+        case 1
+          firm limit-problem, check-header-and-line-limits(machine)
+
+          sift limit-problem
+            case some
+              link value, name problem
+              back make advance-error, bind problem, problem
+
+            case none
+              fork test, is-unequal(octet, 10)
+                hold
+                  firm problem
+                    fail-machine
+                      bind machine, machine
+                      bind code, 'invalid-line-ending'
+                      bind message, 'expected LF after header block CR'
+                      bind byte-offset, machine.bytes-consumed
+                      bind limit-name, ''
+
+                  back make advance-error, bind problem, problem
+
+              save cursor, add(cursor, 1)
+              save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+              save machine.header-bytes, add(machine.header-bytes, 1)
+              save machine.line-bytes, 0
+
+              fork test
+                and
+                  is-unequal(complete-rule-name, '')
+                  want-includes-rule(machine.want, complete-rule-name)
+                hold
+                  record-empty-event
+                    bind machine, machine
+                    bind events, events
+                    bind rule-name, complete-rule-name
+                    bind tag, complete-tag
+                    bind offset, machine.bytes-consumed
+
+              save machine.step-started, false
+              save machine.sub-state, 0
+              save machine.token-bytes, 0
+              save machine.state-id, next-state
+
+              back make advance-continue, bind cursor, cursor
+
+        case 2
+          firm limit-problem, check-header-and-line-limits(machine)
+
+          sift limit-problem
+            case some
+              link value, name problem
+              back make advance-error, bind problem, problem
+
+            case none
+              fork test, is-equal(octet, 58)
+                hold
+                  save cursor, add(cursor, 1)
+                  save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+                  save machine.header-bytes, add(machine.header-bytes, 1)
+                  save machine.line-bytes, add(machine.line-bytes, 1)
+                  firm lowered, decode-ascii-lowercase(machine.secondary-carry)
+
+                  clear-number-list(machine.secondary-carry)
+                  clear-number-list(machine.carry)
+
+                  save machine.header-name-lower, lowered
+                  save machine.header-selected
+                    and
+                      emit-headers
+                      want-includes-rule(machine.want, rule-name)
+                      want-includes-key(machine.want, lowered)
+                  save machine.header-is-content-length
+                    is-equal(lowered, 'content-length')
+                  save machine.content-length-accumulator, 0
+                  save machine.content-length-digits, 0
+                  save machine.header-value-trailing-spaces, 0
+                  save machine.token-bytes, 0
+                  save machine.sub-state, 3
+                miss
+                  firm ok-name
+                    table-matches-byte
+                      bind machine, machine
+                      bind octet, octet
+                      bind mask, name-mask
+
+                  fork test, not(ok-name)
+                    hold
+                      firm problem
+                        fail-machine
+                          bind machine, machine
+                          bind code, 'invalid-header-name'
+                          bind message, 'invalid byte {octet} in header name'
+                          bind byte-offset, machine.bytes-consumed
+                          bind limit-name, ''
+
+                      back make advance-error, bind problem, problem
+
+                  firm next-token, add(machine.token-bytes, 1)
+
+                  fork test, is-above(next-token, machine.limits.max-token-bytes)
+                    hold
+                      firm problem
+                        fail-limit
+                          bind machine, machine
+                          bind limit-name, 'max-token-bytes'
+                          bind byte-offset, machine.bytes-consumed
+
+                      back make advance-error, bind problem, problem
+
+                  machine.secondary-carry.push(octet)
+
+                  save cursor, add(cursor, 1)
+                  save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+                  save machine.header-bytes, add(machine.header-bytes, 1)
+                  save machine.line-bytes, add(machine.line-bytes, 1)
+                  save machine.token-bytes, next-token
+
+        case 3
+          fork test, or(is-equal(octet, 32), is-equal(octet, 9))
+            hold
+              firm limit-problem, check-header-and-line-limits(machine)
+
+              sift limit-problem
+                case some
+                  link value, name problem
+                  back make advance-error, bind problem, problem
+                case none
+                  save cursor, add(cursor, 1)
+                  save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+                  save machine.header-bytes, add(machine.header-bytes, 1)
+                  save machine.line-bytes, add(machine.line-bytes, 1)
+            miss
+              save machine.sub-state, 4
+
+        case 4
+          firm limit-problem, check-header-and-line-limits(machine)
+
+          sift limit-problem
+            case some
+              link value, name problem
+              back make advance-error, bind problem, problem
+
+            case none
+              fork test, is-equal(octet, 13)
+                hold
+                  save cursor, add(cursor, 1)
+                  save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+                  save machine.header-bytes, add(machine.header-bytes, 1)
+                  save machine.line-bytes, add(machine.line-bytes, 1)
+                  save machine.sub-state, 5
+                hook test, is-equal(octet, 10)
+                hold
+                  firm problem
+                    fail-machine
+                      bind machine, machine
+                      bind code, 'invalid-line-ending'
+                      bind message, 'bare LF inside header value'
+                      bind byte-offset, machine.bytes-consumed
+                      bind limit-name, ''
+
+                  back make advance-error, bind problem, problem
+                miss
+                  firm ok-value
+                    table-matches-byte
+                      bind machine, machine
+                      bind octet, octet
+                      bind mask, value-mask
+
+                  fork test, not(ok-value)
+                    hold
+                      firm problem
+                        fail-machine
+                          bind machine, machine
+                          bind code, 'invalid-header-value'
+                          bind message, 'invalid byte {octet} in header value'
+                          bind byte-offset, machine.bytes-consumed
+                          bind limit-name, ''
+
+                      back make advance-error, bind problem, problem
+
+                  firm next-token, add(machine.token-bytes, 1)
+
+                  fork test, is-above(next-token, machine.limits.max-token-bytes)
+                    hold
+                      firm problem
+                        fail-limit
+                          bind machine, machine
+                          bind limit-name, 'max-token-bytes'
+                          bind byte-offset, machine.bytes-consumed
+
+                      back make advance-error, bind problem, problem
+
+                  fork test, machine.header-is-content-length
+                    hold
+                      firm is-digit
+                        and
+                          is-minimum(octet, 48)
+                          is-maximum(octet, 57)
+                          is-equal(machine.header-value-trailing-spaces, 0)
+
+                      fork test, is-digit
+                        hold
+                          firm digit, subtract(octet, 48)
+                          firm scaled, multiply(machine.content-length-accumulator, 10)
+                          save machine.content-length-accumulator, add(scaled, digit)
+                          save machine.content-length-digits
+                            add(machine.content-length-digits, 1)
+                        hook test, or(is-equal(octet, 32), is-equal(octet, 9))
+                        hold
+                          save machine.header-value-trailing-spaces
+                            add(machine.header-value-trailing-spaces, 1)
+                        miss
+                          firm problem
+                            fail-machine
+                              bind machine, machine
+                              bind code, 'invalid-content-length'
+                              bind message, 'non-digit byte {octet} in Content-Length'
+                              bind byte-offset, machine.bytes-consumed
+                              bind limit-name, ''
+
+                          back make advance-error, bind problem, problem
+
+                  # Zero byte/string allocation for unselected
+                  # headers
+                  fork test, machine.header-selected
+                    hold
+                      machine.carry.push(octet)
+
+                  save cursor, add(cursor, 1)
+                  save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+                  save machine.header-bytes, add(machine.header-bytes, 1)
+                  save machine.line-bytes, add(machine.line-bytes, 1)
+                  save machine.token-bytes, next-token
+
+        case 5
+          firm limit-problem, check-header-and-line-limits(machine)
+
+          sift limit-problem
+            case some
+              link value, name problem
+              back make advance-error, bind problem, problem
+
+            case none
+              fork test, is-unequal(octet, 10)
+                hold
+                  firm problem
+                    fail-machine
+                      bind machine, machine
+                      bind code, 'invalid-line-ending'
+                      bind message, 'expected LF after header value CR'
+                      bind byte-offset, machine.bytes-consumed
+                      bind limit-name, ''
+
+                  back make advance-error, bind problem, problem
+
+              save cursor, add(cursor, 1)
+              save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+              save machine.header-bytes, add(machine.header-bytes, 1)
+              save machine.line-bytes, 0
+
+              fork test, machine.header-is-content-length
+                hold
+                  fork test, is-equal(machine.content-length-digits, 0)
+                    hold
+                      firm problem
+                        fail-machine
+                          bind machine, machine
+                          bind code, 'invalid-content-length'
+                          bind message, 'empty Content-Length header'
+                          bind byte-offset, machine.bytes-consumed
+                          bind limit-name, ''
+
+                      back make advance-error, bind problem, problem
+
+                  firm has-conflict
+                    and
+                      is-minimum(machine.content-length, 0)
+                      is-unequal machine.content-length
+                        machine.content-length-accumulator
+
+                  fork test, has-conflict
+                    hold
+                      firm problem
+                        fail-machine
+                          bind machine, machine
+                          bind code, 'conflicting-content-length'
+                          bind message, 'conflicting duplicate Content-Length'
+                          bind byte-offset, machine.bytes-consumed
+                          bind limit-name, ''
+
+                      back make advance-error, bind problem, problem
+
+                  save machine.content-length, machine.content-length-accumulator
+
+              fork test, machine.header-selected
+                hold
+                  trim-trailing-header-space(machine.carry)
+
+                  firm stopped
+                    record-octet-event
+                      bind machine, machine
+                      bind events, events
+                      bind rule-name, rule-name
+                      bind tag, machine.header-name-lower
+                      bind octets, machine.carry
+                      bind start-offset, machine.token-start-offset
+                      bind end-offset, machine.bytes-consumed
+
+                  clear-number-list(machine.carry)
+
+                  fork test, stopped
+                    hold
+                      save machine.sub-state, 0
+                      save machine.token-bytes, 0
+                      save machine.header-name-lower, ''
+                      save machine.header-selected, false
+                      save machine.header-is-content-length, false
+
+                      back make advance-continue, bind cursor, cursor
+                miss
+                  save machine.skip-validated-count
+                    add(machine.skip-validated-count, 1)
+
+              save machine.sub-state, 0
+              save machine.token-bytes, 0
+              save machine.header-name-lower, ''
+              save machine.header-selected, false
+              save machine.header-is-content-length, false
+
+        miss
+          firm problem
+            fail-machine
+              bind machine, machine
+              bind code, 'invalid-state'
+              bind message, 'invalid header sub-state {machine.sub-state}'
+              bind byte-offset, machine.bytes-consumed
+              bind limit-name, ''
+
+          back make advance-error, bind problem, problem
+
+  back make advance-need-more, bind cursor, cursor
+
+task run-step-body
+  mark private
+  mark roam
+  take machine, like stream-machine
+  take chunk, like bytes
+  take chunk-length, like number
+  take start-cursor, like number
+  take events, like list, like stream-event
+  take fixed-length, like number
+  take rule-name, like text
+  take tag, like text
+  take emit, like boolean
+  take next-state, like number
+  like step-advance
+
+  fork test, not(machine.step-started)
+    hold
+      save machine.step-started, true
+      save machine.token-start-offset, machine.bytes-consumed
+      save machine.body-bytes, 0
+
+      clear-number-list(machine.carry)
+
+  flex target-length, fixed-length
+
+  fork test, is-equal(fixed-length, -1)
+    hold
+      fork test, is-minimum(machine.content-length, 0)
+        hold
+          save target-length, machine.content-length
+        miss
+          save target-length, 0
+
+  fork test, is-equal(target-length, 0)
+    hold
+      save machine.step-started, false
+      save machine.state-id, next-state
+
+      back make advance-continue, bind cursor, start-cursor
+
+  firm available, subtract(chunk-length, start-cursor)
+
+  fork test, is-equal(available, 0)
+    hold back make advance-need-more, bind cursor, start-cursor
+
+  flex take-count, available
+
+  fork test, is-above(target-length, 0)
+    hold
+      firm needed, subtract(target-length, machine.body-bytes)
+
+      fork test, is-above(take-count, needed)
+        hold
+          save take-count, needed
+
+  firm next-body-total, add(machine.body-bytes, take-count)
+
+  fork test, is-above(next-body-total, machine.limits.max-body-bytes)
+    hold
+      firm allowed-left, subtract(machine.limits.max-body-bytes, machine.body-bytes)
+      firm offending-offset, add(machine.bytes-consumed, allowed-left)
+      save machine.bytes-consumed, offending-offset
+      firm problem
+        fail-limit
+          bind machine, machine
+          bind limit-name, 'max-body-bytes'
+          bind byte-offset, offending-offset
+
+      back make advance-error, bind problem, problem
+
+  firm slice-end, add(start-cursor, take-count)
+  firm event-start, machine.bytes-consumed
+
+  sift machine.want.body-mode
+    case skip
+      save machine.bytes-consumed, add(machine.bytes-consumed, take-count)
+      save machine.body-bytes, next-body-total
+      save machine.skip-validated-count, add(machine.skip-validated-count, 1)
+
+    case stream
+      save machine.bytes-consumed, add(machine.bytes-consumed, take-count)
+      save machine.body-bytes, next-body-total
+
+      fork test
+        and
+          emit
+          want-includes-rule(machine.want, rule-name)
+        hold
+          firm view
+            bytes-slice
+              bind value, chunk
+              bind start, start-cursor
+              bind end, slice-end
+
+          record-event
+            bind machine, machine
+            bind events, events
+            bind rule-name, rule-name
+            bind tag, tag
+            bind raw-bytes, view
+            bind start-offset, event-start
+            bind end-offset, machine.bytes-consumed
+        miss
+          save machine.skip-validated-count, add(machine.skip-validated-count, 1)
+
+    case buffer
+      flex body-index, 0
+
+      walk test
+        hook test, is-below(body-index, take-count)
+        hook hold
+          machine.carry.push read-chunk-byte(chunk, add(start-cursor, body-index))
+
+          save body-index, add(body-index, 1)
+
+      save machine.bytes-consumed, add(machine.bytes-consumed, take-count)
+      save machine.body-bytes, next-body-total
+
+  fork test
+    and
+      is-above(target-length, 0)
+      is-equal(machine.body-bytes, target-length)
+    hold
+      sift machine.want.body-mode
+        case buffer
+          emit-or-skip-octets
+            bind machine, machine
+            bind events, events
+            bind emit, emit
+            bind rule-name, rule-name
+            bind tag, tag
+            bind octets, machine.carry
+            bind start-offset, machine.token-start-offset
+            bind end-offset, machine.bytes-consumed
+          clear-number-list(machine.carry)
+
+        miss clear-number-list(machine.carry)
+
+      save machine.step-started, false
+      save machine.state-id, next-state
+
+      back make advance-continue, bind cursor, slice-end
+
+  back make advance-need-more, bind cursor, slice-end
+
+task run-step-seek
+  mark private
+  mark roam
+  take machine, like stream-machine
+  take chunk, like bytes
+  take chunk-length, like number
+  take start-cursor, like number
+  take events, like list, like stream-event
+  take skip-bytes, like number
+  take rule-name, like text
+  take tag, like text
+  take emit-when-wanted, like boolean
+  take next-state, like number
+  like step-advance
+
+  fork test, not(machine.step-started)
+    hold
+      save machine.step-started, true
+      save machine.token-start-offset, machine.bytes-consumed
+      save machine.seek-remaining, skip-bytes
+
+      clear-number-list(machine.carry)
+
+  firm capture-seek
+    and
+      emit-when-wanted
+      want-includes-rule(machine.want, rule-name)
+
+  fork test, is-equal(machine.seek-remaining, 0)
+    hold
+      emit-or-skip-octets
+        bind machine, machine
+        bind events, events
+        bind emit, emit-when-wanted
+        bind rule-name, rule-name
+        bind tag, tag
+        bind octets, machine.carry
+        bind start-offset, machine.token-start-offset
+        bind end-offset, machine.bytes-consumed
+      clear-number-list(machine.carry)
+
+      save machine.step-started, false
+      save machine.seek-remaining, -1
+      save machine.state-id, next-state
+
+      back make advance-continue, bind cursor, start-cursor
+
+  firm available, subtract(chunk-length, start-cursor)
+
+  fork test, is-equal(available, 0)
+    hold back make advance-need-more, bind cursor, start-cursor
+
+  flex jump, available
+
+  fork test, is-above(jump, machine.seek-remaining)
+    hold
+      save jump, machine.seek-remaining
+
+  fork test, capture-seek
+    hold
+      flex copy-index, 0
+
+      walk test
+        hook test, is-below(copy-index, jump)
+        hook hold
+          machine.carry.push read-chunk-byte(chunk, add(start-cursor, copy-index))
+
+          save copy-index, add(copy-index, 1)
+    miss
+      # O(1) random-access skip without touching interior bytes
+      save machine.seek-skipped-bytes, add(machine.seek-skipped-bytes, jump)
+
+  firm next-cursor, add(start-cursor, jump)
+
+  save machine.bytes-consumed, add(machine.bytes-consumed, jump)
+  save machine.seek-remaining, subtract(machine.seek-remaining, jump)
+
+  fork test, is-equal(machine.seek-remaining, 0)
+    hold
+      emit-or-skip-octets
+        bind machine, machine
+        bind events, events
+        bind emit, emit-when-wanted
+        bind rule-name, rule-name
+        bind tag, tag
+        bind octets, machine.carry
+        bind start-offset, machine.token-start-offset
+        bind end-offset, machine.bytes-consumed
+      clear-number-list(machine.carry)
+
+      save machine.step-started, false
+      save machine.seek-remaining, -1
+      save machine.state-id, next-state
+
+      back make advance-continue, bind cursor, next-cursor
+
+  back make advance-need-more, bind cursor, next-cursor
+
+task run-step-nested-block
+  mark private
+  mark roam
+  take machine, like stream-machine
+  take chunk, like bytes
+  take chunk-length, like number
+  take start-cursor, like number
+  take events, like list, like stream-event
+  take open-byte, like number
+  take close-byte, like number
+  take allowed-mask, like number
+  take rule-name, like text
+  take tag, like text
+  take emit, like boolean
+  take next-state, like number
+  like step-advance
+
+  firm should-capture
+    and
+      emit
+      want-includes-rule(machine.want, rule-name)
+  flex cursor, start-cursor
+
+  walk test
+    hook test, is-below(cursor, chunk-length)
+    hook hold
+      firm octet, read-chunk-byte(chunk, cursor)
+
+      fork test, machine.step-started
+        hold
+          firm next-token, add(machine.token-bytes, 1)
+
+          fork test, is-above(next-token, machine.limits.max-token-bytes)
+            hold
+              firm problem
+                fail-limit
+                  bind machine, machine
+                  bind limit-name, 'max-token-bytes'
+                  bind byte-offset, machine.bytes-consumed
+
+              back make advance-error, bind problem, problem
+
+          fork test, is-equal(octet, open-byte)
+            hold
+              firm next-depth, add(machine.nesting-depth, 1)
+
+              fork test, is-above(next-depth, machine.limits.max-nesting-depth)
+                hold
+                  firm problem
+                    fail-limit
+                      bind machine, machine
+                      bind limit-name, 'max-nesting-depth'
+                      bind byte-offset, machine.bytes-consumed
+
+                  back make advance-error, bind problem, problem
+
+              save machine.nesting-depth, next-depth
+            hook test, is-equal(octet, close-byte)
+            hold
+              save machine.nesting-depth, subtract(machine.nesting-depth, 1)
+            hook test, is-unequal(allowed-mask, 0)
+            hold
+              firm ok-byte
+                table-matches-byte
+                  bind machine, machine
+                  bind octet, octet
+                  bind mask, allowed-mask
+
+              fork test, not(ok-byte)
+                hold
+                  firm problem
+                    fail-machine
+                      bind machine, machine
+                      bind code, 'unexpected-byte'
+                      bind message, 'disallowed byte {octet} in nested block'
+                      bind byte-offset, machine.bytes-consumed
+                      bind limit-name, ''
+
+                  back make advance-error, bind problem, problem
+
+          fork test, should-capture
+            hold
+              machine.carry.push(octet)
+
+          save cursor, add(cursor, 1)
+          save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+          save machine.token-bytes, next-token
+
+          fork test, is-equal(machine.nesting-depth, 0)
+            hold
+              emit-or-skip-octets
+                bind machine, machine
+                bind events, events
+                bind emit, emit
+                bind rule-name, rule-name
+                bind tag, tag
+                bind octets, machine.carry
+                bind start-offset, machine.token-start-offset
+                bind end-offset, machine.bytes-consumed
+              clear-number-list(machine.carry)
+
+              save machine.step-started, false
+              save machine.token-bytes, 0
+              save machine.state-id, next-state
+
+              back make advance-continue, bind cursor, cursor
+        miss
+          fork test, is-unequal(octet, open-byte)
+            hold
+              firm problem
+                fail-machine
+                  bind machine, machine
+                  bind code, 'unexpected-byte'
+                  bind message, 'expected opening byte {open-byte}, found {octet}'
+                  bind byte-offset, machine.bytes-consumed
+                  bind limit-name, ''
+
+              back make advance-error, bind problem, problem
+
+          fork test, is-above(1, machine.limits.max-nesting-depth)
+            hold
+              firm problem
+                fail-limit
+                  bind machine, machine
+                  bind limit-name, 'max-nesting-depth'
+                  bind byte-offset, machine.bytes-consumed
+
+              back make advance-error, bind problem, problem
+
+          fork test, is-above(1, machine.limits.max-token-bytes)
+            hold
+              firm problem
+                fail-limit
+                  bind machine, machine
+                  bind limit-name, 'max-token-bytes'
+                  bind byte-offset, machine.bytes-consumed
+
+              back make advance-error, bind problem, problem
+
+          save machine.step-started, true
+          save machine.token-start-offset, machine.bytes-consumed
+          save machine.nesting-depth, 1
+          save machine.token-bytes, 1
+
+          clear-number-list(machine.carry)
+
+          fork test, should-capture
+            hold
+              machine.carry.push(octet)
+
+          save cursor, add(cursor, 1)
+          save machine.bytes-consumed, add(machine.bytes-consumed, 1)
+
+  back make advance-need-more, bind cursor, cursor
+
+# ---- Public Streaming Entrypoints ----
+
+task current-batch-status, mark private
+  take machine, like stream-machine
+  like stream-status
+
+  fork test, machine.stopped-early
+    hold back make stopped-early
+    hook test, machine.finished
+    hold back make complete
+
+  back make need-more
+
+task feed-stream-chunk, mark roam
+  take machine, like stream-machine
+  take chunk, like bytes
+  like result
+    like stream-batch
+    like stream-problem
+
+  fork test, machine.failed
+    hold
+      back make error, bind value, saved-failure-problem(machine)
+
+  flex events, like list, like stream-event
+    make list
+
+  fork test, machine.stopped-early
+    hold
+      back
+        make okay
+          bind value
+            make stream-batch
+              bind status, make stopped-early
+              bind events, events
+              bind bytes-consumed, machine.bytes-consumed
+
+  firm chunk-length, bytes-length(chunk)
+
+  flex cursor, 0
+  flex running, true
+
+  walk test
+    hook test, and(running, not(machine.stopped-early))
+    hook hold
+      fork test
+        or
+          is-below(machine.state-id, 0)
+          is-minimum(machine.state-id, machine.program.steps.length)
+        hold
+          firm problem
+            fail-machine
+              bind machine, machine
+              bind code, 'invalid-state'
+              bind message, 'state {machine.state-id} out of range'
+              bind byte-offset, machine.bytes-consumed
+              bind limit-name, ''
+
+          back make error, bind value, problem
+
+      firm current-step, machine.program.steps.get(machine.state-id)
+
+      sift current-step
+        case step-literal
+          link expected
+          link rule-name
+          link tag
+          link emit
+          link is-line-counted
+          link resets-line
+          link next-state
+          firm outcome
+            run-step-literal
+              bind machine, machine
+              bind chunk, chunk
+              bind chunk-length, chunk-length
+              bind start-cursor, cursor
+              bind events, events
+              bind expected, expected
+              bind rule-name, rule-name
+              bind tag, tag
+              bind emit, emit
+              bind is-line-counted, is-line-counted
+              bind resets-line, resets-line
+              bind next-state, next-state
+
+          sift outcome
+            case advance-continue
+              link cursor, name next-cursor
+              save cursor, next-cursor
+            case advance-need-more
+              link cursor, name next-cursor
+              save cursor, next-cursor
+              save running, false
+            case advance-error
+              link problem
+              back make error, bind value, problem
+
+        case step-class-run
+          link class-mask
+          link minimum-count
+          link rule-name
+          link tag
+          link emit
+          link is-line-counted
+          link next-state
+          firm outcome
+            run-step-class-run
+              bind machine, machine
+              bind chunk, chunk
+              bind chunk-length, chunk-length
+              bind start-cursor, cursor
+              bind events, events
+              bind class-mask, class-mask
+              bind minimum-count, minimum-count
+              bind rule-name, rule-name
+              bind tag, tag
+              bind emit, emit
+              bind is-line-counted, is-line-counted
+              bind next-state, next-state
+
+          sift outcome
+            case advance-continue
+              link cursor, name next-cursor
+              save cursor, next-cursor
+            case advance-need-more
+              link cursor, name next-cursor
+              save cursor, next-cursor
+              save running, false
+            case advance-error
+              link problem
+              back make error, bind value, problem
+
+        case step-until
+          link stop-bytes
+          link allowed-mask
+          link rule-name
+          link tag
+          link emit
+          link is-line-counted
+          link resets-line
+          link next-state
+          firm outcome
+            run-step-until
+              bind machine, machine
+              bind chunk, chunk
+              bind chunk-length, chunk-length
+              bind start-cursor, cursor
+              bind events, events
+              bind stop-bytes, stop-bytes
+              bind allowed-mask, allowed-mask
+              bind rule-name, rule-name
+              bind tag, tag
+              bind emit, emit
+              bind is-line-counted, is-line-counted
+              bind resets-line, resets-line
+              bind next-state, next-state
+
+          sift outcome
+            case advance-continue
+              link cursor, name next-cursor
+              save cursor, next-cursor
+            case advance-need-more
+              link cursor, name next-cursor
+              save cursor, next-cursor
+              save running, false
+            case advance-error
+              link problem
+              back make error, bind value, problem
+
+        case step-prefix-switch
+          link dispatch-bytes
+          link target-states
+          link default-state
+          link rule-name
+
+          fork test, is-minimum(cursor, chunk-length)
+            hold
+              save running, false
+            miss
+              firm peek-byte, read-chunk-byte(chunk, cursor)
+              firm chosen-state
+                lookup-prefix-target
+                  bind dispatch-bytes, dispatch-bytes
+                  bind target-states, target-states
+                  bind default-state, default-state
+                  bind octet, peek-byte
+
+              fork test, is-below(chosen-state, 0)
+                hold
+                  firm problem
+                    fail-machine
+                      bind machine, machine
+                      bind code, 'unexpected-byte'
+                      bind message
+                        'no prefix branch for byte {peek-byte} in {rule-name}'
+                      bind byte-offset, machine.bytes-consumed
+                      bind limit-name, ''
+
+                  back make error, bind value, problem
+
+              save machine.state-id, chosen-state
+              save machine.step-started, false
+              save machine.sub-state, 0
+
+        case step-header-loop
+          link name-mask
+          link value-mask
+          link rule-name
+          link emit-headers
+          link complete-rule-name
+          link complete-tag
+          link next-state
+          firm outcome
+            run-step-header-loop
+              bind machine, machine
+              bind chunk, chunk
+              bind chunk-length, chunk-length
+              bind start-cursor, cursor
+              bind events, events
+              bind name-mask, name-mask
+              bind value-mask, value-mask
+              bind rule-name, rule-name
+              bind emit-headers, emit-headers
+              bind complete-rule-name, complete-rule-name
+              bind complete-tag, complete-tag
+              bind next-state, next-state
+
+          sift outcome
+            case advance-continue
+              link cursor, name next-cursor
+              save cursor, next-cursor
+            case advance-need-more
+              link cursor, name next-cursor
+              save cursor, next-cursor
+              save running, false
+            case advance-error
+              link problem
+              back make error, bind value, problem
+
+        case step-body
+          link fixed-length
+          link rule-name
+          link tag
+          link emit
+          link next-state
+          firm outcome
+            run-step-body
+              bind machine, machine
+              bind chunk, chunk
+              bind chunk-length, chunk-length
+              bind start-cursor, cursor
+              bind events, events
+              bind fixed-length, fixed-length
+              bind rule-name, rule-name
+              bind tag, tag
+              bind emit, emit
+              bind next-state, next-state
+
+          sift outcome
+            case advance-continue
+              link cursor, name next-cursor
+              save cursor, next-cursor
+            case advance-need-more
+              link cursor, name next-cursor
+              save cursor, next-cursor
+              save running, false
+            case advance-error
+              link problem
+              back make error, bind value, problem
+
+        case step-seek
+          link skip-bytes
+          link rule-name
+          link tag
+          link emit-when-wanted
+          link next-state
+          firm outcome
+            run-step-seek
+              bind machine, machine
+              bind chunk, chunk
+              bind chunk-length, chunk-length
+              bind start-cursor, cursor
+              bind events, events
+              bind skip-bytes, skip-bytes
+              bind rule-name, rule-name
+              bind tag, tag
+              bind emit-when-wanted, emit-when-wanted
+              bind next-state, next-state
+
+          sift outcome
+            case advance-continue
+              link cursor, name next-cursor
+              save cursor, next-cursor
+            case advance-need-more
+              link cursor, name next-cursor
+              save cursor, next-cursor
+              save running, false
+            case advance-error
+              link problem
+              back make error, bind value, problem
+
+        case step-nested-block
+          link open-byte
+          link close-byte
+          link allowed-mask
+          link rule-name
+          link tag
+          link emit
+          link next-state
+          firm outcome
+            run-step-nested-block
+              bind machine, machine
+              bind chunk, chunk
+              bind chunk-length, chunk-length
+              bind start-cursor, cursor
+              bind events, events
+              bind open-byte, open-byte
+              bind close-byte, close-byte
+              bind allowed-mask, allowed-mask
+              bind rule-name, rule-name
+              bind tag, tag
+              bind emit, emit
+              bind next-state, next-state
+
+          sift outcome
+            case advance-continue
+              link cursor, name next-cursor
+              save cursor, next-cursor
+            case advance-need-more
+              link cursor, name next-cursor
+              save cursor, next-cursor
+              save running, false
+            case advance-error
+              link problem
+              back make error, bind value, problem
+
+        case step-done
+          link emit-complete
+          link rule-name
+          link tag
+          link allow-trailing
+
+          fork test, not(machine.finished)
+            hold
+              save machine.finished, true
+
+              fork test
+                and
+                  emit-complete
+                  want-includes-rule(machine.want, rule-name)
+                hold
+                  record-empty-event
+                    bind machine, machine
+                    bind events, events
+                    bind rule-name, rule-name
+                    bind tag, tag
+                    bind offset, machine.bytes-consumed
+
+          fork test, is-below(cursor, chunk-length)
+            hold
+              fork test, not(allow-trailing)
+                hold
+                  firm problem
+                    fail-machine
+                      bind machine, machine
+                      bind code, 'trailing-input'
+                      bind message, 'unexpected trailing byte after completion'
+                      bind byte-offset, machine.bytes-consumed
+                      bind limit-name, ''
+
+                  back make error, bind value, problem
+
+              save cursor, chunk-length
+
+          save running, false
+
+  back
+    make okay
+      bind value
+        make stream-batch
+          bind status, current-batch-status(machine)
+          bind events, events
+          bind bytes-consumed, machine.bytes-consumed
+
+task finish-stream, mark roam
+  take machine, like stream-machine
+  like result
+    like stream-batch
+    like stream-problem
+
+  fork test, machine.failed
+    hold
+      back make error, bind value, saved-failure-problem(machine)
+
+  flex events, like list, like stream-event
+    make list
+
+  fork test, machine.stopped-early
+    hold
+      back
+        make okay
+          bind value
+            make stream-batch
+              bind status, make stopped-early
+              bind events, events
+              bind bytes-consumed, machine.bytes-consumed
+
+  flex closing, true
+
+  walk test
+    hook test, and(closing, not(machine.stopped-early))
+    hook hold
+      fork test
+        or
+          is-below(machine.state-id, 0)
+          is-minimum(machine.state-id, machine.program.steps.length)
+        hold
+          firm problem
+            fail-machine
+              bind machine, machine
+              bind code, 'invalid-state'
+              bind message, 'state {machine.state-id} out of range'
+              bind byte-offset, machine.bytes-consumed
+              bind limit-name, ''
+
+          back make error, bind value, problem
+
+      firm current-step, machine.program.steps.get(machine.state-id)
+
+      sift current-step
+        case step-done
+          link emit-complete
+          link rule-name
+          link tag
+
+          fork test, not(machine.finished)
+            hold
+              save machine.finished, true
+
+              fork test
+                and
+                  emit-complete
+                  want-includes-rule(machine.want, rule-name)
+                hold
+                  record-empty-event
+                    bind machine, machine
+                    bind events, events
+                    bind rule-name, rule-name
+                    bind tag, tag
+                    bind offset, machine.bytes-consumed
+
+          save closing, false
+
+        case step-class-run
+          link minimum-count
+          link rule-name
+          link tag
+          link emit
+          link next-state
+
+          fork test, is-below(machine.token-bytes, minimum-count)
+            hold
+              firm problem
+                fail-machine
+                  bind machine, machine
+                  bind code, 'unexpected-eof'
+                  bind message, 'unexpected end of stream inside {rule-name}'
+                  bind byte-offset, machine.bytes-consumed
+                  bind limit-name, ''
+
+              back make error, bind value, problem
+
+          emit-or-skip-octets
+            bind machine, machine
+            bind events, events
+            bind emit, emit
+            bind rule-name, rule-name
+            bind tag, tag
+            bind octets, machine.carry
+            bind start-offset, machine.token-start-offset
+            bind end-offset, machine.bytes-consumed
+          clear-number-list(machine.carry)
+
+          save machine.step-started, false
+          save machine.token-bytes, 0
+          save machine.state-id, next-state
+
+        case step-body
+          link fixed-length
+          link rule-name
+          link tag
+          link emit
+          link next-state
+          flex target-length, fixed-length
+
+          fork test, is-equal(fixed-length, -1)
+            hold
+              fork test, is-minimum(machine.content-length, 0)
+                hold
+                  save target-length, machine.content-length
+                miss
+                  save target-length, 0
+
+          fork test
+            and
+              is-above(target-length, 0)
+              is-below(machine.body-bytes, target-length)
+            hold
+              firm problem
+                fail-machine
+                  bind machine, machine
+                  bind code, 'unexpected-eof'
+                  bind message, 'truncated body: expected {target-length} bytes'
+                  bind byte-offset, machine.bytes-consumed
+                  bind limit-name, ''
+
+              back make error, bind value, problem
+
+          fork test, is-equal(target-length, -2)
+            hold
+              sift machine.want.body-mode
+                case buffer
+                  emit-or-skip-octets
+                    bind machine, machine
+                    bind events, events
+                    bind emit, emit
+                    bind rule-name, rule-name
+                    bind tag, tag
+                    bind octets, machine.carry
+                    bind start-offset, machine.token-start-offset
+                    bind end-offset, machine.bytes-consumed
+
+                miss clear-number-list(machine.carry)
+
+          clear-number-list(machine.carry)
+
+          save machine.step-started, false
+          save machine.state-id, next-state
+
+        case step-prefix-switch
+          link default-state
+          link rule-name
+
+          fork test, is-minimum(default-state, 0)
+            hold
+              save machine.state-id, default-state
+              save machine.step-started, false
+              save machine.sub-state, 0
+            miss
+              firm problem
+                fail-machine
+                  bind machine, machine
+                  bind code, 'unexpected-eof'
+                  bind message, 'unexpected end of stream in {rule-name}'
+                  bind byte-offset, machine.bytes-consumed
+                  bind limit-name, ''
+
+              back make error, bind value, problem
+
+        case step-seek
+          link skip-bytes
+          link rule-name
+          link next-state
+          firm incomplete-seek
+            or
+              and(not(machine.step-started), is-above(skip-bytes, 0))
+              is-above(machine.seek-remaining, 0)
+
+          fork test, incomplete-seek
+            hold
+              firm problem
+                fail-machine
+                  bind machine, machine
+                  bind code, 'unexpected-eof'
+                  bind message, 'unexpected end of stream inside {rule-name}'
+                  bind byte-offset, machine.bytes-consumed
+                  bind limit-name, ''
+
+              back make error, bind value, problem
+
+          save machine.step-started, false
+          save machine.seek-remaining, -1
+          save machine.state-id, next-state
+
+        miss
+          firm problem
+            fail-machine
+              bind machine, machine
+              bind code, 'unexpected-eof'
+              bind message, 'unexpected end of stream before completion'
+              bind byte-offset, machine.bytes-consumed
+              bind limit-name, ''
+
+          back make error, bind value, problem
+
+  back
+    make okay
+      bind value
+        make stream-batch
+          bind status, current-batch-status(machine)
+          bind events, events
+          bind bytes-consumed, machine.bytes-consumed
+
+task run-full-stream, mark roam
+  take program, like stream-program
+  take input, like bytes
+  take want, like want-projection, fall default-want-projection()
+  take limits, like parse-limits, fall default-parse-limits()
+  like result
+    like stream-batch
+    like stream-problem
+
+  firm machine
+    open-stream-machine
+      bind program, program
+      bind want, want
+      bind limits, limits
+  firm first, feed-stream-chunk(machine, input)
+
+  sift first
+    case error
+      link value, name problem
+      back make error, bind value, problem
+
+    case okay
+      link value, name batch
+      firm ended, finish-stream(machine)
+
+      sift ended
+        case error
+          link value, name problem
+          back make error, bind value, problem
+
+        case okay
+          link value, name final-batch
+          flex combined, like list, like stream-event
+            make list
+
+          walk batch.events
+            take event
+            combined.push(event)
+
+          walk final-batch.events
+            take event
+            combined.push(event)
+
+          back
+            make okay
+              bind value
+                make stream-batch
+                  bind status, final-batch.status
+                  bind events, combined
+                  bind bytes-consumed, final-batch.bytes-consumed

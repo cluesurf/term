@@ -69,6 +69,9 @@ load @term/base/process/run
   find run, name run-process
   find run-result
 
+load @term/base/process/tool
+  find find-tool
+
 load @term/base/process/current
   find read, name read-process
   find exit, name end-process
@@ -121,6 +124,7 @@ load ./bundling
 load ../native/default-backend
   find default-execution-backend
   find is-native-execution-backend
+  find is-native-required
 
 load ../native/building
   find build-native-typed
@@ -187,6 +191,7 @@ form repl-session, mark shared
   link resolver, like maybe, like project-resolver
   link file, like text
   link backend, like text, fall 'node'
+  link explicit-backend, like boolean, fall false
   link bindings, like list, like repl-binding
     fall make list
   link history, like list, like text
@@ -275,6 +280,7 @@ task make-repl
       bind resolver, resolver
       bind file, file
       bind backend, default-execution-backend(environment)
+      bind explicit-backend, is-unequal(trim-text(environment), '')
 
 # the accepted definitions and one more, as one program
 # separated by blank lines
@@ -467,7 +473,7 @@ task infer-expression-type
   fork test, session.binding-types.has(cleaned)
     hold back session.binding-types.get(cleaned)
 
-  firm wrapped, 'task seed-repl-type-probe\n  send back\n    {cleaned}'
+  firm wrapped, 'task seed-repl-type-probe\n  back\n    {cleaned}'
   firm compiled
     compile-repl(session.file, program-with(session, wrapped), session.resolver)
 
@@ -715,9 +721,15 @@ task complete-repl-input
   keywords.push('wait')
   keywords.push('halt')
   keywords.push('rule')
+  keywords.push('lead')
+  keywords.push('fall')
+  keywords.push('land')
   keywords.push('have')
-  keywords.push('must')
-  keywords.push('down')
+  keywords.push('sole')
+  keywords.push('draw')
+  keywords.push('mold')
+  keywords.push('lace')
+  keywords.push('want')
 
   walk keywords
     take keyword
@@ -759,10 +771,29 @@ task ensure-session-directory, mark private
       path-exists(session.session-directory)
     hold back session.session-directory
 
-  firm directory, make-temporary('directory', 'term-repl-state-')
+  firm directory, make-temporary('directory', 'term-repl-session-')
   save session.session-directory, directory
 
   back directory
+
+# Fall back from implicit `rust` to `node` when `rustc` is not
+# installed (unless `--environment` was passed explicitly or
+# `TERM_REQUIRE_NATIVE=1` is set).
+task resolve-repl-backend
+  mark async
+  mark private
+  take session, like repl-session
+  like void
+
+  fork test
+    and
+      is-equal(session.backend, 'rust')
+      not(session.explicit-backend)
+      not(is-native-required())
+    hold
+      fork test, is-equal(find-tool('rustc'), '')
+        hold
+          save session.backend, 'node'
 
 task feed-block, mark async
   take session, like repl-session
@@ -844,7 +875,7 @@ task feed-block, mark async
       record-repl-history(session, block)
 
       # an expression: wrapped as
-      # `task seed-repl-eval / send back / <expr>`, and the
+      # `task seed-repl-eval / back / <expr>`, and the
       # wrapper run inside the persistent warm session directory
       firm result
         compile-repl(session.file, program-with(session, wrapped), session.resolver)
@@ -853,6 +884,8 @@ task feed-block, mark async
         hold back refused(result.diagnostics)
 
       save session.evaluation-count, add(session.evaluation-count, 1)
+      resolve-repl-backend(session)
+
       flex outcome
         make eval-outcome
           bind ok, false
@@ -860,7 +893,7 @@ task feed-block, mark async
 
       fork test, is-native-execution-backend(session.backend)
         hold
-          save outcome, run-native-repl(result, session.file, session.backend)
+          save outcome, run-native-repl(session, result, session.file, session.backend)
         miss
           save outcome, run-program-in-session(session, emit-typescript(result))
 
@@ -1035,11 +1068,14 @@ task run-program
   back outcome
 
 # Emit and compile a REPL evaluation wrapper natively
-# (rust/swift/kotlin) and execute the resulting binary directly
-# with zero Node.js invocation.
+# (rust/swift/kotlin) inside the persistent per-session REPL
+# directory (`term-repl-session-<id>`) so incremental Cargo
+# compiles reuse artifacts across lines instead of cold-starting
+# a fresh build directory on every expression.
 task run-native-repl
   mark async
   mark private
+  take session, like repl-session
   take result, like compile-result
   take file, like text
   take backend, like text
@@ -1072,16 +1108,19 @@ task run-native-repl
           bind ok, false
           bind text, emit-error
 
-  firm temporary-directory, make-temporary('directory', 'term-repl-native-')
+  firm session-directory, ensure-session-directory(session)
+  firm native-folder, path-join(session-directory, 'native-project')
+  firm target-folder, path-join(session-directory, 'native-target')
   firm built
     build-native-typed
       make native-build-ask
         bind source, native-source
         bind target, backend
-        bind folder, temporary-directory
+        bind folder, native-folder
         bind name, 'repl'
         bind entry, 'seed-repl-eval'
         bind profile, 'dev'
+        bind target-dir, target-folder
 
   fork test, not(built.ok)
     hold
@@ -1090,14 +1129,6 @@ task run-native-repl
       fork test, is-unequal(built.reason, '')
         hold
           save build-error, built.reason
-
-      fork
-        mark unsafe
-        remove-all(temporary-directory)
-
-      halt take
-        take problem
-        firm ignored, 0
 
       back
         make eval-outcome
@@ -1126,15 +1157,7 @@ task run-native-repl
 
   fork
     mark unsafe
-    save done, run-process(executable, command-arguments, temporary-directory)
-
-  halt take
-    take problem
-    firm ignored, 0
-
-  fork
-    mark unsafe
-    remove-all(temporary-directory)
+    save done, run-process(executable, command-arguments, native-folder)
 
   halt take
     take problem
@@ -1497,10 +1520,23 @@ task call-walk, mark async
   # the project the session was started in, as `term make`
   # resolves it: its own files by a relative path and its linked
   # decks as well as the standard library
-  firm backend, default-execution-backend(input.environment)
+  firm explicit-environment, trim-text(input.environment)
+  flex backend, default-execution-backend(explicit-environment)
+
+  fork test
+    and
+      is-equal(explicit-environment, '')
+      is-equal(backend, 'rust')
+      not(is-native-required())
+    hold
+      fork test, is-equal(find-tool('rustc'), '')
+        hold
+          save backend, 'node'
+
   firm resolver, make-project-resolver(input.root, backend, input.root)
   firm wrapped-resolver, make some, resolver
   firm repl, make-repl(wrapped-resolver, path-join(input.root, 'repl.term'), backend)
+  save repl.explicit-backend, is-unequal(explicit-environment, '')
   firm reader
     make line-reader
       bind rest, bytes-from-text('')
