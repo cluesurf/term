@@ -91,6 +91,7 @@ load ../place/walk
 
 load ../node/reach
   find reach-statements
+  find reach-expression
 
 load ../bind
   find collect-binds
@@ -374,6 +375,252 @@ task rust-program-skip
   push(out, 'span')
 
   back out
+
+task is-closure-expression
+  mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case closure
+      back true
+    miss back false
+
+task call-variable-name
+  mark private
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      link name, name variable-name
+      back variable-name
+    miss back ''
+
+task call-callee-variable-name
+  mark private
+  take node, like expression
+  like text
+
+  sift node
+    case call
+      link callee, name call-callee
+      back call-variable-name(call-callee)
+    miss back ''
+
+task awaited-callee-name
+  mark private
+  take node, like expression
+  like text
+
+  sift node
+    case await
+      link expr, name awaited-expression
+      back call-callee-variable-name(awaited-expression)
+    miss back ''
+
+task async-callees-of-body
+  mark private
+  mark roam
+  take caller-body, like list, like statement
+  take async-functions
+    like hash
+      like text
+      like boolean
+  take skip, like list, like text
+  like list, like text
+
+  firm reached, reach-statements(caller-body, skip)
+  firm expressions, reached.expressions
+  flex inside-closure
+    like hash
+      like number
+      like boolean
+    make hash
+  flex position, 0
+
+  walk expressions
+    take expression-node
+
+    fork test, is-closure-expression(expression-node)
+      hold
+        firm own, reach-expression(expression-node, skip)
+        firm held, subtract(own.expressions.length, 1)
+        flex offset, 1
+
+        walk test
+          hook test, is-maximum(offset, held)
+          hook hold
+            firm child-position, add(position, offset)
+            inside-closure.set(child-position, true)
+            save offset, add(offset, 1)
+
+    save position, add(position, 1)
+
+  flex callees, like list, like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  save position, 0
+
+  walk expressions
+    take expression-node
+
+    fork test, not(inside-closure.has(position))
+      hold
+        firm callee-name, awaited-callee-name(expression-node)
+
+        fork test
+          and
+            is-unequal(callee-name, '')
+            async-functions.has(callee-name)
+            not(seen.has(callee-name))
+          hold
+            seen.set(callee-name, true)
+            callees.push(callee-name)
+
+    save position, add(position, 1)
+
+  back callees
+
+task reachable-async-callers
+  mark private
+  mark roam
+  take caller-name, like text
+  take reverse-edges
+    like hash
+      like text
+      like list, like text
+  like hash
+    like text
+    like boolean
+
+  flex can-reach
+    like hash
+      like text
+      like boolean
+    make hash
+  flex queue, like list, like text
+    make list
+  can-reach.set(caller-name, true)
+  queue.push(caller-name)
+  flex cursor, 0
+
+  walk test
+    hook test, is-below(cursor, queue.length)
+    hook hold
+      firm current, queue.get(cursor)
+      save cursor, add(cursor, 1)
+
+      fork test, reverse-edges.has(current)
+        hold
+          walk reverse-edges.get(current)
+            take predecessor
+
+            fork test, not(can-reach.has(predecessor))
+              hold
+                can-reach.set(predecessor, true)
+                queue.push(predecessor)
+
+  back can-reach
+
+# every `caller/callee` pair of async tasks where `callee` can
+# reach `caller` in the async call graph (direct or mutual
+# recursion), so `pin-await` boxes those awaits with `Box::pin`
+# to prevent Rust E0733 (infinite future size)
+task recursive-async-calls-of
+  mark private
+  mark roam
+  take program, like list, like statement
+  take async-functions
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex edges
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex reverse-edges
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex edge-seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex skip, rust-program-skip()
+
+  walk program
+    take statement-node
+
+    sift statement-node
+      case function
+        link name, name caller-name
+        link body, name caller-body
+        link async, name caller-async
+
+        fork test, caller-async
+          hold
+            firm callees
+              async-callees-of-body
+                bind caller-body, caller-body
+                bind async-functions, async-functions
+                bind skip, skip
+
+            walk callees
+              take callee-name
+              firm edge-key, '{caller-name}/{callee-name}'
+
+              fork test, not(edge-seen.has(edge-key))
+                hold
+                  edge-seen.set(edge-key, true)
+
+                  fork test, not(edges.has(caller-name))
+                    hold
+                      edges.set(caller-name, make list)
+
+                  edges.get(caller-name).push(callee-name)
+
+                  fork test, not(reverse-edges.has(callee-name))
+                    hold
+                      reverse-edges.set(callee-name, make list)
+
+                  reverse-edges.get(callee-name).push(caller-name)
+
+      miss void
+
+  flex recursive-calls
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk edges.keys()
+    take caller-name
+
+    fork test, not(reverse-edges.has(caller-name))
+      hold turn next
+
+    firm can-reach, reachable-async-callers(caller-name, reverse-edges)
+
+    walk edges.get(caller-name)
+      take callee-name
+
+      fork test, can-reach.has(callee-name)
+        hold
+          recursive-calls.set('{caller-name}/{callee-name}', true)
+
+  back recursive-calls
 
 task flags-of
   take names, like list, like text
@@ -2870,6 +3117,8 @@ task emit-rust-pass
         save module-consts.{name}, true
       miss flex idle, 0
 
+  flex recursive-async-calls, recursive-async-calls-of(program, async-functions)
+
   # THE RESULT LOWERING: a task whose raise set is not empty
   # returns `Result<T, TermException>`
   flex raising, make hash
@@ -3727,6 +3976,7 @@ task emit-rust-pass
       bind function-params, function-params
       bind function-generics, function-generics
       bind async-functions, async-functions
+      bind recursive-async-calls, recursive-async-calls
       bind impl-fn-params, impl-fn-params
       bind passes, passes
       bind lend-params, lend

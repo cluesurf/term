@@ -1,0 +1,1027 @@
+# Term 4 surface-syntax autofix lint rules:
+#
+# - L072 (`prefer-case-fork`): autofixes legacy `fork test` ->
+#   standalone `case <cond>` (single-branch) or wrapping
+#   `fork / case <cond> / ... / miss`, and legacy `walk test` /
+#   `hook test` / `hook hold` -> `walk case, <cond>`.
+# - L073 (`prefer-unified-hold`): autofixes legacy `have` ->
+#   `lead` (or `hold lead`), `must` -> `land` (or `hold` inside
+#   `walk`), and standalone `down` -> `fall` (or `hold fall`).
+# - L074 (`prefer-receiver-method`): flags and autofixes free
+#   calls `push(xs, v)` -> `xs.push(v)`, `get(xs, i)` ->
+#   `xs.get(i)`, `trim(s)` -> `s.trim()`, and
+#   `list-length(xs)` -> `xs.length` when receiver resolution
+#   is safe.
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find split
+  find substring
+  find trim
+  find trim-end
+
+load @term/base/text/string
+  find repeat
+
+load @term/base/text/unicode
+  find to-runes
+
+load ../../parser/diagnostic
+  find position
+  find span
+
+load ../../parser/tree
+  find node
+  find root-node
+
+load ../../parser/words
+  find span-of-whole
+
+form surface-syntax-finding
+  link message, like text
+  link span, like span
+  link fix-span, like maybe, like span
+    need false
+  link fix-text, like text
+    need false
+
+# ---- CST & Source Slice Helpers ----
+
+task group-nodes, mark private
+  take item, like node
+  like list, like node
+
+  sift item
+    case group
+      link nodes
+      back nodes
+    miss back make list
+
+task plain-word-text, mark private
+  take item, like node
+  like text
+
+  sift item
+    case name
+      link parts
+
+      fork test, is-unequal(parts.length, 1)
+        hold back ''
+
+      firm first, parts.get(0)
+
+      sift first
+        case chunk
+          link text, name word-text
+          back word-text
+        miss back ''
+
+    case group
+      link nodes
+
+      fork test, is-equal(nodes.length, 1)
+        hold back plain-word-text(nodes.get(0))
+
+      back ''
+
+    miss back ''
+
+task group-head-word, mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      link nodes
+
+      fork test, is-above(nodes.length, 0)
+        hold back plain-word-text(nodes.get(0))
+
+      back ''
+
+    miss back ''
+
+task head-opens-paren, mark private
+  take item, like node
+  like boolean
+
+  sift item
+    case group
+      link nodes
+
+      fork test, is-equal(nodes.length, 0)
+        hold back false
+
+      firm head, nodes.get(0)
+
+      sift head
+        case name
+          link parts
+
+          fork test, is-equal(parts.length, 0)
+            hold back false
+
+          firm last-part, parts.get(subtract(parts.length, 1))
+
+          sift last-part
+            case chunk
+              link follows
+
+              sift follows
+                case some
+                  link marker
+                  back is-equal(marker, make paren)
+                case none
+                  back false
+
+            miss back false
+
+        miss back false
+
+    miss back false
+
+task slice-source-span, mark private
+  take lines, like list, like text
+  take target, like span
+  like text
+
+  firm start-line, target.start.line
+  firm end-line, target.end.line
+
+  fork test
+    or
+      is-below(start-line, 0)
+      is-minimum(start-line, lines.length)
+      is-below(end-line, start-line)
+      is-minimum(end-line, lines.length)
+    hold back ''
+
+  fork test, is-equal(start-line, end-line)
+    hold
+      firm line-text, lines.get(start-line)
+      back substring(line-text, target.start.column, target.end.column)
+
+  flex pieces, make list
+  firm first-line, lines.get(start-line)
+
+  pieces.push(substring(first-line, target.start.column))
+
+  flex row, add(start-line, 1)
+
+  walk test
+    hook test, is-below(row, end-line)
+    hook hold
+      pieces.push(lines.get(row))
+      save row, add(row, 1)
+
+  firm last-line, lines.get(end-line)
+
+  pieces.push(substring(last-line, 0, target.end.column))
+  back pieces.join('\n')
+
+task unclosed-paren-depth, mark private
+  take text-value, like text
+  like number
+
+  firm runes, to-runes(text-value)
+  flex depth, 0
+  flex in-single, false
+  flex in-double, false
+  flex escaped, false
+
+  walk runes
+    take code
+
+    fork test, escaped
+      hold
+        save escaped, false
+        turn next
+
+    fork test, is-equal(code, 92)
+      hold
+        save escaped, true
+        turn next
+
+    fork test, and(is-equal(code, 39), not(in-double))
+      hold
+        save in-single, not(in-single)
+        turn next
+
+    fork test, and(is-equal(code, 34), not(in-single))
+      hold
+        save in-double, not(in-double)
+        turn next
+
+    fork test, or(in-single, in-double)
+      hold turn next
+
+    fork test, is-equal(code, 40)
+      hold
+        save depth, add(depth, 1)
+    fork test, is-equal(code, 41)
+      hold
+        fork test, is-above(depth, 0)
+          hold
+            save depth, subtract(depth, 1)
+
+  back depth
+
+# Extend a CST node span across trailing closing `)` tokens on its
+# end line so parenthesized calls (`is-equal(a, b)`, `push(xs, f(1))`)
+# are sliced and replaced whole.
+task complete-span, mark private
+  take lines, like list, like text
+  take target, like span
+  like span
+
+  firm raw, slice-source-span(lines, target)
+  flex missing, unclosed-paren-depth(raw)
+
+  fork test, is-maximum(missing, 0)
+    hold back target
+
+  firm end-line, target.end.line
+
+  fork test
+    or
+      is-below(end-line, 0)
+      is-minimum(end-line, lines.length)
+    hold back target
+
+  firm line-runes, to-runes(lines.get(end-line))
+  flex col, target.end.column
+
+  walk test
+    hook test, and(is-above(missing, 0), is-below(col, line-runes.length))
+    hook hold
+      firm ch, line-runes.get(col)
+
+      fork test, is-equal(ch, 41)
+        hold
+          save missing, subtract(missing, 1)
+          save col, add(col, 1)
+        miss
+          fork test, or(is-equal(ch, 32), is-equal(ch, 9))
+            hold
+              save col, add(col, 1)
+            miss halt
+
+  back
+    make span
+      bind start, target.start
+      bind end
+        make position
+          bind line, end-line
+          bind column, col
+
+task line-indent-width, mark private
+  take line, like text
+  like number
+
+  firm trimmed, line.trim-start()
+  back subtract(to-runes(line).length, to-runes(trimmed).length)
+
+task reindent-block, mark private
+  take raw-text, like text
+  take target-indent, like number
+  like text
+
+  firm raw-lines, split(raw-text, '\n')
+  flex min-indent, -1
+
+  walk raw-lines
+    take line-text
+    firm trimmed, trim(line-text)
+
+    fork test, is-unequal(trimmed, '')
+      hold
+        firm width, line-indent-width(line-text)
+
+        fork test
+          or
+            is-below(min-indent, 0)
+            is-below(width, min-indent)
+          hold
+            save min-indent, width
+
+  fork test, is-below(min-indent, 0)
+    hold
+      save min-indent, 0
+
+  firm target-pad, repeat(' ', target-indent)
+  flex output, make list
+
+  walk raw-lines
+    take line-text
+    firm trimmed, trim(line-text)
+
+    fork test, is-equal(trimmed, '')
+      hold
+        output.push('')
+      miss
+        firm width, line-indent-width(line-text)
+        flex extra, subtract(width, min-indent)
+
+        fork test, is-below(extra, 0)
+          hold
+            save extra, 0
+
+        firm extra-pad, repeat(' ', extra)
+        output.push('{target-pad}{extra-pad}{trim-end(line-text.trim-start())}')
+
+  back output.join('\n')
+
+task render-body-nodes, mark private
+  take nodes, like list, like node
+  take start-index, like number
+  take lines, like list, like text
+  take target-indent, like number
+  like text
+
+  flex rendered-items, make list
+  flex index, start-index
+
+  walk test
+    hook test, is-below(index, nodes.length)
+    hook hold
+      firm stmt-node, nodes.get(index)
+      firm stmt-span, complete-span(lines, span-of-whole(stmt-node))
+      firm raw-slice, slice-source-span(lines, stmt-span)
+
+      fork test, is-unequal(trim(raw-slice), '')
+        hold
+          firm leading, repeat(' ', stmt-span.start.column)
+          firm full-raw, '{leading}{raw-slice}'
+          rendered-items.push(reindent-block(full-raw, target-indent))
+
+      save index, add(index, 1)
+
+  back rendered-items.join('\n')
+
+task is-simple-receiver-text, mark private
+  take text-value, like text
+  like boolean
+
+  firm cleaned, trim(text-value)
+
+  fork test, is-equal(cleaned, '')
+    hold back false
+
+  fork test
+    or
+      contains(cleaned, ' ')
+      contains(cleaned, '\t')
+      contains(cleaned, '\n')
+      contains(cleaned, '(')
+      contains(cleaned, ')')
+      contains(cleaned, ',')
+      contains(cleaned, '\'')
+      contains(cleaned, '"')
+      contains(cleaned, '{')
+      contains(cleaned, '}')
+    hold back false
+
+  # Reject numeric literals and reserved keywords as receivers
+  firm runes, to-runes(cleaned)
+
+  fork test, is-equal(runes.length, 0)
+    hold back false
+
+  firm first-code, runes.get(0)
+
+  fork test
+    or
+      and(is-minimum(first-code, 48), is-maximum(first-code, 57))
+      is-equal(first-code, 45)
+    hold back false
+
+  sift cleaned
+    case 'true'
+      back false
+    case 'false'
+      back false
+    case 'void'
+      back false
+    case 'make'
+      back false
+    case 'read'
+      back false
+    case 'back'
+      back false
+    miss back true
+
+# ---- L072: prefer-case-fork ----
+
+form fork-test-arm-data
+  link cond-text, like text
+  link body-nodes, like list, like node
+  link body-start, like number
+
+task rewrite-fork-test, mark private
+  take group, like node
+  take lines, like list, like text
+  like maybe, like surface-syntax-finding
+
+  firm nodes, group-nodes(group)
+
+  fork test, is-below(nodes.length, 3)
+    hold back make none
+
+  fork test, is-unequal(plain-word-text(nodes.get(0)), 'fork')
+    hold back make none
+
+  fork test, is-unequal(plain-word-text(nodes.get(1)), 'test')
+    hold back make none
+
+  firm whole-span, complete-span(lines, span-of-whole(group))
+  firm base-indent, whole-span.start.column
+  flex arms, like list, like fork-test-arm-data
+    make list
+  flex pending-cond, ''
+  flex miss-nodes, like list, like node
+    make list
+  flex miss-start, 0
+  flex has-miss, false
+  flex index, 2
+
+  walk test
+    hook test, is-below(index, nodes.length)
+    hook hold
+      firm child, nodes.get(index)
+      firm child-head, group-head-word(child)
+      firm child-kids, group-nodes(child)
+
+      fork test, is-equal(child-head, 'hold')
+        hold
+          fork test, is-unequal(pending-cond, '')
+            hold
+              arms.push
+                make fork-test-arm-data
+                  bind cond-text, pending-cond
+                  bind body-nodes, child-kids
+                  bind body-start, 1
+              save pending-cond, ''
+        miss
+          fork test, is-equal(child-head, 'miss')
+            hold
+              save has-miss, true
+              save miss-nodes, child-kids
+              save miss-start, 1
+            miss
+              fork test
+                and
+                  is-equal(child-head, 'hook')
+                  is-minimum(child-kids.length, 2)
+                hold
+                  firm hook-kind, plain-word-text(child-kids.get(1))
+
+                  fork test
+                    and
+                      is-equal(hook-kind, 'test')
+                      is-minimum(child-kids.length, 3)
+                    hold
+                      save pending-cond, trim(slice-source-span(lines, complete-span(lines, span-of-whole(child-kids.get(2)))))
+                    miss
+                      fork test, is-equal(hook-kind, 'hold')
+                        hold
+                          fork test, is-unequal(pending-cond, '')
+                            hold
+                              arms.push
+                                make fork-test-arm-data
+                                  bind cond-text, pending-cond
+                                  bind body-nodes, child-kids
+                                  bind body-start, 2
+                              save pending-cond, ''
+                        miss
+                          fork test, is-equal(hook-kind, 'miss')
+                            hold
+                              save has-miss, true
+                              save miss-nodes, child-kids
+                              save miss-start, 2
+                miss
+                  # Inline condition (`fork test, <cond>`)
+                  fork test, is-equal(pending-cond, '')
+                    hold
+                      save pending-cond, trim(slice-source-span(lines, complete-span(lines, span-of-whole(child))))
+
+      save index, add(index, 1)
+
+  # Only autofix when every branch condition is single-line and at least one branch parsed
+  fork test, is-equal(arms.length, 0)
+    hold back make none
+
+  walk arms
+    take arm
+
+    fork test, contains(arm.cond-text, '\n')
+      hold back make none
+
+  # Single-branch `fork test, C / hold ...` -> `case C / ...`
+  fork test, and(is-equal(arms.length, 1), not(has-miss))
+    hold
+      firm only, arms.get(0)
+      firm body-text, render-body-nodes(only.body-nodes, only.body-start, lines, add(base-indent, 2))
+      flex replacement, 'case {only.cond-text}'
+
+      fork test, is-unequal(body-text, '')
+        hold
+          save replacement, 'case {only.cond-text}\n{body-text}'
+
+      back
+        make some
+          make surface-syntax-finding
+            bind message, 'use `case <condition>` instead of legacy `fork test` / `hold`'
+            bind span, whole-span
+            bind fix-span, make some, whole-span
+            bind fix-text, replacement
+
+  # Multi-branch `fork test` -> wrapping `fork / case ... / miss`
+  flex out-lines, make list
+  firm arm-pad, repeat(' ', add(base-indent, 2))
+
+  out-lines.push('fork')
+
+  walk arms
+    take arm
+    out-lines.push('{arm-pad}case {arm.cond-text}')
+    firm body-text, render-body-nodes(arm.body-nodes, arm.body-start, lines, add(base-indent, 4))
+
+    fork test, is-unequal(body-text, '')
+      hold
+        out-lines.push(body-text)
+
+  fork test, has-miss
+    hold
+      out-lines.push('{arm-pad}miss')
+      firm miss-text, render-body-nodes(miss-nodes, miss-start, lines, add(base-indent, 4))
+
+      fork test, is-unequal(miss-text, '')
+        hold
+          out-lines.push(miss-text)
+
+  back
+    make some
+      make surface-syntax-finding
+        bind message, 'use wrapping `fork` with `case` / `miss` arms instead of legacy `fork test`'
+        bind span, whole-span
+        bind fix-span, make some, whole-span
+        bind fix-text, out-lines.join('\n')
+
+task rewrite-walk-test, mark private
+  take group, like node
+  take lines, like list, like text
+  like maybe, like surface-syntax-finding
+
+  firm nodes, group-nodes(group)
+
+  fork test, is-below(nodes.length, 3)
+    hold back make none
+
+  fork test, is-unequal(plain-word-text(nodes.get(0)), 'walk')
+    hold back make none
+
+  fork test, is-unequal(plain-word-text(nodes.get(1)), 'test')
+    hold back make none
+
+  firm whole-span, complete-span(lines, span-of-whole(group))
+  firm base-indent, whole-span.start.column
+  flex cond-text, ''
+  flex body-nodes, like list, like node
+    make list
+  flex body-start, 0
+  flex has-body, false
+  flex extra-lines, make list
+  flex index, 2
+
+  walk test
+    hook test, is-below(index, nodes.length)
+    hook hold
+      firm child, nodes.get(index)
+      firm child-head, group-head-word(child)
+      firm child-kids, group-nodes(child)
+
+      fork test
+        and
+          is-equal(child-head, 'hook')
+          is-minimum(child-kids.length, 2)
+        hold
+          firm hook-kind, plain-word-text(child-kids.get(1))
+
+          fork test
+            and
+              is-equal(hook-kind, 'test')
+              is-minimum(child-kids.length, 3)
+            hold
+              save cond-text, trim(slice-source-span(lines, complete-span(lines, span-of-whole(child-kids.get(2)))))
+            miss
+              fork test
+                or
+                  is-equal(hook-kind, 'hold')
+                  is-equal(hook-kind, 'step')
+                hold
+                  save has-body, true
+                  save body-nodes, child-kids
+                  save body-start, 2
+        miss
+          fork test
+            or
+              is-equal(child-head, 'hold')
+              is-equal(child-head, 'step')
+            hold
+              save has-body, true
+              save body-nodes, child-kids
+              save body-start, 1
+            miss
+              firm child-span, span-of-whole(child)
+              firm raw-child, slice-source-span(lines, child-span)
+
+              fork test, is-unequal(trim(raw-child), '')
+                hold
+                  firm leading, repeat(' ', child-span.start.column)
+                  extra-lines.push(reindent-block('{leading}{raw-child}', add(base-indent, 2)))
+
+      save index, add(index, 1)
+
+  fork test
+    or
+      is-equal(cond-text, '')
+      contains(cond-text, '\n')
+      not(has-body)
+    hold back make none
+
+  flex out-lines, make list
+
+  out-lines.push('walk case, {cond-text}')
+
+  walk extra-lines
+    take extra
+    out-lines.push(extra)
+
+  firm body-text, render-body-nodes(body-nodes, body-start, lines, add(base-indent, 2))
+
+  fork test, is-unequal(body-text, '')
+    hold
+      out-lines.push(body-text)
+
+  back
+    make some
+      make surface-syntax-finding
+        bind message, 'use `walk case, <condition>` instead of legacy `walk test` / `hook test` / `hook hold`'
+        bind span, whole-span
+        bind fix-span, make some, whole-span
+        bind fix-text, out-lines.join('\n')
+
+task scan-prefer-case-fork, mark private
+  take item, like node
+  take lines, like list, like text
+  take out, like list, like surface-syntax-finding
+  like void
+
+  sift item
+    case group
+      link nodes
+
+      sift rewrite-fork-test(item, lines)
+        case some
+          link found
+          out.push(found)
+          back
+        case none
+          void
+
+      sift rewrite-walk-test(item, lines)
+        case some
+          link found
+          out.push(found)
+          back
+        case none
+          void
+
+      walk nodes
+        take child
+        scan-prefer-case-fork(child, lines, out)
+
+    miss void
+
+task check-prefer-case-fork
+  take tree, like root-node
+  take source, like text
+  like list, like surface-syntax-finding
+
+  flex out, like list, like surface-syntax-finding
+    make list
+  firm lines, split(source, '\n')
+
+  sift tree
+    case root
+      link nodes
+
+      walk nodes
+        take top
+        scan-prefer-case-fork(top, lines, out)
+
+  back out
+
+# ---- L073: prefer-unified-hold ----
+
+task make-keyword-fix, mark private
+  take keyword-node, like node
+  take next-node, like maybe, like node
+  take replacement-inline, like text
+  take replacement-stacked, like text
+  take message, like text
+  like surface-syntax-finding
+
+  firm key-span, span-of-whole(keyword-node)
+  flex replacement, replacement-stacked
+
+  sift next-node
+    case some
+      link second
+      firm second-span, span-of-whole(second)
+
+      fork test, is-equal(second-span.start.line, key-span.start.line)
+        hold
+          save replacement, replacement-inline
+
+    case none
+      void
+
+  back
+    make surface-syntax-finding
+      bind message, message
+      bind span, key-span
+      bind fix-span, make some, key-span
+      bind fix-text, replacement
+
+task scan-prefer-unified-hold, mark private
+  take item, like node
+  take parent-head, like text
+  take out, like list, like surface-syntax-finding
+  like void
+
+  sift item
+    case group
+      link nodes
+
+      fork test, is-equal(nodes.length, 0)
+        hold back
+
+      firm head, plain-word-text(nodes.get(0))
+      flex second, like maybe, like node
+        make none
+
+      fork test, is-above(nodes.length, 1)
+        hold
+          save second, make some, nodes.get(1)
+
+      fork test, is-equal(parent-head, 'task')
+        hold
+          fork test, is-equal(head, 'have')
+            hold
+              out.push
+                make-keyword-fix nodes.get(0)
+                  second
+                  'lead'
+                  'lead'
+                  'use `lead` (or `hold lead`) instead of legacy `have`'
+              back
+
+          fork test, is-equal(head, 'must')
+            hold
+              out.push
+                make-keyword-fix nodes.get(0)
+                  second
+                  'land'
+                  'land'
+                  'use `land` (or `hold land`) instead of legacy `must`'
+              back
+
+          fork test, is-equal(head, 'down')
+            hold
+              out.push
+                make-keyword-fix nodes.get(0)
+                  second
+                  'fall'
+                  'fall'
+                  'use `fall` (or `hold fall`) instead of legacy `down`'
+              back
+
+      fork test, is-equal(parent-head, 'walk')
+        hold
+          fork test, is-equal(head, 'must')
+            hold
+              out.push
+                make-keyword-fix nodes.get(0)
+                  second
+                  'hold'
+                  'hold'
+                  'use `hold` instead of legacy `must` for loop invariants'
+              back
+
+          fork test, is-equal(head, 'down')
+            hold
+              out.push
+                make-keyword-fix nodes.get(0)
+                  second
+                  'fall'
+                  'fall'
+                  'use `fall` (or `hold fall`) instead of legacy `down`'
+              back
+
+      fork test, is-equal(parent-head, 'rule')
+        hold
+          fork test
+            and
+              is-equal(head, 'have')
+              is-equal(nodes.length, 2)
+            hold
+              out.push
+                make-keyword-fix nodes.get(0)
+                  second
+                  'lead'
+                  'lead'
+                  'use `lead` (or `hold lead`) instead of legacy `have`'
+              back
+
+          fork test
+            and
+              is-equal(head, 'base')
+              is-equal(nodes.length, 2)
+              is-equal(plain-word-text(nodes.get(1)), 'true')
+            hold
+              firm base-span, span-of-whole(item)
+              out.push
+                make surface-syntax-finding
+                  bind message, 'use `mark base` instead of legacy `base true` on axioms'
+                  bind span, base-span
+                  bind fix-span, make some, base-span
+                  bind fix-text, 'mark base'
+              back
+
+      walk nodes
+        take child
+        scan-prefer-unified-hold(child, head, out)
+
+    miss void
+
+task check-prefer-unified-hold
+  take tree, like root-node
+  like list, like surface-syntax-finding
+
+  flex out, like list, like surface-syntax-finding
+    make list
+
+  sift tree
+    case root
+      link nodes
+
+      walk nodes
+        take top
+        scan-prefer-unified-hold(top, '', out)
+
+  back out
+
+# ---- L074: prefer-receiver-method ----
+
+task rewrite-receiver-call, mark private
+  take group, like node
+  take lines, like list, like text
+  like maybe, like surface-syntax-finding
+
+  fork test, not(head-opens-paren(group))
+    hold back make none
+
+  firm nodes, group-nodes(group)
+
+  fork test, is-below(nodes.length, 2)
+    hold back make none
+
+  firm callee, plain-word-text(nodes.get(0))
+  firm whole-span, complete-span(lines, span-of-whole(group))
+
+  # Only autofix single-line free calls with a safe receiver first argument
+  fork test, is-unequal(whole-span.start.line, whole-span.end.line)
+    hold back make none
+
+  firm receiver-text, trim(slice-source-span(lines, complete-span(lines, span-of-whole(nodes.get(1)))))
+
+  fork test, not(is-simple-receiver-text(receiver-text))
+    hold back make none
+
+  sift callee
+    case 'push'
+      fork test, is-equal(nodes.length, 3)
+        hold
+          firm value-text, trim(slice-source-span(lines, complete-span(lines, span-of-whole(nodes.get(2)))))
+          firm fixed, '{receiver-text}.push({value-text})'
+          back
+            make some
+              make surface-syntax-finding
+                bind message, 'use receiver method `{fixed}` instead of free call `push(...)`'
+                bind span, whole-span
+                bind fix-span, make some, whole-span
+                bind fix-text, fixed
+
+    case 'get'
+      fork test, is-equal(nodes.length, 3)
+        hold
+          firm index-text, trim(slice-source-span(lines, complete-span(lines, span-of-whole(nodes.get(2)))))
+          firm fixed, '{receiver-text}.get({index-text})'
+          back
+            make some
+              make surface-syntax-finding
+                bind message, 'use receiver method `{fixed}` instead of free call `get(...)`'
+                bind span, whole-span
+                bind fix-span, make some, whole-span
+                bind fix-text, fixed
+
+    case 'trim'
+      fork test, is-equal(nodes.length, 2)
+        hold
+          firm fixed, '{receiver-text}.trim()'
+          back
+            make some
+              make surface-syntax-finding
+                bind message, 'use receiver method `{fixed}` instead of free call `trim(...)`'
+                bind span, whole-span
+                bind fix-span, make some, whole-span
+                bind fix-text, fixed
+
+    case 'list-length'
+      fork test, is-equal(nodes.length, 2)
+        hold
+          firm fixed, '{receiver-text}.length'
+          back
+            make some
+              make surface-syntax-finding
+                bind message, 'use receiver property `{fixed}` instead of free call `list-length(...)`'
+                bind span, whole-span
+                bind fix-span, make some, whole-span
+                bind fix-text, fixed
+
+    miss back make none
+
+  back make none
+
+task scan-prefer-receiver-method, mark private
+  take item, like node
+  take lines, like list, like text
+  take out, like list, like surface-syntax-finding
+  like void
+
+  sift item
+    case group
+      link nodes
+
+      fork test, is-equal(nodes.length, 0)
+        hold back
+
+      firm head, plain-word-text(nodes.get(0))
+
+      # Never flag imports or declarations
+      fork test
+        or
+          is-equal(head, 'load')
+          is-equal(head, 'find')
+          is-equal(head, 'bear')
+        hold back
+
+      sift rewrite-receiver-call(item, lines)
+        case some
+          link found
+          out.push(found)
+          back
+        case none
+          void
+
+      walk nodes
+        take child
+        scan-prefer-receiver-method(child, lines, out)
+
+    miss void
+
+task check-prefer-receiver-method
+  take tree, like root-node
+  take source, like text
+  like list, like surface-syntax-finding
+
+  flex out, like list, like surface-syntax-finding
+    make list
+  firm lines, split(source, '\n')
+
+  sift tree
+    case root
+      link nodes
+
+      walk nodes
+        take top
+        scan-prefer-receiver-method(top, lines, out)
+
+  back out

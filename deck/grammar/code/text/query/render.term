@@ -1,52 +1,78 @@
-# Renderers for the SQL `query` AST (@term/grammar/text/query):
+# Renderers for the SQL `query` AST
+# (`@term/grammar/text/query`), streaming directly into a
+# `@term/base/lace` `text-sink` with zero intermediate chunk
+# arrays:
 #
 # - `to-sql(doc)` -> canonical formatted SQL string (keeping `{expr}`
-# interpolations)
-#
-# - `to-parameterized-sql(doc)` -> `{ sql, params }` replacing each `{expr}` with
-# `$1`, `$2`, ... safely
+#   interpolations)
+# - `to-parameterized-sql(doc)` -> `{ sql, params }` replacing each
+#   `{expr}` with `$1`, `$2`, ... safely
+# - `write-query-into(sink, doc)` -> stream directly into an existing
+#   `text-sink`
+
+load @term/base/lace
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
 load @term/base/list
   find list
-  find join
 
 load @term/base/maybe
   find maybe
 
 load ./form
+  find parameterized-query
+  find query-assignment
   find query-cte
-  find query-select-item
-  find query-table
+  find query-document
+  find query-expr
   find query-join
   find query-order-item
-  find query-assignment
+  find query-select-item
+  find query-statement
+  find query-table
   find query-value-row
   find query-when
-  find query-statement
-  find query-expr
-  find query-document
-  find parameterized-query
 
 form render-state, mark shared
+  link sink, like text-sink
   link parameterize, like boolean
   link params, like list, like text
+
+# Stream a parsed `query-document` directly into `sink` as
+# canonical SQL.
+task write-query-into
+  take sink, like text-sink
+  take doc, like query-document
+  like text-sink
+
+  sift doc.statement
+    case some
+      link statement
+      firm state
+        make render-state
+          bind sink, sink
+          bind parameterize, false
+          bind params, make list
+
+      write-statement(state, statement)
+
+    case none
+      sink
+
+  back sink
 
 # Render a parsed `query-document` as canonical SQL.
 task to-sql
   take doc, like query-document
   like text
 
-  sift doc.statement
-    case some
-      link stmt
-      firm state
-        make render-state
-          bind parameterize, false
-          bind params, make list
+  firm sink, make-text-sink()
 
-      back render-statement(state, stmt)
-
-    case none
-      back ''
+  write-query-into(sink, doc)
+  back finish-text(sink)
 
 # Render a parsed `query-document` as parameterized SQL (`$1`,
 # `$2`, ...) with ordered Term parameter expressions.
@@ -56,16 +82,19 @@ task to-parameterized-sql
 
   sift doc.statement
     case some
-      link stmt
+      link statement
+      firm sink, make-text-sink()
       firm state
         make render-state
+          bind sink, sink
           bind parameterize, true
           bind params, make list
-      firm sql, render-statement(state, stmt)
+
+      write-statement(state, statement)
 
       back
         make parameterized-query
-          bind sql, sql
+          bind sql, finish-text(sink)
           bind params, state.params
 
     case none
@@ -75,353 +104,495 @@ task to-parameterized-sql
           bind params, make list
 
 # ---- statement rendering ----
-task render-statement, mark private
-  take state, like render-state
-  take stmt, like query-statement
-  like text
 
-  sift stmt
-    case query-with
-      flex cte-parts, make list
-      walk ctes
-        take cte
-        push(cte-parts, '{cte.name} AS ({render-statement(state, cte.query)})')
+task write-text-list, mark private
+  take sink, like text-sink
+  take items, like list, like text
+  take separator, like text
+  like text-sink
 
-      flex head, 'WITH '
-
-      fork test, recursive
-        hold
-          save head, 'WITH RECURSIVE '
-
-      back '{head}{join(cte-parts, ', ')} {render-statement(state, body)}'
-
-    case query-union
-      flex op, ' UNION '
-
-      fork test, all
-        hold
-          save op, ' UNION ALL '
-
-      back '{render-statement(state, left)}{op}{render-statement(state, right)}'
-
-    case query-select
-      flex parts, make list
-
-      fork test, distinct
-        hold
-          push(parts, 'SELECT DISTINCT {render-select-items(state, items)}')
-        miss
-          push(parts, 'SELECT {render-select-items(state, items)}')
-
-      sift from
-        case some
-          link tbl
-          push(parts, 'FROM {render-table(state, tbl)}')
-        case none
-          firm nothing, 0
-
-      walk joins
-        take j
-        flex j-text, '{j.kind} JOIN {render-table(state, j.table)}'
-
-        sift j.condition
-          case some
-            link cond
-            save j-text, '{j-text} ON {render-expr(state, cond)}'
-          case none
-            firm nothing, 0
-
-        push(parts, j-text)
-
-      sift where
-        case some
-          link cond
-          push(parts, 'WHERE {render-expr(state, cond)}')
-        case none
-          firm nothing, 0
-
-      fork test, is-above(group-by.length, 0)
-        hold
-          push(parts, 'GROUP BY {render-expr-list(state, group-by)}')
-
-      sift having
-        case some
-          link cond
-          push(parts, 'HAVING {render-expr(state, cond)}')
-        case none
-          firm nothing, 0
-
-      fork test, is-above(order-by.length, 0)
-        hold
-          flex ord-parts, make list
-          walk order-by
-            take oi
-            push(ord-parts, '{render-expr(state, oi.expr)} {oi.direction}')
-
-          push(parts, 'ORDER BY {join(ord-parts, ', ')}')
-
-      sift limit
-        case some
-          link lim
-          push(parts, 'LIMIT {render-expr(state, lim)}')
-        case none
-          firm nothing, 0
-
-      sift offset
-        case some
-          link off
-          push(parts, 'OFFSET {render-expr(state, off)}')
-        case none
-          firm nothing, 0
-
-      back join(parts, ' ')
-
-    case query-insert
-      flex parts, make list
-      flex head, 'INSERT INTO {table}'
-
-      fork test, is-above(columns.length, 0)
-        hold
-          save head, '{head} ({join(columns, ', ')})'
-
-      push(parts, head)
-
-      sift source
-        case some
-          link src-stmt
-          push(parts, render-statement(state, src-stmt))
-
-        case none
-          flex row-parts, make list
-          walk rows
-            take r
-            push(row-parts, '({render-expr-list(state, r.values)})')
-
-          push(parts, 'VALUES {join(row-parts, ', ')}')
-
-      fork test, is-above(returning.length, 0)
-        hold
-          push(parts, 'RETURNING {render-select-items(state, returning)}')
-
-      back join(parts, ' ')
-
-    case query-update
-      flex parts, make list
-
-      push(parts, 'UPDATE {render-table(state, table)}')
-
-      flex set-parts, make list
-      walk assignments
-        take a
-        push(set-parts, '{a.column} = {render-expr(state, a.value)}')
-
-      push(parts, 'SET {join(set-parts, ', ')}')
-
-      sift where
-        case some
-          link cond
-          push(parts, 'WHERE {render-expr(state, cond)}')
-        case none
-          firm nothing, 0
-
-      fork test, is-above(returning.length, 0)
-        hold
-          push(parts, 'RETURNING {render-select-items(state, returning)}')
-
-      back join(parts, ' ')
-
-    case query-delete
-      flex parts, make list
-
-      push(parts, 'DELETE FROM {render-table(state, table)}')
-
-      sift where
-        case some
-          link cond
-          push(parts, 'WHERE {render-expr(state, cond)}')
-        case none
-          firm nothing, 0
-
-      fork test, is-above(returning.length, 0)
-        hold
-          push(parts, 'RETURNING {render-select-items(state, returning)}')
-
-      back join(parts, ' ')
-
-task render-select-items, mark private
-  take state, like render-state
-  take items, like list, like query-select-item
-  like text
-
-  flex out, make list
+  flex first, true
 
   walk items
     take item
+
+    fork test, not(first)
+      hold
+        write-text(sink, separator)
+
+    write-text(sink, item)
+
+    save first, false
+
+  back sink
+
+task write-statement, mark private
+  take state, like render-state
+  take statement, like query-statement
+  like void
+
+  firm sink, state.sink
+
+  sift statement
+    case query-with
+      fork test, recursive
+        hold
+          write-text(sink, 'WITH RECURSIVE ')
+        miss
+          write-text(sink, 'WITH ')
+
+      flex first-cte, true
+
+      walk ctes
+        take cte
+
+        fork test, not(first-cte)
+          hold
+            write-text(sink, ', ')
+
+        write-text(sink, cte.name)
+        write-text(sink, ' AS (')
+        write-statement(state, cte.query)
+        write-text(sink, ')')
+
+        save first-cte, false
+
+      write-text(sink, ' ')
+      write-statement(state, body)
+
+    case query-union
+      write-statement(state, left)
+
+      fork test, all
+        hold
+          write-text(sink, ' UNION ALL ')
+        miss
+          write-text(sink, ' UNION ')
+
+      write-statement(state, right)
+
+    case query-select
+      fork test, distinct
+        hold
+          write-text(sink, 'SELECT DISTINCT ')
+        miss
+          write-text(sink, 'SELECT ')
+
+      write-select-items(state, items)
+
+      sift from
+        case some
+          link table-node
+          write-text(sink, ' FROM ')
+          write-table(state, table-node)
+        case none
+          sink
+
+      walk joins
+        take join-item
+        write-text(sink, ' ')
+        write-text(sink, join-item.kind)
+        write-text(sink, ' JOIN ')
+        write-table(state, join-item.table)
+
+        sift join-item.condition
+          case some
+            link condition
+            write-text(sink, ' ON ')
+            write-expression(state, condition)
+          case none
+            sink
+
+      sift where
+        case some
+          link condition
+          write-text(sink, ' WHERE ')
+          write-expression(state, condition)
+        case none
+          sink
+
+      fork test, is-above(group-by.length, 0)
+        hold
+          write-text(sink, ' GROUP BY ')
+          write-expression-list(state, group-by)
+
+      sift having
+        case some
+          link condition
+          write-text(sink, ' HAVING ')
+          write-expression(state, condition)
+        case none
+          sink
+
+      fork test, is-above(order-by.length, 0)
+        hold
+          write-text(sink, ' ORDER BY ')
+
+          flex first-order, true
+
+          walk order-by
+            take order-item
+
+            fork test, not(first-order)
+              hold
+                write-text(sink, ', ')
+
+            write-expression(state, order-item.expr)
+            write-text(sink, ' ')
+            write-text(sink, order-item.direction)
+
+            save first-order, false
+
+      sift limit
+        case some
+          link limit-expression
+          write-text(sink, ' LIMIT ')
+          write-expression(state, limit-expression)
+        case none
+          sink
+
+      sift offset
+        case some
+          link offset-expression
+          write-text(sink, ' OFFSET ')
+          write-expression(state, offset-expression)
+        case none
+          sink
+
+    case query-insert
+      write-text(sink, 'INSERT INTO ')
+      write-text(sink, table)
+
+      fork test, is-above(columns.length, 0)
+        hold
+          write-text(sink, ' (')
+          write-text-list
+            bind sink, sink
+            bind items, columns
+            bind separator, ', '
+          write-text(sink, ')')
+
+      sift source
+        case some
+          link source-statement
+          write-text(sink, ' ')
+          write-statement(state, source-statement)
+
+        case none
+          write-text(sink, ' VALUES ')
+
+          flex first-row, true
+
+          walk rows
+            take value-row
+
+            fork test, not(first-row)
+              hold
+                write-text(sink, ', ')
+
+            write-text(sink, '(')
+            write-expression-list(state, value-row.values)
+            write-text(sink, ')')
+
+            save first-row, false
+
+      fork test, is-above(returning.length, 0)
+        hold
+          write-text(sink, ' RETURNING ')
+          write-select-items(state, returning)
+
+    case query-update
+      write-text(sink, 'UPDATE ')
+      write-table(state, table)
+      write-text(sink, ' SET ')
+
+      flex first-assignment, true
+
+      walk assignments
+        take assignment
+
+        fork test, not(first-assignment)
+          hold
+            write-text(sink, ', ')
+
+        write-text(sink, assignment.column)
+        write-text(sink, ' = ')
+        write-expression(state, assignment.value)
+
+        save first-assignment, false
+
+      sift where
+        case some
+          link condition
+          write-text(sink, ' WHERE ')
+          write-expression(state, condition)
+        case none
+          sink
+
+      fork test, is-above(returning.length, 0)
+        hold
+          write-text(sink, ' RETURNING ')
+          write-select-items(state, returning)
+
+    case query-delete
+      write-text(sink, 'DELETE FROM ')
+      write-table(state, table)
+
+      sift where
+        case some
+          link condition
+          write-text(sink, ' WHERE ')
+          write-expression(state, condition)
+        case none
+          sink
+
+      fork test, is-above(returning.length, 0)
+        hold
+          write-text(sink, ' RETURNING ')
+          write-select-items(state, returning)
+
+task write-select-items, mark private
+  take state, like render-state
+  take items, like list, like query-select-item
+  like void
+
+  firm sink, state.sink
+  flex first-item, true
+
+  walk items
+    take item
+
+    fork test, not(first-item)
+      hold
+        write-text(sink, ', ')
 
     sift item
       case select-star
         sift table
           case some
-            link t
-            push(out, '{t}.*')
+            link table-name
+            write-text(sink, table-name)
+            write-text(sink, '.*')
           case none
-            push(out, '*')
+            write-text(sink, '*')
 
       case select-expr
-        firm ex, render-expr(state, expr)
+        write-expression(state, expr)
 
         sift alias
           case some
-            link al
-            push(out, '{ex} AS {al}')
+            link alias-name
+            write-text(sink, ' AS ')
+            write-text(sink, alias-name)
           case none
-            push(out, ex)
+            sink
 
-  back join(out, ', ')
+    save first-item, false
 
-task render-table, mark private
+task write-table, mark private
   take state, like render-state
-  take tbl, like query-table
-  like text
+  take table-node, like query-table
+  like void
 
-  sift tbl
+  firm sink, state.sink
+
+  sift table-node
     case table-named
+      write-text(sink, name)
+
       sift alias
         case some
-          link al
-          back '{name} AS {al}'
+          link alias-name
+          write-text(sink, ' AS ')
+          write-text(sink, alias-name)
         case none
-          back name
+          sink
 
     case table-subquery
-      firm inner, '({render-statement(state, query)})'
+      write-text(sink, '(')
+      write-statement(state, query)
+      write-text(sink, ')')
 
       sift alias
         case some
-          link al
-          back '{inner} AS {al}'
+          link alias-name
+          write-text(sink, ' AS ')
+          write-text(sink, alias-name)
         case none
-          back inner
+          sink
 
 # ---- expression rendering ----
-task render-expr-list, mark private
+
+task write-expression-list, mark private
   take state, like render-state
-  take exprs, like list, like query-expr
-  like text
+  take expressions, like list, like query-expr
+  like void
 
-  flex out, make list
-  walk exprs
-    take e
-    push(out, render-expr(state, e))
+  firm sink, state.sink
+  flex first-item, true
 
-  back join(out, ', ')
+  walk expressions
+    take item
 
-task render-expr, mark private
+    fork test, not(first-item)
+      hold
+        write-text(sink, ', ')
+
+    write-expression(state, item)
+
+    save first-item, false
+
+task write-expression, mark private
   take state, like render-state
-  take expr, like query-expr
-  like text
+  take expression-node, like query-expr
+  like void
 
-  sift expr
+  firm sink, state.sink
+
+  sift expression-node
     case expr-ident
-      back join(parts, '.')
+      write-text-list
+        bind sink, sink
+        bind items, parts
+        bind separator, '.'
     case expr-star
-      back '*'
+      write-text(sink, '*')
     case expr-string
-      back '\'{value}\''
+      write-text(sink, '\'')
+      write-text(sink, value)
+      write-text(sink, '\'')
     case expr-number
-      back value
+      write-text(sink, value)
+
     case expr-bool
       fork test, value
-        hold back 'TRUE'
+        hold
+          write-text(sink, 'TRUE')
+        miss
+          write-text(sink, 'FALSE')
 
-      back 'FALSE'
     case expr-null
-      back 'NULL'
+      write-text(sink, 'NULL')
     case expr-param
-      back raw
+      write-text(sink, raw)
 
     case expr-interp
       fork test, state.parameterize
         hold
-          push(state.params, expression)
-          back '${state.params.length}'
-
-      back '\{{expression}\}'
+          state.params.push(expression)
+          write-text(sink, '${state.params.length}')
+        miss
+          write-text(sink, '\{')
+          write-text(sink, expression)
+          write-text(sink, '\}')
 
     case expr-group
-      back '({render-expr(state, body)})'
+      write-text(sink, '(')
+      write-expression(state, body)
+      write-text(sink, ')')
+
     case expr-unary
+      write-text(sink, operator)
+
       fork test, is-equal(operator, 'NOT')
-        hold back 'NOT {render-expr(state, operand)}'
+        hold
+          write-text(sink, ' ')
 
-      back '{operator}{render-expr(state, operand)}'
+      write-expression(state, operand)
+
     case expr-binary
-      back '{render-expr(state, left)} {operator} {render-expr(state, right)}'
-    case expr-is-null
-      fork test, negated
-        hold back '{render-expr(state, operand)} IS NOT NULL'
+      write-expression(state, left)
+      write-text(sink, ' ')
+      write-text(sink, operator)
+      write-text(sink, ' ')
+      write-expression(state, right)
 
-      back '{render-expr(state, operand)} IS NULL'
+    case expr-is-null
+      write-expression(state, operand)
+
+      fork test, negated
+        hold
+          write-text(sink, ' IS NOT NULL')
+        miss
+          write-text(sink, ' IS NULL')
 
     case expr-between
-      flex kw, 'BETWEEN'
+      write-expression(state, operand)
 
       fork test, negated
         hold
-          save kw, 'NOT BETWEEN'
+          write-text(sink, ' NOT BETWEEN ')
+        miss
+          write-text(sink, ' BETWEEN ')
 
-      back '{render-expr(state, operand)} {kw} {render-expr(state, low)} AND {render-expr(state, high)}'
+      write-expression(state, low)
+      write-text(sink, ' AND ')
+      write-expression(state, high)
 
     case expr-in-list
-      flex kw, 'IN'
+      write-expression(state, operand)
 
       fork test, negated
         hold
-          save kw, 'NOT IN'
+          write-text(sink, ' NOT IN (')
+        miss
+          write-text(sink, ' IN (')
 
-      back '{render-expr(state, operand)} {kw} ({render-expr-list(state, items)})'
+      write-expression-list(state, items)
+      write-text(sink, ')')
 
     case expr-in-subquery
-      flex kw, 'IN'
+      write-expression(state, operand)
 
       fork test, negated
         hold
-          save kw, 'NOT IN'
+          write-text(sink, ' NOT IN (')
+        miss
+          write-text(sink, ' IN (')
 
-      back '{render-expr(state, operand)} {kw} ({render-statement(state, query)})'
+      write-statement(state, query)
+      write-text(sink, ')')
 
     case expr-call
-      firm arg-text, render-expr-list(state, arguments)
+      write-text(sink, name)
+      write-text(sink, '(')
 
       fork test, distinct
-        hold back '{name}(DISTINCT {arg-text})'
+        hold
+          write-text(sink, 'DISTINCT ')
 
-      back '{name}({arg-text})'
+      write-expression-list(state, arguments)
+      write-text(sink, ')')
+
     case expr-subquery
-      back '({render-statement(state, query)})'
+      write-text(sink, '(')
+      write-statement(state, query)
+      write-text(sink, ')')
 
     case expr-case
-      flex parts, make list
-      push(parts, 'CASE')
+      write-text(sink, 'CASE')
 
       sift subject
         case some
-          link sub
-          push(parts, render-expr(state, sub))
+          link subject-expression
+          write-text(sink, ' ')
+          write-expression(state, subject-expression)
         case none
-          firm nothing, 0
+          sink
 
       walk branches
-        take br
-        push parts
-          'WHEN {render-expr(state, br.condition)} THEN {render-expr(state, br.result)}'
+        take branch
+        write-text(sink, ' WHEN ')
+        write-expression(state, branch.condition)
+        write-text(sink, ' THEN ')
+        write-expression(state, branch.result)
 
       sift fallback
         case some
-          link fb
-          push(parts, 'ELSE {render-expr(state, fb)}')
+          link fallback-expression
+          write-text(sink, ' ELSE ')
+          write-expression(state, fallback-expression)
         case none
-          firm nothing, 0
+          sink
 
-      push(parts, 'END')
-      back join(parts, ' ')
+      write-text(sink, ' END')
