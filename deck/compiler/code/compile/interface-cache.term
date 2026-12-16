@@ -1,0 +1,1624 @@
+# Signature-hash incremental cache and parallel SCC wave scheduler.
+#
+# Computes two independent SHA-256 digests per compiled module:
+#
+# - `interface-hash`: exported forms, traits (`suit`), task
+#   signatures, public `rule` claims, and exported inline/macro
+#   templates (100% invariant to private body edits and comments).
+# - `body-hash`: full module AST including private helpers and all
+#   task implementations.
+#
+# Uses deterministic Tarjan strongly connected components (SCCs)
+# and topological wave batching so independent modules check in
+# parallel and body-only edits re-check exactly one module.
+
+load @term/base/list
+  find list
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find from-texts
+  find from-numbers
+
+load @term/base/text
+  find starts-with
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load ./node
+  find statement
+  find expression
+  find type
+  find function-param
+  find generic-param
+  find form-field
+  find form-variant
+  find variant-field
+  find mask-parent
+  find mask-task
+  find declared-param
+  find universal
+  find native-kind
+  find template-part
+  find field-value
+  find map-entry
+  find closure-param
+  find value-branch
+  find statement-branch
+  find match-case
+  find catch-clause
+
+# Dual-hash content fingerprint for one module and its imports.
+form module-fingerprint
+  link module-id, like text
+  link interface-hash, like text
+  link body-hash, like text
+  link inline-hash, like text
+  link dependencies, like list, like text
+
+# Strongly connected component of one or more mutually dependent
+# modules.
+form module-scc
+  link index, like number
+  link modules, like list, like text
+  link is-cycle, like boolean
+  link dependency-sccs, like list, like number
+
+# One parallel checking wave: all SCCs in a wave have zero mutual
+# dependencies and all dependencies appear in strictly earlier
+# waves.
+form check-wave
+  link wave-index, like number
+  link sccs, like list, like module-scc
+
+# Whole-workspace fingerprint snapshot across all compiled modules.
+form cache-snapshot
+  link modules
+    like hash
+      like text
+      like module-fingerprint
+  link module-list, like list, like module-fingerprint
+
+# Exact incremental invalidation plan between two snapshots.
+form invalidation-plan
+  link dirty-check, like list, like text
+  link dirty-emit, like list, like text
+  link cached-modules, like list, like text
+  link interface-changed, like list, like text
+  link body-only-changed, like list, like text
+  link waves, like list, like check-wave
+
+# Mutable Tarjan DFS state for deterministic SCC decomposition.
+form tarjan-state, mark shared
+  link next-index, like number
+  link index-of
+    like hash
+      like text
+      like number
+  link lowlink-of
+    like hash
+      like text
+      like number
+  link on-stack
+    like hash
+      like text
+      like boolean
+  link stack, like list, like text
+  link raw-groups, like list, like list, like text
+
+# Explicit no-op helper for empty match arms.
+task ignore-arm, mark private
+  like void
+
+  back
+
+# Sort a text list canonically in code-point order.
+task sort-texts
+  mark private
+  mark roam
+  take values, like list, like text
+  like list, like text
+
+  back sort(values, from-texts)
+
+# Sort and deduplicate a text list deterministically.
+task unique-sorted-texts
+  mark private
+  mark roam
+  take values, like list, like text
+  like list, like text
+
+  firm ordered, sort-texts(values)
+
+  flex result, like list, like text
+    make list
+  flex previous, ''
+  flex has-previous, false
+
+  walk ordered
+    take item
+
+    flex should-add, true
+
+    fork test, has-previous
+      hold
+        fork test, is-equal(item, previous)
+          hold
+            save should-add, false
+
+    fork test, should-add
+      hold
+        result.push(item)
+
+        save previous, item
+        save has-previous, true
+
+  back result
+
+# Sort and deduplicate a number list deterministically.
+task unique-sorted-numbers
+  mark private
+  mark roam
+  take values, like list, like number
+  like list, like number
+
+  firm ordered, sort(values, from-numbers)
+
+  flex result, like list, like number
+    make list
+  flex previous, 0
+  flex has-previous, false
+
+  walk ordered
+    take item
+
+    flex should-add, true
+
+    fork test, has-previous
+      hold
+        fork test, is-equal(item, previous)
+          hold
+            save should-add, false
+
+    fork test, should-add
+      hold
+        result.push(item)
+
+        save previous, item
+        save has-previous, true
+
+  back result
+
+# Format a boolean concisely for canonical AST fingerprints.
+task bool-tag, mark private
+  take flag, like boolean
+  like text
+
+  fork test, flag
+    hold back '1'
+
+  back '0'
+
+# Canonical structural encoding of an optional type (zero spans).
+task encode-maybe-type
+  mark private
+  mark roam
+  take maybe-type, like maybe, like type
+  like text
+
+  sift maybe-type
+    case some
+      link known
+      back encode-type(known)
+    case none
+      back '?'
+
+# Canonical structural encoding of a resolved type (zero spans).
+task encode-type, mark private
+  mark roam
+  take given, like type
+  like text
+
+  sift given
+    case number
+      link width, name width-word
+
+      fork test, is-unequal(width-word, '')
+        hold back 'num:{width-word}'
+
+      back 'num'
+    case float
+      back 'flt'
+    case boolean
+      back 'bool'
+    case string
+      back 'str'
+    case unit
+      back 'unit'
+    case bytes
+      back 'bytes'
+    case dynamic
+      back 'dyn'
+    case unknown
+      back 'unk'
+    case error
+      back 'err'
+    case variable
+      back 'var'
+    case array
+      link element, name elem-type
+
+      back 'list[{encode-type(elem-type)}]'
+    case map
+      link key, name key-type
+      link value, name val-type
+
+      back 'hash[{encode-type(key-type)}:{encode-type(val-type)}]'
+    case named
+      link name, name type-name
+      link args, name type-args
+      flex parts, like list, like text
+        make list
+
+      walk type-args
+        take arg-type
+
+        parts.push(encode-type(arg-type))
+
+      fork test, is-equal(parts.length, 0)
+        hold back type-name
+
+      firm joined, parts.join(',')
+
+      back '{type-name}<{joined}>'
+    case function
+      link params, name param-types
+      link result, name result-type
+      link effects, name effect-names
+      link rest, name is-rest
+      flex parts, like list, like text
+        make list
+
+      walk param-types
+        take param-type
+
+        parts.push(encode-type(param-type))
+
+      firm params-text, parts.join(',')
+      firm result-text, encode-type(result-type)
+      firm effects-text, sort-texts(effect-names).join(',')
+
+      back 'fn({params-text};r={bool-tag(is-rest)};e={effects-text})->{result-text}'
+
+# Canonical structural encoding of a single expression (no spans).
+task encode-expression
+  mark private
+  mark roam
+  take expr, like expression
+  like text
+
+  sift expr
+    case integer
+      link value, name int-value
+      link digits, name exact-digits
+
+      fork test, is-unequal(exact-digits, '')
+        hold back 'i:{exact-digits}'
+
+      back 'i:{int-value}'
+
+    case float
+      link value, name float-value
+      back 'f:{float-value}'
+    case boolean
+      link value, name bool-value
+      back 'b:{bool-tag(bool-value)}'
+    case string
+      link value, name text-value
+      back 's:{text-value.length}:{text-value}'
+    case unit
+      back 'u'
+    case null
+      back 'null'
+    case variable
+      link name, name var-name
+      back 'v:{var-name}'
+    case hole
+      link name, name hole-name
+      back 'hole:{hole-name}'
+    case unary
+      link op, name unary-operator
+      link operand, name inner-expr
+      back 'un({unary-operator},{encode-expression(inner-expr)})'
+
+    case binary
+      link op, name binary-operator
+      link left, name left-expr
+      link right, name right-expr
+      firm left-text, encode-expression(left-expr)
+      firm right-text, encode-expression(right-expr)
+
+      back 'bin({binary-operator},{left-text},{right-text})'
+
+    case await
+      link expr, name inner-expr
+      back 'await({encode-expression(inner-expr)})'
+
+    case member
+      link target, name target-expr
+      link name, name field-name
+      link index, name index-maybe
+      flex index-text, ''
+
+      sift index-maybe
+        case some
+          link index-expr
+          save index-text, '[{encode-expression(index-expr)}]'
+        case none
+          ignore-arm()
+
+      back 'mem({encode-expression(target-expr)}.{field-name}{index-text})'
+
+    case template
+      link parts, name template-parts
+      flex items, like list, like text
+        make list
+
+      walk template-parts
+        take part
+
+        sift part
+          case chunk
+            link value, name chunk-text
+            items.push('c:{chunk-text}')
+          case value
+            link value, name value-expr
+            items.push('e:{encode-expression(value-expr)}')
+
+      firm joined, items.join(',')
+      back 'tpl({joined})'
+
+    case array
+      link items, name list-items
+      flex parts, like list, like text
+        make list
+
+      walk list-items
+        take item-expr
+        parts.push(encode-expression(item-expr))
+
+      firm joined, parts.join(',')
+      back 'arr[{joined}]'
+
+    case map
+      link entries, name map-entries
+      flex parts, like list, like text
+        make list
+
+      walk map-entries
+        take entry
+        firm k-text, encode-expression(entry.key)
+        firm v-text, encode-expression(entry.value)
+
+        parts.push('{k-text}={v-text}')
+
+      firm joined, parts.join(',')
+      back 'map[{joined}]'
+
+    case record
+      link name, name record-name
+      link fields, name record-fields
+      link positional, name pos-args
+      flex parts, like list, like text
+        make list
+
+      walk record-fields
+        take field-item
+        parts.push('{field-item.name}={encode-expression(field-item.value)}')
+
+      walk pos-args
+        take pos-expr
+        parts.push(encode-expression(pos-expr))
+
+      firm joined, parts.join(',')
+      back 'rec({record-name};{joined})'
+
+    case call
+      link callee, name callee-expr
+      link args, name call-args
+      link names, name arg-names
+      flex parts, like list, like text
+        make list
+      flex idx, 0
+
+      walk call-args
+        take arg-expr
+        flex label, ''
+        fork test, is-below(idx, arg-names.length)
+          hold
+            save label, arg-names.get(idx)
+
+        parts.push('{label}:{encode-expression(arg-expr)}')
+
+        save idx, add(idx, 1)
+
+      firm joined, parts.join(',')
+      back 'call({encode-expression(callee-expr)};{joined})'
+
+    case closure
+      link params, name closure-params
+      link body, name closure-body
+      link async, name is-async
+      flex param-parts, like list, like text
+        make list
+
+      walk closure-params
+        take param-item
+        param-parts.push('{param-item.name}:{encode-maybe-type(param-item.type)}')
+
+      firm params-joined, param-parts.join(',')
+      firm body-text, encode-statements(closure-body)
+
+      back 'clo({bool-tag(is-async)};{params-joined};{body-text})'
+
+    case conditional
+      link branches, name value-branches
+      link otherwise, name else-maybe
+      flex parts, like list, like text
+        make list
+
+      walk value-branches
+        take branch
+        firm c-text, encode-expression(branch.cond)
+        firm v-text, encode-expression(branch.value)
+
+        parts.push('{c-text}=>{v-text}')
+
+      flex else-text, ''
+
+      sift else-maybe
+        case some
+          link else-expr
+          save else-text, encode-expression(else-expr)
+        case none
+          ignore-arm()
+
+      firm joined, parts.join('|')
+      back 'cond({joined};else={else-text})'
+
+# Canonical structural encoding of a list of statements (full body).
+task encode-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  walk statements
+    take stmt
+    parts.push(encode-statement(stmt))
+
+  back parts.join(';')
+
+# Canonical structural encoding of one statement (full body, no spans).
+task encode-statement
+  mark private
+  mark roam
+  take stmt, like statement
+  like text
+
+  sift stmt
+    case let
+      link name, name local-name
+      link init, name init-expr
+      link mutable, name is-mutable
+      link type, name local-type
+      firm mut-tag, bool-tag(is-mutable)
+      firm type-text, encode-maybe-type(local-type)
+      firm init-text, encode-expression(init-expr)
+
+      back 'let({local-name};{mut-tag};{type-text};{init-text})'
+
+    case assign
+      link target, name target-expr
+      link op, name assign-operator
+      link value, name value-expr
+      firm target-text, encode-expression(target-expr)
+      firm value-text, encode-expression(value-expr)
+
+      back 'set({target-text};{assign-operator};{value-text})'
+    case expression
+      link expr, name inner-expr
+      back 'expr({encode-expression(inner-expr)})'
+
+    case return
+      link value, name value-maybe
+
+      sift value-maybe
+        case some
+          link return-expr
+          back 'ret({encode-expression(return-expr)})'
+        case none
+          back 'ret()'
+
+    case break
+      link label, name break-label
+      back 'brk({break-label})'
+    case continue
+      link label, name continue-label
+      back 'cnt({continue-label})'
+    case exit
+      back 'exit'
+    case debug
+      back 'dbg'
+    case probe
+      link key, name probe-key
+      back 'probe({probe-key})'
+    case throw
+      link value, name thrown-expr
+      link raise, name raise-name
+      back 'throw({raise-name};{encode-expression(thrown-expr)})'
+    case hold
+      link expr, name cond-expr
+      link name, name hold-name
+      back 'hold({hold-name};{encode-expression(cond-expr)})'
+
+    case if
+      link branches, name if-branches
+      link otherwise, name else-maybe
+      flex parts, like list, like text
+        make list
+
+      walk if-branches
+        take branch
+        firm c-text, encode-expression(branch.cond)
+        firm b-text, encode-statements(branch.body)
+
+        parts.push('{c-text}=>{b-text}')
+
+      flex else-text, ''
+
+      sift else-maybe
+        case some
+          link else-body
+          save else-text, encode-statements(else-body)
+        case none
+          ignore-arm()
+
+      firm joined, parts.join('|')
+      back 'if({joined};else={else-text})'
+
+    case while
+      link cond, name loop-cond
+      link body, name loop-body
+      back 'while({encode-expression(loop-cond)};{encode-statements(loop-body)})'
+
+    case for-each
+      link item, name item-name
+      link index, name index-name
+      link iterable, name iter-expr
+      link body, name loop-body
+      firm iter-text, encode-expression(iter-expr)
+      firm body-text, encode-statements(loop-body)
+
+      back 'for({item-name},{index-name};{iter-text};{body-text})'
+
+    case match
+      link subject, name subject-expr
+      link cases, name match-cases
+      link otherwise, name else-maybe
+      flex parts, like list, like text
+        make list
+
+      walk match-cases
+        take arm
+        firm binds-text, arm.binds.join(',')
+        firm arm-body, encode-statements(arm.body)
+
+        parts.push('{arm.label}({binds-text})=>{arm-body}')
+
+      flex else-text, ''
+
+      sift else-maybe
+        case some
+          link else-body
+          save else-text, encode-statements(else-body)
+        case none
+          ignore-arm()
+
+      firm joined, parts.join('|')
+      back 'match({encode-expression(subject-expr)};{joined};else={else-text})'
+
+    case guard
+      link body, name guard-body
+      link catch, name catch-maybe
+      flex catch-text, ''
+
+      sift catch-maybe
+        case some
+          link clause
+          save catch-text, '{clause.name}=>{encode-statements(clause.body)}'
+        case none
+          ignore-arm()
+
+      back 'guard({encode-statements(guard-body)};catch={catch-text})'
+
+    case function
+      link name, name fn-name
+      link private, name is-private
+      link body, name fn-body
+      firm sig, encode-function-signature(stmt, true)
+      firm priv-tag, bool-tag(is-private)
+      firm body-text, encode-statements(fn-body)
+
+      back 'fn-body({fn-name};priv={priv-tag};{sig};body={body-text})'
+
+    miss back encode-public-signature(stmt)
+
+# Check whether a text list contains a given target string.
+task list-has-text, mark private
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, wanted)
+      hold back true
+
+  back false
+
+# Encode a function's public signature (never its private body
+# unless it is marked inline/macro or is a public proof rule).
+task encode-function-signature, mark private
+  mark roam
+  take stmt, like statement
+  take include-private, like boolean
+  like text
+
+  sift stmt
+    case function
+      link name, name fn-name
+      link params, name fn-params
+      link body, name fn-body
+      link result, name fn-result
+      link result-width, name fn-result-width
+      link generics, name fn-generics
+      link async, name is-async
+      link private, name is-private
+      link stub-body, name fn-stub-body
+      link claim, name is-claim
+      link open, name is-open
+      link axiom, name is-axiom
+      link theorem, name is-theorem
+      link universals, name fn-universals
+      link raises, name fn-raises
+      link have, name fn-have
+      link must, name fn-must
+      link declared-pure, name is-pure
+      link declared-capabilities, name fn-caps
+      link rule-sets, name fn-rule-sets
+      link rule-priority, name fn-rule-priority
+      link rule-scope, name fn-rule-scope
+      link rule-reverse, name fn-rule-reverse
+      link rule-property, name fn-rule-property
+      link is-cast, name fn-is-cast
+      link is-tactic, name fn-is-tactic
+
+      fork test, and(is-private, not(include-private))
+        hold back ''
+
+      flex param-parts, like list, like text
+        make list
+
+      walk fn-params
+        take param-item
+        firm p-type, encode-maybe-type(param-item.type)
+        firm p-opt, bool-tag(param-item.optional)
+        firm p-rest, bool-tag(param-item.rest)
+        firm p-head, '{param-item.name}:{p-type}:{param-item.width}'
+        firm p-tail, '{p-opt}:{p-rest}:{param-item.pack-kind}'
+
+        param-parts.push('{p-head}:{p-tail}')
+
+      flex generic-parts, like list, like text
+        make list
+
+      walk fn-generics
+        take generic-item
+        firm g-head, '{generic-item.name}:{generic-item.need}'
+        firm g-tail, '{generic-item.index}:{generic-item.mode}'
+
+        generic-parts.push('{g-head}:{g-tail}')
+
+      firm generics-joined, generic-parts.join(',')
+      firm params-joined, param-parts.join(',')
+      firm caps-text, sort-texts(fn-caps).join(',')
+      firm raises-text, sort-texts(fn-raises).join(',')
+      firm rules-text, sort-texts(fn-rule-sets).join(',')
+      firm result-text, encode-maybe-type(fn-result)
+      firm async-flag, bool-tag(is-async)
+      firm pure-flag, bool-tag(is-pure)
+      firm sig-core, 'fn:{fn-name}\<{generics-joined}\>({params-joined})'
+      firm sig-ret, '->{result-text}:{fn-result-width}'
+      firm sig-meta, ':a={async-flag}:p={pure-flag}:c={caps-text}:r={raises-text}'
+
+      flex header, '{sig-core}{sig-ret}{sig-meta}'
+
+      firm is-rule-claim, or(is-claim, is-theorem, is-axiom)
+
+      fork test, is-rule-claim
+        hold
+          flex rule-parts, like list, like text
+            make list
+
+          walk fn-universals
+            take item
+            firm binders-joined, item.binders.join(',')
+            firm expr-text, encode-expression(item.expr)
+
+            rule-parts.push('u:{item.name}:{binders-joined}:{expr-text}')
+
+          walk fn-have
+            take expr-item
+
+            rule-parts.push('have:{encode-expression(expr-item)}')
+
+          walk fn-must
+            take expr-item
+
+            rule-parts.push('must:{encode-expression(expr-item)}')
+
+          firm rules-joined, rule-parts.join('|')
+          firm rule-kind
+            '{bool-tag(is-claim)},{bool-tag(is-theorem)},{bool-tag(is-axiom)}'
+          firm rule-extra
+            '{bool-tag(is-open)},{rules-text},{fn-rule-priority},{fn-rule-scope}'
+          firm rule-tail
+            '{bool-tag(fn-rule-reverse)},{fn-rule-property},{bool-tag(fn-is-cast)}'
+          firm rule-flags, '{rule-kind},{rule-extra},{rule-tail}'
+
+          save header, '{header}:rule({rule-flags};{rules-joined})'
+
+      firm is-inline-or-macro
+        or
+          is-above(fn-stub-body.length, 0)
+          list-has-text(fn-rule-sets, 'inline')
+          list-has-text(fn-caps, 'inline')
+          fn-is-tactic
+          starts-with(fn-name, 'tree:')
+
+      fork test, is-inline-or-macro
+        hold
+          firm inline-body, encode-statements(fn-body)
+          firm unfolded-body, encode-statements(fn-stub-body)
+
+          save header, '{header}:inline({inline-body}|{unfolded-body})'
+
+      back header
+    miss back ''
+
+# Encode the exported public signature of one top-level statement,
+# or `''` when the statement is private or implementation-only.
+task encode-public-signature, mark private
+  mark roam
+  take stmt, like statement
+  like text
+
+  sift stmt
+    case function
+      back encode-function-signature(stmt, false)
+    case record-type
+      link name, name form-name
+      link params, name form-params
+      link fields, name form-fields
+      link variants, name form-variants
+      link alias, name form-alias
+      link tag, name form-tag
+      link sole, name is-sole
+      link hide, name is-hide
+      link hold, name is-hold
+      link flags, name is-flags
+      link invariants, name form-invariants
+      flex field-parts, like list, like text
+        make list
+
+      walk form-fields
+        take field-item
+        firm f-type, encode-type(field-item.type)
+        firm f-opt, bool-tag(field-item.optional)
+        firm f-mut, bool-tag(field-item.mutable)
+        firm f-flags, '{f-opt}:{f-mut}:{field-item.width}'
+
+        field-parts.push('{field-item.name}:{f-type}:{f-flags}')
+
+      flex variant-parts, like list, like text
+        make list
+
+      walk form-variants
+        take variant-item
+        flex v-fields, like list, like text
+          make list
+
+        walk variant-item.fields
+          take vf-item
+          firm vf-type, encode-type(vf-item.type)
+          firm vf-opt, bool-tag(vf-item.optional)
+
+          v-fields.push('{vf-item.name}:{vf-type}:{vf-opt}:{vf-item.width}')
+
+        flex v-text, ''
+
+        sift variant-item.text
+          case some
+            link literal
+
+            save v-text, '={literal}'
+          case none
+            ignore-arm()
+
+        firm vf-joined, v-fields.join(',')
+
+        variant-parts.push('{variant-item.name}({vf-joined}){v-text}')
+
+      flex inv-parts, like list, like text
+        make list
+
+      walk form-invariants
+        take inv-expr
+
+        inv-parts.push(encode-expression(inv-expr))
+
+      firm alias-text, encode-maybe-type(form-alias)
+      firm params-joined, form-params.join(',')
+      firm fields-joined, field-parts.join(',')
+      firm variants-joined, variant-parts.join('|')
+      firm inv-joined, inv-parts.join('&')
+      firm flag-a, '{form-tag}:{bool-tag(is-sole)}:{bool-tag(is-hide)}'
+      firm flag-b, '{bool-tag(is-hold)}:{bool-tag(is-flags)}'
+      firm flags-text, '{flag-a}:{flag-b}'
+      firm form-head, 'form:{form-name}\<{params-joined}\>[{flags-text}]'
+      firm form-body, '\{{fields-joined}\}={variants-joined}'
+
+      back '{form-head}{form-body}:alias={alias-text}:inv={inv-joined}'
+    case mask
+      link name, name mask-name
+      link methods, name mask-methods
+      link tasks, name mask-tasks
+      link heads, name mask-heads
+      link parents, name mask-parents
+      link fields, name mask-fields
+      link laws, name mask-laws
+      flex head-parts, like list, like text
+        make list
+
+      walk mask-heads
+        take head-item
+
+        head-parts.push('{head-item.name}:{head-item.need}:{head-item.mode}')
+
+      flex parent-parts, like list, like text
+        make list
+
+      walk mask-parents
+        take parent-item
+
+        parent-parts.push(parent-item.mask)
+
+      flex task-parts, like list, like text
+        make list
+
+      walk mask-tasks
+        take task-item
+        flex p-parts, like list, like text
+          make list
+
+        walk task-item.signature.params
+          take dp
+
+          p-parts.push(encode-maybe-type(dp.type))
+
+        firm p-joined, p-parts.join(',')
+        firm r-text, encode-maybe-type(task-item.signature.result)
+        firm def-tag, bool-tag(task-item.default)
+
+        task-parts.push('{task-item.name}({p-joined})->{r-text}:{def-tag}')
+
+      flex field-parts, like list, like text
+        make list
+
+      walk mask-fields
+        take field-item
+
+        field-parts.push('{field-item.name}:{encode-type(field-item.type)}')
+
+      firm heads-joined, head-parts.join(',')
+      firm parents-joined, parent-parts.join(',')
+      firm sorted-methods, sort-texts(mask-methods).join(',')
+      firm tasks-joined, task-parts.join(',')
+      firm fields-joined, field-parts.join(',')
+      firm sorted-laws, sort-texts(mask-laws).join(',')
+      firm suit-head, 'suit:{mask-name}\<{heads-joined}\>:{parents-joined}'
+      firm suit-tail, 't={tasks-joined}:f={fields-joined}:l={sorted-laws}'
+
+      back '{suit-head}:m={sorted-methods}:{suit-tail}'
+    case instance
+      link mask, name mask-name
+      link target, name target-name
+      link methods, name inst-methods
+      link priority, name inst-priority
+      firm sorted-methods, sort-texts(inst-methods).join(',')
+
+      back 'wear:{mask-name}:{target-name}:p={inst-priority}:m={sorted-methods}'
+    case
+      bind
+      link name, name bind-name
+      link params, name bind-params
+      link result, name bind-result
+      link async, name is-async
+      flex param-parts, like list, like text
+        make list
+
+      walk bind-params
+        take param-item
+        firm p-type, encode-maybe-type(param-item.type)
+        firm p-opt, bool-tag(param-item.optional)
+
+        param-parts.push('{param-item.name}:{p-type}:{p-opt}')
+
+      firm params-joined, param-parts.join(',')
+      firm result-text, encode-maybe-type(bind-result)
+      firm async-tag, bool-tag(is-async)
+
+      back 'bind:{bind-name}({params-joined})->{result-text}:a={async-tag}'
+    case native
+      link alias, name native-alias
+      link module, name native-module
+      link kind, name native-kind-maybe
+      flex kind-text, ''
+
+      sift native-kind-maybe
+        case some
+          link kind-value
+
+          sift kind-value
+            case module
+              save kind-text, 'module'
+            case type
+              save kind-text, 'type'
+        case none
+          ignore-arm()
+
+      back 'native:{native-alias}={native-module}:{kind-text}'
+    miss back ''
+
+# Compute canonical SHA-256 `interface-hash` over exported module
+# surface only (100% invariant to private body edits and comments).
+task compute-interface-hash, mark roam
+  take program, like list, like statement
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  walk program
+    take stmt
+    firm line, encode-public-signature(stmt)
+    fork test, is-unequal(line, '')
+      hold
+        lines.push(line)
+
+  firm sorted-lines, sort-texts(lines)
+  firm joined, sorted-lines.join('\n')
+
+  back digest-sha256-text('interface-v1\n{joined}')
+
+# Compute canonical SHA-256 `body-hash` over the complete module
+# AST including private helpers and all task implementations.
+task compute-body-hash, mark roam
+  take program, like list, like statement
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  walk program
+    take stmt
+    lines.push(encode-statement(stmt))
+
+  firm joined, lines.join('\n')
+  back digest-sha256-text('body-v1\n{joined}')
+
+# Compute canonical SHA-256 hash over exported inline or `tree`
+# macro templates.
+task compute-inline-hash
+  mark private
+  mark roam
+  take inline-templates
+    like hash
+      like text
+      like text
+  like text
+
+  firm keys, sort-texts(inline-templates.keys())
+
+  fork test, is-equal(keys.length, 0)
+    hold back ''
+
+  flex lines, like list, like text
+    make list
+
+  walk keys
+    take template-name
+    firm template-body, inline-templates.get-or(template-name, '')
+
+    lines.push('{template-name}={template-body.length}:{template-body}')
+
+  firm joined, lines.join('\n')
+  back digest-sha256-text('inline-v1\n{joined}')
+
+# Build a complete dual-hash `module-fingerprint` for one module.
+task compute-module-fingerprint, mark roam
+  take module-id, like text
+  take program, like list, like statement
+  take dependencies, like list, like text
+  take inline-templates
+    like hash
+      like text
+      like text
+  like module-fingerprint
+
+  firm base-interface, compute-interface-hash(program)
+  firm base-body, compute-body-hash(program)
+  firm inline-digest, compute-inline-hash(inline-templates)
+  firm clean-deps, unique-sorted-texts(dependencies)
+
+  flex final-interface, base-interface
+  flex final-body, base-body
+
+  fork test, is-unequal(inline-digest, '')
+    hold
+      save final-interface
+        digest-sha256-text('{base-interface}|inline:{inline-digest}')
+      save final-body, digest-sha256-text('{base-body}|inline:{inline-digest}')
+
+  back
+    make module-fingerprint
+      bind module-id, module-id
+      bind interface-hash, final-interface
+      bind body-hash, final-body
+      bind inline-hash, inline-digest
+      bind dependencies, clean-deps
+
+# Build an immutable `cache-snapshot` from a list of module
+# fingerprints.
+task make-cache-snapshot
+  take entries, like list, like module-fingerprint
+  like cache-snapshot
+
+  flex table
+    like hash
+      like text
+      like module-fingerprint
+    make hash
+  flex ordered, like list, like module-fingerprint
+    make list
+
+  walk entries
+    take entry
+
+    table.set(entry.module-id, entry)
+    ordered.push(entry)
+
+  back
+    make cache-snapshot
+      bind modules, table
+      bind module-list, ordered
+
+# Recursive Tarjan DFS step visiting one module node.
+task tarjan-visit
+  mark private
+  mark roam
+  take node, like text
+  take graph
+    like hash
+      like text
+      like list, like text
+  take state, like tarjan-state
+  like void
+
+  firm current-index, state.next-index
+
+  save state.next-index, add(current-index, 1)
+  state.index-of.set(node, current-index)
+  state.lowlink-of.set(node, current-index)
+  state.stack.push(node)
+  state.on-stack.set(node, true)
+
+  flex empty-neighbors, like list, like text
+    make list
+  firm neighbors, unique-sorted-texts(graph.get-or(node, empty-neighbors))
+
+  walk neighbors
+    take neighbor
+
+    fork test
+      hook test, state.index-of.has(neighbor)
+      hold
+        fork test, state.on-stack.get-or(neighbor, false)
+          hold
+            firm node-low, state.lowlink-of.get-or(node, current-index)
+            firm neighbor-idx, state.index-of.get-or(neighbor, current-index)
+
+            fork test, is-below(neighbor-idx, node-low)
+              hold
+                state.lowlink-of.set(node, neighbor-idx)
+      miss
+        tarjan-visit
+          bind node, neighbor
+          bind graph, graph
+          bind state, state
+
+        firm node-low, state.lowlink-of.get-or(node, current-index)
+        firm neighbor-low, state.lowlink-of.get-or(neighbor, current-index)
+
+        fork test, is-below(neighbor-low, node-low)
+          hold
+            state.lowlink-of.set(node, neighbor-low)
+
+  firm final-low, state.lowlink-of.get-or(node, current-index)
+
+  fork test, is-equal(final-low, current-index)
+    hold
+      flex component, like list, like text
+        make list
+      flex popping, true
+
+      walk test
+        hook test, and(popping, is-above(state.stack.length, 0))
+        hook hold
+          firm popped, state.stack.pop()
+
+          state.on-stack.set(popped, false)
+          component.push(popped)
+
+          fork test, is-equal(popped, node)
+            hold
+              save popping, false
+
+      state.raw-groups.push(sort-texts(component))
+
+# Compute deterministic Tarjan strongly connected components over a
+# module dependency graph (`module -> list of dependencies`).
+task compute-module-sccs, mark roam
+  take graph
+    like hash
+      like text
+      like list, like text
+  like list, like module-scc
+
+  flex all-node-names, like list, like text
+    make list
+
+  walk graph.keys()
+    take node
+
+    all-node-names.push(node)
+
+    flex empty-list, like list, like text
+      make list
+
+    walk graph.get-or(node, empty-list)
+      take dep
+
+      all-node-names.push(dep)
+
+  firm sorted-nodes, unique-sorted-texts(all-node-names)
+
+  flex index-table
+    like hash
+      like text
+      like number
+    make hash
+  flex lowlink-table
+    like hash
+      like text
+      like number
+    make hash
+  flex on-stack-table
+    like hash
+      like text
+      like boolean
+    make hash
+  flex stack-list, like list, like text
+    make list
+  flex raw-groups, like list, like list, like text
+    make list
+
+  firm state
+    make tarjan-state
+      bind next-index, 0
+      bind index-of, index-table
+      bind lowlink-of, lowlink-table
+      bind on-stack, on-stack-table
+      bind stack, stack-list
+      bind raw-groups, raw-groups
+
+  walk sorted-nodes
+    take node
+
+    fork test, not(state.index-of.has(node))
+      hold
+        tarjan-visit
+          bind node, node
+          bind graph, graph
+          bind state, state
+
+  flex node-to-scc
+    like hash
+      like text
+      like number
+    make hash
+  flex scc-index, 0
+
+  walk state.raw-groups
+    take group
+
+    walk group
+      take member
+
+      node-to-scc.set(member, scc-index)
+
+    save scc-index, add(scc-index, 1)
+
+  flex sccs, like list, like module-scc
+    make list
+  flex current-scc, 0
+
+  walk state.raw-groups
+    take group
+    flex dep-scc-ids, like list, like number
+      make list
+    flex has-self-loop, false
+
+    walk group
+      take member
+      flex empty-list, like list, like text
+        make list
+
+      walk graph.get-or(member, empty-list)
+        take dep
+        firm dep-scc, node-to-scc.get-or(dep, -1)
+
+        fork test, is-equal(dep, member)
+          hold
+            save has-self-loop, true
+
+        fork test
+          and
+            is-minimum(dep-scc, 0)
+            is-unequal(dep-scc, current-scc)
+          hold
+            dep-scc-ids.push(dep-scc)
+
+    firm is-cyclic, or(is-above(group.length, 1), has-self-loop)
+
+    sccs.push
+      make module-scc
+        bind index, current-scc
+        bind modules, group
+        bind is-cycle, is-cyclic
+        bind dependency-sccs, unique-sorted-numbers(dep-scc-ids)
+
+    save current-scc, add(current-scc, 1)
+
+  back sccs
+
+# Schedule SCCs into parallel checking waves so every SCC in wave
+# `k` has zero dependencies on any other SCC in wave `k` and all
+# dependencies appear in strictly earlier waves `< k`.
+task plan-parallel-check-waves, mark roam
+  take graph
+    like hash
+      like text
+      like list, like text
+  like list, like check-wave
+
+  firm sccs, compute-module-sccs(graph)
+
+  fork test, is-equal(sccs.length, 0)
+    hold back make list
+
+  flex wave-of
+    like hash
+      like number
+      like number
+    make hash
+  flex highest-wave, 0
+
+  walk sccs
+    take component
+    flex computed-wave, 0
+
+    walk component.dependency-sccs
+      take dep-index
+      firm dep-wave, wave-of.get-or(dep-index, 0)
+      firm candidate, add(dep-wave, 1)
+
+      fork test, is-above(candidate, computed-wave)
+        hold
+          save computed-wave, candidate
+
+    wave-of.set(component.index, computed-wave)
+
+    fork test, is-above(computed-wave, highest-wave)
+      hold
+        save highest-wave, computed-wave
+
+  flex waves, like list, like check-wave
+    make list
+  flex current-wave, 0
+
+  walk test
+    hook test, is-maximum(current-wave, highest-wave)
+    hook hold
+      flex wave-sccs, like list, like module-scc
+        make list
+
+      walk sccs
+        take component
+
+        fork test, is-equal(wave-of.get-or(component.index, 0), current-wave)
+          hold
+            wave-sccs.push(component)
+
+      waves.push
+        make check-wave
+          bind wave-index, current-wave
+          bind sccs, wave-sccs
+
+      save current-wave, add(current-wave, 1)
+
+  back waves
+
+# Test whether two sorted text lists hold identical elements.
+task text-lists-equal, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like boolean
+
+  fork test, is-unequal(left.length, right.length)
+    hold back false
+
+  flex position, 0
+
+  walk test
+    hook test, is-below(position, left.length)
+    hook hold
+      fork test, is-unequal(left.get(position), right.get(position))
+        hold back false
+
+      save position, add(position, 1)
+
+  back true
+
+# Build a reverse dependency map (`dependency -> dependent modules`).
+task build-reverse-dependents, mark private
+  take graph
+    like hash
+      like text
+      like list, like text
+  like hash
+    like text
+    like list, like text
+
+  flex reverse
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk graph.keys()
+    take module-name
+    flex empty-list, like list, like text
+      make list
+
+    walk graph.get-or(module-name, empty-list)
+      take dep-name
+      flex empty-dependents, like list, like text
+        make list
+      firm current, reverse.get-or(dep-name, empty-dependents)
+
+      current.push(module-name)
+      reverse.set(dep-name, current)
+
+  back reverse
+
+# Compute the exact minimal invalidation set between `previous`
+# and `next` snapshots:
+#
+# - Changing ONLY a private body invalidates ONLY that 1 module
+#   (`0` downstream callers re-checked).
+# - Changing an exported signature, public rule, or inline/macro
+#   template transitively invalidates all reverse dependents.
+task compute-invalidation-set
+  mark roam
+  take previous-snapshot, like cache-snapshot
+  take next-snapshot, like cache-snapshot
+  like invalidation-plan
+
+  flex next-graph
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk next-snapshot.module-list
+    take entry
+
+    next-graph.set(entry.module-id, entry.dependencies)
+
+  firm reverse-deps, build-reverse-dependents(next-graph)
+
+  flex prev-interface
+    like hash
+      like text
+      like text
+    make hash
+  flex prev-body
+    like hash
+      like text
+      like text
+    make hash
+  flex prev-deps
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk previous-snapshot.module-list
+    take prev-entry
+
+    prev-interface.set(prev-entry.module-id, prev-entry.interface-hash)
+    prev-body.set(prev-entry.module-id, prev-entry.body-hash)
+    prev-deps.set(prev-entry.module-id, prev-entry.dependencies)
+
+  flex dirty-set
+    like hash
+      like text
+      like boolean
+    make hash
+  flex interface-changed-list, like list, like text
+    make list
+  flex body-only-list, like list, like text
+    make list
+  flex propagation-queue, like list, like text
+    make list
+  flex queued-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  # Detect removed modules and mark any remaining module that
+  # depended on them as dirty.
+  walk previous-snapshot.module-list
+    take prev-entry
+
+    fork test, not(next-graph.has(prev-entry.module-id))
+      hold
+        interface-changed-list.push(prev-entry.module-id)
+        propagation-queue.push(prev-entry.module-id)
+        queued-set.set(prev-entry.module-id, true)
+
+  walk next-snapshot.module-list
+    take next-entry
+    firm mod-id, next-entry.module-id
+
+    fork test, prev-interface.has(mod-id)
+      hold
+        firm old-iface, prev-interface.get-or(mod-id, '')
+        firm old-body, prev-body.get-or(mod-id, '')
+        flex empty-deps, like list, like text
+          make list
+        firm old-deps, prev-deps.get-or(mod-id, empty-deps)
+        firm deps-changed, not(text-lists-equal(old-deps, next-entry.dependencies))
+        firm iface-changed, is-unequal(old-iface, next-entry.interface-hash)
+        firm body-changed, is-unequal(old-body, next-entry.body-hash)
+
+        fork test, or(iface-changed, deps-changed)
+          hold
+            dirty-set.set(mod-id, true)
+            interface-changed-list.push(mod-id)
+            propagation-queue.push(mod-id)
+            queued-set.set(mod-id, true)
+          hook test, body-changed
+          hold
+            dirty-set.set(mod-id, true)
+            body-only-list.push(mod-id)
+      miss
+        dirty-set.set(mod-id, true)
+        interface-changed-list.push(mod-id)
+        propagation-queue.push(mod-id)
+        queued-set.set(mod-id, true)
+
+  # Transitively propagate ONLY interface/dependency changes to
+  # reverse dependents.
+  flex head-index, 0
+
+  walk test
+    hook test, is-below(head-index, propagation-queue.length)
+    hook hold
+      firm changed-id, propagation-queue.get(head-index)
+
+      save head-index, add(head-index, 1)
+
+      flex empty-list, like list, like text
+        make list
+      firm callers, reverse-deps.get-or(changed-id, empty-list)
+
+      walk callers
+        take caller-id
+
+        dirty-set.set(caller-id, true)
+
+        fork test, not(queued-set.get-or(caller-id, false))
+          hold
+            queued-set.set(caller-id, true)
+            propagation-queue.push(caller-id)
+
+  flex dirty-list, like list, like text
+    make list
+  flex cached-list, like list, like text
+    make list
+  flex dirty-graph
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk next-snapshot.module-list
+    take entry
+
+    fork test, dirty-set.get-or(entry.module-id, false)
+      hold
+        dirty-list.push(entry.module-id)
+
+        flex dirty-deps, like list, like text
+          make list
+
+        walk entry.dependencies
+          take dep-id
+
+          fork test, dirty-set.get-or(dep-id, false)
+            hold
+              dirty-deps.push(dep-id)
+
+        dirty-graph.set(entry.module-id, dirty-deps)
+      miss
+        cached-list.push(entry.module-id)
+
+  firm sorted-dirty, sort-texts(dirty-list)
+  firm sorted-cached, sort-texts(cached-list)
+  firm sorted-iface-changed, unique-sorted-texts(interface-changed-list)
+  firm sorted-body-only, unique-sorted-texts(body-only-list)
+  firm waves, plan-parallel-check-waves(dirty-graph)
+
+  back
+    make invalidation-plan
+      bind dirty-check, sorted-dirty
+      bind dirty-emit, sorted-dirty
+      bind cached-modules, sorted-cached
+      bind interface-changed, sorted-iface-changed
+      bind body-only-changed, sorted-body-only
+      bind waves, waves

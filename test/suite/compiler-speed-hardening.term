@@ -1,0 +1,1012 @@
+# Compiler Speed Hardening Regression Suite:
+#
+# 1. QTT Borrow, Move, and Escape Analysis (`compile/ownership`)
+#    - 5 exact ownership modes (`erased`, `borrow-shared`,
+#      `borrow-mutable`, `owned-move`, `shared-cell`)
+#    - Eliminated `.clone()` and `Rc<RefCell<...>>` counts
+#    - Use-after-move, mutable aliasing, and erased-runtime-use checks
+# 2. Interface-Hash Incremental Cache & Parallel SCC Scheduler
+#    (`compile/interface-cache`)
+#    - 5-module diamond graph (`A <- B, C <- D <- E`)
+#    - Private body edit invalidates 1 module (0 downstream callers)
+#    - Exported return type & inline/macro edits invalidate dependents
+#    - Tarjan cyclic SCC grouping (`X <-> Y`) and parallel check waves
+# 3. Deterministic `u32` Symbol & String Interner (`compile/intern`)
+#    - 1,000 repeated compiler identifiers -> exact unique count, O(1)
+#      equality, deterministic IDs, snapshot fixpoint, out-of-bounds
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/compile/minting
+  find mill, name mint-mill
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+  find function-param
+  find number-type
+  find string-type
+
+load @term/compiler/compile/ownership
+  find ownership-mode
+  find ownership-quantity
+  find ownership-violation-kind
+  find binding-ownership
+  find ownership-report
+  find program-ownership-report
+  find analyze-program-ownership
+  find find-binding-ownership
+  find find-task-ownership
+  find non-shared-cell-percent
+  find ownership-mode-rust-type
+
+load @term/compiler/compile/interface-cache
+  find module-fingerprint
+  find module-scc
+  find check-wave
+  find cache-snapshot
+  find invalidation-plan
+  find compute-interface-hash
+  find compute-body-hash
+  find compute-module-fingerprint
+  find make-cache-snapshot
+  find compute-module-sccs
+  find plan-parallel-check-waves
+  find compute-invalidation-set
+
+load @term/compiler/compile/intern
+  find symbol-id
+  find interner-stats
+  find string-interner
+  find make-string-interner
+  find intern-text
+  find resolve-symbol
+  find lookup-symbol
+  find symbols-equal
+  find read-interner-stats
+  find serialize-interner-snapshot
+  find restore-interner-snapshot
+  find snapshot-digest
+
+# ---- Shared Test Helpers ----
+
+task mill-fixture, mark private
+  take file-path, like text
+  take source-text, like text
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, file-path, no-role, true)
+
+  back built.program
+
+task dummy-span, mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task require-task-report, mark private
+  take report, like program-ownership-report
+  take task-name, like text
+  like ownership-report
+
+  sift find-task-ownership(report, task-name)
+    case some
+      link found
+      back found
+
+    case none
+      flex empty-bindings, like list, like binding-ownership
+        make list
+      flex empty-violations, like list
+        make list
+
+      back
+        make ownership-report
+          bind task-name, ''
+          bind bindings, empty-bindings
+          bind erased-count, 0
+          bind borrow-shared-count, 0
+          bind borrow-mutable-count, 0
+          bind owned-move-count, 0
+          bind shared-cell-count, 0
+          bind eliminated-clone-count, 0
+          bind eliminated-cell-count, 0
+          bind violations, empty-violations
+
+task require-binding-mode, mark private
+  take report, like ownership-report
+  take binding-name, like text
+  like ownership-mode
+
+  sift find-binding-ownership(report, binding-name)
+    case some
+      link found
+      back found.mode
+    case none
+      back make ownership-mode.shared-cell
+
+task list-contains-text, mark private
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, wanted)
+      hold back true
+
+  back false
+
+# ---- 1. QTT Ownership, Borrow, Move, and Escape Analysis ----
+
+firm shared-borrow-source
+  role code
+    task read-three-times
+      take label, like text
+      like text
+
+      firm first, label
+      firm second, label
+      firm third, label
+
+      back '{first}-{second}-{third}'
+
+test 'ownership: immutable firm param read 3 times lowers to borrow-shared'
+  firm program, mill-fixture('shared-borrow.term', shared-borrow-source)
+  firm report, analyze-program-ownership(program)
+  firm task-report, require-task-report(report, 'read-three-times')
+
+  want hold, is-equal(task-report.violations.length, 0)
+  want hold, is-equal(task-report.shared-cell-count, 0)
+  want hold
+    is-equal require-binding-mode(task-report, 'label')
+      make ownership-mode.borrow-shared
+
+  sift find-binding-ownership(task-report, 'label')
+    case some
+      link info
+      want hold, is-equal(info.read-count, 3)
+      want hold, is-equal(info.quantity, make ownership-quantity.many)
+      want hold, is-minimum(info.eliminated-clones, 3)
+      want hold, is-equal(ownership-mode-rust-type(info.mode, 'String'), '&String')
+
+    case none
+      want hold, false
+
+firm mutable-loop-source
+  role code
+    task sum-up-to
+      take limit, like number
+      like number
+
+      flex counter, 0
+      flex total, 0
+
+      walk test
+        hook test, is-below(counter, limit)
+        hook hold
+          save total, add(total, counter)
+          save counter, add(counter, 1)
+
+      back total
+
+test 'ownership: local flex loop counter lowers to borrow-mutable (0 cells)'
+  firm program, mill-fixture('mutable-loop.term', mutable-loop-source)
+  firm report, analyze-program-ownership(program)
+  firm task-report, require-task-report(report, 'sum-up-to')
+
+  want hold, is-equal(task-report.violations.length, 0)
+  want hold, is-equal(task-report.shared-cell-count, 0)
+  want hold
+    is-equal require-binding-mode(task-report, 'counter')
+      make ownership-mode.borrow-mutable
+  want hold
+    is-equal require-binding-mode(task-report, 'total')
+      make ownership-mode.borrow-mutable
+  want hold, is-minimum(task-report.eliminated-cell-count, 2)
+
+  firm mutable-mode, make ownership-mode.borrow-mutable
+
+  want hold, is-equal(ownership-mode-rust-type(mutable-mode, 'i64'), '&mut i64')
+
+firm single-use-move-source
+  role code
+    task build-and-return
+      take seed, like number
+      like number
+
+      firm computed, add(seed, 42)
+
+      back computed
+
+test 'ownership: single-use value returned directly lowers to owned-move'
+  firm program, mill-fixture('single-move.term', single-use-move-source)
+  firm report, analyze-program-ownership(program)
+  firm task-report, require-task-report(report, 'build-and-return')
+
+  want hold, is-equal(task-report.violations.length, 0)
+  want hold, is-equal(task-report.shared-cell-count, 0)
+  want hold
+    is-equal require-binding-mode(task-report, 'computed')
+      make ownership-mode.owned-move
+
+  sift find-binding-ownership(task-report, 'computed')
+    case some
+      link info
+      want hold, is-equal(info.quantity, make ownership-quantity.one)
+      want hold, info.escapes-return
+      want hold, is-equal(info.eliminated-clones, 1)
+      want hold, is-equal(ownership-mode-rust-type(info.mode, 'Node'), 'Node')
+
+    case none
+      want hold, false
+
+firm closure-capture-source
+  role code
+    task make-stepper
+      take step, like number
+      like task
+        like number
+
+      flex running, 0
+
+      back
+        task
+          save running, add(running, step)
+          back running
+
+test 'ownership: flex mutated inside nested closure lowers to shared-cell'
+  firm program, mill-fixture('closure-capture.term', closure-capture-source)
+  firm report, analyze-program-ownership(program)
+  firm task-report, require-task-report(report, 'make-stepper')
+
+  want hold, is-equal(task-report.violations.length, 0)
+  want hold, is-equal(task-report.shared-cell-count, 1)
+  want hold
+    is-equal require-binding-mode(task-report, 'running')
+      make ownership-mode.shared-cell
+  want hold
+    is-equal require-binding-mode(task-report, 'step')
+      make ownership-mode.borrow-shared
+
+  sift find-binding-ownership(task-report, 'running')
+    case some
+      link info
+      want hold, info.escapes-closure
+      want hold, info.mutated-in-closure
+      want hold
+        is-equal(ownership-mode-rust-type(info.mode, 'i64'), 'Rc\<RefCell\<i64\>\>')
+
+    case none
+      want hold, false
+
+test 'ownership: mark ghost param is erased and flags runtime reads'
+  firm span-val, dummy-span()
+  firm ghost-param
+    make function-param
+      bind name, 'witness'
+      bind type, make some, bind value, number-type()
+      bind width, 'ghost'
+  firm value-param
+    make function-param
+      bind name, 'amount'
+      bind type, make some, bind value, number-type()
+  flex params, like list, like function-param
+    make list
+
+  params.push(ghost-param)
+  params.push(value-param)
+
+  firm witness-ref
+    make expression.variable
+      bind name, 'witness'
+      bind span, span-val
+  firm amount-ref
+    make expression.variable
+      bind name, 'amount'
+      bind span, span-val
+  firm hold-stmt
+    make statement.hold
+      bind expr, witness-ref
+      bind span, span-val
+  firm ret-amount
+    make statement.return
+      bind value, make some, bind value, amount-ref
+      bind span, span-val
+  flex clean-body, like list, like statement
+    make list
+
+  clean-body.push(hold-stmt)
+  clean-body.push(ret-amount)
+
+  firm clean-fn
+    make statement.function
+      bind name, 'ghost-clean'
+      bind params, params
+      bind body, clean-body
+      bind generics, make list
+      bind span, span-val
+  flex clean-program, like list, like statement
+    make list
+
+  clean-program.push(clean-fn)
+
+  firm clean-report, analyze-program-ownership(clean-program)
+  firm clean-task, require-task-report(clean-report, 'ghost-clean')
+
+  want hold, is-equal(clean-task.violations.length, 0)
+  want hold, is-equal(clean-task.erased-count, 1)
+  want hold
+    is-equal(require-binding-mode(clean-task, 'witness'), make ownership-mode.erased)
+
+  firm erased-mode, make ownership-mode.erased
+
+  want hold, is-equal(ownership-mode-rust-type(erased-mode, 'Proof'), '')
+
+  # Negative check: reading the ghost parameter in a runtime
+  # return statement must report `erased-runtime-use`.
+  firm bad-ret
+    make statement.return
+      bind value, make some, bind value, witness-ref
+      bind span, span-val
+  flex bad-body, like list, like statement
+    make list
+
+  bad-body.push(bad-ret)
+
+  firm bad-fn
+    make statement.function
+      bind name, 'ghost-leak'
+      bind params, params
+      bind body, bad-body
+      bind generics, make list
+      bind span, span-val
+  flex bad-program, like list, like statement
+    make list
+
+  bad-program.push(bad-fn)
+
+  firm bad-report, analyze-program-ownership(bad-program)
+  firm bad-task, require-task-report(bad-report, 'ghost-leak')
+
+  want hold, is-above(bad-task.violations.length, 0)
+  want hold
+    is-equal bad-task.violations.get(0).kind
+      make ownership-violation-kind.erased-runtime-use
+
+firm sole-and-alias-source
+  role code
+    form permit, mark sole
+      link id, like number
+
+    task spend
+      take token, like permit
+      like number
+
+      back token.id
+
+    task double-spend-bad
+      take token, like permit
+      like number
+
+      firm first, spend(token)
+      firm second, spend(token)
+
+      back add(first, second)
+
+    task branch-spend-ok
+      take flag, like boolean
+      take token, like permit
+      like number
+
+      fork test, flag
+        hold back spend(token)
+        miss back spend(token)
+
+    task swap-pair
+      take left, like number
+      take right, like number
+      like number
+
+      back add(left, right)
+
+    task alias-conflict-bad
+      like number
+
+      flex buffer, 10
+
+      save buffer, add(buffer, 1)
+      back swap-pair(buffer, buffer)
+
+test 'ownership: detects sole use-after-move and mutable call-arg aliasing'
+  firm program, mill-fixture('sole-and-alias.term', sole-and-alias-source)
+  firm report, analyze-program-ownership(program)
+  firm bad-spend, require-task-report(report, 'double-spend-bad')
+
+  want hold, is-above(bad-spend.violations.length, 0)
+  want hold
+    is-equal bad-spend.violations.get(0).kind
+      make ownership-violation-kind.use-after-move
+
+  firm ok-branch, require-task-report(report, 'branch-spend-ok')
+
+  want hold, is-equal(ok-branch.violations.length, 0)
+
+  firm bad-alias, require-task-report(report, 'alias-conflict-bad')
+
+  want hold, is-above(bad-alias.violations.length, 0)
+  want hold
+    is-equal bad-alias.violations.get(0).kind
+      make ownership-violation-kind.mutable-alias-conflict
+
+firm compiler-workload-source
+  role code
+    task resolve-symbols
+      take module-name, like text
+      take source-count, like number
+      take strict, like boolean
+      like number
+
+      firm prefix, '{module-name}:'
+      firm header, '{prefix}{source-count}'
+      flex index, 0
+      flex resolved, 0
+      flex warnings, 0
+
+      walk test
+        hook test, is-below(index, source-count)
+        hook hold
+          save resolved, add(resolved, 1)
+
+          fork test, strict
+            hold
+              save warnings, add(warnings, 1)
+
+          save index, add(index, 1)
+
+      firm total, add(resolved, warnings)
+
+      back total
+
+    task format-units
+      take unit-name, like text
+      take count, like number
+      like text
+
+      firm tag, '{unit-name}#{count}'
+      firm heading, 'unit:{tag}'
+
+      back heading
+
+    task counter-closure
+      take start, like number
+      like task
+        like number
+
+      flex current, start
+
+      back
+        task
+          save current, add(current, 1)
+          back current
+
+test 'ownership: >75% of typical compiler-style bindings avoid shared-cell'
+  firm program, mill-fixture('compiler-workload.term', compiler-workload-source)
+  firm report, analyze-program-ownership(program)
+  firm avoided-percent, non-shared-cell-percent(report)
+
+  want hold, is-equal(report.violations.length, 0)
+  want hold, is-minimum(report.total-bindings, 12)
+  want hold, is-equal(report.shared-cell-count, 1)
+  want hold, is-above(avoided-percent, 75)
+  want hold, is-minimum(report.eliminated-cell-count, 3)
+  want hold, is-above(report.eliminated-clone-count, 8)
+
+# ---- 2. Interface-Hash Incremental Cache & Parallel SCC Scheduler ----
+
+firm module-a-source
+  role code
+    task base-factor
+      take input, like number
+      like number
+
+      back multiply(input, 2)
+
+firm module-b-v1-source
+  role code
+    task private-scale, mark private
+      take value, like number
+      like number
+
+      back add(value, 1)
+
+    task transform
+      take value, like number
+      like number
+
+      back private-scale(value)
+
+firm module-b-body-edit-source
+  role code
+    # Renamed private helper and completely changed implementation;
+    # exported signature of `transform` is 100% unchanged!
+    task private-shift, mark private
+      take value, like number
+      like number
+
+      firm doubled, multiply(value, 2)
+
+      back add(doubled, 7)
+
+    task transform
+      take value, like number
+      like number
+
+      back private-shift(value)
+
+firm module-b-sig-edit-source
+  role code
+    task private-scale, mark private
+      take value, like number
+      like number
+
+      back add(value, 1)
+
+    # Exported return type changed from `number` to `float`!
+    task transform
+      take value, like number
+      like float
+
+      back multiply(private-scale(value), 1.0)
+
+firm module-c-source
+  role code
+    task sibling-metric
+      take value, like number
+      like number
+
+      back add(value, 10)
+
+firm module-d-source
+  role code
+    task combine-diamond
+      take left, like number
+      take right, like number
+      like number
+
+      back add(left, right)
+
+firm module-e-source
+  role code
+    task entry-point
+      take seed, like number
+      like number
+
+      back add(seed, 100)
+
+task empty-templates, mark private
+  like hash
+    like text
+    like text
+
+  back make hash
+
+task build-diamond-snapshot, mark private
+  take module-b-program, like list, like statement
+  take module-b-templates
+    like hash
+      like text
+      like text
+  like cache-snapshot
+
+  firm prog-a, mill-fixture('a.term', module-a-source)
+  firm prog-c, mill-fixture('c.term', module-c-source)
+  firm prog-d, mill-fixture('d.term', module-d-source)
+  firm prog-e, mill-fixture('e.term', module-e-source)
+
+  flex deps-a, like list, like text
+    make list
+  flex deps-b, like list, like text
+    make list
+
+  deps-b.push('A')
+
+  flex deps-c, like list, like text
+    make list
+
+  deps-c.push('A')
+
+  flex deps-d, like list, like text
+    make list
+
+  deps-d.push('B')
+  deps-d.push('C')
+
+  flex deps-e, like list, like text
+    make list
+
+  deps-e.push('D')
+
+  flex entries, like list, like module-fingerprint
+    make list
+
+  entries.push(compute-module-fingerprint('A', prog-a, deps-a, empty-templates()))
+  entries.push
+    compute-module-fingerprint('B', module-b-program, deps-b, module-b-templates)
+  entries.push(compute-module-fingerprint('C', prog-c, deps-c, empty-templates()))
+  entries.push(compute-module-fingerprint('D', prog-d, deps-d, empty-templates()))
+  entries.push(compute-module-fingerprint('E', prog-e, deps-e, empty-templates()))
+
+  back make-cache-snapshot(entries)
+
+test 'interface-cache: private body edit in diamond B invalidates only B'
+  firm prog-b-v1, mill-fixture('b.term', module-b-v1-source)
+  firm prog-b-v2, mill-fixture('b.term', module-b-body-edit-source)
+  firm iface-v1, compute-interface-hash(prog-b-v1)
+  firm iface-v2, compute-interface-hash(prog-b-v2)
+  firm body-v1, compute-body-hash(prog-b-v1)
+  firm body-v2, compute-body-hash(prog-b-v2)
+
+  # Full 64-char SHA-256 digests: interface invariant, body
+  # changed.
+  want hold, is-equal(iface-v1.length, 64)
+  want hold, is-equal(body-v1.length, 64)
+  want hold, is-equal(iface-v1, iface-v2)
+  want hold, is-unequal(body-v1, body-v2)
+
+  firm snap-before, build-diamond-snapshot(prog-b-v1, empty-templates())
+  firm snap-after, build-diamond-snapshot(prog-b-v2, empty-templates())
+  firm plan, compute-invalidation-set(snap-before, snap-after)
+
+  want hold, is-equal(plan.dirty-check.length, 1)
+  want hold, is-equal(plan.dirty-check.get(0), 'B')
+  want hold, is-equal(plan.dirty-emit.length, 1)
+  want hold, is-equal(plan.dirty-emit.get(0), 'B')
+  want hold, is-equal(plan.interface-changed.length, 0)
+  want hold, is-equal(plan.body-only-changed.length, 1)
+  want hold, is-equal(plan.body-only-changed.get(0), 'B')
+  want hold, is-equal(plan.cached-modules.length, 4)
+  want hold, list-contains-text(plan.cached-modules, 'A')
+  want hold, list-contains-text(plan.cached-modules, 'C')
+  want hold, list-contains-text(plan.cached-modules, 'D')
+  want hold, list-contains-text(plan.cached-modules, 'E')
+
+test 'interface-cache: exported return edit in B invalidates B, D, E only'
+  firm prog-b-v1, mill-fixture('b.term', module-b-v1-source)
+  firm prog-b-sig, mill-fixture('b.term', module-b-sig-edit-source)
+
+  want hold
+    is-unequal(compute-interface-hash(prog-b-v1), compute-interface-hash(prog-b-sig))
+
+  firm snap-before, build-diamond-snapshot(prog-b-v1, empty-templates())
+  firm snap-after, build-diamond-snapshot(prog-b-sig, empty-templates())
+  firm plan, compute-invalidation-set(snap-before, snap-after)
+
+  want hold, is-equal(plan.dirty-check.length, 3)
+  want hold, list-contains-text(plan.dirty-check, 'B')
+  want hold, list-contains-text(plan.dirty-check, 'D')
+  want hold, list-contains-text(plan.dirty-check, 'E')
+  want hold, is-equal(plan.cached-modules.length, 2)
+  want hold, list-contains-text(plan.cached-modules, 'A')
+  want hold, list-contains-text(plan.cached-modules, 'C')
+  want hold, is-equal(plan.waves.length, 3)
+
+test 'interface-cache: inline or tree template edit invalidates dependents'
+  firm prog-b-v1, mill-fixture('b.term', module-b-v1-source)
+  flex templates-v1
+    like hash
+      like text
+      like text
+    make hash
+
+  templates-v1.set('tree:fast-add', 'add(\{a\}, \{b\})')
+
+  flex templates-v2
+    like hash
+      like text
+      like text
+    make hash
+
+  templates-v2.set('tree:fast-add', 'add(add(\{a\}, \{b\}), 1)')
+
+  firm snap-before, build-diamond-snapshot(prog-b-v1, templates-v1)
+  firm snap-after, build-diamond-snapshot(prog-b-v1, templates-v2)
+  firm plan, compute-invalidation-set(snap-before, snap-after)
+
+  want hold, is-equal(plan.dirty-check.length, 3)
+  want hold, list-contains-text(plan.dirty-check, 'B')
+  want hold, list-contains-text(plan.dirty-check, 'D')
+  want hold, list-contains-text(plan.dirty-check, 'E')
+  want hold, list-contains-text(plan.cached-modules, 'C')
+
+test 'interface-cache: Tarjan SCC groups cyclic X <-> Y into check waves'
+  flex diamond-graph
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  diamond-graph.set('A', make list)
+
+  flex deps-b, like list, like text
+    make list
+
+  deps-b.push('A')
+  diamond-graph.set('B', deps-b)
+
+  flex deps-c, like list, like text
+    make list
+
+  deps-c.push('A')
+  diamond-graph.set('C', deps-c)
+
+  flex deps-d, like list, like text
+    make list
+
+  deps-d.push('B')
+  deps-d.push('C')
+  diamond-graph.set('D', deps-d)
+
+  flex deps-e, like list, like text
+    make list
+
+  deps-e.push('D')
+  diamond-graph.set('E', deps-e)
+
+  firm diamond-waves, plan-parallel-check-waves(diamond-graph)
+
+  # Wave 0: [A], Wave 1: [B, C] (parallel!), Wave 2: [D], Wave
+  # 3: [E]
+  want hold, is-equal(diamond-waves.length, 4)
+  want hold, is-equal(diamond-waves.get(0).sccs.length, 1)
+  want hold, is-equal(diamond-waves.get(1).sccs.length, 2)
+  want hold, is-equal(diamond-waves.get(2).sccs.length, 1)
+  want hold, is-equal(diamond-waves.get(3).sccs.length, 1)
+
+  # Cyclic graph: W (leaf) <- Y <-> X <- Z
+  flex cyclic-graph
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  cyclic-graph.set('W', make list)
+
+  flex deps-x, like list, like text
+    make list
+
+  deps-x.push('Y')
+  cyclic-graph.set('X', deps-x)
+
+  flex deps-y, like list, like text
+    make list
+
+  deps-y.push('X')
+  deps-y.push('W')
+  cyclic-graph.set('Y', deps-y)
+
+  flex deps-z, like list, like text
+    make list
+
+  deps-z.push('X')
+  cyclic-graph.set('Z', deps-z)
+
+  firm sccs, compute-module-sccs(cyclic-graph)
+
+  want hold, is-equal(sccs.length, 3)
+
+  flex found-cycle, false
+
+  walk sccs
+    take group
+
+    fork test, group.is-cycle
+      hold
+        save found-cycle, true
+
+        want hold, is-equal(group.modules.length, 2)
+        want hold, is-equal(group.modules.get(0), 'X')
+        want hold, is-equal(group.modules.get(1), 'Y')
+
+  want hold, found-cycle
+
+  firm cyclic-waves, plan-parallel-check-waves(cyclic-graph)
+
+  want hold, is-equal(cyclic-waves.length, 3)
+  want hold
+    is-equal
+      cyclic-waves.get(0).sccs.get(0).modules.get(0)
+      'W'
+  want hold, is-equal(cyclic-waves.get(1).sccs.get(0).modules.length, 2)
+  want hold
+    is-equal
+      cyclic-waves.get(2).sccs.get(0).modules.get(0)
+      'Z'
+
+# ---- 3. Deterministic `u32` Symbol & String Interner ----
+
+test 'intern: 1,000 repeated identifiers dedup with O(1) ID equality'
+  firm interner, make-string-interner()
+  firm unique-total, 50
+  firm repeats, 20
+  flex first-round-ids, like list, like symbol-id
+    make list
+  flex round, 0
+
+  walk test
+    hook test, is-below(round, repeats)
+    hook hold
+      flex item, 0
+
+      walk test
+        hook test, is-below(item, unique-total)
+        hook hold
+          firm identifier, 'compiler-symbol-{item}'
+          firm handle, intern-text(interner, identifier)
+
+          fork test, is-equal(round, 0)
+            hold
+              first-round-ids.push(handle)
+
+              want hold, is-equal(handle.index, item)
+            miss
+              want hold, symbols-equal(handle, first-round-ids.get(item))
+
+          save item, add(item, 1)
+
+      save round, add(round, 1)
+
+  firm stats, read-interner-stats(interner)
+
+  want hold, is-equal(stats.unique-count, 50)
+  want hold, is-equal(stats.total-calls, 1000)
+  want hold, is-equal(stats.hit-count, 950)
+  want hold, is-above(stats.deduplication-ratio, 0.94)
+  want hold, is-below(stats.deduplication-ratio, 0.96)
+  want hold, is-above(stats.saved-bytes, 15000)
+  want hold, not(symbols-equal(first-round-ids.get(0), first-round-ids.get(1)))
+
+  # Verify O(1) reverse resolution for every ID and
+  # out-of-bounds `none`.
+  flex check-index, 0
+
+  walk test
+    hook test, is-below(check-index, unique-total)
+    hook hold
+      sift resolve-symbol(interner, first-round-ids.get(check-index))
+        case some
+          link resolved
+          want hold, is-equal(resolved, 'compiler-symbol-{check-index}')
+        case none
+          want hold, false
+
+      save check-index, add(check-index, 1)
+
+  sift
+    resolve-symbol interner, make symbol-id, bind index, -1
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+  sift
+    resolve-symbol interner, make symbol-id, bind index, 50
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+  sift
+    resolve-symbol interner, make symbol-id, bind index, 999999
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+  sift lookup-symbol(interner, 'never-interned-identifier')
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+test 'intern: deterministic snapshot fixpoint and malformed input checks'
+  firm stage-two, make-string-interner()
+  firm stage-three, make-string-interner()
+  flex corpus, like list, like text
+    make list
+
+  corpus.push('module::alpha')
+  corpus.push('line-one\nline-two')
+  corpus.push('quote\'and\\slash')
+  corpus.push('')
+  corpus.push('unicode-λ-π-Ω')
+
+  walk corpus
+    take entry
+    firm id-two, intern-text(stage-two, entry)
+    firm id-three, intern-text(stage-three, entry)
+
+    want hold, symbols-equal(id-two, id-three)
+
+  firm snap-two, serialize-interner-snapshot(stage-two)
+  firm snap-three, serialize-interner-snapshot(stage-three)
+
+  want hold, is-equal(snap-two, snap-three)
+  want hold, is-equal(snapshot-digest(stage-two), snapshot-digest(stage-three))
+
+  sift restore-interner-snapshot(snap-two)
+    case none
+      want hold, false
+
+    case some
+      link restored
+      want hold, is-equal(serialize-interner-snapshot(restored), snap-two)
+
+      flex idx, 0
+
+      walk corpus
+        take entry
+
+        sift
+          resolve-symbol restored, make symbol-id, bind index, idx
+          case some
+            link value
+            want hold, is-equal(value, entry)
+          case none
+            want hold, false
+
+        save idx, add(idx, 1)
+
+  # Negative tests: malformed, wrong version, and duplicate
+  # snapshots return `none`.
+  sift restore-interner-snapshot('not-valid-json\{')
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+  sift restore-interner-snapshot('\{"version":"wrong","entries":["a"]\}')
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+  sift
+    restore-interner-snapshot('\{"version":"u32-interner-v1","entries":["dup","dup"]\}')
+    case some
+      want hold, false
+    case none
+      want hold, true
