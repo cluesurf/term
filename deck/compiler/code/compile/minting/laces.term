@@ -1,0 +1,1116 @@
+# The mint bridge for `lace` declarative text and binary
+# generator declarations.
+#
+# Lowers a top-level `lace <name> [, mark bytes]` CST into a
+# typed `statement.function` carrying `lace-spec: some(lace-declaration)`
+# so the resolver, type checker, and all four backend emitters
+# (TypeScript, Rust, Swift, Kotlin) compile `lace` declarations
+# and `lace <callee>(...)` calls end to end.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load ../../parser/diagnostic
+  find span
+
+load ../node
+  find expression
+  find statement
+  find type
+  find string-type
+  find bytes-type
+  find function-param
+  find generic-param
+  find template-part
+
+load ../lace/form
+  find lace-mode
+  find lace-value-type
+  find lace-parameter
+  find lace-integer-kind
+  find lace-span-kind
+  find lace-expression
+  find lace-template-part
+  find lace-match-arm
+  find lace-step
+  find lace-declaration
+  find make-lace-list-type
+
+load ../lace/lower
+  find make-template-step
+
+load ../mill/running
+  find minted
+
+load ./reads
+  find mint-state
+  find at
+  find first-at
+  find forms-at
+  find text-of
+  find word-at
+  find span-of
+
+load ./values
+  find expression-of
+  find type-of
+  find minted-form
+
+load ./flow
+  find params-of
+  find generic-from-head
+  find has-site-mark
+
+task lace-text-else, mark private
+  take word, like maybe, like text
+  take fallback, like text
+  like text
+
+  sift word
+    case some
+      link known
+      back known
+    case none
+      back fallback
+
+task surface-type-to-lace, mark private
+  take surface, like maybe, like type
+  like lace-value-type
+
+  sift surface
+    case none
+      back make lace-value-type.text-type
+    case some
+      link resolved
+
+      sift resolved
+        case string
+          back make lace-value-type.text-type
+        case bytes
+          back make lace-value-type.bytes-type
+        case number
+          back make lace-value-type.number-type
+        case float
+          back make lace-value-type.number-type
+        case boolean
+          back make lace-value-type.boolean-type
+        case unit
+          back make lace-value-type.void-type
+        case array
+          link element
+          back make-lace-list-type(surface-type-to-lace(make some, element))
+        case named
+          link name
+
+          sift name
+            case 'text'
+              back make lace-value-type.text-type
+            case 'bytes'
+              back make lace-value-type.bytes-type
+            case 'number'
+              back make lace-value-type.number-type
+            case 'integer'
+              back make lace-value-type.number-type
+            case 'natural-number'
+              back make lace-value-type.number-type
+            case 'size'
+              back make lace-value-type.number-type
+            case 'size-8'
+              back make lace-value-type.number-type
+            case 'size-16'
+              back make lace-value-type.number-type
+            case 'size-32'
+              back make lace-value-type.number-type
+            case 'size-64'
+              back make lace-value-type.number-type
+            case 'boolean'
+              back make lace-value-type.boolean-type
+            case 'void'
+              back make lace-value-type.void-type
+            miss
+              back make lace-value-type.custom-type, bind name, name
+        miss
+          back make lace-value-type.text-type
+
+task lookup-lace-type, mark private
+  take types
+    like hash
+      like text
+      like lace-value-type
+  take name, like text
+  take fallback, like lace-value-type
+  like lace-value-type
+
+  fork test, types.has(name)
+    hold back types.get(name)
+
+  back fallback
+
+task flatten-member-path, mark private
+  take expr, like expression
+  take segments, like list, like text
+  like text
+
+  sift expr
+    case member
+      link target
+      link name
+      firm owner, flatten-member-path(target, segments)
+      push(segments, name)
+      back owner
+    case variable
+      link name
+      back name
+    miss
+      back ''
+
+task surface-expr-to-lace, mark roam
+  take expr, like expression
+  take types
+    like hash
+      like text
+      like lace-value-type
+  like lace-expression
+
+  sift expr
+    case string
+      link value
+      back make lace-expression.text-literal, bind content, value
+    case integer
+      link value
+      back make lace-expression.number-literal, bind value, value
+    case float
+      link value
+      back make lace-expression.number-literal, bind value, 0
+    case boolean
+      link value
+      back make lace-expression.boolean-literal, bind value, value
+    case variable
+      link name
+      firm resolved-type
+        lookup-lace-type(types, name, make lace-value-type.text-type)
+
+      back
+        make lace-expression.variable-read
+          bind name, name
+          bind value-type, resolved-type
+    case member
+      link target
+      link name
+
+      sift target
+        case variable
+          link name, name owner-name
+
+          fork test, and(is-equal(owner-name, 'sink'), is-equal(name, 'offset'))
+            hold back make lace-expression.sink-offset
+        miss
+          firm ignored, 0
+
+      flex path, make list
+      firm root-owner, flatten-member-path(expr, path)
+
+      back
+        make lace-expression.field-read
+          bind owner, root-owner
+          bind path, path
+          bind value-type, make lace-value-type.text-type
+    case call
+      link callee
+      link args
+      flex callee-name, ''
+
+      sift callee
+        case variable
+          link name
+          save callee-name, name
+        miss
+          save callee-name, 'call'
+
+      flex lace-args, make list
+
+      walk args
+        take arg-expr
+        push(lace-args, surface-expr-to-lace(arg-expr, types))
+
+      back
+        make lace-expression.call-expression
+          bind callee, callee-name
+          bind arguments, lace-args
+          bind value-type, make lace-value-type.text-type
+    case binary
+      link op
+      link left
+      link right
+      flex operands, make list
+      push(operands, surface-expr-to-lace(left, types))
+      push(operands, surface-expr-to-lace(right, types))
+
+      back
+        make lace-expression.binary-expression
+          bind operator, '{op}'
+          bind operands, operands
+          bind value-type, make lace-value-type.boolean-type
+    case array
+      flex empty-args, make list
+
+      back
+        make lace-expression.call-expression
+          bind callee, 'make-list'
+          bind arguments, empty-args
+          bind value-type, make-lace-list-type(make lace-value-type.number-type)
+    case template
+      link parts
+      flex combined, make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            link value
+            push(combined, value)
+          case value
+            link value, name inner-expr
+
+            sift inner-expr
+              case variable
+                link name
+                push(combined, '{{{name}}}')
+              miss
+                push(combined, '')
+
+      back make lace-expression.text-literal, bind content, combined.join('')
+    miss
+      back make lace-expression.text-literal, bind content, ''
+
+task is-sink-offset-expr, mark private
+  take expr, like lace-expression
+  like boolean
+
+  sift expr
+    case sink-offset
+      back true
+    miss
+      back false
+
+task lace-int-kind-of, mark private
+  take word, like text
+  like lace-integer-kind
+
+  sift word
+    case 'u8'
+      back make lace-integer-kind.unsigned-8
+    case 'u16-le'
+      back make lace-integer-kind.unsigned-16-little
+    case 'u16-be'
+      back make lace-integer-kind.unsigned-16-big
+    case 'u32-le'
+      back make lace-integer-kind.unsigned-32-little
+    case 'u32-be'
+      back make lace-integer-kind.unsigned-32-big
+    case 'u64-le'
+      back make lace-integer-kind.unsigned-64-little
+    case 'u64-be'
+      back make lace-integer-kind.unsigned-64-big
+    case 'varint'
+      back make lace-integer-kind.variable-integer
+    miss
+      back make lace-integer-kind.unsigned-32-little
+
+task lace-span-kind-of, mark private
+  take word, like text
+  like lace-span-kind
+
+  sift word
+    case 'u32-be'
+      back make lace-span-kind.unsigned-32-big
+    case 'varint'
+      back make lace-span-kind.variable-integer
+    miss
+      back make lace-span-kind.unsigned-32-little
+
+task lace-text-step-of, mark private
+  take raw, like text
+  like lace-step
+
+  fork test, contains(raw, '{')
+    hold back make-template-step(raw)
+
+  back make lace-step.emit-literal, bind content, raw
+
+task emit-lace-text-node, mark private
+  take state, like mint-state
+  take item, like minted
+  take types
+    like hash
+      like text
+      like lace-value-type
+  take steps, like list, like lace-step
+  like void
+
+  sift expression-of(state, make some, item)
+    case some
+      link text-expr
+
+      sift text-expr
+        case string
+          link value, name raw-text
+          push(steps, lace-text-step-of(raw-text))
+        case template
+          link parts
+
+          walk parts
+            take part
+
+            sift part
+              case chunk
+                link value, name chunk-text
+
+                fork test, is-unequal(chunk-text, '')
+                  hold
+                    push steps
+                      make lace-step.emit-literal
+                        bind content, chunk-text
+              case value
+                link value, name inner-expr
+                firm inner-lace, surface-expr-to-lace(inner-expr, types)
+                push steps
+                  make lace-step.emit-expression
+                    bind value, inner-lace
+        miss
+          firm fallback-lace, surface-expr-to-lace(text-expr, types)
+          push steps
+            make lace-step.emit-expression
+              bind value, fallback-lace
+    case none
+      sift item
+        case text
+          link value, name raw-text
+          push(steps, lace-text-step-of(raw-text))
+        miss
+          firm ignored, 0
+
+task lace-steps-of, mark roam
+  take state, like mint-state
+  take items, like list, like minted
+  take types
+    like hash
+      like text
+      like lace-value-type
+  like list, like lace-step
+
+  flex steps, make list
+
+  walk items
+    take item
+    lace-step-into(state, item, types, steps)
+
+  back steps
+
+task lace-step-into, mark roam
+  take state, like mint-state
+  take item, like minted
+  take types
+    like hash
+      like text
+      like lace-value-type
+  take steps, like list, like lace-step
+  like void
+
+  # Bare string / template literal directly in a `lace` body
+  sift item
+    case text
+      emit-lace-text-node(state, item, types, steps)
+      back
+    case form
+      firm keep-going, 0
+    miss
+      back
+
+  firm held, make some, item
+
+  sift first-at(held, 'legacy-text')
+    case some
+      link legacy
+      firm legacy-held, make some, legacy
+      firm raw, lace-text-else(word-at(legacy-held, 'text'), '')
+      push(steps, lace-text-step-of(raw))
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'lace-call')
+    case some
+      link call-form
+      firm call-held, make some, call-form
+      flex target-name, ''
+      flex lace-args, make list
+
+      sift first-at(call-held, 'open')
+        case some
+          link open-node
+          firm open-held, make some, open-node
+          save target-name, lace-text-else(word-at(open-held, 'name'), '')
+
+          walk at(open-held, 'seed')
+            take arg-seed
+
+            sift expression-of(state, make some, arg-seed)
+              case some
+                link arg-expr
+                push(lace-args, surface-expr-to-lace(arg-expr, types))
+              case none
+                firm ignored, 0
+        case none
+          save target-name, lace-text-else(word-at(call-held, 'name'), '')
+
+      fork test, is-unequal(target-name, '')
+        hold
+          push steps
+            make lace-step.emit-call
+              bind target, target-name
+              bind arguments, lace-args
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'line')
+    case some
+      push(steps, make lace-step.emit-line)
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'soft')
+    case some
+      push(steps, make lace-step.emit-soft)
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'indent')
+    case some
+      link indent-form
+      firm indent-held, make some, indent-form
+      firm nested, lace-steps-of(state, at(indent-held, 'flow'), types)
+      push(steps, make lace-step.emit-indent, bind body, nested)
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'group')
+    case some
+      link group-form
+      firm group-held, make some, group-form
+      firm nested, lace-steps-of(state, at(group-held, 'flow'), types)
+      push(steps, make lace-step.emit-group, bind body, nested)
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'pad')
+    case some
+      link pad-form
+      firm pad-held, make some, pad-form
+      firm pad-seeds, at(pad-held, 'seed')
+      flex fill-text, ' '
+      flex width-num, 0
+      flex value-expr, make lace-expression.text-literal, bind content, ''
+
+      fork test, is-minimum(pad-seeds.length, 1)
+        hold
+          save fill-text, lace-text-else(text-of(make some, get(pad-seeds, 0)), ' ')
+
+      fork test, is-minimum(pad-seeds.length, 2)
+        hold
+          sift expression-of(state, make some, get(pad-seeds, 1))
+            case some
+              link width-ast
+
+              sift width-ast
+                case integer
+                  link value, name parsed-width
+                  save width-num, parsed-width
+                miss
+                  firm ignored, 0
+            case none
+              firm ignored, 0
+
+      fork test, is-minimum(pad-seeds.length, 3)
+        hold
+          sift expression-of(state, make some, get(pad-seeds, 2))
+            case some
+              link val-ast
+              save value-expr, surface-expr-to-lace(val-ast, types)
+            case none
+              firm ignored, 0
+
+      push steps
+        make lace-step.emit-pad
+          bind fill, fill-text
+          bind width, width-num
+          bind value, value-expr
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'bytes')
+    case some
+      link bytes-form
+      firm bytes-held, make some, bytes-form
+      firm byte-seeds, at(bytes-held, 'seed')
+      flex octets, make list
+      flex all-ints, is-above(byte-seeds.length, 0)
+
+      walk byte-seeds
+        take b-seed
+
+        sift expression-of(state, make some, b-seed)
+          case some
+            link b-expr
+
+            sift b-expr
+              case integer
+                link value, name byte-val
+                push(octets, byte-val)
+              miss
+                save all-ints, false
+          case none
+            save all-ints, false
+
+      fork test, all-ints
+        hold
+          push(steps, make lace-step.emit-bytes, bind octets, octets)
+          back
+
+      walk byte-seeds
+        take b-seed
+
+        sift expression-of(state, make some, b-seed)
+          case some
+            link b-expr
+
+            sift b-expr
+              case string
+                link value, name utf8-text
+                firm utf8-literal
+                  make lace-expression.text-literal
+                    bind content, utf8-text
+                push steps
+                  make lace-step.emit-utf8
+                    bind value, utf8-literal
+              miss
+                push steps
+                  make lace-step.emit-bytes-expression
+                    bind value, surface-expr-to-lace(b-expr, types)
+          case none
+            firm ignored, 0
+
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'int')
+    case some
+      link int-form
+      firm int-held, make some, int-form
+      firm kind-word, lace-text-else(word-at(int-held, 'kind'), 'u32-le')
+      flex int-expr, make lace-expression.number-literal, bind value, 0
+
+      sift expression-of(state, first-at(int-held, 'value'))
+        case some
+          link val-ast
+          save int-expr, surface-expr-to-lace(val-ast, types)
+        case none
+          firm ignored, 0
+
+      push steps
+        make lace-step.emit-integer
+          bind kind, lace-int-kind-of(kind-word)
+          bind value, int-expr
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'span')
+    case some
+      link span-form
+      firm span-held, make some, span-form
+      firm kind-word, lace-text-else(word-at(span-held, 'kind'), 'u32-le')
+      firm nested, lace-steps-of(state, at(span-held, 'flow'), types)
+
+      push steps
+        make lace-step.emit-span
+          bind kind, lace-span-kind-of(kind-word)
+          bind body, nested
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'walk')
+    case some
+      link walk-form
+      firm walk-held, make some, walk-form
+      flex collection-expr, make lace-expression.text-literal, bind content, ''
+
+      sift expression-of(state, first-at(walk-held, 'collection'))
+        case some
+          link col-ast
+          save collection-expr, surface-expr-to-lace(col-ast, types)
+        case none
+          firm ignored, 0
+
+      flex item-name, 'item'
+
+      sift first-at(walk-held, 'take')
+        case some
+          link take-form
+          firm take-held, make some, take-form
+          save item-name, lace-text-else(word-at(take-held, 'name'), 'item')
+        case none
+          firm ignored, 0
+
+      flex separator, like maybe, head text
+        make none
+
+      sift first-at(walk-held, 'join')
+        case some
+          link join-form
+          firm join-held, make some, join-form
+          firm sep-text, lace-text-else(text-of(first-at(join-held, 'seed')), '')
+          save separator, make some, bind value, sep-text
+        case none
+          firm ignored, 0
+
+      firm walk-body, lace-steps-of(state, at(walk-held, 'flow'), types)
+
+      push steps
+        make lace-step.walk-step
+          bind collection, collection-expr
+          bind item-name, item-name
+          bind separator, separator
+          bind body, walk-body
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'fork')
+    case some
+      link fork-form
+      firm fork-held, make some, fork-form
+      flex cond-expr, make lace-expression.boolean-literal, bind value, true
+      flex hold-steps, make list
+      flex miss-steps, make list
+
+      sift expression-of(state, first-at(fork-held, 'condition'))
+        case some
+          link cond-ast
+          save cond-expr, surface-expr-to-lace(cond-ast, types)
+        case none
+          firm ignored, 0
+
+      walk forms-at(fork-held, 'arm')
+        take arm-form
+        firm arm-held, make some, arm-form
+        firm arm-kind, lace-text-else(word-at(arm-held, 'kind'), '')
+
+        fork test, is-equal(arm-kind, 'test')
+          hold
+            sift expression-of(state, first-at(arm-held, 'condition'))
+              case some
+                link hook-cond
+                save cond-expr, surface-expr-to-lace(hook-cond, types)
+              case none
+                firm ignored, 0
+
+        fork test, is-equal(arm-kind, 'hold')
+          hold
+            save hold-steps, lace-steps-of(state, at(arm-held, 'flow'), types)
+
+        fork test, is-equal(arm-kind, 'miss')
+          hold
+            save miss-steps, lace-steps-of(state, at(arm-held, 'flow'), types)
+
+      push steps
+        make lace-step.fork-step
+          bind condition, cond-expr
+          bind hold-body, hold-steps
+          bind miss-body, miss-steps
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'sift')
+    case some
+      link sift-form
+      firm sift-held, make some, sift-form
+      flex subject-expr, make lace-expression.text-literal, bind content, ''
+
+      sift expression-of(state, first-at(sift-held, 'subject'))
+        case some
+          link sub-ast
+          save subject-expr, surface-expr-to-lace(sub-ast, types)
+        case none
+          firm ignored, 0
+
+      flex arms, make list
+
+      walk forms-at(sift-held, 'arm')
+        take arm-form
+        firm arm-held, make some, arm-form
+        firm tag-name, lace-text-else(word-at(arm-held, 'tag'), '')
+        firm binding-name, lace-text-else(word-at(arm-held, 'binding'), '')
+        firm arm-body, lace-steps-of(state, at(arm-held, 'flow'), types)
+
+        push arms
+          make lace-match-arm
+            bind tag, tag-name
+            bind binding, binding-name
+            bind body, arm-body
+
+      flex fallback-steps, make list
+
+      sift first-at(sift-held, 'fallback')
+        case some
+          link fb-form
+          firm fb-held, make some, fb-form
+          save fallback-steps, lace-steps-of(state, at(fb-held, 'flow'), types)
+        case none
+          firm ignored, 0
+
+      push steps
+        make lace-step.sift-step
+          bind subject, subject-expr
+          bind arms, arms
+          bind fallback, fallback-steps
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'meet')
+    case some
+      link meet-form
+      firm meet-held, make some, meet-form
+      flex cond-expr, make lace-expression.boolean-literal, bind value, false
+
+      sift expression-of(state, first-at(meet-held, 'condition'))
+        case some
+          link cond-ast
+          save cond-expr, surface-expr-to-lace(cond-ast, types)
+        case none
+          firm ignored, 0
+
+      firm meet-body, lace-steps-of(state, at(meet-held, 'flow'), types)
+
+      push steps
+        make lace-step.meet-step
+          bind condition, cond-expr
+          bind body, meet-body
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'firm')
+    case some
+      link firm-form
+      lace-local-into(state, firm-form, false, types, steps)
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'flex')
+    case some
+      link flex-form
+      lace-local-into(state, flex-form, true, types, steps)
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'save')
+    case some
+      link save-form
+      firm save-held, make some, save-form
+      firm local-name, lace-text-else(word-at(save-held, 'name'), '')
+
+      sift expression-of(state, first-at(save-held, 'seed'))
+        case some
+          link val-ast
+          firm lace-val, surface-expr-to-lace(val-ast, types)
+
+          push steps
+            make lace-step.save-local
+              bind name, local-name
+              bind value, lace-val
+        case none
+          firm ignored, 0
+
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'call')
+    case some
+      link call-form
+      lace-expr-step-into(state, call-form, types, steps)
+      back
+    case none
+      firm ignored, 0
+
+  sift first-at(held, 'seed')
+    case some
+      link seed-form
+      lace-expr-step-into(state, seed-form, types, steps)
+      back
+    case none
+      firm ignored, 0
+
+task lace-local-into, mark private
+  take state, like mint-state
+  take form-node, like minted
+  take mutable, like boolean
+  take types
+    like hash
+      like text
+      like lace-value-type
+  take steps, like list, like lace-step
+  like void
+
+  firm held, make some, form-node
+  firm local-name, lace-text-else(word-at(held, 'name'), '')
+  flex init-expr, make lace-expression.text-literal, bind content, ''
+
+  sift expression-of(state, first-at(held, 'seed'))
+    case some
+      link val-ast
+      save init-expr, surface-expr-to-lace(val-ast, types)
+    case none
+      firm ignored, 0
+
+  fork test, is-sink-offset-expr(init-expr)
+    hold
+      types.set(local-name, make lace-value-type.number-type)
+      firm no-list, like maybe, head text
+        make none
+
+      push steps
+        make lace-step.capture-offset
+          bind name, local-name
+          bind push-into, no-list
+      back
+
+  push steps
+    make lace-step.bind-local
+      bind name, local-name
+      bind mutable, mutable
+      bind value, init-expr
+
+task lace-expr-step-into, mark private
+  take state, like mint-state
+  take seed-node, like minted
+  take types
+    like hash
+      like text
+      like lace-value-type
+  take steps, like list, like lace-step
+  like void
+
+  sift seed-node
+    case text
+      emit-lace-text-node(state, seed-node, types, steps)
+      back
+    miss
+      firm ignored, 0
+
+  sift expression-of(state, make some, seed-node)
+    case some
+      link expr
+
+      sift expr
+        case string
+          link value, name raw-text
+          push(steps, lace-text-step-of(raw-text))
+          back
+        case template
+          link parts
+
+          walk parts
+            take part
+
+            sift part
+              case chunk
+                link value, name chunk-text
+
+                fork test, is-unequal(chunk-text, '')
+                  hold
+                    push steps
+                      make lace-step.emit-literal
+                        bind content, chunk-text
+              case value
+                link value, name inner-expr
+                firm inner-lace, surface-expr-to-lace(inner-expr, types)
+                push steps
+                  make lace-step.emit-expression
+                    bind value, inner-lace
+          back
+        case call
+          link callee
+          link args
+          flex callee-name, ''
+
+          sift callee
+            case variable
+              link name
+              save callee-name, name
+            miss
+              save callee-name, ''
+
+          fork test, is-equal(callee-name, 'push')
+            hold
+              fork test, is-equal(args.length, 2)
+                hold
+                  firm first-arg, surface-expr-to-lace(get(args, 0), types)
+                  firm second-arg, surface-expr-to-lace(get(args, 1), types)
+
+                  fork test, is-sink-offset-expr(second-arg)
+                    hold
+                      sift first-arg
+                        case variable-read
+                          link name, name list-name
+                          firm target-list, make some, list-name
+                          push steps
+                            make lace-step.capture-offset
+                              bind name, ''
+                              bind push-into, target-list
+                          back
+                        miss
+                          firm ignored, 0
+
+              flex void-args, make list
+
+              walk args
+                take arg-expr
+                push(void-args, surface-expr-to-lace(arg-expr, types))
+
+              push steps
+                make lace-step.call-void
+                  bind callee, callee-name
+                  bind arguments, void-args
+              back
+
+          firm lace-val, surface-expr-to-lace(expr, types)
+          push(steps, make lace-step.emit-expression, bind value, lace-val)
+          back
+        miss
+          firm lace-val, surface-expr-to-lace(expr, types)
+          push(steps, make lace-step.emit-expression, bind value, lace-val)
+          back
+    case none
+      firm ignored, 0
+
+# Lower a top-level `lace` declaration into a typed `statement.function`
+# carrying `lace-spec: make some, lace-declaration`.
+task lace-of
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  flex out, make list
+  firm held, make some, value
+  firm where, span-of(held)
+  firm name, lace-text-else(word-at(held, 'name'), '')
+
+  fork test, is-equal(name, '')
+    hold back out
+
+  firm is-bytes-mode, has-site-mark(value, 'mark', 'bytes')
+  firm mode
+    fork test, is-bytes-mode
+      hold make lace-mode.bytes
+      miss make lace-mode.text
+
+  flex generics, make list
+
+  walk forms-at(held, 'head')
+    take head-form
+    push(generics, generic-from-head(state, head-form, make none))
+
+  flex params, make list
+  flex lace-params, make list
+  flex param-types
+    like hash
+      like text
+      like lace-value-type
+    make hash
+
+  walk forms-at(held, 'take')
+    take take-form
+
+    walk params-of(state, take-form, state.owner, false)
+      take entry
+      push(params, entry)
+      firm lace-ty, surface-type-to-lace(entry.type)
+      param-types.set(entry.name, lace-ty)
+      push lace-params
+        make lace-parameter
+          bind name, entry.name
+          bind value-type, lace-ty
+
+  firm steps, lace-steps-of(state, at(held, 'flow'), param-types)
+  firm decl
+    make lace-declaration
+      bind name, name
+      bind mode, mode
+      bind parameters, lace-params
+      bind body, steps
+
+  firm result-type
+    fork test, is-bytes-mode
+      hold make some, bytes-type()
+      miss make some, string-type()
+
+  # Minimal type-safe body so the resolver and type checker verify
+  # calls to `lace <name>(...)`; every backend emits `decl` directly
+  # via `compile/lace/emit`.
+  flex fallback-body, make list
+
+  fork test, is-bytes-mode
+    hold
+      firm throw-text
+        make expression.string
+          bind value, 'lace-bytes'
+          bind span, where
+
+      push fallback-body
+        make statement.throw
+          bind value, throw-text
+          bind span, where
+    miss
+      firm empty-text
+        make expression.string
+          bind value, ''
+          bind span, where
+
+      push fallback-body
+        make statement.return
+          bind value, make some, empty-text
+          bind span, where
+
+  firm built
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, fallback-body
+      bind result, result-type
+      bind generics, generics
+      bind span, where
+      bind lace-spec, make some, decl
+
+  push(out, built)
+  back out

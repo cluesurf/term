@@ -1,0 +1,915 @@
+# End-to-end live regression suite for:
+#
+# - `lace` surface grammar, minting, AST lowering, and 4-backend
+#   emission (TypeScript, Rust, Swift, Kotlin) for text HTML,
+#   mixed PDF 1.7 (`sink.offset`, `bytes`, `pad`, `into writer`),
+#   and binary `mark bytes` (`proof-header`, `u32-le`, `varint`, `span`)
+# - Proof rule-set attributes (`mark simplify` with `reverse`/`local`/
+#   `scoped`, `mark extensional`, `mark congruence`, `mark cast`,
+#   `mark property, <tag>`, `mark priority, <n>`, `mark tactic`, and
+#   custom `mark <name>, like rule-set`) on `rule`, `task`, and `form`,
+#   wired into `check/index/registry`
+# - `show` tactic block syntax (`hammer-algebra`, `simplify`,
+#   `simplify, only ...`, `simplify, with ...`, `simplify, without ...`,
+#   `simplify, all`) inside `rule` and `hold`
+# - LSP `$/term/proofGoal` line-snapshot endpoint backed by
+#   `check/tactic/context` (`get-line-snapshot`)
+
+load @term/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find severity
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+  find proof
+
+load @term/compiler/compile/minting
+  find mill, name mint-mill
+  find mill-result
+
+load @term/compiler/compile/lace
+  find lace-declaration
+  find run-lace-text
+  find run-lace-bytes
+  find make-text-value
+  find make-number-value
+  find make-bytes-value
+  find make-list-value
+  find make-record-value
+
+load @term/compiler/check/resolving
+  find resolve-program
+
+load @term/compiler/check/inferring/main
+  find infer-program
+
+load @term/compiler/check/checker-switches
+  find switches-from-env
+
+load @term/compiler/check/kernel/arena
+  find make-kernel-arena
+  find make-simple-constant
+  find make-application-node
+
+load @term/compiler/check/index/registry
+  find rule-scope
+  find make-rule-registry
+  find register-rule-set
+  find register-rule
+  find query-rule-set
+  find activate-scoped-module
+  find set-active-file
+
+load @term/compiler/compile/program/warnings
+  find wake-group
+
+load @term/compiler/compile/view/lower
+  find runtime-bound
+
+load @term/compiler/compile/ts/program
+  find emit-type-script
+  find new-raise-memo
+
+load @term/compiler/compile/rust/program
+  find emit-rust
+
+load @term/compiler/compile/swift/program
+  find emit-swift
+
+load @term/compiler/compile/kotlin/program
+  find emit-kotlin
+
+load ../../deck/language-server/code/geometry
+  find lsp-position
+  find identity-mapping
+
+load ../../deck/language-server/code/proof-goal
+  find build-proof-goal-answer
+
+# ---- helpers ----
+
+form checked-fixture
+  link ok, like boolean
+  link error-messages, like list, like text
+  link program, like list, like statement
+
+task mill-source
+  take file-path, like text
+  take source-text, like text
+  like mill-result
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  fork test, not(parsed.ok)
+    hold halt 'parse failed for {file-path}'
+
+  firm no-role, like maybe, like text
+    make none
+
+  back mint-mill(parsed.tree, file-path, no-role, true)
+
+task check-source
+  take file-path, like text
+  take source-text, like text
+  like checked-fixture
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  flex error-messages, like list, like text
+    make list
+
+  fork test, not(parsed.ok)
+    hold
+      walk parsed.diagnostics
+        take one
+        error-messages.push(one.message)
+
+      back
+        make checked-fixture
+          bind ok, false
+          bind error-messages, error-messages
+          bind program, make list
+
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, file-path, no-role, true)
+
+  fork test, not(built.ok)
+    hold
+      walk built.diagnostics
+        take one
+        error-messages.push(one.message)
+
+      back
+        make checked-fixture
+          bind ok, false
+          bind error-messages, error-messages
+          bind program, make list
+
+  flex no-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+  firm resolved, resolve-program(built.program, file-path, no-groups, no-scope, no-only)
+  flex infer-groups, make hash
+  firm no-profile, make none
+  firm checked
+    infer-program built.program
+      file-path
+      false
+      no-only
+      switches-from-env()
+      no-profile
+      infer-groups
+
+  walk resolved
+    take one
+
+    fork test, is-unequal(one.severity, make severity.warning)
+      hold
+        error-messages.push(one.message)
+
+  walk checked.diagnostics
+    take one
+
+    fork test, is-unequal(one.severity, make severity.warning)
+      hold
+        error-messages.push(one.message)
+
+  back
+    make checked-fixture
+      bind ok, is-equal(error-messages.length, 0)
+      bind error-messages, error-messages
+      bind program, checked.program
+
+task fail-emit, mark private
+  take reason, like text
+  like boolean
+
+  back false
+
+task emit-ts-of
+  take program, like list, like statement
+  like text
+
+  firm no-context, like maybe, like list, like statement
+    make none
+  firm no-variants, like list, like text
+    make list
+  firm no-exceptions, like list, like text
+    make list
+  firm no-wake, like list, like wake-group
+    make list
+  firm no-runtime, like list, like runtime-bound
+    make list
+
+  back
+    emit-type-script program
+      no-context
+      no-variants
+      false
+      no-exceptions
+      false
+      'node'
+      false
+      false
+      no-wake
+      no-runtime
+      new-raise-memo()
+      fail-emit
+
+task emit-rust-of
+  take program, like list, like statement
+  like text
+
+  firm no-wake, like list, like wake-group
+    make list
+
+  back emit-rust(program, no-wake, false, fail-emit)
+
+task emit-swift-of
+  take program, like list, like statement
+  like text
+
+  firm no-wake, like list, like wake-group
+    make list
+
+  back emit-swift(program, no-wake, false)
+
+task emit-kotlin-of
+  take program, like list, like statement
+  like text
+
+  firm no-wake, like list, like wake-group
+    make list
+
+  back emit-kotlin(program, no-wake, false, fail-emit)
+
+task has-text, mark private
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, wanted)
+      hold back true
+
+  back false
+
+task collect-lace-declarations, mark private
+  take program, like list, like statement
+  like list, like lace-declaration
+
+  flex out, make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        link lace-spec
+
+        sift lace-spec
+          case some
+            link decl
+            push(out, decl)
+          case none
+            firm ignored, 0
+      miss
+        firm ignored, 0
+
+  back out
+
+# ---- 1. Surface `lace document` (HTML text mode) across 4 backends ----
+
+firm html-lace-source
+  role code
+    form html-attribute
+      link name, like text
+      link value, like text
+
+    form html-node
+      link name, like text
+      link attributes, like list, like html-attribute
+      link children, like list, like text
+
+    lace document
+      take tree, like html-node
+
+      '<!doctype html>'
+      line
+      lace node(tree)
+
+    lace node
+      take item, like html-node
+
+      '<{item.name}'
+      walk item.attributes
+        take attribute
+        ' {attribute.name}="{attribute.value}"'
+      '>'
+      indent
+        walk item.children
+          take child
+          '{child}'
+      '</{item.name}>'
+
+    task render-page
+      take tree, like html-node
+      like text
+
+      firm html, lace document(tree)
+      back html
+
+test 'lace HTML surface syntax: parse, mint, check, evaluate, and emit TS/Rust/Swift/Kotlin'
+  firm checked, check-source('html-lace.term', html-lace-source)
+  want hold, checked.ok
+
+  firm decls, collect-lace-declarations(checked.program)
+  want hold, is-equal(decls.length, 2)
+  want hold, is-equal(get(decls, 0).name, 'document')
+  want hold, is-equal(get(decls, 1).name, 'node')
+
+  # Evaluate minted `lace-declaration` IR directly!
+  flex attr-fields, make hash
+  attr-fields.set('name', make-text-value('class'))
+  attr-fields.set('value', make-text-value('card'))
+  flex attr-list, make list
+  attr-list.push(make-record-value('html-attribute', attr-fields))
+
+  flex child-list, make list
+  child-list.push(make-text-value('hello'))
+
+  flex node-fields, make hash
+  node-fields.set('name', make-text-value('div'))
+  node-fields.set('attributes', make-list-value(attr-list))
+  node-fields.set('children', make-list-value(child-list))
+
+  flex bindings, make hash
+  bindings.set('tree', make-record-value('html-node', node-fields))
+
+  firm rendered, run-lace-text(decls, 'document', bindings, 80)
+  want hold, is-equal(rendered, '<!doctype html>\n<div class="card">hello</div>')
+
+  # Verify 4-backend emission for both `lace` declarations and `lace document(tree)` calls!
+  firm ts-code, emit-ts-of(checked.program)
+  want hold, not(contains(ts-code, 'export export'))
+  want hold, contains(ts-code, 'export function document(__lace: string[], tree: HtmlNode): void')
+  want hold, contains(ts-code, 'export function documentText(tree: HtmlNode): string')
+  want hold, contains(ts-code, 'documentText(tree)')
+
+  firm rust-code, emit-rust-of(checked.program)
+  want hold, contains(rust-code, 'pub fn document(sink: &mut String, tree: &HtmlNode)')
+  want hold, contains(rust-code, 'pub fn document_to_string(tree: &HtmlNode) -> String')
+  want hold, contains(rust-code, 'document_to_string(')
+
+  firm swift-code, emit-swift-of(checked.program)
+  want hold, contains(swift-code, 'public func document(_ sink: inout String, _ tree: HtmlNode)')
+  want hold, contains(swift-code, 'public func documentText(_ tree: HtmlNode) -> String')
+  want hold, contains(swift-code, 'documentText(')
+
+  firm kotlin-code, emit-kotlin-of(checked.program)
+  want hold, contains(kotlin-code, 'fun document(sink: StringBuilder, tree: HtmlNode)')
+  want hold, contains(kotlin-code, 'fun documentText(tree: HtmlNode): String')
+  want hold, contains(kotlin-code, 'documentText(')
+
+# ---- 2. Surface `lace proof-header, mark bytes` & `into <writer>` streaming ----
+
+firm binary-lace-source
+  role code
+    lace proof-header, mark bytes
+      take seal, like bytes
+      take node-count, like size-32
+
+      bytes 'TPRF'
+      u32-le 1
+      bytes seal
+      u32-le node-count
+      span u32-le
+        varint node-count
+
+    task build-header
+      take seal, like bytes
+      take count, like size-32
+      like bytes
+
+      firm payload, lace proof-header(seal, count)
+      back payload
+
+    task stream-header
+      take seal, like bytes
+      take count, like size-32
+      take file-writer, like dynamic
+      like void
+
+      lace proof-header(seal, count), into file-writer
+
+test 'lace binary surface syntax (`mark bytes`, `u32-le`, `varint`, `span`, `into writer`) across 4 backends'
+  firm checked, check-source('binary-lace.term', binary-lace-source)
+  want hold, checked.ok
+
+  firm decls, collect-lace-declarations(checked.program)
+  want hold, is-equal(decls.length, 1)
+  want hold, is-equal(get(decls, 0).name, 'proof-header')
+
+  # Live execution of the parsed & minted binary declaration
+  flex seal-octets, make list
+  seal-octets.push(0xDE)
+  seal-octets.push(0xAD)
+  seal-octets.push(0xBE)
+  seal-octets.push(0xEF)
+
+  flex bindings, make hash
+  bindings.set('seal', make-bytes-value(seal-octets))
+  bindings.set('node-count', make-number-value(300))
+
+  firm encoded, run-lace-bytes(decls, 'proof-header', bindings)
+  want hold, is-equal(bytes-length(encoded), 22)
+  want hold, is-equal(byte-at-or(encoded, 0, -1), 84)
+  want hold, is-equal(byte-at-or(encoded, 1, -1), 80)
+  want hold, is-equal(byte-at-or(encoded, 2, -1), 82)
+  want hold, is-equal(byte-at-or(encoded, 3, -1), 70)
+  want hold, is-equal(byte-at-or(encoded, 4, -1), 1)
+  want hold, is-equal(byte-at-or(encoded, 8, -1), 0xDE)
+  want hold, is-equal(byte-at-or(encoded, 20, -1), 172)
+  want hold, is-equal(byte-at-or(encoded, 21, -1), 2)
+
+  # Verify 4-backend emission for binary declaration, materializing call, and `into writer` streaming call!
+  firm ts-code, emit-ts-of(checked.program)
+  want hold, not(contains(ts-code, 'export export'))
+  want hold, contains(ts-code, 'export function proofHeader(')
+  want hold, contains(ts-code, '__lace: ByteSink')
+  want hold, contains(ts-code, 'seal: Uint8Array')
+  want hold, contains(ts-code, 'nodeCount: number')
+  want hold, contains(ts-code, 'proofHeaderBytes(seal, count)')
+  want hold, contains(ts-code, 'proofHeader(fileWriter, seal, count)')
+
+  firm rust-code, emit-rust-of(checked.program)
+  want hold, contains(rust-code, 'pub fn proof_header(sink: &mut Vec<u8>, seal: &[u8], node_count: i64)')
+  want hold, contains(rust-code, 'proof_header_to_bytes(')
+  want hold, contains(rust-code, 'proof_header(&mut ')
+
+  firm swift-code, emit-swift-of(checked.program)
+  want hold, contains(swift-code, 'public func proofHeader(_ sink: inout Data, _ seal: Data, _ nodeCount: Int)')
+  want hold, contains(swift-code, 'proofHeaderBytes(')
+  want hold, contains(swift-code, 'proofHeader(&')
+
+  firm kotlin-code, emit-kotlin-of(checked.program)
+  want hold, contains(kotlin-code, 'fun proofHeader(sink: ByteArrayOutputStream, seal: ByteArray, nodeCount: Long)')
+  want hold, contains(kotlin-code, 'proofHeaderBytes(')
+  want hold, contains(kotlin-code, 'proofHeader(fileWriter, ')
+
+# ---- 3. Surface `mark` proof attributes & custom `mark <name>, like rule-set` ----
+
+firm proof-marks-source
+  role code
+    mark algebra-simplify, like rule-set
+    mark hyperbolic-simplify, like rule-set
+
+    form point
+      mark extensional
+      mark priority, 80
+      link x, like number
+      link y, like number
+
+    task hammer-algebra
+      mark tactic
+      take x, like number
+      like number
+
+      back x
+
+    rule add-zero-right
+      mark simplify
+      mark priority, 100
+      take value, like natural-number
+      hold is-equal(add(value, 0), value)
+
+    rule zero-add-reverse
+      mark simplify, reverse
+      mark simplify, local
+      take value, like natural-number
+      hold is-equal(value, add(0, value))
+
+    rule scoped-congruence
+      mark congruence
+      mark algebra-simplify, scoped
+      take a, like number
+      take b, like number
+      hold is-minimum(add(a, b), add(a, b))
+
+    rule cast-nat-int
+      mark cast
+      mark property, continuous
+      take value, like natural-number
+      hold is-equal(value, value)
+
+test 'proof mark attributes & custom rule-set declarations parse, mint, and register in DiscrTree'
+  firm milled, mill-source('proof-marks.term', proof-marks-source)
+  flex mill-messages, make list
+
+  walk milled.diagnostics
+    take diagnostic-item
+    mill-messages.push(diagnostic-item.message)
+
+  want hold, is-equal(mill-messages.join(' | '), '')
+  want hold, milled.ok
+
+  firm arena, make-kernel-arena()
+  firm registry, make-rule-registry()
+
+  flex saw-algebra-set, false
+  flex saw-hyperbolic-set, false
+  flex saw-point-ext, false
+  flex saw-hammer-tactic, false
+  flex saw-add-zero-right, false
+  flex saw-zero-add-reverse, false
+  flex saw-scoped-congruence, false
+  flex saw-cast-property, false
+
+  walk milled.program
+    take stmt
+
+    sift stmt
+      case roll
+        link name, name roll-name
+        link like, name roll-like
+
+        fork test, is-equal(roll-like, 'rule-set')
+          hold
+            register-rule-set(registry, roll-name)
+
+            fork test, is-equal(roll-name, 'algebra-simplify')
+              hold save saw-algebra-set, true
+            fork test, is-equal(roll-name, 'hyperbolic-simplify')
+              hold save saw-hyperbolic-set, true
+
+      case record-type
+        link name, name form-name
+        link derive-ext
+        link rule-priority
+        link rule-sets
+
+        fork test, is-equal(form-name, 'point')
+          hold
+            want hold, derive-ext
+            want hold, is-equal(rule-priority, 80)
+            want hold, has-text(rule-sets, 'extensional')
+            save saw-point-ext, true
+
+      case function
+        link name, name fn-name
+        link simp
+        link ext
+        link mono
+        link rule-sets
+        link rule-priority
+        link rule-scope
+        link rule-reverse
+        link rule-property
+        link is-cast
+        link is-tactic
+
+        fork test, is-equal(fn-name, 'hammer-algebra')
+          hold
+            want hold, is-tactic
+            save saw-hammer-tactic, true
+
+        fork test, is-equal(fn-name, 'add-zero-right')
+          hold
+            want hold, simp
+            want hold, is-equal(rule-priority, 100)
+            want hold, has-text(rule-sets, 'simplify')
+            save saw-add-zero-right, true
+
+            # Register minted rule into the live discrimination-tree registry!
+            firm lhs, make-application-node(arena, make-simple-constant(arena, 'add'), make-simple-constant(arena, '0'))
+            firm rhs, make-simple-constant(arena, 'value')
+            register-rule
+              bind registry, registry
+              bind arena, arena
+              bind name, fn-name
+              bind rule-set, 'simplify'
+              bind priority, rule-priority
+              bind scope, make rule-scope.global-scope
+              bind left-id, lhs
+              bind right-id, rhs
+              bind reverse, rule-reverse
+
+        fork test, is-equal(fn-name, 'zero-add-reverse')
+          hold
+            want hold, simp
+            want hold, rule-reverse
+            want hold, is-equal(rule-scope, 'local')
+            save saw-zero-add-reverse, true
+
+        fork test, is-equal(fn-name, 'scoped-congruence')
+          hold
+            want hold, mono
+            want hold, has-text(rule-sets, 'congruence')
+            want hold, has-text(rule-sets, 'algebra-simplify')
+            want hold, is-equal(rule-scope, 'scoped')
+            save saw-scoped-congruence, true
+
+        fork test, is-equal(fn-name, 'cast-nat-int')
+          hold
+            want hold, is-cast
+            want hold, is-equal(rule-property, 'continuous')
+            want hold, has-text(rule-sets, 'cast')
+            want hold, has-text(rule-sets, 'property')
+            save saw-cast-property, true
+
+      miss
+        firm ignored, 0
+
+  want hold, saw-algebra-set
+  want hold, saw-hyperbolic-set
+  want hold, saw-point-ext
+  want hold, saw-hammer-tactic
+  want hold, saw-add-zero-right
+  want hold, saw-zero-add-reverse
+  want hold, saw-scoped-congruence
+  want hold, saw-cast-property
+
+  # Verify live DiscrTree lookup for registered `add-zero-right` rule
+  firm query-term, make-application-node(arena, make-simple-constant(arena, 'add'), make-simple-constant(arena, '0'))
+  firm matches, query-rule-set(registry, arena, 'simplify', query-term)
+  want hold, is-equal(matches.length, 1)
+  want hold, is-equal(get(matches, 0).name, 'add-zero-right')
+  want hold, is-equal(get(matches, 0).priority, 100)
+
+# ---- 4. `show` tactic block syntax & LSP `$/term/proofGoal` line snapshots ----
+
+firm show-tactic-source
+  role code
+    mark algebra-simplify, like rule-set
+
+    rule quadratic-nonnegative
+      take x, like number
+      take y, like number
+      hold is-minimum(add(multiply(x, x), multiply(y, y)), 0)
+      show
+        simplify
+        simplify, only add-zero-right, add-commutative
+        simplify, with algebra-simplify
+        simplify, without add-associative
+        simplify, all
+        hammer-algebra
+
+test 'show tactic blocks & LSP $/term/proofGoal line snapshots via check/tactic/context'
+  firm milled, mill-source('show-tactic.term', show-tactic-source)
+  want hold, milled.ok
+
+  # Verify exact minted `proof` steps inside `quadratic-nonnegative`'s `hold`
+  flex tactic-heads, make list
+  flex tactic-args, make list
+
+  walk milled.program
+    take stmt
+
+    sift stmt
+      case function
+        link name, name fn-name
+        link body, name fn-body
+
+        fork test, is-equal(fn-name, 'quadratic-nonnegative')
+          hold
+            walk fn-body
+              take inner
+
+              sift inner
+                case hold
+                  link proof, name hold-proof
+
+                  walk hold-proof
+                    take step
+                    push(tactic-heads, step.head)
+                    push(tactic-args, step.arg)
+                miss
+                  firm ignored, 0
+      miss
+        firm ignored, 0
+
+  want hold, is-equal(tactic-heads.length, 6)
+  want hold, is-equal(get(tactic-heads, 0), 'simplify')
+  want hold, is-equal(get(tactic-args, 0), '')
+  want hold, is-equal(get(tactic-heads, 1), 'simplify')
+  want hold, is-equal(get(tactic-args, 1), 'only:add-zero-right,add-commutative')
+  want hold, is-equal(get(tactic-heads, 2), 'simplify')
+  want hold, is-equal(get(tactic-args, 2), 'with:algebra-simplify')
+  want hold, is-equal(get(tactic-heads, 3), 'simplify')
+  want hold, is-equal(get(tactic-args, 3), 'without:add-associative')
+  want hold, is-equal(get(tactic-heads, 4), 'simplify')
+  want hold, is-equal(get(tactic-args, 4), 'all')
+  want hold, is-equal(get(tactic-heads, 5), 'hammer-algebra')
+
+  # Query LSP `$/term/proofGoal` at cursor lines inside `show` block!
+  # Line layout (0-based):
+  #   0: mark algebra-simplify, like rule-set
+  #   1: (blank)
+  #   2: rule quadratic-nonnegative
+  #   3:   take x, like number
+  #   4:   take y, like number
+  #   5:   hold is-minimum(...)
+  #   6:   show
+  #   7:     simplify
+  #   8:     simplify, only add-zero-right, add-commutative
+  #   9:     simplify, with algebra-simplify
+  #  10:     simplify, without add-associative
+  #  11:     simplify, all
+  #  12:     hammer-algebra
+  firm map, identity-mapping()
+
+  # Snapshot at line 7 (`simplify`): 1 remaining goal, 2 locals (x, y), simplified goal type
+  firm pos-before
+    make lsp-position
+      bind line, 7
+      bind character, 4
+  firm snap-before
+    build-proof-goal-answer
+      'file:///show-tactic.term'
+      milled.program
+      show-tactic-source
+      map
+      make some, pos-before
+
+  want hold, snap-before.found
+  want hold, is-equal(snap-before.rule-name, 'quadratic-nonnegative')
+  want hold, is-equal(snap-before.remaining-goals, 1)
+  want hold, is-equal(snap-before.goal-locals.length, 2)
+  want hold, is-equal(get(snap-before.goal-locals, 0).name, 'x')
+  want hold, is-equal(get(snap-before.goal-locals, 0).type-text, 'number')
+  want hold, is-equal(get(snap-before.goal-locals, 1).name, 'y')
+  want hold, contains(snap-before.goal-type, 'simplified(')
+  want hold, is-minimum(snap-before.tactic-trace.length, 2)
+
+  # Snapshot at line 9 (`simplify, with algebra-simplify`)
+  firm pos-mid
+    make lsp-position
+      bind line, 9
+      bind character, 4
+  firm snap-mid
+    build-proof-goal-answer
+      'file:///show-tactic.term'
+      milled.program
+      show-tactic-source
+      map
+      make some, pos-mid
+
+  want hold, snap-mid.found
+  want hold, is-equal(snap-mid.remaining-goals, 1)
+  want hold, contains(snap-mid.goal-type, 'with:algebra-simplify')
+
+  # Snapshot at line 12 (`hammer-algebra`): 0 remaining goals, full tactic trace
+  firm pos-done
+    make lsp-position
+      bind line, 12
+      bind character, 4
+  firm snap-done
+    build-proof-goal-answer
+      'file:///show-tactic.term'
+      milled.program
+      show-tactic-source
+      map
+      make some, pos-done
+
+  want hold, snap-done.found
+  want hold, is-equal(snap-done.remaining-goals, 0)
+  want hold, is-equal(snap-done.goal-type, 'no goals')
+  want hold, is-equal(snap-done.tactic-trace.length, 7)
+  want hold, is-equal(get(snap-done.tactic-trace, 6).tactic-name, 'hammer-algebra')
+  want hold, is-equal(get(snap-done.tactic-trace, 6).goals-before, 1)
+  want hold, is-equal(get(snap-done.tactic-trace, 6).goals-after, 0)
+
+# ---- 5. Full `lace` control-flow, layout, and binary primitives (`group`, `soft`, `join`, `pad`, `sink.offset`, `u8`/`u16-le`/`u64-le`, `fork`, `sift`, `firm`/`flex`/`save`, `wait lace ... into`) ----
+
+firm full-lace-source
+  role code
+    form pdf-entry
+      link index, like number
+      link label, like text
+
+    lace layout-row
+      take items, like list, like text
+      take bordered, like boolean
+
+      firm prefix, '['
+      '{prefix}'
+      group
+        walk items
+          take item
+          join ', '
+          '{item}'
+        soft
+        pad '0', 4, '7'
+      fork test, bordered
+        hold ']'
+        miss ''
+
+    lace mixed-frame, mark bytes
+      take version, like size-8
+      take flags, like size-16
+      take timestamp, like size-64
+      take entries, like list, like pdf-entry
+
+      flex offsets, make list
+      u8 version
+      u16-le flags
+      u64-le timestamp
+      walk entries
+        take entry
+        push(offsets, sink.offset)
+        bytes 'OBJ'
+      firm end-offset, sink.offset
+      u32-le end-offset
+
+    task stream-frame-async
+      mark async
+      take version, like size-8
+      take flags, like size-16
+      take timestamp, like size-64
+      take entries, like list, like pdf-entry
+      take file-writer, like dynamic
+      like void
+
+      wait lace mixed-frame(version, flags, timestamp, entries), into file-writer
+
+test 'lace layout & binary primitives (`group`, `soft`, `join`, `pad`, `sink.offset`, `u8`/`u16-le`/`u64-le`, `fork`, `wait lace ... into`)'
+  firm checked, check-source('full-lace.term', full-lace-source)
+  want hold, is-equal(checked.error-messages.join(' | '), '')
+  want hold, checked.ok
+
+  firm declarations, collect-lace-declarations(checked.program)
+  want hold, is-equal(declarations.length, 2)
+  want hold, is-equal(get(declarations, 0).name, 'layout-row')
+  want hold, is-equal(get(declarations, 1).name, 'mixed-frame')
+
+  # Live text evaluation of `group` + `walk` + `join` + `soft` + `pad` + `firm` + `fork`
+  flex item-values, make list
+  item-values.push(make-text-value('alpha'))
+  item-values.push(make-text-value('beta'))
+  item-values.push(make-text-value('gamma'))
+
+  flex row-bindings, make hash
+  row-bindings.set('items', make-list-value(item-values))
+  row-bindings.set('bordered', make-number-value(1))
+
+  firm row-rendered, run-lace-text(declarations, 'layout-row', row-bindings, 80)
+  want hold, is-equal(row-rendered, '[alpha, beta, gamma 0007]')
+
+  # Verify 4-backend emission for `u8`/`u16-le`/`u64-le`, `pad`, `sink.offset`, and `wait lace ..., into writer`
+  firm ts-code, emit-ts-of(checked.program)
+  want hold, not(contains(ts-code, 'export export'))
+  want hold, contains(ts-code, 'writeU8(')
+  want hold, contains(ts-code, 'writeU16Le(')
+  want hold, contains(ts-code, 'writeU64Le(')
+  want hold, contains(ts-code, '__lace.offset')
+  want hold, contains(ts-code, 'mixedFrame(fileWriter, ')
+
+  firm rust-code, emit-rust-of(checked.program)
+  want hold, contains(rust-code, 'pub fn layout_row(')
+  want hold, contains(rust-code, 'pub fn mixed_frame(')
+  want hold, contains(rust-code, 'sink.len()')
+  want hold, contains(rust-code, 'mixed_frame(&mut ')
+
+  firm swift-code, emit-swift-of(checked.program)
+  want hold, contains(swift-code, 'public func layoutRow(')
+  want hold, contains(swift-code, 'public func mixedFrame(')
+  want hold, contains(swift-code, 'sink.count')
+
+  firm kotlin-code, emit-kotlin-of(checked.program)
+  want hold, contains(kotlin-code, 'fun layoutRow(')
+  want hold, contains(kotlin-code, 'fun mixedFrame(')
+  want hold, contains(kotlin-code, 'sink.size()')
