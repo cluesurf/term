@@ -1,0 +1,1751 @@
+# Deep verification orchestrator wiring the compiler's
+# domain-specific static verifiers and type-system frontier
+# checkers into one typed, callable pipeline for
+# `term prove --deep` and programmatic callers.
+#
+# Wired verifier modules:
+#
+# - `check/grammar-verify` (`mine`/`mint` left-recursion, unambiguity,
+#   linear-time predictability, and round-trip bijection)
+# - `check/float-error` (IEEE-754 binary64 affine + interval rounding
+#   error bounds and numerical hazard warnings)
+# - `check/state-machine-verify` (BMC, k-induction, IC3/PDR safety,
+#   fair-SCC liveness, and deadlock freedom)
+# - `check/ifc-taint` (static security lattice and non-interference)
+# - `check/query-schema` (SQL schema, nullability, and unforgeable
+#   `authorized` witness checks)
+# - `check/contrast-proof` (static OKLCH WCAG 2.1 / APCA contrast)
+# - `check/cubical` (opt-in isolation policy audit only; observational
+#   equality stays canonical in the default trusted computing base)
+# - `check/frontier/numeric-widths` (machine width literal bounds and
+#   lossless widening / narrowing checks)
+# - `check/frontier/orphan-coherence` (cross-deck trait orphan and
+#   overlap coherence)
+# - `check/frontier/const-generics` (compile-time const array bounds
+#   and argument unification)
+# - `check/frontier/borrow-lifetime` (NLL borrow conflicts and dangling
+#   return-reference checks)
+# - `check/frontier/union-intersection` (union/intersection subtyping
+#   and guard exhaustiveness)
+# - `check/frontier/tuple` (fixed-arity tuple indexing, destructuring,
+#   and covariant subtyping)
+# - `check/frontier/higher-rank` (predicative instantiation, skolem
+#   escape detection, and polymorphic subsumption)
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load ../../parser/diagnostic
+  find diagnostic
+  find severity
+  find span, name source-span
+
+load ../node
+  find statement
+  find expression
+  find type
+  find function-param
+
+load ../../check/grammar-verify
+  find verify-grammar-source
+
+load ../../check/float-error
+  find float-input-bound
+  find make-float-input-bound
+  find lower-float-expression
+  find analyze-float-expression
+  find verify-float-error-bound
+
+load ../../check/state-machine-verify
+  find state-machine-specification
+  find fairness-constraint
+  find temporal-property
+  find lower-term-state-machine
+  find verify-state-machine
+
+load ../../check/ifc-taint
+  find ifc-policy
+  find default-ifc-policy
+  find check-ifc-taint
+
+load ../../check/query-schema
+  find database-schema
+  find schema-table
+  find make-database-schema
+  find check-query-schema
+
+load ../../check/contrast-proof
+  find contrast-pair
+  find check-contrast-pairs
+
+load ../../check/cubical
+  find cubical-mode-enabled-by-default
+  find cubical-isolation-policy
+
+load ../../check/frontier/numeric-widths
+  find machine-width
+  find parse-machine-width
+  find machine-width-name
+  find literal-fits-width
+  find check-numeric-cast
+
+load ../../check/frontier/orphan-coherence
+  find coherence-type
+  find trait-impl-record
+  find make-local-deck
+  find make-remote-deck
+  find make-nominal-head
+  find make-type-parameter
+  find make-trait-impl-record
+  find check-coherence
+
+load ../../check/frontier/const-generics
+  find const-expr
+  find check-array-bounds-const
+
+load ../../check/frontier/borrow-lifetime
+  find lifetime-id
+  find reference-type
+  find active-borrow
+  find borrow-environment
+  find borrow-place
+  find check-return-reference
+
+load ../../check/frontier/union-intersection
+  find frontier-type
+  find is-union-exhausted
+  find union-missing-members
+
+load ../../check/frontier/tuple
+  find tuple-type
+  find tuple-destructure-check
+
+load ../../check/frontier/higher-rank
+  find rank-type
+  find skolem-generator
+  find check-subsumes
+
+# ---- public report forms ----
+
+form verifier-severity, mark text
+  case error
+  case warning
+  case notice
+
+form verifier-finding
+  link verifier, like text
+  link code, like text
+  link severity, like verifier-severity
+  link message, like text
+  link file, like text
+  link line, like number
+  link column, like number
+  link hint, like text
+
+form verifier-status
+  link name, like text
+  link ran, like boolean
+  link passed, like boolean
+  link error-count, like number
+  link warning-count, like number
+  link summary, like text
+
+form deep-verifier-options
+  link file-name, like text
+  link deck-name, like text
+  link ifc-policy, like maybe, like ifc-policy
+    need false
+  link database-schema, like maybe, like database-schema
+    need false
+  link mine-source, like maybe, like text
+    need false
+  link mint-source, like maybe, like text
+    need false
+  link float-inputs, like list, like float-input-bound
+  link float-maximum-error, like maybe, like float
+    need false
+  link state-machines, like list, like state-machine-specification
+  link state-depth-limit, like number
+  link state-space-limit, like number
+  link contrast-pairs, like list, like contrast-pair
+  link include-cubical-audit, like boolean
+
+form deep-verification-report
+  link passed, like boolean
+  link verifier-count, like number
+  link passed-count, like number
+  link failed-count, like number
+  link error-count, like number
+  link warning-count, like number
+  link statuses, like list, like verifier-status
+  link findings, like list, like verifier-finding
+  link summary, like text
+
+# Shared finding accumulator preserving mutations across helper
+# calls under value semantics on every backend.
+form finding-collector, mark shared
+  link items, like list, like verifier-finding
+
+form width-tracker, mark shared
+  link widths
+    like hash
+      like text
+      like machine-width
+
+# Construct default deep-verifier options for a single module
+# file.
+task default-deep-verifier-options
+  take file-name, like text
+  take deck-name, like text
+    fall 'local'
+  like deep-verifier-options
+
+  firm no-policy, like maybe, like ifc-policy
+    make none
+  firm no-schema, like maybe, like database-schema
+    make none
+  firm no-mine, like maybe, like text
+    make none
+  firm no-mint, like maybe, like text
+    make none
+  firm no-float-error, like maybe, like float
+    make none
+
+  flex empty-float-inputs, like list, like float-input-bound
+    make list
+  flex empty-machines, like list, like state-machine-specification
+    make list
+  flex empty-contrast, like list, like contrast-pair
+    make list
+
+  back
+    make deep-verifier-options
+      bind file-name, file-name
+      bind deck-name, deck-name
+      bind ifc-policy, no-policy
+      bind database-schema, no-schema
+      bind mine-source, no-mine
+      bind mint-source, no-mint
+      bind float-inputs, empty-float-inputs
+      bind float-maximum-error, no-float-error
+      bind state-machines, empty-machines
+      bind state-depth-limit, 32
+      bind state-space-limit, 2048
+      bind contrast-pairs, empty-contrast
+      bind include-cubical-audit, false
+
+# ---- internal finding helpers ----
+
+task noop, mark private
+  like void
+
+  back
+
+task new-collector, mark private
+  like finding-collector
+
+  flex items, like list, like verifier-finding
+    make list
+
+  back make finding-collector, bind items, items
+
+task record-finding, mark private
+  take collector, like finding-collector
+  take finding, like verifier-finding
+  like void
+
+  collector.items.push(finding)
+
+task append-all-findings, mark private
+  take collector, like finding-collector
+  take additions, like list, like verifier-finding
+  like void
+
+  walk additions
+    take item
+    collector.items.push(item)
+
+task severity-from-diagnostic, mark private
+  take level, like severity
+  like verifier-severity
+
+  sift level
+    case error
+      back make verifier-severity.error
+    case warning
+      back make verifier-severity.warning
+    case info
+      back make verifier-severity.notice
+
+task make-finding, mark private
+  take verifier, like text
+  take code, like text
+  take level, like verifier-severity
+  take message, like text
+  take file, like text
+  take line, like number
+  take column, like number
+  take hint, like text
+  like verifier-finding
+
+  back
+    make verifier-finding
+      bind verifier, verifier
+      bind code, code
+      bind severity, level
+      bind message, message
+      bind file, file
+      bind line, line
+      bind column, column
+      bind hint, hint
+
+task findings-from-diagnostics, mark private
+  take verifier, like text
+  take diagnostics, like list, like diagnostic
+  take fallback-file, like text
+  like list, like verifier-finding
+
+  flex output, like list, like verifier-finding
+    make list
+
+  walk diagnostics
+    take item
+    flex file-text, item.file
+    fork test, is-equal(file-text, '')
+      hold
+        save file-text, fallback-file
+
+    output.push
+      make-finding
+        bind verifier, verifier
+        bind code, item.name
+        bind level, severity-from-diagnostic(item.severity)
+        bind message, item.message
+        bind file, file-text
+        bind line, item.span.start.line
+        bind column, item.span.start.column
+        bind hint, item.hint
+
+  back output
+
+task count-finding-errors, mark private
+  take findings, like list, like verifier-finding
+  like number
+
+  flex total, 0
+
+  walk findings
+    take item
+
+    sift item.severity
+      case error
+        save total, add(total, 1)
+      case warning
+        noop()
+      case notice
+        noop()
+
+  back total
+
+task count-finding-warnings, mark private
+  take findings, like list, like verifier-finding
+  like number
+
+  flex total, 0
+
+  walk findings
+    take item
+
+    sift item.severity
+      case warning
+        save total, add(total, 1)
+      case error
+        noop()
+      case notice
+        noop()
+
+  back total
+
+task summarize-verifier, mark private
+  take name, like text
+  take ran, like boolean
+  take findings, like list, like verifier-finding
+  take detail, like text
+  like verifier-status
+
+  firm errors, count-finding-errors(findings)
+  firm warnings, count-finding-warnings(findings)
+  firm ok, is-equal(errors, 0)
+  flex summary-text, detail
+
+  fork test, is-equal(summary-text, '')
+    hold
+      fork test, ok
+        hold
+          save summary-text, '{name}: clean ({warnings} warnings)'
+        miss
+          save summary-text, '{name}: {errors} errors, {warnings} warnings'
+
+  back
+    make verifier-status
+      bind name, name
+      bind ran, ran
+      bind passed, ok
+      bind error-count, errors
+      bind warning-count, warnings
+      bind summary, summary-text
+
+task span-file-or, mark private
+  take location, like source-span
+  take fallback, like text
+  like text
+
+  sift location.file
+    case some
+      link value, name path-text
+
+      fork test, is-unequal(path-text, '')
+        hold back path-text
+    case none
+      noop()
+
+  back fallback
+
+# ---- targeted verifier entry points ----
+
+# 1. Grammar verifier (`check/grammar-verify`)
+task verify-grammar-module, mark roam
+  take mine-source, like text
+  take mint-source, like text
+  take file-name, like text
+    fall 'grammar.term'
+  like list, like verifier-finding
+
+  firm result, verify-grammar-source(mine-source, mint-source, file-name)
+  flex output, like list, like verifier-finding
+    make list
+
+  walk result.findings
+    take item
+    flex message-text, item.message
+    fork test, is-unequal(item.witness, '')
+      hold
+        save message-text, '{item.message} (witness: {item.witness})'
+
+    output.push
+      make-finding
+        bind verifier, 'grammar-verify'
+        bind code, item.code
+        bind level, make verifier-severity.error
+        bind message, message-text
+        bind file, file-name
+        bind line, 0
+        bind column, 0
+        bind hint, item.hint
+
+  back output
+
+# 2. Information-flow taint verifier (`check/ifc-taint`)
+task verify-information-flow, mark roam
+  take program, like list, like statement
+  take file-name, like text
+  take policy, like maybe, like ifc-policy
+  like list, like verifier-finding
+
+  flex active-policy, default-ifc-policy()
+
+  sift policy
+    case some
+      link value, name custom-policy
+      save active-policy, custom-policy
+    case none
+      noop()
+
+  firm result, check-ifc-taint(program, active-policy, file-name)
+
+  back
+    findings-from-diagnostics
+      bind verifier, 'ifc-taint'
+      bind diagnostics, result.diagnostics
+      bind fallback-file, file-name
+
+# 3. Query schema and unforgeable witness verifier (`check/query-schema`)
+task verify-query-safety, mark roam
+  take program, like list, like statement
+  take file-name, like text
+  take schema, like maybe, like database-schema
+  like list, like verifier-finding
+
+  flex empty-tables, like list, like schema-table
+    make list
+  flex active-schema, make-database-schema(empty-tables)
+
+  sift schema
+    case some
+      link value, name custom-schema
+      save active-schema, custom-schema
+    case none
+      noop()
+
+  firm diagnostics, check-query-schema(program, active-schema, file-name)
+
+  back
+    findings-from-diagnostics
+      bind verifier, 'query-schema'
+      bind diagnostics, diagnostics
+      bind fallback-file, file-name
+
+# 4. Floating-point rounding error verifier (`check/float-error`)
+task default-float-inputs-for-params, mark private
+  take params, like list, like function-param
+  take provided, like list, like float-input-bound
+  like list, like float-input-bound
+
+  flex combined, like list, like float-input-bound
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk provided
+    take bound
+    combined.push(bound)
+    seen.set(bound.name, true)
+
+  walk params
+    take parameter
+
+    fork test, not(seen.has(parameter.name))
+      hold
+        sift parameter.type
+          case some
+            link value, name param-type
+
+            sift param-type
+              case float
+                combined.push
+                  make-float-input-bound
+                    bind name, parameter.name
+                    bind lower, -1.0
+                    bind upper, 1.0
+                    bind initial-error, 0.0
+                seen.set(parameter.name, true)
+
+              miss noop()
+
+          case none
+            noop()
+
+  back combined
+
+task check-float-expression-node
+  mark private
+  mark roam
+  take expr, like expression
+  take owner-name, like text
+  take inputs, like list, like float-input-bound
+  take maximum-error, like maybe, like float
+  take file-name, like text
+  take location, like source-span
+  take collector, like finding-collector
+  like void
+
+  sift lower-float-expression(expr)
+    case none
+      back
+
+    case some
+      link value, name lowered-expr
+      firm report, analyze-float-expression(lowered-expr, inputs)
+
+      fork test, not(report.valid)
+        hold
+          record-finding collector
+            make-finding
+              bind verifier, 'float-error'
+              bind code, 'float/invalid-domain'
+              bind level, make verifier-severity.error
+              bind message
+                'floating-point expression in "{owner-name}" produces an invalid or non-finite domain'
+              bind file, file-name
+              bind line, location.start.line
+              bind column, location.start.column
+              bind hint
+                'add domain preconditions (`have`) before dividing or taking square roots'
+
+      walk report.warnings
+        take warning
+        flex level, make verifier-severity.warning
+        fork test
+          or
+            is-equal(warning.kind, 'overflow-risk')
+            is-equal(warning.kind, 'domain-error')
+          hold
+            save level, make verifier-severity.error
+
+        record-finding collector
+          make-finding
+            bind verifier, 'float-error'
+            bind code, 'float/{warning.kind}'
+            bind level, level
+            bind message, '"{owner-name}" ({warning.operation}): {warning.detail}'
+            bind file, file-name
+            bind line, location.start.line
+            bind column, location.start.column
+            bind hint
+              'tighten input intervals or rewrite the expression to avoid numerical instability'
+
+      sift maximum-error
+        case some
+          link value, name allowed-error
+          firm verdict, verify-float-error-bound(lowered-expr, inputs, allowed-error)
+
+          fork test, not(verdict.holds)
+            hold
+              record-finding collector
+                make-finding
+                  bind verifier, 'float-error'
+                  bind code, 'float/error-bound-exceeded'
+                  bind level, make verifier-severity.error
+                  bind message
+                    '"{owner-name}" computed rounding error {verdict.computed-error} exceeds allowed bound {verdict.allowed-error}'
+                  bind file, file-name
+                  bind line, location.start.line
+                  bind column, location.start.column
+                  bind hint
+                    'use fused multiply-add, rescale inputs, or widen the verified error budget'
+
+        case none
+          noop()
+
+task walk-float-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take owner-name, like text
+  take inputs, like list, like float-input-bound
+  take maximum-error, like maybe, like float
+  take file-name, like text
+  take collector, like finding-collector
+  like void
+
+  walk statements
+    take item
+
+    sift item
+      case return
+        link value, name return-expr
+        link span, name return-span
+
+        sift return-expr
+          case some
+            link value, name inner-expr
+            check-float-expression-node
+              bind expr, inner-expr
+              bind owner-name, owner-name
+              bind inputs, inputs
+              bind maximum-error, maximum-error
+              bind file-name, span-file-or(return-span, file-name)
+              bind location, return-span
+              bind collector, collector
+
+          case none
+            noop()
+
+      case let
+        link init, name init-expr
+        link span, name let-span
+        link type, name declared-type
+
+        sift declared-type
+          case some
+            link value, name let-type
+
+            sift let-type
+              case float
+                check-float-expression-node
+                  bind expr, init-expr
+                  bind owner-name, owner-name
+                  bind inputs, inputs
+                  bind maximum-error, maximum-error
+                  bind file-name, span-file-or(let-span, file-name)
+                  bind location, let-span
+                  bind collector, collector
+
+              miss noop()
+
+          case none
+            noop()
+
+      case if
+        link branches
+        link otherwise
+
+        walk branches
+          take branch
+          walk-float-statements
+            bind statements, branch.body
+            bind owner-name, owner-name
+            bind inputs, inputs
+            bind maximum-error, maximum-error
+            bind file-name, file-name
+            bind collector, collector
+
+        sift otherwise
+          case some
+            link value, name else-body
+            walk-float-statements
+              bind statements, else-body
+              bind owner-name, owner-name
+              bind inputs, inputs
+              bind maximum-error, maximum-error
+              bind file-name, file-name
+              bind collector, collector
+
+          case none
+            noop()
+
+      miss noop()
+
+task verify-float-bounds, mark roam
+  take program, like list, like statement
+  take inputs, like list, like float-input-bound
+  take maximum-error, like maybe, like float
+  take file-name, like text
+  like list, like verifier-finding
+
+  firm collector, new-collector()
+
+  walk program
+    take item
+
+    sift item
+      case function
+        link name, name function-name
+        link params, name function-params
+        link body, name function-body
+        link result, name function-result
+        link stub, name is-stub
+        link declared-unsafe, name is-unsafe
+
+        fork test, or(is-stub, is-unsafe)
+          hold turn next
+
+        flex returns-float, false
+
+        sift function-result
+          case some
+            link value, name result-type
+
+            sift result-type
+              case float
+                save returns-float, true
+              miss save returns-float, false
+
+          case none
+            save returns-float, false
+
+        fork test, or(returns-float, is-above(inputs.length, 0))
+          hold
+            firm task-inputs, default-float-inputs-for-params(function-params, inputs)
+
+            walk-float-statements
+              bind statements, function-body
+              bind owner-name, function-name
+              bind inputs, task-inputs
+              bind maximum-error, maximum-error
+              bind file-name, file-name
+              bind collector, collector
+
+      miss noop()
+
+  back collector.items
+
+# 5. State machine verifier (`check/state-machine-verify`)
+task verify-state-machine-spec
+  mark private
+  mark roam
+  take specification, like state-machine-specification
+  take depth-limit, like number
+  take state-limit, like number
+  take file-name, like text
+  take collector, like finding-collector
+  like void
+
+  firm report, verify-state-machine(specification, depth-limit, state-limit)
+
+  walk report.results
+    take property-result
+
+    fork test, is-unequal(property-result.status, 'proved')
+      hold
+        flex level, make verifier-severity.error
+
+        fork test, is-equal(property-result.status, 'bounded-safe')
+          hold
+            save level, make verifier-severity.warning
+
+        record-finding collector
+          make-finding
+            bind verifier, 'state-machine-verify'
+            bind code, 'state-machine/{property-result.property-kind}'
+            bind level, level
+            bind message
+              'state machine "{specification.name}" property "{property-result.property-name}" {property-result.status}: {property-result.reason}'
+            bind file, file-name
+            bind line, 0
+            bind column, 0
+            bind hint, 'strengthen transition guards, bounds, or fairness constraints'
+
+task verify-state-machines, mark roam
+  take program, like list, like statement
+  take explicit-machines, like list, like state-machine-specification
+  take depth-limit, like number
+  take state-limit, like number
+  take file-name, like text
+  like list, like verifier-finding
+
+  firm collector, new-collector()
+
+  walk explicit-machines
+    take machine
+    verify-state-machine-spec
+      bind specification, machine
+      bind depth-limit, depth-limit
+      bind state-limit, state-limit
+      bind file-name, file-name
+      bind collector, collector
+
+  # Also discover inline Term state machines declared as a
+  # record paired with transition tasks and top-level `hold`
+  # invariants.
+  flex candidate-records, like list, like statement
+    make list
+  flex transition-tasks, like list, like statement
+    make list
+  flex hold-statements, like list, like statement
+    make list
+
+  walk program
+    take item
+
+    sift item
+      case record-type
+        link fields
+        link variants
+
+        fork test
+          and
+            is-above(fields.length, 0)
+            is-equal(variants.length, 0)
+          hold
+            candidate-records.push(item)
+
+      case function
+        link stub, name is-stub
+
+        fork test, not(is-stub)
+          hold
+            transition-tasks.push(item)
+      case hold
+        hold-statements.push(item)
+      miss noop()
+
+  fork test
+    and
+      is-above(candidate-records.length, 0)
+      is-above(hold-statements.length, 0)
+      is-above(transition-tasks.length, 0)
+    hold
+      flex empty-bounds
+        like hash
+          like text
+          like list, like number
+        make hash
+      flex empty-fairness, like list, like fairness-constraint
+        make list
+      flex empty-extra, like list, like temporal-property
+        make list
+
+      walk candidate-records
+        take record-stmt
+        firm lowered-spec
+          lower-term-state-machine
+            bind state-record, record-stmt
+            bind transition-functions, transition-tasks
+            bind invariant-statements, hold-statements
+            bind explicit-bounds, empty-bounds
+            bind fairness, empty-fairness
+            bind extra-properties, empty-extra
+
+        fork test
+          and
+            is-above(lowered-spec.variables.length, 0)
+            is-above(lowered-spec.transitions.length, 0)
+            is-above(lowered-spec.properties.length, 0)
+          hold
+            verify-state-machine-spec
+              bind specification, lowered-spec
+              bind depth-limit, depth-limit
+              bind state-limit, state-limit
+              bind file-name, file-name
+              bind collector, collector
+
+  back collector.items
+
+# 6. Contrast proof verifier (`check/contrast-proof`)
+task verify-contrast-safety, mark roam
+  take pairs, like list, like contrast-pair
+  take file-name, like text
+  like list, like verifier-finding
+
+  fork test, is-equal(pairs.length, 0)
+    hold back make list
+
+  firm result, check-contrast-pairs(pairs, file-name)
+
+  back
+    findings-from-diagnostics
+      bind verifier, 'contrast-proof'
+      bind diagnostics, result.diagnostics
+      bind fallback-file, file-name
+
+# 7. Machine numeric widths verifier (`check/frontier/numeric-widths`)
+task type-machine-width, mark private
+  take target-type, like type
+  like maybe, like machine-width
+
+  sift target-type
+    case number
+      link width, name width-word
+
+      fork test, is-unequal(width-word, '')
+        hold back parse-machine-width(width-word)
+
+      back make none
+    case float
+      back parse-machine-width('f64')
+    miss back make none
+
+task extract-integer-literal, mark private
+  take expr, like expression
+  like maybe, like number
+
+  sift expr
+    case integer
+      link value, name literal-number
+      back make some, bind value, literal-number
+    miss back make none
+
+task check-width-assignment, mark private
+  take target-width, like machine-width
+  take init-expr, like expression
+  take tracker, like width-tracker
+  take file-name, like text
+  take location, like source-span
+  take collector, like finding-collector
+  like void
+
+  sift init-expr
+    case integer
+      link value, name literal-number
+
+      fork test, not(literal-fits-width(literal-number, target-width))
+        hold
+          firm width-label, machine-width-name(target-width)
+
+          record-finding collector
+            make-finding
+              bind verifier, 'numeric-widths'
+              bind code, 'width/literal-out-of-range'
+              bind level, make verifier-severity.error
+              bind message
+                'integer literal {literal-number} does not fit in machine width "{width-label}"'
+              bind file, file-name
+              bind line, location.start.line
+              bind column, location.start.column
+              bind hint
+                'use a wider numeric type or keep the literal inside the valid range for {width-label}'
+
+    case unary
+      link op, name unary-operator
+      link operand, name inner-expr
+
+      sift unary-operator
+        case negate
+          sift extract-integer-literal(inner-expr)
+            case some
+              link value, name positive-literal
+              firm signed-value, subtract(0, positive-literal)
+
+              fork test, not(literal-fits-width(signed-value, target-width))
+                hold
+                  firm width-label, machine-width-name(target-width)
+
+                  record-finding collector
+                    make-finding
+                      bind verifier, 'numeric-widths'
+                      bind code, 'width/literal-out-of-range'
+                      bind level, make verifier-severity.error
+                      bind message
+                        'integer literal {signed-value} does not fit in machine width "{width-label}"'
+                      bind file, file-name
+                      bind line, location.start.line
+                      bind column, location.start.column
+                      bind hint
+                        'use a signed or wider numeric type for negative values'
+
+            case none
+              noop()
+
+        case not
+          noop()
+
+    case variable
+      link name, name source-name
+
+      fork test, tracker.widths.has(source-name)
+        hold
+          firm source-width, tracker.widths.get(source-name)
+          firm verdict, check-numeric-cast(source-width, target-width, false)
+
+          sift verdict
+            case cast-rejected
+              link reason
+              record-finding collector
+                make-finding
+                  bind verifier, 'numeric-widths'
+                  bind code, 'width/narrowing-conversion'
+                  bind level, make verifier-severity.error
+                  bind message, reason
+                  bind file, file-name
+                  bind line, location.start.line
+                  bind column, location.start.column
+                  bind hint
+                    'add an explicit checked conversion or widen the target type'
+
+            case cast-lossless
+              noop()
+            case cast-explicit-accepted
+              noop()
+
+    miss noop()
+
+task walk-width-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take tracker, like width-tracker
+  take file-name, like text
+  take collector, like finding-collector
+  like void
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        link name, name binding-name
+        link init, name init-expr
+        link type, name declared-type
+        link span, name let-span
+
+        sift declared-type
+          case some
+            link value, name binding-type
+
+            sift type-machine-width(binding-type)
+              case some
+                link value, name target-width
+                check-width-assignment
+                  bind target-width, target-width
+                  bind init-expr, init-expr
+                  bind tracker, tracker
+                  bind file-name, span-file-or(let-span, file-name)
+                  bind location, let-span
+                  bind collector, collector
+                tracker.widths.set(binding-name, target-width)
+
+              case none
+                noop()
+
+          case none
+            noop()
+
+      case if
+        link branches
+        link otherwise
+
+        walk branches
+          take branch
+          walk-width-statements(branch.body, tracker, file-name, collector)
+
+        sift otherwise
+          case some
+            link value, name else-body
+            walk-width-statements(else-body, tracker, file-name, collector)
+          case none
+            noop()
+
+      case while
+        link body
+        walk-width-statements(body, tracker, file-name, collector)
+      case for-each
+        link body
+        walk-width-statements(body, tracker, file-name, collector)
+      miss noop()
+
+task verify-numeric-widths, mark roam
+  take program, like list, like statement
+  take file-name, like text
+  like list, like verifier-finding
+
+  firm collector, new-collector()
+
+  walk program
+    take item
+
+    sift item
+      case function
+        link params, name function-params
+        link body, name function-body
+        link stub, name is-stub
+
+        fork test, is-stub
+          hold turn next
+
+        flex initial-widths
+          like hash
+            like text
+            like machine-width
+          make hash
+        firm tracker, make width-tracker, bind widths, initial-widths
+
+        walk function-params
+          take parameter
+
+          sift parameter.type
+            case some
+              link value, name param-type
+
+              sift type-machine-width(param-type)
+                case some
+                  link value, name param-width
+                  tracker.widths.set(parameter.name, param-width)
+                case none
+                  noop()
+
+            case none
+              noop()
+
+        walk-width-statements(function-body, tracker, file-name, collector)
+
+      case let
+        link init, name init-expr
+        link type, name declared-type
+        link span, name let-span
+
+        sift declared-type
+          case some
+            link value, name binding-type
+
+            sift type-machine-width(binding-type)
+              case some
+                link value, name target-width
+                flex top-widths
+                  like hash
+                    like text
+                    like machine-width
+                  make hash
+                firm top-tracker, make width-tracker, bind widths, top-widths
+
+                check-width-assignment
+                  bind target-width, target-width
+                  bind init-expr, init-expr
+                  bind tracker, top-tracker
+                  bind file-name, span-file-or(let-span, file-name)
+                  bind location, let-span
+                  bind collector, collector
+
+              case none
+                noop()
+
+          case none
+            noop()
+
+      miss noop()
+
+  back collector.items
+
+# 8. Cross-deck trait orphan & overlap coherence (`check/frontier/orphan-coherence`)
+task coherence-type-from-ast
+  mark private
+  mark roam
+  take target-type, like type
+  take local-forms
+    like hash
+      like text
+      like boolean
+  take deck-name, like text
+  like coherence-type
+
+  flex empty-args, like list, like coherence-type
+    make list
+
+  sift target-type
+    case named
+      link name, name type-name
+      link args, name type-args
+      flex lowered-args, like list, like coherence-type
+        make list
+
+      walk type-args
+        take arg
+        lowered-args.push(coherence-type-from-ast(arg, local-forms, deck-name))
+
+      fork test, local-forms.has(type-name)
+        hold
+          back make-nominal-head(type-name, make-local-deck(deck-name), lowered-args)
+
+      back make-nominal-head(type-name, make-remote-deck('external'), lowered-args)
+
+    case number
+      back make-nominal-head('number', make-remote-deck('@term/base'), empty-args)
+    case float
+      back make-nominal-head('float', make-remote-deck('@term/base'), empty-args)
+    case string
+      back make-nominal-head('text', make-remote-deck('@term/base'), empty-args)
+    case boolean
+      back make-nominal-head('boolean', make-remote-deck('@term/base'), empty-args)
+    miss back make-type-parameter('T')
+
+task verify-trait-coherence, mark roam
+  take program, like list, like statement
+  take deck-name, like text
+  take file-name, like text
+  like list, like verifier-finding
+
+  firm collector, new-collector()
+
+  flex local-masks
+    like hash
+      like text
+      like boolean
+    make hash
+  flex local-forms
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take item
+
+    sift item
+      case mask
+        link name, name mask-name
+        local-masks.set(mask-name, true)
+      case record-type
+        link name, name form-name
+        local-forms.set(form-name, true)
+      miss noop()
+
+  flex accepted-records, like list, like trait-impl-record
+    make list
+
+  walk program
+    take item
+
+    sift item
+      case instance
+        link mask, name trait-name
+        link target, name target-name
+        link target-args
+        link mask-args
+        link span, name instance-span
+        flex trait-origin, make-remote-deck('external')
+
+        fork test, local-masks.has(trait-name)
+          hold
+            save trait-origin, make-local-deck(deck-name)
+
+        flex target-origin, make-remote-deck('external')
+
+        fork test, local-forms.has(target-name)
+          hold
+            save target-origin, make-local-deck(deck-name)
+
+        flex lowered-target-args, like list, like coherence-type
+          make list
+
+        walk target-args
+          take arg
+          lowered-target-args.push(coherence-type-from-ast(arg, local-forms, deck-name))
+
+        flex lowered-mask-args, like list, like coherence-type
+          make list
+
+        walk mask-args
+          take arg
+          lowered-mask-args.push(coherence-type-from-ast(arg, local-forms, deck-name))
+
+        firm head-type
+          make-nominal-head(target-name, target-origin, lowered-target-args)
+        firm candidate
+          make-trait-impl-record
+            bind trait-name, trait-name
+            bind trait-origin, trait-origin
+            bind trait-arguments, lowered-mask-args
+            bind head-type, head-type
+            bind implementing-deck, deck-name
+        firm verdict, check-coherence(accepted-records, candidate)
+
+        sift verdict
+          case coherence-valid
+            accepted-records.push(candidate)
+
+          case orphan-rejected
+            link reason
+            record-finding collector
+              make-finding
+                bind verifier, 'orphan-coherence'
+                bind code, 'coherence/orphan-impl'
+                bind level, make verifier-severity.error
+                bind message, reason
+                bind file, span-file-or(instance-span, file-name)
+                bind line, instance-span.start.line
+                bind column, instance-span.start.column
+                bind hint, 'define either the mask or the target form in this deck'
+
+          case overlap-rejected
+            link reason
+            record-finding collector
+              make-finding
+                bind verifier, 'orphan-coherence'
+                bind code, 'coherence/overlapping-impl'
+                bind level, make verifier-severity.error
+                bind message, reason
+                bind file, span-file-or(instance-span, file-name)
+                bind line, instance-span.start.line
+                bind column, instance-span.start.column
+                bind hint, 'remove the duplicate or overlapping `wear` implementation'
+
+      miss noop()
+
+  back collector.items
+
+# 9. Const-generics bounds verifier (`check/frontier/const-generics`)
+task verify-const-bounds, mark roam
+  take index-expression, like const-expr
+  take length-expression, like const-expr
+  take bindings
+    like hash
+      like text
+      like number
+  take file-name, like text
+  like list, like verifier-finding
+
+  flex output, like list, like verifier-finding
+    make list
+  firm verdict, check-array-bounds-const(index-expression, length-expression, bindings)
+
+  sift verdict
+    case bounds-valid
+      back output
+
+    case bounds-out-of-range
+      link reason
+      output.push
+        make-finding
+          bind verifier, 'const-generics'
+          bind code, 'const-generics/index-out-of-bounds'
+          bind level, make verifier-severity.error
+          bind message, reason
+          bind file, file-name
+          bind line, 0
+          bind column, 0
+          bind hint, 'ensure the compile-time index satisfies 0 <= index < length'
+
+    case bounds-unknown
+      link reason
+      output.push
+        make-finding
+          bind verifier, 'const-generics'
+          bind code, 'const-generics/unresolved-bound'
+          bind level, make verifier-severity.warning
+          bind message, reason
+          bind file, file-name
+          bind line, 0
+          bind column, 0
+          bind hint, 'supply concrete const-generic bindings or a `have` bound'
+
+  back output
+
+# 10. Borrow-lifetime verifier (`check/frontier/borrow-lifetime`)
+task verify-borrow-lifetimes, mark roam
+  take environment, like borrow-environment
+  take borrows, like list, like active-borrow
+  take returned-reference, like maybe, like reference-type
+  take required-lifetime, like maybe, like lifetime-id
+  take file-name, like text
+  like list, like verifier-finding
+
+  flex output, like list, like verifier-finding
+    make list
+
+  walk borrows
+    take candidate
+    firm verdict, borrow-place(environment, candidate)
+
+    sift verdict
+      case borrow-allowed
+        noop()
+
+      case borrow-conflict
+        link reason
+        output.push
+          make-finding
+            bind verifier, 'borrow-lifetime'
+            bind code, 'borrow/aliasing-conflict'
+            bind level, make verifier-severity.error
+            bind message, reason
+            bind file, file-name
+            bind line, 0
+            bind column, 0
+            bind hint, 'end the conflicting borrow before creating a mutable borrow'
+
+      case borrow-dangling
+        link reason
+        output.push
+          make-finding
+            bind verifier, 'borrow-lifetime'
+            bind code, 'borrow/dangling-reference'
+            bind level, make verifier-severity.error
+            bind message, reason
+            bind file, file-name
+            bind line, 0
+            bind column, 0
+            bind hint, 'ensure the borrowed source outlives the target lifetime'
+
+  sift returned-reference
+    case some
+      link value, name return-ref
+
+      sift required-lifetime
+        case some
+          link value, name target-life
+          firm return-verdict
+            check-return-reference(environment, return-ref, target-life)
+
+          sift return-verdict
+            case borrow-dangling
+              link reason
+              output.push
+                make-finding
+                  bind verifier, 'borrow-lifetime'
+                  bind code, 'borrow/dangling-return'
+                  bind level, make verifier-severity.error
+                  bind message, reason
+                  bind file, file-name
+                  bind line, 0
+                  bind column, 0
+                  bind hint
+                    'return an owned value or a reference backed by a longer-lived parameter'
+
+            case borrow-allowed
+              noop()
+            case borrow-conflict
+              noop()
+
+        case none
+          noop()
+
+    case none
+      noop()
+
+  back output
+
+# 11. Tuple shape verifier (`check/frontier/tuple`)
+task verify-tuple-destructure
+  take target, like tuple-type
+  take pattern-count, like number
+  take file-name, like text
+  like list, like verifier-finding
+
+  flex output, like list, like verifier-finding
+    make list
+  firm verdict, tuple-destructure-check(target, pattern-count)
+
+  sift verdict
+    case destructure-matched
+      back output
+
+    case destructure-arity-mismatch
+      link expected-arity
+      link actual-arity
+      output.push
+        make-finding
+          bind verifier, 'tuple'
+          bind code, 'tuple/arity-mismatch'
+          bind level, make verifier-severity.error
+          bind message
+            'tuple destructure pattern binds {actual-arity} elements but tuple has arity {expected-arity}'
+          bind file, file-name
+          bind line, 0
+          bind column, 0
+          bind hint, 'match the exact number of elements in the tuple'
+
+  back output
+
+# 12. Union exhaustiveness verifier (`check/frontier/union-intersection`)
+task verify-union-exhaustiveness, mark roam
+  take union-type-value, like frontier-type
+  take handled-guards, like list, like frontier-type
+  take file-name, like text
+  like list, like verifier-finding
+
+  flex output, like list, like verifier-finding
+    make list
+
+  fork test, not(is-union-exhausted(union-type-value, handled-guards))
+    hold
+      firm missing, union-missing-members(union-type-value, handled-guards)
+
+      output.push
+        make-finding
+          bind verifier, 'union-intersection'
+          bind code, 'union/non-exhaustive-guards'
+          bind level, make verifier-severity.error
+          bind message, 'union guard chain leaves {missing.length} unhandled member(s)'
+          bind file, file-name
+          bind line, 0
+          bind column, 0
+          bind hint, 'handle every remaining union branch or add an explicit fallback'
+
+  back output
+
+# 13. Higher-rank polymorphism verifier (`check/frontier/higher-rank`)
+task verify-higher-rank-subsumption, mark roam
+  take generator, like skolem-generator
+  take supplied, like rank-type
+  take expected, like rank-type
+  take file-name, like text
+  like list, like verifier-finding
+
+  flex output, like list, like verifier-finding
+    make list
+  firm verdict, check-subsumes(supplied, expected, generator)
+
+  sift verdict
+    case subsumption-passed
+      back output
+
+    case subsumption-failed
+      link reason
+      output.push
+        make-finding
+          bind verifier, 'higher-rank'
+          bind code, 'higher-rank/subsumption-failed'
+          bind level, make verifier-severity.error
+          bind message, reason
+          bind file, file-name
+          bind line, 0
+          bind column, 0
+          bind hint
+            'provide a sufficiently polymorphic argument matching the expected forall signature'
+
+  back output
+
+# 14. Cubical architectural isolation audit (`check/cubical`)
+task audit-cubical-isolation
+  take file-name, like text
+  like list, like verifier-finding
+
+  flex output, like list, like verifier-finding
+    make list
+
+  fork test, cubical-mode-enabled-by-default()
+    hold
+      output.push
+        make-finding
+          bind verifier, 'cubical'
+          bind code, 'cubical/default-isolation-breach'
+          bind level, make verifier-severity.error
+          bind message
+            'cubical mode must remain opt-in research-only outside the default trusted computing base'
+          bind file, file-name
+          bind line, 0
+          bind column, 0
+          bind hint, 'keep cubical-mode-enabled-by-default returning false'
+
+  back output
+
+# ---- unified deep verification pipeline ----
+
+# Run all active deep static verifiers over a milled/checked
+# Term program and return one structured
+# `deep-verification-report`.
+task run-deep-verifiers, mark roam
+  take program, like list, like statement
+  take options, like deep-verifier-options
+  like deep-verification-report
+
+  flex statuses, like list, like verifier-status
+    make list
+  firm all-findings, new-collector()
+
+  # 1. Information-flow taint analysis
+  firm ifc-findings
+    verify-information-flow(program, options.file-name, options.ifc-policy)
+
+  append-all-findings(all-findings, ifc-findings)
+  statuses.push(summarize-verifier('ifc-taint', true, ifc-findings, ''))
+
+  # 2. Query schema & unforgeable authorized witness verification
+  firm query-findings
+    verify-query-safety(program, options.file-name, options.database-schema)
+
+  append-all-findings(all-findings, query-findings)
+  statuses.push(summarize-verifier('query-schema', true, query-findings, ''))
+
+  # 3. Machine numeric widths literal & cast verification
+  firm width-findings, verify-numeric-widths(program, options.file-name)
+
+  append-all-findings(all-findings, width-findings)
+  statuses.push(summarize-verifier('numeric-widths', true, width-findings, ''))
+
+  # 4. Cross-deck trait orphan & overlap coherence
+  firm coherence-findings
+    verify-trait-coherence(program, options.deck-name, options.file-name)
+
+  append-all-findings(all-findings, coherence-findings)
+  statuses.push(summarize-verifier('orphan-coherence', true, coherence-findings, ''))
+
+  # 5. Floating-point rounding error analysis
+  firm float-findings
+    verify-float-bounds
+      bind program, program
+      bind inputs, options.float-inputs
+      bind maximum-error, options.float-maximum-error
+      bind file-name, options.file-name
+
+  append-all-findings(all-findings, float-findings)
+  statuses.push(summarize-verifier('float-error', true, float-findings, ''))
+
+  # 6. State-machine safety, liveness, and deadlock verification
+  firm machine-findings
+    verify-state-machines
+      bind program, program
+      bind explicit-machines, options.state-machines
+      bind depth-limit, options.state-depth-limit
+      bind state-limit, options.state-space-limit
+      bind file-name, options.file-name
+
+  append-all-findings(all-findings, machine-findings)
+  statuses.push(summarize-verifier('state-machine-verify', true, machine-findings, ''))
+
+  # 7. Grammar verification (when mine/mint source is supplied)
+  sift options.mine-source
+    case some
+      link value, name mine-text
+      flex mint-text, ''
+
+      sift options.mint-source
+        case some
+          link value, name given-mint
+          save mint-text, given-mint
+        case none
+          save mint-text, ''
+
+      firm grammar-findings
+        verify-grammar-module(mine-text, mint-text, options.file-name)
+
+      append-all-findings(all-findings, grammar-findings)
+      statuses.push(summarize-verifier('grammar-verify', true, grammar-findings, ''))
+
+    case none
+      firm empty-grammar, like list, like verifier-finding
+        make list
+
+      statuses.push
+        summarize-verifier
+          bind name, 'grammar-verify'
+          bind ran, false
+          bind findings, empty-grammar
+          bind detail, 'grammar-verify: skipped (no mine/mint source)'
+
+  # 8. Contrast proof verification (when UI contrast pairs are supplied)
+  fork test, is-above(options.contrast-pairs.length, 0)
+    hold
+      firm contrast-findings
+        verify-contrast-safety(options.contrast-pairs, options.file-name)
+
+      append-all-findings(all-findings, contrast-findings)
+      statuses.push(summarize-verifier('contrast-proof', true, contrast-findings, ''))
+    miss
+      firm empty-contrast, like list, like verifier-finding
+        make list
+
+      statuses.push
+        summarize-verifier
+          bind name, 'contrast-proof'
+          bind ran, false
+          bind findings, empty-contrast
+          bind detail, 'contrast-proof: skipped (no contrast pairs)'
+
+  # 9. Optional cubical isolation policy audit
+  fork test, options.include-cubical-audit
+    hold
+      firm cubical-findings, audit-cubical-isolation(options.file-name)
+
+      append-all-findings(all-findings, cubical-findings)
+      statuses.push
+        summarize-verifier
+          bind name, 'cubical'
+          bind ran, true
+          bind findings, cubical-findings
+          bind detail, 'cubical: {cubical-isolation-policy()}'
+
+  # Aggregate report totals
+  flex passed-count, 0
+  flex failed-count, 0
+
+  walk statuses
+    take entry
+
+    fork test, entry.passed
+      hold
+        save passed-count, add(passed-count, 1)
+      miss
+        save failed-count, add(failed-count, 1)
+
+  firm total-errors, count-finding-errors(all-findings.items)
+  firm total-warnings, count-finding-warnings(all-findings.items)
+  firm all-passed, is-equal(failed-count, 0)
+  flex summary-line
+    'deep verifiers passed ({passed-count}/{statuses.length} clean, {total-warnings} warnings)'
+
+  fork test, not(all-passed)
+    hold
+      save summary-line
+        'deep verifiers failed ({failed-count}/{statuses.length} failed, {total-errors} errors, {total-warnings} warnings)'
+
+  back
+    make deep-verification-report
+      bind passed, all-passed
+      bind verifier-count, statuses.length
+      bind passed-count, passed-count
+      bind failed-count, failed-count
+      bind error-count, total-errors
+      bind warning-count, total-warnings
+      bind statuses, statuses
+      bind findings, all-findings.items
+      bind summary, summary-line
