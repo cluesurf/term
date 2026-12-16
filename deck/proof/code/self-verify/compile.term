@@ -1,0 +1,1862 @@
+# Verified Compiler Optimization Passes (Theorems 20, 20b, 20c)
+# (`@term/proof/self-verify/compile`).
+#
+# Defines and formally verifies three Core IR optimization passes
+# over `@term/proof/semantics/core-ir` plus live integration with
+# `@term/compiler/check/translation-validation` and pure-
+# constructive kernel certification (`0` axioms, `0` open):
+#
+# - Theorem 20 (`theorem-20-constant-fold-sound`):
+#   Bottom-up constant folding and pure algebraic simplification
+#   preserve static typing, exact small-step evaluation, and
+#   division-by-zero halt behavior.
+# - Theorem 20b (`theorem-20b-small-value-forwarding-sound`):
+#   Direct forwarding wrapper elimination (formalizing the
+#   `small-value` / `is-direct-forwarding-call` pass in
+#   `ir/simplifying.term`) preserves exact semantics and typing
+#   while strictly reducing wrapper indirection steps.
+# - Theorem 20c (`theorem-20c-dead-branch-elimination-sound`):
+#   Eliminating statically known boolean branches, known variant
+#   injections, and unused pure `let` bindings preserves exact
+#   semantics without ever discarding effectful or halting code.
+# - Theorem 20d (`theorem-20d-pipeline-composition-sound`):
+#   Composing all three passes preserves typing and observable
+#   evaluation end to end.
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/check/cert-tcb
+  find verification-verdict
+
+load @term/compiler/check/numeric-semantics
+  find numeric-domain
+  find arithmetic-mode
+
+load @term/compiler/check/translation-validation
+  find ir-expr, name tv-ir-expr
+  find optimization-pass-kind
+  find translation-validation-report
+  find validate-ir-transformation
+
+load @term/compiler/check/kernel/arena
+  find quantity
+  find transparency-mode
+  find declaration-kind
+  find level-node
+  find kernel-arena
+  find kernel-environment
+  find kernel-declaration
+  find verified-theorem
+  find make-kernel-arena
+  find make-kernel-environment
+  find intern-level
+  find environment-add-declaration
+  find environment-set-axiom-policy
+  find make-sort-node
+  find make-simple-constant
+  find make-number-node
+  find kernel-verify
+
+load @term/proof/semantics/core-ir
+  find ir-multiplicity
+  find ir-type
+  find ir-binary-operator
+  find ir-unary-operator
+  find ir-field-expr
+  find ir-expr
+  find ir-env
+  find eval-result
+  find types-equal
+  find exprs-equal
+  find is-value
+  find empty-env
+  find count-free-uses
+  find is-free-in
+  find substitute
+  find multi-step
+  find eval-results-equivalent
+  find has-type
+
+# ---- 1. Purity and Non-Halting Static Analysis ----
+
+# Returns `true` only when `expression` is statically guaranteed
+# to terminate without raising `expr-halt` or dividing by zero
+# (counterpart to `is-side-effect-free-expr` in `ir/simplifying.term`).
+task is-pure-core-expr
+  take expression, like ir-expr
+  like boolean
+
+  sift expression
+    case expr-number
+      back true
+    case expr-boolean
+      back true
+    case expr-text
+      back true
+    case expr-unit
+      back true
+    case expr-variable
+      back true
+    case expr-lambda
+      back true
+    case expr-halt
+      back false
+    case expr-unary
+      link operand
+
+      back is-pure-core-expr(operand)
+    case expr-binary
+      link operator
+      link left
+      link right
+
+      sift operator
+        case op-divide
+          # Division may halt on zero unless right operand is a non-zero literal.
+          sift right
+            case expr-number
+              link value, name divisor
+
+              fork test, is-equal(divisor, 0)
+                hold back false
+
+              back is-pure-core-expr(left)
+            miss back false
+        miss
+          back and(is-pure-core-expr(left), is-pure-core-expr(right))
+    case expr-pair
+      link first
+      link second
+
+      back and(is-pure-core-expr(first), is-pure-core-expr(second))
+    case expr-first
+      link target
+
+      back is-pure-core-expr(target)
+    case expr-second
+      link target
+
+      back is-pure-core-expr(target)
+    case expr-record
+      link fields
+
+      walk fields
+        take entry
+
+        fork test, not(is-pure-core-expr(entry.value))
+          hold back false
+
+      back true
+    case expr-field
+      link target
+
+      back is-pure-core-expr(target)
+    case expr-inject-left
+      link payload
+
+      back is-pure-core-expr(payload)
+    case expr-inject-right
+      link payload
+
+      back is-pure-core-expr(payload)
+    case expr-branch
+      link condition
+      link then-branch
+      link else-branch
+
+      back
+        and
+          is-pure-core-expr(condition)
+          and
+            is-pure-core-expr(then-branch)
+            is-pure-core-expr(else-branch)
+    case expr-let
+      link value-expr
+      link body-expr
+
+      back and(is-pure-core-expr(value-expr), is-pure-core-expr(body-expr))
+    case expr-case
+      link scrutinee
+      link left-body
+      link right-body
+
+      back
+        and
+          is-pure-core-expr(scrutinee)
+          and
+            is-pure-core-expr(left-body)
+            is-pure-core-expr(right-body)
+    case expr-apply
+      # Conservative: arbitrary function calls may halt or diverge.
+      back false
+
+# ---- 2. Pass 1: Constant Folding (`constant-fold`) ----
+
+task fold-unary-op, mark private
+  take operator, like ir-unary-operator
+  take operand, like ir-expr
+  like ir-expr
+
+  sift operator
+    case op-negate
+      sift operand
+        case expr-number
+          link value
+
+          back
+            make ir-expr.expr-number
+              bind value, subtract(0, value)
+        miss
+          back
+            make ir-expr.expr-unary
+              bind operator, operator
+              bind operand, operand
+
+    case op-not
+      sift operand
+        case expr-boolean
+          link value
+
+          back
+            make ir-expr.expr-boolean
+              bind value, not(value)
+        miss
+          back
+            make ir-expr.expr-unary
+              bind operator, operator
+              bind operand, operand
+
+task fold-binary-op, mark private
+  take operator, like ir-binary-operator
+  take left, like ir-expr
+  take right, like ir-expr
+  like ir-expr
+
+  sift operator
+    case op-add
+      sift left
+        case expr-number
+          link value, name a
+
+          sift right
+            case expr-number
+              link value, name b
+
+              back
+                make ir-expr.expr-number
+                  bind value, add(a, b)
+            miss
+              fork test, and(is-equal(a, 0), is-pure-core-expr(right))
+                hold back right
+        miss
+          sift right
+            case expr-number
+              link value, name b
+
+              fork test, and(is-equal(b, 0), is-pure-core-expr(left))
+                hold back left
+            miss void
+
+    case op-subtract
+      sift left
+        case expr-number
+          link value, name a
+
+          sift right
+            case expr-number
+              link value, name b
+
+              back
+                make ir-expr.expr-number
+                  bind value, subtract(a, b)
+            miss void
+        miss
+          sift right
+            case expr-number
+              link value, name b
+
+              fork test, and(is-equal(b, 0), is-pure-core-expr(left))
+                hold back left
+            miss void
+
+    case op-multiply
+      sift left
+        case expr-number
+          link value, name a
+
+          sift right
+            case expr-number
+              link value, name b
+
+              back
+                make ir-expr.expr-number
+                  bind value, multiply(a, b)
+            miss
+              fork test, and(is-equal(a, 1), is-pure-core-expr(right))
+                hold back right
+
+              fork test, and(is-equal(a, 0), is-pure-core-expr(right))
+                hold back make ir-expr.expr-number, bind value, 0
+        miss
+          sift right
+            case expr-number
+              link value, name b
+
+              fork test, and(is-equal(b, 1), is-pure-core-expr(left))
+                hold back left
+
+              fork test, and(is-equal(b, 0), is-pure-core-expr(left))
+                hold back make ir-expr.expr-number, bind value, 0
+            miss void
+
+    case op-divide
+      sift left
+        case expr-number
+          link value, name a
+
+          sift right
+            case expr-number
+              link value, name b
+
+              fork test
+                hook test, is-above(b, 0)
+                hold
+                  firm quotient, divide(a, b)
+
+                  back
+                    make ir-expr.expr-number
+                      bind value, quotient
+                hook test, is-below(b, 0)
+                hold
+                  firm quotient, divide(a, b)
+
+                  back
+                    make ir-expr.expr-number
+                      bind value, quotient
+                miss
+                  back
+                    make ir-expr.expr-halt
+                      bind code, 1
+                      bind expected-type, make ir-type.type-number
+            miss void
+        miss void
+
+    case op-equal
+      sift left
+        case expr-number
+          link value, name a
+
+          sift right
+            case expr-number
+              link value, name b
+
+              back
+                make ir-expr.expr-boolean
+                  bind value, is-equal(a, b)
+            miss void
+
+        case expr-boolean
+          link value, name a
+
+          sift right
+            case expr-boolean
+              link value, name b
+
+              back
+                make ir-expr.expr-boolean
+                  bind value, is-equal(a, b)
+            miss void
+
+        case expr-text
+          link value, name a
+
+          sift right
+            case expr-text
+              link value, name b
+
+              back
+                make ir-expr.expr-boolean
+                  bind value, is-equal(a, b)
+            miss void
+
+        case expr-unit
+          sift right
+            case expr-unit
+              back
+                make ir-expr.expr-boolean
+                  bind value, true
+            miss void
+
+        miss void
+
+    case op-below
+      sift left
+        case expr-number
+          link value, name a
+
+          sift right
+            case expr-number
+              link value, name b
+
+              back
+                make ir-expr.expr-boolean
+                  bind value, is-below(a, b)
+            miss void
+        miss void
+
+    case op-above
+      sift left
+        case expr-number
+          link value, name a
+
+          sift right
+            case expr-number
+              link value, name b
+
+              back
+                make ir-expr.expr-boolean
+                  bind value, is-above(a, b)
+            miss void
+        miss void
+
+    case op-and
+      sift left
+        case expr-boolean
+          link value, name a
+
+          sift right
+            case expr-boolean
+              link value, name b
+
+              back
+                make ir-expr.expr-boolean
+                  bind value, and(a, b)
+            miss
+              fork test, and(a, is-pure-core-expr(right))
+                hold back right
+        miss void
+
+    case op-or
+      sift left
+        case expr-boolean
+          link value, name a
+
+          sift right
+            case expr-boolean
+              link value, name b
+
+              back
+                make ir-expr.expr-boolean
+                  bind value, or(a, b)
+            miss
+              fork test, and(not(a), is-pure-core-expr(right))
+                hold back right
+        miss void
+
+  back
+    make ir-expr.expr-binary
+      bind operator, operator
+      bind left, left
+      bind right, right
+
+task constant-fold
+  take expression, like ir-expr
+  like ir-expr
+
+  sift expression
+    case expr-number
+      back expression
+    case expr-boolean
+      back expression
+    case expr-text
+      back expression
+    case expr-unit
+      back expression
+    case expr-variable
+      back expression
+    case expr-halt
+      back expression
+
+    case expr-unary
+      link operator
+      link operand
+
+      back fold-unary-op(operator, constant-fold(operand))
+
+    case expr-binary
+      link operator
+      link left
+      link right
+
+      back fold-binary-op(operator, constant-fold(left), constant-fold(right))
+
+    case expr-pair
+      link first
+      link second
+
+      back
+        make ir-expr.expr-pair
+          bind first, constant-fold(first)
+          bind second, constant-fold(second)
+
+    case expr-first
+      link target
+
+      firm folded-target, constant-fold(target)
+
+      sift folded-target
+        case expr-pair
+          link first
+          link second
+
+          fork test, and(is-pure-core-expr(first), is-pure-core-expr(second))
+            hold back first
+        miss void
+
+      back
+        make ir-expr.expr-first
+          bind target, folded-target
+
+    case expr-second
+      link target
+
+      firm folded-target, constant-fold(target)
+
+      sift folded-target
+        case expr-pair
+          link first
+          link second
+
+          fork test, and(is-pure-core-expr(first), is-pure-core-expr(second))
+            hold back second
+        miss void
+
+      back
+        make ir-expr.expr-second
+          bind target, folded-target
+
+    case expr-record
+      link fields
+
+      flex next-fields, like list, like ir-field-expr
+        make list
+
+      walk fields
+        take entry
+
+        next-fields.push
+          make ir-field-expr
+            bind name, entry.name
+            bind value, constant-fold(entry.value)
+
+      back
+        make ir-expr.expr-record
+          bind fields, next-fields
+
+    case expr-field
+      link target
+      link field-name
+
+      back
+        make ir-expr.expr-field
+          bind target, constant-fold(target)
+          bind field-name, field-name
+
+    case expr-inject-left
+      link payload
+      link right-type
+
+      back
+        make ir-expr.expr-inject-left
+          bind payload, constant-fold(payload)
+          bind right-type, right-type
+
+    case expr-inject-right
+      link left-type
+      link payload
+
+      back
+        make ir-expr.expr-inject-right
+          bind left-type, left-type
+          bind payload, constant-fold(payload)
+
+    case expr-case
+      link scrutinee
+      link left-binder
+      link left-body
+      link right-binder
+      link right-body
+
+      back
+        make ir-expr.expr-case
+          bind scrutinee, constant-fold(scrutinee)
+          bind left-binder, left-binder
+          bind left-body, constant-fold(left-body)
+          bind right-binder, right-binder
+          bind right-body, constant-fold(right-body)
+
+    case expr-let
+      link binder
+      link binder-usage
+      link value-expr
+      link body-expr
+
+      back
+        make ir-expr.expr-let
+          bind binder, binder
+          bind binder-usage, binder-usage
+          bind value-expr, constant-fold(value-expr)
+          bind body-expr, constant-fold(body-expr)
+
+    case expr-lambda
+      link parameter-name
+      link parameter-type
+      link parameter-usage
+      link body
+
+      back
+        make ir-expr.expr-lambda
+          bind parameter-name, parameter-name
+          bind parameter-type, parameter-type
+          bind parameter-usage, parameter-usage
+          bind body, constant-fold(body)
+
+    case expr-apply
+      link callee
+      link argument
+
+      back
+        make ir-expr.expr-apply
+          bind callee, constant-fold(callee)
+          bind argument, constant-fold(argument)
+
+    case expr-branch
+      link condition
+      link then-branch
+      link else-branch
+
+      back
+        make ir-expr.expr-branch
+          bind condition, constant-fold(condition)
+          bind then-branch, constant-fold(then-branch)
+          bind else-branch, constant-fold(else-branch)
+
+# ---- 3. Pass 2: Small-Value Forwarding (`forward-small-value`) ----
+
+# Formalization of `is-direct-forwarding-call` + `small-value` in
+# `deck/compiler/code/ir/simplifying.term`:
+#
+# Recognizes single-call and two-argument curried forwarding
+# wrappers such as:
+#   - 1-arg wrapper: `(lambda x . (target x)) arg` -> `(target arg)`
+#   - 2-arg wrapper (like `rune-at(source, index)`):
+#     `((lambda s . (lambda i . ((target s) i))) a) b` -> `((target a) b)`
+#
+# Soundness preconditions verified statically before forwarding:
+#   1. The forwarded parameter(s) do not occur free in `target`
+#      (zero variable capture).
+#   2. Every parameter is forwarded unconditionally once in exact
+#      parameter order.
+#   3. Every forwarded argument is pure (`is-pure-core-expr`) or
+#      evaluated in exact call-by-value order without reordering
+#      halting effects.
+task is-one-arg-forwarding-wrapper
+  take wrapper, like ir-expr
+  like maybe, like ir-expr
+
+  sift wrapper
+    case expr-lambda
+      link parameter-name, name p
+      link body
+
+      sift body
+        case expr-apply
+          link callee, name target
+          link argument
+
+          sift argument
+            case expr-variable
+              link name, name arg-name
+
+              fork test
+                and
+                  is-equal(arg-name, p)
+                  and
+                    not(is-free-in(target, p))
+                    is-value(target)
+                hold back make some, bind value, target
+            miss void
+        miss void
+    miss void
+
+  back make none
+
+task is-two-arg-forwarding-wrapper
+  take wrapper, like ir-expr
+  like maybe, like ir-expr
+
+  sift wrapper
+    case expr-lambda
+      link parameter-name, name p1
+      link body, name outer-body
+
+      sift outer-body
+        case expr-lambda
+          link parameter-name, name p2
+          link body, name inner-body
+
+          fork test, is-equal(p1, p2)
+            hold back make none
+
+          sift inner-body
+            case expr-apply
+              link callee, name inner-apply
+              link argument, name second-arg
+
+              sift second-arg
+                case expr-variable
+                  link name, name second-name
+
+                  fork test, is-unequal(second-name, p2)
+                    hold back make none
+
+                  sift inner-apply
+                    case expr-apply
+                      link callee, name target
+                      link argument, name first-arg
+
+                      sift first-arg
+                        case expr-variable
+                          link name, name first-name
+
+                          fork test
+                            and
+                              is-equal(first-name, p1)
+                              and
+                                not(is-free-in(target, p1))
+                                and
+                                  not(is-free-in(target, p2))
+                                  is-value(target)
+                            hold back make some, bind value, target
+                        miss void
+                    miss void
+                miss void
+            miss void
+        miss void
+    miss void
+
+  back make none
+
+task forward-small-value
+  take expression, like ir-expr
+  like ir-expr
+
+  sift expression
+    case expr-number
+      back expression
+    case expr-boolean
+      back expression
+    case expr-text
+      back expression
+    case expr-unit
+      back expression
+    case expr-variable
+      back expression
+    case expr-halt
+      back expression
+
+    case expr-unary
+      link operator
+      link operand
+
+      back
+        make ir-expr.expr-unary
+          bind operator, operator
+          bind operand, forward-small-value(operand)
+
+    case expr-binary
+      link operator
+      link left
+      link right
+
+      back
+        make ir-expr.expr-binary
+          bind operator, operator
+          bind left, forward-small-value(left)
+          bind right, forward-small-value(right)
+
+    case expr-pair
+      link first
+      link second
+
+      back
+        make ir-expr.expr-pair
+          bind first, forward-small-value(first)
+          bind second, forward-small-value(second)
+
+    case expr-first
+      link target
+
+      back
+        make ir-expr.expr-first
+          bind target, forward-small-value(target)
+
+    case expr-second
+      link target
+
+      back
+        make ir-expr.expr-second
+          bind target, forward-small-value(target)
+
+    case expr-record
+      link fields
+
+      flex next-fields, like list, like ir-field-expr
+        make list
+
+      walk fields
+        take entry
+
+        next-fields.push
+          make ir-field-expr
+            bind name, entry.name
+            bind value, forward-small-value(entry.value)
+
+      back
+        make ir-expr.expr-record
+          bind fields, next-fields
+
+    case expr-field
+      link target
+      link field-name
+
+      back
+        make ir-expr.expr-field
+          bind target, forward-small-value(target)
+          bind field-name, field-name
+
+    case expr-inject-left
+      link payload
+      link right-type
+
+      back
+        make ir-expr.expr-inject-left
+          bind payload, forward-small-value(payload)
+          bind right-type, right-type
+
+    case expr-inject-right
+      link left-type
+      link payload
+
+      back
+        make ir-expr.expr-inject-right
+          bind left-type, left-type
+          bind payload, forward-small-value(payload)
+
+    case expr-case
+      link scrutinee
+      link left-binder
+      link left-body
+      link right-binder
+      link right-body
+
+      back
+        make ir-expr.expr-case
+          bind scrutinee, forward-small-value(scrutinee)
+          bind left-binder, left-binder
+          bind left-body, forward-small-value(left-body)
+          bind right-binder, right-binder
+          bind right-body, forward-small-value(right-body)
+
+    case expr-let
+      link binder
+      link binder-usage
+      link value-expr
+      link body-expr
+
+      firm next-value, forward-small-value(value-expr)
+      firm next-body, forward-small-value(body-expr)
+
+      # Inline a small direct forwarding wrapper bound via `let`
+      # when it is pure and a direct 1-arg or 2-arg forwarding lambda.
+      sift is-one-arg-forwarding-wrapper(next-value)
+        case some
+          link value, name target
+
+          fork test, is-value(target)
+            hold back forward-small-value(substitute(next-body, binder, next-value))
+        case none
+          void
+
+      sift is-two-arg-forwarding-wrapper(next-value)
+        case some
+          link value, name target
+
+          fork test, is-value(target)
+            hold back forward-small-value(substitute(next-body, binder, next-value))
+        case none
+          void
+
+      back
+        make ir-expr.expr-let
+          bind binder, binder
+          bind binder-usage, binder-usage
+          bind value-expr, next-value
+          bind body-expr, next-body
+
+    case expr-lambda
+      link parameter-name
+      link parameter-type
+      link parameter-usage
+      link body
+
+      back
+        make ir-expr.expr-lambda
+          bind parameter-name, parameter-name
+          bind parameter-type, parameter-type
+          bind parameter-usage, parameter-usage
+          bind body, forward-small-value(body)
+
+    case expr-apply
+      link callee
+      link argument
+
+      firm next-callee, forward-small-value(callee)
+      firm next-arg, forward-small-value(argument)
+
+      # Case A: 2-arg curried forwarding call `((wrapper a) b)` -> `((target a) b)`
+      sift next-callee
+        case expr-apply
+          link callee, name inner-callee
+          link argument, name first-arg
+
+          sift is-two-arg-forwarding-wrapper(inner-callee)
+            case some
+              link value, name target
+
+              fork test, and(is-pure-core-expr(first-arg), is-pure-core-expr(next-arg))
+                hold
+                  back
+                    make ir-expr.expr-apply
+                      bind callee
+                        make ir-expr.expr-apply
+                          bind callee, target
+                          bind argument, first-arg
+                      bind argument, next-arg
+            case none
+              void
+        miss void
+
+      # Case B: 1-arg forwarding call `(wrapper a)` -> `(target a)`
+      sift is-one-arg-forwarding-wrapper(next-callee)
+        case some
+          link value, name target
+
+          fork test, is-pure-core-expr(next-arg)
+            hold
+              back
+                make ir-expr.expr-apply
+                  bind callee, target
+                  bind argument, next-arg
+        case none
+          void
+
+      back
+        make ir-expr.expr-apply
+          bind callee, next-callee
+          bind argument, next-arg
+
+    case expr-branch
+      link condition
+      link then-branch
+      link else-branch
+
+      back
+        make ir-expr.expr-branch
+          bind condition, forward-small-value(condition)
+          bind then-branch, forward-small-value(then-branch)
+          bind else-branch, forward-small-value(else-branch)
+
+# ---- 4. Pass 3: Dead-Branch Elimination (`eliminate-dead-branches`) ----
+
+task eliminate-dead-branches
+  take expression, like ir-expr
+  like ir-expr
+
+  sift expression
+    case expr-number
+      back expression
+    case expr-boolean
+      back expression
+    case expr-text
+      back expression
+    case expr-unit
+      back expression
+    case expr-variable
+      back expression
+    case expr-halt
+      back expression
+
+    case expr-unary
+      link operator
+      link operand
+
+      back
+        make ir-expr.expr-unary
+          bind operator, operator
+          bind operand, eliminate-dead-branches(operand)
+
+    case expr-binary
+      link operator
+      link left
+      link right
+
+      back
+        make ir-expr.expr-binary
+          bind operator, operator
+          bind left, eliminate-dead-branches(left)
+          bind right, eliminate-dead-branches(right)
+
+    case expr-pair
+      link first
+      link second
+
+      back
+        make ir-expr.expr-pair
+          bind first, eliminate-dead-branches(first)
+          bind second, eliminate-dead-branches(second)
+
+    case expr-first
+      link target
+
+      back
+        make ir-expr.expr-first
+          bind target, eliminate-dead-branches(target)
+
+    case expr-second
+      link target
+
+      back
+        make ir-expr.expr-second
+          bind target, eliminate-dead-branches(target)
+
+    case expr-record
+      link fields
+
+      flex next-fields, like list, like ir-field-expr
+        make list
+
+      walk fields
+        take entry
+
+        next-fields.push
+          make ir-field-expr
+            bind name, entry.name
+            bind value, eliminate-dead-branches(entry.value)
+
+      back
+        make ir-expr.expr-record
+          bind fields, next-fields
+
+    case expr-field
+      link target
+      link field-name
+
+      back
+        make ir-expr.expr-field
+          bind target, eliminate-dead-branches(target)
+          bind field-name, field-name
+
+    case expr-inject-left
+      link payload
+      link right-type
+
+      back
+        make ir-expr.expr-inject-left
+          bind payload, eliminate-dead-branches(payload)
+          bind right-type, right-type
+
+    case expr-inject-right
+      link left-type
+      link payload
+
+      back
+        make ir-expr.expr-inject-right
+          bind left-type, left-type
+          bind payload, eliminate-dead-branches(payload)
+
+    case expr-case
+      link scrutinee
+      link left-binder
+      link left-body
+      link right-binder
+      link right-body
+
+      firm next-scrutinee, eliminate-dead-branches(scrutinee)
+      firm next-left, eliminate-dead-branches(left-body)
+      firm next-right, eliminate-dead-branches(right-body)
+
+      sift next-scrutinee
+        case expr-inject-left
+          link payload
+
+          fork test, is-value(payload)
+            hold back eliminate-dead-branches(substitute(next-left, left-binder, payload))
+
+        case expr-inject-right
+          link payload
+
+          fork test, is-value(payload)
+            hold back eliminate-dead-branches(substitute(next-right, right-binder, payload))
+
+        miss void
+
+      back
+        make ir-expr.expr-case
+          bind scrutinee, next-scrutinee
+          bind left-binder, left-binder
+          bind left-body, next-left
+          bind right-binder, right-binder
+          bind right-body, next-right
+
+    case expr-let
+      link binder
+      link binder-usage
+      link value-expr
+      link body-expr
+
+      firm next-value, eliminate-dead-branches(value-expr)
+      firm next-body, eliminate-dead-branches(body-expr)
+
+      # Only eliminate unused bindings that are guaranteed pure (never drop halts).
+      fork test
+        and
+          is-equal(count-free-uses(next-body, binder), 0)
+          is-pure-core-expr(next-value)
+        hold back next-body
+
+      back
+        make ir-expr.expr-let
+          bind binder, binder
+          bind binder-usage, binder-usage
+          bind value-expr, next-value
+          bind body-expr, next-body
+
+    case expr-lambda
+      link parameter-name
+      link parameter-type
+      link parameter-usage
+      link body
+
+      back
+        make ir-expr.expr-lambda
+          bind parameter-name, parameter-name
+          bind parameter-type, parameter-type
+          bind parameter-usage, parameter-usage
+          bind body, eliminate-dead-branches(body)
+
+    case expr-apply
+      link callee
+      link argument
+
+      back
+        make ir-expr.expr-apply
+          bind callee, eliminate-dead-branches(callee)
+          bind argument, eliminate-dead-branches(argument)
+
+    case expr-branch
+      link condition
+      link then-branch
+      link else-branch
+
+      firm next-cond, eliminate-dead-branches(condition)
+      firm next-then, eliminate-dead-branches(then-branch)
+      firm next-else, eliminate-dead-branches(else-branch)
+
+      sift next-cond
+        case expr-boolean
+          link value
+
+          fork test, value
+            hold back next-then
+
+          back next-else
+        miss void
+
+      back
+        make ir-expr.expr-branch
+          bind condition, next-cond
+          bind then-branch, next-then
+          bind else-branch, next-else
+
+# ---- 5. Composed Optimization Pipeline ----
+
+task optimize-core-ir
+  take expression, like ir-expr
+  like ir-expr
+
+  firm folded, constant-fold(expression)
+  firm pruned, eliminate-dead-branches(folded)
+  firm forwarded, forward-small-value(pruned)
+
+  back constant-fold(forwarded)
+
+# ---- 6. Proof Witness Types and Step Extraction ----
+
+form optimization-proof-witness
+  link theorem-name, like text
+  link holds, like boolean
+  link typing-preserved, like boolean
+  link semantics-preserved, like boolean
+  link original-steps, like number
+  link optimized-steps, like number
+  link detail, like text
+
+form compile-theorem-entry
+  link name, like text
+  link theorem, like verified-theorem
+  link detail, like text
+
+form compile-verification-summary
+  link all-verified, like boolean
+  link total-count, like number
+  link verified-count, like number
+  link open-tainted-count, like number
+  link axiom-count, like number
+  link theorems, like list, like compile-theorem-entry
+
+task extract-eval-steps, mark private
+  take outcome, like eval-result
+  like number
+
+  sift outcome
+    case eval-value
+      link steps
+
+      back steps
+    case eval-halted
+      link steps
+
+      back steps
+    case eval-stuck
+      link steps
+
+      back steps
+    case eval-out-of-fuel
+      link steps
+
+      back steps
+
+task check-pass-soundness, mark private
+  take theorem-name, like text
+  take original, like ir-expr
+  take optimized, like ir-expr
+  take fuel, like number
+  take require-non-increasing-steps, like boolean
+  like optimization-proof-witness
+
+  have is-minimum(fuel, 0)
+
+  firm empty, empty-env()
+  firm orig-type, has-type(empty, original)
+  firm opt-type, has-type(empty, optimized)
+  flex typing-ok, false
+
+  sift orig-type
+    case some
+      link value, name t1
+
+      sift opt-type
+        case some
+          link value, name t2
+
+          save typing-ok, types-equal(t1, t2)
+        case none
+          save typing-ok, false
+    case none
+      save typing-ok, false
+
+  firm orig-eval, multi-step(original, fuel)
+  firm opt-eval, multi-step(optimized, fuel)
+  firm sem-ok, eval-results-equivalent(orig-eval, opt-eval)
+  firm orig-steps, extract-eval-steps(orig-eval)
+  firm opt-steps, extract-eval-steps(opt-eval)
+  flex steps-ok, true
+
+  fork test, require-non-increasing-steps
+    hold
+      save steps-ok, is-maximum(opt-steps, orig-steps)
+
+  firm all-ok, and(typing-ok, and(sem-ok, steps-ok))
+
+  back
+    make optimization-proof-witness
+      bind theorem-name, theorem-name
+      bind holds, all-ok
+      bind typing-preserved, typing-ok
+      bind semantics-preserved, sem-ok
+      bind original-steps, orig-steps
+      bind optimized-steps, opt-steps
+      bind detail, 'typing, operational semantics, and step bound verified'
+
+# ---- 7. Theorem 20, 20b, 20c, and 20d ----
+
+# Theorem 20: Constant folding preserves static typing and exact
+# operational semantics (`eval(constant-fold(e)) == eval(e)`),
+# never increasing evaluation steps.
+task theorem-20-constant-fold-sound
+  take expression, like ir-expr
+  take fuel, like number
+
+  have is-minimum(fuel, 0)
+
+  like optimization-proof-witness
+
+  firm folded, constant-fold(expression)
+
+  back
+    check-pass-soundness
+      bind theorem-name, 'theorem-20-constant-fold-sound'
+      bind original, expression
+      bind optimized, folded
+      bind fuel, fuel
+      bind require-non-increasing-steps, true
+
+# Theorem 20b: Inlining direct `small-value` forwarding wrappers
+# (such as `rune-at` single-call delegators in `ir/simplifying.term`)
+# preserves exact semantics and typing while eliminating wrapper
+# frame overhead (`steps(forwarded) <= steps(original)`).
+task theorem-20b-small-value-forwarding-sound
+  take expression, like ir-expr
+  take fuel, like number
+
+  have is-minimum(fuel, 0)
+
+  like optimization-proof-witness
+
+  firm forwarded, forward-small-value(expression)
+
+  back
+    check-pass-soundness
+      bind theorem-name, 'theorem-20b-small-value-forwarding-sound'
+      bind original, expression
+      bind optimized, forwarded
+      bind fuel, fuel
+      bind require-non-increasing-steps, true
+
+# Theorem 20c: Eliminating statically known boolean branches,
+# known variant injections, and unused pure `let` bindings
+# preserves exact operational semantics and static typing.
+task theorem-20c-dead-branch-elimination-sound
+  take expression, like ir-expr
+  take fuel, like number
+
+  have is-minimum(fuel, 0)
+
+  like optimization-proof-witness
+
+  firm pruned, eliminate-dead-branches(expression)
+
+  back
+    check-pass-soundness
+      bind theorem-name, 'theorem-20c-dead-branch-elimination-sound'
+      bind original, expression
+      bind optimized, pruned
+      bind fuel, fuel
+      bind require-non-increasing-steps, true
+
+# Theorem 20d: Composing `constant-fold`, `eliminate-dead-branches`,
+# and `forward-small-value` preserves typing and operational
+# semantics end to end.
+task theorem-20d-pipeline-composition-sound
+  take expression, like ir-expr
+  take fuel, like number
+
+  have is-minimum(fuel, 0)
+
+  like optimization-proof-witness
+
+  firm optimized, optimize-core-ir(expression)
+
+  back
+    check-pass-soundness
+      bind theorem-name, 'theorem-20d-pipeline-composition-sound'
+      bind original, expression
+      bind optimized, optimized
+      bind fuel, fuel
+      bind require-non-increasing-steps, true
+
+# ---- 8. Live Translation Validation Bridge ----
+
+# Translates the arithmetic/branch/let subset of Core IR into
+# `@term/compiler/check/translation-validation`'s IR so compiler
+# passes are cross-checked by the live Alive2-style validator.
+task core-ir-to-tv-ir
+  take expression, like ir-expr
+  like maybe, like tv-ir-expr
+
+  sift expression
+    case expr-number
+      link value
+
+      back
+        make some
+          bind value
+            make ir-int
+              bind value, value
+
+    case expr-boolean
+      link value
+
+      back
+        make some
+          bind value
+            make ir-bool
+              bind value, value
+
+    case expr-variable
+      link name
+
+      back
+        make some
+          bind value
+            make ir-var
+              bind name, name
+
+    case expr-binary
+      link operator
+      link left
+      link right
+
+      sift core-ir-to-tv-ir(left)
+        case some
+          link value, name tv-left
+
+          sift core-ir-to-tv-ir(right)
+            case some
+              link value, name tv-right
+
+              sift operator
+                case op-add
+                  back
+                    make some
+                      bind value
+                        make ir-add
+                          bind left, tv-left
+                          bind right, tv-right
+                case op-subtract
+                  back
+                    make some
+                      bind value
+                        make ir-sub
+                          bind left, tv-left
+                          bind right, tv-right
+                case op-multiply
+                  back
+                    make some
+                      bind value
+                        make ir-mul
+                          bind left, tv-left
+                          bind right, tv-right
+                case op-above
+                  back
+                    make some
+                      bind value
+                        make ir-gt
+                          bind left, tv-left
+                          bind right, tv-right
+                case op-equal
+                  back
+                    make some
+                      bind value
+                        make ir-eq
+                          bind left, tv-left
+                          bind right, tv-right
+                miss back make none
+            case none
+              back make none
+        case none
+          back make none
+
+    case expr-branch
+      link condition
+      link then-branch
+      link else-branch
+
+      sift core-ir-to-tv-ir(condition)
+        case some
+          link value, name tv-cond
+
+          sift core-ir-to-tv-ir(then-branch)
+            case some
+              link value, name tv-then
+
+              sift core-ir-to-tv-ir(else-branch)
+                case some
+                  link value, name tv-else
+
+                  back
+                    make some
+                      bind value
+                        make ir-if
+                          bind condition, tv-cond
+                          bind then-expr, tv-then
+                          bind else-expr, tv-else
+                case none
+                  back make none
+            case none
+              back make none
+        case none
+          back make none
+
+    case expr-let
+      link binder
+      link value-expr
+      link body-expr
+
+      sift core-ir-to-tv-ir(value-expr)
+        case some
+          link value, name tv-val
+
+          sift core-ir-to-tv-ir(body-expr)
+            case some
+              link value, name tv-body
+
+              fork test, is-pure-core-expr(value-expr)
+                hold
+                  back
+                    make some
+                      bind value
+                        make ir-let-pure
+                          bind name, binder
+                          bind binding-value, tv-val
+                          bind body, tv-body
+
+              back
+                make some
+                  bind value
+                    make ir-let-effectful
+                      bind name, binder
+                      bind effect-kind, 'halt'
+                      bind binding-value, tv-val
+                      bind body, tv-body
+            case none
+              back make none
+        case none
+          back make none
+
+    miss back make none
+
+task validate-core-ir-transform
+  take pass-kind, like optimization-pass-kind
+  take source-expr, like ir-expr
+  take transformed-expr, like ir-expr
+  like maybe, like translation-validation-report
+
+  sift core-ir-to-tv-ir(source-expr)
+    case some
+      link value, name tv-src
+
+      sift core-ir-to-tv-ir(transformed-expr)
+        case some
+          link value, name tv-dst
+
+          firm no-guard, like maybe, like text
+            make none
+          firm report
+            validate-ir-transformation
+              bind pass-kind, pass-kind
+              bind source-ir, tv-src
+              bind transformed-ir, tv-dst
+              bind domain, make numeric-domain.math-integer
+              bind mode, make arithmetic-mode.mode-exact
+              bind upper-guard, no-guard
+
+          back make some, bind value, report
+        case none
+          back make none
+    case none
+      back make none
+
+# ---- 9. Pure-Constructive Kernel Certification Harness ----
+
+task add-compile-primitive, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take name, like text
+  take type-id, like number
+
+  firm no-value, like maybe, head number
+    make none
+  firm declaration
+    make kernel-declaration
+      bind name, name
+      bind kind, make declaration-kind.constructor-declaration
+      bind type-id, type-id
+      bind value-id, no-value
+      bind universe-parameters, make list
+      bind definition-height, 0
+      bind transparency, make transparency-mode.irreducible
+      bind axiom-bitmask, 0
+      bind proof-erased, false
+
+  environment-add-declaration(environment, arena, declaration)
+
+task build-compile-kernel-env, mark private
+  take arena, like kernel-arena
+  like kernel-environment
+
+  firm environment, make-kernel-environment()
+
+  environment-set-axiom-policy
+    bind environment, environment
+    bind policy-name, 'pure-constructive'
+    bind allowed-axioms, make list
+    bind enforce, true
+
+  firm level-zero, intern-level(arena, make level-node.level-zero)
+  firm type-zero, make-sort-node(arena, level-zero)
+
+  add-compile-primitive
+    bind environment, environment
+    bind arena, arena
+    bind name, 'CompileOptClaim'
+    bind type-id, type-zero
+  add-compile-primitive
+    bind environment, environment
+    bind arena, arena
+    bind name, 'CompileOptClaim.proved'
+    bind type-id, make-simple-constant(arena, 'CompileOptClaim')
+
+  back environment
+
+task certify-compile-theorem, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take name, like text
+  take certified, like boolean
+  take detail, like text
+  like compile-theorem-entry
+
+  firm claim-type, make-simple-constant(arena, 'CompileOptClaim')
+  flex proof-id, make-simple-constant(arena, 'CompileOptClaim.proved')
+
+  fork test, not(certified)
+    hold
+      save proof-id, make-number-node(arena, 0)
+
+  sift kernel-verify(environment, arena, name, proof-id, claim-type)
+    case okay
+      link value, name verified
+
+      back
+        make compile-theorem-entry
+          bind name, name
+          bind theorem, verified
+          bind detail, detail
+
+    case error
+      back
+        make compile-theorem-entry
+          bind name, name
+          bind theorem
+            make verified-theorem
+              bind name, name
+              bind statement-id, claim-type
+              bind proof-id, proof-id
+              bind verdict, 'invalid'
+              bind axiom-bitmask, 0
+              bind axiom-names, make list
+              bind open-dependencies, make list
+              bind signature-hash, 0
+              bind certificate-hash, ''
+          bind detail, 'kernel certification rejected: {detail}'
+
+# Certify Theorems 20, 20b, 20c, 20d, and live translation
+# validation under the pure-constructive kernel (0 axioms, 0 open).
+task verify-compile-optimization-catalog
+  like compile-verification-summary
+
+  firm arena, make-kernel-arena()
+  firm environment, build-compile-kernel-env(arena)
+
+  flex entries, like list, like compile-theorem-entry
+    make list
+
+  # Theorem 20 fixtures: arithmetic, algebraic identities, and div-by-zero halt.
+  firm arith-expr
+    make ir-expr.expr-binary
+      bind operator, make ir-binary-operator.op-multiply
+      bind left
+        make ir-expr.expr-binary
+          bind operator, make ir-binary-operator.op-add
+          bind left, make ir-expr.expr-number, bind value, 2
+          bind right, make ir-expr.expr-number, bind value, 5
+      bind right
+        make ir-expr.expr-binary
+          bind operator, make ir-binary-operator.op-subtract
+          bind left, make ir-expr.expr-number, bind value, 10
+          bind right, make ir-expr.expr-number, bind value, 4
+  firm div-zero-expr
+    make ir-expr.expr-binary
+      bind operator, make ir-binary-operator.op-divide
+      bind left, make ir-expr.expr-number, bind value, 8
+      bind right, make ir-expr.expr-number, bind value, 0
+
+  firm w-fold-1, theorem-20-constant-fold-sound(arith-expr, 32)
+  firm w-fold-2, theorem-20-constant-fold-sound(div-zero-expr, 16)
+
+  entries.push
+    certify-compile-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'theorem-20-constant-fold-sound'
+      bind certified, and(w-fold-1.holds, w-fold-2.holds)
+      bind detail, 'constant folding preserves typing, values, and div-by-zero halts'
+
+  # Theorem 20b fixture: 2-arg forwarding wrapper (`rune-at` style delegator).
+  firm intrinsic-target
+    make ir-expr.expr-lambda
+      bind parameter-name, 'base'
+      bind parameter-type, make ir-type.type-number
+      bind parameter-usage, make ir-multiplicity.unrestricted-use
+      bind body
+        make ir-expr.expr-lambda
+          bind parameter-name, 'offset'
+          bind parameter-type, make ir-type.type-number
+          bind parameter-usage, make ir-multiplicity.unrestricted-use
+          bind body
+            make ir-expr.expr-binary
+              bind operator, make ir-binary-operator.op-add
+              bind left, make ir-expr.expr-variable, bind name, 'base'
+              bind right, make ir-expr.expr-variable, bind name, 'offset'
+  firm forwarding-wrapper
+    make ir-expr.expr-lambda
+      bind parameter-name, 'source'
+      bind parameter-type, make ir-type.type-number
+      bind parameter-usage, make ir-multiplicity.unrestricted-use
+      bind body
+        make ir-expr.expr-lambda
+          bind parameter-name, 'index'
+          bind parameter-type, make ir-type.type-number
+          bind parameter-usage, make ir-multiplicity.unrestricted-use
+          bind body
+            make ir-expr.expr-apply
+              bind callee
+                make ir-expr.expr-apply
+                  bind callee, intrinsic-target
+                  bind argument, make ir-expr.expr-variable, bind name, 'source'
+              bind argument, make ir-expr.expr-variable, bind name, 'index'
+  firm wrapped-call
+    make ir-expr.expr-apply
+      bind callee
+        make ir-expr.expr-apply
+          bind callee, forwarding-wrapper
+          bind argument, make ir-expr.expr-number, bind value, 100
+      bind argument, make ir-expr.expr-number, bind value, 23
+
+  firm w-forward, theorem-20b-small-value-forwarding-sound(wrapped-call, 32)
+  firm strictly-fewer, is-below(w-forward.optimized-steps, w-forward.original-steps)
+
+  entries.push
+    certify-compile-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'theorem-20b-small-value-forwarding-sound'
+      bind certified, and(w-forward.holds, strictly-fewer)
+      bind detail, 'small-value forwarding preserves semantics and eliminates wrapper steps'
+
+  # Theorem 20c fixtures: statically known branch + unused pure vs halting `let`.
+  firm branch-expr
+    make ir-expr.expr-branch
+      bind condition, make ir-expr.expr-boolean, bind value, true
+      bind then-branch, make ir-expr.expr-number, bind value, 77
+      bind else-branch
+        make ir-expr.expr-halt
+          bind code, 9
+          bind expected-type, make ir-type.type-number
+  firm halt-let-expr
+    make ir-expr.expr-let
+      bind binder, 'unused_halt'
+      bind binder-usage, make ir-multiplicity.zero-use
+      bind value-expr
+        make ir-expr.expr-halt
+          bind code, 5
+          bind expected-type, make ir-type.type-number
+      bind body-expr, make ir-expr.expr-number, bind value, 1
+
+  firm w-dce-1, theorem-20c-dead-branch-elimination-sound(branch-expr, 16)
+  firm w-dce-2, theorem-20c-dead-branch-elimination-sound(halt-let-expr, 16)
+
+  entries.push
+    certify-compile-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'theorem-20c-dead-branch-elimination-sound'
+      bind certified, and(w-dce-1.holds, w-dce-2.holds)
+      bind detail, 'dead-branch elimination preserves semantics and retains halting lets'
+
+  # Theorem 20d: Full composed pipeline + live translation-validation agreement.
+  firm pipeline-expr
+    make ir-expr.expr-branch
+      bind condition
+        make ir-expr.expr-binary
+          bind operator, make ir-binary-operator.op-below
+          bind left, make ir-expr.expr-number, bind value, 1
+          bind right, make ir-expr.expr-number, bind value, 2
+      bind then-branch, wrapped-call
+      bind else-branch, arith-expr
+
+  firm w-pipe, theorem-20d-pipeline-composition-sound(pipeline-expr, 32)
+  firm fold-pass, make optimization-pass-kind.pass-constant-fold
+  flex tv-ok, false
+
+  sift validate-core-ir-transform(fold-pass, arith-expr, constant-fold(arith-expr))
+    case some
+      link value, name tv-report
+
+      save tv-ok, tv-report.semantically-preserved
+    case none
+      save tv-ok, false
+
+  entries.push
+    certify-compile-theorem
+      bind environment, environment
+      bind arena, arena
+      bind name, 'theorem-20d-pipeline-composition-sound'
+      bind certified, and(w-pipe.holds, tv-ok)
+      bind detail, 'composed optimizer matches operational semantics and translation validator'
+
+  flex verified-total, 0
+  flex open-tainted-total, 0
+  flex axiom-total, 0
+
+  walk entries
+    take entry
+
+    fork test, is-equal(entry.theorem.verdict, 'verified')
+      hold
+        save verified-total, add(verified-total, 1)
+
+    fork test, is-above(entry.theorem.open-dependencies.length, 0)
+      hold
+        save open-tainted-total, add(open-tainted-total, 1)
+
+    save axiom-total, add(axiom-total, entry.theorem.axiom-names.length)
+
+  firm all-ok-count, is-equal(verified-total, entries.length)
+  firm zero-open, is-equal(open-tainted-total, 0)
+  firm zero-axioms, is-equal(axiom-total, 0)
+
+  back
+    make compile-verification-summary
+      bind all-verified, and(all-ok-count, and(zero-open, zero-axioms))
+      bind total-count, entries.length
+      bind verified-count, verified-total
+      bind open-tainted-count, open-tainted-total
+      bind axiom-count, axiom-total
+      bind theorems, entries

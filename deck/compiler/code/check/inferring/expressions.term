@@ -90,6 +90,7 @@ load ../../compile/node
   find binary-op
   find unary-op
   find field-value
+  find function-param
   find closure-param
   find number-type
   find float-type
@@ -163,6 +164,7 @@ load ../substitution
   find commit-substitution
   find rollback-substitution
   find unify-types-deep
+  find is-form-subtype
   find effective-value-args
   find enter-level
   find leave-level
@@ -2406,6 +2408,39 @@ task method-candidates-of
   fork test, is-unequal(single, '')
     hold
       push(out, single)
+      back out
+
+  # Fall back to ancestor forms along a `mold` inheritance chain, closest parent first.
+  fork test, st.sub.form-ancestors.has(owner)
+    hold
+      flex ancestors, st.sub.form-ancestors.get(owner)
+      flex ancestor-index, subtract(ancestors.length, 1)
+
+      walk test
+        hook test, is-minimum(ancestor-index, 0)
+        hook hold
+          flex ancestor-name, get(ancestors, ancestor-index)
+
+          fork test, st.method-candidates.has(ancestor-name)
+            hold
+              flex ancestor-by-name, st.method-candidates.get(ancestor-name)
+              fork test, ancestor-by-name.has(name)
+                hold
+                  walk ancestor-by-name.get(name)
+                    take candidate
+                    fork test, not(contains(out, candidate))
+                      hold
+                        push(out, candidate)
+                  back out
+
+          flex ancestor-single, method-of(st, ancestor-name, name)
+          fork test, is-unequal(ancestor-single, '')
+            hold
+              push(out, ancestor-single)
+              back out
+
+          save ancestor-index, subtract(ancestor-index, 1)
+
   back out
 
 task filter-candidates-by-arity
@@ -3657,15 +3692,32 @@ task method-of
 
   mark private
 
-  fork test, not(st.method-table.has(owner))
+  fork test, st.method-table.has(owner)
     hold
-      back ''
-  flex by-name, st.method-table.get(owner)
+      flex by-name, st.method-table.get(owner)
+      fork test, by-name.has(name)
+        hold
+          back by-name.get(name)
 
-  fork test, not(by-name.has(name))
+  # Fall back to ancestor forms along a `mold` inheritance chain, closest parent first.
+  fork test, st.sub.form-ancestors.has(owner)
     hold
-      back ''
-  back by-name.get(name)
+      flex ancestors, st.sub.form-ancestors.get(owner)
+      flex ancestor-index, subtract(ancestors.length, 1)
+
+      walk test
+        hook test, is-minimum(ancestor-index, 0)
+        hook hold
+          flex ancestor-name, get(ancestors, ancestor-index)
+          fork test, st.method-table.has(ancestor-name)
+            hold
+              flex ancestor-methods, st.method-table.get(ancestor-name)
+              fork test, ancestor-methods.has(name)
+                hold
+                  back ancestor-methods.get(name)
+          save ancestor-index, subtract(ancestor-index, 1)
+
+  back ''
 
 # `-([a-z])` replaced by its letter upper-cased, as a member name is spelled where a
 # member call is emitted
@@ -4757,6 +4809,207 @@ task try-coerce-cast
       bind span, where
       bind type, make some, expected
   back make some, cast-call
+
+# If `actual-type` is a concrete `mold` subtype of `expected-type` (a plain
+# non-shared, non-exception, non-generic ancestor record form), synthesize a
+# private projection helper once and wrap `expr-node` in a call to it so
+# TypeScript, Rust, Swift, and Kotlin all emit well-typed upcasts while
+# evaluating `expr-node` exactly once.
+task try-coerce-mold-upcast
+  take st, like infer-state
+  take expr-node, like expression
+  take actual-type, like type
+  take expected-type, like type
+  take where, like span
+
+  like maybe, like expression
+
+  mark private
+
+  flex actual, unfold-held(st, resolve-held(st, actual-type))
+  flex expected, unfold-held(st, resolve-held(st, expected-type))
+  flex from-name, ''
+  flex from-arity, 0
+  flex to-name, ''
+  flex to-arity, 0
+
+  sift actual
+    case named
+      link name, name actual-form-name
+      link args, name actual-form-args
+      save from-name, actual-form-name
+      save from-arity, actual-form-args.length
+    miss back make none
+
+  sift expected
+    case named
+      link name, name expected-form-name
+      link args, name expected-form-args
+      save to-name, expected-form-name
+      save to-arity, expected-form-args.length
+    miss back make none
+
+  fork test
+    or
+      or(is-equal(from-name, ''), is-equal(to-name, ''))
+      is-equal(from-name, to-name)
+    hold back make none
+
+  fork test, or(is-above(from-arity, 0), is-above(to-arity, 0))
+    hold back make none
+
+  fork test, not(is-form-subtype(st.sub, from-name, to-name))
+    hold back make none
+
+  fork test
+    or
+      st.sub.shared-forms.has(to-name)
+      or(st.exception-props.has(from-name), is-equal(to-name, 'exception'))
+    hold back make none
+
+  fork test
+    or
+      st.enums.has(to-name)
+      or(not(st.form-field-order.has(to-name)), not(st.records.has(to-name)))
+    hold back make none
+
+  fork test, not(st.records.has(from-name))
+    hold back make none
+
+  flex parent-field-names, st.form-field-order.get(to-name)
+  flex parent-fields, st.records.get(to-name)
+  flex child-fields, st.records.get(from-name)
+
+  walk parent-field-names
+    take field-name
+
+    fork test, not(child-fields.has(field-name))
+      hold back make none
+
+  flex helper-name, 'mold-upcast-{from-name}-to-{to-name}'
+
+  fork test, not(st.mold-upcasts.has(helper-name))
+    hold
+      flex helper-span
+        make span
+          bind start, where.start
+          bind end, where.end
+          bind file, make some, st.current-file
+
+      flex projected-fields, make list
+
+      walk parent-field-names
+        take field-name
+        flex field-type, parent-fields.get(field-name)
+        flex field-nick, ''
+
+        fork test, st.field-nick.has(from-name)
+          hold
+            flex child-nicks, st.field-nick.get(from-name)
+            fork test, child-nicks.has(field-name)
+              hold
+                save field-nick, child-nicks.get(field-name)
+
+        flex value-ref
+          make expression.variable
+            bind name, 'value'
+            bind span, helper-span
+            bind type, make some, actual
+
+        flex member-read
+          make expression.member
+            bind target, value-ref
+            bind name, field-name
+            bind nick, field-nick
+            bind span, helper-span
+            bind type, make some, field-type
+
+        flex bound-field
+          make field-value
+            bind name, field-name
+            bind value, member-read
+
+        push(projected-fields, bound-field)
+
+      flex projected-record
+        make expression.record
+          bind name, to-name
+          bind fields, projected-fields
+          bind span, helper-span
+          bind type, make some, expected
+
+      flex helper-return
+        make statement.return
+          bind value, make some, projected-record
+          bind span, helper-span
+
+      flex helper-body, make list
+      push(helper-body, helper-return)
+
+      flex helper-param
+        make function-param
+          bind name, 'value'
+          bind type, make some, actual
+          bind span, make some, helper-span
+
+      flex helper-params, make list
+      push(helper-params, helper-param)
+
+      flex helper-fn
+        make statement.function
+          bind name, helper-name
+          bind params, helper-params
+          bind body, helper-body
+          bind result, make some, expected
+          bind generics, make list
+          bind private, true
+          bind span, helper-span
+
+      save st.mold-upcasts.{helper-name}, helper-fn
+      push(st.mold-upcast-order, helper-name)
+
+      flex sig-params, make list
+      push(sig-params, actual)
+      flex sig-names, make list
+      push(sig-names, 'value')
+      flex sig-fallbacks, make list
+      push(sig-fallbacks, make none)
+      flex sig-positional, make list
+      push(sig-positional, false)
+      flex sig-optional, make list
+      push(sig-optional, false)
+
+      flex helper-signature
+        make task-signature
+          bind generics, make list
+          bind generic-names, make hash
+          bind bounds, make list
+          bind params, sig-params
+          bind result, expected
+          bind min-args, 1
+          bind names, sig-names
+          bind fallbacks, sig-fallbacks
+          bind positional, sig-positional
+          bind optional, sig-optional
+          bind holes, make list
+
+      save st.functions.{helper-name}, helper-signature
+
+  flex upcast-callee
+    make expression.variable
+      bind name, helper-name
+      bind span, where
+  flex upcast-args, make list
+  push(upcast-args, expr-node)
+
+  flex upcast-call
+    make expression.call
+      bind callee, upcast-callee
+      bind args, upcast-args
+      bind span, where
+      bind type, make some, expected
+
+  back make some, upcast-call
 
 # a shallow copy of a text-to-text narrowing map
 task copy-text-hash
@@ -5963,7 +6216,12 @@ task check-let
                   link coerced
                   save node.init, coerced
                 case none
-                  expect(st, init-type, declared, let-span, 'binding')
+                  sift try-coerce-mold-upcast(st, init-node, init-type, declared, let-span)
+                    case some
+                      link upcast
+                      save node.init, upcast
+                    case none
+                      expect(st, init-type, declared, let-span, 'binding')
           save env.{let-name}, plain-scheme(st, declared)
           back node
         case none
@@ -6051,7 +6309,12 @@ task check-assign
         miss flex nothing, 0
       flex assigned-path, narrow-path-key(target-node)
       invalidate-narrowing-prefix(st, assigned-path)
-      expect(st, value-found.type, target-found.type, assigned-span, 'assignment')
+      sift try-coerce-mold-upcast(st, value-found.node, value-found.type, target-found.type, assigned-span)
+        case some
+          link upcast
+          save node.value, upcast
+        case none
+          expect(st, value-found.type, target-found.type, assigned-span, 'assignment')
       back node
     miss back node
 
@@ -6090,8 +6353,13 @@ task check-return
               link coerced
               save node.value, make some, coerced
             case none
-              save node.value, make some, returned-found.node
-              expect(st, returned-found.type, result, returned-span, 'return value')
+              sift try-coerce-mold-upcast(st, returned-found.node, returned-found.type, result, returned-span)
+                case some
+                  link upcast
+                  save node.value, make some, upcast
+                case none
+                  save node.value, make some, returned-found.node
+                  expect(st, returned-found.type, result, returned-span, 'return value')
         case none
           flex held-result, resolve-held(st, result)
           sift held-result
@@ -11618,7 +11886,6 @@ task infer-construction-with
                 flex nothing, 0
         flex value-found, infer-wanted(st, field.value, field-wanted, env)
         save field.value, value-found.node
-        push(fields-out, field)
         flex value-span, expression-span(value-found.node)
         sift declared
           case some
@@ -11628,13 +11895,23 @@ task infer-construction-with
                 sift field-wanted
                   case some
                     link seeded
-                    expect(st, value-found.type, seeded, value-span, 'field value')
+                    sift try-coerce-mold-upcast(st, value-found.node, value-found.type, seeded, value-span)
+                      case some
+                        link upcast
+                        save field.value, upcast
+                      case none
+                        expect(st, value-found.type, seeded, value-span, 'field value')
                   case none
                     flex seeded
                       substitute-type-value-args
                         seed-given-type(st, declared-fields.get(field.name), by-generic)
                         field-value-bindings
-                    expect(st, value-found.type, seeded, value-span, 'field value')
+                    sift try-coerce-mold-upcast(st, value-found.node, value-found.type, seeded, value-span)
+                      case some
+                        link upcast
+                        save field.value, upcast
+                      case none
+                        expect(st, value-found.type, seeded, value-span, 'field value')
               miss
                 # A FIELD THE FORM DOES NOT DECLARE: a construction knows its own
                 # fields, so this is decidable here
@@ -11680,6 +11957,7 @@ task infer-construction-with
                       'its fields are {listed}'
           case none
             flex nothing, 0
+        push(fields-out, field)
       save node.fields, fields-out
       # missing required fields on unambiguous record or variant constructions
       # (skipping native empty, positional,
@@ -11985,13 +12263,7 @@ task infer-member
                   back inferred-of(found-type, with-type(node, found-type))
               # not a field: a member onto a form method is a native method call,
               # typed as the method's function
-              flex mangled, ''
-              fork test, st.method-table.has(target-name)
-                hold
-                  flex methods, st.method-table.get(target-name)
-                  fork test, methods.has(member-name)
-                    hold
-                      save mangled, methods.get(member-name)
+              flex mangled, method-of(st, target-name, member-name)
               fork test, and(is-unequal(mangled, ''), st.functions.has(mangled))
                 hold
                   flex signature, instantiate(st.functions.get(mangled), st.sub)
@@ -12001,7 +12273,7 @@ task infer-member
                   flex bound-params, make list
                   fork test, is-above(signature.params.length, 0)
                     hold
-                      unify-at(st, get(signature.params, 0), target-type, member-span)
+                      unify-at(st, target-type, get(signature.params, 0), member-span)
                       flex param-at, 1
                       walk test
                         hook test, is-below(param-at, signature.params.length)
@@ -13536,11 +13808,22 @@ task infer-call-with
                         save args.{at}, coerced
                         save current, with-arguments(current, args)
                       case none
-                        expect st
-                          arg-type
-                          expected-param
-                          expression-span(get(args, at))
-                          'argument'
+                        sift
+                          try-coerce-mold-upcast st
+                            get(args, at)
+                            arg-type
+                            expected-param
+                            expression-span(get(args, at))
+                          case some
+                            link upcast
+                            save args.{at}, upcast
+                            save current, with-arguments(current, args)
+                          case none
+                            expect st
+                              arg-type
+                              expected-param
+                              expression-span(get(args, at))
+                              'argument'
                   miss
                     say st
                       make type-mismatch
@@ -13725,11 +14008,22 @@ task infer-call-with
           flex at, 0
           walk arg-types
             take arg-type
-            expect st
-              arg-type
-              get(fn-params, at)
-              expression-span(get(args, at))
-              'argument'
+            sift
+              try-coerce-mold-upcast st
+                get(args, at)
+                arg-type
+                get(fn-params, at)
+                expression-span(get(args, at))
+              case some
+                link upcast
+                save args.{at}, upcast
+                save current, with-arguments(current, args)
+              case none
+                expect st
+                  arg-type
+                  get(fn-params, at)
+                  expression-span(get(args, at))
+                  'argument'
             save at, add(at, 1)
       back inferred-of(fn-result, with-type(current, fn-result))
     case dynamic
