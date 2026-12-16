@@ -35,11 +35,15 @@ load @term/base/exception
 load @term/base/file/blocking
   find read, name read-file
 
+load @term/base/float
+  find to-decimal
+
 load @term/base/json
   find array-item
   find array-size
   find as-text
   find from-boolean
+  find from-number
   find from-text
   find get-field
   find is-array
@@ -58,6 +62,10 @@ load @term/base/list
   find contains, name list-contains
   find get, name list-get
   find pop, name list-pop
+  find sort
+
+load @term/base/ordering
+  find from-texts
 
 load @term/base/machine
   find count-cores
@@ -129,6 +137,13 @@ load @term/compiler/compile/cache/store
   find output, name cache-output
   find output-replace, name cache-output-replace
   find scanned, name cache-scanned
+  find normalize-cache-target
+  find normalize-cache-profile
+  find supports-target-background-write
+  find set-async-write
+
+load @term/compiler/compile/separate-units
+  find resolve-unit-worker-count
 
 load @term/compiler/compile/loading
   find source, name load-source
@@ -372,10 +387,55 @@ form unit-event
     link file, like text
     link reason, like text
 
+# Resolve the worker pool size for parallel unit compilation,
+# clamping to available CPU cores and falling back to 1 when
+# unit count is below the floor.
+task resolve-pool-worker-count
+  take unit-count, like number
+  take available-cores, like number
+  take requested-workers, like number
+    fall 0
+  take minimum-units, like number
+    fall 4
+  like number
+
+  back
+    resolve-unit-worker-count unit-count
+      available-cores
+      requested-workers
+      minimum-units
+
+# Deterministically sort `units-result` entries by unit file key
+# so parallel worker completion timing never perturbs output
+# order.
+task sort-units-results
+  take results
+    like hash
+      like text
+      like units-result
+  like hash
+    like text
+    like units-result
+
+  firm ordered
+    like hash
+      like text
+      like units-result
+    make hash
+
+  walk sort(results.keys(), from-texts)
+    take file-key
+    save ordered.{file-key}, results.get(file-key)
+
+  back ordered
+
 # one pool run: the jobs and their schedule, the workers, which
 # are idle, and the answers
 form unit-run, mark shared
   link root, like text
+  link target, like text
+  link profile, like text
+  link async-write, like boolean
   link heap, like number
   link entries
     like hash
@@ -433,6 +493,12 @@ task make-unit-job-json, mark private
   take entry, like boolean
   take imported, like boolean
   take proved, like boolean
+  take target, like text
+    fall 'node'
+  take profile, like text
+    fall ''
+  take async-write, like boolean
+    fall false
   like text
 
   firm obj, make-object()
@@ -440,6 +506,9 @@ task make-unit-job-json, mark private
   set-field(obj, 'type', from-text('job'))
   set-field(obj, 'root', from-text(root))
   set-field(obj, 'file', from-text(file))
+  set-field(obj, 'target', from-text(target))
+  set-field(obj, 'profile', from-text(profile))
+  set-field(obj, 'asyncWrite', from-boolean(async-write))
   set-field(obj, 'entry', from-boolean(entry))
   set-field(obj, 'asImport', from-boolean(imported))
   set-field(obj, 'underProof', from-boolean(proved))
@@ -516,8 +585,10 @@ task enqueue-ready, mark private
   take initial, like list, like text
   like void
 
-  flex queue, make list
-  walk initial
+  firm queue, like list, like text
+    make list
+
+  walk sort(initial, from-texts)
     take item
     queue.push(item)
 
@@ -533,7 +604,7 @@ task enqueue-ready, mark private
         hold
           save run.done, add(run.done, 1)
 
-          walk finish-node(run.plan, file)
+          walk sort(finish-node(run.plan, file), from-texts)
             take waiter
             queue.push(waiter)
         miss
@@ -605,7 +676,15 @@ task dispatch-units, mark private
       save run.in-flight, add(run.in-flight, 1)
 
       w.send
-        make-unit-job-json(run.root, file, run.entries.has(file), run.as-import.has(file), run.proved.has(file))
+        make-unit-job-json
+          bind root, run.root
+          bind file, file
+          bind entry, run.entries.has(file)
+          bind imported, run.as-import.has(file)
+          bind proved, run.proved.has(file)
+          bind target, run.target
+          bind profile, run.profile
+          bind async-write, run.async-write
       tick wait-worker-reply(w, worker-index, file, events)
 
 task handle-worker-reply, mark private
@@ -894,6 +973,9 @@ task compile-units-parallel, mark async
   flex missed, make hash
   flex found, make hash
   flex found-built, 0
+  firm target, normalize-cache-target(json-str-or(options, 'target', 'node'))
+  firm profile, normalize-cache-profile(json-str-or(options, 'profile', ''))
+  firm async-write, json-bool-or(options, 'asyncWrite', false)
 
   fork test, options-probe-asked(options)
     hold
@@ -901,7 +983,7 @@ task compile-units-parallel, mark async
         hold
           back
             make units-answer
-              bind results, found
+              bind results, sort-units-results(found)
               bind jobs, 0
               bind workers, 0
               bind failures, make list
@@ -911,7 +993,16 @@ task compile-units-parallel, mark async
               bind spent, spent
 
       firm probed
-        probe-units(root, session, entries, faced, graph, as-import, proved, options)
+        probe-units
+          bind root, root
+          bind session, session
+          bind entries, entries
+          bind faced, faced
+          bind graph, graph
+          bind as-import, as-import
+          bind proved, proved
+          bind narrowing, options
+          bind target, target
       save has-probed, true
       save missed, probed.missed
       save found, probed.results
@@ -922,7 +1013,7 @@ task compile-units-parallel, mark async
         hold
           back
             make units-answer
-              bind results, found
+              bind results, sort-units-results(found)
               bind jobs, 0
               bind workers, 0
               bind failures, make list
@@ -945,6 +1036,9 @@ task compile-units-parallel, mark async
   firm run
     make unit-run
       bind root, root
+      bind target, target
+      bind profile, profile
+      bind async-write, async-write
       bind heap, heap
       bind entries, entries
       bind as-import, as-import
@@ -968,19 +1062,85 @@ task compile-units-parallel, mark async
 
   enqueue-ready(run, first-ready(plan))
 
+  # Fall back cleanly to sequential execution on the current
+  # thread when unit count is small or only one worker would be
+  # used.
+  fork test, or(is-maximum(jobs, 1), is-maximum(size, 1))
+    hold
+      compile-units-sequential
+        bind run, run
+        bind session, session
+        bind faced, faced
+        bind cache, cache
+        bind reader, reader
+
+      back
+        make units-answer
+          bind results, sort-units-results(run.results)
+          bind jobs, jobs
+          bind workers, 0
+          bind failures, sort(run.failures, from-texts)
+          bind out-of-memory, run.out-of-memory
+          bind heap-mb, 0
+          bind built, run.built
+          bind spent, run.spent
+
   firm init-json, make-unit-init-json(compiler-versions())
+
   flex count, 0
+  flex workers-available, true
 
-  walk test
-    hook test, is-below(count, size)
-    hook hold
-      firm w, start-worker(unit-worker-name())
+  fork
+    mark unsafe
+    walk test
+      hook test, is-below(count, size)
+      hook hold
+        firm w, start-worker(unit-worker-name())
 
-      w.send(init-json)
-      run.workers.push(w)
-      run.idle.push(count)
+        w.send(init-json)
+        run.workers.push(w)
+        run.idle.push(count)
 
-      save count, add(count, 1)
+        save count, add(count, 1)
+
+  halt take
+    take problem
+    save workers-available, false
+
+  fork test, not(workers-available)
+    hold
+      walk run.workers
+        take started-worker
+        started-worker.end()
+
+      walk run.workers
+        take started-worker
+
+        fork
+          mark unsafe
+          started-worker.join()
+
+        halt take
+          take problem
+          save workers-available, false
+
+      compile-units-sequential
+        bind run, run
+        bind session, session
+        bind faced, faced
+        bind cache, cache
+        bind reader, reader
+
+      back
+        make units-answer
+          bind results, sort-units-results(run.results)
+          bind jobs, jobs
+          bind workers, 0
+          bind failures, sort(run.failures, from-texts)
+          bind out-of-memory, run.out-of-memory
+          bind heap-mb, 0
+          bind built, run.built
+          bind spent, run.spent
 
   save run.alive, run.workers.length
   firm events, like channel unit-event
@@ -1033,14 +1193,152 @@ task compile-units-parallel, mark async
 
   back
     make units-answer
-      bind results, run.results
+      bind results, sort-units-results(run.results)
       bind jobs, jobs
       bind workers, size
-      bind failures, run.failures
+      bind failures, sort(run.failures, from-texts)
       bind out-of-memory, run.out-of-memory
       bind heap-mb, heap
       bind built, run.built
       bind spent, run.spent
+
+# Sequential fallback used when unit count is small or worker
+# threads are unavailable in the host runtime. Drains the DAG
+# schedule in deterministic canonical order on the main thread.
+task compile-units-sequential, mark private
+  take run, like unit-run
+  take session, like session-face
+  take faced
+    like hash
+      like text
+      like faced-entry
+  take cache, like dynamic
+  take reader, like role-reader
+  like void
+
+  fork test, run.async-write
+    hold
+      set-async-write(compile-cache-state(cache), true)
+
+  firm finder, make-deck-finder()
+  firm role-fn, face-role-reader(reader)
+  firm lean-fn, face-lean-reader(reader)
+  firm deck-fn, face-deck-finder(finder)
+  firm naming
+    task
+      take module, like text
+      like text
+
+      back './{unit-slug(run.root, module, finder)}'
+  firm slug
+    task
+      take module, like text
+      like text
+
+      back unit-slug(run.root, module, finder)
+  firm held
+    make probe-held
+      bind sent, make hash
+      bind sent-rolls, make hash
+
+  walk test
+    hook test, is-below(run.ready-at, run.ready.length)
+    hook hold
+      firm file, list-get(run.ready, run.ready-at)
+      save run.ready-at, add(run.ready-at, 1)
+      firm entry, run.entries.has(file)
+      firm built-at, now-monotonic().to-milliseconds()
+      firm ask
+        make probe-separate-ask
+          bind resolve, session.resolve
+          bind cache, cache
+          bind modules, naming
+          bind role-of, role-fn
+          bind lean-of, lean-fn
+          bind deck-of, deck-fn
+          bind parsed, session.parsed
+          bind units, session.units
+          bind walked, session.walked
+          bind env, run.target
+          bind answer-as-import, run.as-import.has(file)
+          bind answer-under-proof, run.proved.has(file)
+      firm outcome
+        probe-unit
+          bind file, file
+          bind entry, entry
+          bind faced, faced
+          bind reader, reader
+          bind ask, ask
+      firm elapsed, subtract(now-monotonic().to-milliseconds(), built-at)
+      save run.spent.building, add(run.spent.building, elapsed)
+
+      sift outcome
+        case probe-miss
+          run.failures.push('{file}: sequential unit compilation failed')
+        case probe-whole
+          firm _skipped-whole, 0
+
+        case probe-hit
+          link answer
+
+          fork test, entry
+            hold
+              fork test, json-bool-or(answer, 'ok', false)
+                hold
+                  firm fresh, probe-fresh-modules(answer, held.sent)
+                  firm rolls, probe-fresh-rolls(answer, held.sent-rolls)
+                  firm shim
+                    entry-shim run.root
+                      file
+                      decode-shim-exports(get-field(answer, 'exports'))
+                      slug
+                  save run.results.{file}
+                    probe-entry-result
+                      bind answer, answer
+                      bind fresh, fresh
+                      bind rolls, rolls
+                      bind shim, shim
+                miss
+                  save run.results.{file}, probe-failed-result(answer)
+            miss
+              save run.built, add(run.built, probe-built-count(answer))
+
+      release-unit(run, file)
+
+# Parallel per-unit compilation entry for `--emit rust --units`:
+# configures target `'rust'`, build profile isolation,
+# background incremental cache writes, and multi-core worker
+# fan-out with deterministic result sorting and automatic
+# sequential fallback.
+task compile-rust-units-parallel, mark async
+  take root, like text
+  take files, like list, like text
+  take session-raw, like dynamic
+  take profile, like text
+    fall 'release'
+  take concurrency, like number
+    fall 0
+  like units-answer
+
+  firm options, make-object()
+
+  set-field(options, 'target', from-text('rust'))
+  set-field(options, 'profile', from-text(normalize-cache-profile(profile)))
+  set-field(options, 'probe', from-boolean(true))
+  set-field options
+    'asyncWrite'
+    from-boolean(supports-target-background-write('rust'))
+
+  fork test, is-above(concurrency, 0)
+    hold
+      set-field(options, 'concurrency', from-number(to-decimal(concurrency)))
+
+  back
+    compile-units-parallel
+      bind root, root
+      bind files, files
+      bind session-raw, session-raw
+      bind options, options
 
 # ---- the probe: which jobs the store cannot answer (decision 077 section 7) ----
 form probe-cache
@@ -1123,6 +1421,7 @@ form probe-separate-ask
   link parsed, like dynamic
   link units, like dynamic
   link walked, like dynamic
+  link env, like text
   link answer-as-import, like boolean
   link answer-under-proof, like boolean
 
@@ -1318,6 +1617,8 @@ task probe-units, mark private
       like text
       like boolean
   take narrowing, like dynamic
+  take target, like text
+    fall 'node'
   like units-probed
 
   firm store, make-probe-cache(project-cache(root))
@@ -1382,6 +1683,7 @@ task probe-units, mark private
         bind parsed, session.parsed
         bind units, session.units
         bind walked, session.walked
+        bind env, target
         bind answer-as-import, as-import.has(file)
         bind answer-under-proof, proved.has(file)
     firm outcome, probe-unit(file, entry, faced, reader, ask)
