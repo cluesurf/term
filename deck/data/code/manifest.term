@@ -41,9 +41,31 @@ load @term/base/json
   find array-size, name json-array-size
   find array-item, name json-array-item
 
+load @term/grammar/engine
+  find grammar-pattern
+  find grammar-rule
+  find grammar-match
+  find grammar-engine
+  find make-grammar-engine
+  find run-grammar-engine
+
 load ./base
   find data
   find data-entry
+
+load ./grammar
+  find pattern-literal
+  find pattern-reference
+  find pattern-optional
+  find pattern-zero-or-more
+  find pattern-one-or-more
+  find pattern-sequence-two
+  find pattern-sequence-three
+  find pattern-choice-two
+  find pattern-choice-three
+  find pattern-except-code
+  find pattern-except-codes
+  find make-rule
 
 # ---------------------------------------------------------------- manifest IR
 form deck-author
@@ -145,20 +167,6 @@ task manifest-escape-angle, mark private
   save out, replace-all(out, '\}', '\\\}')
 
   back '\<{out}\>'
-
-task manifest-line-indent, mark private
-  take line, like text
-  like number
-
-  flex i, 0
-  firm n, rune-count(line)
-
-  walk test
-    hook test, and(is-below(i, n), is-equal(rune-at(line, i), ' '))
-    hook hold
-      save i, add(i, 1)
-
-  back i
 
 task manifest-normalize-license, mark private
   take raw, like text
@@ -276,79 +284,233 @@ task manifest-toml-key, mark private
   back key
 
 # ---------------------------------------------------------------- parse `deck.tree`
+form manifest-line, mark hide
+  link indent, like number
+  link keyword, like text
+  link rest, like text
+
+task manifest-grammar-engine, mark private
+  like grammar-engine
+
+  firm space-character, pattern-choice-two(pattern-literal(' '), pattern-literal('\t'))
+  firm non-newline, pattern-except-code(10)
+  flex keyword-excluded, like list, like number
+    make list
+
+  push(keyword-excluded, 9)
+  push(keyword-excluded, 10)
+  push(keyword-excluded, 32)
+  push(keyword-excluded, 35)
+
+  firm comment-pattern
+    pattern-sequence-three
+      bind first, pattern-reference('indent')
+      bind second, pattern-literal('#')
+      bind third, pattern-zero-or-more(non-newline)
+  firm rest-segment
+    pattern-sequence-two pattern-one-or-more(space-character)
+      pattern-reference('rest-text')
+  firm directive-pattern
+    pattern-sequence-three
+      bind first, pattern-reference('indent')
+      bind second, pattern-reference('keyword')
+      bind third, pattern-optional(rest-segment)
+  firm line-pattern
+    pattern-choice-three
+      bind first, pattern-reference('comment-line')
+      bind second, pattern-reference('directive-line')
+      bind third, pattern-reference('indent')
+  firm next-line-pattern
+    pattern-sequence-two(pattern-literal('\n'), pattern-reference('line'))
+  firm document-pattern
+    pattern-sequence-two pattern-reference('line')
+      pattern-zero-or-more(pattern-reference('next-line'))
+  flex rules, like list, like grammar-rule
+    make list
+
+  push(rules, make-rule('indent', pattern-zero-or-more(pattern-literal(' '))))
+  push rules
+    make-rule('keyword', pattern-one-or-more(pattern-except-codes(keyword-excluded)))
+  push(rules, make-rule('rest-text', pattern-zero-or-more(non-newline)))
+  push(rules, make-rule('comment-line', comment-pattern))
+  push(rules, make-rule('directive-line', directive-pattern))
+  push(rules, make-rule('line', line-pattern))
+  push(rules, make-rule('next-line', next-line-pattern))
+  push(rules, make-rule('document', document-pattern))
+
+  back make-grammar-engine('document', rules)
+
+task manifest-extract-line, mark private
+  take line-node, like grammar-match
+  like manifest-line
+
+  fork test, is-minimum(length(line-node.children), 3)
+    hold
+      firm second-child, get(line-node.children, 1)
+
+      fork test, is-equal(second-child.rule-name, 'keyword')
+        hold
+          firm indent-node, get(line-node.children, 0)
+          firm optional-rest, get(line-node.children, 2)
+          flex rest-value, ''
+
+          fork test, is-minimum(length(optional-rest.children), 2)
+            hold
+              save rest-value, trim(get(optional-rest.children, 1).matched-text)
+
+          back
+            make manifest-line
+              bind indent, rune-count(indent-node.matched-text)
+              bind keyword, second-child.matched-text
+              bind rest, rest-value
+
+  back
+    make manifest-line
+      bind indent, 0
+      bind keyword, ''
+      bind rest, ''
+
+task manifest-collect-lines, mark private
+  take source-text, like text
+  like list, like manifest-line
+
+  flex parsed-lines, like list, like manifest-line
+    make list
+  firm outcome, run-grammar-engine(manifest-grammar-engine(), source-text)
+
+  sift outcome.value
+    case none
+      back parsed-lines
+
+    case some
+      link value, name root-match
+
+      fork test, is-minimum(length(root-match.children), 2)
+        hold
+          push(parsed-lines, manifest-extract-line(get(root-match.children, 0)))
+
+          firm rest-lines, get(root-match.children, 1)
+
+          walk rest-lines.children
+            take next-node
+
+            fork test, is-minimum(length(next-node.children), 2)
+              hold
+                push(parsed-lines, manifest-extract-line(get(next-node.children, 1)))
+
+      back parsed-lines
+
+task manifest-rest-after-prefix, mark private
+  take segment, like text
+  take prefix, like text
+  like text
+
+  firm pieces, split(segment, ' ')
+
+  fork test, is-below(length(pieces), 2)
+    hold back ''
+  fork test, is-unequal(get(pieces, 0), prefix)
+    hold back ''
+
+  flex tail, like list, like text
+    make list
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, length(pieces))
+    hook hold
+      push(tail, get(pieces, index))
+
+      save index, add(index, 1)
+
+  back join(tail, ' ')
+
+task manifest-split-script-rest, mark private
+  take rest-text, like text
+  like list, like text
+
+  firm pieces, split(rest-text, ',')
+  flex pair, like list, like text
+    make list
+
+  fork test, is-below(length(pieces), 2)
+    hold
+      push(pair, manifest-extract-text(rest-text))
+      push(pair, '')
+
+      back pair
+
+  push(pair, manifest-extract-text(get(pieces, 0)))
+
+  flex tail, like list, like text
+    make list
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, length(pieces))
+    hook hold
+      push(tail, get(pieces, index))
+
+      save index, add(index, 1)
+
+  push(pair, manifest-extract-text(join(tail, ',')))
+  back pair
+
 # parse a Term `deck.tree` source into a `deck-manifest`
 task parse-deck-tree
   take source, like text
   like deck-manifest
 
   firm normalized, replace-all(replace-all(source, '\r\n', '\n'), '\r', '\n')
-  firm lines, split(normalized, '\n')
+  firm lines, manifest-collect-lines(normalized)
 
   flex name, ''
   flex head, ''
-  flex mark-ver, '0.1.0'
-  flex lock-lic, ''
+  flex mark-version, '0.1.0'
+  flex lock-license, ''
   flex home-url, ''
-  flex repo-url, ''
+  flex repository-url, ''
   flex keywords, like list, like text
     make list
   flex authors, like list, like deck-author
     make list
   flex links, like list, like deck-link
     make list
-  flex dev-links, like list, like deck-link
+  flex development-links, like list, like deck-link
     make list
   flex scripts, like list, like deck-script
     make list
-  flex i, 0
-  firm n, length(lines)
+  flex index, 0
+  firm total, length(lines)
 
   walk test
-    hook test, is-below(i, n)
+    hook test, is-below(index, total)
     hook hold
-      firm raw, get(lines, i)
-      firm trimmed, trim(raw)
-      firm ind, manifest-line-indent(raw)
-      save i, add(i, 1)
+      firm current, get(lines, index)
+      save index, add(index, 1)
 
-      fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+      fork test, is-equal(current.keyword, '')
         hold turn next
 
-      fork test, and(is-equal(ind, 0), starts-with(trimmed, 'deck '))
-        hold
-          save name, manifest-extract-text(substring(trimmed, 5))
-          turn next
+      sift current.keyword
+        case 'deck'
+          fork test, is-equal(current.indent, 0)
+            hold
+              save name, manifest-extract-text(current.rest)
+        case 'head'
+          save head, manifest-extract-text(current.rest)
+        case 'mark'
+          save mark-version, manifest-extract-text(current.rest)
+        case 'lock'
+          save lock-license
+            manifest-normalize-license(manifest-extract-text(current.rest))
+        case 'home'
+          save home-url, manifest-extract-text(current.rest)
+        case 'repo'
+          save repository-url, manifest-extract-text(current.rest)
 
-      fork test, starts-with(trimmed, 'head ')
-        hold
-          save head, manifest-extract-text(substring(trimmed, 5))
-          turn next
-
-      fork test, starts-with(trimmed, 'mark ')
-        hold
-          save mark-ver, manifest-extract-text(substring(trimmed, 5))
-          turn next
-
-      fork test, starts-with(trimmed, 'lock ')
-        hold
-          save lock-lic
-            manifest-normalize-license(manifest-extract-text(substring(trimmed, 5)))
-
-          turn next
-
-      fork test, starts-with(trimmed, 'home ')
-        hold
-          save home-url, manifest-extract-text(substring(trimmed, 5))
-          turn next
-
-      fork test, starts-with(trimmed, 'repo ')
-        hold
-          save repo-url, manifest-extract-text(substring(trimmed, 5))
-          turn next
-
-      fork test, starts-with(trimmed, 'site ')
-        hold
-          firm url, manifest-extract-text(substring(trimmed, 5))
+        case 'site'
+          firm url, manifest-extract-text(current.rest)
 
           fork test, is-equal(home-url, '')
             hold
@@ -356,218 +518,303 @@ task parse-deck-tree
 
           fork test
             and
-              is-equal(repo-url, '')
+              is-equal(repository-url, '')
               or
                 contains(url, 'github.com')
                 contains(url, 'gitlab.com')
                 contains(url, 'codeberg.org')
             hold
-              save repo-url, url
+              save repository-url, url
 
-          turn next
+        case 'term'
+          push(keywords, manifest-extract-text(current.rest))
+        case 'keyword'
+          push(keywords, manifest-extract-text(current.rest))
 
-      fork test, starts-with(trimmed, 'term ')
-        hold
-          keywords.push manifest-extract-text(substring(trimmed, 5))
-          turn next
-
-      fork test, starts-with(trimmed, 'keyword ')
-        hold
-          keywords.push manifest-extract-text(substring(trimmed, 8))
-          turn next
-
-      fork test, or(starts-with(trimmed, 'mind '), starts-with(trimmed, 'author '))
-        hold
-          flex aname, ''
-
-          fork test, starts-with(trimmed, 'mind ')
-            hold
-              save aname, manifest-extract-text(substring(trimmed, 5))
-            miss
-              save aname, manifest-extract-text(substring(trimmed, 7))
-
-          flex aemail, ''
-          flex asite, ''
+        case 'mind'
+          firm author-name, manifest-extract-text(current.rest)
+          flex author-email, ''
+          flex author-site, ''
 
           walk test
-            hook test, is-below(i, n)
+            hook test, is-below(index, total)
             hook hold
-              firm sub-raw, get(lines, i)
-              firm sub-trim, trim(sub-raw)
+              firm child, get(lines, index)
 
-              fork test, or(is-equal(sub-trim, ''), starts-with(sub-trim, '#'))
+              fork test, is-equal(child.keyword, '')
                 hold
-                  save i, add(i, 1)
+                  save index, add(index, 1)
                   turn next
 
-              fork test, is-maximum(manifest-line-indent(sub-raw), ind)
+              fork test, is-maximum(child.indent, current.indent)
                 hold halt
 
-              fork test
-                or(starts-with(sub-trim, 'base '), starts-with(sub-trim, 'mail '))
-                hold
-                  save aemail, manifest-extract-text(substring(sub-trim, 5))
-                miss
-                  fork test, starts-with(sub-trim, 'email ')
-                    hold
-                      save aemail, manifest-extract-text(substring(sub-trim, 6))
-                    miss
-                      fork test, starts-with(sub-trim, 'site ')
-                        hold
-                          save asite, manifest-extract-text(substring(sub-trim, 5))
+              sift child.keyword
+                case 'base'
+                  save author-email, manifest-extract-text(child.rest)
+                case 'mail'
+                  save author-email, manifest-extract-text(child.rest)
+                case 'email'
+                  save author-email, manifest-extract-text(child.rest)
+                case 'site'
+                  save author-site, manifest-extract-text(child.rest)
+                miss void
 
-              save i, add(i, 1)
+              save index, add(index, 1)
 
-          authors.push
+          push authors
             make deck-author
-              bind name, aname
-              bind email, aemail
-              bind site, asite
+              bind name, author-name
+              bind email, author-email
+              bind site, author-site
 
-          turn next
+        case 'author'
+          firm author-name, manifest-extract-text(current.rest)
+          flex author-email, ''
+          flex author-site, ''
 
-      fork test, or(starts-with(trimmed, 'link '), starts-with(trimmed, 'dev-link '))
-        hold
-          flex is-dev, starts-with(trimmed, 'dev-link ')
-          flex rest, ''
+          walk test
+            hook test, is-below(index, total)
+            hook hold
+              firm child, get(lines, index)
 
-          fork test, is-dev
+              fork test, is-equal(child.keyword, '')
+                hold
+                  save index, add(index, 1)
+                  turn next
+
+              fork test, is-maximum(child.indent, current.indent)
+                hold halt
+
+              sift child.keyword
+                case 'base'
+                  save author-email, manifest-extract-text(child.rest)
+                case 'mail'
+                  save author-email, manifest-extract-text(child.rest)
+                case 'email'
+                  save author-email, manifest-extract-text(child.rest)
+                case 'site'
+                  save author-site, manifest-extract-text(child.rest)
+                miss void
+
+              save index, add(index, 1)
+
+          push authors
+            make deck-author
+              bind name, author-name
+              bind email, author-email
+              bind site, author-site
+
+        case 'link'
+          flex is-development, false
+          flex dependency-name, current.rest
+          flex dependency-mark, '*'
+
+          fork test, contains(current.rest, ',')
             hold
-              save rest, trim(substring(trimmed, 9))
-            miss
-              save rest, trim(substring(trimmed, 5))
-
-          flex dep-name, rest
-          flex dep-mark, '*'
-
-          fork test, contains(rest, ',')
-            hold
-              firm parts, split(rest, ',')
-              save dep-name, manifest-extract-text(get(parts, 0))
-              flex k, 1
+              firm parts, split(current.rest, ',')
+              save dependency-name, manifest-extract-text(get(parts, 0))
+              flex part-index, 1
 
               walk test
-                hook test, is-below(k, length(parts))
+                hook test, is-below(part-index, length(parts))
                 hook hold
-                  firm p, trim(get(parts, k))
+                  firm part, trim(get(parts, part-index))
 
-                  fork test, starts-with(p, 'mark ')
+                  fork test, starts-with(part, 'mark ')
                     hold
-                      save dep-mark, manifest-extract-text(substring(p, 5))
+                      save dependency-mark
+                        manifest-extract-text(manifest-rest-after-prefix(part, 'mark'))
 
-                  fork test, or(is-equal(p, 'sort dev'), is-equal(p, 'dev true'))
+                  fork test
+                    or
+                      is-equal(part, 'sort dev')
+                      is-equal(part, 'dev true')
                     hold
-                      save is-dev, true
+                      save is-development, true
 
-                  save k, add(k, 1)
+                  save part-index, add(part-index, 1)
             miss
-              save dep-name, manifest-extract-text(rest)
-
-          # check indented child lines under link
-          walk test
-            hook test, is-below(i, n)
-            hook hold
-              firm sub-raw, get(lines, i)
-              firm sub-trim, trim(sub-raw)
-
-              fork test, or(is-equal(sub-trim, ''), starts-with(sub-trim, '#'))
-                hold
-                  save i, add(i, 1)
-                  turn next
-
-              fork test, is-maximum(manifest-line-indent(sub-raw), ind)
-                hold halt
-
-              fork test, starts-with(sub-trim, 'mark ')
-                hold
-                  save dep-mark, manifest-extract-text(substring(sub-trim, 5))
-
-              fork test
-                or(is-equal(sub-trim, 'sort dev'), is-equal(sub-trim, 'dev true'))
-                hold
-                  save is-dev, true
-
-              save i, add(i, 1)
-
-          fork test, is-dev
-            hold
-              dev-links.push
-                make deck-link
-                  bind name, dep-name
-                  bind mark, dep-mark
-            miss
-              links.push
-                make deck-link
-                  bind name, dep-name
-                  bind mark, dep-mark
-
-          turn next
-
-      fork test, or(starts-with(trimmed, 'script '), starts-with(trimmed, 'hook '))
-        hold
-          flex rest, ''
-
-          fork test, starts-with(trimmed, 'script ')
-            hold
-              save rest, trim(substring(trimmed, 7))
-            miss
-              save rest, trim(substring(trimmed, 5))
-
-          flex sname, rest
-          flex scmd, ''
-
-          fork test, contains(rest, ',')
-            hold
-              firm comma-at, manifest-find-char(rest, ',')
-              save sname, manifest-extract-text(substring(rest, 0, comma-at))
-              save scmd, manifest-extract-text(substring(rest, add(comma-at, 1)))
+              save dependency-name, manifest-extract-text(current.rest)
 
           walk test
-            hook test, is-below(i, n)
+            hook test, is-below(index, total)
             hook hold
-              firm sub-raw, get(lines, i)
-              firm sub-trim, trim(sub-raw)
+              firm child, get(lines, index)
 
-              fork test, or(is-equal(sub-trim, ''), starts-with(sub-trim, '#'))
+              fork test, is-equal(child.keyword, '')
                 hold
-                  save i, add(i, 1)
+                  save index, add(index, 1)
                   turn next
 
-              fork test, is-maximum(manifest-line-indent(sub-raw), ind)
+              fork test, is-maximum(child.indent, current.indent)
                 hold halt
 
-              fork test
-                or(starts-with(sub-trim, 'call '), starts-with(sub-trim, 'run '))
+              fork test, is-equal(child.keyword, 'mark')
                 hold
-                  save scmd, manifest-extract-text(substring(sub-trim, 5))
-                miss
-                  fork test, starts-with(sub-trim, 'command ')
-                    hold
-                      save scmd, manifest-extract-text(substring(sub-trim, 8))
+                  save dependency-mark, manifest-extract-text(child.rest)
 
-              save i, add(i, 1)
+              fork test
+                or
+                  and(is-equal(child.keyword, 'sort'), is-equal(child.rest, 'dev'))
+                  and(is-equal(child.keyword, 'dev'), is-equal(child.rest, 'true'))
+                hold
+                  save is-development, true
 
-          fork test, and(is-unequal(sname, ''), is-unequal(scmd, ''))
+              save index, add(index, 1)
+
+          fork test, is-development
             hold
-              scripts.push
+              push development-links
+                make deck-link
+                  bind name, dependency-name
+                  bind mark, dependency-mark
+            miss
+              push links
+                make deck-link
+                  bind name, dependency-name
+                  bind mark, dependency-mark
+
+        case 'dev-link'
+          flex dependency-name, current.rest
+          flex dependency-mark, '*'
+
+          fork test, contains(current.rest, ',')
+            hold
+              firm parts, split(current.rest, ',')
+              save dependency-name, manifest-extract-text(get(parts, 0))
+              flex part-index, 1
+
+              walk test
+                hook test, is-below(part-index, length(parts))
+                hook hold
+                  firm part, trim(get(parts, part-index))
+
+                  fork test, starts-with(part, 'mark ')
+                    hold
+                      save dependency-mark
+                        manifest-extract-text(manifest-rest-after-prefix(part, 'mark'))
+
+                  save part-index, add(part-index, 1)
+            miss
+              save dependency-name, manifest-extract-text(current.rest)
+
+          walk test
+            hook test, is-below(index, total)
+            hook hold
+              firm child, get(lines, index)
+
+              fork test, is-equal(child.keyword, '')
+                hold
+                  save index, add(index, 1)
+                  turn next
+
+              fork test, is-maximum(child.indent, current.indent)
+                hold halt
+
+              fork test, is-equal(child.keyword, 'mark')
+                hold
+                  save dependency-mark, manifest-extract-text(child.rest)
+
+              save index, add(index, 1)
+
+          push development-links
+            make deck-link
+              bind name, dependency-name
+              bind mark, dependency-mark
+
+        case 'script'
+          firm pair, manifest-split-script-rest(current.rest)
+          flex script-name, get(pair, 0)
+          flex script-command, get(pair, 1)
+
+          walk test
+            hook test, is-below(index, total)
+            hook hold
+              firm child, get(lines, index)
+
+              fork test, is-equal(child.keyword, '')
+                hold
+                  save index, add(index, 1)
+                  turn next
+
+              fork test, is-maximum(child.indent, current.indent)
+                hold halt
+
+              sift child.keyword
+                case 'call'
+                  save script-command, manifest-extract-text(child.rest)
+                case 'run'
+                  save script-command, manifest-extract-text(child.rest)
+                case 'command'
+                  save script-command, manifest-extract-text(child.rest)
+                miss void
+
+              save index, add(index, 1)
+
+          fork test
+            and
+              is-unequal(script-name, '')
+              is-unequal(script-command, '')
+            hold
+              push scripts
                 make deck-script
-                  bind name, sname
-                  bind command, scmd
+                  bind name, script-name
+                  bind command, script-command
 
-          turn next
+        case 'hook'
+          firm pair, manifest-split-script-rest(current.rest)
+          flex script-name, get(pair, 0)
+          flex script-command, get(pair, 1)
+
+          walk test
+            hook test, is-below(index, total)
+            hook hold
+              firm child, get(lines, index)
+
+              fork test, is-equal(child.keyword, '')
+                hold
+                  save index, add(index, 1)
+                  turn next
+
+              fork test, is-maximum(child.indent, current.indent)
+                hold halt
+
+              sift child.keyword
+                case 'call'
+                  save script-command, manifest-extract-text(child.rest)
+                case 'run'
+                  save script-command, manifest-extract-text(child.rest)
+                case 'command'
+                  save script-command, manifest-extract-text(child.rest)
+                miss void
+
+              save index, add(index, 1)
+
+          fork test
+            and
+              is-unequal(script-name, '')
+              is-unequal(script-command, '')
+            hold
+              push scripts
+                make deck-script
+                  bind name, script-name
+                  bind command, script-command
+
+        miss void
 
   back
     make deck-manifest
       bind name, name
       bind head, head
-      bind mark, mark-ver
-      bind lock, lock-lic
+      bind mark, mark-version
+      bind lock, lock-license
       bind home, home-url
-      bind repo, repo-url
+      bind repo, repository-url
       bind keywords, keywords
       bind authors, authors
       bind links, links
-      bind dev-links, dev-links
+      bind dev-links, development-links
       bind scripts, scripts
 
 task manifest-find-char, mark private
@@ -609,7 +856,10 @@ task manifest-data-get, mark private
   walk entries
     take e
 
-    fork test, or(is-equal(e.name, key-a), is-equal(e.name, key-b))
+    fork test
+      or
+        is-equal(e.name, key-a)
+        is-equal(e.name, key-b)
       hold back manifest-data-scalar(e.base)
 
   back ''
@@ -660,7 +910,10 @@ task manifest-from-data
   walk entries
     take e
 
-    fork test, or(is-equal(e.name, 'keywords'), is-equal(e.name, 'term'))
+    fork test
+      or
+        is-equal(e.name, 'keywords')
+        is-equal(e.name, 'term')
       hold
         sift e.base
           case array
@@ -675,7 +928,10 @@ task manifest-from-data
 
           miss firm noop, 0
 
-    fork test, or(is-equal(e.name, 'authors'), is-equal(e.name, 'mind'))
+    fork test
+      or
+        is-equal(e.name, 'authors')
+        is-equal(e.name, 'mind')
       hold
         sift e.base
           case array
@@ -713,7 +969,10 @@ task manifest-from-data
 
           miss firm noop, 0
 
-    fork test, or(is-equal(e.name, 'links'), is-equal(e.name, 'dependencies'))
+    fork test
+      or
+        is-equal(e.name, 'links')
+        is-equal(e.name, 'dependencies')
       hold
         sift e.base
           case hash
@@ -747,7 +1006,10 @@ task manifest-from-data
 
           miss firm noop, 0
 
-    fork test, or(is-equal(e.name, 'scripts'), is-equal(e.name, 'hooks'))
+    fork test
+      or
+        is-equal(e.name, 'scripts')
+        is-equal(e.name, 'hooks')
       hold
         sift e.base
           case hash
@@ -1084,7 +1346,10 @@ task emit-pyproject-toml
 
   sections.push join(proj, '\n')
 
-  fork test, or(is-unequal(m.home, ''), is-unequal(m.repo, ''))
+  fork test
+    or
+      is-unequal(m.home, '')
+      is-unequal(m.repo, '')
     hold
       flex urls, like list, like text
         make list
@@ -1236,7 +1501,10 @@ task import-package-json
       hold
         save name, json-as-text(val)
 
-    fork test, and(is-equal(k, 'description'), json-is-text(val))
+    fork test
+      and
+        is-equal(k, 'description')
+        json-is-text(val)
       hold
         save head, json-as-text(val)
 
@@ -1297,7 +1565,10 @@ task import-package-json
           hold
             authors.push a
 
-    fork test, and(is-equal(k, 'contributors'), json-is-array(val))
+    fork test
+      and
+        is-equal(k, 'contributors')
+        json-is-array(val)
       hold
         flex idx, 0
         firm count, json-array-size(val)
@@ -1313,7 +1584,10 @@ task import-package-json
 
             save idx, add(idx, 1)
 
-    fork test, and(is-equal(k, 'dependencies'), json-is-object(val))
+    fork test
+      and
+        is-equal(k, 'dependencies')
+        json-is-object(val)
       hold
         firm dkeys, json-object-keys(val)
 
@@ -1327,7 +1601,10 @@ task import-package-json
                   bind name, dk
                   bind mark, json-as-text(dv)
 
-    fork test, and(is-equal(k, 'devDependencies'), json-is-object(val))
+    fork test
+      and
+        is-equal(k, 'devDependencies')
+        json-is-object(val)
       hold
         firm dkeys, json-object-keys(val)
 
