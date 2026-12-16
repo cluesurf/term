@@ -55,14 +55,18 @@ const eddsa = (() => {
       message: Uint8Array,
       signature: Uint8Array,
     ): Promise<boolean> => {
-      const key = await subtle().importKey(
-        'raw',
-        publicKey,
-        { name: 'Ed25519' },
-        false,
-        ['verify'],
-      )
-      return subtle().verify('Ed25519', key, signature, message)
+      try {
+        const key = await subtle().importKey(
+          'raw',
+          publicKey,
+          { name: 'Ed25519' },
+          false,
+          ['verify'],
+        )
+        return await subtle().verify('Ed25519', key, signature, message)
+      } catch {
+        return false
+      }
     },
   }
 })()

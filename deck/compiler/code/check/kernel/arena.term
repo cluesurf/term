@@ -1,10 +1,12 @@
-# Hash-consed flat arena kernel for Term dependent type checking.
+# Hash-consed flat arena kernel for Term dependent type
+# checking.
 #
-# Replaces pointer-heavy AST cloning with compact integer term handles
-# (`number` IDs), structural hash-consing, O(1) ID equality, O(1)
-# closed-term de Bruijn instantiation/lifting via `loose-bound-limit`,
-# definition-height lazy delta unfolding, bounded `whnf-cache` and
-# `defeq-cache`, and the sealed `kernel-verify` trust boundary.
+# Replaces pointer-heavy AST cloning with compact integer term
+# handles (`number` IDs), structural hash-consing, O(1) ID
+# equality, O(1) closed-term de Bruijn instantiation/lifting via
+# `loose-bound-limit`, definition-height lazy delta unfolding,
+# bounded `whnf-cache` and `defeq-cache`, and the sealed
+# `kernel-verify` trust boundary.
 
 load @term/base/bit
   find bitwise-and
@@ -89,11 +91,36 @@ form kernel-node
     link structure-id, like number
   case metavariable
     link meta-id, like number
+  case quotient-type
+    link carrier-id, like number
+    link relation-id, like number
+  case quotient-mk
+    link quotient-type-id, like number
+    link value-id, like number
+  case quotient-lift
+    link function-id, like number
+    link respect-proof-id, like number
+    link target-id, like number
+  case quotient-sound
+    link quotient-type-id, like number
+    link left-id, like number
+    link right-id, like number
+    link relation-proof-id, like number
 
 form node-metadata
   link hash-64, like number
   link loose-bound-limit, like number
   link flags, like number
+
+form universe-constraint
+  link from-level, like text
+  link to-level, like text
+  link weight, like number
+
+form universe-check-result
+  link acyclic, like boolean
+  link cycle-witness, like text
+  link message, like text
 
 form declaration-kind
   case axiom-declaration
@@ -121,6 +148,18 @@ form kernel-environment, mark shared
   link declaration-order, like list, like text
   link axiom-ledger, like list, like text
   link pure-kernel-only, like boolean
+  link universe-constraints, like list, like universe-constraint
+  link open-declarations
+    like hash
+      like text
+      like boolean
+  link extensional-forms
+    like hash
+      like text
+      like list, like text
+  link allowed-axioms, like list, like text
+  link enforce-axiom-policy, like boolean
+  link axiom-policy-name, like text
 
 form kernel-arena, mark shared
   link nodes, like list, like kernel-node
@@ -163,9 +202,12 @@ form verified-theorem
   link name, like text
   link statement-id, like number
   link proof-id, like number
+  link verdict, like text
   link axiom-bitmask, like number
   link axiom-names, like list, like text
+  link open-dependencies, like list, like text
   link signature-hash, like number
+  link certificate-hash, like text
 
 form spine-decomposition
   link head-id, like number
@@ -209,8 +251,8 @@ task axiom-bit-native-decide
   back 8
 
 # ---- deterministic Fx/FNV-style structural mixing hash ----
-# Keeps intermediate products strictly inside 53-bit safe integers
-# across Node, Rust, Swift, and Kotlin.
+# Keeps intermediate products strictly inside 53-bit safe
+# integers across Node, Rust, Swift, and Kotlin.
 
 task hash-mix-64
   take seed, like number
@@ -223,6 +265,7 @@ task hash-mix-64
   firm mixed, multiply-32(xored, 16777619)
   firm positive, bitwise-and(mixed, 2147483647)
   firm folded, bitwise-exclusive-or(positive, multiply-32(masked-seed, 2654435761))
+
   back bitwise-and(folded, 2147483647)
 
 task hash-text-64
@@ -339,7 +382,6 @@ task make-kernel-arena
       like text
       like boolean
     make hash
-
   firm arena
     make kernel-arena
       bind nodes, empty-nodes
@@ -374,6 +416,20 @@ task make-kernel-environment
     make list
   flex ledger, like list, like text
     make list
+  flex constraints, like list, like universe-constraint
+    make list
+  flex open-declarations
+    like hash
+      like text
+      like boolean
+    make hash
+  flex extensional-forms
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex allowed-axioms, like list, like text
+    make list
 
   back
     make kernel-environment
@@ -381,6 +437,296 @@ task make-kernel-environment
       bind declaration-order, order
       bind axiom-ledger, ledger
       bind pure-kernel-only, pure-kernel-only
+      bind universe-constraints, constraints
+      bind open-declarations, open-declarations
+      bind extensional-forms, extensional-forms
+      bind allowed-axioms, allowed-axioms
+      bind enforce-axiom-policy, false
+      bind axiom-policy-name, 'default'
+
+task environment-add-universe-constraint
+  take environment, like kernel-environment
+  take from-level, like text
+  take to-level, like text
+  take weight, like number
+  like void
+
+  environment.universe-constraints.push
+    make universe-constraint
+      bind from-level, from-level
+      bind to-level, to-level
+      bind weight, weight
+
+task decompose-level-offset
+  mark private
+  mark roam
+  take arena, like kernel-arena
+  take level-id, like number
+  like maybe, like universe-constraint
+
+  sift get-level(arena, level-id)
+    case level-zero
+      back
+        make some
+          bind value
+            make universe-constraint
+              bind from-level, '__zero__'
+              bind to-level, '__zero__'
+              bind weight, 0
+
+    case level-parameter
+      firm param-name, get-string(arena, name-id)
+
+      back
+        make some
+          bind value
+            make universe-constraint
+              bind from-level, param-name
+              bind to-level, param-name
+              bind weight, 0
+
+    case level-successor
+      sift decompose-level-offset(arena, inner-id)
+        case some
+          link value, name inner
+          back
+            make some
+              bind value
+                make universe-constraint
+                  bind from-level, inner.from-level
+                  bind to-level, inner.to-level
+                  bind weight, add(inner.weight, 1)
+
+        case none
+          back make none
+
+    miss back make none
+
+task environment-add-level-ordering
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take left-level-id, like number
+  take right-level-id, like number
+  take strict, like boolean
+  like void
+
+  flex extra, 0
+
+  fork test, strict
+    hold
+      save extra, 1
+
+  sift decompose-level-offset(arena, left-level-id)
+    case some
+      link value, name left-part
+
+      sift decompose-level-offset(arena, right-level-id)
+        case some
+          link value, name right-part
+          firm weight, add(subtract(left-part.weight, right-part.weight), extra)
+
+          environment-add-universe-constraint
+            bind environment, environment
+            bind from-level, left-part.from-level
+            bind to-level, right-part.from-level
+            bind weight, weight
+
+        case none
+          void
+
+    case none
+      void
+
+# Bellman-Ford positive-cycle detector over universe difference
+# constraints (`from + weight <= to`). Any positive cycle (such
+# as `u + 1 <= u` from `u < u` or `Type u : Type u`) proves
+# universe inconsistency and is rejected fail-closed.
+task check-universe-acyclicity
+  take environment, like kernel-environment
+  like universe-check-result
+
+  firm edges, environment.universe-constraints
+
+  fork test, is-equal(edges.length, 0)
+    hold
+      back
+        make universe-check-result
+          bind acyclic, true
+          bind cycle-witness, ''
+          bind message, 'universe constraint graph is empty and acyclic'
+
+  flex distance
+    like hash
+      like text
+      like number
+    make hash
+  flex node-names, like list, like text
+    make list
+
+  distance.set('__zero__', 0)
+  node-names.push('__zero__')
+
+  walk edges
+    take edge
+
+    fork test, not(distance.has(edge.from-level))
+      hold
+        distance.set(edge.from-level, 0)
+        node-names.push(edge.from-level)
+
+    fork test, not(distance.has(edge.to-level))
+      hold
+        distance.set(edge.to-level, 0)
+        node-names.push(edge.to-level)
+
+  firm node-count, node-names.length
+  flex pass, 0
+
+  walk test
+    hook test, is-below(pass, node-count)
+    hook hold
+      flex updated, false
+
+      walk edges
+        take edge
+        firm source-value, distance.get-or(edge.from-level, 0)
+        firm candidate, add(source-value, edge.weight)
+        firm target-value, distance.get-or(edge.to-level, 0)
+
+        fork test, is-above(candidate, target-value)
+          hold
+            distance.set(edge.to-level, candidate)
+
+            save updated, true
+
+      fork test, not(updated)
+        hold
+          back
+            make universe-check-result
+              bind acyclic, true
+              bind cycle-witness, ''
+              bind message, 'universe constraint graph is acyclic'
+
+      save pass, add(pass, 1)
+
+  # One final relaxation pass detects any positive-weight cycle.
+  walk edges
+    take edge
+    firm source-value, distance.get-or(edge.from-level, 0)
+    firm candidate, add(source-value, edge.weight)
+    firm target-value, distance.get-or(edge.to-level, 0)
+
+    fork test, is-above(candidate, target-value)
+      hold
+        back
+          make universe-check-result
+            bind acyclic, false
+            bind cycle-witness, '{edge.from-level} + {edge.weight} <= {edge.to-level}'
+            bind message
+              'Universe cycle detected involving {edge.from-level} -> {edge.to-level}'
+
+  back
+    make universe-check-result
+      bind acyclic, true
+      bind cycle-witness, ''
+      bind message, 'universe constraint graph is acyclic'
+
+task environment-mark-open
+  take environment, like kernel-environment
+  take declaration-name, like text
+  like void
+
+  environment.open-declarations.set(declaration-name, true)
+
+task environment-set-axiom-policy
+  take environment, like kernel-environment
+  take policy-name, like text
+  take allowed-axioms, like list, like text
+  take enforce, like boolean
+  like void
+
+  save environment.axiom-policy-name, policy-name
+  save environment.allowed-axioms, allowed-axioms
+  save environment.enforce-axiom-policy, enforce
+
+task environment-register-extensional-form
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take form-name, like text
+  take field-names, like list, like text
+  take carrier-type-id, like number
+  like kernel-declaration
+
+  environment.extensional-forms.set(form-name, field-names)
+
+  firm ext-rule-name, '{form-name}.ext'
+  firm eq-head, make-simple-constant(arena, 'Eq')
+  firm lifted-carrier-2, lift-term(arena, carrier-type-id, 0, 2)
+  flex eq-args, like list, like number
+    make list
+
+  eq-args.push(lifted-carrier-2)
+  eq-args.push(make-bound-node(arena, 1))
+  eq-args.push(make-bound-node(arena, 0))
+
+  firm conclusion, make-application-spine(arena, eq-head, eq-args)
+  firm lifted-carrier-1, lift-term(arena, carrier-type-id, 0, 1)
+  firm inner-pi
+    make-pi-node
+      bind arena, arena
+      bind binder-text, 'right'
+      bind domain-id, lifted-carrier-1
+      bind body-id, conclusion
+      bind binder-quantity, make many
+  firm ext-type
+    make-pi-node
+      bind arena, arena
+      bind binder-text, 'left'
+      bind domain-id, carrier-type-id
+      bind body-id, inner-pi
+      bind binder-quantity, make many
+  flex empty-params, like list, like number
+    make list
+  firm no-value, like maybe, head number
+    make none
+  firm ext-declaration
+    make kernel-declaration
+      bind name, ext-rule-name
+      bind kind, make theorem-declaration
+      bind type-id, ext-type
+      bind value-id, no-value
+      bind universe-parameters, empty-params
+      bind definition-height, 0
+      bind transparency, make irreducible
+      bind axiom-bitmask, 0
+      bind proof-erased, true
+
+  back environment-add-declaration(environment, arena, ext-declaration)
+
+task environment-register-function-extensionality
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  like kernel-declaration
+
+  firm sort-zero, make-sort-node(arena, level-zero-id(arena))
+  flex empty-params, like list, like number
+    make list
+  firm no-value, like maybe, head number
+    make none
+  firm funext-decl
+    make kernel-declaration
+      bind name, 'fun-ext'
+      bind kind, make axiom-declaration
+      bind type-id, sort-zero
+      bind value-id, no-value
+      bind universe-parameters, empty-params
+      bind definition-height, 0
+      bind transparency, make irreducible
+      bind axiom-bitmask, axiom-bit-prop-ext()
+      bind proof-erased, true
+
+  environment-record-axiom(environment, 'fun-ext')
+  back environment-add-declaration(environment, arena, funext-decl)
 
 task fresh-free-variable-id
   take arena, like kernel-arena
@@ -388,6 +734,7 @@ task fresh-free-variable-id
 
   firm allocated, arena.next-free-id
   save arena.next-free-id, add(allocated, 1)
+
   back allocated
 
 # ---- string pool ----
@@ -401,8 +748,10 @@ task intern-string
     hold back arena.string-ids.get-or(content, 0)
 
   firm next-id, arena.strings.length
+
   arena.strings.push content
   arena.string-ids.set content, next-id
+
   back next-id
 
 task get-string
@@ -447,8 +796,10 @@ task intern-level
     hold back arena.level-ids.get-or(key, 0)
 
   firm next-id, arena.levels.length
+
   arena.levels.push node
   arena.level-ids.set key, next-id
+
   back next-id
 
 task get-level
@@ -475,10 +826,7 @@ task level-successor-id
   take inner-id, like number
   like number
 
-  firm node
-    make level-successor
-      bind inner-id, inner-id
-
+  firm node, make level-successor, bind inner-id, inner-id
   back intern-level(arena, node)
 
 task level-parameter-id
@@ -487,9 +835,7 @@ task level-parameter-id
   like number
 
   firm name-id, intern-string(arena, parameter-name)
-  firm node
-    make level-parameter
-      bind name-id, name-id
+  firm node, make level-parameter, bind name-id, name-id
 
   back intern-level(arena, node)
 
@@ -503,12 +849,14 @@ task level-concrete-depth, mark roam
   sift node
     case level-zero
       back make some, bind value, 0
+
     case level-successor
       sift level-concrete-depth(arena, inner-id)
         case some
           back make some, bind value, add(value, 1)
         case none
           back make none
+
     case level-maximum
       firm left-depth, level-concrete-depth(arena, left-id)
       firm right-depth, level-concrete-depth(arena, right-id)
@@ -523,8 +871,10 @@ task level-concrete-depth, mark roam
               back make some, bind value, maximum-number(left-value, right-value)
             case none
               back make none
+
         case none
           back make none
+
     case level-imax
       firm left-depth, level-concrete-depth(arena, left-id)
       firm right-depth, level-concrete-depth(arena, right-id)
@@ -542,8 +892,10 @@ task level-concrete-depth, mark roam
               back make some, bind value, maximum-number(left-value, right-value)
             case none
               back make none
+
         case none
           back make none
+
     case level-parameter
       back make none
 
@@ -599,6 +951,7 @@ task level-maximum-id
         case none
           fork test, is-equal(left-value, 0)
             hold back right-id
+
     case none
       sift right-depth
         case some
@@ -632,6 +985,7 @@ task level-imax-id
         hold back level-zero-id(arena)
 
       back level-maximum-id(arena, left-id, right-id)
+
     case none
       firm imax-node
         make level-imax
@@ -662,6 +1016,7 @@ task levels-equal
           back is-equal(left-value, right-value)
         case none
           back false
+
     case none
       back false
 
@@ -764,24 +1119,24 @@ task nodes-structurally-equal, mark private
       sift right
         case sort
           back is-equal(left-level, level-id)
-        miss
-          back false
+        miss back false
+
     case bound
       link index, name left-index
 
       sift right
         case bound
           back is-equal(left-index, index)
-        miss
-          back false
+        miss back false
+
     case free
       link free-id, name left-free
 
       sift right
         case free
           back is-equal(left-free, free-id)
-        miss
-          back false
+        miss back false
+
     case constant
       link name-id, name left-name
       link levels, name left-levels
@@ -792,8 +1147,8 @@ task nodes-structurally-equal, mark private
             and
               is-equal(left-name, name-id)
               number-lists-equal(left-levels, levels)
-        miss
-          back false
+        miss back false
+
     case application
       link function-id, name left-function
       link argument-id, name left-argument
@@ -804,8 +1159,8 @@ task nodes-structurally-equal, mark private
             and
               is-equal(left-function, function-id)
               is-equal(left-argument, argument-id)
-        miss
-          back false
+        miss back false
+
     case lambda
       link binder-name, name left-binder
       link domain-id, name left-domain
@@ -820,8 +1175,9 @@ task nodes-structurally-equal, mark private
               is-equal(left-domain, domain-id)
               is-equal(left-body, body-id)
               quantity-equal(left-quantity, binder-quantity)
-        miss
-          back false
+
+        miss back false
+
     case pi
       link binder-name, name left-binder
       link domain-id, name left-domain
@@ -836,8 +1192,9 @@ task nodes-structurally-equal, mark private
               is-equal(left-domain, domain-id)
               is-equal(left-body, body-id)
               quantity-equal(left-quantity, binder-quantity)
-        miss
-          back false
+
+        miss back false
+
     case let-bind
       link binder-name, name left-binder
       link type-id, name left-type
@@ -852,24 +1209,25 @@ task nodes-structurally-equal, mark private
               is-equal(left-type, type-id)
               is-equal(left-value, value-id)
               is-equal(left-body, body-id)
-        miss
-          back false
+
+        miss back false
+
     case literal-number
       link value, name left-value
 
       sift right
         case literal-number
           back is-equal(left-value, value)
-        miss
-          back false
+        miss back false
+
     case literal-text
       link text-id, name left-text
 
       sift right
         case literal-text
           back is-equal(left-text, text-id)
-        miss
-          back false
+        miss back false
+
     case projection
       link form-name, name left-form
       link field-index, name left-field
@@ -882,16 +1240,72 @@ task nodes-structurally-equal, mark private
               is-equal(left-form, form-name)
               is-equal(left-field, field-index)
               is-equal(left-structure, structure-id)
-        miss
-          back false
+
+        miss back false
+
     case metavariable
       link meta-id, name left-meta
 
       sift right
         case metavariable
           back is-equal(left-meta, meta-id)
-        miss
-          back false
+        miss back false
+
+    case quotient-type
+      link carrier-id, name left-carrier
+      link relation-id, name left-relation
+
+      sift right
+        case quotient-type
+          back
+            and
+              is-equal(left-carrier, carrier-id)
+              is-equal(left-relation, relation-id)
+        miss back false
+
+    case quotient-mk
+      link quotient-type-id, name left-qtype
+      link value-id, name left-val
+
+      sift right
+        case quotient-mk
+          back
+            and
+              is-equal(left-qtype, quotient-type-id)
+              is-equal(left-val, value-id)
+        miss back false
+
+    case quotient-lift
+      link function-id, name left-fun
+      link respect-proof-id, name left-respect
+      link target-id, name left-target
+
+      sift right
+        case quotient-lift
+          back
+            and
+              is-equal(left-fun, function-id)
+              is-equal(left-respect, respect-proof-id)
+              is-equal(left-target, target-id)
+
+        miss back false
+
+    case quotient-sound
+      link quotient-type-id, name left-qtype
+      link left-id, name left-lhs
+      link right-id, name left-rhs
+      link relation-proof-id, name left-rel
+
+      sift right
+        case quotient-sound
+          back
+            and
+              is-equal(left-qtype, quotient-type-id)
+              is-equal(left-lhs, left-id)
+              is-equal(left-rhs, right-id)
+              is-equal(left-rel, relation-proof-id)
+
+        miss back false
 
 task decrement-bound-limit, mark private
   take limit, like number
@@ -921,20 +1335,25 @@ task compute-node-metadata, mark private
           bind hash-64, hash-value
           bind loose-bound-limit, 0
           bind flags, flags
+
     case bound
       firm hash-value, hash-mix-64(23, index)
+
       back
         make node-metadata
           bind hash-64, hash-value
           bind loose-bound-limit, add(index, 1)
           bind flags, 0
+
     case free
       firm hash-value, hash-mix-64(37, free-id)
+
       back
         make node-metadata
           bind hash-64, hash-value
           bind loose-bound-limit, 0
           bind flags, flag-has-free-variable()
+
     case constant
       flex hash-value, hash-mix-64(53, name-id)
       flex flags, 0
@@ -958,15 +1377,12 @@ task compute-node-metadata, mark private
           bind hash-64, hash-value
           bind loose-bound-limit, 0
           bind flags, flags
+
     case application
       firm fun-meta, get-metadata(arena, function-id)
       firm arg-meta, get-metadata(arena, argument-id)
-      firm hash-value
-        hash-mix-64
-          hash-mix-64(71, fun-meta.hash-64)
-          arg-meta.hash-64
-      firm loose
-        maximum-number(fun-meta.loose-bound-limit, arg-meta.loose-bound-limit)
+      firm hash-value, hash-mix-64(hash-mix-64(71, fun-meta.hash-64), arg-meta.hash-64)
+      firm loose, maximum-number(fun-meta.loose-bound-limit, arg-meta.loose-bound-limit)
       firm flags, bitwise-or(fun-meta.flags, arg-meta.flags)
 
       back
@@ -974,6 +1390,7 @@ task compute-node-metadata, mark private
           bind hash-64, hash-value
           bind loose-bound-limit, loose
           bind flags, flags
+
     case lambda
       firm dom-meta, get-metadata(arena, domain-id)
       firm body-meta, get-metadata(arena, body-id)
@@ -990,6 +1407,7 @@ task compute-node-metadata, mark private
           bind hash-64, hash-value
           bind loose-bound-limit, loose
           bind flags, flags
+
     case pi
       firm dom-meta, get-metadata(arena, domain-id)
       firm body-meta, get-metadata(arena, body-id)
@@ -1006,6 +1424,7 @@ task compute-node-metadata, mark private
           bind hash-64, hash-value
           bind loose-bound-limit, loose
           bind flags, flags
+
     case let-bind
       firm type-meta, get-metadata(arena, type-id)
       firm val-meta, get-metadata(arena, value-id)
@@ -1026,20 +1445,25 @@ task compute-node-metadata, mark private
           bind hash-64, hash-value
           bind loose-bound-limit, loose
           bind flags, flags
+
     case literal-number
       firm hash-value, hash-mix-64(151, value)
+
       back
         make node-metadata
           bind hash-64, hash-value
           bind loose-bound-limit, 0
           bind flags, 0
+
     case literal-text
       firm hash-value, hash-mix-64(173, text-id)
+
       back
         make node-metadata
           bind hash-64, hash-value
           bind loose-bound-limit, 0
           bind flags, 0
+
     case projection
       firm struct-meta, get-metadata(arena, structure-id)
       firm step-one, hash-mix-64(197, form-name)
@@ -1051,13 +1475,88 @@ task compute-node-metadata, mark private
           bind hash-64, hash-value
           bind loose-bound-limit, struct-meta.loose-bound-limit
           bind flags, struct-meta.flags
+
     case metavariable
       firm hash-value, hash-mix-64(223, meta-id)
+
       back
         make node-metadata
           bind hash-64, hash-value
           bind loose-bound-limit, 0
           bind flags, flag-has-metavariable()
+
+    case quotient-type
+      firm carrier-meta, get-metadata(arena, carrier-id)
+      firm relation-meta, get-metadata(arena, relation-id)
+      firm hash-value
+        hash-mix-64(hash-mix-64(251, carrier-meta.hash-64), relation-meta.hash-64)
+      firm loose
+        maximum-number(carrier-meta.loose-bound-limit, relation-meta.loose-bound-limit)
+      firm flags, bitwise-or(carrier-meta.flags, relation-meta.flags)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, loose
+          bind flags, flags
+
+    case quotient-mk
+      firm qtype-meta, get-metadata(arena, quotient-type-id)
+      firm val-meta, get-metadata(arena, value-id)
+      firm hash-value
+        hash-mix-64(hash-mix-64(277, qtype-meta.hash-64), val-meta.hash-64)
+      firm loose
+        maximum-number(qtype-meta.loose-bound-limit, val-meta.loose-bound-limit)
+      firm flags, bitwise-or(qtype-meta.flags, val-meta.flags)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, loose
+          bind flags, flags
+
+    case quotient-lift
+      firm fun-meta, get-metadata(arena, function-id)
+      firm respect-meta, get-metadata(arena, respect-proof-id)
+      firm target-meta, get-metadata(arena, target-id)
+      firm step-one, hash-mix-64(307, fun-meta.hash-64)
+      firm step-two, hash-mix-64(step-one, respect-meta.hash-64)
+      firm hash-value, hash-mix-64(step-two, target-meta.hash-64)
+      firm loose-head
+        maximum-number(fun-meta.loose-bound-limit, respect-meta.loose-bound-limit)
+      firm loose, maximum-number(loose-head, target-meta.loose-bound-limit)
+      firm flags-head, bitwise-or(fun-meta.flags, respect-meta.flags)
+      firm flags, bitwise-or(flags-head, target-meta.flags)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, loose
+          bind flags, flags
+
+    case quotient-sound
+      firm qtype-meta, get-metadata(arena, quotient-type-id)
+      firm lhs-meta, get-metadata(arena, left-id)
+      firm rhs-meta, get-metadata(arena, right-id)
+      firm rel-meta, get-metadata(arena, relation-proof-id)
+      firm step-one, hash-mix-64(337, qtype-meta.hash-64)
+      firm step-two, hash-mix-64(step-one, lhs-meta.hash-64)
+      firm step-three, hash-mix-64(step-two, rhs-meta.hash-64)
+      firm hash-value, hash-mix-64(step-three, rel-meta.hash-64)
+      firm loose-a
+        maximum-number(qtype-meta.loose-bound-limit, lhs-meta.loose-bound-limit)
+      firm loose-b
+        maximum-number(rhs-meta.loose-bound-limit, rel-meta.loose-bound-limit)
+      firm loose, maximum-number(loose-a, loose-b)
+      firm flags-a, bitwise-or(qtype-meta.flags, lhs-meta.flags)
+      firm flags-b, bitwise-or(rhs-meta.flags, rel-meta.flags)
+      firm flags, bitwise-or(flags-a, flags-b)
+
+      back
+        make node-metadata
+          bind hash-64, hash-value
+          bind loose-bound-limit, loose
+          bind flags, flags
 
 task intern-node
   take arena, like kernel-arena
@@ -1087,19 +1586,24 @@ task intern-node
           save idx, add(idx, 1)
 
       firm new-id, arena.nodes.length
+
       arena.nodes.push node
       arena.metadata.push meta
       bucket.push new-id
+
       back new-id
 
   firm allocated-id, arena.nodes.length
+
   arena.nodes.push node
   arena.metadata.push meta
 
   flex fresh-bucket, like list, like number
     make list
+
   fresh-bucket.push allocated-id
   arena.intern-table.set bucket-key, fresh-bucket
+
   back allocated-id
 
 # ---- smart constructors ----
@@ -1109,10 +1613,7 @@ task make-sort-node
   take level-id, like number
   like number
 
-  firm node
-    make sort
-      bind level-id, level-id
-
+  firm node, make sort, bind level-id, level-id
   back intern-node(arena, node)
 
 task make-bound-node
@@ -1120,10 +1621,7 @@ task make-bound-node
   take index, like number
   like number
 
-  firm node
-    make bound
-      bind index, index
-
+  firm node, make bound, bind index, index
   back intern-node(arena, node)
 
 task make-free-node
@@ -1131,10 +1629,7 @@ task make-free-node
   take free-id, like number
   like number
 
-  firm node
-    make free
-      bind free-id, free-id
-
+  firm node, make free, bind free-id, free-id
   back intern-node(arena, node)
 
 task make-constant-node
@@ -1235,6 +1730,7 @@ task make-arrow-node
   like number
 
   firm shifted-codomain, lift-term(arena, codomain-id, 0, 1)
+
   back
     make-pi-node
       bind arena, arena
@@ -1266,10 +1762,7 @@ task make-number-node
   take value, like number
   like number
 
-  firm node
-    make literal-number
-      bind value, value
-
+  firm node, make literal-number, bind value, value
   back intern-node(arena, node)
 
 task make-text-node
@@ -1278,9 +1771,7 @@ task make-text-node
   like number
 
   firm text-id, intern-string(arena, content)
-  firm node
-    make literal-text
-      bind text-id, text-id
+  firm node, make literal-text, bind text-id, text-id
 
   back intern-node(arena, node)
 
@@ -1305,9 +1796,64 @@ task make-metavariable-node
   take meta-id, like number
   like number
 
+  firm node, make metavariable, bind meta-id, meta-id
+  back intern-node(arena, node)
+
+task make-quotient-type-node
+  take arena, like kernel-arena
+  take carrier-id, like number
+  take relation-id, like number
+  like number
+
   firm node
-    make metavariable
-      bind meta-id, meta-id
+    make quotient-type
+      bind carrier-id, carrier-id
+      bind relation-id, relation-id
+
+  back intern-node(arena, node)
+
+task make-quotient-mk-node
+  take arena, like kernel-arena
+  take quotient-type-id, like number
+  take value-id, like number
+  like number
+
+  firm node
+    make quotient-mk
+      bind quotient-type-id, quotient-type-id
+      bind value-id, value-id
+
+  back intern-node(arena, node)
+
+task make-quotient-lift-node
+  take arena, like kernel-arena
+  take function-id, like number
+  take respect-proof-id, like number
+  take target-id, like number
+  like number
+
+  firm node
+    make quotient-lift
+      bind function-id, function-id
+      bind respect-proof-id, respect-proof-id
+      bind target-id, target-id
+
+  back intern-node(arena, node)
+
+task make-quotient-sound-node
+  take arena, like kernel-arena
+  take quotient-type-id, like number
+  take left-id, like number
+  take right-id, like number
+  take relation-proof-id, like number
+  like number
+
+  firm node
+    make quotient-sound
+      bind quotient-type-id, quotient-type-id
+      bind left-id, left-id
+      bind right-id, right-id
+      bind relation-proof-id, relation-proof-id
 
   back intern-node(arena, node)
 
@@ -1327,9 +1873,9 @@ task decompose-application-spine
       sift get-node(arena, current)
         case application
           reversed-arguments.push argument-id
+
           save current, function-id
-        miss
-          save scanning, false
+        miss save scanning, false
 
   flex ordered-arguments, like list, like number
     make list
@@ -1339,6 +1885,7 @@ task decompose-application-spine
     hook test, is-above(index, 0)
     hook hold
       save index, subtract(index, 1)
+
       ordered-arguments.push reversed-arguments.get(index)
 
   back
@@ -1371,6 +1918,7 @@ task lift-term, mark roam
         hold back make-bound-node(arena, add(index, amount))
 
       back term-id
+
     case application
       firm next-fun, lift-term(arena, function-id, cutoff, amount)
       firm next-arg, lift-term(arena, argument-id, cutoff, amount)
@@ -1382,6 +1930,7 @@ task lift-term, mark roam
         hold back term-id
 
       back make-application-node(arena, next-fun, next-arg)
+
     case lambda
       firm next-dom, lift-term(arena, domain-id, cutoff, amount)
       firm next-body, lift-term(arena, body-id, add(cutoff, 1), amount)
@@ -1400,6 +1949,7 @@ task lift-term, mark roam
           bind binder-quantity, binder-quantity
 
       back intern-node(arena, rebuilt)
+
     case pi
       firm next-dom, lift-term(arena, domain-id, cutoff, amount)
       firm next-body, lift-term(arena, body-id, add(cutoff, 1), amount)
@@ -1418,6 +1968,7 @@ task lift-term, mark roam
           bind binder-quantity, binder-quantity
 
       back intern-node(arena, rebuilt)
+
     case let-bind
       firm next-type, lift-term(arena, type-id, cutoff, amount)
       firm next-val, lift-term(arena, value-id, cutoff, amount)
@@ -1438,6 +1989,7 @@ task lift-term, mark roam
           bind body-id, next-body
 
       back intern-node(arena, rebuilt)
+
     case projection
       firm next-struct, lift-term(arena, structure-id, cutoff, amount)
 
@@ -1451,8 +2003,73 @@ task lift-term, mark roam
           bind structure-id, next-struct
 
       back intern-node(arena, rebuilt)
-    miss
-      back term-id
+
+    case quotient-type
+      firm next-carrier, lift-term(arena, carrier-id, cutoff, amount)
+      firm next-relation, lift-term(arena, relation-id, cutoff, amount)
+
+      fork test
+        and
+          is-equal(next-carrier, carrier-id)
+          is-equal(next-relation, relation-id)
+        hold back term-id
+
+      back make-quotient-type-node(arena, next-carrier, next-relation)
+
+    case quotient-mk
+      firm next-qtype, lift-term(arena, quotient-type-id, cutoff, amount)
+      firm next-value, lift-term(arena, value-id, cutoff, amount)
+
+      fork test
+        and
+          is-equal(next-qtype, quotient-type-id)
+          is-equal(next-value, value-id)
+        hold back term-id
+
+      back make-quotient-mk-node(arena, next-qtype, next-value)
+
+    case quotient-lift
+      firm next-fun, lift-term(arena, function-id, cutoff, amount)
+      firm next-respect, lift-term(arena, respect-proof-id, cutoff, amount)
+      firm next-target, lift-term(arena, target-id, cutoff, amount)
+
+      fork test
+        and
+          is-equal(next-fun, function-id)
+          is-equal(next-respect, respect-proof-id)
+          is-equal(next-target, target-id)
+        hold back term-id
+
+      back
+        make-quotient-lift-node
+          bind arena, arena
+          bind function-id, next-fun
+          bind respect-proof-id, next-respect
+          bind target-id, next-target
+
+    case quotient-sound
+      firm next-qtype, lift-term(arena, quotient-type-id, cutoff, amount)
+      firm next-lhs, lift-term(arena, left-id, cutoff, amount)
+      firm next-rhs, lift-term(arena, right-id, cutoff, amount)
+      firm next-rel, lift-term(arena, relation-proof-id, cutoff, amount)
+
+      fork test
+        and
+          is-equal(next-qtype, quotient-type-id)
+          is-equal(next-lhs, left-id)
+          is-equal(next-rhs, right-id)
+          is-equal(next-rel, relation-proof-id)
+        hold back term-id
+
+      back
+        make-quotient-sound-node
+          bind arena, arena
+          bind quotient-type-id, next-qtype
+          bind left-id, next-lhs
+          bind right-id, next-rhs
+          bind relation-proof-id, next-rel
+
+    miss back term-id
 
 task instantiate-term, mark roam
   take arena, like kernel-arena
@@ -1463,22 +2080,22 @@ task instantiate-term, mark roam
 
   firm meta, get-metadata(arena, term-id)
 
-  # O(1) short-circuit when no loose bound variable reaches `depth`.
+  # O(1) short-circuit when no loose bound variable reaches
+  # `depth`.
   fork test, is-maximum(meta.loose-bound-limit, depth)
     hold
-      save arena.instantiate-short-circuits
-        add(arena.instantiate-short-circuits, 1)
+      save arena.instantiate-short-circuits, add(arena.instantiate-short-circuits, 1)
       back term-id
 
   sift get-node(arena, term-id)
     case bound
       fork test, is-equal(index, depth)
         hold back lift-term(arena, replacement-id, 0, depth)
-
       fork test, is-above(index, depth)
         hold back make-bound-node(arena, subtract(index, 1))
 
       back term-id
+
     case application
       firm next-fun, instantiate-term(arena, function-id, depth, replacement-id)
       firm next-arg, instantiate-term(arena, argument-id, depth, replacement-id)
@@ -1490,10 +2107,10 @@ task instantiate-term, mark roam
         hold back term-id
 
       back make-application-node(arena, next-fun, next-arg)
+
     case lambda
       firm next-dom, instantiate-term(arena, domain-id, depth, replacement-id)
-      firm next-body
-        instantiate-term(arena, body-id, add(depth, 1), replacement-id)
+      firm next-body, instantiate-term(arena, body-id, add(depth, 1), replacement-id)
 
       fork test
         and
@@ -1509,10 +2126,10 @@ task instantiate-term, mark roam
           bind binder-quantity, binder-quantity
 
       back intern-node(arena, rebuilt)
+
     case pi
       firm next-dom, instantiate-term(arena, domain-id, depth, replacement-id)
-      firm next-body
-        instantiate-term(arena, body-id, add(depth, 1), replacement-id)
+      firm next-body, instantiate-term(arena, body-id, add(depth, 1), replacement-id)
 
       fork test
         and
@@ -1528,11 +2145,11 @@ task instantiate-term, mark roam
           bind binder-quantity, binder-quantity
 
       back intern-node(arena, rebuilt)
+
     case let-bind
       firm next-type, instantiate-term(arena, type-id, depth, replacement-id)
       firm next-val, instantiate-term(arena, value-id, depth, replacement-id)
-      firm next-body
-        instantiate-term(arena, body-id, add(depth, 1), replacement-id)
+      firm next-body, instantiate-term(arena, body-id, add(depth, 1), replacement-id)
 
       fork test
         and
@@ -1549,9 +2166,9 @@ task instantiate-term, mark roam
           bind body-id, next-body
 
       back intern-node(arena, rebuilt)
+
     case projection
-      firm next-struct
-        instantiate-term(arena, structure-id, depth, replacement-id)
+      firm next-struct, instantiate-term(arena, structure-id, depth, replacement-id)
 
       fork test, is-equal(next-struct, structure-id)
         hold back term-id
@@ -1563,8 +2180,74 @@ task instantiate-term, mark roam
           bind structure-id, next-struct
 
       back intern-node(arena, rebuilt)
-    miss
-      back term-id
+
+    case quotient-type
+      firm next-carrier, instantiate-term(arena, carrier-id, depth, replacement-id)
+      firm next-relation, instantiate-term(arena, relation-id, depth, replacement-id)
+
+      fork test
+        and
+          is-equal(next-carrier, carrier-id)
+          is-equal(next-relation, relation-id)
+        hold back term-id
+
+      back make-quotient-type-node(arena, next-carrier, next-relation)
+
+    case quotient-mk
+      firm next-qtype, instantiate-term(arena, quotient-type-id, depth, replacement-id)
+      firm next-value, instantiate-term(arena, value-id, depth, replacement-id)
+
+      fork test
+        and
+          is-equal(next-qtype, quotient-type-id)
+          is-equal(next-value, value-id)
+        hold back term-id
+
+      back make-quotient-mk-node(arena, next-qtype, next-value)
+
+    case quotient-lift
+      firm next-fun, instantiate-term(arena, function-id, depth, replacement-id)
+      firm next-respect
+        instantiate-term(arena, respect-proof-id, depth, replacement-id)
+      firm next-target, instantiate-term(arena, target-id, depth, replacement-id)
+
+      fork test
+        and
+          is-equal(next-fun, function-id)
+          is-equal(next-respect, respect-proof-id)
+          is-equal(next-target, target-id)
+        hold back term-id
+
+      back
+        make-quotient-lift-node
+          bind arena, arena
+          bind function-id, next-fun
+          bind respect-proof-id, next-respect
+          bind target-id, next-target
+
+    case quotient-sound
+      firm next-qtype, instantiate-term(arena, quotient-type-id, depth, replacement-id)
+      firm next-lhs, instantiate-term(arena, left-id, depth, replacement-id)
+      firm next-rhs, instantiate-term(arena, right-id, depth, replacement-id)
+      firm next-rel, instantiate-term(arena, relation-proof-id, depth, replacement-id)
+
+      fork test
+        and
+          is-equal(next-qtype, quotient-type-id)
+          is-equal(next-lhs, left-id)
+          is-equal(next-rhs, right-id)
+          is-equal(next-rel, relation-proof-id)
+        hold back term-id
+
+      back
+        make-quotient-sound-node
+          bind arena, arena
+          bind quotient-type-id, next-qtype
+          bind left-id, next-lhs
+          bind right-id, next-rhs
+          bind relation-proof-id, next-rel
+
+    miss back term-id
 
 task instantiate
   take arena, like kernel-arena
@@ -1590,11 +2273,10 @@ task abstract-free-variable, mark roam
         hold back make-bound-node(arena, depth)
 
       back term-id
+
     case application
-      firm next-fun
-        abstract-free-variable(arena, function-id, target-free-id, depth)
-      firm next-arg
-        abstract-free-variable(arena, argument-id, target-free-id, depth)
+      firm next-fun, abstract-free-variable(arena, function-id, target-free-id, depth)
+      firm next-arg, abstract-free-variable(arena, argument-id, target-free-id, depth)
 
       fork test
         and
@@ -1603,16 +2285,15 @@ task abstract-free-variable, mark roam
         hold back term-id
 
       back make-application-node(arena, next-fun, next-arg)
+
     case lambda
-      firm next-dom
-        abstract-free-variable(arena, domain-id, target-free-id, depth)
+      firm next-dom, abstract-free-variable(arena, domain-id, target-free-id, depth)
       firm next-body
         abstract-free-variable
           bind arena, arena
           bind term-id, body-id
           bind target-free-id, target-free-id
           bind depth, add(depth, 1)
-
       firm rebuilt
         make lambda
           bind binder-name, binder-name
@@ -1621,16 +2302,15 @@ task abstract-free-variable, mark roam
           bind binder-quantity, binder-quantity
 
       back intern-node(arena, rebuilt)
+
     case pi
-      firm next-dom
-        abstract-free-variable(arena, domain-id, target-free-id, depth)
+      firm next-dom, abstract-free-variable(arena, domain-id, target-free-id, depth)
       firm next-body
         abstract-free-variable
           bind arena, arena
           bind term-id, body-id
           bind target-free-id, target-free-id
           bind depth, add(depth, 1)
-
       firm rebuilt
         make pi
           bind binder-name, binder-name
@@ -1639,18 +2319,16 @@ task abstract-free-variable, mark roam
           bind binder-quantity, binder-quantity
 
       back intern-node(arena, rebuilt)
+
     case let-bind
-      firm next-type
-        abstract-free-variable(arena, type-id, target-free-id, depth)
-      firm next-val
-        abstract-free-variable(arena, value-id, target-free-id, depth)
+      firm next-type, abstract-free-variable(arena, type-id, target-free-id, depth)
+      firm next-val, abstract-free-variable(arena, value-id, target-free-id, depth)
       firm next-body
         abstract-free-variable
           bind arena, arena
           bind term-id, body-id
           bind target-free-id, target-free-id
           bind depth, add(depth, 1)
-
       firm rebuilt
         make let-bind
           bind binder-name, binder-name
@@ -1659,10 +2337,10 @@ task abstract-free-variable, mark roam
           bind body-id, next-body
 
       back intern-node(arena, rebuilt)
+
     case projection
       firm next-struct
         abstract-free-variable(arena, structure-id, target-free-id, depth)
-
       firm rebuilt
         make projection
           bind form-name, form-name
@@ -1670,8 +2348,52 @@ task abstract-free-variable, mark roam
           bind structure-id, next-struct
 
       back intern-node(arena, rebuilt)
-    miss
-      back term-id
+
+    case quotient-type
+      firm next-carrier
+        abstract-free-variable(arena, carrier-id, target-free-id, depth)
+      firm next-relation
+        abstract-free-variable(arena, relation-id, target-free-id, depth)
+
+      back make-quotient-type-node(arena, next-carrier, next-relation)
+
+    case quotient-mk
+      firm next-qtype
+        abstract-free-variable(arena, quotient-type-id, target-free-id, depth)
+      firm next-value, abstract-free-variable(arena, value-id, target-free-id, depth)
+
+      back make-quotient-mk-node(arena, next-qtype, next-value)
+
+    case quotient-lift
+      firm next-fun, abstract-free-variable(arena, function-id, target-free-id, depth)
+      firm next-respect
+        abstract-free-variable(arena, respect-proof-id, target-free-id, depth)
+      firm next-target, abstract-free-variable(arena, target-id, target-free-id, depth)
+
+      back
+        make-quotient-lift-node
+          bind arena, arena
+          bind function-id, next-fun
+          bind respect-proof-id, next-respect
+          bind target-id, next-target
+
+    case quotient-sound
+      firm next-qtype
+        abstract-free-variable(arena, quotient-type-id, target-free-id, depth)
+      firm next-lhs, abstract-free-variable(arena, left-id, target-free-id, depth)
+      firm next-rhs, abstract-free-variable(arena, right-id, target-free-id, depth)
+      firm next-rel
+        abstract-free-variable(arena, relation-proof-id, target-free-id, depth)
+
+      back
+        make-quotient-sound-node
+          bind arena, arena
+          bind quotient-type-id, next-qtype
+          bind left-id, next-lhs
+          bind right-id, next-rhs
+          bind relation-proof-id, next-rel
+
+    miss back term-id
 
 # ---- environment declarations and definition-height calculation ----
 
@@ -1712,6 +2434,7 @@ task collect-referenced-constants, mark roam
         hold
           collector.seen.set constant-name, true
           collector.collected.push constant-name
+
     case application
       collect-referenced-constants arena, function-id, collector
       collect-referenced-constants arena, argument-id, collector
@@ -1727,8 +2450,29 @@ task collect-referenced-constants, mark roam
       collect-referenced-constants arena, body-id, collector
     case projection
       collect-referenced-constants arena, structure-id, collector
-    miss
-      save arena.next-free-id, arena.next-free-id
+    case quotient-type
+      collect-referenced-constants arena, carrier-id, collector
+      collect-referenced-constants arena, relation-id, collector
+    case quotient-mk
+      collect-referenced-constants arena, quotient-type-id, collector
+      collect-referenced-constants arena, value-id, collector
+    case quotient-lift
+      collect-referenced-constants arena, function-id, collector
+      collect-referenced-constants arena, respect-proof-id, collector
+      collect-referenced-constants arena, target-id, collector
+
+    case quotient-sound
+      collect-referenced-constants arena, quotient-type-id, collector
+      collect-referenced-constants arena, left-id, collector
+      collect-referenced-constants arena, right-id, collector
+      collect-referenced-constants arena, relation-proof-id, collector
+
+      fork test, not(collector.seen.has('quotient-sound'))
+        hold
+          collector.seen.set 'quotient-sound', true
+          collector.collected.push 'quotient-sound'
+
+    miss save arena.next-free-id, arena.next-free-id
 
 task environment-get-declaration
   take environment, like kernel-environment
@@ -1750,8 +2494,10 @@ task environment-compute-height
   sift value-id
     case none
       back 0
+
     case some
       firm collector, make-constant-collector()
+
       collect-referenced-constants arena, value, collector
 
       flex highest, 0
@@ -1791,8 +2537,7 @@ task environment-add-declaration
         case definition-declaration
           save computed-height
             environment-compute-height(environment, arena, declaration.value-id)
-        miss
-          save computed-height, 0
+        miss save computed-height, 0
 
   firm finalized
     make kernel-declaration
@@ -1811,9 +2556,9 @@ task environment-add-declaration
       environment.declaration-order.push finalized.name
 
   environment.declarations.set finalized.name, finalized
-
   arena.whnf-cache.clear()
   arena.defeq-cache.clear()
+
   back finalized
 
 task environment-record-axiom
@@ -1847,6 +2592,7 @@ task can-unfold-declaration, mark private
   sift declaration.value-id
     case none
       back false
+
     case some
       sift mode
         case all
@@ -1855,16 +2601,16 @@ task can-unfold-declaration, mark private
           sift declaration.transparency
             case reducible
               back true
-            miss
-              back false
+            miss back false
+
         case semireducible
           sift declaration.transparency
             case reducible
               back true
             case semireducible
               back true
-            miss
-              back false
+            miss back false
+
         case irreducible
           back false
 
@@ -1896,13 +2642,16 @@ task unfold-head-once, mark private
                       bind arena, arena
                       bind head-id, unfolded-head
                       bind arguments, spine.arguments
+
                   back make some, bind value, applied
+
                 case none
                   back make none
+
         case none
           back make none
-    miss
-      back make none
+
+    miss back make none
 
   back make none
 
@@ -1927,8 +2676,8 @@ task head-definition-height, mark private
             hold back decl.definition-height
         case none
           back 0
-    miss
-      back 0
+
+    miss back 0
 
   back 0
 
@@ -1946,8 +2695,7 @@ task weak-head-normal-form-core, mark roam
   fork test, is-maximum(fuel, 0)
     hold back term-id
 
-  firm cache-key
-    '{term-id}:{transparency-tag(mode)}:{unfold-delta}'
+  firm cache-key, '{term-id}:{transparency-tag(mode)}:{unfold-delta}'
 
   fork test, arena.whnf-cache.has(cache-key)
     hold back arena.whnf-cache.get-or(cache-key, term-id)
@@ -1966,6 +2714,7 @@ task weak-head-normal-form-core, mark roam
           bind mode, mode
           bind unfold-delta, unfold-delta
           bind fuel, next-fuel
+
     case application
       firm reduced-fun
         weak-head-normal-form-core
@@ -1987,6 +2736,7 @@ task weak-head-normal-form-core, mark roam
               bind mode, mode
               bind unfold-delta, unfold-delta
               bind fuel, next-fuel
+
         miss
           firm rebuilt, make-application-node(arena, reduced-fun, argument-id)
 
@@ -2002,10 +2752,12 @@ task weak-head-normal-form-core, mark roam
                       bind mode, mode
                       bind unfold-delta, unfold-delta
                       bind fuel, next-fuel
+
                 case none
                   save result-id, rebuilt
             miss
               save result-id, rebuilt
+
     case projection
       firm reduced-struct
         weak-head-normal-form-core
@@ -2040,12 +2792,14 @@ task weak-head-normal-form-core, mark roam
                           bind mode, mode
                           bind unfold-delta, unfold-delta
                           bind fuel, next-fuel
-                miss
-                  save result-id, term-id
+
+                miss save result-id, term-id
+
             case none
               save result-id, term-id
-        miss
-          save result-id, term-id
+
+        miss save result-id, term-id
+
     case constant
       fork test, unfold-delta
         hold
@@ -2059,10 +2813,35 @@ task weak-head-normal-form-core, mark roam
                   bind mode, mode
                   bind unfold-delta, unfold-delta
                   bind fuel, next-fuel
+
             case none
               save result-id, term-id
-    miss
-      save result-id, term-id
+
+    case quotient-lift
+      firm reduced-target
+        weak-head-normal-form-core
+          bind environment, environment
+          bind arena, arena
+          bind term-id, target-id
+          bind mode, mode
+          bind unfold-delta, true
+          bind fuel, next-fuel
+
+      sift get-node(arena, reduced-target)
+        case quotient-mk
+          firm applied, make-application-node(arena, function-id, value-id)
+          save result-id
+            weak-head-normal-form-core
+              bind environment, environment
+              bind arena, arena
+              bind term-id, applied
+              bind mode, mode
+              bind unfold-delta, unfold-delta
+              bind fuel, next-fuel
+
+        miss save result-id, term-id
+
+    miss save result-id, term-id
 
   arena.whnf-cache.set cache-key, result-id
   back result-id
@@ -2190,7 +2969,10 @@ task is-definitionally-equal, mark roam
   firm left-height, head-definition-height(environment, arena, left-core, mode)
   firm right-height, head-definition-height(environment, arena, right-core, mode)
 
-  fork test, or(is-above(left-height, 0), is-above(right-height, 0))
+  fork test
+    or
+      is-above(left-height, 0)
+      is-above(right-height, 0)
     hold
       fork test, is-above(left-height, right-height)
         hold
@@ -2204,10 +2986,13 @@ task is-definitionally-equal, mark roam
                   bind right-id, right-core
                   bind mode, mode
                   bind fuel, next-fuel
+
               arena.defeq-cache.set cache-key, verdict
               back verdict
+
             case none
               firm no-left-unfold, 0
+
       fork test, is-above(right-height, left-height)
         hold
           sift unfold-head-once(environment, arena, right-core, mode)
@@ -2220,8 +3005,10 @@ task is-definitionally-equal, mark roam
                   bind right-id, value
                   bind mode, mode
                   bind fuel, next-fuel
+
               arena.defeq-cache.set cache-key, verdict
               back verdict
+
             case none
               firm no-right-unfold, 0
 
@@ -2255,6 +3042,7 @@ task is-definitionally-equal, mark roam
               bind right-id, next-right
               bind mode, mode
               bind fuel, next-fuel
+
           arena.defeq-cache.set cache-key, verdict
           back verdict
 
@@ -2270,40 +3058,40 @@ task is-definitionally-equal, mark roam
       sift right-node
         case sort
           save structural-verdict, levels-equal(arena, left-level, level-id)
-        miss
-          save structural-verdict, false
+        miss save structural-verdict, false
+
     case bound
       link index, name left-index
 
       sift right-node
         case bound
           save structural-verdict, is-equal(left-index, index)
-        miss
-          save structural-verdict, false
+        miss save structural-verdict, false
+
     case free
       link free-id, name left-free
 
       sift right-node
         case free
           save structural-verdict, is-equal(left-free, free-id)
-        miss
-          save structural-verdict, false
+        miss save structural-verdict, false
+
     case literal-number
       link value, name left-val
 
       sift right-node
         case literal-number
           save structural-verdict, is-equal(left-val, value)
-        miss
-          save structural-verdict, false
+        miss save structural-verdict, false
+
     case literal-text
       link text-id, name left-txt
 
       sift right-node
         case literal-text
           save structural-verdict, is-equal(left-txt, text-id)
-        miss
-          save structural-verdict, false
+        miss save structural-verdict, false
+
     case constant
       link name-id, name left-name
       link levels, name left-levels
@@ -2330,8 +3118,9 @@ task is-definitionally-equal, mark roam
                   save idx, add(idx, 1)
 
               save structural-verdict, levels-ok
-        miss
-          save structural-verdict, false
+
+        miss save structural-verdict, false
+
     case lambda
       link domain-id, name left-dom
       link body-id, name left-body
@@ -2360,6 +3149,7 @@ task is-definitionally-equal, mark roam
                   bind right-id, opened-right
                   bind mode, mode
                   bind fuel, next-fuel
+
         miss
           firm fresh-var, make-free-node(arena, fresh-free-variable-id(arena))
           firm opened-left, instantiate(arena, left-body, fresh-var)
@@ -2372,6 +3162,7 @@ task is-definitionally-equal, mark roam
               bind right-id, applied-right
               bind mode, mode
               bind fuel, next-fuel
+
     case pi
       link domain-id, name left-dom
       link body-id, name left-body
@@ -2400,8 +3191,9 @@ task is-definitionally-equal, mark roam
                   bind right-id, opened-right
                   bind mode, mode
                   bind fuel, next-fuel
-        miss
-          save structural-verdict, false
+
+        miss save structural-verdict, false
+
     case projection
       link form-name, name left-form
       link field-index, name left-field
@@ -2422,8 +3214,151 @@ task is-definitionally-equal, mark roam
                   bind right-id, structure-id
                   bind mode, mode
                   bind fuel, next-fuel
-        miss
-          save structural-verdict, false
+
+        miss save structural-verdict, false
+
+    case quotient-type
+      link carrier-id, name left-carrier
+      link relation-id, name left-relation
+
+      sift right-node
+        case quotient-type
+          firm carrier-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-carrier
+              bind right-id, carrier-id
+              bind mode, mode
+              bind fuel, next-fuel
+
+          fork test, carrier-ok
+            hold
+              save structural-verdict
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, left-relation
+                  bind right-id, relation-id
+                  bind mode, mode
+                  bind fuel, next-fuel
+
+        miss save structural-verdict, false
+
+    case quotient-mk
+      link quotient-type-id, name left-qtype
+      link value-id, name left-val
+
+      sift right-node
+        case quotient-mk
+          firm qtype-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-qtype
+              bind right-id, quotient-type-id
+              bind mode, mode
+              bind fuel, next-fuel
+
+          fork test, qtype-ok
+            hold
+              save structural-verdict
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, left-val
+                  bind right-id, value-id
+                  bind mode, mode
+                  bind fuel, next-fuel
+
+        miss save structural-verdict, false
+
+    case quotient-lift
+      link function-id, name left-fun
+      link respect-proof-id, name left-respect
+      link target-id, name left-target
+
+      sift right-node
+        case quotient-lift
+          firm fun-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-fun
+              bind right-id, function-id
+              bind mode, mode
+              bind fuel, next-fuel
+
+          fork test, fun-ok
+            hold
+              firm target-ok
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, left-target
+                  bind right-id, target-id
+                  bind mode, mode
+                  bind fuel, next-fuel
+
+              fork test, target-ok
+                hold
+                  save structural-verdict
+                    is-definitionally-equal
+                      bind environment, environment
+                      bind arena, arena
+                      bind left-id, left-respect
+                      bind right-id, respect-proof-id
+                      bind mode, mode
+                      bind fuel, next-fuel
+
+        miss save structural-verdict, false
+
+    case quotient-sound
+      link quotient-type-id, name left-qtype
+      link left-id, name left-lhs
+      link right-id, name left-rhs
+      link relation-proof-id, name left-rel
+
+      sift right-node
+        case quotient-sound
+          firm qtype-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-qtype
+              bind right-id, quotient-type-id
+              bind mode, mode
+              bind fuel, next-fuel
+          firm lhs-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-lhs
+              bind right-id, left-id
+              bind mode, mode
+              bind fuel, next-fuel
+          firm rhs-ok
+            is-definitionally-equal
+              bind environment, environment
+              bind arena, arena
+              bind left-id, left-rhs
+              bind right-id, right-id
+              bind mode, mode
+              bind fuel, next-fuel
+
+          fork test, and(qtype-ok, and(lhs-ok, rhs-ok))
+            hold
+              save structural-verdict
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, left-rel
+                  bind right-id, relation-proof-id
+                  bind mode, mode
+                  bind fuel, next-fuel
+
+        miss save structural-verdict, false
+
     miss
       sift right-node
         case lambda
@@ -2438,8 +3373,8 @@ task is-definitionally-equal, mark roam
               bind right-id, opened-right
               bind mode, mode
               bind fuel, next-fuel
-        miss
-          save structural-verdict, false
+
+        miss save structural-verdict, false
 
   arena.defeq-cache.set cache-key, structural-verdict
   back structural-verdict
@@ -2474,6 +3409,7 @@ task infer-sort-level, mark private
   sift infer-kernel-type(environment, arena, local-types, term-id, fuel)
     case error
       back make error, bind value, value
+
     case okay
       firm reduced
         weak-head-normal-form
@@ -2486,6 +3422,7 @@ task infer-sort-level, mark private
       sift get-node(arena, reduced)
         case sort
           back make okay, bind value, level-id
+
         miss
           back
             make error
@@ -2529,9 +3466,11 @@ task infer-kernel-type, mark roam
               bind code, 'open-metavariable'
               bind message, 'Kernel rejected unsolved metavariable in proof term'
               bind node-id, term-id
+
     case sort
       firm next-level, level-successor-id(arena, level-id)
       back make okay, bind value, make-sort-node(arena, next-level)
+
     case bound
       back
         make error
@@ -2540,9 +3479,11 @@ task infer-kernel-type, mark roam
               bind code, 'loose-bound-variable'
               bind message, 'Kernel rejected loose de Bruijn bound variable'
               bind node-id, term-id
+
     case free
       fork test, local-types.has(free-id)
-        hold back make okay, bind value, local-types.get-or(free-id, 0)
+        hold
+          back make okay, bind value, local-types.get-or(free-id, 0)
 
       back
         make error
@@ -2551,12 +3492,14 @@ task infer-kernel-type, mark roam
               bind code, 'unknown-free-variable'
               bind message, 'Kernel encountered undeclared free variable'
               bind node-id, term-id
+
     case constant
       firm constant-name, get-string(arena, name-id)
 
       sift environment-get-declaration(environment, constant-name)
         case some
           back make okay, bind value, value.type-id
+
         case none
           back
             make error
@@ -2565,14 +3508,17 @@ task infer-kernel-type, mark roam
                   bind code, 'unknown-constant'
                   bind message, 'Unknown constant: {constant-name}'
                   bind node-id, term-id
+
     case literal-number
       back make okay, bind value, make-simple-constant(arena, 'Nat')
     case literal-text
       back make okay, bind value, make-simple-constant(arena, 'Text')
+
     case application
       sift infer-kernel-type(environment, arena, local-types, function-id, next-fuel)
         case error
           back make error, bind value, value
+
         case okay
           link value, name fun-type
           firm reduced-fun-type
@@ -2585,9 +3531,15 @@ task infer-kernel-type, mark roam
 
           sift get-node(arena, reduced-fun-type)
             case pi
-              sift infer-kernel-type(environment, arena, local-types, argument-id, next-fuel)
+              sift
+                infer-kernel-type environment
+                  arena
+                  local-types
+                  argument-id
+                  next-fuel
                 case error
                   back make error, bind value, value
+
                 case okay
                   link value, name arg-type
                   firm matches
@@ -2610,9 +3562,8 @@ task infer-kernel-type, mark roam
                                 'Argument type is not definitionally equal to pi domain'
                               bind node-id, term-id
 
-                  back
-                    make okay
-                      bind value, instantiate(arena, body-id, argument-id)
+                  back make okay, bind value, instantiate(arena, body-id, argument-id)
+
             miss
               back
                 make error
@@ -2621,18 +3572,23 @@ task infer-kernel-type, mark roam
                       bind code, 'expected-function'
                       bind message, 'Applied term does not have a function type'
                       bind node-id, term-id
+
     case pi
       sift infer-sort-level(environment, arena, local-types, domain-id, next-fuel)
         case error
           back make error, bind value, value
+
         case okay
           link value, name dom-level
           firm fresh-id, fresh-free-variable-id(arena)
           firm fresh-var, make-free-node(arena, fresh-id)
+
           local-types.set fresh-id, domain-id
+
           firm opened-body, instantiate(arena, body-id, fresh-var)
           firm body-res
             infer-sort-level(environment, arena, local-types, opened-body, next-fuel)
+
           local-types.remove fresh-id
 
           sift body-res
@@ -2641,23 +3597,30 @@ task infer-kernel-type, mark roam
             case okay
               link value, name body-level
               firm combined-level, level-imax-id(arena, dom-level, body-level)
+
               back make okay, bind value, make-sort-node(arena, combined-level)
+
     case lambda
       sift infer-sort-level(environment, arena, local-types, domain-id, next-fuel)
         case error
           back make error, bind value, value
+
         case okay
           firm fresh-id, fresh-free-variable-id(arena)
           firm fresh-var, make-free-node(arena, fresh-id)
+
           local-types.set fresh-id, domain-id
+
           firm opened-body, instantiate(arena, body-id, fresh-var)
           firm body-res
             infer-kernel-type(environment, arena, local-types, opened-body, next-fuel)
+
           local-types.remove fresh-id
 
           sift body-res
             case error
               back make error, bind value, value
+
             case okay
               link value, name body-type
               firm abstracted-body
@@ -2669,15 +3632,19 @@ task infer-kernel-type, mark roam
                   bind body-id, abstracted-body
                   bind binder-quantity, binder-quantity
               firm pi-type, intern-node(arena, pi-node)
+
               back make okay, bind value, pi-type
+
     case let-bind
       sift infer-sort-level(environment, arena, local-types, type-id, next-fuel)
         case error
           back make error, bind value, value
+
         case okay
           sift infer-kernel-type(environment, arena, local-types, value-id, next-fuel)
             case error
               back make error, bind value, value
+
             case okay
               link value, name inferred-val-type
               firm ok-val
@@ -2696,11 +3663,11 @@ task infer-kernel-type, mark roam
                       bind value
                         make-kernel-err
                           bind code, 'let-value-type-mismatch'
-                          bind message
-                            'Let value type does not match declared type'
+                          bind message, 'Let value type does not match declared type'
                           bind node-id, term-id
 
               firm substituted, instantiate(arena, body-id, value-id)
+
               back
                 infer-kernel-type
                   bind environment, environment
@@ -2708,12 +3675,421 @@ task infer-kernel-type, mark roam
                   bind local-types, local-types
                   bind term-id, substituted
                   bind fuel, next-fuel
+
     case projection
       sift infer-kernel-type(environment, arena, local-types, structure-id, next-fuel)
         case error
           back make error, bind value, value
         case okay
           back make okay, bind value, value
+
+    case quotient-type
+      sift infer-sort-level(environment, arena, local-types, carrier-id, next-fuel)
+        case error
+          back make error, bind value, value
+
+        case okay
+          link value, name carrier-level
+
+          sift
+            infer-kernel-type(environment, arena, local-types, relation-id, next-fuel)
+            case error
+              back make error, bind value, value
+
+            case okay
+              link value, name relation-type
+              firm prop-sort, make-sort-node(arena, level-zero-id(arena))
+              firm expected-relation-type
+                make-arrow-node
+                  bind arena, arena
+                  bind domain-id, carrier-id
+                  bind codomain-id, make-arrow-node(arena, carrier-id, prop-sort)
+              firm relation-ok
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, relation-type
+                  bind right-id, expected-relation-type
+                  bind mode, make semireducible
+                  bind fuel, next-fuel
+
+              fork test, not(relation-ok)
+                hold
+                  back
+                    make error
+                      bind value
+                        make-kernel-err
+                          bind code, 'invalid-quotient-relation'
+                          bind message
+                            'Quotient relation must have type A -> A -> Prop'
+                          bind node-id, relation-id
+
+              back make okay, bind value, make-sort-node(arena, carrier-level)
+
+    case quotient-mk
+      firm reduced-qtype
+        weak-head-normal-form
+          bind environment, environment
+          bind arena, arena
+          bind term-id, quotient-type-id
+          bind mode, make all
+          bind fuel, next-fuel
+
+      sift get-node(arena, reduced-qtype)
+        case quotient-type
+          link carrier-id, name expected-carrier
+
+          sift infer-kernel-type(environment, arena, local-types, value-id, next-fuel)
+            case error
+              back make error, bind value, value
+
+            case okay
+              link value, name value-type
+              firm matches
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, value-type
+                  bind right-id, expected-carrier
+                  bind mode, make semireducible
+                  bind fuel, next-fuel
+
+              fork test, not(matches)
+                hold
+                  back
+                    make error
+                      bind value
+                        make-kernel-err
+                          bind code, 'quotient-mk-type-mismatch'
+                          bind message
+                            'Value passed to quotient-mk does not match quotient carrier type'
+                          bind node-id, value-id
+
+              back make okay, bind value, quotient-type-id
+
+        miss
+          back
+            make error
+              bind value
+                make-kernel-err
+                  bind code, 'expected-quotient-type'
+                  bind message, 'quotient-mk requires a quotient-type'
+                  bind node-id, quotient-type-id
+
+    case quotient-lift
+      sift infer-kernel-type(environment, arena, local-types, target-id, next-fuel)
+        case error
+          back make error, bind value, value
+
+        case okay
+          link value, name target-type
+          firm reduced-target-type
+            weak-head-normal-form
+              bind environment, environment
+              bind arena, arena
+              bind term-id, target-type
+              bind mode, make all
+              bind fuel, next-fuel
+
+          sift get-node(arena, reduced-target-type)
+            case quotient-type
+              link carrier-id, name q-carrier
+              link relation-id, name q-relation
+
+              sift
+                infer-kernel-type environment
+                  arena
+                  local-types
+                  function-id
+                  next-fuel
+                case error
+                  back make error, bind value, value
+
+                case okay
+                  link value, name fn-type
+                  firm reduced-fn-type
+                    weak-head-normal-form
+                      bind environment, environment
+                      bind arena, arena
+                      bind term-id, fn-type
+                      bind mode, make all
+                      bind fuel, next-fuel
+
+                  sift get-node(arena, reduced-fn-type)
+                    case pi
+                      link domain-id, name fn-domain
+                      link body-id, name fn-codomain
+                      firm domain-ok
+                        is-definitionally-equal
+                          bind environment, environment
+                          bind arena, arena
+                          bind left-id, fn-domain
+                          bind right-id, q-carrier
+                          bind mode, make semireducible
+                          bind fuel, next-fuel
+
+                      fork test, not(domain-ok)
+                        hold
+                          back
+                            make error
+                              bind value
+                                make-kernel-err
+                                  bind code, 'quotient-lift-domain-mismatch'
+                                  bind message
+                                    'Lifted function domain does not match quotient carrier'
+                                  bind node-id, function-id
+
+                      firm codomain-meta, get-metadata(arena, fn-codomain)
+
+                      fork test, is-above(codomain-meta.loose-bound-limit, 0)
+                        hold
+                          back
+                            make error
+                              bind value
+                                make-kernel-err
+                                  bind code, 'quotient-lift-dependent-codomain'
+                                  bind message
+                                    'quotient-lift requires a non-dependent codomain'
+                                  bind node-id, function-id
+
+                      # Build expected respect proof type: Pi (a
+                      # : A), Pi (b : A), R a b -> Eq B (f a) (f
+                      # b)
+                      firm lifted-codomain, lift-term(arena, fn-codomain, 0, 3)
+                      firm lifted-fn, lift-term(arena, function-id, 0, 3)
+                      firm f-of-a
+                        make-application-node arena
+                          lifted-fn
+                          make-bound-node(arena, 2)
+                      firm f-of-b
+                        make-application-node arena
+                          lifted-fn
+                          make-bound-node(arena, 1)
+                      firm eq-head, make-simple-constant(arena, 'Eq')
+                      flex eq-args, like list, like number
+                        make list
+
+                      eq-args.push(lifted-codomain)
+                      eq-args.push(f-of-a)
+                      eq-args.push(f-of-b)
+
+                      firm eq-fa-fb, make-application-spine(arena, eq-head, eq-args)
+                      firm lifted-rel, lift-term(arena, q-relation, 0, 2)
+                      flex rel-args, like list, like number
+                        make list
+
+                      rel-args.push(make-bound-node(arena, 1))
+                      rel-args.push(make-bound-node(arena, 0))
+
+                      firm rel-ab, make-application-spine(arena, lifted-rel, rel-args)
+                      firm respect-inner
+                        make-pi-node
+                          bind arena, arena
+                          bind binder-text, 'r'
+                          bind domain-id, rel-ab
+                          bind body-id, eq-fa-fb
+                          bind binder-quantity, make many
+                      firm lifted-carrier, lift-term(arena, q-carrier, 0, 1)
+                      firm respect-mid
+                        make-pi-node
+                          bind arena, arena
+                          bind binder-text, 'b'
+                          bind domain-id, lifted-carrier
+                          bind body-id, respect-inner
+                          bind binder-quantity, make many
+                      firm expected-respect
+                        make-pi-node
+                          bind arena, arena
+                          bind binder-text, 'a'
+                          bind domain-id, q-carrier
+                          bind body-id, respect-mid
+                          bind binder-quantity, make many
+
+                      sift
+                        infer-kernel-type
+                          bind environment, environment
+                          bind arena, arena
+                          bind local-types, local-types
+                          bind term-id, respect-proof-id
+                          bind fuel, next-fuel
+
+                        case error
+                          back make error, bind value, value
+
+                        case okay
+                          link value, name inferred-respect
+                          firm respect-ok
+                            is-definitionally-equal
+                              bind environment, environment
+                              bind arena, arena
+                              bind left-id, inferred-respect
+                              bind right-id, expected-respect
+                              bind mode, make semireducible
+                              bind fuel, next-fuel
+
+                          fork test, not(respect-ok)
+                            hold
+                              back
+                                make error
+                                  bind value
+                                    make-kernel-err
+                                      bind code, 'invalid-quotient-respect-proof'
+                                      bind message
+                                        'quotient-lift respect proof does not prove R a b -> Eq B (f a) (f b)'
+                                      bind node-id, respect-proof-id
+
+                          back make okay, bind value, fn-codomain
+
+                    miss
+                      back
+                        make error
+                          bind value
+                            make-kernel-err
+                              bind code, 'expected-function'
+                              bind message, 'quotient-lift requires a function A -> B'
+                              bind node-id, function-id
+
+            miss
+              back
+                make error
+                  bind value
+                    make-kernel-err
+                      bind code, 'expected-quotient-target'
+                      bind message, 'quotient-lift target does not have a quotient type'
+                      bind node-id, target-id
+
+    case quotient-sound
+      firm reduced-qtype
+        weak-head-normal-form
+          bind environment, environment
+          bind arena, arena
+          bind term-id, quotient-type-id
+          bind mode, make all
+          bind fuel, next-fuel
+
+      sift get-node(arena, reduced-qtype)
+        case quotient-type
+          link carrier-id, name q-carrier
+          link relation-id, name q-relation
+
+          sift infer-kernel-type(environment, arena, local-types, left-id, next-fuel)
+            case error
+              back make error, bind value, value
+
+            case okay
+              link value, name left-type
+              firm left-ok
+                is-definitionally-equal
+                  bind environment, environment
+                  bind arena, arena
+                  bind left-id, left-type
+                  bind right-id, q-carrier
+                  bind mode, make semireducible
+                  bind fuel, next-fuel
+
+              fork test, not(left-ok)
+                hold
+                  back
+                    make error
+                      bind value
+                        make-kernel-err
+                          bind code, 'quotient-sound-left-mismatch'
+                          bind message
+                            'Left operand of quotient-sound does not match carrier'
+                          bind node-id, left-id
+
+              sift
+                infer-kernel-type(environment, arena, local-types, right-id, next-fuel)
+                case error
+                  back make error, bind value, value
+
+                case okay
+                  link value, name right-type
+                  firm right-ok
+                    is-definitionally-equal
+                      bind environment, environment
+                      bind arena, arena
+                      bind left-id, right-type
+                      bind right-id, q-carrier
+                      bind mode, make semireducible
+                      bind fuel, next-fuel
+
+                  fork test, not(right-ok)
+                    hold
+                      back
+                        make error
+                          bind value
+                            make-kernel-err
+                              bind code, 'quotient-sound-right-mismatch'
+                              bind message
+                                'Right operand of quotient-sound does not match carrier'
+                              bind node-id, right-id
+
+                  flex rel-args, like list, like number
+                    make list
+
+                  rel-args.push(left-id)
+                  rel-args.push(right-id)
+
+                  firm expected-rel, make-application-spine(arena, q-relation, rel-args)
+
+                  sift
+                    infer-kernel-type
+                      bind environment, environment
+                      bind arena, arena
+                      bind local-types, local-types
+                      bind term-id, relation-proof-id
+                      bind fuel, next-fuel
+
+                    case error
+                      back make error, bind value, value
+
+                    case okay
+                      link value, name rel-type
+                      firm rel-ok
+                        is-definitionally-equal
+                          bind environment, environment
+                          bind arena, arena
+                          bind left-id, rel-type
+                          bind right-id, expected-rel
+                          bind mode, make semireducible
+                          bind fuel, next-fuel
+
+                      fork test, not(rel-ok)
+                        hold
+                          back
+                            make error
+                              bind value
+                                make-kernel-err
+                                  bind code, 'invalid-quotient-relation-proof'
+                                  bind message
+                                    'quotient-sound relation proof does not prove R a b'
+                                  bind node-id, relation-proof-id
+
+                      firm eq-head, make-simple-constant(arena, 'Eq')
+                      firm mk-left
+                        make-quotient-mk-node(arena, quotient-type-id, left-id)
+                      firm mk-right
+                        make-quotient-mk-node(arena, quotient-type-id, right-id)
+                      flex eq-args, like list, like number
+                        make list
+
+                      eq-args.push(quotient-type-id)
+                      eq-args.push(mk-left)
+                      eq-args.push(mk-right)
+
+                      back
+                        make okay
+                          bind value, make-application-spine(arena, eq-head, eq-args)
+
+        miss
+          back
+            make error
+              bind value
+                make-kernel-err
+                  bind code, 'expected-quotient-type'
+                  bind message, 'quotient-sound requires a quotient-type'
+                  bind node-id, quotient-type-id
 
 task collect-transitive-axioms, mark private
   take environment, like kernel-environment
@@ -2722,6 +4098,7 @@ task collect-transitive-axioms, mark private
   like list, like text
 
   firm collector, make-constant-collector()
+
   collect-referenced-constants arena, root-id, collector
 
   flex axiom-seen
@@ -2739,6 +4116,14 @@ task collect-transitive-axioms, mark private
       firm current-name, collector.collected.get(cursor)
       save cursor, add(cursor, 1)
 
+      fork test
+        and
+          is-equal(current-name, 'quotient-sound')
+          not(axiom-seen.has('quotient-sound'))
+        hold
+          axiom-seen.set 'quotient-sound', true
+          axiom-names.push 'quotient-sound'
+
       sift environment-get-declaration(environment, current-name)
         case some
           link value, name decl
@@ -2749,6 +4134,7 @@ task collect-transitive-axioms, mark private
                 hold
                   axiom-seen.set decl.name, true
                   axiom-names.push decl.name
+
             miss
               sift decl.value-id
                 case some
@@ -2756,10 +4142,73 @@ task collect-transitive-axioms, mark private
                   collect-referenced-constants arena, body-id, collector
                 case none
                   save cursor, cursor
+
         case none
           save cursor, cursor
 
   back axiom-names
+
+task collect-transitive-open-claims, mark private
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take root-id, like number
+  like list, like text
+
+  firm collector, make-constant-collector()
+
+  collect-referenced-constants arena, root-id, collector
+
+  flex open-seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex open-names, like list, like text
+    make list
+  flex cursor, 0
+
+  walk test
+    hook test, is-below(cursor, collector.collected.length)
+    hook hold
+      firm current-name, collector.collected.get(cursor)
+      save cursor, add(cursor, 1)
+
+      fork test
+        and
+          environment.open-declarations.has(current-name)
+          not(open-seen.has(current-name))
+        hold
+          open-seen.set current-name, true
+          open-names.push current-name
+
+      sift environment-get-declaration(environment, current-name)
+        case some
+          link value, name decl
+
+          sift decl.value-id
+            case some
+              link value, name body-id
+              collect-referenced-constants arena, body-id, collector
+            case none
+              save cursor, cursor
+
+        case none
+          save cursor, cursor
+
+  back open-names
+
+task list-contains-text-item, mark private
+  take items, like list, like text
+  take target, like text
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, target)
+      hold back true
+
+  back false
 
 task compute-axiom-bitmask, mark private
   take environment, like kernel-environment
@@ -2784,6 +4233,7 @@ task compute-axiom-bitmask, mark private
           save mask, bitwise-or(mask, axiom-bit-classical-choice())
         case 'native-decide'
           save mask, bitwise-or(mask, axiom-bit-native-decide())
+
         miss
           sift environment-get-declaration(environment, name)
             case some
@@ -2795,10 +4245,12 @@ task compute-axiom-bitmask, mark private
 
   back mask
 
-# Sealed LCF kernel verification boundary. Rejects open metavariables,
-# verifies sort well-formedness, checks definitional equality between
-# inferred and expected types, enforces pure-kernel axiom policy, and
-# mints a `verified-theorem`.
+# Sealed LCF kernel verification boundary. Rejects open
+# metavariables, rejects universe cycles, verifies sort
+# well-formedness, checks definitional equality between inferred
+# and expected types, enforces transitive `mark open` tainting
+# and allowed-axiom policies, and mints a unified
+# `verified-theorem`.
 task kernel-verify
   take environment, like kernel-environment
   take arena, like kernel-arena
@@ -2816,10 +4268,8 @@ task kernel-verify
           bind value
             make-kernel-err
               bind code, 'open-metavariable-in-proof'
-              bind message
-                'Kernel rejected proof containing unsolved metavariables'
+              bind message, 'Kernel rejected proof containing unsolved metavariables'
               bind node-id, proof-id
-
   fork test, has-metavariable(arena, expected-type-id)
     hold
       back
@@ -2831,6 +4281,18 @@ task kernel-verify
                 'Kernel rejected statement containing unsolved metavariables'
               bind node-id, expected-type-id
 
+  firm universe-check, check-universe-acyclicity(environment)
+
+  fork test, not(universe-check.acyclic)
+    hold
+      back
+        make error
+          bind value
+            make-kernel-err
+              bind code, 'universe-cycle'
+              bind message, universe-check.message
+              bind node-id, expected-type-id
+
   flex empty-locals
     like hash
       like number
@@ -2840,12 +4302,14 @@ task kernel-verify
   sift infer-sort-level(environment, arena, empty-locals, expected-type-id, 4096)
     case error
       back make error, bind value, value
+
     case okay
       firm statement-sort-ok, value
 
       sift infer-kernel-type(environment, arena, empty-locals, proof-id, 4096)
         case error
           back make error, bind value, value
+
         case okay
           link value, name inferred-type-id
           firm type-matches
@@ -2870,6 +4334,8 @@ task kernel-verify
 
           firm axiom-names, collect-transitive-axioms(environment, arena, proof-id)
           firm axiom-bitmask, compute-axiom-bitmask(environment, axiom-names)
+          firm open-dependencies
+            collect-transitive-open-claims(environment, arena, proof-id)
 
           fork test
             and
@@ -2885,19 +4351,48 @@ task kernel-verify
                         'Pure-kernel mode rejects theorems depending on axiom native-decide'
                       bind node-id, proof-id
 
+          fork test, environment.enforce-axiom-policy
+            hold
+              walk axiom-names
+                take axiom-name
+
+                fork test
+                  not(list-contains-text-item(environment.allowed-axioms, axiom-name))
+                  hold
+                    back
+                      make error
+                        bind value
+                          make-kernel-err
+                            bind code, 'unapproved-axiom'
+                            bind message
+                              'Policy {environment.axiom-policy-name} rejected unapproved axiom {axiom-name}'
+                            bind node-id, proof-id
+
+          flex final-verdict, 'verified'
+
+          fork test, is-above(open-dependencies.length, 0)
+            hold
+              save final-verdict, 'open'
+
           firm type-meta, get-metadata(arena, expected-type-id)
+          firm proof-meta, get-metadata(arena, proof-id)
           firm sig-step-one, hash-text-64(19, theorem-name)
           firm sig-step-two, hash-mix-64(sig-step-one, type-meta.hash-64)
           firm signature-hash
             hash-mix-64(hash-mix-64(sig-step-two, axiom-bitmask), statement-sort-ok)
-
+          firm cert-step-one, hash-mix-64(signature-hash, proof-meta.hash-64)
+          firm cert-step-two, hash-text-64(cert-step-one, final-verdict)
+          firm certificate-hash, 'tcert-{cert-step-two}-{signature-hash}'
           firm verified
             make verified-theorem
               bind name, theorem-name
               bind statement-id, expected-type-id
               bind proof-id, proof-id
+              bind verdict, final-verdict
               bind axiom-bitmask, axiom-bitmask
               bind axiom-names, axiom-names
+              bind open-dependencies, open-dependencies
               bind signature-hash, signature-hash
+              bind certificate-hash, certificate-hash
 
           back make okay, bind value, verified
