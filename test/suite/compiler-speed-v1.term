@@ -1,0 +1,605 @@
+# Compiler Speed V1 Regression Suite:
+#
+# 1. Target, profile, and compiler-digest cache key isolation across
+#    TypeScript (`node`), Rust, Swift, and Kotlin (zero collisions)
+# 2. Parallel per-unit scheduling plan: deterministic Tarjan SCC wave
+#    batching, worker pool sizing, sequential fallback, and canonical
+#    unit output sorting
+# 3. Deterministic Cargo workspace and multi-crate SCC manifest
+#    generation when parallel workers return unit outputs out of order
+# 4. Incremental Rust unit output disk cache hits with background
+#    async write-back and strict cross-target / cross-profile isolation
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/json
+  find make-object
+  find set-field
+  find get-field
+  find from-text
+  find is-text
+  find as-text
+
+load @term/compiler/compile/cache/store
+  find entry-store
+  find make-text-hashes
+  find make-compile-cache
+  find store-cache-io
+  find set-async-write
+  find write-file-async-atomic
+  find drain-async-writes
+  find normalize-cache-target
+  find normalize-cache-profile
+  find target-output-key
+  find target-unit-output
+  find put-target-unit
+  find supports-target-background-write
+
+load @term/compiler/compile/unit/graph
+  find deck-root
+
+load @term/compiler/compile/separate-units
+  find resolve-unit-worker-count
+  find plan-parallel-unit-build
+  find unit-emitted-output
+  find sort-unit-emitted-outputs
+  find unit-target-cache-key
+
+load @term/compiler/compile/target-source
+  find file-text
+  find unit-files
+  find rust-scc-crate
+
+load @term/command/work/native/building
+  find sort-unit-file-pairs
+  find sort-scc-crates
+  find prepare-rust-multi-crate-plan
+  find multi-crate-member-manifest
+  find multi-crate-workspace-section
+
+bind await-drain
+  take promise, like dynamic
+  like boolean
+  mark async
+
+  case node
+    role typescript
+      Boolean(await {promise})
+  case browser
+    role typescript
+      Boolean(await {promise})
+  case rust
+    role rust
+      (({promise}).downcast_ref::<bool>().copied().unwrap_or(true))
+  case swift
+    text 'true'
+  case kotlin
+    text 'true'
+
+task make-unit-payload, mark private
+  take portable, like text
+  like unknown
+
+  firm box, make-object()
+
+  set-field(box, 'portable', from-text(portable))
+  back box
+
+task read-unit-payload, mark private
+  take value, like unknown
+  like text
+
+  firm field, get-field(value, 'portable')
+
+  fork test, is-text(field)
+    hold back as-text(field)
+
+  back ''
+
+task fixed-cache-version, mark private
+  take kind, like text
+  like text
+
+  back '27:compiler-speed-v1:{kind}'
+
+task make-unit-pair, mark private
+  take unit-name, like text
+  take source-text, like text
+  like list, like text
+
+  firm pair, like list, like text
+    make list
+
+  pair.push(unit-name)
+  pair.push(source-text)
+
+  back pair
+
+task make-file-entry, mark private
+  take file-name, like text
+  take source-text, like text
+  like file-text
+
+  back
+    make file-text
+      bind name, file-name
+      bind text, source-text
+
+# =========================================================================
+# 1. Target, profile, and compiler-digest cache key isolation
+# =========================================================================
+test 'target and separate-unit cache keys isolate backends, profiles, and digests'
+  want hold, is-equal(normalize-cache-target(''), 'node')
+  want hold, is-equal(normalize-cache-target('  rust  '), 'rust')
+  want hold, is-equal(normalize-cache-profile(''), 'default')
+  want hold, is-equal(normalize-cache-profile('debug'), 'dev')
+  want hold, is-equal(normalize-cache-profile('release'), 'release')
+  want hold, supports-target-background-write('node')
+  want hold, supports-target-background-write('rust')
+  want hold, supports-target-background-write('swift')
+  want hold, supports-target-background-write('kotlin')
+  want miss, supports-target-background-write('unknown-backend')
+
+  firm key-node, target-output-key('node', 'release', 'digest-1', 'unit-alpha')
+  firm key-rust, target-output-key('rust', 'release', 'digest-1', 'unit-alpha')
+  firm key-swift, target-output-key('swift', 'release', 'digest-1', 'unit-alpha')
+  firm key-kotlin, target-output-key('kotlin', 'release', 'digest-1', 'unit-alpha')
+
+  want hold, is-unequal(key-node, key-rust)
+  want hold, is-unequal(key-node, key-swift)
+  want hold, is-unequal(key-node, key-kotlin)
+  want hold, is-unequal(key-rust, key-swift)
+  want hold, is-unequal(key-rust, key-kotlin)
+  want hold, is-unequal(key-swift, key-kotlin)
+
+  firm key-rust-dev, target-output-key('rust', 'dev', 'digest-1', 'unit-alpha')
+  firm key-rust-standard
+    target-output-key('rust', 'standard', 'digest-1', 'unit-alpha')
+  firm key-rust-distro, target-output-key('rust', 'distro', 'digest-1', 'unit-alpha')
+  firm key-rust-digest-2, target-output-key('rust', 'release', 'digest-2', 'unit-alpha')
+
+  want hold, is-unequal(key-rust, key-rust-dev)
+  want hold, is-unequal(key-rust, key-rust-standard)
+  want hold, is-unequal(key-rust, key-rust-distro)
+  want hold, is-unequal(key-rust-dev, key-rust-standard)
+  want hold, is-unequal(key-rust, key-rust-digest-2)
+
+  # Separate-unit target keys also isolate backends and content
+  # digests.
+  firm separate-node
+    unit-target-cache-key('node', 'release', 'digest-1', 'u_alpha', 'content-a')
+  firm separate-rust
+    unit-target-cache-key('rust', 'release', 'digest-1', 'u_alpha', 'content-a')
+  firm separate-swift
+    unit-target-cache-key('swift', 'release', 'digest-1', 'u_alpha', 'content-a')
+  firm separate-kotlin
+    unit-target-cache-key('kotlin', 'release', 'digest-1', 'u_alpha', 'content-a')
+  firm separate-rust-edited
+    unit-target-cache-key('rust', 'release', 'digest-1', 'u_alpha', 'content-b')
+
+  want hold, is-unequal(separate-node, separate-rust)
+  want hold, is-unequal(separate-rust, separate-swift)
+  want hold, is-unequal(separate-rust, separate-kotlin)
+  want hold, is-unequal(separate-rust, separate-rust-edited)
+
+# =========================================================================
+# 2. Parallel unit scheduling plan, worker sizing, and output sorting
+# =========================================================================
+test 'plan-parallel-unit-build batches waves, sizes workers, and sorts outputs'
+  # Worker pool sizing rules and clean sequential fallback.
+  want hold, is-equal(resolve-unit-worker-count(2, 8, 0, 4), 1)
+  want hold, is-equal(resolve-unit-worker-count(12, 1, 0, 4), 1)
+  want hold, is-equal(resolve-unit-worker-count(12, 10, 0, 4), 8)
+  want hold, is-equal(resolve-unit-worker-count(5, 10, 0, 4), 5)
+  want hold, is-equal(resolve-unit-worker-count(12, 10, 3, 4), 3)
+
+  firm decks, like list, like deck-root
+    make list
+
+  decks.push
+    make deck-root
+      bind name, '@sample/app'
+      bind root, '/workspace/app'
+
+  firm files-forward, like list, like text
+    make list
+
+  files-forward.push('/workspace/app/code/leaf-a.term')
+  files-forward.push('/workspace/app/code/leaf-b.term')
+  files-forward.push('/workspace/app/code/mid-a.term')
+  files-forward.push('/workspace/app/code/mid-b.term')
+  files-forward.push('/workspace/app/code/top-a.term')
+  files-forward.push('/workspace/app/code/top-b.term')
+
+  firm files-reversed, like list, like text
+    make list
+
+  files-reversed.push('/workspace/app/code/top-b.term')
+  files-reversed.push('/workspace/app/code/top-a.term')
+  files-reversed.push('/workspace/app/code/mid-b.term')
+  files-reversed.push('/workspace/app/code/mid-a.term')
+  files-reversed.push('/workspace/app/code/leaf-b.term')
+  files-reversed.push('/workspace/app/code/leaf-a.term')
+
+  firm edges
+    like hash
+      like text
+      like list, like text
+    make hash
+  firm empty-edges, like list, like text
+    make list
+  firm mid-a-deps, like list, like text
+    make list
+
+  mid-a-deps.push('/workspace/app/code/leaf-a.term')
+
+  firm mid-b-deps, like list, like text
+    make list
+
+  mid-b-deps.push('/workspace/app/code/leaf-b.term')
+
+  firm top-a-deps, like list, like text
+    make list
+
+  top-a-deps.push('/workspace/app/code/mid-a.term')
+
+  firm top-b-deps, like list, like text
+    make list
+
+  top-b-deps.push('/workspace/app/code/mid-b.term')
+  edges.set('/workspace/app/code/leaf-a.term', empty-edges)
+  edges.set('/workspace/app/code/leaf-b.term', empty-edges)
+  edges.set('/workspace/app/code/mid-a.term', mid-a-deps)
+  edges.set('/workspace/app/code/mid-b.term', mid-b-deps)
+  edges.set('/workspace/app/code/top-a.term', top-a-deps)
+  edges.set('/workspace/app/code/top-b.term', top-b-deps)
+
+  firm plan-forward
+    plan-parallel-unit-build(files-forward, edges, decks, 'rust', 'release', 8, 0, 4)
+  firm plan-reversed
+    plan-parallel-unit-build(files-reversed, edges, decks, 'rust', 'release', 8, 0, 4)
+
+  want hold, is-equal(plan-forward.target, 'rust')
+  want hold, is-equal(plan-forward.profile, 'release')
+  want miss, plan-forward.sequential-fallback
+  want hold, is-equal(plan-forward.worker-count, 6)
+  want hold, is-equal(plan-forward.total-units, 6)
+  want hold, is-equal(plan-forward.batches.length, 3)
+  want hold, is-equal(plan-forward.batches.length, plan-reversed.batches.length)
+  want hold, is-equal(get(plan-forward.batches, 0).level, 0)
+  want hold, is-equal(get(plan-forward.batches, 1).level, 1)
+  want hold, is-equal(get(plan-forward.batches, 2).level, 2)
+  want hold
+    is-equal get(get(plan-forward.batches, 0).labels, 0)
+      get(get(plan-reversed.batches, 0).labels, 0)
+  want hold
+    is-equal get(get(plan-forward.batches, 2).labels, 1)
+      get(get(plan-reversed.batches, 2).labels, 1)
+
+  # Small unit graph falls back cleanly to sequential execution.
+  firm small-files, like list, like text
+    make list
+
+  small-files.push('/workspace/app/code/leaf-a.term')
+  small-files.push('/workspace/app/code/mid-a.term')
+
+  firm small-plan
+    plan-parallel-unit-build(small-files, edges, decks, 'rust', 'dev', 8, 0, 4)
+
+  want hold, small-plan.sequential-fallback
+  want hold, is-equal(small-plan.worker-count, 1)
+
+  # Out-of-order parallel worker outputs sort deterministically
+  # by unit id.
+  firm shuffled-outputs, like list, like unit-emitted-output
+    make list
+
+  shuffled-outputs.push
+    make unit-emitted-output
+      bind unit-identifier, 'u_delta'
+      bind file-name, 'u_delta.rs'
+      bind content, 'pub fn delta() -> i64 \{ 4 \}'
+      bind cache-hit, false
+  shuffled-outputs.push
+    make unit-emitted-output
+      bind unit-identifier, 'u_alpha'
+      bind file-name, 'u_alpha.rs'
+      bind content, 'pub fn alpha() -> i64 \{ 1 \}'
+      bind cache-hit, true
+  shuffled-outputs.push
+    make unit-emitted-output
+      bind unit-identifier, 'u_gamma'
+      bind file-name, 'u_gamma.rs'
+      bind content, 'pub fn gamma() -> i64 \{ 3 \}'
+      bind cache-hit, false
+  shuffled-outputs.push
+    make unit-emitted-output
+      bind unit-identifier, 'u_beta'
+      bind file-name, 'u_beta.rs'
+      bind content, 'pub fn beta() -> i64 \{ 2 \}'
+      bind cache-hit, true
+
+  firm sorted-outputs, sort-unit-emitted-outputs(shuffled-outputs)
+
+  want hold, is-equal(get(sorted-outputs, 0).unit-identifier, 'u_alpha')
+  want hold, is-equal(get(sorted-outputs, 1).unit-identifier, 'u_beta')
+  want hold, is-equal(get(sorted-outputs, 2).unit-identifier, 'u_delta')
+  want hold, is-equal(get(sorted-outputs, 3).unit-identifier, 'u_gamma')
+
+# =========================================================================
+# 3. Deterministic Cargo workspace and multi-crate SCC manifests
+# =========================================================================
+test 'Cargo workspace and SCC manifests stay identical under shuffled worker order'
+  firm shared-main
+    role rust
+      #![allow(dead_code)]
+      // __TERM_RUNTIME_START__
+      pub struct TermMap;
+      // __TERM_RUNTIME_END__
+      include!("u_alpha.rs");
+      include!("u_beta.rs");
+      include!("u_gamma.rs");
+  firm alpha-code, 'pub fn alpha() -> i64 \{ 10 \}'
+  firm beta-code, 'pub fn beta() -> i64 \{ alpha() + 20 \}'
+  firm gamma-code, 'pub fn gamma() -> i64 \{ beta() + 12 \}'
+  firm main-suffix, 'fn main() \{ println!("\{\}", gamma()); \}'
+  firm forward-files, like list, like file-text
+    make list
+
+  forward-files.push(make-file-entry('main.rs', shared-main))
+  forward-files.push(make-file-entry('u_alpha.rs', alpha-code))
+  forward-files.push(make-file-entry('u_beta.rs', beta-code))
+  forward-files.push(make-file-entry('u_gamma.rs', gamma-code))
+
+  firm reversed-files, like list, like file-text
+    make list
+
+  reversed-files.push(make-file-entry('u_gamma.rs', gamma-code))
+  reversed-files.push(make-file-entry('u_beta.rs', beta-code))
+  reversed-files.push(make-file-entry('u_alpha.rs', alpha-code))
+  reversed-files.push(make-file-entry('main.rs', shared-main))
+
+  firm units-forward
+    make unit-files
+      bind main, 'main.rs'
+      bind files, forward-files
+  firm units-reversed
+    make unit-files
+      bind main, 'main.rs'
+      bind files, reversed-files
+  firm plan-forward
+    prepare-rust-multi-crate-plan(units-forward, 'demo_app', main-suffix)
+  firm plan-reversed
+    prepare-rust-multi-crate-plan(units-reversed, 'demo_app', main-suffix)
+
+  want hold, is-above(plan-forward.crates.length, 0)
+  want hold, is-equal(plan-forward.crates.length, plan-reversed.crates.length)
+  want hold, is-equal(plan-forward.workspace-manifest, plan-reversed.workspace-manifest)
+  want hold, is-equal(plan-forward.main-source, plan-reversed.main-source)
+
+  # Reversing crate slices still renders byte-identical
+  # `[workspace]` section.
+  firm reversed-crates, like list, like rust-scc-crate
+    make list
+  flex cursor, plan-forward.crates.length
+
+  walk test
+    hook test, is-above(cursor, 0)
+    hook hold
+      save cursor, subtract(cursor, 1)
+
+      reversed-crates.push(get(plan-forward.crates, cursor))
+
+  firm workspace-forward
+    multi-crate-workspace-section(true, true, plan-forward.crates, false)
+  firm workspace-reversed
+    multi-crate-workspace-section(true, true, reversed-crates, false)
+
+  want hold, is-equal(workspace-forward, workspace-reversed)
+  want hold
+    is-equal(sort-scc-crates(reversed-crates).length, plan-forward.crates.length)
+
+  # Member Cargo.toml sorts external crate dependencies
+  # deterministically.
+  firm first-component, get(plan-forward.crates, 0)
+  firm external-forward, like list, like text
+    make list
+
+  external-forward.push('regex = "1"')
+  external-forward.push('serde = "1"')
+
+  firm external-reversed, like list, like text
+    make list
+
+  external-reversed.push('serde = "1"')
+  external-reversed.push('regex = "1"')
+
+  firm manifest-forward
+    multi-crate-member-manifest first-component
+      true
+      '../../term_runtime'
+      external-forward
+  firm manifest-reversed
+    multi-crate-member-manifest first-component
+      true
+      '../../term_runtime'
+      external-reversed
+
+  want hold, is-equal(manifest-forward, manifest-reversed)
+  want hold, contains(manifest-forward, 'regex = "1"')
+  want hold, contains(manifest-forward, 'serde = "1"')
+
+  # Pair list sorter canonicalizes out-of-order
+  # `[unit-name, source]` pairs.
+  firm shuffled-pairs, like list, like list, like text
+    make list
+
+  shuffled-pairs.push(make-unit-pair('u_gamma.rs', gamma-code))
+  shuffled-pairs.push(make-unit-pair('u_alpha.rs', alpha-code))
+  shuffled-pairs.push(make-unit-pair('u_beta.rs', beta-code))
+
+  firm ordered-pairs, sort-unit-file-pairs(shuffled-pairs)
+
+  want hold, is-equal(get(get(ordered-pairs, 0), 0), 'u_alpha.rs')
+  want hold, is-equal(get(get(ordered-pairs, 1), 0), 'u_beta.rs')
+  want hold, is-equal(get(get(ordered-pairs, 2), 0), 'u_gamma.rs')
+
+task make-async-disk-store, mark private
+  take scratch-directory, like text
+  like entry-store
+
+  firm entry-path-for
+    task
+      take kind, like text
+      take key, like text
+      like text
+
+      back path-join(path-join(scratch-directory, kind), '{key}.json')
+  firm reader
+    task
+      take kind, like text
+      take key, like text
+      like maybe, like text
+
+      firm file-path, entry-path-for(kind, key)
+      firm empty-read, like maybe, like text
+        make none
+
+      fork
+        mark unsafe
+        fork test, not(path-exists(file-path))
+          hold back empty-read
+        firm body, read-file(file-path)
+        back make some, body
+
+      halt take
+        take _problem
+        back empty-read
+  firm writer
+    task
+      take kind, like text
+      take key, like text
+      take value, like text
+      like boolean
+
+      firm file-path, entry-path-for(kind, key)
+      back write-file-async-atomic(file-path, value)
+
+  back
+    make entry-store
+      bind present, true
+      bind read, reader
+      bind write, writer
+
+# =========================================================================
+# 4. Incremental rebuild cache hits for Rust unit outputs with async flush
+# =========================================================================
+test 'incremental Rust unit outputs flush asynchronously and hit cache on rebuild'
+  firm scratch-directory, temp-folder('compiler-speed-v1-rust-cache-')
+  firm store, make-async-disk-store(scratch-directory)
+  firm warm-cache
+    make-compile-cache store-cache-io(fixed-cache-version, store)
+      32
+      16
+      make-text-hashes()
+
+  set-async-write(warm-cache, true)
+
+  firm rust-stored
+    put-target-unit warm-cache
+      'rust'
+      'release'
+      'u_alpha'
+      make-unit-payload('rust-release-unit-v1')
+  firm node-stored
+    put-target-unit warm-cache
+      'node'
+      'release'
+      'u_alpha'
+      make-unit-payload('node-release-unit-v1')
+
+  want hold, rust-stored
+  want hold, node-stored
+
+  # Immediate deterministic in-memory LRU hits before disk flush
+  # completes.
+  firm memory-rust
+    target-unit-output warm-cache, 'rust', 'release', 'u_alpha'
+      task
+        like unknown
+
+        back make-unit-payload('SHOULD-NOT-REBUILD-RUST')
+  firm memory-node
+    target-unit-output warm-cache, 'node', 'release', 'u_alpha'
+      task
+        like unknown
+
+        back make-unit-payload('SHOULD-NOT-REBUILD-NODE')
+
+  want hold, is-equal(read-unit-payload(memory-rust), 'rust-release-unit-v1')
+  want hold, is-equal(read-unit-payload(memory-node), 'node-release-unit-v1')
+  want hold, is-equal(warm-cache.hits, 2)
+  want hold, is-equal(warm-cache.misses, 0)
+
+  firm drained, wait await-drain(drain-async-writes())
+
+  want hold, drained
+
+  # Fresh cold cache over the same directory hits disk for both
+  # targets with zero cross-target collision and misses cleanly
+  # for a different profile.
+  firm cold-cache
+    make-compile-cache store-cache-io(fixed-cache-version, store)
+      32
+      16
+      make-text-hashes()
+  firm disk-rust
+    target-unit-output cold-cache, 'rust', 'release', 'u_alpha'
+      task
+        like unknown
+
+        back make-unit-payload('SHOULD-HIT-RUST-DISK')
+  firm disk-node
+    target-unit-output cold-cache, 'node', 'release', 'u_alpha'
+      task
+        like unknown
+
+        back make-unit-payload('SHOULD-HIT-NODE-DISK')
+  firm disk-rust-dev
+    target-unit-output cold-cache, 'rust', 'dev', 'u_alpha'
+      task
+        like unknown
+
+        back make-unit-payload('rust-dev-rebuilt-v1')
+
+  remove-all(scratch-directory)
+
+  want hold, is-equal(read-unit-payload(disk-rust), 'rust-release-unit-v1')
+  want hold, is-equal(read-unit-payload(disk-node), 'node-release-unit-v1')
+  want hold, is-equal(read-unit-payload(disk-rust-dev), 'rust-dev-rebuilt-v1')
+  want hold, is-equal(cold-cache.disk-hits, 2)
+  want hold, is-equal(cold-cache.misses, 1)
