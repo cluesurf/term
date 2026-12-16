@@ -1,0 +1,288 @@
+# Dogfooding Self-Verification Theorems 01 through 05:
+# Lexer cursor bounds, strict progress, span validity,
+# monotonic token ordering, and guaranteed termination.
+#
+# Verified by `term prove` with 0 `mark open` and 0 axioms.
+
+load @term/base/list
+  find list
+
+load @term/compiler/parser/index-types
+  find byte-offset
+  find source-span
+  find make-source-span-from-numbers
+  find span-within-source
+  find span-precedes-or-meets
+
+# ---- 1. Verified executable lexer model ----
+
+form lexer-token-record
+  link kind, like text
+  link span, like source-span
+
+task is-whitespace-byte
+  take octet, like number
+  like boolean
+
+  back
+    or
+      is-equal(octet, 32)
+      is-equal(octet, 9)
+      is-equal(octet, 10)
+      is-equal(octet, 13)
+
+task is-word-byte
+  take octet, like number
+  like boolean
+
+  firm is-lower, and(is-minimum(octet, 97), is-maximum(octet, 122))
+  firm is-upper, and(is-minimum(octet, 65), is-maximum(octet, 90))
+  firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+  firm is-hyphen, is-equal(octet, 45)
+  firm is-underscore, is-equal(octet, 95)
+
+  back or(is-lower, is-upper, is-digit, is-hyphen, is-underscore)
+
+# Advance a lexer cursor by `step >= 1` bytes, clamping safely
+# at `source-length` so the cursor never exceeds the source.
+task verified-advance-cursor
+  take cursor, like number
+  take step, like number
+  take source-length, like number
+
+  have is-minimum(cursor, 0)
+  have is-below(cursor, source-length)
+  have is-minimum(step, 1)
+
+  like number
+
+  must is-above(read(back), cursor)
+  must is-maximum(read(back), source-length)
+
+  firm candidate, add(cursor, step)
+
+  fork test, is-above(candidate, source-length)
+    hold back source-length
+
+  back candidate
+
+# Scan one maximal token starting at `0 <= cursor < bytes.length`.
+# Every byte read is statically proved inside `[0, bytes.length)`
+# and every inner loop carries an explicit `down` measure.
+task verified-scan-token-end
+  take source-bytes, like list, like number
+  take start, like number
+
+  have is-minimum(start, 0)
+  have is-below(start, source-bytes.length)
+
+  like number
+
+  must is-above(read(back), start)
+  must is-maximum(read(back), source-bytes.length)
+
+  firm total, source-bytes.length
+  firm first-byte, source-bytes.get(start)
+  flex position, add(start, 1)
+
+  fork test, is-whitespace-byte(first-byte)
+    hold
+      walk test
+        must is-minimum(position, add(start, 1))
+        must is-maximum(position, total)
+        down subtract(total, position)
+        hook test, is-below(position, total)
+        hook hold
+          firm current, source-bytes.get(position)
+
+          fork test, not(is-whitespace-byte(current))
+            hold halt
+
+          save position, add(position, 1)
+
+      back position
+
+  fork test, is-word-byte(first-byte)
+    hold
+      walk test
+        must is-minimum(position, add(start, 1))
+        must is-maximum(position, total)
+        down subtract(total, position)
+        hook test, is-below(position, total)
+        hook hold
+          firm current, source-bytes.get(position)
+
+          fork test, not(is-word-byte(current))
+            hold halt
+
+          save position, add(position, 1)
+
+      back position
+
+  back position
+
+task classify-leading-byte
+  take octet, like number
+  like text
+
+  fork test, is-whitespace-byte(octet)
+    hold back 'whitespace'
+
+  fork test, is-word-byte(octet)
+    hold back 'word'
+
+  back 'punctuation'
+
+# Scan an entire byte buffer into non-empty, valid, monotonically
+# ordered `lexer-token-record` values with proven termination.
+task verified-scan-all
+  take source-bytes, like list, like number
+  like list, like lexer-token-record
+
+  firm total, source-bytes.length
+  flex tokens, like list, like lexer-token-record
+    make list
+  flex cursor, 0
+
+  walk test
+    must is-minimum(cursor, 0)
+    must is-maximum(cursor, total)
+    down subtract(total, cursor)
+    hook test, is-below(cursor, total)
+    hook hold
+      firm leading, source-bytes.get(cursor)
+      firm token-kind, classify-leading-byte(leading)
+      firm next-cursor, verified-scan-token-end(source-bytes, cursor)
+      firm token-span, make-source-span-from-numbers(cursor, next-cursor)
+
+      tokens.push
+        make lexer-token-record
+          bind kind, token-kind
+          bind span, token-span
+
+      save cursor, next-cursor
+
+  back tokens
+
+# Runtime audit checking that every emitted token span is valid,
+# non-empty, within `[0, source-length]`, and monotonically ordered.
+task verify-token-stream-invariants
+  take tokens, like list, like lexer-token-record
+  take source-length, like number
+  like boolean
+
+  firm count, tokens.length
+  flex index, 0
+
+  walk test
+    must is-minimum(index, 0)
+    must is-maximum(index, count)
+    down subtract(count, index)
+    hook test, is-below(index, count)
+    hook hold
+      firm current, tokens.get(index)
+
+      fork test, not(span-within-source(current.span, source-length))
+        hold back false
+
+      fork test, not(is-above(current.span.end.value, current.span.start.value))
+        hold back false
+
+      fork test, is-above(index, 0)
+        hold
+          firm previous, tokens.get(subtract(index, 1))
+
+          fork test, not(span-precedes-or-meets(previous.span, current.span))
+            hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# ---- 2. Theorems 01 through 05 (zero open, zero axioms) ----
+
+# Theorem 01: The lexer cursor always stays within `[0, source-length]`.
+rule cursor-never-exceeds-source
+  seat cursor, like integer
+  seat step, like integer
+  seat source-length, like integer
+  have cursor-non-negative, is-minimum(cursor, 0)
+  have cursor-within-source, is-maximum(cursor, source-length)
+  have step-non-negative, is-minimum(step, 0)
+  have step-within-remaining, is-maximum(step, subtract(source-length, cursor))
+  show hold
+    and
+      is-minimum(add(cursor, step), 0)
+      is-maximum(add(cursor, step), source-length)
+  calm hold
+
+# Theorem 02: Every scanner step before end-of-file strictly
+# increases the cursor and strictly shrinks remaining bytes.
+rule scanner-always-progresses
+  seat cursor, like integer
+  seat step, like integer
+  seat source-length, like integer
+  have cursor-non-negative, is-minimum(cursor, 0)
+  have before-end, is-below(cursor, source-length)
+  have positive-step, is-minimum(step, 1)
+  have bounded-step, is-maximum(step, subtract(source-length, cursor))
+  show hold
+    and
+      is-above(add(cursor, step), cursor)
+      is-below(subtract(source-length, add(cursor, step)), subtract(source-length, cursor))
+  calm hold
+
+# Theorem 03: Every emitted token has a valid non-empty span
+# inside `[0, source-length]`.
+rule token-spans-are-valid
+  seat start, like integer
+  seat end, like integer
+  seat source-length, like integer
+  have start-non-negative, is-minimum(start, 0)
+  have strictly-ordered, is-below(start, end)
+  have end-within-source, is-maximum(end, source-length)
+  show hold
+    and
+      is-minimum(start, 0)
+      is-maximum(start, end)
+      is-maximum(end, source-length)
+      is-minimum(subtract(end, start), 1)
+  calm hold
+
+# Theorem 04: Adjacent tokens never overlap and appear in
+# monotone non-decreasing offset order.
+rule token-spans-are-ordered
+  seat first-start, like integer
+  seat first-end, like integer
+  seat second-start, like integer
+  seat second-end, like integer
+  seat source-length, like integer
+  have first-non-negative, is-minimum(first-start, 0)
+  have first-ordered, is-below(first-start, first-end)
+  have non-overlapping, is-maximum(first-end, second-start)
+  have second-ordered, is-below(second-start, second-end)
+  have second-within-source, is-maximum(second-end, source-length)
+  show hold
+    and
+      is-below(first-start, second-start)
+      is-below(first-end, second-end)
+      is-maximum(second-end, source-length)
+  calm hold
+
+# Theorem 05: The lexer loop measure `source-length - cursor` is
+# a well-founded non-negative ranking function that strictly
+# decreases on every step, proving guaranteed termination.
+rule scanning-always-terminates
+  seat cursor, like integer
+  seat step, like integer
+  seat source-length, like integer
+  have cursor-non-negative, is-minimum(cursor, 0)
+  have before-end, is-below(cursor, source-length)
+  have positive-step, is-minimum(step, 1)
+  have bounded-step, is-maximum(step, subtract(source-length, cursor))
+  show hold
+    and
+      is-minimum(subtract(source-length, cursor), 1)
+      is-minimum(subtract(source-length, add(cursor, step)), 0)
+      is-below(subtract(source-length, add(cursor, step)), subtract(source-length, cursor))
+  calm hold

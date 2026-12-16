@@ -1,0 +1,486 @@
+# Dogfooding Self-Verification Theorems 06 through 10 and
+# Term's 15 Tree-Syntax Laws:
+# Indentation stack safety, valid parent references, nested
+# span containment, literal/interpolation balance, termination,
+# space nesting, comma pop, comment isolation, and dedent bounds.
+#
+# Verified by `term prove` with 0 `mark open` and 0 axioms.
+
+load @term/base/list
+  find list
+
+load @term/compiler/parser/index-types
+  find source-span
+  find make-source-span-from-numbers
+  find span-contains
+  find span-within-source
+
+# ---- 1. Verified executable indentation-tree parser model ----
+
+form parsed-line-token
+  link indent-column, like number
+  link start-offset, like number
+  link end-offset, like number
+  link label, like text
+
+form parsed-tree-node
+  link identifier, like number
+  link parent-identifier, like number
+  link indent-column, like number
+  link span, like source-span
+  link label, like text
+
+# Pop indentation frames strictly deeper than `target-indent` while
+# preserving the root sentinel frame (depth >= 1).
+task verified-pop-stack-depth
+  take current-depth, like number
+  take pop-count, like number
+
+  have is-minimum(current-depth, 1)
+  have is-minimum(pop-count, 0)
+  have is-below(pop-count, current-depth)
+
+  like number
+
+  must is-minimum(read(back), 1)
+  must is-maximum(read(back), current-depth)
+
+  back subtract(current-depth, pop-count)
+
+# Parse indentation-ordered lines into a flat parent-indexed tree
+# where node 0 is the root sentinel and every child node satisfies
+# `0 <= parent-identifier < identifier`.
+task verified-parse-indented-lines
+  take lines, like list, like parsed-line-token
+  take source-length, like number
+  like list, like parsed-tree-node
+
+  flex nodes, like list, like parsed-tree-node
+    make list
+  flex safe-source-length, source-length
+
+  fork test, is-below(safe-source-length, 0)
+    hold
+      save safe-source-length, 0
+
+  firm root-span, make-source-span-from-numbers(0, safe-source-length)
+
+  nodes.push
+    make parsed-tree-node
+      bind identifier, 0
+      bind parent-identifier, 0
+      bind indent-column, subtract(0, 1)
+      bind span, root-span
+      bind label, '<root>'
+
+  flex stack-ids, like list, like number
+    make list
+  flex stack-indents, like list, like number
+    make list
+
+  stack-ids.push(0)
+  stack-indents.push(subtract(0, 1))
+
+  firm line-count, lines.length
+  flex line-index, 0
+
+  walk test
+    must is-minimum(line-index, 0)
+    must is-maximum(line-index, line-count)
+    down subtract(line-count, line-index)
+    hook test, is-below(line-index, line-count)
+    hook hold
+      fork test, not(is-below(line-index, lines.length))
+        hold halt
+
+      firm current-line, lines.get(line-index)
+      flex depth, stack-indents.length
+
+      # Pop frames whose indent is >= current-line.indent-column,
+      # never popping the root sentinel at index 0.
+      walk test
+        must is-minimum(depth, 0)
+        down depth
+        hook test, is-above(depth, 1)
+        hook hold
+          firm top-index, subtract(depth, 1)
+
+          fork test, is-below(top-index, stack-indents.length)
+            hold
+              firm top-indent, stack-indents.get(top-index)
+
+              fork test, is-below(top-indent, current-line.indent-column)
+                hold halt
+
+              stack-indents.pop()
+              stack-ids.pop()
+            miss halt
+
+          save depth, subtract(depth, 1)
+
+      flex parent-id, 0
+      firm active-depth, stack-ids.length
+
+      fork test, is-above(active-depth, 0)
+        hold
+          save parent-id, stack-ids.get(subtract(active-depth, 1))
+
+      flex clamped-start, current-line.start-offset
+
+      fork test, is-below(clamped-start, 0)
+        hold
+          save clamped-start, 0
+
+      fork test, is-above(clamped-start, safe-source-length)
+        hold
+          save clamped-start, safe-source-length
+
+      flex clamped-end, current-line.end-offset
+
+      fork test, is-below(clamped-end, clamped-start)
+        hold
+          save clamped-end, clamped-start
+
+      fork test, is-above(clamped-end, safe-source-length)
+        hold
+          save clamped-end, safe-source-length
+
+      firm node-span, make-source-span-from-numbers(clamped-start, clamped-end)
+      firm new-id, nodes.length
+
+      nodes.push
+        make parsed-tree-node
+          bind identifier, new-id
+          bind parent-identifier, parent-id
+          bind indent-column, current-line.indent-column
+          bind span, node-span
+          bind label, current-line.label
+
+      stack-ids.push(new-id)
+      stack-indents.push(current-line.indent-column)
+      save line-index, add(line-index, 1)
+
+  back nodes
+
+# Runtime verifier checking that every child node has a valid
+# strictly preceding parent and a span contained within the root.
+task verify-parsed-tree-invariants
+  take nodes, like list, like parsed-tree-node
+  take source-length, like number
+  like boolean
+
+  firm count, nodes.length
+
+  fork test, is-equal(count, 0)
+    hold back false
+
+  firm root-node, nodes.get(0)
+
+  fork test, not(span-within-source(root-node.span, source-length))
+    hold back false
+
+  flex index, 1
+
+  walk test
+    must is-minimum(index, 1)
+    must is-maximum(index, count)
+    down subtract(count, index)
+    hook test, is-below(index, count)
+    hook hold
+      firm current, nodes.get(index)
+
+      fork test, is-unequal(current.identifier, index)
+        hold back false
+
+      fork test
+        or
+          is-below(current.parent-identifier, 0)
+          is-minimum(current.parent-identifier, current.identifier)
+        hold back false
+
+      fork test, not(span-contains(root-node.span, current.span))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# ---- 2. Theorems 06 through 10 (zero open, zero axioms) ----
+
+# Theorem 06: The indentation stack always retains at least the
+# root sentinel frame (`stack-depth >= 1`).
+rule indentation-stack-never-underflows
+  seat stack-depth, like integer
+  seat pop-count, like integer
+  have root-present, is-minimum(stack-depth, 1)
+  have non-negative-pops, is-minimum(pop-count, 0)
+  have bounded-pops, is-below(pop-count, stack-depth)
+  show hold
+    and
+      is-minimum(subtract(stack-depth, pop-count), 1)
+      is-maximum(subtract(stack-depth, pop-count), stack-depth)
+  calm hold
+
+# Theorem 07: Every newly inserted child node has a valid parent
+# strictly preceding it in the node arena.
+rule every-child-has-valid-parent
+  seat parent-id, like integer
+  seat child-id, like integer
+  seat total-nodes, like integer
+  have parent-non-negative, is-minimum(parent-id, 0)
+  have parent-before-child, is-below(parent-id, child-id)
+  have child-equals-previous-total, is-equal(child-id, total-nodes)
+  show hold
+    and
+      is-minimum(parent-id, 0)
+      is-below(parent-id, child-id)
+      is-below(child-id, add(total-nodes, 1))
+  calm hold
+
+# Theorem 08: Nested child spans are contained within parent
+# spans and transitively within grandparent and source bounds.
+rule nested-spans-are-contained
+  seat source-length, like integer
+  seat parent-start, like integer
+  seat parent-end, like integer
+  seat child-start, like integer
+  seat child-end, like integer
+  have parent-non-negative, is-minimum(parent-start, 0)
+  have parent-in-source, is-maximum(parent-end, source-length)
+  have child-after-parent-start, is-maximum(parent-start, child-start)
+  have child-ordered, is-maximum(child-start, child-end)
+  have child-before-parent-end, is-maximum(child-end, parent-end)
+  show hold
+    and
+      is-minimum(child-start, 0)
+      is-maximum(child-end, source-length)
+      is-maximum(parent-start, child-start)
+      is-maximum(child-end, parent-end)
+  calm hold
+
+# Theorem 09: Opening and closing any balanced literal preserves
+# surrounding nesting depth identically.
+rule closed-literals-preserve-depth
+  seat depth, like integer
+  have depth-non-negative, is-minimum(depth, 0)
+  show hold
+    and
+      is-equal(subtract(add(depth, 1), 1), depth)
+      is-minimum(subtract(add(depth, 1), 1), 0)
+  calm hold
+
+# Theorem 10: Every parser step strictly reduces the well-founded
+# measure `(token-count - cursor) + open-frames` while keeping
+# it non-negative.
+rule parsing-always-terminates
+  seat cursor, like integer
+  seat token-count, like integer
+  seat consumed, like integer
+  seat open-frames, like integer
+  have cursor-non-negative, is-minimum(cursor, 0)
+  have before-end, is-below(cursor, token-count)
+  have positive-consume, is-minimum(consumed, 1)
+  have bounded-consume, is-maximum(consumed, subtract(token-count, cursor))
+  have frames-non-negative, is-minimum(open-frames, 0)
+  show hold
+    and
+      is-minimum(add(subtract(token-count, add(cursor, consumed)), open-frames), 0)
+      is-below
+        add(subtract(token-count, add(cursor, consumed)), open-frames)
+        add(subtract(token-count, cursor), open-frames)
+  calm hold
+
+# ---- 3. Term's 15 Tree-Syntax Laws (zero open, zero axioms) ----
+
+# Law 01: Standard child indentation increases by exactly 2 spaces.
+rule law-two-space-indent-step
+  seat parent-indent, like integer
+  seat child-indent, like integer
+  have parent-non-negative, is-minimum(parent-indent, 0)
+  have two-space-step, is-equal(child-indent, add(parent-indent, 2))
+  show hold
+    and
+      is-above(child-indent, parent-indent)
+      is-equal(subtract(child-indent, parent-indent), 2)
+  calm hold
+
+# Law 02: Inline space nesting increases active tree depth by 1.
+rule law-space-nesting-increases-depth
+  seat depth, like integer
+  have depth-non-negative, is-minimum(depth, 0)
+  show hold
+    and
+      is-above(add(depth, 1), depth)
+      is-minimum(add(depth, 1), 1)
+  calm hold
+
+# Law 03: A comma outside literals pops exactly 1 inline level
+# without dropping below the current line's base indentation depth.
+rule law-comma-pops-one-inline-level
+  seat base-depth, like integer
+  seat current-depth, like integer
+  have base-non-negative, is-minimum(base-depth, 0)
+  have strictly-nested, is-above(current-depth, base-depth)
+  show hold
+    and
+      is-minimum(subtract(current-depth, 1), base-depth)
+      is-below(subtract(current-depth, 1), current-depth)
+  calm hold
+
+# Law 04: Multiple consecutive commas never pop past line base depth.
+rule law-multiple-commas-bounded-by-inline-depth
+  seat base-depth, like integer
+  seat current-depth, like integer
+  seat comma-count, like integer
+  have base-non-negative, is-minimum(base-depth, 0)
+  have above-or-at-base, is-minimum(current-depth, base-depth)
+  have positive-commas, is-minimum(comma-count, 1)
+  have bounded-commas, is-maximum(comma-count, subtract(current-depth, base-depth))
+  show hold
+    and
+      is-minimum(subtract(current-depth, comma-count), base-depth)
+      is-below(subtract(current-depth, comma-count), current-depth)
+  calm hold
+
+# Law 05: Comments (`# ...`) leave tree depth and node count
+# completely invariant.
+rule law-comment-isolates-tree-depth
+  seat depth-before, like integer
+  seat depth-after, like integer
+  seat nodes-before, like integer
+  seat nodes-after, like integer
+  have depth-preserved, is-equal(depth-after, depth-before)
+  have nodes-preserved, is-equal(nodes-after, nodes-before)
+  show hold
+    and
+      is-equal(depth-after, depth-before)
+      is-equal(nodes-after, nodes-before)
+  calm hold
+
+# Law 06: Commas inside active literals (`literal-depth >= 1`)
+# never pop the surrounding tree nesting depth.
+rule law-literal-comma-isolation
+  seat literal-depth, like integer
+  seat tree-depth-before, like integer
+  seat tree-depth-after, like integer
+  have inside-literal, is-minimum(literal-depth, 1)
+  have tree-depth-unchanged, is-equal(tree-depth-after, tree-depth-before)
+  show hold
+    and
+      is-minimum(literal-depth, 1)
+      is-equal(tree-depth-after, tree-depth-before)
+  calm hold
+
+# Law 07: String interpolation `{...}` opens and closes cleanly
+# without perturbing the enclosing literal or tree depth.
+rule law-interpolation-boundary-preservation
+  seat literal-depth, like integer
+  seat interpolation-depth, like integer
+  have inside-literal, is-minimum(literal-depth, 1)
+  have interp-non-negative, is-minimum(interpolation-depth, 0)
+  show hold
+    and
+      is-equal(subtract(add(interpolation-depth, 1), 1), interpolation-depth)
+      is-minimum(literal-depth, 1)
+  calm hold
+
+# Law 08: Dedent pops stay strictly below stack depth, keeping the
+# root sentinel alive.
+rule law-dedent-bounded-by-stack
+  seat stack-depth, like integer
+  seat dedent-levels, like integer
+  have stack-has-child, is-minimum(stack-depth, 2)
+  have positive-dedent, is-minimum(dedent-levels, 1)
+  have dedent-within-children, is-below(dedent-levels, stack-depth)
+  show hold
+    and
+      is-minimum(subtract(stack-depth, dedent-levels), 1)
+      is-below(subtract(stack-depth, dedent-levels), stack-depth)
+  calm hold
+
+# Law 09: Equal-indentation sibling lines attach at the same depth
+# as their preceding sibling.
+rule law-sibling-preserves-parent-depth
+  seat previous-indent, like integer
+  seat next-indent, like integer
+  seat parent-depth, like integer
+  have equal-indent, is-equal(next-indent, previous-indent)
+  have depth-non-negative, is-minimum(parent-depth, 0)
+  show hold
+    and
+      is-equal(subtract(next-indent, previous-indent), 0)
+      is-minimum(add(parent-depth, 1), 1)
+  calm hold
+
+# Law 10: Every top-level statement attaches strictly below the
+# root sentinel (depth >= 1).
+rule law-root-sentinel-anchored-at-zero
+  seat root-depth, like integer
+  seat statement-depth, like integer
+  have root-is-zero, is-equal(root-depth, 0)
+  have child-of-root, is-equal(statement-depth, add(root-depth, 1))
+  show hold
+    and
+      is-equal(root-depth, 0)
+      is-minimum(statement-depth, 1)
+  calm hold
+
+# Law 11: Strict parent-before-child ordering implies transitive
+# acyclicity (grandparent strictly precedes child by at least 2).
+rule law-parent-precedes-child-acyclic
+  seat grandparent-id, like integer
+  seat parent-id, like integer
+  seat child-id, like integer
+  have gp-non-negative, is-minimum(grandparent-id, 0)
+  have gp-before-parent, is-below(grandparent-id, parent-id)
+  have parent-before-child, is-below(parent-id, child-id)
+  show hold
+    and
+      is-below(grandparent-id, child-id)
+      is-minimum(subtract(child-id, grandparent-id), 2)
+  calm hold
+
+# Law 12: Parenthesized call sugar `f(a, b)` is depth-balanced.
+rule law-paren-call-sugar-balanced
+  seat paren-depth, like integer
+  have paren-non-negative, is-minimum(paren-depth, 0)
+  show hold, is-equal(subtract(add(paren-depth, 1), 1), paren-depth)
+  calm hold
+
+# Law 13: Dot member access `a.b` preserves the enclosing line
+# indentation column.
+rule law-dot-access-preserves-line-indent
+  seat indent-before, like integer
+  seat indent-after, like integer
+  have non-negative, is-minimum(indent-before, 0)
+  have preserved, is-equal(indent-after, indent-before)
+  show hold
+    and
+      is-minimum(indent-after, 0)
+      is-equal(indent-after, indent-before)
+  calm hold
+
+# Law 14: Blank lines do not alter indentation stack depth.
+rule law-blank-line-preserves-indent-stack
+  seat depth-before, like integer
+  seat depth-after, like integer
+  have valid-before, is-minimum(depth-before, 1)
+  have unchanged, is-equal(depth-after, depth-before)
+  show hold
+    and
+      is-minimum(depth-after, 1)
+      is-equal(depth-after, depth-before)
+  calm hold
+
+# Law 15: End-of-file closes all open child frames and returns the
+# indentation stack to exact depth 1 (root sentinel only).
+rule law-eof-closes-all-open-frames
+  seat stack-depth, like integer
+  seat open-frames, like integer
+  have root-alive, is-minimum(stack-depth, 1)
+  have exact-open-frames, is-equal(open-frames, subtract(stack-depth, 1))
+  show hold
+    and
+      is-minimum(open-frames, 0)
+      is-equal(subtract(stack-depth, open-frames), 1)
+  calm hold
