@@ -1,0 +1,403 @@
+# End-to-end test suite for unified
+# `bind <alias>, name '<spec>'` native binding syntax (replacing
+# `dock load` / `dock type`), covering grammar, minting,
+# diagnostics, `@term/platform` bodiless forms/tasks, inline
+# `bind <fn>` cases, legacy `dock load`/`dock type`
+# compatibility, formatting, and sandbox gating.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find trim
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/compile/node
+  find statement
+  find native-kind
+
+load @term/compiler/compile/minting
+  find mill, name mint-mill
+  find mill-result
+
+load @term/compiler/format/layout
+  find format-tree
+  find layout-options
+
+load @term/compiler/check/sandbox
+  find check-sandbox-unit
+  find make-sandbox-policy
+
+task mill-source
+  take file-path, like text
+  take source-text, like text
+  like mill-result
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  fork test, not(parsed.ok)
+    hold halt 'parse failed for {file-path}'
+
+  firm no-role, like maybe, like text
+    make none
+
+  back mint-mill(parsed.tree, file-path, no-role, true)
+
+task format-source
+  take file-path, like text
+  take source-text, like text
+  like text
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  fork test, not(parsed.ok)
+    hold halt 'parse failed while formatting {file-path}'
+
+  firm opts
+    make layout-options
+      bind wrap, make none
+      bind stack, make list
+      bind calls, make none
+      bind lean, make none
+      bind role, make none
+      bind dialect, make none
+
+  back format-tree(parsed.tree, opts)
+
+task native-kind-label
+  take given, like maybe, like native-kind
+  like text
+
+  sift given
+    case some
+      link kind
+
+      sift kind
+        case type
+          back 'type'
+        case module
+          back 'module'
+
+    case none
+      back 'none'
+
+task has-diagnostic-containing
+  take built, like mill-result
+  take needle, like text
+  like boolean
+
+  walk built.diagnostics
+    take item
+
+    fork test, contains(item.message, needle)
+      hold back true
+
+  back false
+
+firm native-module-fixture
+  role code
+    bind platform-global-abort-controller, name 'global:AbortController'
+    bind http, name 'node:http'
+    bind std-fs, name 'rust:std::fs'
+
+firm native-async-fixture
+  role code
+    bind fs-promises, name 'node:fs/promises'
+      mark async
+
+    bind fs, name 'node:fs'
+      find read-file
+        mark async
+
+firm native-type-fixture
+  role code
+    bind mutex-handle, name 'std::sync::Mutex'
+      mark type
+
+    bind lock-handle, name 'std::sync::RwLock', mark type
+
+firm invalid-mark-fixture
+  role code
+    bind fs, name 'node:fs'
+      mark bogus
+
+firm invalid-type-async-fixture
+  role code
+    bind mutex-handle, name 'std::sync::Mutex'
+      mark type
+      mark async
+
+firm invalid-type-find-fixture
+  role code
+    bind mutex-handle, name 'std::sync::Mutex'
+      mark type
+      find lock
+        mark async
+
+firm invalid-find-without-async-fixture
+  role code
+    bind fs, name 'node:fs'
+      find read-file
+
+firm platform-bodiless-fixture
+  role code
+    bind platform-global-abort-controller, name 'global:AbortController'
+
+    form abort-controller, name 'AbortController'
+      task abort, name 'abort'
+        like void
+
+firm inline-bind-fixture
+  role code
+    bind read-utf8
+      take path, like text
+      like text
+
+      case node
+        bind fs, name 'node:fs'
+        'fs.readFileSync(path, "utf8")'
+
+      case rust
+        load 'std::fs'
+        'std::fs::read_to_string(&path).unwrap()'
+
+firm legacy-dock-fixture
+  role code
+    dock type
+      load 'std::sync::Mutex', name mutex-handle
+
+    dock load
+      load 'node:fs/promises', name fs-promises
+        mark async
+
+firm sandbox-native-bind-fixture
+  role code
+    bind fs, name 'node:fs'
+
+    task peek
+      like text
+      back 'ok'
+
+test 'bind <alias>, name <spec> lowers native modules and globals to native AST statements'
+  firm built, mill-source('native-module.term', native-module-fixture)
+
+  want hold, built.ok
+  want is-equal(built.program.length, 3)
+
+  sift get(built.program, 0)
+    case native
+      want is-equal(alias, 'platform-global-abort-controller')
+      want is-equal(module, 'global:AbortController')
+      want is-equal(native-kind-label(kind), 'module')
+      want hold, not(async)
+      want is-equal(async-tasks.length, 0)
+
+    miss halt 'expected native statement at index 0'
+
+  sift get(built.program, 1)
+    case native
+      want is-equal(alias, 'http')
+      want is-equal(module, 'node:http')
+      want is-equal(native-kind-label(kind), 'module')
+    miss halt 'expected native statement at index 1'
+
+  sift get(built.program, 2)
+    case native
+      want is-equal(alias, 'std-fs')
+      want is-equal(module, 'rust:std::fs')
+      want is-equal(native-kind-label(kind), 'module')
+    miss halt 'expected native statement at index 2'
+
+test 'bind supports mark async and per-function find / mark async'
+  firm built, mill-source('native-async.term', native-async-fixture)
+
+  want hold, built.ok
+  want is-equal(built.program.length, 2)
+
+  sift get(built.program, 0)
+    case native
+      want is-equal(alias, 'fs-promises')
+      want is-equal(module, 'node:fs/promises')
+      want is-equal(native-kind-label(kind), 'module')
+      want hold, async
+    miss halt 'expected async native statement at index 0'
+
+  sift get(built.program, 1)
+    case native
+      want is-equal(alias, 'fs')
+      want is-equal(module, 'node:fs')
+      want hold, not(async)
+      want is-equal(async-tasks.length, 1)
+      want is-equal(get(async-tasks, 0), 'read-file')
+
+    miss halt 'expected mixed-async native statement at index 1'
+
+test 'bind supports indented and inline mark type for opaque handle types'
+  firm built, mill-source('native-type.term', native-type-fixture)
+
+  want hold, built.ok
+  want is-equal(built.program.length, 2)
+
+  sift get(built.program, 0)
+    case native
+      want is-equal(alias, 'mutex-handle')
+      want is-equal(module, 'std::sync::Mutex')
+      want is-equal(native-kind-label(kind), 'type')
+      want hold, not(async)
+    miss halt 'expected native type statement at index 0'
+
+  sift get(built.program, 1)
+    case native
+      want is-equal(alias, 'lock-handle')
+      want is-equal(module, 'std::sync::RwLock')
+      want is-equal(native-kind-label(kind), 'type')
+      want hold, not(async)
+    miss halt 'expected inline native type statement at index 1'
+
+test 'native bind rejects invalid marks and invalid find children'
+  firm bad-mark, mill-source('bad-mark.term', invalid-mark-fixture)
+
+  want hold, not(bad-mark.ok)
+  want hold, has-diagnostic-containing(bad-mark, 'mark bogus')
+
+  firm bad-type-async, mill-source('bad-type-async.term', invalid-type-async-fixture)
+
+  want hold, not(bad-type-async.ok)
+  want hold, has-diagnostic-containing(bad-type-async, 'handle type is not called')
+
+  firm bad-type-find, mill-source('bad-type-find.term', invalid-type-find-fixture)
+
+  want hold, not(bad-type-find.ok)
+  want hold, has-diagnostic-containing(bad-type-find, 'handle type has no functions')
+
+  firm bad-find, mill-source('bad-find.term', invalid-find-without-async-fixture)
+
+  want hold, not(bad-find.ok)
+  want hold, has-diagnostic-containing(bad-find, 'mark async')
+
+test 'platform bodiless form and task lower identically when anchored by native bind'
+  firm built, mill-source('platform-bodiless.term', platform-bodiless-fixture)
+
+  want hold, built.ok
+  want is-minimum(built.program.length, 3)
+
+  sift get(built.program, 0)
+    case native
+      want is-equal(alias, 'platform-global-abort-controller')
+      want is-equal(module, 'global:AbortController')
+    miss halt 'expected native anchor at index 0'
+
+  sift get(built.program, 1)
+    case record-type
+      want is-equal(name, 'abort-controller')
+    miss halt 'expected record-type at index 1'
+
+  sift get(built.program, 2)
+    case function
+      want is-equal(name, 'abort-controller_abort')
+    miss halt 'expected bodiless method at index 2'
+
+test 'inline bind <fn> continues working and accepts bind <alias>, name <spec> inside case'
+  firm built, mill-source('inline-bind.term', inline-bind-fixture)
+
+  want hold, built.ok
+  want is-equal(built.program.length, 1)
+
+  sift get(built.program, 0)
+    case
+      bind
+      want is-equal(name, 'read-utf8')
+      want is-equal(targets.length, 2)
+
+      firm node-target, get(targets, 0)
+
+      want is-equal(node-target.env, 'node')
+      want is-equal(node-target.imports.length, 1)
+      want is-equal(get(node-target.imports, 0).module, 'node:fs')
+      want is-equal(get(node-target.imports, 0).alias, 'fs')
+
+      firm rust-target, get(targets, 1)
+
+      want is-equal(rust-target.env, 'rust')
+      want is-equal(rust-target.imports.length, 1)
+      want is-equal(get(rust-target.imports, 0).module, 'std::fs')
+
+    miss halt 'expected inline bind statement'
+
+test 'legacy dock load and dock type remain accepted during bootstrap transition'
+  firm built, mill-source('legacy-dock.term', legacy-dock-fixture)
+
+  want hold, built.ok
+  want is-equal(built.program.length, 2)
+
+  sift get(built.program, 0)
+    case native
+      want is-equal(alias, 'mutex-handle')
+      want is-equal(native-kind-label(kind), 'type')
+    miss halt 'expected legacy dock type at index 0'
+
+  sift get(built.program, 1)
+    case native
+      want is-equal(alias, 'fs-promises')
+      want hold, async
+    miss halt 'expected legacy dock load at index 1'
+
+test 'formatter keeps single-line native binds and clean indented children idempotently'
+  firm formatted-simple, format-source('simple.term', native-module-fixture)
+
+  want hold, contains(formatted-simple, 'bind http, name \'node:http\'')
+  want hold, contains(formatted-simple, 'bind std-fs, name \'rust:std::fs\'')
+  want is-equal(format-source('simple.term', formatted-simple), formatted-simple)
+
+  firm formatted-async, format-source('async.term', native-async-fixture)
+
+  want hold
+    contains formatted-async
+      'bind fs-promises, name \'node:fs/promises\'\n  mark async'
+  want hold, contains(formatted-async, 'bind fs, name \'node:fs\'\n  find read-file')
+  want is-equal(format-source('async.term', formatted-async), formatted-async)
+
+  firm formatted-type, format-source('type.term', native-type-fixture)
+
+  want hold
+    contains formatted-type, 'bind mutex-handle, name \'std::sync::Mutex\'\n  mark type'
+  want is-equal(format-source('type.term', formatted-type), formatted-type)
+
+test 'sandbox gate forbids native bind in untrusted decks'
+  firm policy, make-sandbox-policy('pure')
+  firm outcome
+    check-sandbox-unit 'untrusted.term'
+      sandbox-native-bind-fixture
+      policy
+      'untrusted-deck'
+
+  want hold, not(outcome.ok)
+
+  flex saw-dock, false
+
+  walk outcome.findings
+    take item
+
+    fork test, is-equal(item.code, 'sandbox/dock')
+      hold
+        save saw-dock, true
+
+  want hold, saw-dock
