@@ -1,0 +1,390 @@
+# Global Discrimination Tree (`discrimination-tree`) for O(log N)
+# indexed rule lookup across `simplify`, `extensional`, `congruence`,
+# `cast`, `property`, `instance`, and custom user rule sets.
+#
+# Linearizes arena kernel terms into pre-order key sequences (mapping
+# bound variables, free variables, and metavariables to `wildcard`),
+# supports exact + wildcard branching with arity-aware subterm skipping,
+# persistent O(delta) `.tproof` delta merges, and deterministic sorting
+# by `(priority descending, specificity descending, declaration-order ascending)`.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../kernel/arena
+  find kernel-arena
+  find kernel-node
+  find get-node
+  find get-string
+  find decompose-application-spine
+
+form discrimination-key
+  case constant-key
+    link name, like text
+    link arity, like number
+  case literal-number-key
+    link value, like number
+  case literal-text-key
+    link value, like text
+  case projection-key
+    link form-name, like text
+    link field-index, like number
+  case arrow-key
+  case wildcard-key
+
+form discrimination-entry
+  link rule-name, like text
+  link rule-set, like text
+  link priority, like number
+  link specificity, like number
+  link declaration-order, like number
+  link key-sequence, like list, like discrimination-key
+  link left-id, like number
+  link right-id, like number
+  link reverse, like boolean
+  link payload-tag, like text
+
+form discrimination-node, mark shared
+  link entries, like list, like discrimination-entry
+  link children
+    like hash
+      like text
+      like discrimination-node
+
+form discrimination-tree, mark shared
+  link root, like discrimination-node
+  link entry-count, like number
+
+task make-discrimination-node, mark private
+  like discrimination-node
+
+  flex entries, like list, like discrimination-entry
+    make list
+  flex children
+    like hash
+      like text
+      like discrimination-node
+    make hash
+
+  back
+    make discrimination-node
+      bind entries, entries
+      bind children, children
+
+task make-discrimination-tree
+  like discrimination-tree
+
+  back
+    make discrimination-tree
+      bind root, make-discrimination-node()
+      bind entry-count, 0
+
+# Canonical string encoding of a `discrimination-key` for O(1) structural
+# hash map branching across every backend (Node, Rust, Swift, Kotlin).
+task discrimination-key-to-text
+  take key, like discrimination-key
+  like text
+
+  sift key
+    case constant-key
+      back 'c:{name}/{arity}'
+    case literal-number-key
+      back 'n:{value}'
+    case literal-text-key
+      back 't:{value}'
+    case projection-key
+      back 'p:{form-name}/{field-index}'
+    case arrow-key
+      back '->'
+    case wildcard-key
+      back '*'
+
+# Number of immediate child subterms consumed by one linearized key.
+task discrimination-key-arity
+  take key, like discrimination-key
+  like number
+
+  sift key
+    case constant-key
+      back arity
+    case projection-key
+      back 1
+    case arrow-key
+      back 2
+    miss
+      back 0
+
+form key-collector, mark shared
+  link items, like list, like discrimination-key
+
+form match-collector, mark shared
+  link items, like list, like discrimination-entry
+
+# Pre-order linearization of a kernel term into `list<discrimination-key>`.
+# Variables (bound, free, metavariable) become `wildcard-key`.
+task linearize-into, mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  take collector, like key-collector
+  like void
+
+  firm spine, decompose-application-spine(arena, term-id)
+
+  sift get-node(arena, spine.head-id)
+    case constant
+      firm constant-name, get-string(arena, name-id)
+      firm arg-count, spine.arguments.length
+      collector.items.push
+        make constant-key
+          bind name, constant-name
+          bind arity, arg-count
+
+      flex idx, 0
+
+      walk test
+        hook test, is-below(idx, arg-count)
+        hook hold
+          linearize-into arena, spine.arguments.get(idx), collector
+          save idx, add(idx, 1)
+    case literal-number
+      collector.items.push make literal-number-key, bind value, value
+    case literal-text
+      firm text-val, get-string(arena, text-id)
+      collector.items.push make literal-text-key, bind value, text-val
+    case projection
+      firm form-text, get-string(arena, form-name)
+      collector.items.push
+        make projection-key
+          bind form-name, form-text
+          bind field-index, field-index
+      linearize-into arena, structure-id, collector
+    case pi
+      collector.items.push make arrow-key
+      linearize-into arena, domain-id, collector
+      linearize-into arena, body-id, collector
+    case bound
+      collector.items.push make wildcard-key
+    case free
+      collector.items.push make wildcard-key
+    case metavariable
+      collector.items.push make wildcard-key
+    miss
+      collector.items.push make wildcard-key
+
+task linearize-term-keys
+  take arena, like kernel-arena
+  take term-id, like number
+  like list, like discrimination-key
+
+  flex keys, like list, like discrimination-key
+    make list
+  firm collector
+    make key-collector
+      bind items, keys
+  linearize-into arena, term-id, collector
+  back collector.items
+
+# Counts non-wildcard keys so more specific patterns outrank general
+# wildcards when rule priorities tie.
+task compute-key-specificity
+  take keys, like list, like discrimination-key
+  like number
+
+  flex score, 0
+  flex idx, 0
+  firm count, keys.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      sift keys.get(idx)
+        case wildcard-key
+          save score, score
+        miss
+          save score, add(score, 1)
+
+      save idx, add(idx, 1)
+
+  back score
+
+task insert-rule
+  take tree, like discrimination-tree
+  take entry, like discrimination-entry
+  like void
+
+  flex current, tree.root
+  flex idx, 0
+  firm count, entry.key-sequence.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm key-text, discrimination-key-to-text(entry.key-sequence.get(idx))
+
+      fork test, current.children.has(key-text)
+        hold
+          save current, current.children.get(key-text)
+        miss
+          firm child, make-discrimination-node()
+          current.children.set key-text, child
+          save current, child
+
+      save idx, add(idx, 1)
+
+  current.entries.push entry
+  save tree.entry-count, add(tree.entry-count, 1)
+
+task merge-delta
+  take tree, like discrimination-tree
+  take entries, like list, like discrimination-entry
+  like number
+
+  flex idx, 0
+  firm count, entries.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      insert-rule tree, entries.get(idx)
+      save idx, add(idx, 1)
+
+  back count
+
+# Advances `start-index` past one complete pre-order subterm in `keys`
+# by tracking remaining child arity obligations.
+task skip-subterm-in-keys
+  take keys, like list, like discrimination-key
+  take start-index, like number
+  like number
+
+  flex cursor, start-index
+  flex remaining, 1
+  firm limit, keys.length
+
+  walk test
+    hook test, and(is-above(remaining, 0), is-below(cursor, limit))
+    hook hold
+      firm arity, discrimination-key-arity(keys.get(cursor))
+      save remaining, add(subtract(remaining, 1), arity)
+      save cursor, add(cursor, 1)
+
+  back cursor
+
+task query-node-recursive, mark roam
+  take node, like discrimination-node
+  take keys, like list, like discrimination-key
+  take index, like number
+  take collector, like match-collector
+  like void
+
+  fork test, is-minimum(index, keys.length)
+    hold
+      flex e-idx, 0
+      firm e-count, node.entries.length
+
+      walk test
+        hook test, is-below(e-idx, e-count)
+        hook hold
+          collector.items.push node.entries.get(e-idx)
+          save e-idx, add(e-idx, 1)
+
+      back
+
+  firm current-key, keys.get(index)
+  firm exact-text, discrimination-key-to-text(current-key)
+
+  # 1. Exact branch (when target key itself is not wildcard).
+  fork test, and(is-unequal(exact-text, '*'), node.children.has(exact-text))
+    hold
+      query-node-recursive
+        bind node, node.children.get(exact-text)
+        bind keys, keys
+        bind index, add(index, 1)
+        bind collector, collector
+
+  # 2. Wildcard branch: skips the entire matched subterm spine in target keys!
+  fork test, node.children.has('*')
+    hold
+      firm next-after-subterm, skip-subterm-in-keys(keys, index)
+      query-node-recursive
+        bind node, node.children.get('*')
+        bind keys, keys
+        bind index, next-after-subterm
+        bind collector, collector
+
+# Deterministic ordering: priority descending, specificity descending,
+# declaration-order ascending.
+task entry-ranks-before, mark private
+  take left, like discrimination-entry
+  take right, like discrimination-entry
+  like boolean
+
+  fork test, is-above(left.priority, right.priority)
+    hold back true
+
+  fork test, is-below(left.priority, right.priority)
+    hold back false
+
+  fork test, is-above(left.specificity, right.specificity)
+    hold back true
+
+  fork test, is-below(left.specificity, right.specificity)
+    hold back false
+
+  back is-below(left.declaration-order, right.declaration-order)
+
+task sort-entries-deterministic, mark private
+  take items, like list, like discrimination-entry
+  like list, like discrimination-entry
+
+  flex sorted, items.copy()
+  flex outer, 1
+  firm count, sorted.length
+
+  walk test
+    hook test, is-below(outer, count)
+    hook hold
+      firm candidate, sorted.get(outer)
+      flex pos, outer
+
+      walk test
+        hook test
+          and
+            is-above(pos, 0)
+            entry-ranks-before(candidate, sorted.get(subtract(pos, 1)))
+        hook hold
+          sorted.set pos, sorted.get(subtract(pos, 1))
+          save pos, subtract(pos, 1)
+
+      sorted.set pos, candidate
+      save outer, add(outer, 1)
+
+  back sorted
+
+task query-matching-keys
+  take tree, like discrimination-tree
+  take target-keys, like list, like discrimination-key
+  like list, like discrimination-entry
+
+  flex matches, like list, like discrimination-entry
+    make list
+  firm collector
+    make match-collector
+      bind items, matches
+  query-node-recursive tree.root, target-keys, 0, collector
+  back sort-entries-deterministic(collector.items)
+
+task query-matching
+  take tree, like discrimination-tree
+  take arena, like kernel-arena
+  take target-term-id, like number
+  like list, like discrimination-entry
+
+  firm target-keys, linearize-term-keys(arena, target-term-id)
+  back query-matching-keys(tree, target-keys)

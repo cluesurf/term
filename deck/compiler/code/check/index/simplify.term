@@ -1,0 +1,598 @@
+# Loop-safe bottom-up/top-down `simplify` engine backed by
+# `discrimination-tree`, per-call memoization, visited-set cycle guards,
+# `only`/`with`/`without`/`all` options, and proof term construction.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../kernel/arena
+  find kernel-arena
+  find kernel-environment
+  find kernel-node
+  find get-node
+  find get-string
+  find make-simple-constant
+  find make-application-node
+  find make-application-spine
+  find make-projection-node
+  find decompose-application-spine
+  find is-definitionally-equal
+
+load ./registry
+  find rule-registry
+  find rewrite-rule-record
+  find get-rule-by-name
+  find query-rule-set
+
+form simplify-options
+  link rule-sets, like list, like text
+  link only-rules, like list, like text
+  link without-rules, like list, like text
+  link include-hypotheses, like boolean
+  link maximum-steps, like number
+  link maximum-depth, like number
+
+form simplify-memo-entry
+  link result-id, like number
+  link proof-id, like number
+  link changed, like boolean
+
+form simplify-result
+  link result-id, like number
+  link proof-id, like number
+  link changed, like boolean
+  link steps-used, like number
+  link memo-hits, like number
+  link applied-rules, like list, like text
+  link stopped-by-cycle-guard, like boolean
+  link stopped-by-step-limit, like boolean
+
+form simplify-session, mark shared
+  link environment, like kernel-environment
+  link arena, like kernel-arena
+  link registry, like rule-registry
+  link options, like simplify-options
+  link memo
+    like hash
+      like number
+      like simplify-memo-entry
+  link active-path
+    like hash
+      like number
+      like boolean
+  link seen-transitions
+    like hash
+      like text
+      like boolean
+  link applied-rules, like list, like text
+  link steps-used, like number
+  link memo-hits, like number
+  link stopped-by-cycle-guard, like boolean
+  link stopped-by-step-limit, like boolean
+
+task default-simplify-options
+  like simplify-options
+
+  flex default-sets, like list, like text
+    make list
+  default-sets.push 'simplify'
+
+  flex empty-only, like list, like text
+    make list
+  flex empty-without, like list, like text
+    make list
+
+  back
+    make simplify-options
+      bind rule-sets, default-sets
+      bind only-rules, empty-only
+      bind without-rules, empty-without
+      bind include-hypotheses, false
+      bind maximum-steps, 10000
+      bind maximum-depth, 256
+
+task text-list-contains, mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  flex idx, 0
+  firm count, items.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      fork test, is-equal(items.get(idx), needle)
+        hold back true
+
+      save idx, add(idx, 1)
+
+  back false
+
+# ---- first-order pattern matching & instantiation for rewrite rules ----
+
+form pattern-bindings, mark shared
+  link map
+    like hash
+      like number
+      like number
+
+task make-pattern-bindings
+  like pattern-bindings
+
+  flex empty-map
+    like hash
+      like number
+      like number
+    make hash
+
+  back
+    make pattern-bindings
+      bind map, empty-map
+
+task match-pattern, mark roam
+  take arena, like kernel-arena
+  take pattern-id, like number
+  take target-id, like number
+  take bindings, like pattern-bindings
+  like boolean
+
+  sift get-node(arena, pattern-id)
+    case bound
+      # Pattern variables encoded as bound(k) bind consistently (nonlinear check!).
+      firm key, add(index, 1)
+
+      fork test, bindings.map.has(key)
+        hold back is-equal(bindings.map.get-or(key, -1), target-id)
+
+      bindings.map.set key, target-id
+      back true
+    case free
+      firm key, subtract(0, add(free-id, 1))
+
+      fork test, bindings.map.has(key)
+        hold back is-equal(bindings.map.get-or(key, -1), target-id)
+
+      bindings.map.set key, target-id
+      back true
+    case metavariable
+      firm key, add(1000000, meta-id)
+
+      fork test, bindings.map.has(key)
+        hold back is-equal(bindings.map.get-or(key, -1), target-id)
+
+      bindings.map.set key, target-id
+      back true
+    case constant
+      link name-id, name pat-name
+      link levels, name pat-levels
+
+      sift get-node(arena, target-id)
+        case constant
+          back and(is-equal(pat-name, name-id), is-equal(pat-levels.length, levels.length))
+        miss
+          back false
+    case literal-number
+      link value, name pat-num
+
+      sift get-node(arena, target-id)
+        case literal-number
+          back is-equal(pat-num, value)
+        miss
+          back false
+    case literal-text
+      link text-id, name pat-text
+
+      sift get-node(arena, target-id)
+        case literal-text
+          back is-equal(pat-text, text-id)
+        miss
+          back false
+    case application
+      link function-id, name pat-fun
+      link argument-id, name pat-arg
+
+      sift get-node(arena, target-id)
+        case application
+          back
+            and
+              match-pattern(arena, pat-fun, function-id, bindings)
+              match-pattern(arena, pat-arg, argument-id, bindings)
+        miss
+          back false
+    case projection
+      link form-name, name pat-form
+      link field-index, name pat-field
+      link structure-id, name pat-struct
+
+      sift get-node(arena, target-id)
+        case projection
+          back
+            and
+              is-equal(pat-form, form-name)
+              is-equal(pat-field, field-index)
+              match-pattern(arena, pat-struct, structure-id, bindings)
+        miss
+          back false
+    miss
+      back is-equal(pattern-id, target-id)
+
+task apply-pattern-substitution, mark roam
+  take arena, like kernel-arena
+  take template-id, like number
+  take bindings, like pattern-bindings
+  like number
+
+  sift get-node(arena, template-id)
+    case bound
+      firm key, add(index, 1)
+
+      fork test, bindings.map.has(key)
+        hold back bindings.map.get-or(key, template-id)
+
+      back template-id
+    case free
+      firm key, subtract(0, add(free-id, 1))
+
+      fork test, bindings.map.has(key)
+        hold back bindings.map.get-or(key, template-id)
+
+      back template-id
+    case metavariable
+      firm key, add(1000000, meta-id)
+
+      fork test, bindings.map.has(key)
+        hold back bindings.map.get-or(key, template-id)
+
+      back template-id
+    case application
+      firm next-fun, apply-pattern-substitution(arena, function-id, bindings)
+      firm next-arg, apply-pattern-substitution(arena, argument-id, bindings)
+
+      fork test
+        and
+          is-equal(next-fun, function-id)
+          is-equal(next-arg, argument-id)
+        hold back template-id
+
+      back make-application-node(arena, next-fun, next-arg)
+    case projection
+      firm next-struct, apply-pattern-substitution(arena, structure-id, bindings)
+
+      fork test, is-equal(next-struct, structure-id)
+        hold back template-id
+
+      firm form-text, get-string(arena, form-name)
+      back make-projection-node(arena, form-text, field-index, next-struct)
+    miss
+      back template-id
+
+# ---- kernel proof term builders for simplify steps ----
+
+task make-refl-proof, mark private
+  take arena, like kernel-arena
+  take term-id, like number
+  like number
+
+  firm refl-head, make-simple-constant(arena, 'Eq.refl')
+  back make-application-node(arena, refl-head, term-id)
+
+task make-trans-proof, mark private
+  take arena, like kernel-arena
+  take first-proof, like number
+  take second-proof, like number
+  like number
+
+  firm trans-head, make-simple-constant(arena, 'Eq.trans')
+  flex args, like list, like number
+    make list
+  args.push first-proof
+  args.push second-proof
+  back make-application-spine(arena, trans-head, args)
+
+task make-congr-proof, mark private
+  take arena, like kernel-arena
+  take function-proof, like number
+  take argument-proof, like number
+  like number
+
+  firm congr-head, make-simple-constant(arena, 'congr')
+  flex args, like list, like number
+    make list
+  args.push function-proof
+  args.push argument-proof
+  back make-application-spine(arena, congr-head, args)
+
+task make-rule-proof, mark private
+  take arena, like kernel-arena
+  take rule-name, like text
+  take from-id, like number
+  take to-id, like number
+  like number
+
+  firm rule-head, make-simple-constant(arena, rule-name)
+  flex args, like list, like number
+    make list
+  args.push from-id
+  args.push to-id
+  back make-application-spine(arena, rule-head, args)
+
+# ---- candidate lookup respecting only / with / without options ----
+
+task collect-candidate-rules, mark private
+  take session, like simplify-session
+  take term-id, like number
+  like list, like rewrite-rule-record
+
+  flex candidates, like list, like rewrite-rule-record
+    make list
+
+  # When `only-rules` is non-empty, restrict strictly to those named rules.
+  fork test, is-above(session.options.only-rules.length, 0)
+    hold
+      flex only-idx, 0
+      firm only-count, session.options.only-rules.length
+
+      walk test
+        hook test, is-below(only-idx, only-count)
+        hook hold
+          firm rule-name, session.options.only-rules.get(only-idx)
+
+          fork test, not(text-list-contains(session.options.without-rules, rule-name))
+            hold
+              sift get-rule-by-name(session.registry, rule-name)
+                case some
+                  candidates.push value
+                case none
+                  save only-idx, only-idx
+
+          save only-idx, add(only-idx, 1)
+
+      back candidates
+
+  # Otherwise query every enabled rule set via its O(log N) DiscrTree.
+  flex set-idx, 0
+  firm set-count, session.options.rule-sets.length
+
+  walk test
+    hook test, is-below(set-idx, set-count)
+    hook hold
+      firm set-name, session.options.rule-sets.get(set-idx)
+      firm found, query-rule-set(session.registry, session.arena, set-name, term-id)
+      flex found-idx, 0
+      firm found-count, found.length
+
+      walk test
+        hook test, is-below(found-idx, found-count)
+        hook hold
+          firm rule, found.get(found-idx)
+
+          fork test, not(text-list-contains(session.options.without-rules, rule.name))
+            hold
+              candidates.push rule
+
+          save found-idx, add(found-idx, 1)
+
+      save set-idx, add(set-idx, 1)
+
+  back candidates
+
+# ---- recursive bottom-up + top-down simplifier with cycle guard & memo ----
+
+task simplify-node, mark roam
+  take session, like simplify-session
+  take term-id, like number
+  take depth, like number
+  like simplify-memo-entry
+
+  # 1. Cycle guard on active simplification stack.
+  fork test, session.active-path.has(term-id)
+    hold
+      save session.stopped-by-cycle-guard, true
+      back
+        make simplify-memo-entry
+          bind result-id, term-id
+          bind proof-id, make-refl-proof(session.arena, term-id)
+          bind changed, false
+
+  # 2. Depth and step guards.
+  fork test, is-minimum(depth, session.options.maximum-depth)
+    hold
+      save session.stopped-by-step-limit, true
+      back
+        make simplify-memo-entry
+          bind result-id, term-id
+          bind proof-id, make-refl-proof(session.arena, term-id)
+          bind changed, false
+
+  fork test, is-minimum(session.steps-used, session.options.maximum-steps)
+    hold
+      save session.stopped-by-step-limit, true
+      back
+        make simplify-memo-entry
+          bind result-id, term-id
+          bind proof-id, make-refl-proof(session.arena, term-id)
+          bind changed, false
+
+  # 3. Per-call memo cache hit!
+  fork test, session.memo.has(term-id)
+    hold
+      save session.memo-hits, add(session.memo-hits, 1)
+      back session.memo.get(term-id)
+
+  session.active-path.set term-id, true
+
+  # 4. Bottom-up congruence pass on children first.
+  flex current-id, term-id
+  flex current-proof, make-refl-proof(session.arena, term-id)
+  flex any-changed, false
+
+  sift get-node(session.arena, term-id)
+    case application
+      firm fun-res, simplify-node(session, function-id, add(depth, 1))
+      firm arg-res, simplify-node(session, argument-id, add(depth, 1))
+
+      fork test, or(fun-res.changed, arg-res.changed)
+        hold
+          save current-id
+            make-application-node(session.arena, fun-res.result-id, arg-res.result-id)
+          save current-proof
+            make-congr-proof(session.arena, fun-res.proof-id, arg-res.proof-id)
+          save any-changed, true
+    case projection
+      firm struct-res, simplify-node(session, structure-id, add(depth, 1))
+
+      fork test, struct-res.changed
+        hold
+          firm form-text, get-string(session.arena, form-name)
+          save current-id
+            make-projection-node(session.arena, form-text, field-index, struct-res.result-id)
+          save current-proof, struct-res.proof-id
+          save any-changed, true
+    miss
+      save current-id, term-id
+
+  # 5. Top-level rewrite loop using DiscrTree candidates + per-chain cycle guard.
+  flex local-visited
+    like hash
+      like number
+      like boolean
+    make hash
+  local-visited.set current-id, true
+  flex rewriting, true
+
+  walk test
+    hook test
+      and
+        rewriting
+        is-below(session.steps-used, session.options.maximum-steps)
+    hook hold
+      firm candidates, collect-candidate-rules(session, current-id)
+      flex applied-this-pass, false
+      flex c-idx, 0
+      firm c-count, candidates.length
+
+      walk test
+        hook test, and(not(applied-this-pass), is-below(c-idx, c-count))
+        hook hold
+          firm rule, candidates.get(c-idx)
+          firm bindings, make-pattern-bindings()
+
+          fork test, match-pattern(session.arena, rule.left-id, current-id, bindings)
+            hold
+              firm rewritten
+                apply-pattern-substitution(session.arena, rule.right-id, bindings)
+
+              fork test, is-unequal(rewritten, current-id)
+                hold
+                  fork test
+                    or
+                      session.active-path.has(rewritten)
+                      local-visited.has(rewritten)
+                    hold
+                      save session.stopped-by-cycle-guard, true
+                      save rewriting, false
+                    miss
+                      local-visited.set rewritten, true
+                      save session.steps-used, add(session.steps-used, 1)
+                      session.applied-rules.push rule.name
+
+                      firm step-proof
+                        make-rule-proof(session.arena, rule.name, current-id, rewritten)
+
+                      fork test, any-changed
+                        hold
+                          save current-proof
+                            make-trans-proof(session.arena, current-proof, step-proof)
+                        miss
+                          save current-proof, step-proof
+
+                      save current-id, rewritten
+                      save any-changed, true
+                      save applied-this-pass, true
+
+          save c-idx, add(c-idx, 1)
+
+      fork test, applied-this-pass
+        hold
+          # Re-simplify newly introduced subterms after rewrite.
+          firm follow-up, simplify-node(session, current-id, add(depth, 1))
+
+          fork test, follow-up.changed
+            hold
+              save current-proof
+                make-trans-proof(session.arena, current-proof, follow-up.proof-id)
+              save current-id, follow-up.result-id
+        miss
+          save rewriting, false
+
+  session.active-path.remove term-id
+
+  firm entry
+    make simplify-memo-entry
+      bind result-id, current-id
+      bind proof-id, current-proof
+      bind changed, any-changed
+
+  session.memo.set term-id, entry
+  back entry
+
+task simplify-term
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take registry, like rule-registry
+  take term-id, like number
+  take options, like simplify-options
+  like simplify-result
+
+  flex memo
+    like hash
+      like number
+      like simplify-memo-entry
+    make hash
+  flex active-path
+    like hash
+      like number
+      like boolean
+    make hash
+  flex seen-transitions
+    like hash
+      like text
+      like boolean
+    make hash
+  flex applied-rules, like list, like text
+    make list
+
+  firm session
+    make simplify-session
+      bind environment, environment
+      bind arena, arena
+      bind registry, registry
+      bind options, options
+      bind memo, memo
+      bind active-path, active-path
+      bind seen-transitions, seen-transitions
+      bind applied-rules, applied-rules
+      bind steps-used, 0
+      bind memo-hits, 0
+      bind stopped-by-cycle-guard, false
+      bind stopped-by-step-limit, false
+
+  firm outcome, simplify-node(session, term-id, 0)
+
+  back
+    make simplify-result
+      bind result-id, outcome.result-id
+      bind proof-id, outcome.proof-id
+      bind changed, outcome.changed
+      bind steps-used, session.steps-used
+      bind memo-hits, session.memo-hits
+      bind applied-rules, session.applied-rules
+      bind stopped-by-cycle-guard, session.stopped-by-cycle-guard
+      bind stopped-by-step-limit, session.stopped-by-step-limit
