@@ -1,0 +1,916 @@
+# Deterministic offline test suite for Layer 1 networking
+# modules:
+#
+# - QUIC (RFC 9000 varint codec, configuration validation, endpoint)
+# - DoH (RFC 8484 wire query/response with compression, JSON parser)
+# - DNSSEC (RFC 4034 key tag, SHA-1 & SHA-256 DS digest, chain checks)
+# - mDNS (RFC 6762 / RFC 6763 query & announcement encode/decode)
+# - SSE (WHATWG chunked streaming parser, CRLF/CR/LF, BOM, formatter)
+# - Multipart (RFC 7578 binary-safe builder, parser, boundary parser)
+# - RPC (JSON-RPC 2.0 codec & dispatch, gRPC 5-byte framing & status)
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find bytes
+  find byte-at-or
+  find concat, name bytes-concat
+  find from-base64
+  find from-byte-list
+  find from-hex
+  find from-text
+  find length, name bytes-length
+  find to-hex
+  find to-text
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/network/quic
+  find quic-configuration
+  find quic-endpoint
+  find quic-stream-direction
+  find http3-request
+  find default-quic-configuration
+  find is-valid-quic-configuration
+  find make-quic-endpoint
+  find encode-varint-quic
+  find decode-varint-quic
+
+load @term/base/network/doh
+  find doh-provider
+  find doh-query
+  find doh-record
+  find doh-response
+  find doh-wire-format
+  find cloudflare-doh-provider
+  find google-doh-provider
+  find quad9-doh-provider
+  find encode-dns-query-packet
+  find decode-dns-response-packet
+  find parse-doh-json
+
+load @term/base/network/dnssec
+  find dnskey-record
+  find ds-record
+  find rrsig-record
+  find dnssec-status
+  find dnssec-algorithm-name
+  find compute-key-tag
+  find verify-ds-digest
+  find validate-dnssec-chain
+
+load @term/base/network/mdns
+  find mdns-service
+  find mdns-query
+  find mdns-multicast-ipv4
+  find mdns-multicast-ipv6
+  find mdns-port
+  find encode-mdns-query
+  find encode-mdns-announcement
+  find decode-mdns-answer
+
+load @term/base/network/sse
+  find sse-event
+  find sse-parser
+  find make-sse-parser
+  find feed-sse-chunk
+  find format-sse-event
+
+load @term/base/network/multipart
+  find multipart-part
+  find multipart-form
+  find make-text-part
+  find make-file-part
+  find multipart-content-type-header
+  find build-multipart-body
+  find parse-multipart-body
+  find extract-multipart-boundary
+
+load @term/base/network/rpc
+  find json-rpc-error
+  find json-rpc-request
+  find json-rpc-response
+  find encode-json-rpc-request
+  find decode-json-rpc-request
+  find encode-json-rpc-response
+  find decode-json-rpc-response
+  find dispatch-json-rpc
+  find encode-grpc-frame
+  find decode-grpc-frame
+  find grpc-status-name
+
+# ---- 1. QUIC configuration, endpoint, and RFC 9000 varint codec ----
+
+test 'quic: default configuration and endpoint construction'
+  firm configuration, default-quic-configuration()
+
+  want hold, is-valid-quic-configuration(configuration)
+  want hold, is-equal(configuration.application-protocols.length, 1)
+  want hold, is-equal(configuration.application-protocols.get(0), 'h3')
+  want hold, is-equal(configuration.idle-timeout-milliseconds, 30000)
+  want hold, configuration.verify-peer
+
+  firm endpoint, make-quic-endpoint('127.0.0.1', 4433, configuration)
+
+  want hold, is-equal(endpoint.host, '127.0.0.1')
+  want hold, is-equal(endpoint.port, 4433)
+
+  flex empty-protocols, like list, like text
+    make list
+  firm no-text, like maybe, head text
+    make none
+  firm bad-configuration
+    make quic-configuration
+      bind application-protocols, empty-protocols
+      bind idle-timeout-milliseconds, 30000
+      bind maximum-bidirectional-streams, 100
+      bind maximum-unidirectional-streams, 100
+      bind initial-maximum-data, 1048576
+      bind verify-peer, true
+      bind server-name, no-text
+      bind certificate-path, no-text
+      bind key-path, no-text
+      bind zero-round-trip, false
+
+  want hold, not(is-valid-quic-configuration(bad-configuration))
+
+test 'quic: RFC 9000 Appendix A.1 variable-length integer vectors'
+  # 1-byte: 37 -> 0x25
+  sift encode-varint-quic(37)
+    case okay
+      link value, name encoded
+      want hold, is-equal(to-hex(encoded), '25')
+
+      sift decode-varint-quic(encoded, 0)
+        case okay
+          link value, name decoded
+          want hold, is-equal(decoded.value, 37)
+          want hold, is-equal(decoded.bytes-consumed, 1)
+        case error
+          want hold, false
+
+    case error
+      want hold, false
+
+  # 2-byte: 15293 -> 0x7bbd
+  sift encode-varint-quic(15293)
+    case okay
+      link value, name encoded
+      want hold, is-equal(to-hex(encoded), '7bbd')
+
+      sift decode-varint-quic(encoded, 0)
+        case okay
+          link value, name decoded
+          want hold, is-equal(decoded.value, 15293)
+          want hold, is-equal(decoded.bytes-consumed, 2)
+        case error
+          want hold, false
+
+    case error
+      want hold, false
+
+  # 4-byte: 494878333 -> 0x9d7f3e7d
+  sift encode-varint-quic(494878333)
+    case okay
+      link value, name encoded
+      want hold, is-equal(to-hex(encoded), '9d7f3e7d')
+
+      sift decode-varint-quic(encoded, 0)
+        case okay
+          link value, name decoded
+          want hold, is-equal(decoded.value, 494878333)
+          want hold, is-equal(decoded.bytes-consumed, 4)
+        case error
+          want hold, false
+
+    case error
+      want hold, false
+
+  # 8-byte: 1099511627775 (0xffffffffff) -> 0xc00000ffffffffff
+  sift encode-varint-quic(1099511627775)
+    case okay
+      link value, name encoded
+      want hold, is-equal(to-hex(encoded), 'c00000ffffffffff')
+
+      sift decode-varint-quic(encoded, 0)
+        case okay
+          link value, name decoded
+          want hold, is-equal(decoded.value, 1099511627775)
+          want hold, is-equal(decoded.bytes-consumed, 8)
+        case error
+          want hold, false
+
+    case error
+      want hold, false
+
+test 'quic: varint offset decoding and error rejection'
+  # Concatenated 1-byte (0) + 2-byte (64 = 0x4040)
+  firm stream, from-hex('004040')
+
+  sift decode-varint-quic(stream, 0)
+    case okay
+      link value, name first
+      want hold, is-equal(first.value, 0)
+      want hold, is-equal(first.bytes-consumed, 1)
+
+      sift decode-varint-quic(stream, first.bytes-consumed)
+        case okay
+          link value, name second
+          want hold, is-equal(second.value, 64)
+          want hold, is-equal(second.bytes-consumed, 2)
+        case error
+          want hold, false
+
+    case error
+      want hold, false
+
+  # Negative value and truncated 4-byte varint must fail
+  sift encode-varint-quic(-1)
+    case error
+      want hold, true
+    case okay
+      want hold, false
+
+  sift decode-varint-quic(from-hex('8001'), 0)
+    case error
+      want hold, true
+    case okay
+      want hold, false
+
+# ---- 2. DoH wire packet codec and JSON response parser ----
+
+test 'doh: preconfigured providers and RFC 8484 wire query encoding'
+  firm cf, cloudflare-doh-provider()
+  firm gg, google-doh-provider()
+  firm q9, quad9-doh-provider()
+
+  want hold, is-equal(cf.endpoint-url, 'https://cloudflare-dns.com/dns-query')
+  want hold, is-equal(gg.endpoint-url, 'https://dns.google/dns-query')
+  want hold, is-equal(q9.endpoint-url, 'https://dns.quad9.net/dns-query')
+
+  firm query
+    make doh-query
+      bind domain-name, 'example.com'
+      bind record-type, 1
+      bind transaction-identifier, 4660
+      bind recursion-desired, true
+      bind checking-disabled, false
+      bind dnssec-okay, true
+
+  sift encode-dns-query-packet(query)
+    case okay
+      link value, name wire
+
+      # ID = 0x1234, Flags = 0x0100, QDCOUNT = 1, ARCOUNT = 1
+      # (EDNS0 OPT)
+      want hold, is-equal(byte-at-or(wire, 0, -1), 18)
+      want hold, is-equal(byte-at-or(wire, 1, -1), 52)
+      want hold, is-equal(byte-at-or(wire, 2, -1), 1)
+      want hold, is-equal(byte-at-or(wire, 5, -1), 1)
+      want hold, is-equal(byte-at-or(wire, 11, -1), 1)
+
+      # 12 header + 13 qname (\7example\3com\0) + 4 qtype/qclass
+      #
+      # + 11 OPT = 40 bytes
+      want hold, is-equal(bytes-length(wire), 40)
+
+    case error
+      want hold, false
+
+test 'doh: wire response decoding with RFC 1035 compression pointers'
+  # Hand-built DNS response for example.com A -> 93.184.216.34 +
+  # TXT -> "v=spf1 -all" Header: ID=0x1234, Flags=0x81a0
+  # (QR|RD|RA|AD, RCODE=0), QD=1, AN=2, NS=0, AR=0 Question @12:
+  # \x07example\x03com\x00 QTYPE=1 QCLASS=1 (17 bytes, ends @29)
+  # Answer 1 @29: ptr 0xc00c, TYPE=1 (A), CLASS=1, TTL=300
+  # (0x0000012c), RDLEN=4, 93.184.216.34 (5db8d822) Answer 2
+  # @45: ptr 0xc00c, TYPE=16 (TXT), CLASS=1, TTL=600
+  # (0x00000258), RDLEN=12, \x0bv=spf1 -all
+  firm header-and-q
+    from-hex('123481a00001000200000000076578616d706c6503636f6d0000010001')
+  firm answer-a, from-hex('c00c000100010000012c00045db8d822')
+  firm answer-txt, from-hex('c00c0010000100000258000c0b763d73706631202d616c6c')
+  firm packet, bytes-concat(bytes-concat(header-and-q, answer-a), answer-txt)
+
+  sift decode-dns-response-packet(packet)
+    case okay
+      link value, name resp
+      want hold, is-equal(resp.transaction-identifier, 4660)
+      want hold, is-equal(resp.response-code, 0)
+      want hold, resp.recursion-available
+      want hold, resp.authenticated-data
+      want hold, not(resp.truncated)
+      want hold, is-equal(resp.answers.length, 2)
+
+      firm first, resp.answers.get(0)
+
+      want hold, is-equal(first.name, 'example.com')
+      want hold, is-equal(first.record-type, 1)
+      want hold, is-equal(first.time-to-live, 300)
+      want hold, is-equal(first.data, '93.184.216.34')
+
+      firm second, resp.answers.get(1)
+
+      want hold, is-equal(second.name, 'example.com')
+      want hold, is-equal(second.record-type, 16)
+      want hold, is-equal(second.time-to-live, 600)
+      want hold, is-equal(second.data, 'v=spf1 -all')
+
+    case error
+      want hold, false
+
+  # Compression loop guard: self-referential pointer at offset
+  # 12 -> 0xc00c
+  firm loop-packet, from-hex('123481800001000000000000c00c00010001')
+
+  sift decode-dns-response-packet(loop-packet)
+    case error
+      want hold, true
+    case okay
+      want hold, false
+
+test 'doh: application/dns-json response parsing'
+  firm json-body
+    '\{"Status":0,"TC":false,"RA":true,"AD":true,"Answer":[\{"name":"example.com.","type":1,"TTL":3600,"data":"93.184.216.34"\},\{"name":"example.com.","type":28,"TTL":3600,"data":"2606:2800:220:1:248:1893:25c8:1946"\}]\}'
+
+  sift parse-doh-json(json-body)
+    case okay
+      link value, name resp
+      want hold, is-equal(resp.response-code, 0)
+      want hold, resp.recursion-available
+      want hold, resp.authenticated-data
+      want hold, is-equal(resp.answers.length, 2)
+      want hold, is-equal(resp.answers.get(0).name, 'example.com')
+      want hold, is-equal(resp.answers.get(0).data, '93.184.216.34')
+      want hold, is-equal(resp.answers.get(1).record-type, 28)
+
+    case error
+      want hold, false
+
+# ---- 3. DNSSEC RFC 4034 / RFC 4509 key-tag, DS digest, and chain validation ----
+
+test 'dnssec: RFC 4034 Appendix B key-tag and SHA-1 DS digest verification'
+  firm sample-key-b64
+    'AQOeiiR0GOMYkDshWoSKz9XzfwJr1AYtsmx3TGkJaNXVbfi/2pHm822aJ5iI9BMzNXxeYCmZDRD99WYwYqUSdjNN'
+  firm sample-key
+    make dnskey-record
+      bind owner-name, 'dskey.example.com.'
+      bind flags, 256
+      bind protocol, 3
+      bind algorithm, 5
+      bind public-key, from-base64(sample-key-b64)
+
+  # Exact RFC 4034 Appendix B key tag (29857) and SHA-1 DS
+  # digest
+  want hold, is-equal(compute-key-tag(sample-key), 29857)
+  want hold, is-equal(dnssec-algorithm-name(5), 'RSASHA1')
+  want hold, is-equal(dnssec-algorithm-name(13), 'ECDSAP256SHA256')
+  want hold, is-equal(dnssec-algorithm-name(15), 'ED25519')
+
+  firm sample-ds
+    make ds-record
+      bind owner-name, 'dskey.example.com.'
+      bind key-tag, 29857
+      bind algorithm, 5
+      bind digest-type, 1
+      bind digest-hex, '5E578FC08D7BE01FC4753CFB2F50BC73BD8B89B9'
+
+  want hold, verify-ds-digest(sample-key, sample-ds)
+
+  # Tampered digest must fail
+  firm bad-ds
+    make ds-record
+      bind owner-name, 'dskey.example.com.'
+      bind key-tag, 29857
+      bind algorithm, 5
+      bind digest-type, 1
+      bind digest-hex, '5E578FC08D7BE01FC4753CFB2F50BC73BD8B89B8'
+
+  want hold, not(verify-ds-digest(sample-key, bad-ds))
+
+test 'dnssec: IANA root KSK 2017 key-tag 20326, SHA-256 DS digest, and chain validation'
+  firm root-ksk-b64
+    'AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU='
+  firm root-ksk
+    make dnskey-record
+      bind owner-name, '.'
+      bind flags, 257
+      bind protocol, 3
+      bind algorithm, 8
+      bind public-key, from-base64(root-ksk-b64)
+
+  # IANA Root Zone KSK-2017 exact key tag = 20326 and SHA-256 DS
+  # digest
+  want hold, is-equal(compute-key-tag(root-ksk), 20326)
+
+  firm root-ds
+    make ds-record
+      bind owner-name, '.'
+      bind key-tag, 20326
+      bind algorithm, 8
+      bind digest-type, 2
+      bind digest-hex
+        'E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D'
+
+  want hold, verify-ds-digest(root-ksk, root-ds)
+
+  flex keys, like list, like dnskey-record
+    make list
+
+  keys.push(root-ksk)
+
+  flex anchors, like list, like ds-record
+    make list
+
+  anchors.push(root-ds)
+
+  firm valid-rrsig
+    make rrsig-record
+      bind owner-name, '.'
+      bind type-covered, 48
+      bind algorithm, 8
+      bind labels, 0
+      bind original-time-to-live, 172800
+      bind signature-expiration, 1900000000
+      bind signature-inception, 1700000000
+      bind key-tag, 20326
+      bind signer-name, '.'
+      bind signature, from-hex('deadbeefcafebabe')
+
+  # Valid chain inside validity window -> secure
+  sift validate-dnssec-chain(keys, anchors, valid-rrsig, 1800000000)
+    case secure
+      want hold, true
+    miss want hold, false
+
+  # Expired signature -> bogus
+  sift validate-dnssec-chain(keys, anchors, valid-rrsig, 1950000000)
+    case bogus
+      want hold, true
+    miss want hold, false
+
+  # Empty DS list -> insecure
+  flex empty-ds, like list, like ds-record
+    make list
+
+  sift validate-dnssec-chain(keys, empty-ds, valid-rrsig, 1800000000)
+    case insecure
+      want hold, true
+    miss want hold, false
+
+# ---- 4. mDNS / DNS-SD packet encoding and decoding ----
+
+test 'mdns: query encoding with QU bit and full DNS-SD announcement round-trip'
+  want hold, is-equal(mdns-multicast-ipv4(), '224.0.0.251')
+  want hold, is-equal(mdns-multicast-ipv6(), 'ff02::fb')
+  want hold, is-equal(mdns-port(), 5353)
+
+  firm query
+    make mdns-query
+      bind service-type, '_http._tcp.local'
+      bind record-type, 12
+      bind unicast-response, true
+
+  sift encode-mdns-query(query)
+    case okay
+      link value, name packet
+
+      # mDNS header ID MUST be 0x0000, QDCOUNT = 1, QCLASS =
+      # 0x8001 (QU=1)
+      want hold, is-equal(byte-at-or(packet, 0, -1), 0)
+      want hold, is-equal(byte-at-or(packet, 1, -1), 0)
+      want hold, is-equal(byte-at-or(packet, 5, -1), 1)
+
+      firm len, bytes-length(packet)
+
+      want hold, is-equal(byte-at-or(packet, subtract(len, 2), -1), 128)
+      want hold, is-equal(byte-at-or(packet, subtract(len, 1), -1), 1)
+
+    case error
+      want hold, false
+
+  flex addrs, like list, like text
+    make list
+
+  addrs.push('192.168.1.42')
+
+  flex txt
+    like hash
+      like text
+      like text
+    make hash
+
+  txt.set('path', '/api')
+  txt.set('version', '2')
+
+  firm service
+    make mdns-service
+      bind instance-name, 'studio-hub'
+      bind service-type, '_http._tcp.local'
+      bind host-name, 'studio-hub.local'
+      bind port, 8080
+      bind addresses, addrs
+      bind txt-records, txt
+      bind time-to-live, 120
+
+  sift encode-mdns-announcement(service)
+    case okay
+      link value, name packet
+
+      sift decode-mdns-answer(packet)
+        case okay
+          link value, name discovered
+          want hold, is-equal(discovered.length, 1)
+
+          firm found, discovered.get(0)
+
+          want hold, is-equal(found.instance-name, 'studio-hub')
+          want hold, is-equal(found.service-type, '_http._tcp.local')
+          want hold, is-equal(found.host-name, 'studio-hub.local')
+          want hold, is-equal(found.port, 8080)
+          want hold, is-equal(found.addresses.length, 1)
+          want hold, is-equal(found.addresses.get(0), '192.168.1.42')
+          want hold, is-equal(found.txt-records.get('path'), '/api')
+          want hold, is-equal(found.txt-records.get('version'), '2')
+
+        case error
+          want hold, false
+
+    case error
+      want hold, false
+
+# ---- 5. SSE streaming chunked parser and formatter ----
+
+test 'sse: chunked CRLF/CR/LF streaming, comments, multi-line data, id persistence, and formatter round-trip'
+  firm parser, make-sse-parser()
+
+  # Chunk 1 ends mid-CRLF (\r) and has a comment + custom event
+  #
+  # + retry + id + first data line
+  firm chunk1
+    ': keepalive comment\r\nevent: update\r\nid: 42\r\nretry: 1500\r\ndata: line one\r'
+  firm events1, feed-sse-chunk(parser, chunk1)
+
+  want hold, is-equal(events1.length, 0)
+
+  # Chunk 2 begins with the matching \n, adds second data line
+  # (with extra space preserved), and dispatches
+  firm chunk2, '\ndata:  line two\r\n\r\n'
+  firm events2, feed-sse-chunk(parser, chunk2)
+
+  want hold, is-equal(events2.length, 1)
+
+  firm first, events2.get(0)
+
+  want hold, is-equal(first.event-type, 'update')
+  want hold, is-equal(first.data, 'line one\n line two')
+
+  sift first.identifier
+    case some
+      link value, name id-val
+      want hold, is-equal(id-val, '42')
+    case none
+      want hold, false
+
+  sift first.retry-milliseconds
+    case some
+      link value, name retry-val
+      want hold, is-equal(retry-val, 1500)
+    case none
+      want hold, false
+
+  # Second event without event:/id: defaults to 'message' and
+  # retains last-event-id '42'; invalid non-digit retry is
+  # ignored.
+  firm chunk3, 'retry: bogus\ndata: ping\n\n'
+  firm events3, feed-sse-chunk(parser, chunk3)
+
+  want hold, is-equal(events3.length, 1)
+
+  firm second, events3.get(0)
+
+  want hold, is-equal(second.event-type, 'message')
+  want hold, is-equal(second.data, 'ping')
+
+  sift second.identifier
+    case some
+      link value, name persisted-id
+      want hold, is-equal(persisted-id, '42')
+    case none
+      want hold, false
+
+  # Format and round-trip through a fresh parser
+  firm formatted, format-sse-event(first)
+  firm parser2, make-sse-parser()
+  firm roundtrip, feed-sse-chunk(parser2, formatted)
+
+  want hold, is-equal(roundtrip.length, 1)
+  want hold, is-equal(roundtrip.get(0).event-type, 'update')
+  want hold, is-equal(roundtrip.get(0).data, 'line one\n line two')
+
+# ---- 6. Multipart/form-data binary-safe builder, parser, and boundary extraction ----
+
+test 'multipart: boundary extraction and binary-safe round-trip with filenames and headers'
+  sift extract-multipart-boundary('multipart/form-data; boundary="----TermBoundary99"')
+    case some
+      link value, name b1
+      want hold, is-equal(b1, '----TermBoundary99')
+    case none
+      want hold, false
+
+  sift extract-multipart-boundary('MULTIPART/FORM-DATA; charset=utf-8; BOUNDARY=abc123')
+    case some
+      link value, name b2
+      want hold, is-equal(b2, 'abc123')
+    case none
+      want hold, false
+
+  sift extract-multipart-boundary('application/json')
+    case none
+      want hold, true
+    case some
+      want hold, false
+
+  # Binary payload containing NUL, CRLF, and non-UTF8 high bytes
+  # (0x00, 0x0d, 0x0a, 0x80, 0xfe, 0xff)
+  firm raw-binary, from-hex('89504e470d0a1a0a0000000d4948445280feff')
+  firm boundary, 'TermBoundaryXYZ789'
+
+  want hold
+    is-equal multipart-content-type-header(boundary)
+      'multipart/form-data; boundary=TermBoundaryXYZ789'
+
+  flex parts, like list, like multipart-part
+    make list
+
+  parts.push(make-text-part('title', 'Mount Shasta'))
+  parts.push(make-file-part('photo', 'shasta.png', 'image/png', raw-binary))
+
+  firm form
+    make multipart-form
+      bind boundary, boundary
+      bind parts, parts
+
+  sift build-multipart-body(form)
+    case okay
+      link value, name built
+
+      sift parse-multipart-body(built, boundary)
+        case okay
+          link value, name parsed
+          want hold, is-equal(parsed.boundary, boundary)
+          want hold, is-equal(parsed.parts.length, 2)
+
+          firm text-part, parsed.parts.get(0)
+
+          want hold, is-equal(text-part.name, 'title')
+          want hold, is-equal(to-text(text-part.body), 'Mount Shasta')
+
+          firm file-part, parsed.parts.get(1)
+
+          want hold, is-equal(file-part.name, 'photo')
+          want hold, is-equal(to-hex(file-part.body), to-hex(raw-binary))
+
+          sift file-part.file-name
+            case some
+              link value, name fname
+              want hold, is-equal(fname, 'shasta.png')
+            case none
+              want hold, false
+
+          sift file-part.content-type
+            case some
+              link value, name ctype
+              want hold, is-equal(ctype, 'image/png')
+            case none
+              want hold, false
+
+        case error
+          want hold, false
+
+    case error
+      want hold, false
+
+# ---- 7. JSON-RPC 2.0 codec & dispatch + gRPC 5-byte wire framing ----
+
+task echo-rpc-handler
+  take params-json, like maybe, head text
+  like result, head text, head json-rpc-error
+
+  sift params-json
+    case some
+      link value, name p
+      back make okay, bind value, p
+    case none
+      back make okay, bind value, 'null'
+
+test 'rpc: JSON-RPC 2.0 request/response round-trip and typed dispatch'
+  firm req
+    make json-rpc-request
+      bind version, '2.0'
+      bind method, 'math.add'
+      bind params-json, make some, bind value, '[19,23]'
+      bind identifier, make some, bind value, 'req-7'
+  firm encoded-req, encode-json-rpc-request(req)
+
+  sift decode-json-rpc-request(encoded-req)
+    case okay
+      link value, name decoded
+      want hold, is-equal(decoded.version, '2.0')
+      want hold, is-equal(decoded.method, 'math.add')
+
+      sift decoded.identifier
+        case some
+          link value, name rid
+          want hold, is-equal(rid, 'req-7')
+        case none
+          want hold, false
+
+    case error
+      want hold, false
+
+  # Notification (no id) must decode with identifier = none
+  sift
+    decode-json-rpc-request '\{"jsonrpc":"2.0","method":"log.note","params":\{"level":"info"\}\}'
+
+    case okay
+      link value, name notif
+      want hold, is-equal(notif.method, 'log.note')
+
+      sift notif.identifier
+        case none
+          want hold, true
+        case some
+          want hold, false
+
+    case error
+      want hold, false
+
+  # Invalid JSON returns -32700; invalid version returns -32600
+  sift decode-json-rpc-request('\{broken')
+    case error
+      link value, name err
+      want hold, is-equal(err.code, -32700)
+    case okay
+      want hold, false
+
+  sift decode-json-rpc-request('\{"jsonrpc":"1.0","method":"old"\}')
+    case error
+      link value, name err
+      want hold, is-equal(err.code, -32600)
+    case okay
+      want hold, false
+
+  # Encode & decode response
+  firm empty-err, like maybe, head json-rpc-error
+    make none
+  firm ok-resp
+    make json-rpc-response
+      bind version, '2.0'
+      bind result-json, make some, bind value, '42'
+      bind error, empty-err
+      bind identifier, make some, bind value, 'req-7'
+  firm encoded-resp, encode-json-rpc-response(ok-resp)
+
+  sift decode-json-rpc-response(encoded-resp)
+    case okay
+      link value, name decoded-resp
+
+      sift decoded-resp.result-json
+        case some
+          link value, name res-text
+          want hold, is-equal(res-text, '42')
+        case none
+          want hold, false
+
+    case error
+      want hold, false
+
+  # Typed dispatch: known method, unknown method (-32601),
+  # notification (none)
+  flex handlers
+    like hash
+      like text
+      like task
+        take params-json, like maybe, head text
+        like result, head text, head json-rpc-error
+    make hash
+
+  handlers.set('echo', echo-rpc-handler)
+
+  sift
+    dispatch-json-rpc '\{"jsonrpc":"2.0","method":"echo","params":[1,2],"id":"9"\}'
+      handlers
+
+    case some
+      link value, name resp-text
+
+      sift decode-json-rpc-response(resp-text)
+        case okay
+          link value, name parsed
+
+          sift parsed.result-json
+            case some
+              link value, name body
+              want hold, is-equal(body, '[1,2]')
+            case none
+              want hold, false
+
+        case error
+          want hold, false
+
+    case none
+      want hold, false
+
+  sift dispatch-json-rpc('\{"jsonrpc":"2.0","method":"missing","id":"10"\}', handlers)
+    case some
+      link value, name resp-text
+
+      sift decode-json-rpc-response(resp-text)
+        case okay
+          link value, name parsed
+
+          sift parsed.error
+            case some
+              link value, name rpc-err
+              want hold, is-equal(rpc-err.code, -32601)
+            case none
+              want hold, false
+
+        case error
+          want hold, false
+
+    case none
+      want hold, false
+
+  sift dispatch-json-rpc('\{"jsonrpc":"2.0","method":"echo","params":[1]\}', handlers)
+    case none
+      want hold, true
+    case some
+      want hold, false
+
+test 'rpc: gRPC 5-byte length-prefixed framing and canonical status names'
+  firm msg1, from-text('hello-grpc')
+  firm msg2, from-hex('0102030405')
+  firm frame1, encode-grpc-frame(msg1, false)
+  firm frame2, encode-grpc-frame(msg2, true)
+  firm stream, bytes-concat(frame1, frame2)
+
+  # Frame 1: 0x00, 0x0000000a (10), "hello-grpc"
+  want hold, is-equal(bytes-length(frame1), 15)
+  want hold, is-equal(byte-at-or(frame1, 0, -1), 0)
+  want hold, is-equal(byte-at-or(frame1, 4, -1), 10)
+
+  sift decode-grpc-frame(stream, 0)
+    case okay
+      link value, name first
+      want hold, not(first.frame.compressed)
+      want hold, is-equal(to-text(first.frame.payload), 'hello-grpc')
+      want hold, is-equal(first.bytes-consumed, 15)
+
+      sift decode-grpc-frame(stream, first.bytes-consumed)
+        case okay
+          link value, name second
+          want hold, second.frame.compressed
+          want hold, is-equal(to-hex(second.frame.payload), '0102030405')
+          want hold, is-equal(second.bytes-consumed, 10)
+        case error
+          want hold, false
+
+    case error
+      want hold, false
+
+  # Invalid compression flag (0x02) and truncated frame must
+  # fail
+  sift decode-grpc-frame(from-hex('0200000000'), 0)
+    case error
+      want hold, true
+    case okay
+      want hold, false
+
+  sift decode-grpc-frame(from-hex('00000000050102'), 0)
+    case error
+      want hold, true
+    case okay
+      want hold, false
+
+  # Canonical gRPC status codes
+  want hold, is-equal(grpc-status-name(0), 'OK')
+  want hold, is-equal(grpc-status-name(3), 'INVALID_ARGUMENT')
+  want hold, is-equal(grpc-status-name(4), 'DEADLINE_EXCEEDED')
+  want hold, is-equal(grpc-status-name(5), 'NOT_FOUND')
+  want hold, is-equal(grpc-status-name(12), 'UNIMPLEMENTED')
+  want hold, is-equal(grpc-status-name(14), 'UNAVAILABLE')
+  want hold, is-equal(grpc-status-name(16), 'UNAUTHENTICATED')
+  want hold, is-equal(grpc-status-name(999), 'UNKNOWN')

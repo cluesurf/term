@@ -1,0 +1,461 @@
+# MIME media-type parser, formatter, wildcard matcher, text
+# classification, and bidirectional file-extension lookup.
+mark stable
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find push, name list-push
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find rune-count
+  find rune-at
+  find rune-code-at
+  find index-of
+  find split
+  find substring
+  find trim
+  find to-lower-case
+  find starts-with
+  find ends-with
+
+load @term/base/text-builder
+  find make-text-builder
+
+# Key-value parameter attached to a MIME media type (e.g. `charset=utf-8`).
+form mime-parameter
+  link name, like text
+  link value, like text
+
+# Parsed MIME media type (`kind/subtype[+suffix][; parameters]`).
+form mime-type
+  link kind, like text
+  link subtype, like text
+  link suffix, like maybe, head text
+  link parameters, like list, like mime-parameter
+
+# Validate an RFC 6838 MIME token character.
+task is-mime-token, mark private
+  take piece, like text
+  like boolean
+
+  firm total, rune-count(piece)
+
+  fork test
+    hook test, is-equal(total, 0)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook step
+      firm code, rune-code-at(piece, index)
+      firm allowed
+        or
+          and(is-minimum(code, 48), is-maximum(code, 57))
+          and(is-minimum(code, 65), is-maximum(code, 90))
+          and(is-minimum(code, 97), is-maximum(code, 122))
+          is-equal(code, 45)
+          is-equal(code, 46)
+          is-equal(code, 43)
+          is-equal(code, 95)
+          is-equal(code, 42)
+
+      fork test
+        hook test, not(allowed)
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Split MIME parameter segments on `;` outside double quotes.
+task split-mime-segments, mark private
+  take input, like text
+  like list, like text
+
+  firm total, rune-count(input)
+  flex segments, make list
+  flex current, make-text-builder()
+  flex in-quotes, false
+  flex escaped, false
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook step
+      firm ch, rune-at(input, index)
+
+      fork test
+        hook test, escaped
+        hold
+          current.append(ch)
+          save escaped, false
+        hook test, and(in-quotes, is-equal(ch, '\\'))
+        hold
+          current.append(ch)
+          save escaped, true
+        hook test, is-equal(ch, '"')
+        hold
+          current.append(ch)
+          save in-quotes, not(in-quotes)
+        hook test, and(not(in-quotes), is-equal(ch, ';'))
+        hold
+          list-push(segments, current.finish())
+          save current, make-text-builder()
+        miss
+          current.append(ch)
+
+      save index, add(index, 1)
+
+  list-push(segments, current.finish())
+  back segments
+
+# Strip surrounding double quotes and unescape `\"` / `\\` in a parameter value.
+task unquote-parameter-value, mark private
+  take raw, like text
+  like text
+
+  firm clean, trim(raw)
+  firm total, rune-count(clean)
+
+  fork test
+    hook test, and(is-minimum(total, 2), starts-with(clean, '"'), ends-with(clean, '"'))
+    hold
+      firm builder, make-text-builder()
+      flex escaped, false
+      flex index, 1
+      firm end-limit, subtract(total, 1)
+
+      walk test
+        hook test, is-below(index, end-limit)
+        hook step
+          firm ch, rune-at(clean, index)
+
+          fork test
+            hook test, escaped
+            hold
+              builder.append(ch)
+              save escaped, false
+            hook test, is-equal(ch, '\\')
+            hold
+              save escaped, true
+            miss
+              builder.append(ch)
+
+          save index, add(index, 1)
+
+      back builder.finish()
+
+  back clean
+
+# Parse a MIME media-type string such as `application/ld+json; charset=utf-8`.
+task parse-mime
+  take input, like text
+  like result
+    like mime-type
+    like text
+
+  firm clean, trim(input)
+
+  fork test
+    hook test, is-equal(clean, '')
+    hold back make error, bind value, 'empty MIME type'
+
+  firm segments, split-mime-segments(clean)
+  firm essence, trim(list-get(segments, 0))
+  firm slash-at, index-of(essence, '/', 0)
+
+  fork test
+    hook test, is-below(slash-at, 1)
+    hold back make error, bind value, 'MIME type missing slash separator'
+
+  firm raw-kind, to-lower-case(trim(substring(essence, 0, slash-at)))
+  firm raw-subtype, to-lower-case(trim(substring(essence, add(slash-at, 1), rune-count(essence))))
+
+  fork test
+    hook test, or(not(is-mime-token(raw-kind)), not(is-mime-token(raw-subtype)))
+    hold back make error, bind value, 'invalid MIME type or subtype token'
+
+  flex suffix-value, like maybe, head text
+    make none
+  firm plus-at, index-of(raw-subtype, '+', 0)
+
+  fork test
+    hook test, and(is-above(plus-at, 0), is-below(add(plus-at, 1), rune-count(raw-subtype)))
+    hold
+      save suffix-value
+        make some
+          bind value, substring(raw-subtype, add(plus-at, 1), rune-count(raw-subtype))
+
+  flex parameters, make list
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, segments.length)
+    hook step
+      firm seg, trim(list-get(segments, index))
+
+      fork test
+        hook test, is-unequal(seg, '')
+        hold
+          firm eq-at, index-of(seg, '=', 0)
+
+          fork test
+            hook test, is-below(eq-at, 1)
+            hold back make error, bind value, 'malformed MIME parameter missing equals'
+
+          firm param-name, to-lower-case(trim(substring(seg, 0, eq-at)))
+          firm param-value, unquote-parameter-value(substring(seg, add(eq-at, 1), rune-count(seg)))
+
+          fork test
+            hook test, not(is-mime-token(param-name))
+            hold back make error, bind value, 'invalid MIME parameter name'
+
+          list-push
+            parameters
+            make mime-parameter
+              bind name, param-name
+              bind value, param-value
+
+      save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make mime-type
+          bind kind, raw-kind
+          bind subtype, raw-subtype
+          bind suffix, suffix-value
+          bind parameters, parameters
+
+# Format a parsed `mime-type` back to canonical RFC 2045 text.
+task format-mime
+  take media, like mime-type
+  like text
+
+  firm builder, make-text-builder()
+  builder.append('{media.kind}/{media.subtype}')
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, media.parameters.length)
+    hook step
+      firm param, list-get(media.parameters, index)
+      builder.append('; {param.name}=')
+
+      fork test
+        hook test, is-mime-token(param.value)
+        hold
+          builder.append(param.value)
+        miss
+          builder.append('"{param.value}"')
+
+      save index, add(index, 1)
+
+  back builder.finish()
+
+# Look up the standard MIME type for a file extension (with or without leading `.`).
+task mime-for-extension
+  take extension, like text
+  like maybe, head text
+
+  flex clean, to-lower-case(trim(extension))
+
+  fork test
+    hook test, starts-with(clean, '.')
+    hold
+      save clean, substring(clean, 1, rune-count(clean))
+
+  fork test
+    hook test, is-equal(clean, 'html')
+    hold back make some, bind value, 'text/html'
+    hook test, is-equal(clean, 'htm')
+    hold back make some, bind value, 'text/html'
+    hook test, is-equal(clean, 'css')
+    hold back make some, bind value, 'text/css'
+    hook test, or(is-equal(clean, 'js'), is-equal(clean, 'mjs'))
+    hold back make some, bind value, 'text/javascript'
+    hook test, is-equal(clean, 'json')
+    hold back make some, bind value, 'application/json'
+    hook test, is-equal(clean, 'xml')
+    hold back make some, bind value, 'application/xml'
+    hook test, is-equal(clean, 'txt')
+    hold back make some, bind value, 'text/plain'
+    hook test, is-equal(clean, 'md')
+    hold back make some, bind value, 'text/markdown'
+    hook test, is-equal(clean, 'csv')
+    hold back make some, bind value, 'text/csv'
+    hook test, is-equal(clean, 'svg')
+    hold back make some, bind value, 'image/svg+xml'
+    hook test, is-equal(clean, 'png')
+    hold back make some, bind value, 'image/png'
+    hook test, or(is-equal(clean, 'jpg'), is-equal(clean, 'jpeg'))
+    hold back make some, bind value, 'image/jpeg'
+    hook test, is-equal(clean, 'gif')
+    hold back make some, bind value, 'image/gif'
+    hook test, is-equal(clean, 'webp')
+    hold back make some, bind value, 'image/webp'
+    hook test, is-equal(clean, 'avif')
+    hold back make some, bind value, 'image/avif'
+    hook test, is-equal(clean, 'pdf')
+    hold back make some, bind value, 'application/pdf'
+    hook test, is-equal(clean, 'zip')
+    hold back make some, bind value, 'application/zip'
+    hook test, is-equal(clean, 'gz')
+    hold back make some, bind value, 'application/gzip'
+    hook test, is-equal(clean, 'wasm')
+    hold back make some, bind value, 'application/wasm'
+    hook test, is-equal(clean, 'mp3')
+    hold back make some, bind value, 'audio/mpeg'
+    hook test, is-equal(clean, 'wav')
+    hold back make some, bind value, 'audio/wav'
+    hook test, is-equal(clean, 'mp4')
+    hold back make some, bind value, 'video/mp4'
+    hook test, is-equal(clean, 'webm')
+    hold back make some, bind value, 'video/webm'
+    hook test, is-equal(clean, 'woff2')
+    hold back make some, bind value, 'font/woff2'
+    hook test, is-equal(clean, 'ttf')
+    hold back make some, bind value, 'font/ttf'
+    hook test, is-equal(clean, 'otf')
+    hold back make some, bind value, 'font/otf'
+    hook test, or(is-equal(clean, 'yaml'), is-equal(clean, 'yml'))
+    hold back make some, bind value, 'application/yaml'
+    hook test, is-equal(clean, 'toml')
+    hold back make some, bind value, 'application/toml'
+    hook test, is-equal(clean, 'term')
+    hold back make some, bind value, 'text/x-term'
+    miss back make none
+
+# Look up the primary file extension (without dot) for a MIME type string.
+task extension-for-mime
+  take mime-text, like text
+  like maybe, head text
+
+  sift parse-mime(mime-text)
+    case error
+      back make none
+    case okay
+      link value, name parsed
+      firm essence, '{parsed.kind}/{parsed.subtype}'
+
+      fork test
+        hook test, is-equal(essence, 'text/html')
+        hold back make some, bind value, 'html'
+        hook test, is-equal(essence, 'text/css')
+        hold back make some, bind value, 'css'
+        hook test, or(is-equal(essence, 'text/javascript'), is-equal(essence, 'application/javascript'))
+        hold back make some, bind value, 'js'
+        hook test, is-equal(essence, 'application/json')
+        hold back make some, bind value, 'json'
+        hook test, or(is-equal(essence, 'application/xml'), is-equal(essence, 'text/xml'))
+        hold back make some, bind value, 'xml'
+        hook test, is-equal(essence, 'text/plain')
+        hold back make some, bind value, 'txt'
+        hook test, is-equal(essence, 'text/markdown')
+        hold back make some, bind value, 'md'
+        hook test, is-equal(essence, 'text/csv')
+        hold back make some, bind value, 'csv'
+        hook test, is-equal(essence, 'image/svg+xml')
+        hold back make some, bind value, 'svg'
+        hook test, is-equal(essence, 'image/png')
+        hold back make some, bind value, 'png'
+        hook test, is-equal(essence, 'image/jpeg')
+        hold back make some, bind value, 'jpg'
+        hook test, is-equal(essence, 'image/gif')
+        hold back make some, bind value, 'gif'
+        hook test, is-equal(essence, 'image/webp')
+        hold back make some, bind value, 'webp'
+        hook test, is-equal(essence, 'image/avif')
+        hold back make some, bind value, 'avif'
+        hook test, is-equal(essence, 'application/pdf')
+        hold back make some, bind value, 'pdf'
+        hook test, is-equal(essence, 'application/zip')
+        hold back make some, bind value, 'zip'
+        hook test, is-equal(essence, 'application/gzip')
+        hold back make some, bind value, 'gz'
+        hook test, is-equal(essence, 'application/wasm')
+        hold back make some, bind value, 'wasm'
+        hook test, is-equal(essence, 'audio/mpeg')
+        hold back make some, bind value, 'mp3'
+        hook test, is-equal(essence, 'audio/wav')
+        hold back make some, bind value, 'wav'
+        hook test, is-equal(essence, 'video/mp4')
+        hold back make some, bind value, 'mp4'
+        hook test, is-equal(essence, 'video/webm')
+        hold back make some, bind value, 'webm'
+        hook test, is-equal(essence, 'font/woff2')
+        hold back make some, bind value, 'woff2'
+        hook test, is-equal(essence, 'font/ttf')
+        hold back make some, bind value, 'ttf'
+        hook test, is-equal(essence, 'font/otf')
+        hold back make some, bind value, 'otf'
+        hook test, is-equal(essence, 'application/yaml')
+        hold back make some, bind value, 'yaml'
+        hook test, is-equal(essence, 'application/toml')
+        hold back make some, bind value, 'toml'
+        hook test, is-equal(essence, 'text/x-term')
+        hold back make some, bind value, 'term'
+        miss back make none
+
+# Return true when `media` represents textual or structured text content.
+task is-text-mime
+  take media, like mime-type
+  like boolean
+
+  fork test
+    hook test, is-equal(media.kind, 'text')
+    hold back true
+
+  sift media.suffix
+    case some
+      link value, name suf
+      fork test
+        hook test, or(is-equal(suf, 'json'), is-equal(suf, 'xml'), is-equal(suf, 'yaml'))
+        hold back true
+    case none
+      save media, media
+
+  fork test
+    hook test
+      and
+        is-equal(media.kind, 'application')
+        or
+          is-equal(media.subtype, 'json')
+          is-equal(media.subtype, 'xml')
+          is-equal(media.subtype, 'javascript')
+          is-equal(media.subtype, 'toml')
+          is-equal(media.subtype, 'yaml')
+          is-equal(media.subtype, 'x-www-form-urlencoded')
+    hold back true
+
+  back false
+
+# Test whether `candidate` matches a MIME pattern (`*/*`, `type/*`, or exact `type/subtype`).
+task matches-mime
+  take candidate, like mime-type
+  take pattern, like mime-type
+  like boolean
+
+  fork test
+    hook test, and(is-equal(pattern.kind, '*'), is-equal(pattern.subtype, '*'))
+    hold back true
+
+  fork test
+    hook test, is-unequal(pattern.kind, candidate.kind)
+    hold back false
+
+  fork test
+    hook test, is-equal(pattern.subtype, '*')
+    hold back true
+
+  back is-equal(pattern.subtype, candidate.subtype)

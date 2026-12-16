@@ -1,0 +1,669 @@
+# Embeddable WebAssembly host wrapper for Layer 1
+# `@term/runtime`. Wraps the host WebAssembly runtime on Node
+# and Browser, with cross-backend adapter hooks for Rust
+# (Wasmtime), Swift (WasmKit/JS), and Kotlin (Chicory/Wasmtime).
+# Enforces module size caps, magic-header checks, and
+# per-instance fuel budgets.
+mark stable
+
+load @term/base/bytes
+  find byte-at-or
+  find from-byte-list
+  find length, name bytes-length
+
+load @term/base/list
+  find list
+  find push
+
+load @term/base/result
+  find result
+
+# Resource limits enforced when compiling and running a
+# WebAssembly module.
+form wasm-limits
+  link maximum-memory-pages, like number
+  link maximum-table-elements, like number
+  link fuel-budget, like number
+  link maximum-module-bytes, like number
+
+# Structured error returned by WebAssembly compilation,
+# instantiation, or calls.
+form wasm-error
+  case invalid-binary
+    link message, like text
+  case limit-exceeded
+    link limit-name, like text
+    link actual, like number
+    link allowed, like number
+  case instantiation-failed
+    link message, like text
+  case export-not-found
+    link export-name, like text
+  case invocation-failed
+    link export-name, like text
+    link message, like text
+  case unsupported-backend
+    link backend-name, like text
+    link reason, like text
+
+# Compiled WebAssembly module handle with validated export
+# metadata.
+form wasm-module, mark shared
+  link name, like text
+  link byte-length, like number
+  link export-names, like list, like text
+  link limits, like wasm-limits
+  link handle, like dynamic
+
+# Live WebAssembly instance handle with fuel metering.
+form wasm-instance, mark shared
+  link module-name, like text
+  link limits, like wasm-limits
+  link fuel-remaining, like number
+  link handle, like dynamic
+
+# Return conservative default WebAssembly limits (16 MiB memory,
+# 1024 table elements, 1,000,000 fuel, 16 MiB binary cap).
+task default-wasm-limits
+  like wasm-limits
+
+  back
+    make wasm-limits
+      bind maximum-memory-pages, 256
+      bind maximum-table-elements, 1024
+      bind fuel-budget, 1000000
+      bind maximum-module-bytes, 16777216
+
+# Verify the 8-byte WebAssembly binary magic header (`\0asm` +
+# version 1).
+task has-wasm-magic
+  take source, like bytes
+  like boolean
+
+  fork test, is-below(bytes-length(source), 8)
+    hold back false
+
+  back
+    and
+      is-equal(byte-at-or(source, 0, -1), 0)
+      is-equal(byte-at-or(source, 1, -1), 97)
+      is-equal(byte-at-or(source, 2, -1), 115)
+      is-equal(byte-at-or(source, 3, -1), 109)
+      is-equal(byte-at-or(source, 4, -1), 1)
+      is-equal(byte-at-or(source, 5, -1), 0)
+      is-equal(byte-at-or(source, 6, -1), 0)
+      is-equal(byte-at-or(source, 7, -1), 0)
+
+# Build a minimal valid WebAssembly module exporting
+# `add(i32, i32) -> i32`.
+task build-minimal-add-wasm
+  like bytes
+
+  flex octets, make list
+
+  # Magic `\0asm` and version 1.
+  push(octets, 0)
+  push(octets, 97)
+  push(octets, 115)
+  push(octets, 109)
+  push(octets, 1)
+  push(octets, 0)
+  push(octets, 0)
+  push(octets, 0)
+
+  # Type section: (param i32 i32) (result i32).
+  push(octets, 1)
+  push(octets, 7)
+  push(octets, 1)
+  push(octets, 96)
+  push(octets, 2)
+  push(octets, 127)
+  push(octets, 127)
+  push(octets, 1)
+  push(octets, 127)
+
+  # Function section: 1 function using type 0.
+  push(octets, 3)
+  push(octets, 2)
+  push(octets, 1)
+  push(octets, 0)
+
+  # Export section: export "add" -> func 0.
+  push(octets, 7)
+  push(octets, 7)
+  push(octets, 1)
+  push(octets, 3)
+  push(octets, 97)
+  push(octets, 100)
+  push(octets, 100)
+  push(octets, 0)
+  push(octets, 0)
+
+  # Code section: local.get 0, local.get 1, i32.add, end.
+  push(octets, 10)
+  push(octets, 9)
+  push(octets, 1)
+  push(octets, 7)
+  push(octets, 0)
+  push(octets, 32)
+  push(octets, 0)
+  push(octets, 32)
+  push(octets, 1)
+  push(octets, 106)
+  push(octets, 11)
+
+  back from-byte-list(octets)
+
+# Build a minimal valid WebAssembly module exporting
+# `multiply(i32, i32) -> i32`.
+task build-minimal-multiply-wasm
+  like bytes
+
+  flex octets, make list
+
+  # Magic `\0asm` and version 1.
+  push(octets, 0)
+  push(octets, 97)
+  push(octets, 115)
+  push(octets, 109)
+  push(octets, 1)
+  push(octets, 0)
+  push(octets, 0)
+  push(octets, 0)
+
+  # Type section: (param i32 i32) (result i32).
+  push(octets, 1)
+  push(octets, 7)
+  push(octets, 1)
+  push(octets, 96)
+  push(octets, 2)
+  push(octets, 127)
+  push(octets, 127)
+  push(octets, 1)
+  push(octets, 127)
+
+  # Function section: 1 function using type 0.
+  push(octets, 3)
+  push(octets, 2)
+  push(octets, 1)
+  push(octets, 0)
+
+  # Export section: export "multiply" -> func 0.
+  push(octets, 7)
+  push(octets, 12)
+  push(octets, 1)
+  push(octets, 8)
+  push(octets, 109)
+  push(octets, 117)
+  push(octets, 108)
+  push(octets, 116)
+  push(octets, 105)
+  push(octets, 112)
+  push(octets, 108)
+  push(octets, 121)
+  push(octets, 0)
+  push(octets, 0)
+
+  # Code section: local.get 0, local.get 1, i32.mul, end.
+  push(octets, 10)
+  push(octets, 9)
+  push(octets, 1)
+  push(octets, 7)
+  push(octets, 0)
+  push(octets, 32)
+  push(octets, 0)
+  push(octets, 32)
+  push(octets, 1)
+  push(octets, 108)
+  push(octets, 11)
+
+  back from-byte-list(octets)
+
+# Internal native host bridge: compile WebAssembly binary bytes.
+bind host-wasm-compile
+  mark private
+  take source, like bytes
+  like dynamic
+
+  case node
+    role typescript
+      ((binary: Uint8Array): any => {
+        try {
+          const compiled = new WebAssembly.Module(binary)
+          return { ok: true, value: compiled, message: '' }
+        } catch (failure: unknown) {
+          return { ok: false, value: null, message: String(failure) }
+        }
+      })({source})
+  case browser
+    role typescript
+      ((binary: Uint8Array): any => {
+        try {
+          const compiled = new WebAssembly.Module(binary)
+          return { ok: true, value: compiled, message: '' }
+        } catch (failure: unknown) {
+          return { ok: false, value: null, message: String(failure) }
+        }
+      })({source})
+  case rust
+    role rust
+      {
+        let _ = &({source});
+        let message = String::from("rust-wasmtime-adapter-not-linked");
+        std::rc::Rc::new(message) as std::rc::Rc<dyn std::any::Any>
+      }
+  case swift
+    role swift
+      ({ () -> Any in
+        let _ = {source}
+        return "swift-wasmkit-adapter-not-linked" as Any
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _ignored = {source}
+        "kotlin-chicory-adapter-not-linked" as Any
+      }
+
+# Internal native host bridge: inspect compile/instantiate/call
+# status.
+bind host-wasm-outcome-okay
+  mark private
+  take outcome, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      Boolean(({outcome} as any)?.ok)
+  case browser
+    role typescript
+      Boolean(({outcome} as any)?.ok)
+  case rust
+    role rust
+      {
+        let _ = &({outcome});
+        false
+      }
+  case swift
+    role swift
+      ({ () -> Bool in
+        let _ = {outcome}
+        return false
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _ignored = {outcome}
+        false
+      }
+
+bind host-wasm-outcome-value
+  mark private
+  take outcome, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      (({outcome} as any)?.value ?? null)
+  case browser
+    role typescript
+      (({outcome} as any)?.value ?? null)
+  case rust
+    role rust
+      ({outcome}).clone()
+  case swift
+    role swift
+      {outcome}
+  case kotlin
+    role kotlin
+      {outcome}
+
+bind host-wasm-outcome-message
+  mark private
+  take outcome, like dynamic
+  like text
+
+  case node
+    role typescript
+      String(({outcome} as any)?.message ?? '')
+  case browser
+    role typescript
+      String(({outcome} as any)?.message ?? '')
+  case rust
+    role rust
+      {
+        match ({outcome}).downcast_ref::<String>() {
+          Some(text) => text.clone(),
+          None => String::from("wasmtime adapter unavailable"),
+        }
+      }
+  case swift
+    role swift
+      (({outcome} as? String) ?? "wasmkit adapter unavailable")
+  case kotlin
+    role kotlin
+      (({outcome} as? String) ?: "chicory adapter unavailable")
+
+bind host-wasm-outcome-kind
+  mark private
+  take outcome, like dynamic
+  like text
+
+  case node
+    role typescript
+      String(({outcome} as any)?.kind ?? '')
+  case browser
+    role typescript
+      String(({outcome} as any)?.kind ?? '')
+  case rust
+    role rust
+      {
+        let _ = &({outcome});
+        String::from("unsupported")
+      }
+  case swift
+    role swift
+      ({ () -> String in
+        let _ = {outcome}
+        return "unsupported"
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _ignored = {outcome}
+        "unsupported"
+      }
+
+bind host-wasm-outcome-number
+  mark private
+  take outcome, like dynamic
+  like number
+
+  case node
+    role typescript
+      Number(({outcome} as any)?.value ?? 0)
+  case browser
+    role typescript
+      Number(({outcome} as any)?.value ?? 0)
+  case rust
+    role rust
+      {
+        let _ = &({outcome});
+        0_i64
+      }
+  case swift
+    role swift
+      ({ () -> Int in
+        let _ = {outcome}
+        return 0
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _ignored = {outcome}
+        0L
+      }
+
+# Internal native host bridge: list export names on a compiled
+# module.
+bind host-wasm-export-names
+  mark private
+  take compiled, like dynamic
+  like list, like text
+
+  case node
+    role typescript
+      WebAssembly.Module.exports({compiled} as WebAssembly.Module)
+        .map((entry) => entry.name)
+  case browser
+    role typescript
+      WebAssembly.Module.exports({compiled} as WebAssembly.Module)
+        .map((entry) => entry.name)
+  case rust
+    role rust
+      {
+        let _ = &({compiled});
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()))
+      }
+  case swift
+    role swift
+      ({ () -> SeedList<String> in
+        let _ = {compiled}
+        return SeedList<String>([])
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _ignored = {compiled}
+        mutableListOf<String>()
+      }
+
+# Internal native host bridge: instantiate a compiled module
+# with empty imports.
+bind host-wasm-instantiate
+  mark private
+  take compiled, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ((moduleHandle: WebAssembly.Module): any => {
+        try {
+          const instance = new WebAssembly.Instance(moduleHandle, {})
+          return { ok: true, value: instance, message: '' }
+        } catch (failure: unknown) {
+          return { ok: false, value: null, message: String(failure) }
+        }
+      })({compiled} as WebAssembly.Module)
+  case browser
+    role typescript
+      ((moduleHandle: WebAssembly.Module): any => {
+        try {
+          const instance = new WebAssembly.Instance(moduleHandle, {})
+          return { ok: true, value: instance, message: '' }
+        } catch (failure: unknown) {
+          return { ok: false, value: null, message: String(failure) }
+        }
+      })({compiled} as WebAssembly.Module)
+  case rust
+    role rust
+      {
+        let _ = &({compiled});
+        let message = String::from("rust-wasmtime-adapter-not-linked");
+        std::rc::Rc::new(message) as std::rc::Rc<dyn std::any::Any>
+      }
+  case swift
+    role swift
+      ({ () -> Any in
+        let _ = {compiled}
+        return "swift-wasmkit-adapter-not-linked" as Any
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _ignored = {compiled}
+        "kotlin-chicory-adapter-not-linked" as Any
+      }
+
+# Internal native host bridge: invoke a numeric exported
+# function.
+bind host-wasm-call
+  mark private
+  take instance-handle, like dynamic
+  take export-name, like text
+  take arguments, like list, like number
+  like dynamic
+
+  case node
+    role typescript
+      ((handle: WebAssembly.Instance, name: string, values: number[]): any => {
+        const target = (handle.exports as Record<string, unknown>)[name]
+        if (typeof target !== 'function') {
+          const message = 'export not found: ' + name
+          return { ok: false, kind: 'missing', value: 0, message }
+        }
+        try {
+          const output = (target as (...args: number[]) => unknown)(...values)
+          return { ok: true, kind: 'ok', value: Number(output ?? 0), message: '' }
+        } catch (failure: unknown) {
+          return { ok: false, kind: 'trap', value: 0, message: String(failure) }
+        }
+      })({instance-handle} as WebAssembly.Instance, {export-name}, {arguments})
+  case browser
+    role typescript
+      ((handle: WebAssembly.Instance, name: string, values: number[]): any => {
+        const target = (handle.exports as Record<string, unknown>)[name]
+        if (typeof target !== 'function') {
+          const message = 'export not found: ' + name
+          return { ok: false, kind: 'missing', value: 0, message }
+        }
+        try {
+          const output = (target as (...args: number[]) => unknown)(...values)
+          return { ok: true, kind: 'ok', value: Number(output ?? 0), message: '' }
+        } catch (failure: unknown) {
+          return { ok: false, kind: 'trap', value: 0, message: String(failure) }
+        }
+      })({instance-handle} as WebAssembly.Instance, {export-name}, {arguments})
+  case rust
+    role rust
+      {
+        let _ = (&({instance-handle}), &({export-name}), &({arguments}));
+        let message = String::from("rust-wasmtime-adapter-not-linked");
+        std::rc::Rc::new(message) as std::rc::Rc<dyn std::any::Any>
+      }
+  case swift
+    role swift
+      ({ () -> Any in
+        let _ = ({instance-handle}, {export-name}, {arguments})
+        return "swift-wasmkit-adapter-not-linked" as Any
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val _ignored = Triple({instance-handle}, {export-name}, {arguments})
+        "kotlin-chicory-adapter-not-linked" as Any
+      }
+
+# Validate and compile raw WebAssembly bytes under `limits`.
+task compile-wasm-bytes
+  take name, like text
+  take source, like bytes
+  take limits, like wasm-limits
+  like result
+    like wasm-module
+    like wasm-error
+
+  firm size, bytes-length(source)
+
+  fork test, is-above(size, limits.maximum-module-bytes)
+    hold
+      back
+        make error
+          bind value
+            make wasm-error.limit-exceeded
+              bind limit-name, 'maximum-module-bytes'
+              bind actual, size
+              bind allowed, limits.maximum-module-bytes
+  fork test, not(has-wasm-magic(source))
+    hold
+      back
+        make error
+          bind value
+            make wasm-error.invalid-binary
+              bind message, 'missing WebAssembly binary magic header'
+
+  firm outcome, host-wasm-compile(source)
+
+  fork test, not(host-wasm-outcome-okay(outcome))
+    hold
+      back
+        make error
+          bind value
+            make wasm-error.invalid-binary
+              bind message, host-wasm-outcome-message(outcome)
+
+  firm compiled-handle, host-wasm-outcome-value(outcome)
+  firm exports, host-wasm-export-names(compiled-handle)
+
+  back
+    make okay
+      bind value
+        make wasm-module
+          bind name, name
+          bind byte-length, size
+          bind export-names, exports
+          bind limits, limits
+          bind handle, compiled-handle
+
+# Instantiate a compiled `wasm-module` with its configured fuel
+# budget.
+task instantiate-wasm
+  take module, like wasm-module
+  like result
+    like wasm-instance
+    like wasm-error
+
+  firm outcome, host-wasm-instantiate(module.handle)
+
+  fork test, not(host-wasm-outcome-okay(outcome))
+    hold
+      back
+        make error
+          bind value
+            make wasm-error.instantiation-failed
+              bind message, host-wasm-outcome-message(outcome)
+
+  back
+    make okay
+      bind value
+        make wasm-instance
+          bind module-name, module.name
+          bind limits, module.limits
+          bind fuel-remaining, module.limits.fuel-budget
+          bind handle, host-wasm-outcome-value(outcome)
+
+# Invoke an exported numeric function on a live `wasm-instance`,
+# debiting fuel fail-closed before executing.
+task call-wasm-export
+  take instance, like wasm-instance
+  take export-name, like text
+  take arguments, like list, like number
+  like result
+    like number
+    like wasm-error
+
+  fork test, is-maximum(instance.fuel-remaining, 0)
+    hold
+      back
+        make error
+          bind value
+            make wasm-error.limit-exceeded
+              bind limit-name, 'fuel-budget'
+              bind actual, add(instance.limits.fuel-budget, 1)
+              bind allowed, instance.limits.fuel-budget
+
+  save instance.fuel-remaining, subtract(instance.fuel-remaining, 1)
+  firm outcome
+    host-wasm-call
+      bind instance-handle, instance.handle
+      bind export-name, export-name
+      bind arguments, arguments
+
+  fork test, host-wasm-outcome-okay(outcome)
+    hold
+      back make okay, bind value, host-wasm-outcome-number(outcome)
+
+  firm failure-kind, host-wasm-outcome-kind(outcome)
+
+  fork test, is-equal(failure-kind, 'missing')
+    hold
+      back
+        make error
+          bind value, make wasm-error.export-not-found, bind export-name, export-name
+
+  back
+    make error
+      bind value
+        make wasm-error.invocation-failed
+          bind export-name, export-name
+          bind message, host-wasm-outcome-message(outcome)
