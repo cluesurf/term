@@ -584,6 +584,8 @@ form emit-state, mark shared
     like hash
       like text
       like boolean
+  link lazy-this, like boolean
+    need false
   link shadowed-bit-and-tasks
     like hash
       like text
@@ -653,6 +655,7 @@ task new-emit-state
       bind elision, empty-elision-facts()
       bind runtime-bitset, empty-runtime-bitset()
       bind stdlib-bit-and-tasks, make hash
+      bind lazy-this, false
       bind shadowed-bit-and-tasks, make hash
       bind assigned-set, make hash
 
@@ -3439,6 +3442,9 @@ task emit-expression
     case variable
       link name, name variable-name
 
+      fork test, and(st.lazy-this, is-equal(variable-name, 'self'))
+        hold back 'this'
+
       # stored into a field or a make, and written after: the
       # store holds its own copy (decision 115 2c)
       fork test, facts.is-store-copy(node)
@@ -4466,6 +4472,19 @@ task read-at-node-after
   back read-at-node(list, index, st, facts)
 
 # ---- records ----
+task ts-field-key, mark private
+  take field-name, like text
+  take nick, like text
+  like text
+
+  fork test, is-unequal(nick, '')
+    hold
+      fork test, is-identifier(nick)
+        hold back nick
+      back json-quote(nick)
+
+  back to-member(field-name)
+
 task emit-record
   take node, like expression
   take st, like emit-state
@@ -4510,6 +4529,19 @@ task emit-record
 
       flex is-variant, facts.variants.has(record-name)
       flex owner-form-name, record-name
+      flex form-pack-kind, ''
+      flex form-lazy-pins, like list, like field-value
+        make list
+
+      fork test, facts.inspect-forms.has(record-name)
+        hold
+          sift facts.inspect-forms.get(record-name)
+            case record-type
+              link pack-kind, name found-pack-kind
+              link lazy-pins, name found-lazy-pins
+              save form-pack-kind, found-pack-kind
+              save form-lazy-pins, found-lazy-pins
+            miss flex nothing, 0
 
       fork test, is-variant
         hold
@@ -4549,15 +4581,42 @@ task emit-record
           miss
             push(kept-declared, d)
 
+      # fixed heterogeneous tuple parameter pack lowers to `[v1, v2]`
+      fork test, is-equal(form-pack-kind, 'tuple')
+        hold
+          flex tuple-values, make list
+          flex value-by-name
+            like hash
+              like text
+              like expression
+            make hash
+
+          walk record-fields
+            take field
+            save value-by-name.{field.name}, field.value
+
+          walk kept-declared
+            take declared-field
+            fork test, value-by-name.has(declared-field.name)
+              hold
+                push(tuple-values, emit-expression(value-by-name.get(declared-field.name), 0, st, facts))
+              miss
+                push(tuple-values, 'undefined')
+
+          back '[{join-texts(tuple-values, ', ')}]'
+
       flex fields, make list
       flex kept-record-fields, make list
 
       walk record-fields
         take field
         flex declared-one, make none
+        flex declared-nick, ''
         fork test, declared-map.has(field.name)
           hold
-            save declared-one, make some, declared-map.get(field.name)
+            firm found-declared, declared-map.get(field.name)
+            save declared-one, make some, found-declared
+            save declared-nick, found-declared.nick
 
         flex erased-field, erased-declared.has(field.name)
 
@@ -4569,15 +4628,16 @@ task emit-record
 
         push(kept-record-fields, field)
 
+        flex member-name, ts-field-key(field.name, declared-nick)
+
         fork test, maybe-field(declared-one)
           hold
             save st.maybe-field-used, true
 
             note-runtime-symbol(st, '__termSome')
             push fields
-              '{to-member(field.name)}: __termSome({emit-expression(field.value, 0, st, facts)})'
+              '{member-name}: __termSome({emit-expression(field.value, 0, st, facts)})'
           miss
-            flex member-name, to-member(field.name)
             flex field-text, emit-expression(field.value, 0, st, facts)
 
             fork test
@@ -4658,8 +4718,23 @@ task emit-record
 
           back variant-made
 
+      flex ordered-entries, in-declared-order(kept-declared, kept-record-fields, fields)
+
+      fork test, is-above(form-lazy-pins.length, 0)
+        hold
+          flex previous-lazy-this, st.lazy-this
+          save st.lazy-this, true
+
+          walk form-lazy-pins
+            take lazy-pin
+            firm pin-body, emit-expression(lazy-pin.value, 0, st, facts)
+            push ordered-entries
+              'get {to-member(lazy-pin.name)}() \{ return {pin-body} \}'
+
+          save st.lazy-this, previous-lazy-this
+
       flex made
-        join-items in-declared-order(kept-declared, kept-record-fields, fields)
+        join-items ordered-entries
           '\{'
           '\}'
           ' '
@@ -7846,6 +7921,7 @@ task emit-form-document
       link fields, name form-fields
       link variants, name form-variants
       link alias, name form-alias
+      link pack-kind, name form-pack-kind
       flex is-hold, read hold
       flex is-prop, truncation
 
@@ -7944,6 +8020,16 @@ task emit-form-document
             pair-documents text-document('type {to-pascal(form-name)}{generics} =')
               indent-document(pair-documents(hard-line-document(), separate-documents(member-documents, hard-line-document())))
 
+      fork test, is-equal(form-pack-kind, 'tuple')
+        hold
+          flex tuple-types, make list
+          walk form-fields
+            take field
+            fork test, not(ts-is-erased-type(field.type, facts.inspect-forms, erased-vars))
+              hold
+                push(tuple-types, field-type-text(ts-field-of(field.name, field.type, field.optional), facts))
+          back text-document('type {to-pascal(form-name)}{generics} = [{join-texts(tuple-types, ', ')}]')
+
       flex field-documents, like list, like document
         make list
 
@@ -7960,7 +8046,7 @@ task emit-form-document
             save question, '?'
 
         push field-documents
-          text-document('{to-member(field.name)}{question}: {field-type-text(ts-field-of(field.name, field.type, field.optional), facts)}')
+          text-document('{ts-field-key(field.name, field.nick)}{question}: {field-type-text(ts-field-of(field.name, field.type, field.optional), facts)}')
 
       flex parts, like list, like document
         make list
@@ -8001,6 +8087,7 @@ task emit-form
       link fields, name form-fields
       link variants, name form-variants
       link alias, name form-alias
+      link pack-kind, name form-pack-kind
 
       # zero-cost proof erasure: `mark hold` and `mark prop`
       # forms emit no runtime declaration
@@ -8101,6 +8188,16 @@ task emit-form
 
           back 'type {to-pascal(form-name)}{generics} =\n{join-texts(members, '\n')}'
 
+      fork test, is-equal(form-pack-kind, 'tuple')
+        hold
+          flex tuple-types, make list
+          walk form-fields
+            take field
+            fork test, not(ts-is-erased-type(field.type, facts.inspect-forms, erased-vars))
+              hold
+                push(tuple-types, field-type-text(ts-field-of(field.name, field.type, field.optional), facts))
+          back 'type {to-pascal(form-name)}{generics} = [{join-texts(tuple-types, ', ')}]'
+
       flex fields, make list
 
       walk form-fields
@@ -8116,7 +8213,7 @@ task emit-form
             save question, '?'
 
         push fields
-          '{pad(add(depth, 1))}{to-member(field.name)}{question}: {field-type-text(ts-field-of(field.name, field.type, field.optional), facts)}'
+          '{pad(add(depth, 1))}{ts-field-key(field.name, field.nick)}{question}: {field-type-text(ts-field-of(field.name, field.type, field.optional), facts)}'
 
       back 'interface {to-pascal(form-name)}{generics} \{\n{join-texts(fields, '\n')}\n{pad(depth)}\}'
 
@@ -8161,6 +8258,8 @@ task ts-platform-native-body, mark private
   take fn-host-module, like text
   take fn-host-alias, like text
   take fn-host-owner, like text
+  take fn-hook-kind, like text
+  take fn-dispatch, like text
   take fn-params, like list, like function-param
   take erased-param-indices
     like hash
@@ -8172,16 +8271,16 @@ task ts-platform-native-body, mark private
   like text
 
   flex active-params, make list
-  flex idx, 0
+  flex index, 0
 
   walk fn-params
     take param
 
-    fork test, not(erased-param-indices.has(idx))
+    fork test, not(erased-param-indices.has(index))
       hold
         push(active-params, param)
 
-    save idx, add(idx, 1)
+    save index, add(index, 1)
 
   flex has-self, false
 
@@ -8191,70 +8290,146 @@ task ts-platform-native-body, mark private
         hold
           save has-self, true
 
-  flex arg-texts, make list
+  flex argument-texts, make list
   flex start-at, 0
 
   fork test, has-self
     hold
       save start-at, 1
 
-  flex pos, start-at
+  flex position, start-at
 
   walk test
-    hook test, is-below(pos, active-params.length)
+    hook test, is-below(position, active-params.length)
     hook hold
-      firm one, get(active-params, pos)
-      firm arg-name, to-camel(one.name)
+      firm one, get(active-params, position)
+      firm argument-name, to-camel(one.name)
 
       fork test, one.rest
         hold
-          push(arg-texts, '...{arg-name}')
+          push(argument-texts, '...{argument-name}')
         miss
-          push(arg-texts, arg-name)
+          push(argument-texts, argument-name)
 
-      save pos, add(pos, 1)
+      save position, add(position, 1)
 
-  firm args-joined, join-texts(arg-texts, ', ')
-  flex target-expr, ''
+  firm arguments-joined, join-texts(argument-texts, ', ')
+  flex target-expression, ''
 
-  fork test, has-self
+  fork test, is-equal(fn-hook-kind, 'make')
     hold
-      save target-expr, '{to-camel('self')}.{fn-host-name}({args-joined})'
-    miss
-      fork test, is-unequal(fn-host-owner, '')
-        hold
-          fork test
-            and
-              is-unequal(fn-host-alias, '')
-              is-equal(fn-host-module, 'global:{fn-host-owner}')
-            hold
-              save target-expr, '{to-camel(fn-host-alias)}.{fn-host-name}({args-joined})'
-            miss
-              fork test, is-unequal(fn-host-alias, '')
-                hold
-                  save target-expr
-                    '{to-camel(fn-host-alias)}.{fn-host-owner}.{fn-host-name}({args-joined})'
-                miss
-                  save target-expr
-                    '(globalThis as any).{fn-host-owner}.{fn-host-name}({args-joined})'
-        miss
-          fork test, is-unequal(fn-host-alias, '')
-            hold
-              save target-expr, '{to-camel(fn-host-alias)}.{fn-host-name}({args-joined})'
-            miss
-              save target-expr, '(globalThis as any).{fn-host-name}({args-joined})'
+      flex mode, fn-dispatch
+      fork test, is-equal(mode, '')
+        hold save mode, 'new'
 
-  flex call-expr, target-expr
+      fork test, is-equal(mode, 'form')
+        hold
+          flex literal-entries, make list
+          walk active-params
+            take one
+            firm member-key, ts-field-key(one.name, one.host-name)
+            firm member-value, to-camel(one.name)
+            fork test, and(is-identifier(member-key), is-equal(member-key, member-value))
+              hold push(literal-entries, member-key)
+              miss push(literal-entries, '{member-key}: {member-value}')
+          save target-expression, '\{ {join-texts(literal-entries, ', ')} \}'
+        miss
+          fork test, is-equal(mode, 'free')
+            hold
+              fork test, is-unequal(fn-host-alias, '')
+                hold save target-expression, '{to-camel(fn-host-alias)}.{fn-host-name}({arguments-joined})'
+                miss save target-expression, '{fn-host-name}({arguments-joined})'
+            miss
+              fork test, is-equal(mode, 'call')
+                hold
+                  fork test, is-unequal(fn-host-owner, '')
+                    hold
+                      fork test
+                        and
+                          is-unequal(fn-host-alias, '')
+                          not(is-equal(fn-host-module, 'global:{fn-host-owner}'))
+                        hold save target-expression, '{to-camel(fn-host-alias)}.{fn-host-owner}.{fn-host-name}({arguments-joined})'
+                        miss save target-expression, '{fn-host-owner}.{fn-host-name}({arguments-joined})'
+                    miss
+                      save target-expression, '{fn-host-name}({arguments-joined})'
+                miss
+                  flex constructor-target, fn-host-owner
+                  fork test, is-equal(constructor-target, '')
+                    hold save constructor-target, fn-host-name
+                  fork test
+                    and
+                      is-unequal(fn-host-alias, '')
+                      not(is-equal(fn-host-module, 'global:{constructor-target}'))
+                    hold save target-expression, 'new {to-camel(fn-host-alias)}.{constructor-target}({arguments-joined})'
+                    miss save target-expression, 'new {constructor-target}({arguments-joined})'
+    miss
+      fork test, is-equal(fn-hook-kind, 'free')
+        hold
+          save target-expression, '{to-camel('self')}[Symbol.dispose]()'
+        miss
+          fork test, is-equal(fn-hook-kind, 'get')
+            hold
+              flex index-text, ''
+              fork test, is-above(argument-texts.length, 0)
+                hold save index-text, get(argument-texts, 0)
+              save target-expression, '{to-camel('self')}[{index-text}]'
+            miss
+              fork test, is-equal(fn-hook-kind, 'save')
+                hold
+                  flex index-text, ''
+                  flex value-text, 'undefined'
+                  fork test, is-above(argument-texts.length, 0)
+                    hold save index-text, get(argument-texts, 0)
+                  fork test, is-above(argument-texts.length, 1)
+                    hold save value-text, get(argument-texts, 1)
+                  save target-expression, '{to-camel('self')}[{index-text}] = {value-text}'
+                miss
+                  fork test, is-equal(fn-hook-kind, 'call')
+                    hold
+                      save target-expression, '{to-camel('self')}({arguments-joined})'
+                    miss
+                      fork test, is-equal(fn-hook-kind, 'walk')
+                        hold
+                          save target-expression, '{to-camel('self')}[Symbol.iterator]()'
+                        miss
+                          fork test, has-self
+                            hold
+                              save target-expression, '{to-camel('self')}.{fn-host-name}({arguments-joined})'
+                            miss
+                              fork test, is-unequal(fn-host-owner, '')
+                                hold
+                                  fork test
+                                    and
+                                      is-unequal(fn-host-alias, '')
+                                      is-equal(fn-host-module, 'global:{fn-host-owner}')
+                                    hold
+                                      save target-expression, '{to-camel(fn-host-alias)}.{fn-host-name}({arguments-joined})'
+                                    miss
+                                      fork test, is-unequal(fn-host-alias, '')
+                                        hold
+                                          save target-expression
+                                            '{to-camel(fn-host-alias)}.{fn-host-owner}.{fn-host-name}({arguments-joined})'
+                                        miss
+                                          save target-expression
+                                            '{fn-host-owner}.{fn-host-name}({arguments-joined})'
+                                miss
+                                  fork test, is-unequal(fn-host-alias, '')
+                                    hold
+                                      save target-expression, '{to-camel(fn-host-alias)}.{fn-host-name}({arguments-joined})'
+                                    miss
+                                      save target-expression, '{fn-host-name}({arguments-joined})'
+
+  flex call-expression, target-expression
 
   fork test, fn-async
     hold
-      save call-expr, 'await {call-expr}'
+      save call-expression, 'await {call-expression}'
 
   fork test, or(is-equal(return-type, 'void'), is-equal(return-type, 'Promise<void>'))
     hold
-      back '\{\n{pad(add(depth, 1))}{call-expr}\n{pad(depth)}\}'
+      back '\{\n{pad(add(depth, 1))}{call-expression}\n{pad(depth)}\}'
 
-  back '\{\n{pad(add(depth, 1))}return {call-expr}\n{pad(depth)}\}'
+  back '\{\n{pad(add(depth, 1))}return {call-expression}\n{pad(depth)}\}'
 
 task emit-function
   take node, like statement
@@ -8274,13 +8449,13 @@ task emit-function
       link host-module, name fn-host-module
       link host-alias, name fn-host-alias
       link host-owner, name fn-host-owner
+      link hook-kind, name fn-hook-kind
+      link dispatch, name fn-dispatch
 
       flex is-platform-native
         and
           is-equal(fn-body.length, 0)
-          and
-            is-unequal(fn-host-name, '')
-            or(is-unequal(fn-host-module, ''), is-unequal(fn-host-owner, ''))
+          is-unequal(fn-host-name, '')
 
       # Track resolved stdlib `@term/base/bit.bitwise-and`
       # wrappers vs user shadows before emitting the body or
@@ -8566,6 +8741,8 @@ task emit-function
               fn-host-module
               fn-host-alias
               fn-host-owner
+              fn-hook-kind
+              fn-dispatch
               fn-params
               erased-param-indices
               async
