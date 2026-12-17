@@ -23,6 +23,10 @@ load @term/base/maybe
 load @term/base/text
   find rune-code-at
   find rune-count
+  find index-of
+  find substring
+  find starts-with
+  find ends-with
 
 load ../node
   find type
@@ -164,6 +168,8 @@ task kind-of, mark private
           back 'boolean'
         case string
           back 'string'
+        case bytes
+          back 'bytes'
         case array
           back 'array'
         case named
@@ -1231,6 +1237,420 @@ task borrowed-texts
       miss firm nothing, 0
 
   back found
+
+# ---- the bytes parameters a task only reads ----
+form bytes-state, mark shared
+  link fine, like boolean
+
+form bytes-scope
+  link current
+    like hash
+      like text
+      like list, like number
+  link by-name
+    like hash
+      like text
+      like statement
+  link borrow-binds
+    like hash
+      like text
+      like list, like number
+  link octets-aliases
+    like hash
+      like text
+      like boolean
+  link shadowed
+    like hash
+      like text
+      like boolean
+
+task is-octets-bytes-read-arg, mark private
+  take method-name, like text
+  take arg-index, like number
+  like boolean
+
+  fork test, is-equal(arg-index, 0)
+    hold
+      back
+        or
+          is-equal(method-name, 'length')
+          is-equal(method-name, 'to-text')
+          is-equal(method-name, 'to_text')
+          is-equal(method-name, 'is-valid-text')
+          is-equal(method-name, 'is_valid_text')
+          is-equal(method-name, 'try-decode-utf8')
+          is-equal(method-name, 'try_decode_utf8')
+          is-equal(method-name, 'to-hex')
+          is-equal(method-name, 'to_hex')
+          is-equal(method-name, 'to-base64')
+          is-equal(method-name, 'to_base64')
+          is-equal(method-name, 'slice')
+          is-equal(method-name, 'concat')
+
+  fork test, is-equal(arg-index, 1)
+    hold
+      back
+        or
+          is-equal(method-name, 'concat')
+          is-equal(method-name, 'builder-append')
+          is-equal(method-name, 'builder_append')
+
+  back false
+
+task rust-bind-borrows-param, mark private
+  take template, like text
+  take param-name, like text
+  like boolean
+
+  firm legacy, '${param-name}'
+
+  fork test, is-minimum(index-of(template, legacy), 0)
+    hold back false
+
+  firm placeholder, '\{{param-name}\}'
+  firm placeholder-len, rune-count(placeholder)
+  flex rest, template
+
+  walk test
+    hook test, true
+    hook hold
+      firm at, index-of(rest, placeholder)
+
+      fork test, is-below(at, 0)
+        hold back true
+
+      firm prefix, substring(rest, 0, at)
+      firm after-at, add(at, placeholder-len)
+      firm suffix, substring(rest, after-at, rune-count(rest))
+      firm borrowed-ref
+        and
+          ends-with(prefix, '&(')
+          starts-with(suffix, ')')
+      firm borrowed-method
+        or
+          starts-with(suffix, '.len()')
+          starts-with(suffix, '.is_empty()')
+          starts-with(suffix, '.iter()')
+          starts-with(suffix, '.as_slice()')
+
+      fork test, not(or(borrowed-ref, borrowed-method))
+        hold back false
+
+      save rest, suffix
+
+  back true
+
+task bytes-read-visit, mark private
+  take handle, like node-handle
+  take local, like text
+  take st, like bytes-state
+  take scope, like bytes-scope
+
+  fork test, not(st.fine)
+    hold back
+
+  sift handle
+    case expression-handle
+      link node
+
+      sift node
+        case closure
+          link body, name closure-body
+          firm mentioned, names-in(block-handles(closure-body))
+
+          fork test, has-text(mentioned, local)
+            hold
+              save st.fine, false
+              back
+
+          walk block-handles(closure-body)
+            take child
+            bytes-read-visit(child, local, st, scope)
+
+          back
+
+        case variable
+          link name, name var-name
+
+          fork test, is-equal(var-name, local)
+            hold
+              save st.fine, false
+
+          back
+
+        case call
+          link callee, name call-callee
+          link args, name call-args
+          firm callee-name, variable-name-of(call-callee)
+
+          fork test
+            and
+              is-unequal(callee-name, '')
+              not(scope.shadowed.has(callee-name))
+              or(scope.current.has(callee-name), scope.borrow-binds.has(callee-name))
+            hold
+              fork test, is-equal(callee-name, local)
+                hold
+                  save st.fine, false
+                  back
+
+              flex at, 0
+
+              walk call-args
+                take arg
+
+                fork test, is-equal(variable-name-of(arg), local)
+                  hold
+                    flex allowed, false
+
+                    fork test, scope.borrow-binds.has(callee-name)
+                      hold
+                        save allowed, has-number(scope.borrow-binds.get(callee-name), at)
+
+                    fork test
+                      and
+                        not(allowed)
+                        scope.current.has(callee-name)
+                        has-number(scope.current.get(callee-name), at)
+                        scope.by-name.has(callee-name)
+                      hold
+                        firm expected, param-type-at(scope.by-name.get(callee-name), at)
+                        save allowed, is-equal(kind-of(expected), 'bytes')
+
+                    fork test, not(allowed)
+                      hold
+                        save st.fine, false
+                        back
+                  miss
+                    bytes-read-visit(expression-handle-of(arg), local, st, scope)
+
+                save at, add(at, 1)
+
+              back
+
+          sift call-callee
+            case member
+              link target, name member-target
+              link name, name member-name
+              link index, name member-index
+
+              fork test, not(has-index(member-index))
+                hold
+                  firm alias-name, variable-name-of(member-target)
+
+                  fork test
+                    and
+                      is-unequal(alias-name, '')
+                      scope.octets-aliases.has(alias-name)
+                      not(scope.shadowed.has(alias-name))
+                    hold
+                      flex at, 0
+
+                      walk call-args
+                        take arg
+
+                        fork test, is-equal(variable-name-of(arg), local)
+                          hold
+                            fork test, not(is-octets-bytes-read-arg(member-name, at))
+                              hold
+                                save st.fine, false
+                                back
+                          miss
+                            bytes-read-visit(expression-handle-of(arg), local, st, scope)
+
+                        save at, add(at, 1)
+
+                      back
+
+            miss firm nothing, 0
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    bytes-read-visit(child, local, st, scope)
+
+# The bytes parameters a gated task only READS, taken as `&[u8]`
+# on Rust. A fixpoint: a parameter stays borrowed while every
+# call it reaches only borrows it (another borrowing task, a
+# provably read-only `role rust` bind, or a read-only `octets`
+# runtime call), never returned, stored, rebound, or captured.
+task borrowed-bytes
+  take program, like list, like statement
+  take gated, like list, like statement
+  like hash
+    like text
+    like list, like number
+
+  firm called, text-flags()
+
+  walk block-handles(program)
+    take handle
+    calls-into(handle, called)
+
+  firm octets-aliases, text-flags()
+  firm borrow-binds, index-lists()
+
+  walk program
+    take one
+
+    sift one
+      case native
+        link alias, name native-alias
+        link module, name native-module
+
+        fork test
+          or
+            is-equal(native-module, 'global:octets')
+            is-equal(native-module, 'octets')
+            is-equal(native-module, 'global:bytes')
+            is-equal(native-module, 'bytes')
+          hold
+            save octets-aliases.{native-alias}, true
+
+      case
+        bind
+        link name, name bind-name
+        link params, name bind-params
+        link targets, name bind-targets
+        flex rust-template, ''
+
+        walk bind-targets
+          take target
+
+          fork test, is-equal(target.env, 'rust')
+            hold
+              save rust-template, target.expression
+
+        fork test, is-unequal(rust-template, '')
+          hold
+            flex borrowed-at, make list
+            flex param-index, 0
+
+            walk bind-params
+              take param
+
+              fork test
+                and
+                  is-equal(kind-of(param.type), 'bytes')
+                  rust-bind-borrows-param(rust-template, param.name)
+                hold
+                  push(borrowed-at, param-index)
+
+              save param-index, add(param-index, 1)
+
+            fork test, is-above(borrowed-at.length, 0)
+              hold
+                save borrow-binds.{bind-name}, borrowed-at
+
+      miss firm nothing, 0
+
+  firm candidates, index-lists()
+  firm by-name, text-statements()
+  firm rebinds-by-name, text-lists()
+
+  walk gated
+    take one
+
+    sift one
+      case function
+        link name, name fn-name
+        link params, name fn-params
+        link body, name fn-body
+
+        fork test, called.has(fn-name)
+          hold
+            firm bound, rebinds(block-handles(fn-body), text-lists(), true)
+            flex at, make list
+            flex i, 0
+
+            walk fn-params
+              take param
+
+              fork test
+                and
+                  is-equal(kind-of(param.type), 'bytes')
+                  not(has-text(bound, param.name))
+                hold
+                  push(at, i)
+
+              save i, add(i, 1)
+
+            fork test, is-above(at.length, 0)
+              hold
+                save candidates.{fn-name}, at
+                save rebinds-by-name.{fn-name}, bound
+
+            save by-name.{fn-name}, one
+
+      miss firm nothing, 0
+
+  flex current, candidates
+  flex changed, true
+
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      firm next-round, index-lists()
+
+      walk current.keys()
+        take name
+        firm fn, by-name.get(name)
+        flex kept, make list
+        firm shadowed, text-flags()
+
+        fork test, rebinds-by-name.has(name)
+          hold
+            walk rebinds-by-name.get(name)
+              take bound-name
+              save shadowed.{bound-name}, true
+
+        sift fn
+          case function
+            link params, name fn-params
+            link body, name fn-body
+
+            walk fn-params
+              take param
+              save shadowed.{param.name}, true
+
+            firm scope
+              make bytes-scope
+                bind current, current
+                bind by-name, by-name
+                bind borrow-binds, borrow-binds
+                bind octets-aliases, octets-aliases
+                bind shadowed, shadowed
+
+            walk current.get(name)
+              take at
+              firm param, get(fn-params, at)
+              firm st, make bytes-state, bind fine, true
+
+              walk block-handles(fn-body)
+                take handle
+                bytes-read-visit(handle, param.name, st, scope)
+
+              fork test, st.fine
+                hold
+                  push(kept, at)
+
+          miss firm nothing, 0
+
+        fork test, is-unequal(kept.length, current.get(name).length)
+          hold
+            save changed, true
+
+        fork test, is-above(kept.length, 0)
+          hold
+            save next-round.{name}, kept
+
+      save current, next-round
+
+  back current
 
 # ---- the record parameters a task only reads ----
 form records-state, mark shared

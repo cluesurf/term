@@ -1,0 +1,466 @@
+# Native Rust Bytes Borrowing and Program-Warnings Speed Suite
+#
+# Verifies:
+# 1. Emitted Rust for a `mask-bytes`-style `bytes` loop borrows
+#    read-only `bytes` parameters as `&[u8]` and passes `&raw` to
+#    `octets::*` runtime calls with zero `raw.clone()` inside the loop.
+# 2. Live `rustc` compilation and execution of a 500 KB+ `bytes` scan
+#    completes in under 50 ms with exact output.
+# 3. Owned `Vec<u8>`, borrowed `&[u8]`, plain struct-field `bytes`,
+#    shared struct-field `bytes`, and nested `bytes` expressions
+#    (`length(slice(raw, 1, 5))`, `byte-at-or(raw, i, -1)`, `concat`,
+#    `to-hex`, `to-base64`) all compile cleanly with `rustc` and
+#    produce exact runtime results.
+# 4. `program-warnings` emits lost-collection-write warnings normally
+#    when `TERM_EMIT_BUILD` is unset and skips warning passes cleanly
+#    when `TERM_EMIT_BUILD=1`.
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find emit-text
+
+load ../support/running
+  find run-text
+
+load @term/base/environment
+  find directory
+  find has-variable
+  find variable
+  find set-variable
+  find remove-variable
+
+load @term/base/list
+  find list
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains, name text-contains
+  find index-of
+  find substring
+  find rune-code-at
+  find rune-count
+  find split
+
+load @term/base/text/util
+  find join, name text-join
+
+firm mask-bytes-loop-program
+  role code
+    load @term/base/bytes
+      find bytes
+      find from-text, name bytes-from-text
+      find to-text, name bytes-to-text
+      find length, name bytes-length
+      find byte-at-or
+      find slice, name bytes-slice
+
+    load @term/base/byte-builder
+      find make-byte-builder
+
+    load @term/base/time
+      find now-instant
+
+    task is-prefix-boundary, mark private
+      take raw, like bytes
+      take index, like number
+      like boolean
+
+      fork test, is-equal(index, 0)
+        hold back true
+
+      firm previous, byte-at-or(raw, subtract(index, 1), -1)
+
+      back is-equal(previous, 32)
+
+    task mask-quotes
+      take raw, like bytes
+      like bytes
+
+      firm size, bytes-length(raw)
+      firm builder, make-byte-builder()
+      flex reserved, false
+      flex chunk-start, 0
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, size)
+        hook hold
+          firm octet, byte-at-or(raw, index, -1)
+
+          fork test
+            and
+              is-equal(octet, 34)
+              is-prefix-boundary(raw, index)
+            hold
+              fork test, not(reserved)
+                hold
+                  builder.reserve(size)
+                  save reserved, true
+
+              fork test, is-above(index, chunk-start)
+                hold
+                  builder.append(bytes-slice(raw, chunk-start, index))
+
+              builder.append-byte(32)
+              save index, add(index, 1)
+
+              walk test
+                hook test, is-below(index, size)
+                hook hold
+                  firm current, byte-at-or(raw, index, -1)
+                  builder.append-byte(32)
+                  save index, add(index, 1)
+
+                  fork test, is-equal(current, 34)
+                    hold halt
+
+              save chunk-start, index
+              turn next
+
+          save index, add(index, 1)
+
+      fork test, not(reserved)
+        hold back raw
+
+      fork test, is-above(size, chunk-start)
+        hold
+          builder.append(bytes-slice(raw, chunk-start, size))
+
+      back builder.finish()
+
+    task run
+      like text
+
+      firm unit, 'let value = "hidden_secret_text"; fn keep() \{\}\n'
+      firm unit-bytes, bytes-from-text(unit)
+      firm repeats, 11500
+      firm builder, make-byte-builder()
+      builder.reserve(multiply(bytes-length(unit-bytes), repeats))
+      flex step, 0
+
+      walk test
+        hook test, is-below(step, repeats)
+        hook hold
+          builder.append(unit-bytes)
+          save step, add(step, 1)
+
+      firm payload, builder.finish()
+      firm started, now-instant()
+      firm masked, mask-quotes(payload)
+      firm elapsed, now-instant().difference(started).to-milliseconds()
+      firm total-bytes, bytes-length(masked)
+      firm first-quote-replaced, byte-at-or(masked, 12, -1)
+      firm kept-f, byte-at-or(masked, 34, -1)
+
+      back '{total-bytes}|{first-quote-replaced}|{kept-f}|{elapsed}'
+
+firm bytes-edge-cases-program
+  role code
+    load @term/base/bytes
+      find bytes
+      find from-text, name bytes-from-text
+      find to-text, name bytes-to-text
+      find to-hex
+      find to-base64
+      find length, name bytes-length
+      find byte-at-or
+      find slice, name bytes-slice
+      find concat, name bytes-concat
+
+    form plain-packet
+      link label, like text
+      link payload, like bytes
+
+    form shared-packet, mark shared
+      link payload, like bytes
+
+    task checksum-bytes
+      take data, like bytes
+      like number
+
+      firm size, bytes-length(data)
+      flex sum, 0
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, size)
+        hook hold
+          save sum, add(sum, byte-at-or(data, index, 0))
+          save index, add(index, 1)
+
+      back sum
+
+    task checksum-with-slice
+      take data, like bytes
+      like number
+
+      firm inner, bytes-slice(data, 1, 5)
+      firm head-sum, checksum-bytes(data)
+      firm inner-len, bytes-length(inner)
+
+      back add(head-sum, inner-len)
+
+    task run
+      like text
+
+      firm raw, bytes-from-text('abcdef0123')
+      firm plain
+        make plain-packet
+          bind label, 'p'
+          bind payload, raw
+
+      firm shared
+        make shared-packet
+          bind payload, bytes-from-text('xyz789')
+
+      firm nested-length, bytes-length(bytes-slice(raw, 1, 5))
+      firm nested-byte, byte-at-or(bytes-slice(raw, 2, 7), 1, -1)
+      firm plain-sum, checksum-with-slice(plain.payload)
+      firm shared-sum, checksum-bytes(shared.payload)
+      firm joined, bytes-to-text(bytes-concat(bytes-slice(raw, 0, 3), bytes-slice(shared.payload, 0, 3)))
+      firm hex-part, to-hex(bytes-slice(raw, 0, 2))
+      firm base64-part, to-base64(bytes-slice(raw, 0, 3))
+
+      back '{nested-length}|{nested-byte}|{plain-sum}|{shared-sum}|{joined}|{hex-part}|{base64-part}'
+
+firm lost-write-warning-program
+  role code
+    load @term/base/list
+      find list
+
+    task mutate-dropped
+      take items, like list, like number
+
+      items.push(1)
+
+    task run
+      like number
+
+      flex values, make list
+      mutate-dropped(values)
+
+      back values.length
+
+task parse-whole, mark private
+  take source, like text
+  like number
+
+  firm total, rune-count(source)
+  flex result, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(source, index)
+
+      fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+        hold
+          save result, add(multiply(result, 10), subtract(code, 48))
+
+      save index, add(index, 1)
+
+  back result
+
+task slice-function-body, mark private
+  take source, like text
+  take marker, like text
+  like text
+
+  firm start, index-of(source, marker)
+
+  fork test, is-below(start, 0)
+    hold back ''
+
+  firm tail, substring(source, start, rune-count(source))
+  firm next-fn, index-of(substring(tail, 4, rune-count(tail)), '\nfn ')
+
+  fork test, is-below(next-fn, 0)
+    hold back tail
+
+  back substring(tail, 0, add(next-fn, 4))
+
+firm real-main-entry-mask-program
+  role code
+    load @term/compiler/compile/main-entry
+      find mask-strings-and-comments
+
+    load @term/base/time
+      find now-instant
+
+    load @term/base/text
+      find rune-count
+      find contains, name text-contains
+
+    load @term/base/text-builder
+      find make-text-builder
+
+    task run
+      like text
+
+      firm unit, 'let secret = "fn run() \{\}"; /* nested /* fn run() \{\} */ still */ fn keep() \{\}\n'
+      firm builder, make-text-builder()
+      flex step, 0
+
+      walk test
+        hook test, is-below(step, 6500)
+        hook hold
+          builder.append(unit)
+          save step, add(step, 1)
+
+      firm source, builder.finish()
+      firm started, now-instant()
+      firm masked, mask-strings-and-comments(source, false)
+      firm elapsed, now-instant().difference(started).to-milliseconds()
+      firm has-secret, text-contains(masked, 'fn run()')
+      firm has-keep, text-contains(masked, 'fn keep()')
+
+      back '{rune-count(masked)}|{has-secret}|{has-keep}|{elapsed}'
+
+task rust-choice, mark private
+  like compile-choice
+
+  back
+    make compile-choice
+      bind env, 'rust'
+      bind project, directory()
+      bind project-env, 'rust'
+
+test 'Emitted Rust borrows bytes parameters and octets calls with zero raw.clone inside the loop'
+  firm compiled, compile-text(mask-bytes-loop-program, rust-choice())
+
+  want, is-equal(text-join(compiled.messages, ' | '), '')
+  want, compiled.ok
+
+  firm emitted, emit-text(compiled, 'rust')
+  firm mask-fn, slice-function-body(emitted, 'fn mask_quotes(')
+  firm loop-start, index-of(mask-fn, 'while ')
+
+  want, is-above(rune-count(mask-fn), 0)
+  want, is-minimum(loop-start, 0)
+
+  firm loop-body, substring(mask-fn, loop-start, rune-count(mask-fn))
+
+  want, text-contains(emitted, 'fn is_prefix_boundary(raw: &[u8],')
+  want, not(text-contains(mask-fn, 'octets::length(raw.clone())'))
+  want, not(text-contains(loop-body, 'raw.clone()'))
+  want, not(text-contains(emitted, 'byte_at_or(raw.clone()'))
+  want, not(text-contains(emitted, 'is_prefix_boundary(raw.clone()'))
+  want, not(text-contains(emitted, 'octets::slice(raw.clone()'))
+
+test 'Live rustc binary scans 500 KB+ bytes buffer in under 50 ms with exact output'
+  firm folder, temp-folder('rust-bytes-borrow-speed-')
+  firm outcome, run-text(mask-bytes-loop-program, 'rust', folder, 'bytes-borrow-500kb')
+
+  fork test, is-equal(outcome.state, 'skipped')
+    hold
+      skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+
+  firm parts, split(outcome.output, '|')
+
+  want, is-equal(parts.length, 4)
+  want, is-equal(parts.get(0), '540500')
+  want, is-equal(parts.get(1), '32')
+  want, is-equal(parts.get(2), '102')
+
+  firm elapsed-ms, parse-whole(parts.get(3))
+
+  want, is-below(elapsed-ms, 50)
+
+test 'Real main-entry mask-bytes compiles to Rust with zero raw.clone in loop and runs 500 KB+ in under 50 ms'
+  firm compiled, compile-text(real-main-entry-mask-program, rust-choice())
+
+  want, is-equal(text-join(compiled.messages, ' | '), '')
+  want, compiled.ok
+
+  firm emitted, emit-text(compiled, 'rust')
+  firm mask-fn, slice-function-body(emitted, 'fn mask_bytes(')
+  firm loop-start, index-of(mask-fn, 'while ')
+
+  want, is-above(rune-count(mask-fn), 0)
+  want, is-minimum(loop-start, 0)
+
+  firm loop-body, substring(mask-fn, loop-start, rune-count(mask-fn))
+
+  want, not(text-contains(mask-fn, 'octets::length(raw.clone())'))
+  want, not(text-contains(loop-body, 'raw.clone()'))
+  want, not(text-contains(emitted, 'byte_at_or(raw.clone()'))
+  want, not(text-contains(emitted, 'octets::slice(raw.clone()'))
+
+  firm folder, temp-folder('rust-main-entry-mask-')
+  firm outcome, run-text(real-main-entry-mask-program, 'rust', folder, 'main-entry-mask-500kb')
+
+  fork test, is-equal(outcome.state, 'skipped')
+    hold
+      skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+
+  firm parts, split(outcome.output, '|')
+
+  want, is-equal(parts.length, 4)
+  want, is-equal(parts.get(0), '507000')
+  want, is-equal(parts.get(1), 'false')
+  want, is-equal(parts.get(2), 'true')
+
+  firm elapsed-ms, parse-whole(parts.get(3))
+
+  want, is-below(elapsed-ms, 50)
+
+test 'Owned Vec<u8>, borrowed &[u8], plain and shared struct fields, and nested bytes expressions compile and run cleanly in rustc'
+  firm compiled, compile-text(bytes-edge-cases-program, rust-choice())
+
+  want, is-equal(text-join(compiled.messages, ' | '), '')
+  want, compiled.ok
+
+  firm emitted, emit-text(compiled, 'rust')
+
+  want, text-contains(emitted, 'fn checksum_bytes(data: &[u8])')
+  want, text-contains(emitted, 'fn checksum_with_slice(data: &[u8])')
+  want, not(text-contains(emitted, 'data.clone()'))
+
+  firm folder, temp-folder('rust-bytes-edge-cases-')
+  firm outcome, run-text(bytes-edge-cases-program, 'rust', folder, 'bytes-edge-cases')
+
+  fork test, is-equal(outcome.state, 'skipped')
+    hold
+      skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+  want, is-equal(outcome.output, '4|100|799|531|abcxyz|6162|YWJj')
+
+test 'program-warnings reports lost collection writes normally and skips warning passes when TERM_EMIT_BUILD=1'
+  firm had-flag, has-variable('TERM_EMIT_BUILD')
+  flex prior-flag, ''
+
+  fork test, had-flag
+    hold
+      save prior-flag, variable('TERM_EMIT_BUILD')
+      remove-variable('TERM_EMIT_BUILD')
+
+  firm choice
+    make compile-choice
+      bind env, 'rust'
+
+  firm normal, compile-text(lost-write-warning-program, choice)
+
+  set-variable('TERM_EMIT_BUILD', '1')
+
+  firm emit-build, compile-text(lost-write-warning-program, choice)
+
+  fork test, had-flag
+    hold
+      set-variable('TERM_EMIT_BUILD', prior-flag)
+    miss
+      remove-variable('TERM_EMIT_BUILD')
+
+  want, normal.ok
+  want, is-above(normal.warning-messages.length, 0)
+  want, text-contains(text-join(normal.warning-messages, ' | '), 'value semantics (D1)')
+  want, emit-build.ok
+  want, is-equal(emit-build.warning-messages.length, 0)
