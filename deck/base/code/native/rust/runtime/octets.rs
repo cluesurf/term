@@ -282,6 +282,16 @@ mod octets {
         handle.data.borrow_mut().push((byte & 0xff) as u8);
     }
 
+    pub fn builder_set_byte(handle: SeedByteBuilder, offset: i64, byte: i64) {
+        if offset >= 0 {
+            let mut data = handle.data.borrow_mut();
+            let index = offset as usize;
+            if index < data.len() {
+                data[index] = (byte & 0xff) as u8;
+            }
+        }
+    }
+
     pub fn builder_append_text(handle: SeedByteBuilder, text: impl AsRef<str>) {
         handle
             .data
