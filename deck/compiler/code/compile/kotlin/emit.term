@@ -3622,14 +3622,83 @@ task kt-binary-child
 
     miss back rendered
 
-# the text of a string, escaped for a Kotlin literal: a `$`
-# would open a template
+# four-digit lowercase hex escape for Kotlin string literals
+task kotlin-hex-escape, mark private
+  take rune, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  flex out, ''
+  flex rest, rune
+  flex place, 0
+
+  walk test
+    hook test, is-below(place, 4)
+    hook hold
+      firm low, modulo(rest, 16)
+      firm nibble, substring(digits, low, add(low, 1))
+      save out, '{nibble}{out}'
+      save rest, divide(subtract(rest, low), 16)
+      save place, add(place, 1)
+
+  back '\\u{out}'
+
+# escape inner characters of a Kotlin double-quoted string or
+# template chunk: `$` becomes `\$`, form-feed (rune 12) becomes
+# `\u000c` (Kotlin rejects `\f`), and every other control char
+# or lone surrogate becomes `\uXXXX`
+task kotlin-escape-inner, mark private
+  take value, like text
+  like text
+
+  flex parts, make list
+  firm size, rune-count(value)
+  flex at, 0
+
+  walk test
+    hook test, is-below(at, size)
+    hook hold
+      firm code, rune-code-at(value, at)
+
+      fork test, is-equal(code, 34)
+        hold parts.push('\\"')
+        miss
+          fork test, is-equal(code, 92)
+            hold parts.push('\\\\')
+            miss
+              fork test, is-equal(code, 36)
+                hold parts.push('\\$')
+                miss
+                  fork test, is-equal(code, 8)
+                    hold parts.push('\\b')
+                    miss
+                      fork test, is-equal(code, 10)
+                        hold parts.push('\\n')
+                        miss
+                          fork test, is-equal(code, 13)
+                            hold parts.push('\\r')
+                            miss
+                              fork test, is-equal(code, 9)
+                                hold parts.push('\\t')
+                                miss
+                                  fork test
+                                    or
+                                      is-below(code, 32)
+                                      and(is-minimum(code, 55296), is-maximum(code, 57343))
+                                    hold parts.push(kotlin-hex-escape(code))
+                                    miss parts.push(rune-at(value, at))
+
+      save at, add(at, 1)
+
+  back join-texts(parts, '')
+
+# the text of a string, escaped for a Kotlin literal
 task kotlin-string
   take value, like text
   like text
   mark private
 
-  back replace-all(json-quote(value), '$', '\\$')
+  back '"{kotlin-escape-inner(value)}"'
 
 task kt-expr
   take node, like expression
@@ -3680,9 +3749,7 @@ task kt-expr
         sift part
           case chunk
             link chunk-value
-            flex quoted, json-quote(chunk-value)
-            flex inner, substring(quoted, 1, subtract(rune-count(quoted), 1))
-            save out, '{out}{replace-all(inner, '$', '\\$')}'
+            save out, '{out}{kotlin-escape-inner(chunk-value)}'
 
           case value
             link part-value
@@ -7512,9 +7579,12 @@ task kt-statement
         '{pad(add(depth, 1))}if (thrown is kotlin.coroutines.cancellation.CancellationException || thrown is VirtualMachineError || thrown is TermStop) throw thrown'
       flex handler, 'catch (thrown: Throwable) \{\n{pass-on}\n{pad(depth)}\}'
 
+      flex try-body, kt-block(guard-body, add(depth, 1), st, facts)
+
       sift guard-catch
         case some
           link caught
+          firm had-caught, st.local-names.has(caught.name)
           save st.local-names.{caught.name}, true
 
           needs-add('exception', st)
@@ -7528,12 +7598,16 @@ task kt-statement
           push(handler-lines, kt-block(caught.body, add(depth, 1), st, facts))
           push(handler-lines, '{pad(depth)}\}')
 
+          fork test, not(had-caught)
+            hold
+              st.local-names.delete(caught.name)
+
           save handler, join-texts(handler-lines, '\n')
 
         case none
           flex nothing, 0
 
-      back 'try \{\n{kt-block(guard-body, add(depth, 1), st, facts)}\n{pad(depth)}\} {handler}'
+      back 'try \{\n{try-body}\n{pad(depth)}\} {handler}'
 
     case for-each
       back kt-for-each(node, depth, st, facts)
@@ -9649,7 +9723,7 @@ task kt-match
           walk match-cases
             take arm
             push arms
-              '{pad(add(depth, 1))}{json-quote(arm.label)} -> \{\n{kt-block(arm.body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+              '{pad(add(depth, 1))}{kotlin-string(arm.label)} -> \{\n{kt-block(arm.body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
 
           push(arms, else-arm(match-otherwise, add(depth, 1), '', st, facts))
 
@@ -11542,6 +11616,26 @@ task kt-record-type
         and
           and(facts.float-forms.has(rt-name), has-fields)
           not(is-shared)
+      flex has-copy-override, false
+
+      fork test, facts.conformances.has(rt-name)
+        hold
+          walk facts.conformances.get(rt-name)
+            take impl
+            walk impl.methods
+              take method
+              fork test, is-equal(kotlin-camel(method), 'copy')
+                hold
+                  save has-copy-override, true
+
+      flex first-field-collides
+        or
+          is-equal(first-field-name, 'copy')
+          is-equal(first-field-name, 'toString')
+          is-equal(first-field-name, 'hashCode')
+          is-equal(first-field-name, 'equals')
+          is-equal(first-field-name, 'component1')
+
       flex is-value-wrapper
         and
           not(is-shared)
@@ -11551,6 +11645,8 @@ task kt-record-type
           is-equal(param-count, 0)
           not(floaty)
           not(facts.exception-forms.has(rt-name))
+          not(has-copy-override)
+          not(first-field-collides)
           or
             is-equal(first-field-type, 'Long')
             is-equal(first-field-type, 'Boolean')
