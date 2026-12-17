@@ -49,6 +49,9 @@ load @term/compiler/fixing
 load @term/compiler/package/paths
   find dirname-of
 
+load ../uri
+  find resolve-config-root
+
 load ./params
   find document-item
   find item-uri
@@ -301,6 +304,15 @@ task is-config-file
 
   back is-separator(get(units, subtract(start, 1)))
 
+# Package root owning a manifest or role file: `<pkg>/base/role.term`
+# (or `.tree`) resolves up to `<pkg>` so invalidation covers
+# `<pkg>/code/**/*.term` and `<pkg>/test/**/*.term`.
+task config-root-of
+  take file, like text
+  like text
+
+  back resolve-config-root(file)
+
 # ---- the handlers ----
 task did-open
   take server, like language-server
@@ -385,10 +397,13 @@ task did-save
   like list, like dynamic
 
   firm uri, uri-of(params)
+  flex out, make list
+  flex saved-file, ''
 
   fork test, server.documents.has(uri)
     hold
       firm doc, server.documents.get(uri)
+      save saved-file, doc.file
 
       fork test, server.unsaved.has(doc.file)
         hold
@@ -397,8 +412,55 @@ task did-save
           # its next analysis builds its unit clean, and the
           # store takes it (decision 077 section 9)
           save doc.stale, true
+    miss
+      save saved-file, path-for(uri)
 
-  back make list
+  # Saving a manifest or role file (`deck.term`, `base/role.term`,
+  # `role.term`) invalidates package graphs and re-analyzes open
+  # documents under that package root even when the client does not
+  # emit a separate `workspace/didChangeWatchedFiles` event.
+  fork test, and(is-unequal(saved-file, ''), is-config-file(saved-file))
+    hold
+      firm root, config-root-of(saved-file)
+      flex files, like list, like text
+        make list
+      flex config-roots, like list, like text
+        make list
+
+      files.push(saved-file)
+      config-roots.push(root)
+      server.exporting.clear()
+      forget-defs(server.workspace, saved-file)
+      turn-graphs-for(server, files, config-roots)
+      renew-graph-readers(server)
+
+      walk server.documents.values()
+        take open-doc
+        flex affected, or(is-under(open-doc.file, root), is-under(open-doc.file, canonical(root)))
+
+        fork test, not(affected)
+          hold
+            walk open-doc.closure.keys()
+              take dep
+
+              fork test, or(is-under(dep, root), is-under(dep, canonical(root)))
+                hold
+                  save affected, true
+                  halt
+
+        fork test, affected
+          hold
+            save open-doc.stale, true
+
+            fork test, is-deferred-server(server)
+              hold
+                schedule(server, open-doc, false)
+              miss
+                walk run-document(server, open-doc, false)
+                  take note
+                  push(out, note)
+
+  back out
 
 task did-close
   take server, like language-server
@@ -507,7 +569,7 @@ task did-change-watched-files
 
     fork test, is-config-file(change.file)
       hold
-        push(config-roots, dirname-of(change.file))
+        push(config-roots, config-root-of(change.file))
 
   walk changes
     take change
