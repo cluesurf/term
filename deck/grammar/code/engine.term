@@ -27,9 +27,10 @@ load @term/base/result
 
 load @term/base/text
   find rune-count
-  find rune-at
-  find rune-code-at
-  find substring
+
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
 
 load ./diagnostic
   find source-span
@@ -81,7 +82,7 @@ form match-step, mark hide
     link next-offset, like number
   case step-miss
 
-form grammar-engine
+form grammar-engine, mark shared
   link start-rule, like text
   link rules
     like hash
@@ -90,6 +91,15 @@ form grammar-engine
   link rule-order, like list, like text
   link left-recursive-rules, like list, like text
   link maximum-memo-entries, like number
+  link rule-ids
+    like hash
+      like text
+      like number
+  link rules-by-id, like list, like grammar-rule
+  link literal-codes
+    like hash
+      like text
+      like list, like number
 
   task parse
     take self
@@ -108,21 +118,92 @@ form grammar-engine
     firm outcome, run-grammar-engine(self, source)
     back outcome.require()
 
-task is-ascii-text, mark private
-  take value, like text
-  like boolean
+form engine-run-state
+  mark hide
+  mark shared
+  link source-codes, like list, like number
+  link source-length, like number
+  link stride, like number
+  link memo
+    like hash
+      like number
+      like memo-slot
+  link memo-count, like number
+  link active
+    like hash
+      like number
+      like boolean
+  link ascii-runes, like list, like text
 
-  firm total, rune-count(value)
-  flex index, 0
+firm ascii-rune-table
+  like list, like text
+  make list
 
-  walk test
-    hook test, is-below(index, total)
-    hook hold
-      fork test, is-above(rune-code-at(value, index), 127)
-        hold back false
-      save index, add(index, 1)
+task cached-ascii-runes, mark private
+  like list, like text
 
-  back true
+  fork test, is-equal(ascii-rune-table.length, 0)
+    hold
+      flex code, 0
+
+      walk test
+        hook test, is-below(code, 128)
+        hook hold
+          ascii-rune-table.push(rune-to-text(code))
+          save code, add(code, 1)
+
+  back ascii-rune-table
+
+task rune-text-for-code, mark private
+  take code, like number
+  take ascii-runes, like list, like text
+  like text
+
+  fork test
+    and
+      is-minimum(code, 0)
+      is-below(code, 128)
+    hold back ascii-runes.get(code)
+
+  back rune-to-text(code)
+
+form literal-code-collector
+  mark hide
+  mark shared
+  link table
+    like hash
+      like text
+      like list, like number
+
+task collect-literal-codes, mark private
+  take pattern, like grammar-pattern
+  take collector, like literal-code-collector
+  like void
+
+  sift pattern
+    case match-literal
+      link value
+      fork test, not(collector.table.has(value))
+        hold
+          collector.table.set(value, to-runes(value))
+    case match-range
+    case match-reference
+    case match-optional
+      link inner
+      collect-literal-codes(inner, collector)
+    case match-repeat
+      link inner
+      collect-literal-codes(inner, collector)
+    case match-sequence
+      link items
+      walk items
+        take item
+        collect-literal-codes(item, collector)
+    case match-choice
+      link branches
+      walk branches
+        take branch
+        collect-literal-codes(branch, collector)
 
 task pattern-nullable, mark private
   take pattern, like grammar-pattern
@@ -277,11 +358,29 @@ task make-grammar-engine
       like grammar-rule
     make hash
   flex order, make list
+  flex rule-ids
+    like hash
+      like text
+      like number
+    make hash
+  flex rules-by-id, like list, like grammar-rule
+    make list
+  firm literal-collector
+    make literal-code-collector
+      bind table, make hash
 
   walk rules
     take rule
     table.set(rule.name, rule)
-    push(order, rule.name)
+    order.push(rule.name)
+    collect-literal-codes(rule.pattern, literal-collector)
+
+    fork test, rule-ids.has(rule.name)
+      hold
+        rules-by-id.set(rule-ids.get(rule.name), rule)
+      miss
+        rule-ids.set(rule.name, rules-by-id.length)
+        rules-by-id.push(rule)
 
   firm cycles, detect-left-recursive-rules(table, order)
 
@@ -292,59 +391,55 @@ task make-grammar-engine
       bind rule-order, order
       bind left-recursive-rules, cycles
       bind maximum-memo-entries, maximum-memo-entries
+      bind rule-ids, rule-ids
+      bind rules-by-id, rules-by-id
+      bind literal-codes, literal-collector.table
+
+task join-matched-parts, mark private
+  take parts, like list, like text
+  like text
+
+  fork test, is-equal(parts.length, 0)
+    hold back ''
+
+  fork test, is-equal(parts.length, 1)
+    hold back parts.get(0)
+
+  back join(parts, '')
 
 task execute-pattern, mark private
   take engine, like grammar-engine
-  take source, like text
-  take source-length, like number
-  take ascii-source, like boolean
+  take state, like engine-run-state
   take pattern, like grammar-pattern
   take offset, like number
-  take memo
-    like hash
-      like text
-      like memo-slot
-  take memo-count, like list, like number
-  take active
-    like hash
-      like text
-      like boolean
   like match-step
 
   sift pattern
     case match-literal
       link value
-      firm piece-length, rune-count(value)
+
+      flex piece-codes, like list, like number
+        make list
+
+      fork test, engine.literal-codes.has(value)
+        hold
+          save piece-codes, engine.literal-codes.get(value)
+        miss
+          save piece-codes, to-runes(value)
+
+      firm piece-length, piece-codes.length
       firm end-offset, add(offset, piece-length)
 
-      fork test, is-above(end-offset, source-length)
+      fork test, is-above(end-offset, state.source-length)
         hold back make step-miss
 
-      fork test, and(ascii-source, is-ascii-text(value))
-        hold
-          firm slice-text, substring(source, offset, end-offset)
-          fork test, is-equal(slice-text, value)
-            hold
-              flex empty-children, make list
-              firm matched
-                make grammar-match
-                  bind rule-name, ''
-                  bind matched-text, slice-text
-                  bind start-offset, offset
-                  bind end-offset, end-offset
-                  bind children, empty-children
-              back
-                make step-okay
-                  bind matched, matched
-                  bind next-offset, end-offset
-            miss
-              back make step-miss
-
       flex index, 0
+
       walk test
         hook test, is-below(index, piece-length)
         hook hold
-          fork test, not(is-equal(rune-at(source, add(offset, index)), rune-at(value, index)))
+          fork test
+            is-unequal(state.source-codes.get(add(offset, index)), piece-codes.get(index))
             hold back make step-miss
           save index, add(index, 1)
 
@@ -356,6 +451,7 @@ task execute-pattern, mark private
           bind start-offset, offset
           bind end-offset, end-offset
           bind children, empty-children
+
       back
         make step-okay
           bind matched, matched
@@ -365,17 +461,17 @@ task execute-pattern, mark private
       link minimum-code
       link maximum-code
 
-      fork test, not(is-below(offset, source-length))
+      fork test, not(is-below(offset, state.source-length))
         hold back make step-miss
 
-      firm code, rune-code-at(source, offset)
+      firm code, state.source-codes.get(offset)
 
       fork test
         and
           is-minimum(code, minimum-code)
           is-maximum(code, maximum-code)
         hold
-          firm single, rune-at(source, offset)
+          firm single, rune-text-for-code(code, state.ascii-runes)
           flex empty-children, make list
           firm matched
             make grammar-match
@@ -384,6 +480,7 @@ task execute-pattern, mark private
               bind start-offset, offset
               bind end-offset, add(offset, 1)
               bind children, empty-children
+
           back
             make step-okay
               bind matched, matched
@@ -393,11 +490,17 @@ task execute-pattern, mark private
 
     case match-reference
       link rule-name
-      firm key, '{rule-name}@{offset}'
 
-      fork test, memo.has(key)
+      fork test, not(engine.rule-ids.has(rule-name))
+        hold back make step-miss
+
+      firm rule-id, engine.rule-ids.get(rule-name)
+      firm key, add(multiply(rule-id, state.stride), offset)
+
+      fork test, state.memo.has(key)
         hold
-          firm cached, memo.get(key)
+          firm cached, state.memo.get(key)
+
           sift cached
             case memo-hit
               link matched
@@ -409,20 +512,15 @@ task execute-pattern, mark private
             case memo-miss
               back make step-miss
 
-      fork test, active.has(key)
+      fork test, state.active.has(key)
         hold back make step-miss
 
-      fork test, not(engine.rules.has(rule-name))
-        hold back make step-miss
+      firm target-rule, engine.rules-by-id.get(rule-id)
+      state.active.set(key, true)
+      firm outcome, execute-pattern(engine, state, target-rule.pattern, offset)
+      state.active.remove(key)
 
-      firm target-rule, engine.rules.get(rule-name)
-      active.set(key, true)
-      firm outcome
-        execute-pattern engine, source, source-length, ascii-source, target-rule.pattern, offset, memo, memo-count, active
-      active.remove(key)
-
-      firm current-memo, get(memo-count, 0)
-      firm can-store, is-below(current-memo, engine.maximum-memo-entries)
+      firm can-store, is-below(state.memo-count, engine.maximum-memo-entries)
 
       sift outcome
         case step-okay
@@ -435,24 +533,29 @@ task execute-pattern, mark private
               bind start-offset, matched.start-offset
               bind end-offset, matched.end-offset
               bind children, matched.children
+
           fork test, can-store
             hold
               firm hit-slot
                 make memo-hit
                   bind matched, tagged
                   bind next-offset, next-offset
-              memo.set(key, hit-slot)
-              memo-count.set(0, add(current-memo, 1))
+
+              state.memo.set(key, hit-slot)
+              save state.memo-count, add(state.memo-count, 1)
+
           back
             make step-okay
               bind matched, tagged
               bind next-offset, next-offset
+
         case step-miss
           fork test, can-store
             hold
               firm miss-slot, make memo-miss
-              memo.set(key, miss-slot)
-              memo-count.set(0, add(current-memo, 1))
+              state.memo.set(key, miss-slot)
+              save state.memo-count, add(state.memo-count, 1)
+
           back make step-miss
 
     case match-sequence
@@ -463,14 +566,14 @@ task execute-pattern, mark private
 
       walk items
         take item
-        firm step
-          execute-pattern engine, source, source-length, ascii-source, item, cursor, memo, memo-count, active
+        firm step, execute-pattern(engine, state, item, cursor)
+
         sift step
           case step-okay
             link matched
             link next-offset
-            push(parts, matched.matched-text)
-            push(children, matched)
+            parts.push(matched.matched-text)
+            children.push(matched)
             save cursor, next-offset
           case step-miss
             back make step-miss
@@ -478,10 +581,11 @@ task execute-pattern, mark private
       firm matched
         make grammar-match
           bind rule-name, ''
-          bind matched-text, join(parts, '')
+          bind matched-text, join-matched-parts(parts)
           bind start-offset, offset
           bind end-offset, cursor
           bind children, children
+
       back
         make step-okay
           bind matched, matched
@@ -489,10 +593,11 @@ task execute-pattern, mark private
 
     case match-choice
       link branches
+
       walk branches
         take branch
-        firm step
-          execute-pattern engine, source, source-length, ascii-source, branch, offset, memo, memo-count, active
+        firm step, execute-pattern(engine, state, branch, offset)
+
         sift step
           case step-okay
             link matched
@@ -507,8 +612,8 @@ task execute-pattern, mark private
 
     case match-optional
       link inner
-      firm step
-        execute-pattern engine, source, source-length, ascii-source, inner, offset, memo, memo-count, active
+      firm step, execute-pattern(engine, state, inner, offset)
+
       sift step
         case step-okay
           link matched
@@ -526,6 +631,7 @@ task execute-pattern, mark private
               bind start-offset, offset
               bind end-offset, offset
               bind children, empty-children
+
           back
             make step-okay
               bind matched, matched
@@ -543,8 +649,8 @@ task execute-pattern, mark private
       walk test
         hook test, keep-going
         hook hold
-          firm step
-            execute-pattern engine, source, source-length, ascii-source, inner, cursor, memo, memo-count, active
+          firm step, execute-pattern(engine, state, inner, cursor)
+
           sift step
             case step-okay
               link matched
@@ -552,8 +658,8 @@ task execute-pattern, mark private
               fork test, is-equal(next-offset, cursor)
                 hold save keep-going, false
                 miss
-                  push(parts, matched.matched-text)
-                  push(children, matched)
+                  parts.push(matched.matched-text)
+                  children.push(matched)
                   save cursor, next-offset
                   save count, add(count, 1)
             case step-miss
@@ -565,10 +671,11 @@ task execute-pattern, mark private
       firm matched
         make grammar-match
           bind rule-name, ''
-          bind matched-text, join(parts, '')
+          bind matched-text, join-matched-parts(parts)
           bind start-offset, offset
           bind end-offset, cursor
           bind children, children
+
       back
         make step-okay
           bind matched, matched
@@ -586,33 +693,43 @@ task run-grammar-engine
       firm span, make-source-span(0, 0, 1, 1)
       firm err-sev, make severity-error
       firm no-hint, make none
-      push diagnostics
+      diagnostics.push
         make-parse-diagnostic
           bind code, 'left-recursion'
           bind message, 'grammar rejected unguarded left recursion in rules: {names}'
           bind span, span
           bind severity, err-sev
           bind hint, no-hint
+
       back make-parse-failure(diagnostics)
 
-  firm source-length, rune-count(source)
-  firm ascii-source, is-ascii-text(source)
+  firm source-codes, to-runes(source)
+  firm source-length, source-codes.length
+  firm stride, add(source-length, 1)
   flex memo
     like hash
-      like text
+      like number
       like memo-slot
     make hash
-  flex memo-count, make list
-  push(memo-count, 0)
   flex active
     like hash
-      like text
+      like number
       like boolean
     make hash
+  firm state
+    make engine-run-state
+      bind source-codes, source-codes
+      bind source-length, source-length
+      bind stride, stride
+      bind memo, memo
+      bind memo-count, 0
+      bind active, active
+      bind ascii-runes, cached-ascii-runes()
 
-  firm root-pattern, make match-reference, bind rule-name, engine.start-rule
-  firm step
-    execute-pattern engine, source, source-length, ascii-source, root-pattern, 0, memo, memo-count, active
+  firm root-pattern
+    make match-reference
+      bind rule-name, engine.start-rule
+  firm step, execute-pattern(engine, state, root-pattern, 0)
 
   sift step
     case step-okay
@@ -625,24 +742,26 @@ task run-grammar-engine
           firm span, make-source-span(next-offset, source-length, 1, add(next-offset, 1))
           firm err-sev, make severity-error
           firm no-hint, make none
-          push diagnostics
+          diagnostics.push
             make-parse-diagnostic
               bind code, 'trailing-input'
               bind message, 'unexpected trailing input at offset {next-offset}'
               bind span, span
               bind severity, err-sev
               bind hint, no-hint
+
           back make-parse-failure(diagnostics)
     case step-miss
       flex diagnostics, make list
       firm span, make-source-span(0, 0, 1, 1)
       firm err-sev, make severity-error
       firm no-hint, make none
-      push diagnostics
+      diagnostics.push
         make-parse-diagnostic
           bind code, 'parse-failed'
           bind message, 'input did not match start rule "{engine.start-rule}"'
           bind span, span
           bind severity, err-sev
           bind hint, no-hint
+
       back make-parse-failure(diagnostics)
