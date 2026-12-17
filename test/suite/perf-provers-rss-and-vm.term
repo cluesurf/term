@@ -1,0 +1,750 @@
+# Regression and verification suite for prover, kernel, cache,
+# mold-upcast, UTF-8 text cursor, and NFA VM optimizations:
+#
+# - C-08: SMT 2-watched-literal BCP + flat arrays (`smt-core.term`)
+#   and O(1) `list.set` watched-literal swaps (`sat-cdcl.term`)
+# - C-09: Superposition binary min-heap + cached clause scores +
+#   early subsumption halt (`superposition.term`)
+# - C-11: Kernel transactional rollback trails in
+#   `check-declarations-speculative` (`judging.term`)
+# - C-13 + M-11: Local-delta typed-hole snapshots, generic and
+#   `mark shared` mold upcasts (`check/inferring/expressions.term`),
+#   and hoisted closure-write checks (`check/hold/reach.term`)
+# - C-07: Compact `(len, cyrb53)` keys for `canonical-content-hash`
+#   and one-shot `parse-remembered` fast hits
+# - C-10: Pre-decoded O(1) UTF-8 `text-cursor` (`feed.term`) and
+#   generation-stamped NFA execution (`pattern/vm.term`)
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/compiler/parser/diagnostic
+  find severity
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/compile/loading
+  find source
+
+load @term/compiler/compile/loading-parses
+  find fresh-one-shot-parse-memo
+  find parse-remembered
+
+load @term/compiler/compile/cache/store
+  find make-text-hashes
+  find canonical-content-hash
+
+load @term/compiler/compile/minting
+  find mill, name mint-mill
+
+load @term/compiler/check/checker-switches
+  find switches-from-env
+
+load @term/compiler/check/resolving
+  find resolve-program
+
+load @term/compiler/check/extend
+  find extend-forms
+  find deck-name
+
+load @term/compiler/check/inferring/main
+  find infer-program
+
+load @term/compiler/check/symbolic/theories
+  find symbolic-formula
+  find evaluate-formula
+
+load @term/compiler/check/symbolic/smt-core
+  find check-satisfiability
+  find sym-int
+  find sym-int-var
+  find sym-add
+  find sym-eq
+  find sym-lt
+  find sym-gt
+  find sym-le
+  find sym-ge
+  find sym-and-pair
+  find sym-or-pair
+  find sym-not
+
+load @term/compiler/check/model/sat-cdcl
+  find make-cnf-formula
+  find solve-sat-cdcl
+  find verify-sat-model
+  find verify-lrat-proof
+
+load @term/compiler/check/prove/superposition
+  find first-order-clause
+  find first-order-literal
+  find make-first-order-constant
+  find make-first-order-variable
+  find make-first-order-function
+  find make-first-order-literal
+  find make-first-order-clause
+  find superposition-prove
+
+load @term/compiler/check/judging
+  find kernel-term
+  find kernel-value
+  find signature-entry
+  find lit-level
+  find new-state
+  find context-with-signature
+  find make-declaration-job
+  find check-declarations-speculative
+  find evaluate
+  find are-convertible
+
+load @term/grammar/feed
+  find make-text-cursor
+  find make-streaming-text-cursor
+  find is-text-cursor-at-end
+  find peek-text-cursor
+  find peek-text-cursor-code
+  find read-text-cursor
+  find get-text-cursor-length
+  find get-text-cursor-position
+
+load @term/grammar/text/pattern/vm
+  find search-pattern
+  find test-pattern
+
+# ---- helpers ----
+
+task empty-values, mark private
+  like list, like kernel-value
+
+  back make list
+
+task constant-term, mark private
+  take name, like text
+  like kernel-term
+
+  back make kernel-term.const, bind name, name
+
+task type-term, mark private
+  take level-number, like number
+  like kernel-term
+
+  back make kernel-term.type, bind level, lit-level(level-number)
+
+task signature-of, mark private
+  take name, like text
+  take type-expression, like kernel-term
+  like signature-entry
+
+  back
+    make signature-entry
+      bind name, name
+      bind type, type-expression
+
+task check-fixture-errors, mark private
+  take file-path, like text
+  take source-text, like text
+  like list, like text
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  fork test, not(parsed.ok)
+    hold halt 'parse failed for {file-path}'
+
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, file-path, no-role, true)
+
+  fork test, not(built.ok)
+    hold
+      fork test, is-above(built.diagnostics.length, 0)
+        hold halt 'mill failed for {file-path}: {get(built.diagnostics, 0).message}'
+      halt 'mill failed for {file-path}'
+
+  firm deck-list, like list, like deck-name
+    make list
+  firm extended, extend-forms(built.program, file-path, deck-list)
+  flex errors, like list, like text
+    make list
+
+  walk extended.diagnostics
+    take item
+    errors.push(item.message)
+
+  flex resolve-groups, make hash
+  firm no-scope, make none
+  firm no-only, like maybe, like text
+    make none
+  firm resolved
+    resolve-program(extended.program, file-path, resolve-groups, no-scope, no-only)
+
+  walk resolved
+    take item
+
+    fork test, is-unequal(item.severity, make severity.warning)
+      hold
+        errors.push(item.message)
+
+  firm no-profile, make none
+  flex no-groups, make hash
+  firm inferred
+    infer-program extended.program
+      file-path
+      false
+      no-only
+      switches-from-env()
+      no-profile
+      no-groups
+
+  walk inferred.diagnostics
+    take item
+
+    fork test, is-unequal(item.severity, make severity.warning)
+      hold
+        errors.push(item.message)
+
+  back errors
+
+# ---- 1. C-08: SMT 2-watched-literal BCP & sat-cdcl ----
+
+test 'SMT 2-watched-literal BCP solves satisfiable and unsatisfiable LIA + Boolean chains'
+  firm x, sym-int-var('x')
+  firm y, sym-int-var('y')
+  firm z, sym-int-var('z')
+
+  # Satisfiable: (x >= 10 /\ y = x + 5) /\ ((y < 12) \/ (z = y + 3 /\ z >= 18))
+  firm left-branch, sym-and-pair(sym-ge(x, sym-int(10)), sym-eq(y, sym-add(x, sym-int(5))))
+  firm right-branch
+    sym-or-pair sym-lt(y, sym-int(12))
+      sym-and-pair(sym-eq(z, sym-add(y, sym-int(3))), sym-ge(z, sym-int(18)))
+  firm sat-formula, sym-and-pair(left-branch, right-branch)
+  firm sat-outcome, check-satisfiability(sat-formula)
+  flex sat-ok, false
+
+  sift sat-outcome
+    case smt-satisfiable
+      link model
+      save sat-ok, evaluate-formula(sat-formula, model)
+    miss save sat-ok, false
+
+  want, sat-ok
+
+  # Unsatisfiable: (x > 5 \/ y > 5) /\ (x <= 5) /\ (y <= 5)
+  firm unsat-formula
+    sym-and-pair sym-or-pair(sym-gt(x, sym-int(5)), sym-gt(y, sym-int(5)))
+      sym-and-pair(sym-le(x, sym-int(5)), sym-le(y, sym-int(5)))
+  firm unsat-outcome, check-satisfiability(unsat-formula)
+  flex is-unsat, false
+
+  sift unsat-outcome
+    case smt-unsatisfiable
+      save is-unsat, true
+    miss save is-unsat, false
+
+  want, is-unsat
+
+test 'sat-cdcl with direct set writes verifies SAT models and UNSAT LRAT certificates'
+  # Satisfiable 3-SAT instance
+  flex sat-clauses, like list, like list, like number
+    make list
+
+  flex c1, like list, like number
+    make list
+  c1.push(1)
+  c1.push(2)
+  c1.push(3)
+  sat-clauses.push(c1)
+
+  flex c2, like list, like number
+    make list
+  c2.push(-1)
+  c2.push(2)
+  sat-clauses.push(c2)
+
+  flex c3, like list, like number
+    make list
+  c3.push(-2)
+  c3.push(3)
+  sat-clauses.push(c3)
+
+  flex c4, like list, like number
+    make list
+  c4.push(-3)
+  c4.push(4)
+  sat-clauses.push(c4)
+
+  flex c5, like list, like number
+    make list
+  c5.push(-4)
+  c5.push(1)
+  sat-clauses.push(c5)
+
+  firm sat-cnf, make-cnf-formula(4, sat-clauses)
+  firm sat-res, solve-sat-cdcl(sat-cnf)
+
+  want, sat-res.satisfiable
+  want, verify-sat-model(sat-cnf, sat-res.model)
+
+  # Unsatisfiable 2-variable full cube (x \/ y), (x \/ -y), (-x \/ y), (-x \/ -y)
+  flex unsat-clauses, like list, like list, like number
+    make list
+
+  flex u1, like list, like number
+    make list
+  u1.push(1)
+  u1.push(2)
+  unsat-clauses.push(u1)
+
+  flex u2, like list, like number
+    make list
+  u2.push(1)
+  u2.push(-2)
+  unsat-clauses.push(u2)
+
+  flex u3, like list, like number
+    make list
+  u3.push(-1)
+  u3.push(2)
+  unsat-clauses.push(u3)
+
+  flex u4, like list, like number
+    make list
+  u4.push(-1)
+  u4.push(-2)
+  unsat-clauses.push(u4)
+
+  firm unsat-cnf, make-cnf-formula(2, unsat-clauses)
+  firm unsat-res, solve-sat-cdcl(unsat-cnf)
+
+  want, not(unsat-res.satisfiable)
+
+  firm lrat-check, verify-lrat-proof(unsat-cnf, unsat-res.proof)
+
+  want, lrat-check.valid
+
+# ---- 2. C-09: Superposition min-heap + cached scores + subsumption halt ----
+
+test 'superposition prover refutes equality chain with subsumed noise using min-heap'
+  firm a, make-first-order-constant('a')
+  firm b, make-first-order-constant('b')
+  firm c, make-first-order-constant('c')
+  firm d, make-first-order-constant('d')
+  firm e, make-first-order-constant('e')
+
+  flex clauses, like list, like first-order-clause
+    make list
+  flex empty-parents, like list, like number
+    make list
+
+  # Chain a = b, b = c, c = d, d = e, and goal a != e
+  flex l1, like list, like first-order-literal
+    make list
+  l1.push(make-first-order-literal(a, b, true))
+  clauses.push(make-first-order-clause(1, l1, 'input', empty-parents))
+
+  flex l2, like list, like first-order-literal
+    make list
+  l2.push(make-first-order-literal(b, c, true))
+  clauses.push(make-first-order-clause(2, l2, 'input', empty-parents))
+
+  flex l3, like list, like first-order-literal
+    make list
+  l3.push(make-first-order-literal(c, d, true))
+  clauses.push(make-first-order-clause(3, l3, 'input', empty-parents))
+
+  flex l4, like list, like first-order-literal
+    make list
+  l4.push(make-first-order-literal(d, e, true))
+  clauses.push(make-first-order-clause(4, l4, 'input', empty-parents))
+
+  flex l5, like list, like first-order-literal
+    make list
+  l5.push(make-first-order-literal(a, e, false))
+  clauses.push(make-first-order-clause(5, l5, 'input', empty-parents))
+
+  # Add subsumed multi-literal distractor clauses
+  flex noise-idx, 0
+
+  walk test
+    hook test, is-below(noise-idx, 12)
+    hook hold
+      firm noise-const, make-first-order-constant('n{noise-idx}')
+      flex nl, like list, like first-order-literal
+        make list
+
+      nl.push(make-first-order-literal(a, b, true))
+      nl.push(make-first-order-literal(noise-const, d, true))
+      clauses.push(make-first-order-clause(add(10, noise-idx), nl, 'input', empty-parents))
+      save noise-idx, add(noise-idx, 1)
+
+  flex precedence
+    like hash
+      like text
+      like number
+    make hash
+  precedence.set('a', 5)
+  precedence.set('b', 4)
+  precedence.set('c', 3)
+  precedence.set('d', 2)
+  precedence.set('e', 1)
+
+  firm result, superposition-prove(clauses, precedence, 200)
+  flex refuted, false
+
+  sift result
+    case superposition-refuted
+      link trace
+      save refuted, is-above(trace.length, 0)
+    miss save refuted, false
+
+  want, refuted
+
+# ---- 3. C-11: Kernel transactional speculative checks ----
+
+test 'kernel speculative declaration checks reuse shared state and roll back failed checks cleanly'
+  firm state, new-state()
+  flex sig, make list
+
+  sig.push(signature-of('Nat', type-term(0)))
+  sig.push(signature-of('zero', constant-term('Nat')))
+  sig.push(signature-of('Bool', type-term(0)))
+  sig.push(signature-of('true', constant-term('Bool')))
+
+  firm base-ctx, context-with-signature(state, sig)
+  flex jobs, make list
+
+  jobs.push(make-declaration-job('k1', constant-term('Nat'), constant-term('zero'), false, false, false))
+  jobs.push(make-declaration-job('k2', constant-term('Nat'), constant-term('k1'), false, false, false))
+  jobs.push(make-declaration-job('k-bad', constant-term('Nat'), constant-term('true'), false, false, false))
+  jobs.push(make-declaration-job('k3', constant-term('Nat'), constant-term('k2'), false, false, false))
+
+  firm outcomes, check-declarations-speculative(state, base-ctx, jobs)
+
+  want, is-equal(outcomes.length, 4)
+  want, get(outcomes, 0).ok
+  want, get(outcomes, 1).ok
+  want, not(get(outcomes, 2).ok)
+  want, get(outcomes, 3).ok
+  want, state.definition.has('k1')
+  want, state.definition.has('k2')
+  want, not(state.definition.has('k-bad'))
+  want, state.definition.has('k3')
+  want, is-equal(state.next-meta, 0)
+  want
+    are-convertible state
+      0
+      evaluate(state, empty-values(), constant-term('k3'))
+      evaluate(state, empty-values(), constant-term('zero'))
+
+# ---- 4. C-13 + M-11: Generic & mark shared mold upcasts + local-delta typed holes ----
+
+test 'generic and mark shared mold upcasts coerce cleanly and reject mismatched type arguments'
+  firm valid-source
+    text
+      form box
+        head t
+        link item, like t
+
+      mold tagged-box, like box
+        head t
+        head t, like t
+        link tag, like text
+
+      form shared-base, mark shared
+        link count, like number
+
+      mold shared-child, like shared-base
+        mark shared
+        link label, like text
+
+      task read-box
+        take b, like box, like number
+        like number
+
+        back b.item
+
+      task read-shared
+        take s, like shared-base
+        like number
+
+        back s.count
+
+      task main
+        like number
+
+        firm tb
+          make tagged-box
+            bind item, 42
+            bind tag, 'ok'
+        firm sc
+          make shared-child
+            bind count, 7
+            bind label, 'shared'
+
+        back add(read-box(tb), read-shared(sc))
+
+  firm valid-errors, check-fixture-errors('test-mold-generic-shared.term', valid-source)
+
+  want, is-equal(valid-errors.join(' | '), '')
+  want, is-equal(valid-errors.length, 0)
+
+  firm invalid-source
+    text
+      form box
+        head t
+        link item, like t
+
+      mold tagged-box, like box
+        head t
+        head t, like t
+        link tag, like text
+
+      task read-num-box
+        take b, like box, like number
+        like number
+
+        back b.item
+
+      task main
+        like number
+
+        firm tb
+          make tagged-box
+            bind item, 'wrong'
+            bind tag, 'bad'
+
+        back read-num-box(tb)
+
+  firm invalid-errors, check-fixture-errors('test-mold-generic-mismatch.term', invalid-source)
+
+  want, is-above(invalid-errors.length, 0)
+
+test 'typed holes inside bodies snapshot only local delta and still suggest local and module bindings'
+  firm hole-source
+    text
+      firm module-answer, 99
+
+      task compute
+        take param-num, like number
+        like number
+
+        firm local-num, add(param-num, 1)
+
+        back hole
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, 'test-hole-delta.term'
+        bind text, hole-source
+
+  want, parsed.ok
+
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, 'test-hole-delta.term', no-role, true)
+
+  want, built.ok
+
+  flex resolve-groups, make hash
+  firm no-scope, make none
+  firm no-only, like maybe, like text
+    make none
+
+  resolve-program(built.program, 'test-hole-delta.term', resolve-groups, no-scope, no-only)
+
+  firm no-profile, make none
+  flex no-groups, make hash
+  firm inferred
+    infer-program built.program
+      'test-hole-delta.term'
+      false
+      no-only
+      switches-from-env()
+      no-profile
+      no-groups
+
+  want, is-equal(inferred.holes.length, 1)
+
+  firm hole-record, get(inferred.holes, 0)
+
+  want, hole-record.local-only
+  want, hole-record.env.has('local-num')
+  want, hole-record.env.has('param-num')
+  want, not(hole-record.env.has('module-answer'))
+
+  flex found-hint, false
+
+  walk inferred.diagnostics
+    take diag
+
+    fork test
+      and
+        contains(diag.hint, 'local-num')
+        contains(diag.hint, 'module-answer')
+      hold
+        save found-hint, true
+
+  want, found-hint
+
+# ---- 5. C-07: Compact canonical-content-hash keys & one-shot parse-memo ----
+
+test 'canonical-content-hash uses compact length:cyrb53 keys and preserves trivia invariance'
+  firm memo, make-text-hashes()
+  firm base-src
+    text
+      task inc
+        take x, like number
+        like number
+
+        back add(x, 1)
+  firm commented-src
+    text
+      # leading note
+      task inc
+        take x, like number
+        like number
+
+        back add(x, 1) # trailing note
+  firm modified-src
+    text
+      task inc
+        take x, like number
+        like number
+
+        back add(x, 2)
+
+  firm h1, canonical-content-hash(memo, base-src)
+  firm h2, canonical-content-hash(memo, commented-src)
+  firm h3, canonical-content-hash(memo, modified-src)
+
+  want, is-equal(h1, h2)
+  want, is-unequal(h1, h3)
+
+  # Raw source text must NOT be stored as a HashMap key in `memo.canonical`.
+  want, not(memo.canonical.has(base-src))
+  want, is-above(memo.canonical.length(), 0)
+
+  walk memo.canonical.keys()
+    take stored-key
+    want, is-below(stored-key.length, 40)
+
+test 'one-shot parse-memo hits cleanly and evicts without error past cap'
+  firm memo, fresh-one-shot-parse-memo(2)
+  firm s1
+    make source
+      bind file, 'a.term'
+      bind text, 'firm a, 1\n'
+  firm s2
+    make source
+      bind file, 'b.term'
+      bind text, 'firm b, 2\n'
+  firm s3
+    make source
+      bind file, 'c.term'
+      bind text, 'firm c, 3\n'
+
+  firm r1, parse-remembered(memo, s1)
+  firm r1-hit, parse-remembered(memo, s1)
+
+  want, r1.ok
+  want, r1-hit.ok
+
+  parse-remembered(memo, s2)
+  parse-remembered(memo, s3)
+
+  want, is-maximum(memo.kept.length(), 2)
+
+# ---- 6. C-10: O(1) UTF-8 text-cursor & generation-stamped NFA VM ----
+
+test 'text-cursor handles non-ASCII UTF-8 and astral runes in O(1) materialized and streaming'
+  firm sample, 'Aé漢🚀ℤ'
+  firm cursor, make-text-cursor(sample)
+
+  want, is-equal(get-text-cursor-length(cursor), 5)
+  want, not(is-text-cursor-at-end(cursor))
+  want, is-equal(peek-text-cursor(cursor), 'A')
+  want, is-equal(peek-text-cursor-code(cursor), 65)
+  want, is-equal(read-text-cursor(cursor), 'A')
+  want, is-equal(peek-text-cursor(cursor), 'é')
+  want, is-equal(peek-text-cursor-code(cursor), 233)
+  want, is-equal(read-text-cursor(cursor), 'é')
+  want, is-equal(peek-text-cursor(cursor), '漢')
+  want, is-equal(peek-text-cursor-code(cursor), 28450)
+  want, is-equal(read-text-cursor(cursor), '漢')
+  want, is-equal(peek-text-cursor(cursor), '🚀')
+  want, is-equal(peek-text-cursor-code(cursor), 128640)
+  want, is-equal(read-text-cursor(cursor), '🚀')
+  want, is-equal(peek-text-cursor(cursor), 'ℤ')
+  want, is-equal(peek-text-cursor-code(cursor), 8484)
+  want, is-equal(read-text-cursor(cursor), 'ℤ')
+  want, is-text-cursor-at-end(cursor)
+  want, is-equal(peek-text-cursor(cursor), '')
+  want, is-equal(peek-text-cursor-code(cursor), -1)
+
+  # Streaming across multi-byte chunks
+  flex chunk-index, 0
+  flex chunks, like list, like text
+    make list
+
+  chunks.push('é漢')
+  chunks.push('🚀ℤ')
+
+  firm pull-next
+    task
+      like maybe, like text
+
+      fork test, is-below(chunk-index, chunks.length)
+        hold
+          firm out, get(chunks, chunk-index)
+
+          save chunk-index, add(chunk-index, 1)
+          back make some, bind value, out
+
+      back make none
+
+  firm stream-cursor, make-streaming-text-cursor(pull-next)
+  flex collected, like list, like number
+    make list
+
+  walk test
+    hook test, not(is-text-cursor-at-end(stream-cursor))
+    hook hold
+      collected.push(peek-text-cursor-code(stream-cursor))
+      read-text-cursor(stream-cursor)
+
+  want, is-equal(collected.length, 4)
+  want, is-equal(get(collected, 0), 233)
+  want, is-equal(get(collected, 1), 28450)
+  want, is-equal(get(collected, 2), 128640)
+  want, is-equal(get(collected, 3), 8484)
+  want, is-equal(get-text-cursor-position(stream-cursor), 4)
+
+test 'pattern VM generation-stamped NFA matches alternations, classes, and non-matching chains cleanly'
+  want, test-pattern('(alpha|beta|gamma)+[0-9]{2,4}', 'betagamma42')
+  want, not(test-pattern('^(alpha|beta|gamma)+[0-9]{2,4}$', 'betagammaX'))
+
+  firm found, search-pattern('(a|aa|aaa)+b', 'aaaaaaaaaaaaaaaaaaaaab')
+
+  want, found.matched
+  want, is-equal(found.matched-text, 'aaaaaaaaaaaaaaaaaaaaab')
+
+  firm missed, search-pattern('^(a|aa|aaa)+b$', 'aaaaaaaaaaaaaaaaaaaaaaaaac')
+
+  want, not(missed.matched)

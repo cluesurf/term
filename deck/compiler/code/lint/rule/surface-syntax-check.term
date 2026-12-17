@@ -31,6 +31,7 @@ load @term/base/maybe
 
 load @term/base/text
   find contains
+  find ends-with
   find split
   find substring
   find trim
@@ -41,12 +42,14 @@ load @term/base/text/string
 
 load @term/base/text/unicode
   find to-runes
+  find from-runes
 
 load ../../parser/diagnostic
   find position
   find span
 
 load ../../parser/tree
+  find comment
   find node
   find root-node
 
@@ -156,6 +159,143 @@ task head-opens-paren, mark private
 
     miss back false
 
+task split-source-lines, mark private
+  take source, like text
+  like list, like text
+
+  firm raw-lines, split(source, '\n')
+  flex out, make list
+  flex index, 0
+
+  walk raw-lines
+    take raw-line
+    flex cleaned, raw-line
+
+    fork test, is-equal(index, 0)
+      hold
+        firm head-runes, to-runes(cleaned)
+
+        fork test, and(is-above(head-runes.length, 0), is-equal(head-runes.get(0), 65279))
+          hold
+            save cleaned, from-runes(head-runes.slice(1))
+
+    fork test, ends-with(cleaned, '\r')
+      hold
+        firm line-runes, to-runes(cleaned)
+        save cleaned, from-runes(line-runes.slice(0, subtract(line-runes.length, 1)))
+
+    out.push(cleaned)
+    save index, add(index, 1)
+
+  back out
+
+task units-of, mark private
+  take value, like text
+  like list, like number
+
+  flex units, make list
+
+  walk to-runes(value)
+    take rune
+
+    fork test, is-above(rune, 65535)
+      hold
+        firm rest, subtract(rune, 65536)
+        firm low, modulo(rest, 1024)
+
+        units.push(add(55296, divide(subtract(rest, low), 1024)))
+        units.push(add(56320, low))
+      miss
+        units.push(rune)
+
+  back units
+
+task units-text, mark private
+  take units, like list, like number
+  take start, like number
+  take stop, like number
+  like text
+
+  flex runes, make list
+  flex at, start
+
+  walk test
+    hook test, is-below(at, stop)
+    hook hold
+      firm unit, units.get(at)
+      flex paired, false
+
+      fork test
+        and
+          and(is-minimum(unit, 55296), is-maximum(unit, 56319))
+          is-below(add(at, 1), stop)
+        hold
+          firm next, units.get(add(at, 1))
+
+          fork test
+            and
+              is-minimum(next, 56320)
+              is-maximum(next, 57343)
+            hold
+              runes.push
+                add(65536, add(multiply(subtract(unit, 55296), 1024), subtract(next, 56320)))
+
+              save paired, true
+              save at, add(at, 2)
+
+      fork test, is-equal(paired, false)
+        hold
+          runes.push(unit)
+          save at, add(at, 1)
+
+  back from-runes(runes)
+
+task slice-utf16, mark private
+  take line-text, like text
+  take start-column, like number
+  take end-column, like number
+  like text
+
+  firm units, units-of(line-text)
+  flex start-at, start-column
+  flex end-at, end-column
+
+  fork test, is-below(start-at, 0)
+    hold
+      save start-at, 0
+
+  fork test, is-above(start-at, units.length)
+    hold
+      save start-at, units.length
+
+  fork test, is-below(end-at, start-at)
+    hold
+      save end-at, start-at
+
+  fork test, is-above(end-at, units.length)
+    hold
+      save end-at, units.length
+
+  back units-text(units, start-at, end-at)
+
+task slice-utf16-from, mark private
+  take line-text, like text
+  take start-column, like number
+  like text
+
+  firm units, units-of(line-text)
+  flex start-at, start-column
+
+  fork test, is-below(start-at, 0)
+    hold
+      save start-at, 0
+
+  fork test, is-above(start-at, units.length)
+    hold
+      save start-at, units.length
+
+  back units-text(units, start-at, units.length)
+
 task slice-source-span, mark private
   take lines, like list, like text
   take target, like span
@@ -175,12 +315,12 @@ task slice-source-span, mark private
   fork test, is-equal(start-line, end-line)
     hold
       firm line-text, lines.get(start-line)
-      back substring(line-text, target.start.column, target.end.column)
+      back slice-utf16(line-text, target.start.column, target.end.column)
 
   flex pieces, make list
   firm first-line, lines.get(start-line)
 
-  pieces.push(substring(first-line, target.start.column))
+  pieces.push(slice-utf16-from(first-line, target.start.column))
 
   flex row, add(start-line, 1)
 
@@ -192,7 +332,7 @@ task slice-source-span, mark private
 
   firm last-line, lines.get(end-line)
 
-  pieces.push(substring(last-line, 0, target.end.column))
+  pieces.push(slice-utf16(last-line, 0, target.end.column))
   back pieces.join('\n')
 
 task unclosed-paren-depth, mark private
@@ -264,13 +404,13 @@ task complete-span, mark private
       is-minimum(end-line, lines.length)
     hold back target
 
-  firm line-runes, to-runes(lines.get(end-line))
+  firm line-units, units-of(lines.get(end-line))
   flex col, target.end.column
 
   walk test
-    hook test, and(is-above(missing, 0), is-below(col, line-runes.length))
+    hook test, and(is-above(missing, 0), is-below(col, line-units.length))
     hook hold
-      firm ch, line-runes.get(col)
+      firm ch, line-units.get(col)
 
       fork test, is-equal(ch, 41)
         hold
@@ -347,6 +487,178 @@ task reindent-block, mark private
 
   back output.join('\n')
 
+task node-leading-comments, mark private
+  take item, like node
+  like list, like comment
+
+  sift item
+    case group
+      link comments
+
+      sift comments
+        case some
+          link found
+          back found
+        case none
+          back make list
+    case text
+      link comments
+
+      sift comments
+        case some
+          link found
+          back found
+        case none
+          back make list
+    case integer
+      link comments
+
+      sift comments
+        case some
+          link found
+          back found
+        case none
+          back make list
+    case decimal
+      link comments
+
+      sift comments
+        case some
+          link found
+          back found
+        case none
+          back make list
+    case radix
+      link comments
+
+      sift comments
+        case some
+          link found
+          back found
+        case none
+          back make list
+    miss back make list
+
+task node-trailing-comments, mark private
+  take item, like node
+  like list, like comment
+
+  sift item
+    case group
+      link trailing-comments
+
+      sift trailing-comments
+        case some
+          link found
+          back found
+        case none
+          back make list
+    miss back make list
+
+task collect-subtree-comments, mark private
+  take item, like node
+  take out, like list, like text
+  like void
+
+  walk node-leading-comments(item)
+    take entry
+    firm cleaned, trim(entry.text)
+
+    fork test, is-unequal(cleaned, '')
+      hold
+        out.push(cleaned)
+
+  sift item
+    case group
+      link nodes
+
+      walk nodes
+        take child
+        collect-subtree-comments(child, out)
+    case name
+      link parts
+
+      walk parts
+        take part
+        collect-subtree-comments(part, out)
+    case text
+      link parts
+
+      walk parts
+        take part
+        collect-subtree-comments(part, out)
+    case interpolation
+      link group
+
+      sift group
+        case some
+          link inner
+          collect-subtree-comments(inner, out)
+        case none
+          void
+    miss void
+
+  walk node-trailing-comments(item)
+    take entry
+    firm cleaned, trim(entry.text)
+
+    fork test, is-unequal(cleaned, '')
+      hold
+        out.push(cleaned)
+
+task replacement-keeps-comments, mark private
+  take root-group, like node
+  take replacement, like text
+  like boolean
+
+  flex comments, like list, like text
+    make list
+
+  # Leading comments attached directly to `root-group` itself sit
+  # BEFORE `whole-span.start` and are not part of the replaced span,
+  # so check only comments inside `root-group`'s children and its
+  # own trailing comments.
+  sift root-group
+    case group
+      link nodes
+
+      walk nodes
+        take child
+        collect-subtree-comments(child, comments)
+    miss void
+
+  walk node-trailing-comments(root-group)
+    take entry
+    firm cleaned, trim(entry.text)
+
+    fork test, is-unequal(cleaned, '')
+      hold
+        comments.push(cleaned)
+
+  walk comments
+    take comment-text
+
+    fork test, not(contains(replacement, comment-text))
+      hold back false
+
+  back true
+
+task push-comment-lines, mark private
+  take items, like list, like comment
+  take target-indent, like number
+  take out, like list, like text
+  like void
+
+  firm pad, repeat(' ', target-indent)
+
+  walk items
+    take entry
+    firm cleaned, trim(entry.text)
+
+    fork test, is-unequal(cleaned, '')
+      hold
+        out.push('{pad}{cleaned}')
+
 task render-body-nodes, mark private
   take nodes, like list, like node
   take start-index, like number
@@ -361,6 +673,7 @@ task render-body-nodes, mark private
     hook test, is-below(index, nodes.length)
     hook hold
       firm stmt-node, nodes.get(index)
+      push-comment-lines(node-leading-comments(stmt-node), target-indent, rendered-items)
       firm stmt-span, complete-span(lines, span-of-whole(stmt-node))
       firm raw-slice, slice-source-span(lines, stmt-span)
 
@@ -370,6 +683,7 @@ task render-body-nodes, mark private
           firm full-raw, '{leading}{raw-slice}'
           rendered-items.push(reindent-block(full-raw, target-indent))
 
+      push-comment-lines(node-trailing-comments(stmt-node), target-indent, rendered-items)
       save index, add(index, 1)
 
   back rendered-items.join('\n')
@@ -543,12 +857,19 @@ task rewrite-fork-test, mark private
         hold
           save replacement, 'case {only.cond-text}\n{body-text}'
 
+      flex chosen-fix, like maybe, like span
+        make some, whole-span
+
+      fork test, not(replacement-keeps-comments(group, replacement))
+        hold
+          save chosen-fix, make none
+
       back
         make some
           make surface-syntax-finding
             bind message, 'use `case <condition>` instead of legacy `fork test` / `hold`'
             bind span, whole-span
-            bind fix-span, make some, whole-span
+            bind fix-span, chosen-fix
             bind fix-text, replacement
 
   # Multi-branch `fork test` -> wrapping `fork / case ... / miss`
@@ -575,13 +896,21 @@ task rewrite-fork-test, mark private
         hold
           out-lines.push(miss-text)
 
+  firm multi-replacement, out-lines.join('\n')
+  flex multi-fix, like maybe, like span
+    make some, whole-span
+
+  fork test, not(replacement-keeps-comments(group, multi-replacement))
+    hold
+      save multi-fix, make none
+
   back
     make some
       make surface-syntax-finding
         bind message, 'use wrapping `fork` with `case` / `miss` arms instead of legacy `fork test`'
         bind span, whole-span
-        bind fix-span, make some, whole-span
-        bind fix-text, out-lines.join('\n')
+        bind fix-span, multi-fix
+        bind fix-text, multi-replacement
 
 task rewrite-walk-test, mark private
   take group, like node
@@ -679,13 +1008,21 @@ task rewrite-walk-test, mark private
     hold
       out-lines.push(body-text)
 
+  firm walk-replacement, out-lines.join('\n')
+  flex walk-fix, like maybe, like span
+    make some, whole-span
+
+  fork test, not(replacement-keeps-comments(group, walk-replacement))
+    hold
+      save walk-fix, make none
+
   back
     make some
       make surface-syntax-finding
         bind message, 'use `walk case, <condition>` instead of legacy `walk test` / `hook test` / `hook hold`'
         bind span, whole-span
-        bind fix-span, make some, whole-span
-        bind fix-text, out-lines.join('\n')
+        bind fix-span, walk-fix
+        bind fix-text, walk-replacement
 
 task scan-prefer-case-fork, mark private
   take item, like node
@@ -726,7 +1063,7 @@ task check-prefer-case-fork
 
   flex out, like list, like surface-syntax-finding
     make list
-  firm lines, split(source, '\n')
+  firm lines, split-source-lines(source)
 
   sift tree
     case root
@@ -1024,7 +1361,7 @@ task check-prefer-receiver-method
 
   flex out, like list, like surface-syntax-finding
     make list
-  firm lines, split(source, '\n')
+  firm lines, split-source-lines(source)
 
   sift tree
     case root
@@ -1242,12 +1579,19 @@ task rewrite-legacy-want, mark private
           firm not-pad, repeat(' ', add(base-indent, 2))
           firm body-text, render-body-nodes(nodes, 2, lines, add(base-indent, 4))
           firm fixed, 'want\n{not-pad}not\n{body-text}'
+          flex chosen-fix, like maybe, like span
+            make some, whole-span
+
+          fork test, not(replacement-keeps-comments(group, fixed))
+            hold
+              save chosen-fix, make none
+
           back
             make some
               make surface-syntax-finding
                 bind message, 'use `want not(...)` instead of legacy `want miss`'
                 bind span, whole-span
-                bind fix-span, make some, whole-span
+                bind fix-span, chosen-fix
                 bind fix-text, fixed
 
       back
@@ -1287,12 +1631,19 @@ task rewrite-legacy-want, mark private
           firm call-pad, repeat(' ', add(base-indent, 2))
           firm body-text, render-body-nodes(nodes, 2, lines, add(base-indent, 4))
           firm fixed, 'want\n{call-pad}is-equal\n{body-text}'
+          flex chosen-fix, like maybe, like span
+            make some, whole-span
+
+          fork test, not(replacement-keeps-comments(group, fixed))
+            hold
+              save chosen-fix, make none
+
           back
             make some
               make surface-syntax-finding
                 bind message, 'use `want is-equal(...)` instead of legacy `want equal`'
                 bind span, whole-span
-                bind fix-span, make some, whole-span
+                bind fix-span, chosen-fix
                 bind fix-text, fixed
 
       back
@@ -1476,7 +1827,7 @@ task check-prefer-want-expression
     make want-lint-collector
       bind out, make list
 
-  firm lines, split(source, '\n')
+  firm lines, split-source-lines(source)
 
   sift tree
     case root
@@ -1549,7 +1900,7 @@ task check-prefer-sift-case-take
     make want-lint-collector
       bind out, make list
 
-  firm lines, split(source, '\n')
+  firm lines, split-source-lines(source)
 
   sift tree
     case root

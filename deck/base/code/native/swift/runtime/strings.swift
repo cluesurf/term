@@ -20,7 +20,13 @@ enum strings {
     static func endsWith(_ s: String, _ suffix: String) -> Bool { return s.hasSuffix(suffix) }
     static func replace(_ s: String, _ from: String, _ to: String) -> String { return s.replacingOccurrences(of: from, with: to) }
     static func slice(_ s: String, _ start: Int, _ end: Int) -> String {
-        let characters = Array(s)
-        return String(characters[start..<end])
+        let clampedStart = max(0, start)
+        let clampedEnd = max(clampedStart, end)
+        if clampedStart >= clampedEnd { return "" }
+        if let startIdx = s.index(s.startIndex, offsetBy: clampedStart, limitedBy: s.endIndex) {
+            let endIdx = s.index(startIdx, offsetBy: clampedEnd - clampedStart, limitedBy: s.endIndex) ?? s.endIndex
+            return String(s[startIdx..<endIdx])
+        }
+        return ""
     }
 }

@@ -35,9 +35,6 @@ load ../compile/node
   find expression-span
   find template-part
 
-load ../compile/node/reach
-  find reach-statements
-
 # ---- diagnostic helpers ----
 task zero-span, mark private
   take file, like text
@@ -638,7 +635,426 @@ task expression-query-description, mark private
 
     miss back ''
 
-# ---- pass 1 call-graph propagation ----
+# ---- pass 1 single-pass direct scan + O(V + E) call-graph BFS ----
+form direct-call-scan
+  mark hide
+  mark shared
+  link reason, like text
+  link callees, like list, like text
+  link seen
+    like hash
+      like text
+      like boolean
+
+task record-direct-callee, mark private
+  take callee, like expression
+  take scan, like direct-call-scan
+  like void
+
+  firm direct, callee-direct-name(callee)
+
+  fork test
+    and
+      is-unequal(direct, '')
+      not(scan.seen.has(direct))
+    hold
+      save scan.seen.{direct}, true
+      scan.callees.push(direct)
+
+task scan-alloc-expression, mark private
+  take node, like expression
+  take empty-alloc
+    like hash
+      like text
+      like text
+  take scan, like direct-call-scan
+  like void
+
+  fork test, is-unequal(scan.reason, '')
+    hold back
+
+  firm direct-reason, expression-allocation-reason(node, empty-alloc)
+
+  fork test, is-unequal(direct-reason, '')
+    hold
+      save scan.reason, direct-reason
+      back
+
+  sift node
+    case binary
+      scan-alloc-expression(left, empty-alloc, scan)
+      scan-alloc-expression(right, empty-alloc, scan)
+
+    case unary
+      scan-alloc-expression(operand, empty-alloc, scan)
+
+    case call
+      record-direct-callee(callee, scan)
+      scan-alloc-expression(callee, empty-alloc, scan)
+
+      walk args
+        take argument
+        scan-alloc-expression(argument, empty-alloc, scan)
+
+    case array
+      walk items
+        take item
+        scan-alloc-expression(item, empty-alloc, scan)
+
+    case map
+      walk entries
+        take entry
+        scan-alloc-expression(entry.key, empty-alloc, scan)
+        scan-alloc-expression(entry.value, empty-alloc, scan)
+
+    case record
+      walk fields
+        take field
+        scan-alloc-expression(field.value, empty-alloc, scan)
+
+      walk positional
+        take item
+        scan-alloc-expression(item, empty-alloc, scan)
+
+    case member
+      scan-alloc-expression(target, empty-alloc, scan)
+
+      sift index
+        case some
+          link index-expression
+          scan-alloc-expression(index-expression, empty-alloc, scan)
+        case none
+          firm nothing, 0
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            scan-alloc-expression(value, empty-alloc, scan)
+          case chunk
+            turn next
+
+    case await
+      scan-alloc-expression(expr, empty-alloc, scan)
+
+    case conditional
+      walk branches
+        take branch
+        scan-alloc-expression(branch.cond, empty-alloc, scan)
+        scan-alloc-expression(branch.value, empty-alloc, scan)
+
+      sift otherwise
+        case some
+          link fallback-expression
+          scan-alloc-expression(fallback-expression, empty-alloc, scan)
+        case none
+          firm nothing, 0
+
+    case closure
+      scan-alloc-statements(body, empty-alloc, scan)
+
+    miss back
+
+task scan-alloc-statements, mark private
+  take statements, like list, like statement
+  take empty-alloc
+    like hash
+      like text
+      like text
+  take scan, like direct-call-scan
+  like void
+
+  walk statements
+    take item
+
+    fork test, is-unequal(scan.reason, '')
+      hold back
+
+    sift item
+      case let
+        scan-alloc-expression(init, empty-alloc, scan)
+
+      case assign
+        scan-alloc-expression(target, empty-alloc, scan)
+        scan-alloc-expression(value, empty-alloc, scan)
+
+      case expression
+        scan-alloc-expression(expr, empty-alloc, scan)
+
+      case if
+        walk branches
+          take branch
+          scan-alloc-expression(branch.cond, empty-alloc, scan)
+          scan-alloc-statements(branch.body, empty-alloc, scan)
+
+        sift otherwise
+          case some
+            link else-body
+            scan-alloc-statements(else-body, empty-alloc, scan)
+          case none
+            firm nothing, 0
+
+      case match
+        scan-alloc-expression(subject, empty-alloc, scan)
+
+        walk cases
+          take match-arm
+          scan-alloc-statements(match-arm.body, empty-alloc, scan)
+
+        sift otherwise
+          case some
+            link miss-body
+            scan-alloc-statements(miss-body, empty-alloc, scan)
+          case none
+            firm nothing, 0
+
+      case while
+        scan-alloc-expression(cond, empty-alloc, scan)
+        scan-alloc-statements(body, empty-alloc, scan)
+
+      case for-each
+        scan-alloc-expression(iterable, empty-alloc, scan)
+        scan-alloc-statements(body, empty-alloc, scan)
+
+      case return
+        sift value
+          case some
+            link returned-expression
+            scan-alloc-expression(returned-expression, empty-alloc, scan)
+          case none
+            firm nothing, 0
+
+      case guard
+        scan-alloc-statements(body, empty-alloc, scan)
+
+        sift catch
+          case some
+            link clause
+            scan-alloc-statements(clause.body, empty-alloc, scan)
+          case none
+            firm nothing, 0
+
+      case throw
+        scan-alloc-expression(value, empty-alloc, scan)
+
+      case function
+        fork test, not(stub)
+          hold
+            scan-alloc-statements(body, empty-alloc, scan)
+
+      miss turn next
+
+task scan-query-expression, mark private
+  take node, like expression
+  take empty-query
+    like hash
+      like text
+      like text
+  take scan, like direct-call-scan
+  like void
+
+  fork test, is-unequal(scan.reason, '')
+    hold back
+
+  firm direct-query, expression-query-description(node, empty-query)
+
+  fork test, is-unequal(direct-query, '')
+    hold
+      save scan.reason, direct-query
+      back
+
+  sift node
+    case binary
+      scan-query-expression(left, empty-query, scan)
+      scan-query-expression(right, empty-query, scan)
+
+    case unary
+      scan-query-expression(operand, empty-query, scan)
+
+    case call
+      record-direct-callee(callee, scan)
+      scan-query-expression(callee, empty-query, scan)
+
+      walk args
+        take argument
+        scan-query-expression(argument, empty-query, scan)
+
+    case array
+      walk items
+        take item
+        scan-query-expression(item, empty-query, scan)
+
+    case map
+      walk entries
+        take entry
+        scan-query-expression(entry.key, empty-query, scan)
+        scan-query-expression(entry.value, empty-query, scan)
+
+    case record
+      walk fields
+        take field
+        scan-query-expression(field.value, empty-query, scan)
+
+      walk positional
+        take item
+        scan-query-expression(item, empty-query, scan)
+
+    case member
+      scan-query-expression(target, empty-query, scan)
+
+      sift index
+        case some
+          link index-expression
+          scan-query-expression(index-expression, empty-query, scan)
+        case none
+          firm nothing, 0
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            scan-query-expression(value, empty-query, scan)
+          case chunk
+            turn next
+
+    case await
+      scan-query-expression(expr, empty-query, scan)
+
+    case conditional
+      walk branches
+        take branch
+        scan-query-expression(branch.cond, empty-query, scan)
+        scan-query-expression(branch.value, empty-query, scan)
+
+      sift otherwise
+        case some
+          link fallback-expression
+          scan-query-expression(fallback-expression, empty-query, scan)
+        case none
+          firm nothing, 0
+
+    case closure
+      scan-query-statements(body, empty-query, scan)
+
+    miss back
+
+task scan-query-statements, mark private
+  take statements, like list, like statement
+  take empty-query
+    like hash
+      like text
+      like text
+  take scan, like direct-call-scan
+  like void
+
+  walk statements
+    take item
+
+    fork test, is-unequal(scan.reason, '')
+      hold back
+
+    sift item
+      case let
+        scan-query-expression(init, empty-query, scan)
+
+      case assign
+        scan-query-expression(target, empty-query, scan)
+        scan-query-expression(value, empty-query, scan)
+
+      case expression
+        scan-query-expression(expr, empty-query, scan)
+
+      case if
+        walk branches
+          take branch
+          scan-query-expression(branch.cond, empty-query, scan)
+          scan-query-statements(branch.body, empty-query, scan)
+
+        sift otherwise
+          case some
+            link else-body
+            scan-query-statements(else-body, empty-query, scan)
+          case none
+            firm nothing, 0
+
+      case match
+        scan-query-expression(subject, empty-query, scan)
+
+        walk cases
+          take match-arm
+          scan-query-statements(match-arm.body, empty-query, scan)
+
+        sift otherwise
+          case some
+            link miss-body
+            scan-query-statements(miss-body, empty-query, scan)
+          case none
+            firm nothing, 0
+
+      case while
+        scan-query-expression(cond, empty-query, scan)
+        scan-query-statements(body, empty-query, scan)
+
+      case for-each
+        scan-query-expression(iterable, empty-query, scan)
+        scan-query-statements(body, empty-query, scan)
+
+      case return
+        sift value
+          case some
+            link returned-expression
+            scan-query-expression(returned-expression, empty-query, scan)
+          case none
+            firm nothing, 0
+
+      case guard
+        scan-query-statements(body, empty-query, scan)
+
+        sift catch
+          case some
+            link clause
+            scan-query-statements(clause.body, empty-query, scan)
+          case none
+            firm nothing, 0
+
+      case throw
+        scan-query-expression(value, empty-query, scan)
+
+      case function
+        fork test, not(stub)
+          hold
+            scan-query-statements(body, empty-query, scan)
+
+      miss turn next
+
+form reverse-call-graph
+  mark hide
+  mark shared
+  link edges
+    like hash
+      like text
+      like list, like text
+
+task add-reverse-caller-edge, mark private
+  take graph, like reverse-call-graph
+  take callee, like text
+  take caller, like text
+  like void
+
+  fork test, graph.edges.has(callee)
+    hold
+      firm bucket, graph.edges.get(callee)
+      bucket.push(caller)
+    miss
+      flex bucket, like list, like text
+        make list
+      bucket.push(caller)
+      save graph.edges.{callee}, bucket
+
 task collect-allocating-tasks, mark private
   take program, like list, like statement
   like hash
@@ -646,9 +1062,15 @@ task collect-allocating-tasks, mark private
     like text
 
   flex allocating, make hash
-  flex empty-skips, make list
+  flex empty-alloc, make hash
+  firm graph
+    make reverse-call-graph
+      bind edges, make hash
+  flex queue, like list, like text
+    make list
 
-  # direct allocations first
+  # single direct walk per function extracts direct allocation
+  # or callee list without reach-statements cloning
   walk program
     take top-statement
 
@@ -661,56 +1083,45 @@ task collect-allocating-tasks, mark private
         fork test, is-stub
           hold turn next
 
-        firm reached, reach-statements(task-body, empty-skips)
+        firm scan
+          make direct-call-scan
+            bind reason, ''
+            bind callees, make list
+            bind seen, make hash
 
-        walk reached.expressions
-          take inner-expression
-          firm reason, expression-allocation-reason(inner-expression, allocating)
-          fork test, is-unequal(reason, '')
-            hold
-              save allocating.{task-name}, reason
+        scan-alloc-statements(task-body, empty-alloc, scan)
 
-              halt
+        fork test, is-unequal(scan.reason, '')
+          hold
+            save allocating.{task-name}, scan.reason
+            queue.push(task-name)
+          miss
+            walk scan.callees
+              take callee
+              add-reverse-caller-edge(graph, callee, task-name)
 
       miss turn next
 
-  # transitive fixed-point propagation
-  flex changed, true
-  flex pass-index, 0
-  firm pass-limit, add(program.length, 1)
+  # O(V + E) reverse-call-graph BFS worklist propagation
+  flex head, 0
 
   walk test
-    hook test, and(changed, is-below(pass-index, pass-limit))
+    hook test, is-below(head, queue.length)
     hook hold
-      save changed, false
+      firm callee, queue.get(head)
+      save head, add(head, 1)
 
-      walk program
-        take top-statement
+      fork test, graph.edges.has(callee)
+        hold
+          firm callee-reason, allocating.get(callee)
 
-        sift top-statement
-          case function
-            link name, name task-name
-            link body, name task-body
-            link stub, name is-stub
+          walk graph.edges.get(callee)
+            take caller
 
-            fork test, or(is-stub, allocating.has(task-name))
-              hold turn next
-
-            firm reached, reach-statements(task-body, empty-skips)
-
-            walk reached.expressions
-              take inner-expression
-              firm reason, expression-allocation-reason(inner-expression, allocating)
-              fork test, is-unequal(reason, '')
-                hold
-                  save allocating.{task-name}, reason
-                  save changed, true
-
-                  halt
-
-          miss turn next
-
-      save pass-index, add(pass-index, 1)
+            fork test, not(allocating.has(caller))
+              hold
+                save allocating.{caller}, 'transitive allocation via `{callee}` ({callee-reason})'
+                queue.push(caller)
 
   back allocating
 
@@ -721,9 +1132,13 @@ task collect-querying-tasks, mark private
     like text
 
   flex querying, make hash
-  flex empty-skips, make list
+  flex empty-query, make hash
+  firm graph
+    make reverse-call-graph
+      bind edges, make hash
+  flex queue, like list, like text
+    make list
 
-  # direct database queries first
   walk program
     take top-statement
 
@@ -736,58 +1151,503 @@ task collect-querying-tasks, mark private
         fork test, is-stub
           hold turn next
 
-        firm reached, reach-statements(task-body, empty-skips)
+        firm scan
+          make direct-call-scan
+            bind reason, ''
+            bind callees, make list
+            bind seen, make hash
 
-        walk reached.expressions
-          take inner-expression
-          firm description, expression-query-description(inner-expression, querying)
-          fork test, is-unequal(description, '')
-            hold
-              save querying.{task-name}, description
+        scan-query-statements(task-body, empty-query, scan)
 
-              halt
+        fork test, is-unequal(scan.reason, '')
+          hold
+            save querying.{task-name}, scan.reason
+            queue.push(task-name)
+          miss
+            walk scan.callees
+              take callee
+              add-reverse-caller-edge(graph, callee, task-name)
 
       miss turn next
 
-  # transitive fixed-point propagation
-  flex changed, true
-  flex pass-index, 0
-  firm pass-limit, add(program.length, 1)
+  fork test, is-equal(queue.length, 0)
+    hold back querying
+
+  flex head, 0
 
   walk test
-    hook test, and(changed, is-below(pass-index, pass-limit))
+    hook test, is-below(head, queue.length)
     hook hold
-      save changed, false
+      firm callee, queue.get(head)
+      save head, add(head, 1)
 
-      walk program
-        take top-statement
+      fork test, graph.edges.has(callee)
+        hold
+          firm callee-description, querying.get(callee)
 
-        sift top-statement
-          case function
-            link name, name task-name
-            link body, name task-body
-            link stub, name is-stub
+          walk graph.edges.get(callee)
+            take caller
 
-            fork test, or(is-stub, querying.has(task-name))
-              hold turn next
-
-            firm reached, reach-statements(task-body, empty-skips)
-
-            walk reached.expressions
-              take inner-expression
-              firm description, expression-query-description(inner-expression, querying)
-              fork test, is-unequal(description, '')
-                hold
-                  save querying.{task-name}, description
-                  save changed, true
-
-                  halt
-
-          miss turn next
-
-      save pass-index, add(pass-index, 1)
+            fork test, not(querying.has(caller))
+              hold
+                save querying.{caller}, 'transitive query via `{callee}` ({callee-description})'
+                queue.push(caller)
 
   back querying
+
+# ---- zero-allocation fast-exit pre-scans ----
+task expression-has-loop-alloc-zero, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case binary
+      back
+        or
+          expression-has-loop-alloc-zero(left)
+          expression-has-loop-alloc-zero(right)
+    case unary
+      back expression-has-loop-alloc-zero(operand)
+    case call
+      fork test, expression-has-loop-alloc-zero(callee)
+        hold back true
+
+      walk args
+        take argument
+        fork test, expression-has-loop-alloc-zero(argument)
+          hold back true
+
+      back false
+    case array
+      walk items
+        take item
+        fork test, expression-has-loop-alloc-zero(item)
+          hold back true
+
+      back false
+    case map
+      walk entries
+        take entry
+        fork test
+          or
+            expression-has-loop-alloc-zero(entry.key)
+            expression-has-loop-alloc-zero(entry.value)
+          hold back true
+
+      back false
+    case record
+      walk fields
+        take field
+        fork test, expression-has-loop-alloc-zero(field.value)
+          hold back true
+
+      walk positional
+        take item
+        fork test, expression-has-loop-alloc-zero(item)
+          hold back true
+
+      back false
+    case member
+      fork test, expression-has-loop-alloc-zero(target)
+        hold back true
+
+      sift index
+        case some
+          link index-expression
+          back expression-has-loop-alloc-zero(index-expression)
+        case none
+          back false
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            fork test, expression-has-loop-alloc-zero(value)
+              hold back true
+          case chunk
+            turn next
+
+      back false
+    case await
+      back expression-has-loop-alloc-zero(expr)
+    case conditional
+      walk branches
+        take branch
+        fork test
+          or
+            expression-has-loop-alloc-zero(branch.cond)
+            expression-has-loop-alloc-zero(branch.value)
+          hold back true
+
+      sift otherwise
+        case some
+          link fallback-expression
+          back expression-has-loop-alloc-zero(fallback-expression)
+        case none
+          back false
+    case closure
+      back statements-have-loop-alloc-zero(body)
+    miss back false
+
+task statements-have-loop-alloc-zero, mark private
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        fork test, expression-has-loop-alloc-zero(init)
+          hold back true
+      case assign
+        fork test
+          or
+            expression-has-loop-alloc-zero(target)
+            expression-has-loop-alloc-zero(value)
+          hold back true
+      case expression
+        fork test, expression-has-loop-alloc-zero(expr)
+          hold back true
+      case if
+        walk branches
+          take branch
+          fork test
+            or
+              expression-has-loop-alloc-zero(branch.cond)
+              statements-have-loop-alloc-zero(branch.body)
+            hold back true
+
+        sift otherwise
+          case some
+            link else-body
+            fork test, statements-have-loop-alloc-zero(else-body)
+              hold back true
+          case none
+            firm nothing, 0
+      case match
+        fork test, expression-has-loop-alloc-zero(subject)
+          hold back true
+
+        walk cases
+          take match-arm
+          fork test, statements-have-loop-alloc-zero(match-arm.body)
+            hold back true
+
+        sift otherwise
+          case some
+            link miss-body
+            fork test, statements-have-loop-alloc-zero(miss-body)
+              hold back true
+          case none
+            firm nothing, 0
+      case while
+        fork test, clauses-declare-alloc-zero(must)
+          hold back true
+        fork test
+          or
+            expression-has-loop-alloc-zero(cond)
+            statements-have-loop-alloc-zero(body)
+          hold back true
+      case for-each
+        fork test, clauses-declare-alloc-zero(must)
+          hold back true
+        fork test
+          or
+            expression-has-loop-alloc-zero(iterable)
+            statements-have-loop-alloc-zero(body)
+          hold back true
+      case return
+        sift value
+          case some
+            link returned-expression
+            fork test, expression-has-loop-alloc-zero(returned-expression)
+              hold back true
+          case none
+            firm nothing, 0
+      case guard
+        fork test, statements-have-loop-alloc-zero(body)
+          hold back true
+
+        sift catch
+          case some
+            link clause
+            fork test, statements-have-loop-alloc-zero(clause.body)
+              hold back true
+          case none
+            firm nothing, 0
+      case throw
+        fork test, expression-has-loop-alloc-zero(value)
+          hold back true
+      case function
+        fork test, not(stub)
+          hold
+            fork test
+              or
+                task-is-marked-alloc-zero(twin-sort, result-width, declared-capabilities, have, must)
+                statements-have-loop-alloc-zero(body)
+              hold back true
+      miss turn next
+
+  back false
+
+task program-has-alloc-zero, mark private
+  take program, like list, like statement
+  like boolean
+
+  walk program
+    take top-statement
+
+    sift top-statement
+      case function
+        link body, name task-body
+        link stub, name is-stub
+        link twin-sort, name task-twin-sort
+        link result-width, name task-result-width
+        link declared-capabilities, name task-capabilities
+        link have, name task-have
+        link must, name task-must
+
+        fork test, is-stub
+          hold turn next
+
+        fork test
+          task-is-marked-alloc-zero task-twin-sort
+            task-result-width
+            task-capabilities
+            task-have
+            task-must
+          hold back true
+
+        fork test, statements-have-loop-alloc-zero(task-body)
+          hold back true
+
+      miss turn next
+
+  back false
+
+task expression-has-direct-query, mark private
+  take node, like expression
+  take empty-query
+    like hash
+      like text
+      like text
+  like boolean
+
+  fork test, is-unequal(expression-query-description(node, empty-query), '')
+    hold back true
+
+  sift node
+    case binary
+      back
+        or
+          expression-has-direct-query(left, empty-query)
+          expression-has-direct-query(right, empty-query)
+    case unary
+      back expression-has-direct-query(operand, empty-query)
+    case call
+      fork test, expression-has-direct-query(callee, empty-query)
+        hold back true
+
+      walk args
+        take argument
+        fork test, expression-has-direct-query(argument, empty-query)
+          hold back true
+
+      back false
+    case array
+      walk items
+        take item
+        fork test, expression-has-direct-query(item, empty-query)
+          hold back true
+
+      back false
+    case map
+      walk entries
+        take entry
+        fork test
+          or
+            expression-has-direct-query(entry.key, empty-query)
+            expression-has-direct-query(entry.value, empty-query)
+          hold back true
+
+      back false
+    case record
+      walk fields
+        take field
+        fork test, expression-has-direct-query(field.value, empty-query)
+          hold back true
+
+      walk positional
+        take item
+        fork test, expression-has-direct-query(item, empty-query)
+          hold back true
+
+      back false
+    case member
+      fork test, expression-has-direct-query(target, empty-query)
+        hold back true
+
+      sift index
+        case some
+          link index-expression
+          back expression-has-direct-query(index-expression, empty-query)
+        case none
+          back false
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            fork test, expression-has-direct-query(value, empty-query)
+              hold back true
+          case chunk
+            turn next
+
+      back false
+    case await
+      back expression-has-direct-query(expr, empty-query)
+    case conditional
+      walk branches
+        take branch
+        fork test
+          or
+            expression-has-direct-query(branch.cond, empty-query)
+            expression-has-direct-query(branch.value, empty-query)
+          hold back true
+
+      sift otherwise
+        case some
+          link fallback-expression
+          back expression-has-direct-query(fallback-expression, empty-query)
+        case none
+          back false
+    case closure
+      back statements-have-direct-query(body, empty-query)
+    miss back false
+
+task statements-have-direct-query, mark private
+  take statements, like list, like statement
+  take empty-query
+    like hash
+      like text
+      like text
+  like boolean
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        fork test, expression-has-direct-query(init, empty-query)
+          hold back true
+      case assign
+        fork test
+          or
+            expression-has-direct-query(target, empty-query)
+            expression-has-direct-query(value, empty-query)
+          hold back true
+      case expression
+        fork test, expression-has-direct-query(expr, empty-query)
+          hold back true
+      case if
+        walk branches
+          take branch
+          fork test
+            or
+              expression-has-direct-query(branch.cond, empty-query)
+              statements-have-direct-query(branch.body, empty-query)
+            hold back true
+
+        sift otherwise
+          case some
+            link else-body
+            fork test, statements-have-direct-query(else-body, empty-query)
+              hold back true
+          case none
+            firm nothing, 0
+      case match
+        fork test, expression-has-direct-query(subject, empty-query)
+          hold back true
+
+        walk cases
+          take match-arm
+          fork test, statements-have-direct-query(match-arm.body, empty-query)
+            hold back true
+
+        sift otherwise
+          case some
+            link miss-body
+            fork test, statements-have-direct-query(miss-body, empty-query)
+              hold back true
+          case none
+            firm nothing, 0
+      case while
+        fork test
+          or
+            expression-has-direct-query(cond, empty-query)
+            statements-have-direct-query(body, empty-query)
+          hold back true
+      case for-each
+        fork test
+          or
+            expression-has-direct-query(iterable, empty-query)
+            statements-have-direct-query(body, empty-query)
+          hold back true
+      case return
+        sift value
+          case some
+            link returned-expression
+            fork test, expression-has-direct-query(returned-expression, empty-query)
+              hold back true
+          case none
+            firm nothing, 0
+      case guard
+        fork test, statements-have-direct-query(body, empty-query)
+          hold back true
+
+        sift catch
+          case some
+            link clause
+            fork test, statements-have-direct-query(clause.body, empty-query)
+              hold back true
+          case none
+            firm nothing, 0
+      case throw
+        fork test, expression-has-direct-query(value, empty-query)
+          hold back true
+      case function
+        fork test, not(stub)
+          hold
+            fork test, statements-have-direct-query(body, empty-query)
+              hold back true
+      miss turn next
+
+  back false
+
+task program-has-direct-query, mark private
+  take program, like list, like statement
+  like boolean
+
+  flex empty-query, make hash
+
+  walk program
+    take top-statement
+
+    sift top-statement
+      case function
+        link body, name task-body
+        link stub, name is-stub
+
+        fork test, is-stub
+          hold turn next
+
+        fork test, statements-have-direct-query(task-body, empty-query)
+          hold back true
+
+      miss turn next
+
+  back false
 
 # ---- pass 2 flow-aware resource walking ----
 form task-resource-counters, mark shared
@@ -1590,10 +2450,13 @@ task check-alloc-zero
   take file, like text
   like list, like diagnostic
 
-  firm allocating, collect-allocating-tasks(program)
-
-  flex empty-querying, make hash
   flex diagnostics, make list
+
+  fork test, not(program-has-alloc-zero(program))
+    hold back diagnostics
+
+  firm allocating, collect-allocating-tasks(program)
+  flex empty-querying, make hash
 
   walk program
     take top-statement
@@ -1714,9 +2577,13 @@ task check-n-plus-one-queries
   take file, like text
   like list, like diagnostic
 
+  flex diagnostics, make list
+
+  fork test, not(program-has-direct-query(program))
+    hold back diagnostics
+
   flex empty-allocating, make hash
   firm querying, collect-querying-tasks(program)
-  flex diagnostics, make list
 
   walk program
     take top-statement
@@ -1833,9 +2700,117 @@ task check-task-query-budget
   back diagnostics
 
 # Combined gate entry point for `program-gate.term`.
+# Fast-exits in O(F) when zero functions or loops declare `alloc 0`
+# and zero functions issue direct database queries.
 task check-resource-bounds
   take program, like list, like statement
   take file, like text
   like list, like diagnostic
 
-  back audit-resource-bounds(program, file).diagnostics
+  flex diagnostics, make list
+  firm has-alloc-zero, program-has-alloc-zero(program)
+  firm has-direct-query, program-has-direct-query(program)
+
+  fork test, and(not(has-alloc-zero), not(has-direct-query))
+    hold back diagnostics
+
+  flex allocating, make hash
+
+  fork test, has-alloc-zero
+    hold
+      save allocating, collect-allocating-tasks(program)
+
+  flex querying, make hash
+
+  fork test, has-direct-query
+    hold
+      save querying, collect-querying-tasks(program)
+
+  walk program
+    take top-statement
+
+    sift top-statement
+      case function
+        link name, name task-name
+        link body, name task-body
+        link stub, name is-stub
+        link span, name task-span
+        link twin-sort, name task-twin-sort
+        link result-width, name task-result-width
+        link declared-capabilities, name task-capabilities
+        link have, name task-have
+        link must, name task-must
+
+        fork test, is-stub
+          hold turn next
+
+        firm alloc-zero-marked
+          task-is-marked-alloc-zero task-twin-sort
+            task-result-width
+            task-capabilities
+            task-have
+            task-must
+        flex query-budget, extract-query-budget-from-clauses(task-have)
+
+        fork test, is-below(query-budget, 0)
+          hold
+            save query-budget, extract-query-budget-from-clauses(task-must)
+
+        fork test
+          and
+            not(has-direct-query)
+            not(alloc-zero-marked)
+            not(statements-have-loop-alloc-zero(task-body))
+          hold turn next
+
+        flex from, file
+
+        sift task-span.file
+          case some
+            link written
+            save from, written
+          case none
+            firm nothing, 0
+
+        firm counters
+          make task-resource-counters
+            bind direct-queries, 0
+            bind in-loop-queries, 0
+
+        audit-statements-resources task-body
+          task-name
+          from
+          alloc-zero-marked
+          0
+          ''
+          false
+          allocating
+          querying
+          counters
+          diagnostics
+
+        fork test, is-minimum(query-budget, 0)
+          hold
+            fork test, is-above(counters.in-loop-queries, 0)
+              hold
+                diagnostics.push
+                  report-resource-error
+                    make effect-error
+                    from
+                    task-span
+                    'task "{task-name}" violates `query-budget({query-budget})`: unbounded loop issues queries per iteration'
+                    'hoist database queries out of loops so static query count stays within {query-budget}'
+              miss
+                fork test, is-above(counters.direct-queries, query-budget)
+                  hold
+                    diagnostics.push
+                      report-resource-error
+                        make effect-error
+                        from
+                        task-span
+                        'task "{task-name}" issues {counters.direct-queries} static queries, exceeding `query-budget({query-budget})`'
+                        'combine queries or raise the declared `query-budget` bound'
+
+      miss turn next
+
+  back diagnostics

@@ -129,6 +129,12 @@ load ./symbol/index
   find build-index
   find find-name
   find occurrences-of
+  find incremental-symbol-postings
+  find make-symbol-postings
+  find update-file-postings-from-text
+  find remove-file-postings
+  find query-symbol-postings
+  find symbol-posting
 
 dock load
   # the call package's ports, never its TypeScript faces
@@ -148,6 +154,23 @@ form kept-defs
 form file-stamp
   link mtime, like number
   link size, like number
+
+# cached parsed manifest metadata per canonical package root so
+# `resolve-workspace-import` and `discover-roots-for` never re-read
+# `deck.term` from disk repeatedly
+form kept-manifest
+  link mtime, like number
+  link size, like number
+  link name, like text
+  link code-root, like text
+  link linked-dirs, like list, like text
+
+# cached milled `file-index` keyed by content hash so repeated
+# `importers-of` / `find-references` / `rename` queries skip
+# re-milling unchanged importer files
+form kept-file-index
+  link text-hash, like text
+  link entry, like maybe, like file-index
 
 # the version of a file that was last indexed into the
 # reverse-import graph: open buffers track a content hash,
@@ -237,6 +260,40 @@ form workspace, mark shared
   # persistent parse memo reused across incremental
   # reverse-import updates
   link import-parse, like parse-memo
+  # cached package manifests keyed by canonical package root
+  link manifests
+    like hash
+      like text
+      like kept-manifest
+  # O(1) declared package name -> canonical package root lookup
+  link package-names
+    like hash
+      like text
+      like text
+  # bounded 512-entry LRU cache of milled file indexes
+  link file-indexes
+    like hash
+      like text
+      like kept-file-index
+  # incremental file-ID symbol postings index for O(1)/sub-20ms
+  # `workspace/symbol` without stat-ing untouched closed files
+  link symbol-postings, like incremental-symbol-postings
+  # canonical package roots already loaded into `symbol-postings`
+  link symbol-indexed-roots
+    like hash
+      like text
+      like boolean
+  # canonical files invalidated since the last `find-symbols` refresh
+  link symbol-dirty-files
+    like hash
+      like text
+      like boolean
+  # canonical files indexed from open editor buffers (re-checked
+  # cheaply for unsaved edits without stat-ing closed files)
+  link symbol-open-files
+    like hash
+      like text
+      like boolean
   link stats, like workspace-index-stats
 
 form file-index
@@ -753,6 +810,13 @@ task make-workspace
       bind dirty-import-files, make hash
       bind open-tracked, make hash
       bind import-parse, fresh-parse-memo(512)
+      bind manifests, make hash
+      bind package-names, make hash
+      bind file-indexes, make hash
+      bind symbol-postings, make-symbol-postings()
+      bind symbol-indexed-roots, make hash
+      bind symbol-dirty-files, make hash
+      bind symbol-open-files, make hash
       bind stats
         make workspace-index-stats
           bind reverse-index-hits, 0
@@ -817,6 +881,7 @@ task forget
 
   clear-canonical-cache()
   space.expanded.clear()
+  space.package-names.clear()
 
   fork test, is-unequal(root, '')
     hold
@@ -826,6 +891,10 @@ task forget
       space.lists.remove(canon-root)
       space.indexed-roots.remove(root)
       space.indexed-roots.remove(canon-root)
+      space.manifests.remove(root)
+      space.manifests.remove(canon-root)
+      space.symbol-indexed-roots.remove(root)
+      space.symbol-indexed-roots.remove(canon-root)
 
       flex stale-files, make list
 
@@ -842,8 +911,29 @@ task forget
       walk stale-files
         take one-file
         remove-file-imports(space, one-file)
+        space.file-indexes.remove(one-file)
+        remove-file-postings(space.symbol-postings, one-file)
+        space.symbol-dirty-files.remove(one-file)
+        space.symbol-open-files.remove(one-file)
+
+      flex stale-indexes, make list
+
+      walk space.file-indexes.keys()
+        take one-file
+        fork test
+          or
+            path-under-root(one-file, root)
+            path-under-root(one-file, canon-root)
+          hold
+            push(stale-indexes, one-file)
+
+      walk stale-indexes
+        take one-file
+        space.file-indexes.remove(one-file)
     miss
       space.lists.clear()
+      space.manifests.clear()
+      space.file-indexes.clear()
       space.importers-by-target.clear()
       space.targets-by-file.clear()
       space.import-stamps.clear()
@@ -851,6 +941,10 @@ task forget
       space.file-roots.clear()
       space.dirty-import-files.clear()
       space.open-tracked.clear()
+      save space.symbol-postings, make-symbol-postings()
+      space.symbol-indexed-roots.clear()
+      space.symbol-dirty-files.clear()
+      space.symbol-open-files.clear()
 
 # forget the file list of every package holding this file, and
 # no other: a file created or deleted in one package used to
@@ -874,6 +968,10 @@ task forget-file
     take one
     push(roots, one)
 
+  walk space.symbol-indexed-roots.keys()
+    take one
+    push(roots, one)
+
   walk roots
     take root
     flex prefix, root
@@ -888,9 +986,23 @@ task forget-file
       hold
         space.lists.remove(root)
         space.indexed-roots.remove(root)
+        space.symbol-indexed-roots.remove(root)
+
+        fork test
+          or
+            ends-with(file, '/deck.term')
+            ends-with(file, '/deck.tree')
+            ends-with(real, '/deck.term')
+            ends-with(real, '/deck.tree')
+          hold
+            space.manifests.remove(root)
+            space.package-names.clear()
 
   space.defs.remove(file)
   space.defs.remove(real)
+  space.file-indexes.remove(file)
+  space.file-indexes.remove(real)
+  save space.symbol-dirty-files.{real}, true
   remove-file-imports(space, real)
 
 # invalidate only a modified file's cached declaration metadata
@@ -905,6 +1017,9 @@ task forget-defs
 
   space.defs.remove(file)
   space.defs.remove(real)
+  space.file-indexes.remove(file)
+  space.file-indexes.remove(real)
+  save space.symbol-dirty-files.{real}, true
   mark-imports-dirty(space, real)
 
 # the build's own list, which never enters scratch, caches or
@@ -1060,13 +1175,43 @@ task is-own-reader, mark private
       is-equal(role, 'host')
       is-equal(role, 'mill')
 
+# Evict the least-recently-used entry when `file-indexes` exceeds
+# its 512-entry bound.
+task trim-file-index-cache, mark private
+  take space, like workspace
+  like void
+
+  fork test, is-maximum(space.file-indexes.size, 512)
+    hold back
+
+  walk space.file-indexes.keys()
+    take oldest-key
+    space.file-indexes.remove(oldest-key)
+
+    fork test, is-maximum(space.file-indexes.size, 512)
+      hold halt
+
 # one file milled alone, with its own role and lean flag,
-# indexed with name spans
+# indexed with name spans, memoized in a bounded 512-entry LRU
+# cache keyed by `(canonical-path, content-hash)`
 task index-file
   take space, like workspace
   take file, like text
   take body, like text
   like maybe, like file-index
+
+  firm real, canonical(file)
+  firm digest, hash-key(body)
+
+  fork test, space.file-indexes.has(real)
+    hold
+      firm kept, space.file-indexes.get(real)
+
+      fork test, is-equal(kept.text-hash, digest)
+        hold
+          space.file-indexes.remove(real)
+          space.file-indexes.set(real, kept)
+          back kept.entry
 
   firm readers, host-readers-of(space.host, file)
 
@@ -1113,6 +1258,14 @@ task index-file
   halt take
     take problem
     save outcome, no-index()
+
+  space.file-indexes.remove(real)
+  space.file-indexes.set
+    real
+    make kept-file-index
+      bind text-hash, digest
+      bind entry, outcome
+  trim-file-index-cache(space)
 
   back outcome
 
@@ -1227,16 +1380,36 @@ task first-word-after, mark private
 
   back strip-quotes(first)
 
-task read-deck-text, mark private
+# Parse `name`, `code-root`, and `linked-dirs` from `deck.term`
+# (or `deck.tree`) in a single disk read and cache the result on
+# `space.manifests` (plus `space.package-names` for O(1) import
+# resolution).
+task manifest-of-root, mark private
+  take space, like workspace
   take root, like text
-  like text
+  like kept-manifest
 
-  flex manifest, path-join(root, 'deck.term')
+  firm canon, canonical(root)
+
+  fork test, space.manifests.has(canon)
+    hold
+      firm cached, space.manifests.get(canon)
+
+      fork test
+        and
+          is-unequal(cached.name, '')
+          not(space.package-names.has(cached.name))
+        hold
+          space.package-names.set(cached.name, canon)
+
+      back cached
+
+  flex manifest-path, path-join(canon, 'deck.term')
   flex has-term, false
 
   fork
     mark unsafe
-    save has-term, disk-exists(manifest)
+    save has-term, disk-exists(manifest-path)
 
   halt take
     take problem
@@ -1244,67 +1417,60 @@ task read-deck-text, mark private
 
   fork test, has-term
     miss
-      save manifest, path-join(root, 'deck.tree')
+      save manifest-path, path-join(canon, 'deck.tree')
+
+  flex stamp-mtime, 0
+  flex stamp-size, 0
+
+  sift file-stamp-of(manifest-path)
+    case some
+      link stamp
+      save stamp-mtime, stamp.mtime
+      save stamp-size, stamp.size
+    case none
+      firm absent, true
 
   flex body, ''
 
   fork
     mark unsafe
-    save body, disk-read(manifest)
+    save body, disk-read(manifest-path)
 
   halt take
     take problem
     save body, ''
 
-  back body
+  flex declared-name, ''
+  flex code-root, 'code'
+  flex linked-dirs, make list
 
-# package name declared on a top-level `deck <name>` line of
-# `deck.tree`, or empty text
-task deck-declared-name, mark private
-  take root, like text
-  like text
-
-  walk split(read-deck-text(root), '\n')
-    take row
-
-    fork test, starts-with(row, 'deck ')
-      hold back first-word-after(row, 'deck ')
-
-  back ''
-
-# code root directory declared in `deck.tree` (default `code`)
-task deck-code-root, mark private
-  take root, like text
-  like text
-
-  walk split(read-deck-text(root), '\n')
+  walk split(body, '\n')
     take row
     firm trimmed, trim(row)
-    fork test, starts-with(trimmed, 'code ')
-      hold
-        flex found, first-word-after(trimmed, 'code ')
 
-        fork test, is-unequal(found, '')
-          hold back found
-
-  back 'code'
-
-# local package directories declared by `deck <rel>`,
-# `link <target>`, or `path <rel>` inside `deck.tree`
-task deck-linked-dirs, mark private
-  take root, like text
-  like list, like text
-
-  flex out, make list
-
-  walk split(read-deck-text(root), '\n')
-    take row
-    firm trimmed, trim(row)
     fork test
       or
         is-equal(trimmed, '')
         starts-with(trimmed, '#')
       hold turn next
+
+    fork test
+      and
+        is-equal(declared-name, '')
+        starts-with(row, 'deck ')
+      hold
+        save declared-name, first-word-after(row, 'deck ')
+        turn next
+
+    fork test, starts-with(trimmed, 'code ')
+      hold
+        firm found-code, first-word-after(trimmed, 'code ')
+
+        fork test, is-unequal(found-code, '')
+          hold
+            save code-root, found-code
+
+        turn next
 
     # indented `deck ./deck/foo` workspace member (skip column-0
     # `deck @scope/name` header)
@@ -1320,7 +1486,7 @@ task deck-linked-dirs, mark private
             starts-with(rel, './')
             starts-with(rel, '../')
           hold
-            push(out, resolve-path(root, rel))
+            push(linked-dirs, resolve-path(canon, rel))
 
         turn next
 
@@ -1333,11 +1499,11 @@ task deck-linked-dirs, mark private
             starts-with(target, './')
             starts-with(target, '../')
           hold
-            push(out, resolve-path(root, target))
+            push(linked-dirs, resolve-path(canon, target))
           miss
             fork test, starts-with(target, '@')
               hold
-                push(out, path-join(path-join(root, 'link'), target))
+                push(linked-dirs, path-join(path-join(canon, 'link'), target))
 
         turn next
 
@@ -1350,9 +1516,41 @@ task deck-linked-dirs, mark private
             starts-with(rel, './')
             starts-with(rel, '../')
           hold
-            push(out, resolve-path(root, rel))
+            push(linked-dirs, resolve-path(canon, rel))
 
-  back out
+  firm entry
+    make kept-manifest
+      bind mtime, stamp-mtime
+      bind size, stamp-size
+      bind name, declared-name
+      bind code-root, code-root
+      bind linked-dirs, linked-dirs
+
+  fork test, is-above(space.manifests.size, 512)
+    hold
+      space.manifests.clear()
+      space.package-names.clear()
+
+  space.manifests.set(canon, entry)
+
+  fork test, is-unequal(declared-name, '')
+    hold
+      space.package-names.set(declared-name, canon)
+
+  back entry
+
+# Extract `@scope/pkg` prefix from an import path for O(1)
+# `package-names` hash lookup.
+task scoped-package-prefix, mark private
+  take import-path, like text
+  like text
+
+  firm parts, split(import-path, '/')
+
+  fork test, is-minimum(parts.length, 2)
+    hold back '{get(parts, 0)}/{get(parts, 1)}'
+
+  back import-path
 
 task enqueue-package-root, mark private
   take dir, like text
@@ -1443,11 +1641,14 @@ task scan-link-folder, mark private
         enqueue-package-root(full, queue, out, seen, cap)
 
 task parent-lists-member, mark private
+  take space, like workspace
   take parent, like text
   take member-real, like text
   like boolean
 
-  walk deck-linked-dirs(parent)
+  firm manifest, manifest-of-root(space, parent)
+
+  walk manifest.linked-dirs
     take candidate
 
     fork test, is-equal(canonical(candidate), member-real)
@@ -1456,6 +1657,7 @@ task parent-lists-member, mark private
   back false
 
 task discover-roots-for, mark private
+  take space, like workspace
   take seed-root, like text
   like list, like text
 
@@ -1480,7 +1682,9 @@ task discover-roots-for, mark private
       firm pkg, get(queue, head)
       save head, add(head, 1)
 
-      walk deck-linked-dirs(pkg)
+      firm pkg-manifest, manifest-of-root(space, pkg)
+
+      walk pkg-manifest.linked-dirs
         take candidate
         enqueue-package-root(candidate, queue, out, seen, cap)
 
@@ -1512,7 +1716,7 @@ task discover-roots-for, mark private
               fork test
                 and
                   has-deck-file(parent)
-                  parent-lists-member(parent, pkg)
+                  parent-lists-member(space, parent, pkg)
                 hold
                   enqueue-package-root(parent, queue, out, seen, cap)
 
@@ -1567,7 +1771,7 @@ task expand-roots
           hold
             space.expanded.clear()
 
-        save space.expanded.{key}, discover-roots-for(key)
+        save space.expanded.{key}, discover-roots-for(space, key)
 
     walk space.expanded.get(key)
       take pkg
@@ -1591,12 +1795,58 @@ task expand-roots
 
   back out
 
+# Resolve a matched package root + optional sub-path `rest` to a
+# concrete `.term` / `.tree` file on disk.
+task resolve-package-file-candidates, mark private
+  take pkg-root, like text
+  take code-root, like text
+  take rest, like text
+  like text
+
+  firm code-dir, path-join(pkg-root, code-root)
+  flex candidates, make list
+
+  fork test, is-equal(rest, '')
+    hold
+      push(candidates, path-join(code-dir, 'base.term'))
+      push(candidates, path-join(code-dir, 'note.term'))
+      push(candidates, path-join(pkg-root, 'base.term'))
+      push(candidates, path-join(code-dir, 'base.tree'))
+      push(candidates, path-join(code-dir, 'note.tree'))
+      push(candidates, path-join(pkg-root, 'base.tree'))
+    miss
+      push(candidates, path-join(code-dir, '{rest}.term'))
+      push(candidates, path-join(path-join(code-dir, rest), 'base.term'))
+      push(candidates, path-join(pkg-root, '{rest}.term'))
+      push(candidates, path-join(path-join(pkg-root, rest), 'base.term'))
+      push(candidates, path-join(code-dir, '{rest}.tree'))
+      push(candidates, path-join(path-join(code-dir, rest), 'base.tree'))
+      push(candidates, path-join(pkg-root, '{rest}.tree'))
+      push(candidates, path-join(path-join(pkg-root, rest), 'base.tree'))
+
+  walk candidates
+    take file
+    flex exists, false
+    fork
+      mark unsafe
+      save exists, disk-exists(file)
+
+    halt take
+      take problem
+      save exists, false
+
+    fork test, exists
+      hold back file
+
+  back ''
+
 # fallback scoped-package resolution across expanded workspace
-# packages when `load
-# @scope/pkg/...` refers to a
-# sibling package declared in the same workspace before local
-# `link/` symlinks exist
+# packages when `load @scope/pkg/...` refers to a sibling
+# package declared in the same workspace before local `link/`
+# symlinks exist. Uses O(1) cached `space.manifests` and
+# `space.package-names` instead of re-reading `deck.term`.
 task resolve-workspace-import, mark private
+  take space, like workspace
   take all-roots, like list, like text
   take import-path, like text
   like text
@@ -1604,9 +1854,43 @@ task resolve-workspace-import, mark private
   fork test, starts-with(import-path, '@')
     miss back ''
 
+  # Ensure manifests for `all-roots` are cached once (O(1) hit
+  # when already populated).
   walk all-roots
     take pkg-root
-    firm pkg-name, deck-declared-name(pkg-root)
+
+    fork test, not(space.manifests.has(pkg-root))
+      hold
+        manifest-of-root(space, pkg-root)
+
+  firm candidate-name, scoped-package-prefix(import-path)
+
+  fork test, space.package-names.has(candidate-name)
+    hold
+      firm matched-root, space.package-names.get(candidate-name)
+      firm manifest, manifest-of-root(space, matched-root)
+      flex rest, ''
+
+      fork test, is-unequal(import-path, candidate-name)
+        hold
+          firm prefix, '{candidate-name}/'
+
+          fork test, starts-with(import-path, prefix)
+            hold
+              save rest, substring(import-path, prefix.length)
+
+      firm resolved-direct
+        resolve-package-file-candidates(matched-root, manifest.code-root, rest)
+
+      fork test, is-unequal(resolved-direct, '')
+        hold back resolved-direct
+
+  # Fallback for non-2-segment package names using cached manifests
+  # in memory (zero disk reads).
+  walk all-roots
+    take pkg-root
+    firm manifest, manifest-of-root(space, pkg-root)
+    firm pkg-name, manifest.name
     fork test, is-equal(pkg-name, '')
       hold turn next
 
@@ -1627,47 +1911,118 @@ task resolve-workspace-import, mark private
     fork test, matched
       miss turn next
 
-    firm code-dir, path-join(pkg-root, deck-code-root(pkg-root))
-    flex candidates, make list
+    firm resolved
+      resolve-package-file-candidates(pkg-root, manifest.code-root, rest)
 
-    fork test, is-equal(rest, '')
-      hold
-        push(candidates, path-join(code-dir, 'base.term'))
-        push(candidates, path-join(code-dir, 'note.term'))
-        push(candidates, path-join(pkg-root, 'base.term'))
-        push(candidates, path-join(code-dir, 'base.tree'))
-        push(candidates, path-join(code-dir, 'note.tree'))
-        push(candidates, path-join(pkg-root, 'base.tree'))
-      miss
-        push(candidates, path-join(code-dir, '{rest}.term'))
-        push(candidates, path-join(path-join(code-dir, rest), 'base.term'))
-        push(candidates, path-join(pkg-root, '{rest}.term'))
-        push(candidates, path-join(path-join(pkg-root, rest), 'base.term'))
-        push(candidates, path-join(code-dir, '{rest}.tree'))
-        push(candidates, path-join(path-join(code-dir, rest), 'base.tree'))
-        push(candidates, path-join(pkg-root, '{rest}.tree'))
-        push(candidates, path-join(path-join(pkg-root, rest), 'base.tree'))
-
-    walk candidates
-      take file
-      flex exists, false
-      fork
-        mark unsafe
-        save exists, disk-exists(file)
-
-      halt take
-        take problem
-        save exists, false
-
-      fork test, exists
-        hold back file
+    fork test, is-unequal(resolved, '')
+      hold back resolved
 
   back ''
 
+# Index one file's declarations into `space.symbol-postings` from
+# an open buffer or disk (removing postings if deleted).
+task refresh-symbol-file, mark private
+  take space, like workspace
+  take real, like text
+  like void
+
+  flex open, host-text-of(space.host, real)
+
+  fork test, is-defined(open)
+    hold
+      space.symbol-open-files.set(real, true)
+      update-file-postings-from-text(space.symbol-postings, real, open)
+      back
+
+  space.symbol-open-files.remove(real)
+
+  flex body, ''
+  flex ok, false
+
+  fork
+    mark unsafe
+    save body, disk-read(real)
+    save ok, true
+
+  halt take
+    take problem
+    save ok, false
+
+  fork test, ok
+    hold
+      update-file-postings-from-text(space.symbol-postings, real, body)
+    miss
+      remove-file-postings(space.symbol-postings, real)
+
+# Ensure every canonical root in `all-roots` has been indexed
+# once into `space.symbol-postings`, then incrementally refresh
+# only dirty and currently open files (zero disk `stat` calls on
+# untouched closed files).
+task sync-symbol-postings, mark private
+  take space, like workspace
+  take all-roots, like list, like text
+  like void
+
+  flex indexed-count, 0
+
+  walk all-roots
+    take root
+
+    fork test, space.symbol-indexed-roots.has(root)
+      hold turn next
+
+    walk files-of(space, root)
+      take file
+
+      fork test, is-minimum(indexed-count, workspace-file-cap())
+        hold halt
+
+      firm real, canonical(file)
+      save indexed-count, add(indexed-count, 1)
+      refresh-symbol-file(space, real)
+      space.symbol-dirty-files.remove(real)
+
+    space.symbol-indexed-roots.set(root, true)
+
+  flex to-refresh, make list
+  flex seen-refresh, make hash
+
+  walk space.symbol-dirty-files.keys()
+    take file
+    seen-refresh.set(file, true)
+    push(to-refresh, file)
+
+  space.symbol-dirty-files.clear()
+
+  walk space.symbol-open-files.keys()
+    take file
+    fork test, not(seen-refresh.has(file))
+      hold
+        seen-refresh.set(file, true)
+        push(to-refresh, file)
+
+  walk to-refresh
+    take file
+    refresh-symbol-file(space, file)
+
+# Check whether `file` belongs to one of the active package roots.
+task file-in-any-root, mark private
+  take file, like text
+  take all-roots, like list, like text
+  like boolean
+
+  walk all-roots
+    take root
+
+    fork test, path-under-root(file, root)
+      hold back true
+
+  back false
+
 # every top-level definition of every file in the packages,
-# matched against a query (bounded at 100 results, using
-# `(mtime, size)` metadata so unchanged closed files are never
-# re-read from disk)
+# matched against a query via the incremental file-ID symbol
+# postings index (bounded at 100 results, zero disk `stat` calls
+# on unchanged closed files between edits)
 task find-symbols
   take space, like workspace
   take roots, like list, like text
@@ -1681,50 +2036,30 @@ task find-symbols
     hold
       save cap, 100
 
-  flex out, make list
-  firm wanted, to-lower-case(query)
   firm all-roots, expand-roots(space, roots)
+  sync-symbol-postings(space, all-roots)
 
-  flex seen-files, make hash
-  flex scanned-count, 0
+  firm postings
+    query-symbol-postings(space.symbol-postings, query, multiply(cap, 4))
 
-  walk all-roots
-    take root
+  flex out, make list
 
-    walk files-of(space, root)
-      take file
+  walk postings
+    take entry
 
-      fork test, is-minimum(scanned-count, workspace-file-cap())
-        hold back out
+    fork test, not(file-in-any-root(entry.file, all-roots))
+      hold turn next
 
-      flex real, canonical(file)
+    push out
+      make workspace-symbol
+        bind name, entry.name
+        bind kind, entry.kind
+        bind file, entry.file
+        bind line, entry.line
+        bind column, entry.column
 
-      fork test, seen-files.has(real)
-        hold turn next
-
-      seen-files.set(real, true)
-
-      save scanned-count, add(scanned-count, 1)
-
-      walk defs-of-file(space, real)
-        take def
-
-        fork test
-          and
-            is-unequal(wanted, '')
-            is-equal(fuzzy(to-lower-case(def.name), wanted), false)
-          hold turn next
-
-        push out
-          make workspace-symbol
-            bind name, def.name
-            bind kind, def.kind
-            bind file, real
-            bind line, def.line
-            bind column, def.column
-
-        fork test, is-minimum(out.length, cap)
-          hold back out
+    fork test, is-minimum(out.length, cap)
+      hold back out
 
   back out
 
@@ -1799,7 +2134,7 @@ task extract-import-targets, mark private
 
     fork test, is-equal(resolved, '')
       hold
-        save resolved, resolve-workspace-import(all-roots, entry.path)
+        save resolved, resolve-workspace-import(space, all-roots, entry.path)
 
     fork test, is-equal(resolved, '')
       hold turn next
@@ -2193,7 +2528,7 @@ task importers-of
 
       fork test, is-equal(resolved, '')
         hold
-          save resolved, resolve-workspace-import(all-roots, entry.path)
+          save resolved, resolve-workspace-import(space, all-roots, entry.path)
 
       fork test
         or

@@ -25,14 +25,10 @@ load @term/base/float
   find to-decimal
   find to-number
 
-load @term/base/text
-  find rune-count
-  find rune-at
-  find rune-code-at
-  find substring
-
-load @term/base/text/string
-  find concat, name text-concat
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+  find rune-to-text
 
 load @term/base/maybe
   find maybe
@@ -519,8 +515,14 @@ task read-int
 # making all four emitters honor it, which changes every
 # `text.tree` caller in the ecosystem. This package is merely
 # made immune to it. See note/project/term/feed/02-cursor.md.
+# Pre-decoded Unicode scalar cursor: decodes incoming text once
+# via `to-runes` into a flat code-point buffer so `is-text-cursor-at-end`,
+# `peek-text-cursor`, `peek-text-cursor-code`, and `read-text-cursor`
+# are strictly O(1) even on non-ASCII UTF-8 and agree identically
+# on every backend.
 form text-cursor
   link text, like list, like text
+  link runes, like list, like list, like number
   link position, like list, like number
   link length, like list, like number
   link pull, like maybe, like task, like maybe, like text
@@ -530,13 +532,27 @@ task get-cursor-text
   take cursor, like text-cursor
   like text
 
-  back get(cursor.text, 0)
+  firm cached, get(cursor.text, 0)
+  firm runes, get(cursor.runes, 0)
+
+  fork test, and(is-equal(cached, ''), is-above(runes.length, 0))
+    hold
+      firm rebuilt, from-runes(runes)
+
+      set(cursor.text, 0, rebuilt)
+      back rebuilt
+
+  back cached
 
 task set-cursor-text
   take cursor, like text-cursor
   take value, like text
 
+  firm decoded, to-runes(value)
+
   set(cursor.text, 0, value)
+  set(cursor.runes, 0, decoded)
+  set(cursor.length, 0, decoded.length)
 
 task get-text-cursor-position
   take cursor, like text-cursor
@@ -560,14 +576,20 @@ task make-text-cursor
   take value, like text
   like text-cursor
 
+  firm decoded, to-runes(value)
+
   flex position, make list
   push(position, 0)
 
   flex text-cell, make list
   push(text-cell, value)
 
+  flex runes-cell, like list, like list, like number
+    make list
+  push(runes-cell, decoded)
+
   flex length, make list
-  push(length, rune-count(value))
+  push(length, decoded.length)
 
   flex exhausted, make list
   push(exhausted, true)
@@ -575,6 +597,7 @@ task make-text-cursor
   back
     make text-cursor
       bind text, text-cell
+      bind runes, runes-cell
       bind position, position
       bind length, length
       bind pull, make none
@@ -600,6 +623,12 @@ task make-streaming-text-cursor
   flex text-cell, make list
   push(text-cell, '')
 
+  flex empty-runes, like list, like number
+    make list
+  flex runes-cell, like list, like list, like number
+    make list
+  push(runes-cell, empty-runes)
+
   flex length, make list
   push(length, 0)
 
@@ -609,6 +638,7 @@ task make-streaming-text-cursor
   back
     make text-cursor
       bind text, text-cell
+      bind runes, runes-cell
       bind position, position
       bind length, length
       bind pull, make some, bind value, pull
@@ -624,18 +654,13 @@ task compact-text-cursor
   fork test
     hook test, is-above(pos, text-cursor-compact-threshold)
     hold
-      set-cursor-text(cursor, substring(get-cursor-text(cursor), pos))
-      set-text-cursor-position(cursor, 0)
+      firm current-runes, get(cursor.runes, 0)
+      firm kept, slice(current-runes, pos, current-runes.length)
 
-      # recounted from the compacted buffer, not `length - pos`:
-      # `length` is a scalar count and `pos` indexes whatever
-      # space `char-at` uses, so subtracting one from the other
-      # mixes units and leaves a number that is not a count of
-      # anything. Recounting costs an extra O(remaining) pass
-      # over text the `substring` above already walked, so it
-      # does not change what compaction costs, and compaction
-      # only runs once per 64 KiB.
-      set(cursor.length, 0, rune-count(get-cursor-text(cursor)))
+      set(cursor.runes, 0, kept)
+      set(cursor.text, 0, '')
+      set-text-cursor-position(cursor, 0)
+      set(cursor.length, 0, kept.length)
 
 task ensure-text-cursor-available
   take cursor, like text-cursor
@@ -650,7 +675,7 @@ task ensure-text-cursor-available
       walk test
         hook test
           and
-            is-equal(rune-at(get-cursor-text(cursor), get-text-cursor-position(cursor)), '')
+            is-minimum(get-text-cursor-position(cursor), get(cursor.runes, 0).length)
             not(get(cursor.exhausted, 0))
         hook hold
           firm chunk, value()
@@ -660,44 +685,54 @@ task ensure-text-cursor-available
               set(cursor.exhausted, 0, true)
 
             case some
-              link value
-              set-cursor-text(cursor, text-concat(get-cursor-text(cursor), value))
+              link chunk-text
+              firm chunk-runes, to-runes(chunk-text)
+              firm current-runes, get(cursor.runes, 0)
+
+              walk chunk-runes
+                take code
+                push(current-runes, code)
+
+              set(cursor.text, 0, '')
               set cursor.length
                 0
-                add(get-text-cursor-length(cursor), rune-count(value))
+                add(get-text-cursor-length(cursor), chunk-runes.length)
               compact-text-cursor(cursor)
 
-# end of input is "`char-at` reads empty", which every backend
-# guarantees for a read past the end, rather than "position has
-# reached a counted length" — see this form's own comment for
-# why no two of these primitives can be assumed to count the
-# same things.
 task is-text-cursor-at-end
   take cursor, like text-cursor
   like boolean
 
   ensure-text-cursor-available(cursor)
-  back is-equal(rune-at(get-cursor-text(cursor), get-text-cursor-position(cursor)), '')
+  back is-minimum(get-text-cursor-position(cursor), get(cursor.runes, 0).length)
 
 task peek-text-cursor
   take cursor, like text-cursor
   like text
 
   ensure-text-cursor-available(cursor)
-  back rune-at(get-cursor-text(cursor), get-text-cursor-position(cursor))
 
-# the code of the character `peek-text-cursor` returns, NOT a
-# second independent index into the buffer with the other
-# primitive. On Rust and Swift `char-at` and `char-code-at` walk
-# different index spaces, so indexing twice at the same
-# `position` can name two different characters; taking index 0
-# of the one-character string `peek` already produced is the
-# same character in every space, on every backend.
+  firm pos, get-text-cursor-position(cursor)
+  firm runes, get(cursor.runes, 0)
+
+  fork test, is-minimum(pos, runes.length)
+    hold back ''
+
+  back rune-to-text(get(runes, pos))
+
 task peek-text-cursor-code
   take cursor, like text-cursor
   like number
 
-  back rune-code-at(peek-text-cursor(cursor), 0)
+  ensure-text-cursor-available(cursor)
+
+  firm pos, get-text-cursor-position(cursor)
+  firm runes, get(cursor.runes, 0)
+
+  fork test, is-minimum(pos, runes.length)
+    hold back -1
+
+  back get(runes, pos)
 
 # what a reader found where it stopped, for the refusal it
 # raises: the next character quoted, or the end of the input. A

@@ -33,11 +33,17 @@ mod strings {
         s.as_ref().replace(from.as_ref(), to.as_ref())
     }
     pub fn slice(s: impl AsRef<str>, start: i64, end: i64) -> String {
+        let h = s.as_ref();
         let begin = start.max(0) as usize;
         let finish = end.max(0) as usize;
         if finish <= begin {
             return String::new();
         }
-        s.as_ref().chars().skip(begin).take(finish - begin).collect()
+        if h.is_ascii() {
+            let to = finish.min(h.len());
+            let from = begin.min(to);
+            return h[from..to].to_string();
+        }
+        h.chars().skip(begin).take(finish - begin).collect()
     }
 }

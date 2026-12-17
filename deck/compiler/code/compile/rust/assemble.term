@@ -532,8 +532,9 @@ task add-argument, mark private
   take extra, like text
   like text
 
-  flex out, ''
+  flex parts, make list
   flex at, 0
+  firm size, text.length
 
   walk test
     hook test, true
@@ -542,10 +543,14 @@ task add-argument, mark private
 
       fork test, is-below(start, 0)
         hold
-          fork test, is-below(at, text.length)
-            hold back '{out}{substring(text, at, text.length)}'
+          fork test, is-equal(at, 0)
+            hold back text
 
-          back out
+          fork test, is-below(at, size)
+            hold
+              push(parts, substring(text, at, size))
+
+          back join-texts(parts, '')
 
       flex depth, 0
       flex end, add(start, helper.length)
@@ -554,7 +559,7 @@ task add-argument, mark private
       flex in-line-comment, false
 
       walk test
-        hook test, is-below(end, text.length)
+        hook test, is-below(end, size)
         hook hold
           firm one, rune-at(text, end)
 
@@ -587,7 +592,7 @@ task add-argument, mark private
           fork test
             and
               is-equal(one, '/')
-              and(is-below(add(end, 1), text.length), is-equal(rune-at(text, add(end, 1)), '/'))
+              and(is-below(add(end, 1), size), is-equal(rune-at(text, add(end, 1)), '/'))
             hold
               save in-line-comment, true
               save end, add(end, 2)
@@ -621,10 +626,11 @@ task add-argument, mark private
         hold
           save inside, substring(text, inner-start, end)
 
-      save out, '{out}{substring(text, at, start)}{renamed}({inside}, {extra})'
+      push(parts, substring(text, at, start))
+      push(parts, '{renamed}({inside}, {extra})')
       save at, add(end, 1)
 
-  back out
+  back join-texts(parts, '')
 
 # `term_open_<name>(<word>)` rewritten, `\w+` the argument,
 # every one
@@ -635,8 +641,9 @@ task rewrite-open, mark private
   like text
 
   firm head, 'term_open_{name}('
+  firm size, text.length
 
-  flex out, ''
+  flex parts, make list
   flex at, 0
 
   walk test
@@ -646,10 +653,14 @@ task rewrite-open, mark private
 
       fork test, is-below(start, 0)
         hold
-          fork test, is-below(at, text.length)
-            hold back '{out}{substring(text, at, text.length)}'
+          fork test, is-equal(at, 0)
+            hold back text
 
-          back out
+          fork test, is-below(at, size)
+            hold
+              push(parts, substring(text, at, size))
+
+          back join-texts(parts, '')
 
       firm word-start, add(start, head.length)
       firm word-stop, word-end(text, word-start)
@@ -657,7 +668,7 @@ task rewrite-open, mark private
       fork test
         and
           is-above(word-stop, word-start)
-          is-below(word-stop, text.length)
+          is-below(word-stop, size)
           is-equal(rune-at(text, word-stop), ')')
         hold
           firm word, substring(text, word-start, word-stop)
@@ -667,13 +678,14 @@ task rewrite-open, mark private
             hold
               save made, '*{word}'
 
-          save out, '{out}{substring(text, at, start)}{made}'
+          push(parts, substring(text, at, start))
+          push(parts, made)
           save at, add(word-stop, 1)
         miss
-          save out, '{out}{substring(text, at, add(start, 1))}'
+          push(parts, substring(text, at, add(start, 1)))
           save at, add(start, 1)
 
-  back out
+  back join-texts(parts, '')
 
 # the box pools of one form a program both opens and builds
 task reuse-pool, mark private
@@ -1866,53 +1878,258 @@ task term-cursor-text, mark private
           h[from..to].to_string()
       }
 
-# O(1) ASCII fast-path string helpers with exact UTF-8 scalar
-# fallback for multi-byte emojis and CJK scripts
+# O(1) amortized ASCII + UTF-8 cursor-cached string helpers in 100%
+# safe Rust (zero unsafe, 4-slot thread-local cache keyed by pointer,
+# byte length, and sampled 40-byte content fingerprint)
 task term-text-fast-text, mark private
   like text
 
   back
     role rust
+      #[derive(Clone, Copy)]
+      struct TermStrSlot {
+          ptr: usize,
+          len: usize,
+          sig: u64,
+          is_ascii: bool,
+          rune_len: usize,
+          last_rune: usize,
+          last_byte: usize,
+      }
+      impl TermStrSlot {
+          const EMPTY: Self = Self {
+              ptr: 0,
+              len: 0,
+              sig: 0,
+              is_ascii: false,
+              rune_len: usize::MAX,
+              last_rune: 0,
+              last_byte: 0,
+          };
+      }
+      struct TermStrCache {
+          slots: [TermStrSlot; 4],
+          next: usize,
+      }
+      thread_local! {
+          static TERM_STR_CACHE: std::cell::RefCell<TermStrCache> = std::cell::RefCell::new(TermStrCache {
+              slots: [TermStrSlot::EMPTY; 4],
+              next: 0,
+          });
+      }
+      #[inline(always)]
+      fn term_str_word(b: &[u8], at: usize) -> u64 {
+          let mut buf = [0u8; 8];
+          buf.copy_from_slice(&b[at..at + 8]);
+          u64::from_ne_bytes(buf)
+      }
+      #[inline(always)]
+      fn term_str_sig(s: &str) -> u64 {
+          let b = s.as_bytes();
+          let n = b.len();
+          let a = term_str_word(b, 0);
+          let c = term_str_word(b, n >> 1);
+          let d = term_str_word(b, n - 8);
+          let q1 = term_str_word(b, n >> 2);
+          let q3 = term_str_word(b, n - (n >> 2) - 8);
+          a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+              ^ c.rotate_left(17).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+              ^ d.rotate_left(31).wrapping_mul(0x94D0_49BB_1331_11EB)
+              ^ q1.rotate_left(11)
+              ^ q3.rotate_left(43)
+      }
+      #[inline(always)]
+      fn term_str_slot(cache: &mut TermStrCache, s: &str) -> usize {
+          let ptr = s.as_ptr() as usize;
+          let len = s.len();
+          let sig = term_str_sig(s);
+          for idx in 0..4 {
+              let slot = &cache.slots[idx];
+              if slot.ptr == ptr && slot.len == len && slot.sig == sig {
+                  return idx;
+              }
+          }
+          let idx = cache.next & 3;
+          cache.next = (idx + 1) & 3;
+          let is_ascii = s.is_ascii();
+          cache.slots[idx] = TermStrSlot {
+              ptr,
+              len,
+              sig,
+              is_ascii,
+              rune_len: if is_ascii { len } else { usize::MAX },
+              last_rune: 0,
+              last_byte: 0,
+          };
+          idx
+      }
+      #[inline]
+      fn term_str_seek_byte(s: &str, slot: &mut TermStrSlot, target: usize) -> usize {
+          let len = s.len();
+          if target == 0 {
+              slot.last_rune = 0;
+              slot.last_byte = 0;
+              return 0;
+          }
+          if slot.rune_len != usize::MAX && target >= slot.rune_len {
+              return len;
+          }
+          let mut cur_rune = slot.last_rune;
+          let mut cur_byte = slot.last_byte;
+          if cur_byte > len || !s.is_char_boundary(cur_byte) {
+              cur_rune = 0;
+              cur_byte = 0;
+          }
+          if target == cur_rune {
+              return cur_byte;
+          }
+          if target > cur_rune {
+              let steps = target - cur_rune;
+              if let Some((rel, _)) = s[cur_byte..].char_indices().nth(steps) {
+                  let b = cur_byte + rel;
+                  slot.last_rune = target;
+                  slot.last_byte = b;
+                  return b;
+              }
+              let extra = s[cur_byte..].chars().count();
+              slot.rune_len = cur_rune + extra;
+              slot.last_rune = slot.rune_len;
+              slot.last_byte = len;
+              return len;
+          }
+          let back = cur_rune - target;
+          if back <= target {
+              if let Some((b, _)) = s[..cur_byte].char_indices().rev().nth(back - 1) {
+                  slot.last_rune = target;
+                  slot.last_byte = b;
+                  return b;
+              }
+          }
+          if let Some((b, _)) = s.char_indices().nth(target) {
+              slot.last_rune = target;
+              slot.last_byte = b;
+              return b;
+          }
+          len
+      }
       #[allow(dead_code)]
       #[inline(always)]
       pub fn term_str_length(s: &str) -> i64 {
-          if s.is_ascii() { s.len() as i64 } else { s.chars().count() as i64 }
+          if s.len() <= 64 {
+              return if s.is_ascii() { s.len() as i64 } else { s.chars().count() as i64 };
+          }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[idx];
+              if slot.is_ascii {
+                  return s.len() as i64;
+              }
+              if slot.rune_len == usize::MAX {
+                  slot.rune_len = s.chars().count();
+              }
+              slot.rune_len as i64
+          })
       }
       #[allow(dead_code)]
       #[inline(always)]
       pub fn term_str_rune_at(s: &str, i: i64) -> String {
           if i < 0 { return String::new(); }
           let idx = i as usize;
-          if s.is_ascii() {
-              return s.as_bytes().get(idx).map(|&b| (b as char).to_string()).unwrap_or_default();
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  return s.as_bytes().get(idx).map(|&b| (b as char).to_string()).unwrap_or_default();
+              }
+              return s.chars().nth(idx).map(|c| c.to_string()).unwrap_or_default();
           }
-          s.chars().nth(idx).map(|c| c.to_string()).unwrap_or_default()
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  if let Some(&b) = s.as_bytes().get(idx) {
+                      if b < 128 { return (b as char).to_string(); }
+                      slot.is_ascii = false;
+                  } else {
+                      return String::new();
+                  }
+              }
+              let byte_off = term_str_seek_byte(s, slot, idx);
+              if byte_off >= s.len() { return String::new(); }
+              s[byte_off..].chars().next().map(|c| c.to_string()).unwrap_or_default()
+          })
       }
       #[allow(dead_code)]
       #[inline(always)]
       pub fn term_str_rune_code_at(s: &str, i: i64) -> i64 {
           if i < 0 { return -1; }
           let idx = i as usize;
-          if s.is_ascii() {
-              return s.as_bytes().get(idx).map(|&b| b as i64).unwrap_or(-1);
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  return s.as_bytes().get(idx).map(|&b| b as i64).unwrap_or(-1);
+              }
+              return s.chars().nth(idx).map(|c| c as i64).unwrap_or(-1);
           }
-          s.chars().nth(idx).map(|c| c as i64).unwrap_or(-1)
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  if let Some(&b) = s.as_bytes().get(idx) {
+                      if b < 128 { return b as i64; }
+                      slot.is_ascii = false;
+                  } else {
+                      return -1;
+                  }
+              }
+              let byte_off = term_str_seek_byte(s, slot, idx);
+              if byte_off >= s.len() { return -1; }
+              s[byte_off..].chars().next().map(|c| c as i64).unwrap_or(-1)
+          })
       }
       #[allow(dead_code)]
       #[inline(always)]
       pub fn term_str_substring(s: &str, a: i64, e: i64) -> String {
-          if s.is_ascii() {
-              let n = s.len() as i64;
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  let n = s.len() as i64;
+                  let x = a.max(0).min(n);
+                  let y = e.max(0).min(n);
+                  let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
+                  return s[from..to].to_string();
+              }
+              let n = s.chars().count() as i64;
               let x = a.max(0).min(n);
               let y = e.max(0).min(n);
               let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
-              return s[from..to].to_string();
+              return s.chars().skip(from).take(to - from).collect::<String>();
           }
-          let n = s.chars().count() as i64;
-          let x = a.max(0).min(n);
-          let y = e.max(0).min(n);
-          let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
-          s.chars().skip(from).take(to - from).collect::<String>()
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  let n = s.len() as i64;
+                  let x = a.max(0).min(n);
+                  let y = e.max(0).min(n);
+                  let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
+                  if to <= s.len() && s.is_char_boundary(from) && s.is_char_boundary(to) {
+                      return s[from..to].to_string();
+                  }
+                  slot.is_ascii = false;
+              }
+              let x = a.max(0) as usize;
+              let y = e.max(0) as usize;
+              let (from, to) = if x <= y { (x, y) } else { (y, x) };
+              if from == to { return String::new(); }
+              let from_b = term_str_seek_byte(s, slot, from);
+              if from_b >= s.len() { return String::new(); }
+              let to_b = term_str_seek_byte(s, slot, to);
+              if from_b <= to_b && to_b <= s.len() && s.is_char_boundary(from_b) && s.is_char_boundary(to_b) {
+                  return s[from_b..to_b].to_string();
+              }
+              String::new()
+          })
       }
       #[allow(dead_code)]
       #[inline(always)]
@@ -1923,20 +2140,67 @@ task term-text-fast-text, mark private
       #[inline(always)]
       pub fn term_str_index_of(s: &str, needle: &str, from: i64) -> i64 {
           let start_cp = from.max(0) as usize;
-          if s.is_ascii() {
-              if start_cp > s.len() { return -1; }
-              return match s[start_cp..].find(needle) { Some(b) => (start_cp + b) as i64, None => -1 };
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  if start_cp > s.len() { return -1; }
+                  return match s[start_cp..].find(needle) { Some(b) => (start_cp + b) as i64, None => -1 };
+              }
+              let start = s.char_indices().nth(start_cp).map(|(b, _)| b).unwrap_or(s.len());
+              return match s[start..].find(needle) { Some(b) => s[..start + b].chars().count() as i64, None => -1 };
           }
-          let start = s.char_indices().nth(start_cp).map(|(b, _)| b).unwrap_or(s.len());
-          match s[start..].find(needle) { Some(b) => s[..start + b].chars().count() as i64, None => -1 }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  if start_cp > s.len() { return -1; }
+                  if s.is_char_boundary(start_cp) {
+                      return match s[start_cp..].find(needle) { Some(b) => (start_cp + b) as i64, None => -1 };
+                  }
+                  slot.is_ascii = false;
+              }
+              let start_b = term_str_seek_byte(s, slot, start_cp);
+              if start_b >= s.len() {
+                  if needle.is_empty() {
+                      if slot.rune_len == usize::MAX { slot.rune_len = s.chars().count(); }
+                      return slot.rune_len as i64;
+                  }
+                  return -1;
+              }
+              match s[start_b..].find(needle) {
+                  Some(rel) => {
+                      let hit_b = start_b + rel;
+                      let delta = s[start_b..hit_b].chars().count();
+                      let hit_cp = start_cp + delta;
+                      slot.last_rune = hit_cp;
+                      slot.last_byte = hit_b;
+                      hit_cp as i64
+                  }
+                  None => -1,
+              }
+          })
       }
       #[allow(dead_code)]
       #[inline(always)]
       pub fn term_str_last_index_of(s: &str, needle: &str) -> i64 {
-          if s.is_ascii() {
-              return match s.rfind(needle) { Some(b) => b as i64, None => -1 };
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  return match s.rfind(needle) { Some(b) => b as i64, None => -1 };
+              }
+              return match s.rfind(needle) { Some(b) => s[..b].chars().count() as i64, None => -1 };
           }
-          match s.rfind(needle) { Some(b) => s[..b].chars().count() as i64, None => -1 }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  return match s.rfind(needle) { Some(b) => b as i64, None => -1 };
+              }
+              match s.rfind(needle) {
+                  Some(b) => s[..b].chars().count() as i64,
+                  None => -1,
+              }
+          })
       }
 
 # a float as text, ECMAScript's layout over the shortest

@@ -199,6 +199,17 @@ const octets = (() => {
       handle.length += 1
     },
 
+    builderSetByte: (
+      handle: SeedByteBuilder,
+      offset: number,
+      byte: number,
+    ): void => {
+      const index = Math.trunc(offset)
+      if (index >= 0 && index < handle.length) {
+        handle.buffer[index] = byte & 0xff
+      }
+    },
+
     builderAppendText: (handle: SeedByteBuilder, text: string): void => {
       if (text.length === 0) {
         return
