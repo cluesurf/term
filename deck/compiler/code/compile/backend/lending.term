@@ -1276,7 +1276,7 @@ task owned-visit
 # F1, the second slice: the list LOCALS a task owns outright,
 # held as a plain `Vec<T>`, each with whether anything writes it
 # (for `let mut`). compile/backend.ts says each rule
-task owned-locals
+task owned-locals-precomputed, mark private
   take fn, like statement
   take fresh
     like hash
@@ -1288,18 +1288,16 @@ task owned-locals
       like hash
         like number
         like text
-  # the variant fields that own their lists (`ownedFields`,
-  # `variant/field`), which an owned local may be answered into
   take stores
     like hash
       like text
       like boolean
-  # whether a read hands an owned local into a list that owns
-  # its element lists, at its last mention (`ownedElements`)
   take is-move
     like task
       take node, like expression
       like boolean
+  take bound, like list, like text
+  take param-names, like list, like text
   like hash
     like text
     like boolean
@@ -1317,14 +1315,6 @@ task owned-locals
       walk block-handles(fn-body)
         take handle
         owned-collect(handle, fresh, declared, candidates)
-
-      # a name declared twice, or bound again any other way, is
-      # refused: the analysis is by name
-      flex bound, rebinds(block-handles(fn-body), text-lists(), false)
-      flex param-names, make list
-      walk fn-params
-        take param
-        push(param-names, param.name)
 
       walk candidates.keys()
         take name
@@ -1363,6 +1353,53 @@ task owned-locals
       back out
 
     miss back out
+
+task owned-locals
+  take fn, like statement
+  take fresh
+    like hash
+      like text
+      like boolean
+  take lend
+    like hash
+      like text
+      like hash
+        like number
+        like text
+  # the variant fields that own their lists (`ownedFields`,
+  # `variant/field`), which an owned local may be answered into
+  take stores
+    like hash
+      like text
+      like boolean
+  # whether a read hands an owned local into a list that owns
+  # its element lists, at its last mention (`ownedElements`)
+  take is-move
+    like task
+      take node, like expression
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  sift fn
+    case function
+      link name, name fn-name
+      link params, name fn-params
+      link body, name fn-body
+
+      # a name declared twice, or bound again any other way, is
+      # refused: the analysis is by name
+      flex bound, rebinds(block-handles(fn-body), text-lists(), false)
+      flex param-names, make list
+
+      walk fn-params
+        take param
+        push(param-names, param.name)
+
+      back owned-locals-precomputed(fn, fresh, lend, stores, is-move, bound, param-names)
+
+    miss back text-flags()
 
 task text-number-table
   like hash
@@ -2470,9 +2507,16 @@ task returns-into
     returns-into(child, values)
 
 # The tasks that answer a FRESH list: every `send back` hands
-# back a list the task owns. A fixpoint from every candidate
-# whose result is a list, dropping one each round until none
-# drops
+# back a list the task owns. Hoists loop-invariant per-function
+# return-expression, rebinds, and parameter walks outside the
+# fixpoint loop so each candidate's invariants are computed once.
+form fresh-candidate-info
+  link fn, like statement
+  link fn-name, like text
+  link returned-names, like list, like text
+  link bound-names, like list, like text
+  link param-names, like list, like text
+
 task fresh-tasks
   take candidates, like list, like statement
   take lend
@@ -2484,6 +2528,8 @@ task fresh-tasks
   like list, like text
 
   flex fresh, text-flags()
+  flex active-candidates, like list, like fresh-candidate-info
+    make list
 
   walk candidates
     take one
@@ -2497,7 +2543,51 @@ task fresh-tasks
 
         fork test, is-equal(type-kind(fn-result), 'array')
           hold
-            save fresh.{fn-name}, true
+            flex values, make list
+
+            walk block-handles(fn-body)
+              take handle
+              returns-into(handle, values)
+
+            flex returned-names, like list, like text
+              make list
+            flex all-variables, is-above(values.length, 0)
+
+            walk values
+              take value
+
+              sift value
+                case some
+                  link known
+
+                  sift known
+                    case variable
+                      link name, name var-name
+                      push(returned-names, var-name)
+                    miss save all-variables, false
+
+                case none
+                  save all-variables, false
+
+            fork test, all-variables
+              hold
+                save fresh.{fn-name}, true
+
+                flex bound-names, rebinds(block-handles(fn-body), text-lists(), false)
+                flex param-names, like list, like text
+                  make list
+
+                walk fn-params
+                  take param
+                  push(param-names, param.name)
+
+                push active-candidates
+                  make fresh-candidate-info
+                    bind fn, one
+                    bind fn-name, fn-name
+                    bind returned-names, returned-names
+                    bind bound-names, bound-names
+                    bind param-names, param-names
 
       miss flex nothing, 0
 
@@ -2508,60 +2598,42 @@ task fresh-tasks
     hook hold
       save changed, false
 
-      walk candidates
-        take one
+      walk active-candidates
+        take info
 
-        sift one
-          case function
-            link name, name fn-name
-            link params, name fn-params
-            link body, name fn-body
+        fork test, fresh.has(info.fn-name)
+          hold
+            flex owned
+              owned-locals-precomputed info.fn
+                fresh
+                lend
+                text-flags()
+                never-moved
+                info.bound-names
+                info.param-names
+            flex all-owned, true
 
-            fork test, fresh.has(fn-name)
+            walk info.returned-names
+              take var-name
+
+              fork test, not(owned.has(var-name))
+                hold
+                  save all-owned, false
+                  halt
+
+            fork test, not(all-owned)
               hold
-                flex owned, owned-locals(one, fresh, lend, text-flags(), never-moved)
-                flex values, make list
-
-                walk block-handles(fn-body)
-                  take handle
-                  returns-into(handle, values)
-
-                flex all-owned, is-above(values.length, 0)
-
-                walk values
-                  take value
-
-                  sift value
-                    case some
-                      link known
-
-                      sift known
-                        case variable
-                          link name, name var-name
-
-                          fork test, not(owned.has(var-name))
-                            hold
-                              save all-owned, false
-                        miss save all-owned, false
-
-                    case none
-                      save all-owned, false
-
-                fork test, not(all-owned)
-                  hold
-                    fresh.delete(fn-name)
-
-                    save changed, true
-
-          miss flex nothing, 0
+                fresh.delete(info.fn-name)
+                save changed, true
 
   back fresh.keys()
 
 # ---- the tasks that reach a list only through their arguments ----
-form isolated-state, mark shared
+form isolated-summary, mark shared
   link fine, like boolean
+  link callees, like list, like text
 
-task isolated-visit
+task isolated-summary-visit, mark private
   take handle, like node-handle
   take own
     like hash
@@ -2575,18 +2647,13 @@ task isolated-visit
     like hash
       like text
       like boolean
-  take out
-    like hash
-      like text
-      like boolean
   take scalar
     like hash
       like text
       like boolean
-  take st, like isolated-state
-  mark private
+  take summary, like isolated-summary
 
-  fork test, not(st.fine)
+  fork test, not(summary.fine)
     hold back
 
   sift handle
@@ -2602,7 +2669,7 @@ task isolated-visit
               globals.has(var-name)
               not(own.has(var-name))
             hold
-              save st.fine, false
+              save summary.fine, false
               back
 
         case call
@@ -2611,20 +2678,17 @@ task isolated-visit
 
           fork test, is-unequal(callee-name, '')
             hold
-              # a call to a task outside the set, or to a
-              # function value whose body is unknown
-              fork test
-                and
-                  and(tasks.has(callee-name), not(own.has(callee-name)))
-                  and(not(out.has(callee-name)), not(scalar.has(callee-name)))
-                hold
-                  save st.fine, false
-                  back
-
               fork test, own.has(callee-name)
                 hold
-                  save st.fine, false
+                  save summary.fine, false
                   back
+
+              fork test
+                and
+                  tasks.has(callee-name)
+                  not(scalar.has(callee-name))
+                hold
+                  push(summary.callees, callee-name)
 
         miss flex nothing, 0
 
@@ -2632,11 +2696,13 @@ task isolated-visit
 
   walk node-children(handle, type-and-span())
     take child
-    isolated-visit(child, own, globals, tasks, out, scalar, st)
+    isolated-summary-visit(child, own, globals, tasks, scalar, summary)
 
 # The tasks that reach a list only through their arguments,
-# though they may make and use lists of their own. Solved
-# optimistically and dropped until stable
+# though they may make and use lists of their own. Walks each
+# function AST exactly once to extract globals/callees, then
+# propagates disqualifications via an O(V+E) reverse-call-graph
+# worklist.
 task isolated-tasks
   take program, like list, like statement
   take is-free
@@ -2687,47 +2753,73 @@ task isolated-tasks
     take name
     save scalar.{name}, true
 
-  flex changed, true
+  flex callers-of, text-lists()
+  flex worklist, like list, like text
+    make list
+
+  walk fns
+    take one
+
+    sift one
+      case function
+        link name, name fn-name
+        link params, name fn-params
+        link body, name fn-body
+
+        flex own, text-flags()
+
+        walk fn-params
+          take param
+          save own.{param.name}, true
+
+        walk let-names(fn-body)
+          take name
+          save own.{name}, true
+
+        flex summary
+          make isolated-summary
+            bind fine, true
+            bind callees, make list
+
+        walk block-handles(fn-body)
+          take handle
+          isolated-summary-visit(handle, own, globals, tasks, scalar, summary)
+
+        fork test, not(summary.fine)
+          hold
+            out.delete(fn-name)
+            push(worklist, fn-name)
+          miss
+            walk summary.callees
+              take callee-name
+
+              fork test, not(callers-of.has(callee-name))
+                hold
+                  flex bucket, like list, like text
+                    make list
+
+                  save callers-of.{callee-name}, bucket
+
+              flex bucket, callers-of.get(callee-name)
+
+              push(bucket, fn-name)
+
+      miss flex nothing, 0
 
   walk test
-    hook test, changed
+    hook test, is-above(worklist.length, 0)
     hook hold
-      save changed, false
+      firm dropped, worklist.pop()
 
-      walk fns
-        take one
+      fork test, callers-of.has(dropped)
+        hold
+          walk callers-of.get(dropped)
+            take caller-name
 
-        sift one
-          case function
-            link name, name fn-name
-            link params, name fn-params
-            link body, name fn-body
-
-            fork test, out.has(fn-name)
+            fork test, out.has(caller-name)
               hold
-                flex own, text-flags()
-
-                walk fn-params
-                  take param
-                  save own.{param.name}, true
-
-                walk let-names(fn-body)
-                  take name
-                  save own.{name}, true
-
-                flex st, make isolated-state, bind fine, true
-
-                walk block-handles(fn-body)
-                  take handle
-                  isolated-visit(handle, own, globals, tasks, out, scalar, st)
-
-                fork test, not(st.fine)
-                  hold
-                    out.delete(fn-name)
-
-                    save changed, true
-
-          miss flex nothing, 0
+                out.delete(caller-name)
+                push(worklist, caller-name)
 
   back out.keys()
 

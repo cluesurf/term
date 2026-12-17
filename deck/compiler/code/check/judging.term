@@ -14950,14 +14950,115 @@ task check-declaration-isolated
       bind is-abbrev, job.is-abbrev
       bind is-cofix, job.is-cofix
 
+# verify a single declaration directly on a shared `judge-state`
+# using transactional rollback trails for metas, universe-level
+# constraints, and step counters, avoiding O(|env|) HashMap clones
+# while keeping WHNF and conversion caches warm
+task check-declaration-transactional, mark private
+  take state, like judge-state
+  take target-context, like context
+  take job, like declaration-job
+  like declaration-check-outcome
+
+  firm saved-meta-mark, meta-mark(state)
+  firm saved-next-meta, state.next-meta
+  firm saved-level-mark, level-constraint-mark(state)
+  firm saved-next-level-meta, state.next-level-meta
+  firm saved-last-level-error, state.last-level-error
+  firm saved-check-depth, state.check-depth
+  firm saved-meta-check-depth, state.meta-check-depth
+  firm saved-eval-steps, state.eval-steps
+  firm saved-eval-depth, state.eval-depth
+
+  flex saved-level-vars, make hash
+  flex saved-level-var-count, 0
+
+  walk state.level-vars.keys()
+    take level-key
+    saved-level-vars.set(level-key, state.level-vars.get(level-key))
+    save saved-level-var-count, add(saved-level-var-count, 1)
+
+  save state.last-level-error, ''
+  save state.check-depth, 0
+  save state.meta-check-depth, 0
+  save state.eval-steps, 0
+  save state.eval-depth, 0
+
+  flex ok, true
+  flex error-message, ''
+  flex checked-value, make none
+  flex checked-type, make none
+
+  fork
+    mark unsafe
+    infer-sort(state, target-context, job.type-term)
+    firm expected-type, evaluate(state, target-context.env, job.type-term)
+    check(state, target-context, job.body-term, expected-type)
+    firm evaluated-body, evaluate(state, target-context.env, job.body-term)
+    save checked-type, make some, expected-type
+    save checked-value, make some, evaluated-body
+
+  halt take
+    take problem
+    save ok, false
+
+    sift problem
+      case failure
+        link note
+        save error-message, note
+      miss save error-message, 'kernel-fault:isolated declaration check failed'
+
+  # Roll back transient per-declaration metas and level constraints
+  # without cloning the 14 immutable environment tables or wiping
+  # WHNF caches.
+  meta-undo(state, saved-meta-mark)
+
+  flex cleanup-meta, saved-next-meta
+
+  walk test
+    hook test, is-below(cleanup-meta, state.next-meta)
+    hook hold
+      state.meta-type.delete(cleanup-meta)
+      save cleanup-meta, add(cleanup-meta, 1)
+
+  save state.next-meta, saved-next-meta
+  level-constraint-undo(state, saved-level-mark)
+  save state.next-level-meta, saved-next-level-meta
+
+  fork test, is-unequal(state.level-vars.keys().length, saved-level-var-count)
+    hold
+      save state.level-vars, saved-level-vars
+
+  save state.last-level-error, saved-last-level-error
+  save state.check-depth, saved-check-depth
+  save state.meta-check-depth, saved-meta-check-depth
+  save state.eval-steps, saved-eval-steps
+  save state.eval-depth, saved-eval-depth
+
+  back
+    make declaration-check-outcome
+      bind name, job.name
+      bind ok, ok
+      bind error, error-message
+      bind value, checked-value
+      bind type-value, checked-type
+      bind is-opaque, job.is-opaque
+      bind is-abbrev, job.is-abbrev
+      bind is-cofix, job.is-cofix
+
 task commit-declaration-outcome
   take state, like judge-state
   take target-context, like context
   take outcome, like declaration-check-outcome
+  take preserve-caches, like boolean
+    fall false
   mark private
 
   fork test, not(outcome.ok)
     hold back
+
+  firm existed-before
+    or(state.definition.has(outcome.name), state.globals.has(outcome.name))
 
   sift outcome.type-value
     case some
@@ -14971,67 +15072,76 @@ task commit-declaration-outcome
     case some
       link verified-value
 
-      fork test, outcome.is-cofix
+      fork test, and(preserve-caches, not(existed-before))
         hold
-          define-cofix(state, outcome.name, verified-value)
-        miss
-          fork test, outcome.is-opaque
+          fork test, outcome.is-cofix
             hold
-              define-opaque(state, outcome.name, verified-value)
+              state.definition.set(outcome.name, verified-value)
+              state.cofix.set(outcome.name, true)
             miss
-              fork test, outcome.is-abbrev
+              fork test, outcome.is-opaque
                 hold
-                  define-abbrev(state, outcome.name, verified-value)
+                  state.definition.set(outcome.name, verified-value)
+                  state.definition-heights.set(outcome.name, make definition-height.opaque)
                 miss
-                  define-constant(state, outcome.name, verified-value)
+                  fork test, outcome.is-abbrev
+                    hold
+                      state.definition.set(outcome.name, verified-value)
+                      state.definition-heights.set(outcome.name, make definition-height.abbrev)
+                    miss
+                      firm computed-height, add(compute-value-height(state, verified-value, 0), 1)
+                      firm entry-height
+                        make definition-height.regular
+                          bind height, computed-height
+
+                      state.definition.set(outcome.name, verified-value)
+                      state.definition-heights.set(outcome.name, entry-height)
+        miss
+          fork test, outcome.is-cofix
+            hold
+              define-cofix(state, outcome.name, verified-value)
+            miss
+              fork test, outcome.is-opaque
+                hold
+                  define-opaque(state, outcome.name, verified-value)
+                miss
+                  fork test, outcome.is-abbrev
+                    hold
+                      define-abbrev(state, outcome.name, verified-value)
+                    miss
+                      define-constant(state, outcome.name, verified-value)
 
     case none
       flex skip-value-commit, 0
 
-# check a batch of declarations speculatively against isolated
-# snapshots, then commit verified definitions into `state` in
-# deterministic canonical source order (re-checking dependent
-# declarations against the updated state if needed)
+# check a batch of declarations in deterministic canonical source
+# order against the shared `state` using transactional rollback
+# trails instead of cloning all 14 kernel HashMaps and wiping
+# WHNF/defeq caches per declaration
 task check-declarations-speculative
   take state, like judge-state
   take base-context, like context
   take jobs, like list, like declaration-job
   like list, like declaration-check-outcome
 
-  firm base-snapshot, snapshot-judge-state(state)
-  firm base-context-snapshot, clone-context(base-context)
-  flex speculative, make list
-  walk jobs
-    take job
-    speculative.push
-      check-declaration-isolated(base-snapshot, base-context-snapshot, job)
-
   flex committed-context, clone-context(base-context)
-  flex committed-count, 0
   flex results, make list
+  flex had-failure, false
   flex index, 0
 
   walk test
     hook test, is-below(index, jobs.length)
     hook hold
       firm job, get(jobs, index)
-      flex outcome, get(speculative, index)
-
-      fork test
-        and
-          not(outcome.ok)
-          is-above(committed-count, 0)
-        hold
-          save outcome, check-declaration-isolated(state, committed-context, job)
+      firm outcome, check-declaration-transactional(state, committed-context, job)
 
       fork test, outcome.ok
         hold
-          commit-declaration-outcome(state, committed-context, outcome)
-
-          save committed-count, add(committed-count, 1)
+          commit-declaration-outcome(state, committed-context, outcome, not(had-failure))
+        miss
+          save had-failure, true
 
       results.push(outcome)
-
       save index, add(index, 1)
 
   back results

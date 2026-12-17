@@ -980,30 +980,39 @@ task cnf-encode-nnf, mark roam
 
     miss back cnf-intern-atom(builder, formula)
 
-# ---- CDCL(T) state and propagation ----
+# ---- CDCL(T) state and 2-watched-literal propagation ----
 
 form cdcl-state, mark shared
   link total-variables, like number
   link clauses, like list, like list, like number
+  link unit-clauses, like list, like number
+  link watches, like list, like list, like number
   link formula-by-variable
     like hash
       like number
       like symbolic-formula
-  # `1` = true, `-1` = false, `0` = unassigned
-  link assignment
-    like hash
-      like number
-      like number
-  link level-of
-    like hash
-      like number
-      like number
+  # `1` = true, `-1` = false, `0` = unassigned (1-indexed by variable id)
+  link assignment, like list, like number
+  link level-of, like list, like number
   link trail, like list, like number
+  link propagation-head, like number
+  link pending-conflict, like maybe, like list, like number
   link decision-literals, like list, like number
   link level-starts, like list, like number
   link decisions, like number
   link conflicts, like number
   link theory-checks, like number
+
+task cdcl-watch-slot, mark private
+  take literal, like number
+  like number
+
+  firm var-id, absolute(literal)
+
+  fork test, is-above(literal, 0)
+    hold back multiply(var-id, 2)
+
+  back add(multiply(var-id, 2), 1)
 
 task cdcl-literal-value
   take state, like cdcl-state
@@ -1011,10 +1020,15 @@ task cdcl-literal-value
   like number
 
   firm var-id, absolute(literal)
-  firm assigned, state.assignment.get-or(var-id, 0)
+
+  fork test, is-minimum(var-id, state.assignment.length)
+    hold back 0
+
+  firm assigned, get(state.assignment, var-id)
 
   fork test, is-equal(assigned, 0)
     hold back 0
+
   fork test, is-above(literal, 0)
     hold back assigned
 
@@ -1076,7 +1090,175 @@ task cdcl-backtrack-to
           state.assignment.set(var-id, 0)
           state.level-of.set(var-id, 0)
 
+  save state.propagation-head, state.trail.length
+  save state.pending-conflict, make none
   back state
+
+task cdcl-watch-rank, mark private
+  take state, like cdcl-state
+  take literal, like number
+  like number
+
+  firm val, cdcl-literal-value(state, literal)
+
+  fork test, is-equal(val, 1)
+    hold back 1000000000
+
+  fork test, is-equal(val, 0)
+    hold back 500000000
+
+  firm var-id, absolute(literal)
+
+  fork test, is-below(var-id, state.level-of.length)
+    hold back get(state.level-of, var-id)
+
+  back 0
+
+task cdcl-attach-watch, mark private
+  take state, like cdcl-state
+  take literal, like number
+  take clause-identifier, like number
+
+  firm slot, cdcl-watch-slot(literal)
+
+  fork test, is-below(slot, state.watches.length)
+    hold
+      firm bucket, get(state.watches, slot)
+
+      bucket.push(clause-identifier)
+
+task cdcl-add-clause, mark private
+  take state, like cdcl-state
+  take raw-clause, like list, like number
+
+  # Deduplicate literals and discard tautological clauses `(l \/ -l)`.
+  flex clause, like list, like number
+    make list
+  flex is-tautology, false
+  flex raw-idx, 0
+
+  walk test
+    hook test, and(is-below(raw-idx, raw-clause.length), not(is-tautology))
+    hook hold
+      firm lit, get(raw-clause, raw-idx)
+      firm neg-lit, subtract(0, lit)
+      flex seen, false
+      flex check-idx, 0
+
+      walk test
+        hook test, is-below(check-idx, clause.length)
+        hook hold
+          firm existing, get(clause, check-idx)
+
+          fork test, is-equal(existing, lit)
+            hold
+              save seen, true
+              halt
+
+          fork test, is-equal(existing, neg-lit)
+            hold
+              save is-tautology, true
+              halt
+
+          save check-idx, add(check-idx, 1)
+
+      fork test, and(not(seen), not(is-tautology))
+        hold
+          clause.push(lit)
+
+      save raw-idx, add(raw-idx, 1)
+
+  fork test, is-tautology
+    hold back
+
+  fork test, is-equal(clause.length, 0)
+    hold
+      save state.pending-conflict, make some, clause
+      back
+
+  fork test, is-equal(clause.length, 1)
+    hold
+      firm unit-lit, get(clause, 0)
+
+      state.clauses.push(clause)
+      state.unit-clauses.push(unit-lit)
+
+      firm unit-val, cdcl-literal-value(state, unit-lit)
+
+      fork test, is-equal(unit-val, -1)
+        hold
+          save state.pending-conflict, make some, clause
+        miss
+          fork test, is-equal(unit-val, 0)
+            hold
+              cdcl-assign(state, unit-lit)
+
+      back
+
+  # Place the two highest-ranked literals (satisfied > unassigned >
+  # highest decision level) into watched slots 0 and 1.
+  flex best-zero, 0
+  flex best-zero-rank, cdcl-watch-rank(state, get(clause, 0))
+  flex scan-idx, 1
+
+  walk test
+    hook test, is-below(scan-idx, clause.length)
+    hook hold
+      firm rank, cdcl-watch-rank(state, get(clause, scan-idx))
+
+      fork test, is-above(rank, best-zero-rank)
+        hold
+          save best-zero, scan-idx
+          save best-zero-rank, rank
+
+      save scan-idx, add(scan-idx, 1)
+
+  fork test, is-unequal(best-zero, 0)
+    hold
+      firm swap-zero, get(clause, 0)
+
+      clause.set(0, get(clause, best-zero))
+      clause.set(best-zero, swap-zero)
+
+  flex best-one, 1
+  flex best-one-rank, cdcl-watch-rank(state, get(clause, 1))
+  save scan-idx, 2
+
+  walk test
+    hook test, is-below(scan-idx, clause.length)
+    hook hold
+      firm rank, cdcl-watch-rank(state, get(clause, scan-idx))
+
+      fork test, is-above(rank, best-one-rank)
+        hold
+          save best-one, scan-idx
+          save best-one-rank, rank
+
+      save scan-idx, add(scan-idx, 1)
+
+  fork test, is-unequal(best-one, 1)
+    hold
+      firm swap-one, get(clause, 1)
+
+      clause.set(1, get(clause, best-one))
+      clause.set(best-one, swap-one)
+
+  firm clause-identifier, state.clauses.length
+
+  state.clauses.push(clause)
+  cdcl-attach-watch(state, get(clause, 0), clause-identifier)
+  cdcl-attach-watch(state, get(clause, 1), clause-identifier)
+
+  firm first-val, cdcl-literal-value(state, get(clause, 0))
+  firm second-val, cdcl-literal-value(state, get(clause, 1))
+
+  fork test, is-equal(first-val, -1)
+    hold
+      save state.pending-conflict, make some, clause
+    miss
+      fork test, and(is-equal(first-val, 0), is-equal(second-val, -1))
+        hold
+          cdcl-assign(state, get(clause, 0))
 
 form bcp-result
   case bcp-ok
@@ -1087,49 +1269,135 @@ task cdcl-propagate
   take state, like cdcl-state
   like bcp-result
 
-  flex changed, true
-  flex guard, 0
+  sift state.pending-conflict
+    case some
+      link conflict-clause
+      save state.pending-conflict, make none
+      back
+        make bcp-result.bcp-conflict
+          bind clause, conflict-clause
+    case none
+      firm no-pending, 0
+
+  # Ensure all globally valid unit clauses hold at the current level.
+  flex unit-idx, 0
 
   walk test
-    hook test, and(changed, is-below(guard, 4096))
+    hook test, is-below(unit-idx, state.unit-clauses.length)
     hook hold
-      save changed, false
-      save guard, add(guard, 1)
-      flex clause-idx, 0
+      firm unit-lit, get(state.unit-clauses, unit-idx)
+      firm unit-val, cdcl-literal-value(state, unit-lit)
+
+      fork test, is-equal(unit-val, -1)
+        hold
+          flex conflict-unit, like list, like number
+            make list
+
+          conflict-unit.push(unit-lit)
+          back
+            make bcp-result.bcp-conflict
+              bind clause, conflict-unit
+
+      fork test, is-equal(unit-val, 0)
+        hold
+          cdcl-assign(state, unit-lit)
+
+      save unit-idx, add(unit-idx, 1)
+
+  # 2-watched-literal BCP over the propagation queue.
+  walk test
+    hook test, is-below(state.propagation-head, state.trail.length)
+    hook hold
+      firm propagated-lit, get(state.trail, state.propagation-head)
+
+      save state.propagation-head, add(state.propagation-head, 1)
+
+      firm falsified-lit, subtract(0, propagated-lit)
+      firm watch-slot, cdcl-watch-slot(falsified-lit)
+      firm watch-bucket, get(state.watches, watch-slot)
+      flex retained, like list, like number
+        make list
+      flex watch-idx, 0
+      flex conflict-clause, like maybe, like list, like number
+        make none
+      flex has-conflict, false
 
       walk test
-        hook test, is-below(clause-idx, state.clauses.length)
+        hook test
+          and
+            is-below(watch-idx, watch-bucket.length)
+            not(has-conflict)
         hook hold
-          firm clause, get(state.clauses, clause-idx)
-          flex satisfied, false
-          flex unassigned-count, 0
-          flex last-unassigned, 0
+          firm clause-id, get(watch-bucket, watch-idx)
+          firm clause, get(state.clauses, clause-id)
 
-          walk clause
-            take lit
-            firm val, cdcl-literal-value(state, lit)
-            fork test, is-equal(val, 1)
-              hold
-                save satisfied, true
-              miss
-                fork test, is-equal(val, 0)
-                  hold
-                    save unassigned-count, add(unassigned-count, 1)
-                    save last-unassigned, lit
-
-          fork test, not(satisfied)
+          # Keep the falsified literal in watched slot 1.
+          fork test, is-equal(get(clause, 0), falsified-lit)
             hold
-              fork test, is-equal(unassigned-count, 0)
+              firm other-watch, get(clause, 1)
+
+              clause.set(0, other-watch)
+              clause.set(1, falsified-lit)
+
+          firm first-lit, get(clause, 0)
+          firm first-val, cdcl-literal-value(state, first-lit)
+
+          fork test, is-equal(first-val, 1)
+            hold
+              retained.push(clause-id)
+            miss
+              flex replacement-idx, 0
+              flex scan-idx, 2
+
+              walk test
+                hook test
+                  and
+                    is-below(scan-idx, clause.length)
+                    is-equal(replacement-idx, 0)
+                hook hold
+                  firm candidate, get(clause, scan-idx)
+
+                  fork test, is-unequal(cdcl-literal-value(state, candidate), -1)
+                    hold
+                      save replacement-idx, scan-idx
+
+                  save scan-idx, add(scan-idx, 1)
+
+              fork test, is-above(replacement-idx, 0)
                 hold
-                  back make bcp-result.bcp-conflict, bind clause, clause
+                  firm replacement-lit, get(clause, replacement-idx)
 
-              fork test, is-equal(unassigned-count, 1)
-                hold
-                  cdcl-assign(state, last-unassigned)
+                  clause.set(1, replacement-lit)
+                  clause.set(replacement-idx, falsified-lit)
+                  cdcl-attach-watch(state, replacement-lit, clause-id)
+                miss
+                  retained.push(clause-id)
 
-                  save changed, true
+                  fork test, is-equal(first-val, -1)
+                    hold
+                      save conflict-clause, make some, clause
+                      save has-conflict, true
+                    miss
+                      cdcl-assign(state, first-lit)
 
-          save clause-idx, add(clause-idx, 1)
+          save watch-idx, add(watch-idx, 1)
+
+      walk test
+        hook test, is-below(watch-idx, watch-bucket.length)
+        hook hold
+          retained.push(get(watch-bucket, watch-idx))
+          save watch-idx, add(watch-idx, 1)
+
+      state.watches.set(watch-slot, retained)
+
+      sift conflict-clause
+        case some
+          link found-conflict
+          back
+            make bcp-result.bcp-conflict
+              bind clause, found-conflict
+        case none
+          firm keep-going, 0
 
   back make bcp-result.bcp-ok
 
@@ -1400,6 +1668,9 @@ task cdcl-pick-unassigned
   take state, like cdcl-state
   like number
 
+  fork test, is-minimum(state.trail.length, state.total-variables)
+    hold back 0
+
   # Prefer unassigned literals appearing in unsatisfied clauses
   # (VSIDS-like activity).
   walk state.clauses
@@ -1413,6 +1684,7 @@ task cdcl-pick-unassigned
       fork test, is-equal(val, 1)
         hold
           save sat, true
+          halt
         miss
           fork test, and(is-equal(val, 0), is-equal(candidate, 0))
             hold
@@ -1437,11 +1709,6 @@ task cdcl-resolve-conflict
   fork test, is-equal(current-level, 0)
     hold back false
 
-  # Learn the theory blocking clause if non-empty.
-  fork test, is-above(extra-lemma.length, 0)
-    hold
-      state.clauses.push(extra-lemma)
-
   # Build asserting decision-cut clause: `[-d_1, ..., -d_k]`.
   flex learned, like list, like number
     make list
@@ -1453,9 +1720,25 @@ task cdcl-resolve-conflict
   firm last-decision
     get(state.decision-literals, subtract(state.decision-literals.length, 1))
 
-  state.clauses.push(learned)
   cdcl-backtrack-to(state, subtract(current-level, 1))
-  cdcl-assign(state, subtract(0, last-decision))
+
+  # Learn the theory blocking clause if non-empty.
+  fork test, is-above(extra-lemma.length, 0)
+    hold
+      cdcl-add-clause(state, extra-lemma)
+
+  cdcl-add-clause(state, learned)
+
+  firm flipped-decision, subtract(0, last-decision)
+  firm flipped-val, cdcl-literal-value(state, flipped-decision)
+
+  fork test, is-equal(flipped-val, 0)
+    hold
+      cdcl-assign(state, flipped-decision)
+    miss
+      fork test, is-equal(flipped-val, -1)
+        hold
+          save state.pending-conflict, make some, learned
 
   back true
 
@@ -1522,17 +1805,36 @@ task check-satisfiability-with-configuration
   root-unit.push(root-lit)
   cnf-add-clause(builder, root-unit)
 
-  # Step 4: Initialize CDCL(T) state.
-  flex assignment
-    like hash
-      like number
-      like number
-    make hash
-  flex level-of
-    like hash
-      like number
-      like number
-    make hash
+  # Step 4: Initialize CDCL(T) state with flat arrays and 2-watched literals.
+  firm total-vars, subtract(builder.next-variable, 1)
+  flex assignment, like list, like number
+    make list
+  flex level-of, like list, like number
+    make list
+  flex watches, like list, like list, like number
+    make list
+  flex init-idx, 0
+  firm slot-limit, add(total-vars, 1)
+
+  walk test
+    hook test, is-below(init-idx, slot-limit)
+    hook hold
+      assignment.push(0)
+      level-of.push(0)
+
+      flex pos-bucket, like list, like number
+        make list
+      flex neg-bucket, like list, like number
+        make list
+
+      watches.push(pos-bucket)
+      watches.push(neg-bucket)
+      save init-idx, add(init-idx, 1)
+
+  flex state-clauses, like list, like list, like number
+    make list
+  flex unit-clauses, like list, like number
+    make list
   flex trail, like list, like number
     make list
   flex decision-literals, like list, like number
@@ -1541,17 +1843,25 @@ task check-satisfiability-with-configuration
     make list
   firm state
     make cdcl-state
-      bind total-variables, subtract(builder.next-variable, 1)
-      bind clauses, builder.clauses
+      bind total-variables, total-vars
+      bind clauses, state-clauses
+      bind unit-clauses, unit-clauses
+      bind watches, watches
       bind formula-by-variable, builder.formula-by-variable
       bind assignment, assignment
       bind level-of, level-of
       bind trail, trail
+      bind propagation-head, 0
+      bind pending-conflict, make none
       bind decision-literals, decision-literals
       bind level-starts, level-starts
       bind decisions, 0
       bind conflicts, 0
       bind theory-checks, 0
+
+  walk builder.clauses
+    take initial-clause
+    cdcl-add-clause(state, initial-clause)
 
   # Step 5: Main CDCL(T) search loop.
   flex loop-steps, 0
