@@ -91,6 +91,7 @@ load ../../compile/node
   find unary-op
   find field-value
   find function-param
+  find generic-param
   find closure-param
   find number-type
   find float-type
@@ -164,6 +165,7 @@ load ../substitution
   find commit-substitution
   find rollback-substitution
   find unify-types-deep
+  find unify-types-invariant
   find is-form-subtype
   find effective-value-args
   find enter-level
@@ -210,6 +212,8 @@ load ./state
   find instantiate
   find instantiate-held
   find bound-scheme
+  find push-local-key
+  find restore-local-keys
   find fresh-variable
   find resolve-held
   find occurs-held
@@ -344,6 +348,7 @@ task check-body-at
             bind had-previous, false
             bind previous, make none
   flex body-env, env
+  firm body-local-mark, st.local-keys.length
   flex answers-unknown, is-list-of-unknown(st, result)
   flex out, make list
   flex idx, 0
@@ -374,6 +379,7 @@ task check-body-at
     save idx, add(idx, 1)
 
   restore-env-undo(body-env, undo-log)
+  restore-local-keys(st, body-local-mark)
 
   back out
 
@@ -4185,6 +4191,37 @@ task function-of-effects
     miss save built, built
   back built
 
+# snapshot only active local/shadowed bindings for a typed hole
+# inside a body (O(|locals|) instead of cloning the full O(|env|)
+# module environment)
+task snapshot-local-env
+  take st, like infer-state
+  take env
+    like hash
+      like text
+      like scheme
+
+  like hash
+    like text
+    like scheme
+
+  mark private
+
+  flex out, make hash
+
+  walk st.local-keys
+    take key
+
+    fork test, env.has(key)
+      hold
+        fork test, out.has(key)
+          hold
+            out.remove(key)
+
+        save out.{key}, env.get(key)
+
+  back out
+
 # an environment copied, its entries in their order
 task copy-env
   take env
@@ -4830,8 +4867,10 @@ task try-coerce-mold-upcast
   flex expected, unfold-held(st, resolve-held(st, expected-type))
   flex from-name, ''
   flex from-arity, 0
+  flex from-args, make list
   flex to-name, ''
   flex to-arity, 0
+  flex to-args, make list
 
   sift actual
     case named
@@ -4839,6 +4878,7 @@ task try-coerce-mold-upcast
       link args, name actual-form-args
       save from-name, actual-form-name
       save from-arity, actual-form-args.length
+      save from-args, actual-form-args
     miss back make none
 
   sift expected
@@ -4847,6 +4887,7 @@ task try-coerce-mold-upcast
       link args, name expected-form-args
       save to-name, expected-form-name
       save to-arity, expected-form-args.length
+      save to-args, expected-form-args
     miss back make none
 
   fork test
@@ -4855,16 +4896,11 @@ task try-coerce-mold-upcast
       is-equal(from-name, to-name)
     hold back make none
 
-  fork test, or(is-above(from-arity, 0), is-above(to-arity, 0))
-    hold back make none
-
   fork test, not(is-form-subtype(st.sub, from-name, to-name))
     hold back make none
 
   fork test
-    or
-      st.sub.shared-forms.has(to-name)
-      or(st.exception-props.has(from-name), is-equal(to-name, 'exception'))
+    or(st.exception-props.has(from-name), is-equal(to-name, 'exception'))
     hold back make none
 
   fork test
@@ -4875,6 +4911,53 @@ task try-coerce-mold-upcast
 
   fork test, not(st.records.has(from-name))
     hold back make none
+
+  firm child-generic-names, generics-of(st, from-name)
+  firm parent-generic-names, generics-of(st, to-name)
+
+  fork test, is-above(to-arity, 0)
+    hold
+      fork test
+        or
+          is-unequal(from-arity, to-arity)
+          or(is-unequal(child-generic-names.length, from-arity), is-unequal(parent-generic-names.length, to-arity))
+        hold back make none
+
+      firm is-shared-pair
+        or(st.sub.shared-forms.has(from-name), st.sub.shared-forms.has(to-name))
+      firm arg-snap, snapshot-substitution(st.sub)
+      flex arg-index, 0
+      flex args-ok, true
+
+      walk test
+        hook test, and(is-below(arg-index, to-arity), args-ok)
+        hook hold
+          firm from-arg, get(from-args, arg-index)
+          firm to-arg, get(to-args, arg-index)
+
+          fork test, is-shared-pair
+            hold
+              fork test, not(unify-types-invariant(st.sub, from-arg, to-arg))
+                hold
+                  save args-ok, false
+            miss
+              fork test, not(unify-types-deep(st.sub, from-arg, to-arg))
+                hold
+                  save args-ok, false
+
+          save arg-index, add(arg-index, 1)
+
+      fork test, not(args-ok)
+        hold
+          rollback-substitution(st.sub, arg-snap)
+          back make none
+
+      commit-substitution(st.sub, arg-snap)
+    miss
+      fork test, is-above(from-arity, 0)
+        hold
+          fork test, is-unequal(child-generic-names.length, from-arity)
+            hold back make none
 
   flex parent-field-names, st.form-field-order.get(to-name)
   flex parent-fields, st.records.get(to-name)
@@ -4896,6 +4979,50 @@ task try-coerce-mold-upcast
           bind end, where.end
           bind file, make some, st.current-file
 
+      flex helper-generic-list, like list, like text
+        make list
+
+      fork test, is-above(to-arity, 0)
+        hold
+          save helper-generic-list, parent-generic-names
+        miss
+          fork test, is-above(from-arity, 0)
+            hold
+              save helper-generic-list, child-generic-names
+
+      flex helper-generics, like list, like generic-param
+        make list
+      flex helper-generic-type-args, like list, like type
+        make list
+
+      walk helper-generic-list
+        take generic-name
+        push helper-generics
+          make generic-param
+            bind name, generic-name
+        push helper-generic-type-args
+          make type.named
+            bind name, generic-name
+            bind args, make list
+
+      flex helper-param-type, actual
+
+      fork test, is-above(from-arity, 0)
+        hold
+          save helper-param-type
+            make type.named
+              bind name, from-name
+              bind args, helper-generic-type-args
+
+      flex helper-result-type, expected
+
+      fork test, is-above(to-arity, 0)
+        hold
+          save helper-result-type
+            make type.named
+              bind name, to-name
+              bind args, helper-generic-type-args
+
       flex projected-fields, make list
 
       walk parent-field-names
@@ -4914,7 +5041,7 @@ task try-coerce-mold-upcast
           make expression.variable
             bind name, 'value'
             bind span, helper-span
-            bind type, make some, actual
+            bind type, make some, helper-param-type
 
         flex member-read
           make expression.member
@@ -4936,7 +5063,7 @@ task try-coerce-mold-upcast
           bind name, to-name
           bind fields, projected-fields
           bind span, helper-span
-          bind type, make some, expected
+          bind type, make some, helper-result-type
 
       flex helper-return
         make statement.return
@@ -4949,7 +5076,7 @@ task try-coerce-mold-upcast
       flex helper-param
         make function-param
           bind name, 'value'
-          bind type, make some, actual
+          bind type, make some, helper-param-type
           bind span, make some, helper-span
 
       flex helper-params, make list
@@ -4960,16 +5087,53 @@ task try-coerce-mold-upcast
           bind name, helper-name
           bind params, helper-params
           bind body, helper-body
-          bind result, make some, expected
-          bind generics, make list
+          bind result, make some, helper-result-type
+          bind generics, helper-generics
           bind private, true
           bind span, helper-span
 
       save st.mold-upcasts.{helper-name}, helper-fn
       push(st.mold-upcast-order, helper-name)
 
+      flex sig-generics, like list, like number
+        make list
+      flex sig-generic-names, make hash
+      flex sig-generic-vars, like list, like type
+        make list
+
+      walk helper-generic-list
+        take generic-name
+        firm fresh-var, fresh-variable(st)
+
+        sift fresh-var
+          case variable
+            link id, name var-id
+            push(sig-generics, var-id)
+            save sig-generic-names.{var-id}, generic-name
+          miss flex nothing, 0
+
+        push(sig-generic-vars, fresh-var)
+
+      flex sig-param-type, actual
+
+      fork test, is-above(from-arity, 0)
+        hold
+          save sig-param-type
+            make type.named
+              bind name, from-name
+              bind args, sig-generic-vars
+
+      flex sig-result-type, expected
+
+      fork test, is-above(to-arity, 0)
+        hold
+          save sig-result-type
+            make type.named
+              bind name, to-name
+              bind args, sig-generic-vars
+
       flex sig-params, make list
-      push(sig-params, actual)
+      push(sig-params, sig-param-type)
       flex sig-names, make list
       push(sig-names, 'value')
       flex sig-fallbacks, make list
@@ -4981,11 +5145,11 @@ task try-coerce-mold-upcast
 
       flex helper-signature
         make task-signature
-          bind generics, make list
-          bind generic-names, make hash
+          bind generics, sig-generics
+          bind generic-names, sig-generic-names
           bind bounds, make list
           bind params, sig-params
-          bind result, expected
+          bind result, sig-result-type
           bind min-args, 1
           bind names, sig-names
           bind fallbacks, sig-fallbacks
@@ -5777,6 +5941,7 @@ task collect-branch-narrowings
               flex saved-narrowing, copy-text-hash(st.narrowing)
               flex env-undo, like list, like env-undo-entry
                 make list
+              firm narrow-local-mark, st.local-keys.length
               flex left-facts, collect-branch-narrowings(st, env, binary-left, true)
               walk left-facts
                 take fact
@@ -5787,6 +5952,7 @@ task collect-branch-narrowings
                 take fact
                 push(out, fact)
               restore-env-undo(env, env-undo)
+              restore-local-keys(st, narrow-local-mark)
               save st.narrowing, saved-narrowing
               back out
           back out
@@ -5796,6 +5962,7 @@ task collect-branch-narrowings
               flex saved-narrowing, copy-text-hash(st.narrowing)
               flex env-undo, like list, like env-undo-entry
                 make list
+              firm narrow-local-mark, st.local-keys.length
               flex left-facts, collect-branch-narrowings(st, env, binary-left, false)
               walk left-facts
                 take fact
@@ -5806,6 +5973,7 @@ task collect-branch-narrowings
                 take fact
                 push(out, fact)
               restore-env-undo(env, env-undo)
+              restore-local-keys(st, narrow-local-mark)
               save st.narrowing, saved-narrowing
               back out
           back out
@@ -5842,6 +6010,7 @@ task collect-branch-narrowings
                   flex saved-narrowing, copy-text-hash(st.narrowing)
                   flex env-undo, like list, like env-undo-entry
                     make list
+                  firm narrow-local-mark, st.local-keys.length
                   flex left-facts
                     collect-branch-narrowings(st, env, first-argument, true)
                   walk left-facts
@@ -5854,6 +6023,7 @@ task collect-branch-narrowings
                     take fact
                     push(out, fact)
                   restore-env-undo(env, env-undo)
+                  restore-local-keys(st, narrow-local-mark)
                   save st.narrowing, saved-narrowing
                   back out
               fork test, and(is-equal(callee-identifier, 'or'), not(truthy))
@@ -5861,6 +6031,7 @@ task collect-branch-narrowings
                   flex saved-narrowing, copy-text-hash(st.narrowing)
                   flex env-undo, like list, like env-undo-entry
                     make list
+                  firm narrow-local-mark, st.local-keys.length
                   flex left-facts
                     collect-branch-narrowings(st, env, first-argument, false)
                   walk left-facts
@@ -5873,6 +6044,7 @@ task collect-branch-narrowings
                     take fact
                     push(out, fact)
                   restore-env-undo(env, env-undo)
+                  restore-local-keys(st, narrow-local-mark)
                   save st.narrowing, saved-narrowing
                   back out
               fork test, is-equal(callee-identifier, 'is-equal')
@@ -5995,6 +6167,7 @@ task apply-narrowing-facts-scoped
         link local-name
         link narrowed-type
         scoped-env-set(branch-env, undo-log, local-name, plain-scheme(st, narrowed-type))
+        push-local-key(st, local-name)
 
 # fold a guard `if` whose branches all exit (with no `miss`) over the remaining statements
 # of the enclosing body whenever negating its condition yields at least one narrowing fact
@@ -6223,6 +6396,7 @@ task check-let
                     case none
                       expect(st, init-type, declared, let-span, 'binding')
           save env.{let-name}, plain-scheme(st, declared)
+          push-local-key(st, let-name)
           back node
         case none
           flex nothing, 0
@@ -6230,6 +6404,7 @@ task check-let
         hold
           flex declared-later, fresh-variable(st)
           save env.{let-name}, plain-scheme(st, declared-later)
+          push-local-key(st, let-name)
           save node.type, make some, declared-later
           back node
       flex vars, make list
@@ -6254,6 +6429,7 @@ task check-let
             hold
               adjust-levels(st.sub, st.sub.level, init-type)
       save env.{let-name}, bound-scheme(st, vars, init-type)
+      push-local-key(st, let-name)
       save node.type, make some, init-type
       back node
     miss back node
@@ -6457,6 +6633,7 @@ task check-if
       flex running-narrowing, copy-text-hash(before-narrowing)
       flex running-undo, like list, like env-undo-entry
         make list
+      firm running-local-mark, st.local-keys.length
       flex survived-narrowing, copy-text-hash(before-narrowing)
       flex has-survived, false
       flex branches-out, make list
@@ -6478,9 +6655,11 @@ task check-if
         flex negative-facts, collect-branch-narrowings(st, env, branch.cond, false)
         flex branch-undo, like list, like env-undo-entry
           make list
+        firm branch-local-mark, st.local-keys.length
         apply-narrowing-facts-scoped(st, env, positive-facts, branch-undo)
         save branch.body, check-body-at(st, branch.body, env, result, in-tail)
         restore-env-undo(env, branch-undo)
+        restore-local-keys(st, branch-local-mark)
         fork test, not(body-always-exits(branch.body))
           hold
             fork test, has-survived
@@ -6523,6 +6702,7 @@ task check-if
               save survived-narrowing, copy-text-hash(running-narrowing)
               save has-survived, true
       restore-env-undo(env, running-undo)
+      restore-local-keys(st, running-local-mark)
       save st.narrowing, survived-narrowing
       fork test, not(any-body)
         hold
@@ -6565,8 +6745,10 @@ task check-guard
           link handler
           flex handler-undo, like list, like env-undo-entry
             make list
+          firm handler-local-mark, st.local-keys.length
           flex caught-type, fresh-type-or-exception(st)
           scoped-env-set(env, handler-undo, handler.name, plain-scheme(st, caught-type))
+          push-local-key(st, handler.name)
           flex raises, program-raises-of(st)
           # the set is the caught name's only inside its handler (item
           # term-self-host-001-1892): a value of the same
@@ -6585,6 +6767,7 @@ task check-guard
           flex handler-checked
             check-body-at(st, handler.body, env, result, in-tail)
           restore-env-undo(env, handler-undo)
+          restore-local-keys(st, handler-local-mark)
           fork test, had-caught
             hold
               save st.caught-raises.{caught-name}, outer-caught
@@ -6687,10 +6870,13 @@ task check-for-each
         miss flex nothing, 0
       flex loop-undo, like list, like env-undo-entry
         make list
+      firm loop-local-mark, st.local-keys.length
       scoped-env-set(env, loop-undo, each-item, plain-scheme(st, item-type))
+      push-local-key(st, each-item)
       fork test, is-unequal(each-index, '')
         hold
           scoped-env-set(env, loop-undo, each-index, plain-scheme(st, number-type()))
+          push-local-key(st, each-index)
       invalidate-assigned-narrowings(st, each-body)
       flex saved-narrowing, copy-text-hash(st.narrowing)
       invalidate-narrowing-prefix(st, each-item)
@@ -6700,6 +6886,7 @@ task check-for-each
       enter-loop(st, label-of(each-label), each-span)
       flex checked, check-body-at(st, each-body, env, result, false)
       restore-env-undo(env, loop-undo)
+      restore-local-keys(st, loop-local-mark)
       save node.body, checked
       leave-loop(st)
       save st.narrowing, saved-narrowing
@@ -7164,15 +7351,19 @@ task check-unknown-match
           fork test, is-equal(bound-name, '')
             hold
               save bound-name, one
+        firm arm-local-mark, st.local-keys.length
         fork test, is-unequal(bound-name, '')
           hold
             scoped-env-set(env, arm-undo, bound-name, plain-scheme(st, arm-type))
+            push-local-key(st, bound-name)
           miss
             fork test, is-unequal(subject-name, '')
               hold
                 scoped-env-set(env, arm-undo, subject-name, plain-scheme(st, arm-type))
+                push-local-key(st, subject-name)
         save branch.body, check-body(st, branch.body, env, result)
         restore-env-undo(env, arm-undo)
+        restore-local-keys(st, arm-local-mark)
         push(checked, branch)
       save node.cases, checked
       sift match-otherwise
@@ -7373,6 +7564,7 @@ task check-exception-match
             save branch.bind-fields, resolved-bind-fields
           case none
             flex nothing, 0
+        firm exc-arm-local-mark, st.local-keys.length
         walk arm-locals-mapped(field-names, binds-of(branch), bind-fields-of(branch))
           take pair
           flex no-generics, make hash
@@ -7381,8 +7573,10 @@ task check-exception-match
             arm-undo
             pair.local
             plain-scheme(st, seed-given-type(st, fields.get(pair.field), no-generics))
+          push-local-key(st, pair.local)
         save branch.body, check-body(st, branch.body, env, result)
         restore-env-undo(env, arm-undo)
+        restore-local-keys(st, exc-arm-local-mark)
         push(checked, branch)
       save node.cases, checked
       sift match-otherwise
@@ -8622,6 +8816,7 @@ task checked-arms
       make hash
     flex has-field-renames, false
     flex mapped-locals, make list
+    firm variant-arm-local-mark, st.local-keys.length
     sift fields
       case some
         link arm-fields
@@ -8735,6 +8930,7 @@ task checked-arms
                               bind vars, empty-vars
                               bind type, refined-local-type
                               bind binding, existing-scheme.binding
+                          push-local-key(st, inner-key)
                     save branch-result
                       substitute-type-value-args
                         resolve-held(st, result)
@@ -8808,11 +9004,13 @@ task checked-arms
             arm-undo
             pair.local
             plain-scheme(st, get(arm-local-types, arm-local-index))
+          push-local-key(st, pair.local)
           save arm-local-index, add(arm-local-index, 1)
       case none
         flex nothing, 0
     save branch.body, check-body-at(st, branch.body, env, branch-result, in-tail)
     restore-env-undo(env, arm-undo)
+    restore-local-keys(st, variant-arm-local-mark)
     push(checked, branch)
     # preserve outer narrowings that survived this arm; drop any outer narrowing
     # reassigned inside it
@@ -10676,14 +10874,29 @@ task infer-expression
       fork test, is-equal(hole-written, hole-name())
         hold
           flex found-type, fresh-variable(st)
-          flex met
-            make hole
-              bind span, hole-span
-              bind type, found-type
-              bind env, copy-env(env)
-              bind file, st.current-file
-              bind names, st.current-generic-names
-          push(st.holes, met)
+
+          fork test, st.in-body
+            hold
+              flex met
+                make hole
+                  bind span, hole-span
+                  bind type, found-type
+                  bind env, snapshot-local-env(st, env)
+                  bind file, st.current-file
+                  bind names, st.current-generic-names
+                  bind local-only, true
+              push(st.holes, met)
+            miss
+              flex met
+                make hole
+                  bind span, hole-span
+                  bind type, found-type
+                  bind env, copy-env(env)
+                  bind file, st.current-file
+                  bind names, st.current-generic-names
+                  bind local-only, false
+              push(st.holes, met)
+
           back inferred-of(found-type, with-type(node, found-type))
       flex found-type, unknown-type()
       back inferred-of(found-type, with-type(node, found-type))
@@ -10909,10 +11122,12 @@ task infer-conditional-with
         flex saved-narrowing, copy-text-hash(st.narrowing)
         flex branch-undo, like list, like env-undo-entry
           make list
+        firm val-branch-local-mark, st.local-keys.length
         flex positive-facts, collect-branch-narrowings(st, env, branch.cond, true)
         apply-narrowing-facts-scoped(st, env, positive-facts, branch-undo)
         flex value-found, infer-wanted(st, branch.value, wanted, env)
         restore-env-undo(env, branch-undo)
+        restore-local-keys(st, val-branch-local-mark)
         save st.narrowing, saved-narrowing
         save saw-branch, true
         fork test, not(is-never-type(resolve-held(st, value-found.type)))
@@ -11401,6 +11616,7 @@ task infer-closure-with
       flex generics, active-generics(st)
       flex closure-undo, like list, like env-undo-entry
         make list
+      firm closure-local-mark, st.local-keys.length
       flex params, make list
       flex params-out, make list
       flex parameter-index, 0
@@ -11468,6 +11684,7 @@ task infer-closure-with
         push(params, param-type)
         push(params-out, param)
         scoped-env-set(env, closure-undo, param.name, plain-scheme(st, param-type))
+        push-local-key(st, param.name)
         save parameter-index, add(parameter-index, 1)
       save node.params, params-out
       flex outer-depth, st.loop-depth
@@ -11494,6 +11711,7 @@ task infer-closure-with
                   save declared-result, false
       flex checked, check-body(st, closure-body, env, body-result)
       restore-env-undo(env, closure-undo)
+      restore-local-keys(st, closure-local-mark)
       save node.body, checked
       save st.loop-depth, outer-depth
       save st.loop-labels, outer-labels
