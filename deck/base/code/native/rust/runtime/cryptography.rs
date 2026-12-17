@@ -190,23 +190,20 @@ mod cryptography {
         salt: &[u8],
         info: &[u8],
         out_len: usize,
-    ) -> Vec<u8>
-    where
-        hmac::Hmac<D>: hmac::Mac + hmac::digest::KeyInit,
-    {
+    ) -> Vec<u8> {
         use hmac::Mac as _;
         let hash_len = <D as sha2::Digest>::output_size();
         assert!(out_len <= 255 * hash_len, "HKDF output length exceeds RFC 5869 maximum");
         let zero_salt = vec![0u8; hash_len];
         let effective_salt = if salt.is_empty() { zero_salt.as_slice() } else { salt };
-        let mut extract = <hmac::Hmac<D> as hmac::digest::KeyInit>::new_from_slice(effective_salt).unwrap();
+        let mut extract = <hmac::SimpleHmac<D> as hmac::digest::KeyInit>::new_from_slice(effective_salt).unwrap();
         extract.update(secret);
         let prk = extract.finalize().into_bytes();
         let mut out = Vec::with_capacity(out_len);
         let mut prev: Vec<u8> = Vec::new();
         let mut counter: u8 = 1;
         while out.len() < out_len {
-            let mut expand = <hmac::Hmac<D> as hmac::digest::KeyInit>::new_from_slice(&prk).unwrap();
+            let mut expand = <hmac::SimpleHmac<D> as hmac::digest::KeyInit>::new_from_slice(&prk).unwrap();
             expand.update(&prev);
             expand.update(info);
             expand.update(&[counter]);
@@ -239,21 +236,18 @@ mod cryptography {
         salt: &[u8],
         rounds: u32,
         out_len: usize,
-    ) -> Vec<u8>
-    where
-        hmac::Hmac<D>: hmac::Mac + hmac::digest::KeyInit,
-    {
+    ) -> Vec<u8> {
         use hmac::Mac as _;
         let mut out = Vec::with_capacity(out_len);
         let mut block: u32 = 1;
         while out.len() < out_len {
-            let mut mac = <hmac::Hmac<D> as hmac::digest::KeyInit>::new_from_slice(password).unwrap();
+            let mut mac = <hmac::SimpleHmac<D> as hmac::digest::KeyInit>::new_from_slice(password).unwrap();
             mac.update(salt);
             mac.update(&block.to_be_bytes());
             let mut u = mac.finalize().into_bytes().to_vec();
             let mut t = u.clone();
             for _ in 1..rounds {
-                let mut next = <hmac::Hmac<D> as hmac::digest::KeyInit>::new_from_slice(password).unwrap();
+                let mut next = <hmac::SimpleHmac<D> as hmac::digest::KeyInit>::new_from_slice(password).unwrap();
                 next.update(&u);
                 u = next.finalize().into_bytes().to_vec();
                 for (a, b) in t.iter_mut().zip(u.iter()) {

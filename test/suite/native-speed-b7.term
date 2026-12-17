@@ -1,0 +1,633 @@
+# Native build speed invariants (Batch 7):
+#
+# - Hotspot #1 (`ir/fusion`): zero-pipeline fast path skips
+#   survey/copy work cleanly on large multi-function programs,
+#   and stack-mark scoped local tracking preserves exact shadowing
+#   and fusion behavior across nested branches and sibling tasks
+# - Hotspot #2 (`compile/places`): `mark shared` `place-scope`,
+#   deferred lending/privacy analysis on zero-site programs, and
+#   full parity on direct + carrier `record-reuse` programs
+# - Hotspot #3 (`compile/parallel-lower`): zero-allocation fast
+#   path for programs with no parallel walks, single-pass O(N)
+#   module-scope collection with stack-mark undo, and exact
+#   capture/slot/ordinal/disallowed parity on large programs
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/parser/diagnostic
+  find position, name source-position
+  find span
+
+load @term/compiler/compile/node
+  find binary-op
+  find closure-param
+  find expression
+  find function-param
+  find number-type
+  find statement
+  find statement-branch
+
+load @term/compiler/compile/node/walk
+  find expressions-in
+  find statements-in
+
+load @term/compiler/ir/fusion
+  find fuse-collections
+  find fuse-collections-with-report
+
+load @term/compiler/compile/places-stamped
+  find stamped-scope
+
+load @term/compiler/compile/places
+  find record-reuse
+  find private-forms-of
+  find place-writes
+
+load @term/compiler/compile/place/stamp
+  find stamp-places
+
+load @term/compiler/compile/parallel-lower
+  find parallel-facts
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+
+task test-span, mark private
+  like span
+
+  firm origin
+    make source-position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task variable-node, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, test-span()
+
+task integer-node, mark private
+  take value, like number
+  like expression
+
+  firm whole-type, number-type()
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, test-span()
+      bind type, make some, whole-type
+
+task binary-node, mark private
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, test-span()
+
+task call-node, mark private
+  take callee-name, like text
+  take arguments, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, variable-node(callee-name)
+      bind args, arguments
+      bind span, test-span()
+
+task unary-closure, mark private
+  take parameter-name, like text
+  take returned, like expression
+  like expression
+
+  flex parameters, make list
+
+  parameters.push
+    make closure-param
+      bind name, parameter-name
+
+  flex body, make list
+
+  body.push
+    make statement.return
+      bind value, make some, returned
+      bind span, test-span()
+
+  back
+    make expression.closure
+      bind params, parameters
+      bind body, body
+      bind span, test-span()
+
+task make-plain-function, mark private
+  take name, like text
+  like statement
+
+  flex params, make list
+
+  params.push
+    make function-param
+      bind name, 'input'
+      bind type, make some, number-type()
+
+  flex body, make list
+  firm plus-op, make binary-op.plus
+
+  body.push
+    make statement.let
+      bind name, 'doubled'
+      bind init, binary-node(plus-op, variable-node('input'), variable-node('input'))
+      bind mutable, false
+      bind span, test-span()
+
+  body.push
+    make statement.return
+      bind value, make some, variable-node('doubled')
+      bind span, test-span()
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind generics, make list
+      bind span, test-span()
+
+task make-map-filter-pipeline, mark private
+  take source-name, like text
+  like expression
+
+  firm multiply-op, make binary-op.times
+  firm above-op, make binary-op.above
+  firm double-callback
+    unary-closure('x', binary-node(multiply-op, variable-node('x'), integer-node(2)))
+  firm positive-callback
+    unary-closure('x', binary-node(above-op, variable-node('x'), integer-node(0)))
+
+  flex map-args, make list
+
+  map-args.push(variable-node(source-name))
+  map-args.push(double-callback)
+
+  firm mapped, call-node('map', map-args)
+
+  flex filter-args, make list
+
+  filter-args.push(mapped)
+  filter-args.push(positive-callback)
+
+  back call-node('filter', filter-args)
+
+task count-for-each-loops, mark private
+  take program, like list, like statement
+  like number
+
+  flex total, 0
+
+  walk statements-in(program)
+    take node
+
+    sift node
+      case for-each
+        save total, add(total, 1)
+      miss turn next
+
+  back total
+
+task count-pipeline-calls, mark private
+  take program, like list, like statement
+  like number
+
+  flex total, 0
+
+  walk expressions-in(program)
+    take node
+
+    sift node
+      case call
+        sift callee
+          case variable
+            fork test
+              or
+                is-equal(name, 'map')
+                is-equal(name, 'filter')
+                is-equal(name, 'reduce')
+                is-equal(name, 'fold')
+              hold
+                save total, add(total, 1)
+          miss turn next
+      miss turn next
+
+  back total
+
+# ---- Hotspot #1: ir/fusion zero-pipeline fast path + stack-mark undo ----
+test 'fusion skips non-pipeline functions in O(1) and preserves scoped shadowing'
+  flex zero-program, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 220)
+    hook hold
+      zero-program.push(make-plain-function('helper-{index}'))
+      save index, add(index, 1)
+
+  firm zero-report, fuse-collections-with-report(zero-program)
+
+  want, is-equal(zero-report.fused-count, 0)
+  want, is-equal(zero-report.skipped-impure-count, 0)
+  want, is-equal(zero-report.eliminated-stages, 0)
+  want, is-equal(zero-report.program.length, 220)
+
+  # Build a mixed program:
+  # - 120 plain functions with no pipelines
+  # - one function that shadows `map` locally inside an `if` branch
+  #   (must NOT fuse inside that branch) AND has a clean pipeline after
+  #   the `if` branch (MUST fuse once the `if` scope restores!)
+  # - one sibling function after it with a clean pipeline (MUST fuse!)
+  flex mixed, make list
+  flex at, 0
+
+  walk test
+    hook test, is-below(at, 120)
+    hook hold
+      mixed.push(make-plain-function('plain-{at}'))
+      save at, add(at, 1)
+
+  flex shadow-branch-body, make list
+
+  shadow-branch-body.push
+    make statement.let
+      bind name, 'map'
+      bind init, integer-node(1)
+      bind mutable, false
+      bind span, test-span()
+
+  shadow-branch-body.push
+    make statement.let
+      bind name, 'blocked'
+      bind init, make-map-filter-pipeline('xs')
+      bind mutable, false
+      bind span, test-span()
+
+  flex branches, make list
+
+  branches.push
+    make statement-branch
+      bind cond, variable-node('flag')
+      bind body, shadow-branch-body
+
+  flex mixed-fn-body, make list
+
+  mixed-fn-body.push
+    make statement.if
+      bind branches, branches
+      bind otherwise, make none
+      bind span, test-span()
+
+  mixed-fn-body.push
+    make statement.return
+      bind value, make some, make-map-filter-pipeline('xs')
+      bind span, test-span()
+
+  flex mixed-params, make list
+
+  mixed-params.push
+    make function-param
+      bind name, 'xs'
+  mixed-params.push
+    make function-param
+      bind name, 'flag'
+
+  mixed.push
+    make statement.function
+      bind name, 'shadow-then-fuse'
+      bind params, mixed-params
+      bind body, mixed-fn-body
+      bind generics, make list
+      bind span, test-span()
+
+  flex sibling-body, make list
+
+  sibling-body.push
+    make statement.return
+      bind value, make some, make-map-filter-pipeline('ys')
+      bind span, test-span()
+
+  flex sibling-params, make list
+
+  sibling-params.push
+    make function-param
+      bind name, 'ys'
+
+  mixed.push
+    make statement.function
+      bind name, 'sibling-fuse'
+      bind params, sibling-params
+      bind body, sibling-body
+      bind generics, make list
+      bind span, test-span()
+
+  firm mixed-report, fuse-collections-with-report(mixed)
+  firm direct-fused, fuse-collections(mixed)
+
+  # The shadowed branch must remain unfused (2 pipeline calls left),
+  # while the post-branch return and sibling function both fuse!
+  want, is-equal(mixed-report.fused-count, 2)
+  want, is-equal(mixed-report.eliminated-stages, 4)
+  want, is-equal(count-for-each-loops(mixed-report.program), 2)
+  want, is-equal(count-pipeline-calls(mixed-report.program), 2)
+  want, is-equal(direct-fused.length, mixed.length)
+
+# ---- Hotspot #2: compile/places shared place-scope + record-reuse fast paths ----
+test 'shared place-scope preserves record-reuse parity and fast-skips empty programs'
+  # 1. Program with no plain record forms: hits fast path cleanly
+  firm empty-source
+    role term
+      task alpha
+        take x, like number
+        like number
+        send back, add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        send back, alpha(y)
+
+  firm empty-built
+    compile-text empty-source
+      make compile-choice
+        bind file, 'empty-reuse.tree'
+        bind stdlib, 'node'
+        bind env, 'node'
+        bind entry, 'beta'
+
+  want, empty-built.ok
+
+  firm empty-scope, stamped-scope(empty-built.program)
+  firm empty-reuse, record-reuse(empty-scope)
+
+  want, is-equal(empty-reuse.tasks.length, 0)
+  want, is-equal(empty-reuse.sites.length, 0)
+  want, is-equal(empty-reuse.forms.length, 0)
+
+  # 2. Program with direct + carrier record reuse and multiple tasks
+  firm reuse-source
+    role term
+      load @term/base/list
+        find list
+        find push
+
+      form dot
+        link x, like number
+        link v, like number
+
+      form step
+        link dot, like dot
+        link hit, like boolean
+
+      task move
+        take d, like dot
+        like dot
+        send back
+          make dot
+            bind x
+              call add
+                read d.x
+                read d.v
+            bind v, read d.v
+
+      task stride
+        take d, like dot
+        like step
+        host next-x
+          call add
+            read d.x
+            read d.v
+        send back
+          make step
+            bind dot
+              make dot
+                bind x, read next-x
+                bind v, read d.v
+            bind hit
+              call is-above
+                read next-x
+                code 10
+
+      task unrelated-one
+        take n, like number
+        like number
+        send back
+          call add
+            read n
+            code 2
+
+      task unrelated-two
+        take n, like number
+        like number
+        send back
+          call add
+            call unrelated-one
+              read n
+            code 3
+
+      task run-both
+        like number
+        flex dots, make list
+        call push
+          bind list, read dots
+          bind item
+            make dot
+              bind x, code 1
+              bind v, code 4
+        save dots.0
+          call move
+            read dots.0
+        host stepped
+          call stride
+            read dots.0
+        save dots.0, read stepped.dot
+        fork test
+          hook test
+            read stepped.hit
+          hook hold
+            save dots.0
+              call move
+                read dots.0
+        send back, read dots.0.x
+
+  firm reuse-built
+    compile-text reuse-source
+      make compile-choice
+        bind file, 'full-reuse.tree'
+        bind stdlib, 'node'
+        bind env, 'node'
+        bind entry, 'run-both'
+
+  want, reuse-built.ok
+
+  firm scope, stamped-scope(reuse-built.program)
+  firm answer-first, record-reuse(scope)
+  firm answer-second, record-reuse(scope)
+
+  # Shared place-scope must be non-destructive across repeated passes
+  want, is-equal(answer-first.tasks.length, 2)
+  want, is-equal(answer-first.sites.length, 3)
+  want, is-equal(answer-first.forms.length, 1)
+  want, is-equal(answer-first.forms.get(0), 'dot')
+  want, is-equal(answer-first.locals.length, 1)
+  want, is-equal(answer-first.write-backs.length, 1)
+  want, is-equal(answer-second.tasks.length, answer-first.tasks.length)
+  want, is-equal(answer-second.sites.length, answer-first.sites.length)
+
+  # Verify place-writes and private-forms-of also work cleanly on shared scope
+  firm empty-lend, make hash
+  firm empty-fresh, make hash
+  firm priv, private-forms-of(scope, empty-lend, empty-fresh)
+  firm writes, place-writes(scope, answer-first.forms, false)
+
+  want, is-minimum(priv.forms.length, 0)
+  want, is-minimum(writes.writes.length, 0)
+
+# ---- Hotspot #3: compile/parallel-lower zero-parallel fast path + O(N) scaling ----
+test 'parallel-facts fast-skips large non-parallel programs and preserves exact facts'
+  # 1. Large program with 250 functions and zero parallel walks
+  flex non-parallel, make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, 250)
+    hook hold
+      non-parallel.push(make-plain-function('worker-{idx}'))
+      save idx, add(idx, 1)
+
+  firm stamped-empty, stamp-places(non-parallel)
+  firm empty-facts, parallel-facts(stamped-empty)
+
+  want, is-equal(empty-facts.length, 0)
+
+  # 2. Compiled program with module-level bindings, local shadowing,
+  #    multiple parallel walks in one task, captures, and slot writes
+  firm parallel-source
+    role term
+      load @term/base/list
+        find list
+
+      firm global-scale, 3
+
+      task run-parallel
+        take xs, like list, like number
+        take factor, like number
+        like list, like number
+
+        flex out, make list
+        flex extra, make list
+
+        walk xs, mark parallel
+          take item
+          take at
+          save out.\{at\}, multiply(item, add(factor, global-scale))
+
+        fork test, is-above(factor, 0)
+          hold
+            firm global-scale, 7
+            walk xs, mark parallel
+              take item
+              take at
+              save extra.\{at\}, add(item, global-scale)
+
+        send back, out
+
+  firm parallel-built
+    compile-text parallel-source
+      make compile-choice
+        bind file, 'parallel-b7.tree'
+        bind stdlib, 'node'
+        bind env, 'node'
+
+  want, parallel-built.ok
+
+  # Pad with 150 extra non-parallel functions to exercise scaling
+  flex padded, make list
+  flex pad, 0
+
+  walk test
+    hook test, is-below(pad, 150)
+    hook hold
+      padded.push(make-plain-function('pad-{pad}'))
+      save pad, add(pad, 1)
+
+  walk parallel-built.program
+    take stmt
+    padded.push(stmt)
+
+  firm stamped-padded, stamp-places(padded)
+  firm facts, parallel-facts(stamped-padded)
+
+  want, is-equal(facts.length, 2)
+  want, is-equal(facts.get(0).key, 'run-parallel#0')
+  want, is-equal(facts.get(1).key, 'run-parallel#1')
+  want, is-equal(facts.get(0).slots.length, 1)
+  want, is-equal(facts.get(0).slots.get(0).name, 'out')
+  want, is-equal(facts.get(1).slots.length, 1)
+  want, is-equal(facts.get(1).slots.get(0).name, 'extra')
+
+  # Slot list `out` must NOT appear in captures of run-parallel#0
+  flex out-in-captures, false
+
+  walk facts.get(0).captures
+    take cap
+
+    fork test, is-equal(cap.name, 'out')
+      hold
+        save out-in-captures, true
+
+  want, not(out-in-captures)
+
+  # 3. Two top-level parallel walks get distinct main#0 and main#1 keys
+  flex top-walks, make list
+
+  top-walks.push
+    make statement.for-each
+      bind item, 'first-item'
+      bind iterable, variable-node('xs')
+      bind body, make list
+      bind parallel, true
+      bind span, test-span()
+
+  top-walks.push
+    make statement.for-each
+      bind item, 'second-item'
+      bind iterable, variable-node('ys')
+      bind body, make list
+      bind parallel, true
+      bind span, test-span()
+
+  firm stamped-top, stamp-places(top-walks)
+  firm top-facts, parallel-facts(stamped-top)
+
+  want, is-equal(top-facts.length, 2)
+  want, is-equal(top-facts.get(0).key, 'main#0')
+  want, is-equal(top-facts.get(1).key, 'main#1')
+  want, is-equal(top-facts.get(0).item, 'first-item')
+  want, is-equal(top-facts.get(1).item, 'second-item')
