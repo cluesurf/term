@@ -1393,6 +1393,58 @@ task strip-host-strings-and-comments, mark private
 
   back join(parts, '')
 
+form backtick-segment-scan
+  link next-position, like number
+  link entered-expression, like boolean
+
+# Scan a raw text segment of a JS/TS backtick template literal starting
+# immediately after an opening `` ` `` or a closing `}` of `${...}`.
+# Stops at unescaped `${` (entering live host expression mode where
+# `{param}` placeholders must be expanded), unescaped `` ` `` (closing
+# the template literal), or EOF.
+task scan-backtick-template-segment, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like backtick-segment-scan
+
+  flex cursor, start
+
+  walk test
+    hook test, is-below(cursor, size)
+    hook hold
+      firm ch, rune-at(source, cursor)
+
+      fork test, is-equal(ch, '\\')
+        hold
+          save cursor, add(cursor, 2)
+          turn next
+
+      fork test, is-equal(ch, '`')
+        hold
+          back
+            make backtick-segment-scan
+              bind next-position, add(cursor, 1)
+              bind entered-expression, false
+
+      fork test
+        and
+          is-equal(ch, '$')
+          is-below(add(cursor, 1), size)
+          is-equal(rune-at(source, add(cursor, 1)), '{')
+        hold
+          back
+            make backtick-segment-scan
+              bind next-position, add(cursor, 2)
+              bind entered-expression, true
+
+      save cursor, add(cursor, 1)
+
+  back
+    make backtick-segment-scan
+      bind next-position, size
+      bind entered-expression, false
+
 task build-parsed-bind-template, mark private
   take template, like text
   take names, like list, like text
@@ -1417,11 +1469,53 @@ task build-parsed-bind-template, mark private
   flex piece-parts, make list
   flex chunk-start, 0
   flex position, 0
+  flex template-depths, make list
   firm size, rune-count(template)
 
   walk test
     hook test, is-below(position, size)
     hook hold
+      firm current, rune-at(template, position)
+
+      # JS/TS backtick template literal: protect raw template text,
+      # but enter live host expression scanning inside `${ ... }` so
+      # Term `{param}` holes like `` `read\0${{path}}` `` expand cleanly.
+      fork test, is-equal(current, '`')
+        hold
+          firm scanned, scan-backtick-template-segment(template, add(position, 1), size)
+
+          fork test, scanned.entered-expression
+            hold
+              push(template-depths, 1)
+
+          save position, scanned.next-position
+          turn next
+
+      # Closing `}` inside an active JS/TS `${ ... }` template expression.
+      fork test
+        and
+          is-equal(current, '}')
+          is-above(template-depths.length, 0)
+        hold
+          firm top-index, subtract(template-depths.length, 1)
+          firm next-depth, subtract(get(template-depths, top-index), 1)
+
+          fork test, is-equal(next-depth, 0)
+            hold
+              template-depths.pop()
+              firm resumed, scan-backtick-template-segment(template, add(position, 1), size)
+
+              fork test, resumed.entered-expression
+                hold
+                  push(template-depths, 1)
+
+              save position, resumed.next-position
+              turn next
+            miss
+              save template-depths.{top-index}, next-depth
+              save position, add(position, 1)
+              turn next
+
       # String-literal and comment-aware scanning: never substitute
       # `{param}` or `$param` inside host strings or comments.
       firm skipped, skip-host-literal-or-comment(template, position, size)
@@ -1430,8 +1524,6 @@ task build-parsed-bind-template, mark private
         hold
           save position, skipped
           turn next
-
-      firm current, rune-at(template, position)
 
       # Symmetric escaping:
       # - `\\{` / `\\}` emits a literal `\` and leaves `{` / `}` for normal parsing
@@ -1518,6 +1610,12 @@ task build-parsed-bind-template, mark private
               save chunk-start, position
 
               turn next
+
+          # Non-placeholder host `{` inside an active JS/TS `${ ... }` hole.
+          fork test, is-above(template-depths.length, 0)
+            hold
+              firm top-index, subtract(template-depths.length, 1)
+              save template-depths.{top-index}, add(get(template-depths, top-index), 1)
 
       fork test, is-equal(current, '$')
         hold
