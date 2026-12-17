@@ -38,9 +38,36 @@ task executor-text
 
   back
     role rust
-      // fire and forget: a future nobody awaits runs NOW to its first wait, as an async function called on node does,
-      // and what is still waiting is queued here and polled by `__term_drain` or whatever is waiting, never dropped unrun
-      thread_local! { static __TERM_SPAWNED: std::cell::RefCell<Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>> = std::cell::RefCell::new(Vec::new()); }
+      // Waker-driven task scheduler: every spawned future lives in a slot table with its own per-task
+      // `Waker` that pushes `id` onto `__TERM_READY_QUEUE` once via an atomic `queued` flag (O(1) wake).
+      // Only tasks that register a non-waker reactor wait (timers, sockets, legacy `__TermUntil`) join
+      // `__TERM_REACTOR_TASKS`; sleeping waker-driven tasks (such as `Job` waiters) are never polled
+      // until their `Waker` fires.
+      struct __TermTaskEntry {
+          future: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>,
+          queued: std::sync::Arc<std::sync::atomic::AtomicBool>,
+          waker: std::task::Waker,
+          reactor_wait: bool,
+      }
+      thread_local! { static __TERM_TASKS: std::cell::RefCell<Vec<__TermTaskEntry>> = const { std::cell::RefCell::new(Vec::new()) }; }
+      thread_local! { static __TERM_FREE_TASKS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) }; }
+      thread_local! { static __TERM_LIVE_TASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+      thread_local! { static __TERM_REACTOR_TASKS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) }; }
+      thread_local! { static __TERM_POLL_REACTOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+      thread_local! { static __TERM_READY_QUEUE: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<usize>>>>> = const { std::cell::RefCell::new(None) }; }
+      fn __term_ready_queue() -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<usize>>> {
+          __TERM_READY_QUEUE.with(|cell| {
+              let mut slot = cell.borrow_mut();
+              if slot.is_none() {
+                  *slot = Some(std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())));
+              }
+              slot.as_ref().unwrap().clone()
+          })
+      }
+      #[allow(dead_code)]
+      fn __term_mark_reactor_wait() {
+          __TERM_POLL_REACTOR.with(|flag| flag.set(true));
+      }
       // how many waits have ended: a round of the driver that moves it nothing has nothing to run until a timer is due
       thread_local! { static __TERM_PROGRESS: std::cell::Cell<u64> = std::cell::Cell::new(0); }
       // the soonest a timer waited on is due, written by each timer that is not
@@ -191,6 +218,7 @@ task executor-text
       #[cfg(unix)]
       #[allow(dead_code)]
       fn __term_wait_ready(fd: i32, write: bool) {
+          __term_mark_reactor_wait();
           if !__term_ring_made() {
               let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
               __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
@@ -207,12 +235,14 @@ task executor-text
       #[cfg(not(unix))]
       #[allow(dead_code)]
       fn __term_wait_ready(_fd: i32, _write: bool) {
+          __term_mark_reactor_wait();
           let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
           __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
       }
       thread_local! { static __TERM_RING_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
       #[allow(dead_code)]
       fn __term_wait_ring() {
+          __term_mark_reactor_wait();
           if !__term_ring_made() {
               let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
               __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
@@ -525,22 +555,30 @@ task executor-text
           }
           pool.wake.notify_one();
       }
+      struct __TermHandBackState<T> {
+          result: Option<std::thread::Result<T>>,
+          waker: Option<std::task::Waker>,
+      }
       #[allow(dead_code)]
-      struct __TermHandBack<T> { slot: std::sync::Arc<std::sync::Mutex<Option<std::thread::Result<T>>>> }
+      struct __TermHandBack<T> { slot: std::sync::Arc<std::sync::Mutex<__TermHandBackState<T>>> }
       impl<T> std::future::Future for __TermHandBack<T> {
           type Output = T;
           fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<T> {
-              let answer = self.slot.lock().expect("term hand-back slot mutex poisoned").take();
+              let mut guard = self.slot.lock().expect("term hand-back slot mutex poisoned");
+              let answer = guard.result.take();
               match answer {
                   Some(Ok(value)) => {
+                      drop(guard);
                       __term_progressed();
                       std::task::Poll::Ready(value)
                   }
                   Some(Err(payload)) => {
+                      drop(guard);
                       __term_progressed();
                       std::panic::resume_unwind(payload)
                   }
                   None => {
+                      guard.waker = Some(cx.waker().clone());
                       std::task::Poll::Pending
                   }
               }
@@ -549,7 +587,10 @@ task executor-text
       #[allow(dead_code)]
       fn __term_hand_back<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> __TermHandBack<T> {
           __TERM_HANDED.with(|handed| handed.set(handed.get() + 1));
-          let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+          let slot = std::sync::Arc::new(std::sync::Mutex::new(__TermHandBackState {
+              result: None,
+              waker: None,
+          }));
           let filled = slot.clone();
           let done = __TERM_DONE.with(|channel| channel.0.clone());
           #[cfg(unix)]
@@ -558,14 +599,23 @@ task executor-text
           let wake_target = __term_ensure_local_signal();
           let job: __TermWork = Box::new(move || {
               let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-              if let Ok(mut slot) = filled.lock() { *slot = Some(outcome); }
+              let waker = if let Ok(mut state) = filled.lock() {
+                  state.result = Some(outcome);
+                  state.waker.take()
+              } else {
+                  None
+              };
               let _ = done.send(());
-              #[cfg(unix)]
-              if let Some(give) = wake_target {
-                  __term_ring_one(&give);
+              if let Some(waker) = waker {
+                  waker.wake();
+              } else {
+                  #[cfg(unix)]
+                  if let Some(give) = wake_target {
+                      __term_ring_one(&give);
+                  }
+                  #[cfg(not(unix))]
+                  __term_signal_one(&wake_target);
               }
-              #[cfg(not(unix))]
-              __term_signal_one(&wake_target);
           });
           __term_pool_submit(job);
           __TermHandBack { slot }
@@ -641,18 +691,103 @@ task executor-text
       fn __term_take_woken() -> bool {
           __term_waker_state().woken.swap(false, std::sync::atomic::Ordering::AcqRel)
       }
+      struct __TermTaskWaker {
+          id: usize,
+          queued: std::sync::Arc<std::sync::atomic::AtomicBool>,
+          ready: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<usize>>>,
+          ring: std::sync::Arc<__TermRingWaker>,
+      }
+      impl std::task::Wake for __TermTaskWaker {
+          fn wake(self: std::sync::Arc<Self>) {
+              self.wake_by_ref();
+          }
+          fn wake_by_ref(self: &std::sync::Arc<Self>) {
+              if !self.queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                  if let Ok(mut queue) = self.ready.lock() {
+                      queue.push_back(self.id);
+                  }
+                  self.ring.wake_by_ref();
+              }
+          }
+      }
+      fn __term_enqueue_reactor_tasks() {
+          let pending: Vec<usize> = __TERM_REACTOR_TASKS.with(|list| std::mem::take(&mut *list.borrow_mut()));
+          if pending.is_empty() {
+              return;
+          }
+          let ready = __term_ready_queue();
+          let mut queue = ready.lock().unwrap_or_else(|e| e.into_inner());
+          __TERM_TASKS.with(|tasks| {
+              let mut tasks = tasks.borrow_mut();
+              for id in pending {
+                  if let Some(entry) = tasks.get_mut(id) {
+                      entry.reactor_wait = false;
+                      if entry.future.is_some() && !entry.queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                          queue.push_back(id);
+                      }
+                  }
+              }
+          });
+      }
       #[allow(dead_code)]
       fn __term_spawn<T: 'static>(work: impl std::future::Future<Output = T> + 'static) {
           let mut work: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> = Box::pin(async move { let _ = work.await; });
-          let waker = __term_local_waker();
+          let ready = __term_ready_queue();
+          let ring = __term_waker_state();
+          let queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+          let id = __TERM_FREE_TASKS.with(|free| free.borrow_mut().pop()).unwrap_or_else(|| {
+              __TERM_TASKS.with(|tasks| {
+                  let mut tasks = tasks.borrow_mut();
+                  let next = tasks.len();
+                  let placeholder_waker = std::task::Waker::from(std::sync::Arc::new(__TermTaskWaker {
+                      id: next,
+                      queued: queued.clone(),
+                      ready: ready.clone(),
+                      ring: ring.clone(),
+                  }));
+                  tasks.push(__TermTaskEntry {
+                      future: None,
+                      queued: queued.clone(),
+                      waker: placeholder_waker,
+                      reactor_wait: false,
+                  });
+                  next
+              })
+          });
+          let waker = std::task::Waker::from(std::sync::Arc::new(__TermTaskWaker {
+              id,
+              queued: queued.clone(),
+              ready,
+              ring,
+          }));
+          __TERM_TASKS.with(|tasks| {
+              let mut tasks = tasks.borrow_mut();
+              let entry = &mut tasks[id];
+              entry.future = None;
+              entry.queued = queued;
+              entry.waker = waker.clone();
+              entry.reactor_wait = false;
+          });
           let mut context = std::task::Context::from_waker(&waker);
+          let prev_reactor = __TERM_POLL_REACTOR.with(|flag| flag.replace(false));
           let pending = {
               let _catch_guard = __TermCatchGuard(__TERM_CATCHING.with(|c| c.replace(false)));
               work.as_mut().poll(&mut context).is_pending()
           };
+          let used_reactor = __TERM_POLL_REACTOR.with(|flag| flag.replace(prev_reactor));
           if pending {
-              __TERM_SPAWNED.with(|queue| queue.borrow_mut().push(work));
+              __TERM_TASKS.with(|tasks| {
+                  let mut tasks = tasks.borrow_mut();
+                  let entry = &mut tasks[id];
+                  entry.future = Some(work);
+                  entry.reactor_wait = used_reactor;
+              });
+              __TERM_LIVE_TASKS.with(|count| count.set(count.get() + 1));
+              if used_reactor {
+                  __TERM_REACTOR_TASKS.with(|list| list.borrow_mut().push(id));
+              }
           } else {
+              __TERM_FREE_TASKS.with(|free| free.borrow_mut().push(id));
               __term_progressed();
           }
       }
@@ -662,33 +797,66 @@ task executor-text
               return;
           }
           let _step_guard = __TermSteppingGuard(__TERM_STEPPING.with(|s| s.replace(true)));
-          let waker = __term_local_waker();
-          let mut context = std::task::Context::from_waker(&waker);
-          let pending: Vec<_> = __TERM_SPAWNED.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
-          let mut waiting = Vec::new();
-          for mut work in pending {
-              let ready = {
-                  let _catch_guard = __TermCatchGuard(__TERM_CATCHING.with(|c| c.replace(false)));
-                  work.as_mut().poll(&mut context).is_ready()
+          let ready = __term_ready_queue();
+          loop {
+              let batch: Vec<usize> = {
+                  let mut queue = ready.lock().unwrap_or_else(|e| e.into_inner());
+                  if queue.is_empty() {
+                      break;
+                  }
+                  queue.drain(..).collect()
               };
-              if ready {
-                  __term_progressed();
-              } else {
-                  waiting.push(work);
+              for id in batch {
+                  let taken = __TERM_TASKS.with(|tasks| {
+                      let mut tasks = tasks.borrow_mut();
+                      let entry = tasks.get_mut(id)?;
+                      entry.queued.store(false, std::sync::atomic::Ordering::Release);
+                      let future = entry.future.take()?;
+                      Some((future, entry.waker.clone()))
+                  });
+                  let Some((mut work, waker)) = taken else {
+                      continue;
+                  };
+                  let mut context = std::task::Context::from_waker(&waker);
+                  let prev_reactor = __TERM_POLL_REACTOR.with(|flag| flag.replace(false));
+                  let is_ready = {
+                      let _catch_guard = __TermCatchGuard(__TERM_CATCHING.with(|c| c.replace(false)));
+                      work.as_mut().poll(&mut context).is_ready()
+                  };
+                  let used_reactor = __TERM_POLL_REACTOR.with(|flag| flag.replace(prev_reactor));
+                  if is_ready {
+                      __TERM_LIVE_TASKS.with(|count| count.set(count.get().saturating_sub(1)));
+                      __TERM_FREE_TASKS.with(|free| free.borrow_mut().push(id));
+                      __term_progressed();
+                  } else {
+                      let push_reactor = __TERM_TASKS.with(|tasks| {
+                          let mut tasks = tasks.borrow_mut();
+                          let entry = &mut tasks[id];
+                          entry.future = Some(work);
+                          if used_reactor && !entry.reactor_wait {
+                              entry.reactor_wait = true;
+                              true
+                          } else {
+                              false
+                          }
+                      });
+                      if push_reactor {
+                          __TERM_REACTOR_TASKS.with(|list| list.borrow_mut().push(id));
+                      }
+                  }
               }
           }
-          __TERM_SPAWNED.with(|queue| {
-              let mut queued = queue.borrow_mut();
-              waiting.append(&mut queued);
-              *queued = waiting;
-          });
       }
       #[allow(dead_code)]
       fn __term_drain() {
           loop {
               let before = __TERM_PROGRESS.with(|p| p.get());
               __term_step();
-              if __TERM_PROGRESS.with(|p| p.get()) == before || __TERM_SPAWNED.with(|queue| queue.borrow().is_empty()) {
+              if __TERM_PROGRESS.with(|p| p.get()) == before && !__TERM_REACTOR_TASKS.with(|list| list.borrow().is_empty()) {
+                  __term_enqueue_reactor_tasks();
+                  __term_step();
+              }
+              if __TERM_PROGRESS.with(|p| p.get()) == before || __TERM_LIVE_TASKS.with(|count| count.get() == 0) {
                   break;
               }
           }
@@ -701,6 +869,7 @@ task executor-text
                   __term_progressed();
                   return std::task::Poll::Ready(());
               }
+              __term_mark_reactor_wait();
               let at = self.at;
               __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
               std::task::Poll::Pending
@@ -725,6 +894,7 @@ task executor-text
                       return std::task::Poll::Ready(());
                   }
               }
+              __term_mark_reactor_wait();
               std::task::Poll::Pending
           }
       }
@@ -735,12 +905,13 @@ task executor-text
       struct __TermYield { yielded: bool }
       impl std::future::Future for __TermYield {
           type Output = ();
-          fn poll(mut self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+          fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
               __term_progressed();
               if self.yielded {
                   return std::task::Poll::Ready(());
               }
               self.yielded = true;
+              cx.waker().wake_by_ref();
               std::task::Poll::Pending
           }
       }
@@ -764,8 +935,13 @@ task executor-text
                   return value;
               }
               __term_step();
+              if __TERM_PROGRESS.with(|p| p.get()) == before && !__TERM_REACTOR_TASKS.with(|list| list.borrow().is_empty()) {
+                  __term_enqueue_reactor_tasks();
+                  __term_step();
+              }
               if __TERM_PROGRESS.with(|p| p.get()) == before {
-                  if __term_take_woken() || __term_settled() {
+                  let has_ready = __term_ready_queue().lock().map(|q| !q.is_empty()).unwrap_or(false);
+                  if has_ready || __term_take_woken() || __term_settled() {
                       continue;
                   }
                   let wake = __TERM_WAKE.with(|wake| wake.get());

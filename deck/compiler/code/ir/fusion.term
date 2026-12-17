@@ -39,6 +39,7 @@ load ../compile/node
   find assign-op
   find binary-op
   find binding
+  find catch-clause
   find closure-param
   find expression
   find expression-span
@@ -325,6 +326,46 @@ task is-digits-only, mark private
 
   back true
 
+task is-float-expression, mark private
+  take node, like expression
+  like boolean
+
+  sift expression-type(node)
+    case some
+      link known
+
+      sift known
+        case float
+          back true
+        miss back false
+
+    case none
+      sift node
+        case float
+          back true
+        miss back false
+
+task is-overflowing-arithmetic-builtin, mark private
+  take name, like text
+  like boolean
+
+  fork test, is-equal(name, 'add')
+    hold back true
+  fork test, is-equal(name, 'subtract')
+    hold back true
+  fork test, is-equal(name, 'multiply')
+    hold back true
+  fork test, is-equal(name, 'negate')
+    hold back true
+  fork test, is-equal(name, 'increment')
+    hold back true
+  fork test, is-equal(name, 'decrement')
+    hold back true
+  fork test, is-equal(name, 'absolute')
+    hold back true
+
+  back false
+
 task is-safe-nonzero-divisor, mark private
   take node, like expression
   like boolean
@@ -343,20 +384,6 @@ task is-known-pure-builtin, mark private
   take name, like text
   like boolean
 
-  fork test, is-equal(name, 'add')
-    hold back true
-  fork test, is-equal(name, 'subtract')
-    hold back true
-  fork test, is-equal(name, 'multiply')
-    hold back true
-  fork test, is-equal(name, 'negate')
-    hold back true
-  fork test, is-equal(name, 'increment')
-    hold back true
-  fork test, is-equal(name, 'decrement')
-    hold back true
-  fork test, is-equal(name, 'absolute')
-    hold back true
   fork test, is-equal(name, 'minimum')
     hold back true
   fork test, is-equal(name, 'maximum')
@@ -464,10 +491,23 @@ task expression-is-pure, mark private
           back is-safe-nonzero-divisor(right)
         case remainder
           back is-safe-nonzero-divisor(right)
+        case plus
+          back is-float-expression(node)
+        case minus
+          back is-float-expression(node)
+        case times
+          back is-float-expression(node)
         miss back true
 
     case unary
-      back expression-is-pure(operand, locals, functions, visited)
+      sift op
+        case not
+          back expression-is-pure(operand, locals, functions, visited)
+        case negate
+          fork test, is-float-expression(node)
+            hold back expression-is-pure(operand, locals, functions, visited)
+
+          back false
 
     case array
       walk items
@@ -567,6 +607,9 @@ task expression-is-pure, mark private
 
               back false
 
+          fork test, is-overflowing-arithmetic-builtin(name)
+            hold back is-float-expression(node)
+
           fork test, is-known-pure-builtin(name)
             hold back true
 
@@ -635,7 +678,17 @@ task block-is-pure, mark private
           case divide
             fork test, not(is-safe-nonzero-divisor(value))
               hold back false
-          miss firm idle, 0
+          case add
+            fork test, not(is-float-expression(target))
+              hold back false
+          case subtract
+            fork test, not(is-float-expression(target))
+              hold back false
+          case multiply
+            fork test, not(is-float-expression(target))
+              hold back false
+          case set
+            firm idle, 0
 
       case expression
         fork test, not(expression-is-pure(expr, scoped, functions, visited))
@@ -1310,6 +1363,342 @@ task pipeline-stages-are-pure, mark private
   back true
 
 # ---- Expression substitution for single-return pure closures ----
+task copy-expression-bindings, mark private
+  take source
+    like hash
+      like text
+      like expression
+  like hash
+    like text
+    like expression
+
+  flex output, make hash
+
+  walk source.keys()
+    take key
+    output.set(key, source.get(key))
+
+  back output
+
+task expression-contains-closure, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case closure
+      back true
+    case binary
+      back or(expression-contains-closure(left), expression-contains-closure(right))
+    case unary
+      back expression-contains-closure(operand)
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            fork test, expression-contains-closure(value)
+              hold back true
+          case chunk
+            firm idle, 0
+
+      back false
+    case call
+      fork test, expression-contains-closure(callee)
+        hold back true
+
+      walk args
+        take argument
+
+        fork test, expression-contains-closure(argument)
+          hold back true
+
+      sift lace-into
+        case some
+          link target-writer
+          back expression-contains-closure(target-writer)
+        case none
+          back false
+    case array
+      walk items
+        take item
+
+        fork test, expression-contains-closure(item)
+          hold back true
+
+      back false
+    case map
+      walk entries
+        take entry
+
+        fork test
+          or(expression-contains-closure(entry.key), expression-contains-closure(entry.value))
+          hold back true
+
+      back false
+    case record
+      walk fields
+        take field
+
+        fork test, expression-contains-closure(field.value)
+          hold back true
+
+      walk positional
+        take item
+
+        fork test, expression-contains-closure(item)
+          hold back true
+
+      back false
+    case member
+      fork test, expression-contains-closure(target)
+        hold back true
+
+      sift index
+        case some
+          link dynamic-index
+          back expression-contains-closure(dynamic-index)
+        case none
+          back false
+    case conditional
+      walk branches
+        take branch
+
+        fork test
+          or(expression-contains-closure(branch.cond), expression-contains-closure(branch.value))
+          hold back true
+
+      sift otherwise
+        case some
+          link fallback
+          back expression-contains-closure(fallback)
+        case none
+          back false
+    case await
+      back expression-contains-closure(expr)
+    miss back false
+
+task replace-variable-in-block, mark private
+  take statements, like list, like statement
+  take bindings
+    like hash
+      like text
+      like expression
+  like list, like statement
+
+  firm scoped, copy-expression-bindings(bindings)
+  flex output, make list
+
+  walk statements
+    take current
+
+    fork test, is-equal(scoped.size, 0)
+      hold
+        output.push(current)
+      miss
+        output.push(replace-variable-in-statement(current, scoped))
+
+        sift current
+          case let
+            scoped.delete(name)
+          case function
+            scoped.delete(name)
+          miss firm idle, 0
+
+  back output
+
+task replace-variable-in-statement, mark private
+  take node, like statement
+  take bindings
+    like hash
+      like text
+      like expression
+  like statement
+
+  sift node
+    case let
+      back
+        make statement.let
+          bind name, name
+          bind init, replace-variable-in-expression(init, bindings)
+          bind mutable, mutable
+          bind span, span
+          bind type, type
+          bind foreign, foreign
+          bind stub-export, stub-export
+          bind declared-type, declared-type
+          bind masked, masked
+
+    case assign
+      back
+        make statement.assign
+          bind target, replace-variable-in-expression(target, bindings)
+          bind op, op
+          bind value, replace-variable-in-expression(value, bindings)
+          bind span, span
+
+    case expression
+      back
+        make statement.expression
+          bind expr, replace-variable-in-expression(expr, bindings)
+          bind span, span
+
+    case return
+      flex next-value, make none
+
+      sift value
+        case some
+          link returned
+          save next-value, make some, replace-variable-in-expression(returned, bindings)
+        case none
+          save next-value, make none
+
+      back
+        make statement.return
+          bind value, next-value
+          bind span, span
+
+    case if
+      flex next-branches, make list
+
+      walk branches
+        take branch
+        next-branches.push
+          make statement-branch
+            bind cond, replace-variable-in-expression(branch.cond, bindings)
+            bind body, replace-variable-in-block(branch.body, bindings)
+            bind name, branch.name
+
+      flex next-otherwise, make none
+
+      sift otherwise
+        case some
+          link fallback-body
+          save next-otherwise, make some, replace-variable-in-block(fallback-body, bindings)
+        case none
+          save next-otherwise, make none
+
+      back
+        make statement.if
+          bind branches, next-branches
+          bind otherwise, next-otherwise
+          bind span, span
+
+    case match
+      flex next-cases, make list
+
+      walk cases
+        take branch
+        firm arm-bindings, copy-expression-bindings(bindings)
+
+        walk branch.binds
+          take bound
+          arm-bindings.delete(bound)
+
+        flex next-guard, make none
+
+        sift branch.guard
+          case some
+            link guard-expr
+            save next-guard, make some, replace-variable-in-expression(guard-expr, arm-bindings)
+          case none
+            save next-guard, make none
+
+        next-cases.push
+          make match-case
+            bind label, branch.label
+            bind body, replace-variable-in-block(branch.body, arm-bindings)
+            bind binds, branch.binds
+            bind bind-fields, branch.bind-fields
+            bind bind-spans, branch.bind-spans
+            bind type, branch.type
+            bind guard, next-guard
+
+      flex next-otherwise, make none
+
+      sift otherwise
+        case some
+          link fallback-body
+          save next-otherwise, make some, replace-variable-in-block(fallback-body, bindings)
+        case none
+          save next-otherwise, make none
+
+      back
+        make statement.match
+          bind subject, replace-variable-in-expression(subject, bindings)
+          bind cases, next-cases
+          bind otherwise, next-otherwise
+          bind span, span
+          bind exception-arms, exception-arms
+          bind closed, closed
+          bind type-arms, type-arms
+
+    case for-each
+      firm loop-bindings, copy-expression-bindings(bindings)
+
+      loop-bindings.delete(item)
+
+      fork test, is-unequal(index, '')
+        hold
+          loop-bindings.delete(index)
+
+      back
+        make statement.for-each
+          bind item, item
+          bind index, index
+          bind iterable, replace-variable-in-expression(iterable, bindings)
+          bind body, replace-variable-in-block(body, loop-bindings)
+          bind span, span
+          bind must, must
+          bind label, label
+          bind parallel, parallel
+
+    case while
+      back
+        make statement.while
+          bind cond, replace-variable-in-expression(cond, bindings)
+          bind body, replace-variable-in-block(body, bindings)
+          bind span, span
+          bind must, must
+          bind down, down
+          bind label, label
+
+    case guard
+      flex next-catch, make none
+
+      sift catch
+        case some
+          link clause
+          firm catch-bindings, copy-expression-bindings(bindings)
+          catch-bindings.delete(clause.name)
+
+          save next-catch
+            make some
+              make catch-clause
+                bind name, clause.name
+                bind body, replace-variable-in-block(clause.body, catch-bindings)
+                bind span, clause.span
+        case none
+          save next-catch, make none
+
+      back
+        make statement.guard
+          bind body, replace-variable-in-block(body, bindings)
+          bind catch, next-catch
+          bind span, span
+
+    case throw
+      back
+        make statement.throw
+          bind value, replace-variable-in-expression(value, bindings)
+          bind span, span
+          bind raise, raise
+          bind site, site
+          bind again, again
+          bind identity, identity
+
+    miss back node
+
 task replace-variable-in-expression, mark private
   take node, like expression
   take bindings
@@ -1342,11 +1731,41 @@ task replace-variable-in-expression, mark private
           bind span, span
           bind type, type
 
+    case template
+      flex next-parts, make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            next-parts.push(part)
+          case value
+            next-parts.push
+              make template-part.value
+                bind value, replace-variable-in-expression(value, bindings)
+
+      back
+        make expression.template
+          bind parts, next-parts
+          bind span, span
+          bind type, type
+
     case call
       flex next-arguments, make list
+
       walk args
         take argument
-        push(next-arguments, replace-variable-in-expression(argument, bindings))
+        next-arguments.push(replace-variable-in-expression(argument, bindings))
+
+      flex next-lace-into, make none
+
+      sift lace-into
+        case some
+          link target-writer
+          save next-lace-into, make some, replace-variable-in-expression(target-writer, bindings)
+        case none
+          save next-lace-into, make none
 
       back
         make expression.call
@@ -1354,13 +1773,27 @@ task replace-variable-in-expression, mark private
           bind args, next-arguments
           bind span, span
           bind type, type
+          bind names, names
+          bind lean, lean
+          bind lean-names, lean-names
+          bind lean-aliases, lean-aliases
+          bind background, background
+          bind into, into
+          bind propagate, propagate
+          bind site, site
+          bind lean-shaped, lean-shaped
+          bind printed, printed
           bind spreads, spreads
+          bind lace-call, lace-call
+          bind lace-into, next-lace-into
+          bind command-spec, command-spec
 
     case array
       flex next-items, make list
+
       walk items
         take item
-        push(next-items, replace-variable-in-expression(item, bindings))
+        next-items.push(replace-variable-in-expression(item, bindings))
 
       back
         make expression.array
@@ -1369,26 +1802,47 @@ task replace-variable-in-expression, mark private
           bind type, type
           bind spreads, spreads
 
+    case map
+      flex next-entries, make list
+
+      walk entries
+        take entry
+        next-entries.push
+          make map-entry
+            bind key, replace-variable-in-expression(entry.key, bindings)
+            bind value, replace-variable-in-expression(entry.value, bindings)
+
+      back
+        make expression.map
+          bind entries, next-entries
+          bind span, span
+          bind type, type
+
     case record
       flex next-fields, make list
 
       walk fields
         take field
-        push next-fields
+        next-fields.push
           make field-value
             bind name, field.name
             bind value, replace-variable-in-expression(field.value, bindings)
 
       flex next-positional, make list
+
       walk positional
         take item
-        push(next-positional, replace-variable-in-expression(item, bindings))
+        next-positional.push(replace-variable-in-expression(item, bindings))
 
       back
         make expression.record
           bind name, name
           bind fields, next-fields
           bind positional, next-positional
+          bind function-free, function-free
+          bind lean, lean
+          bind alias, alias
+          bind owner, owner
           bind span, span
           bind type, type
 
@@ -1408,6 +1862,8 @@ task replace-variable-in-expression, mark private
           bind target, replace-variable-in-expression(target, bindings)
           bind name, name
           bind index, next-index
+          bind nick, nick
+          bind tag, tag
           bind span, span
           bind type, type
 
@@ -1416,7 +1872,7 @@ task replace-variable-in-expression, mark private
 
       walk branches
         take branch
-        push next-branches
+        next-branches.push
           make value-branch
             bind cond, replace-variable-in-expression(branch.cond, bindings)
             bind value, replace-variable-in-expression(branch.value, bindings)
@@ -1438,12 +1894,39 @@ task replace-variable-in-expression, mark private
           bind span, span
           bind type, type
 
+    case closure
+      firm inner-bindings, copy-expression-bindings(bindings)
+
+      walk params
+        take parameter
+        inner-bindings.delete(parameter.name)
+
+      fork test, is-equal(inner-bindings.size, 0)
+        hold back copy-expression(node)
+
+      back
+        make expression.closure
+          bind params, params
+          bind body, replace-variable-in-block(body, inner-bindings)
+          bind result, result
+          bind async, async
+          bind span, span
+          bind type, type
+
+    case await
+      back
+        make expression.await
+          bind expr, replace-variable-in-expression(expr, bindings)
+          bind span, span
+          bind type, type
+
     miss back copy-expression(node)
 
 # Apply a pure callback expression to concrete arguments.
 # Single-return closures are beta-reduced directly into an
-# inline expression; named functions or multi-statement closures
-# lower to direct calls.
+# inline expression (unless the returned expression contains a
+# nested closure, to prevent variable capture); named functions
+# or multi-statement closures lower to direct calls.
 task apply-pure-callback, mark private
   take callback, like expression
   take arguments, like list, like expression
@@ -1465,16 +1948,19 @@ task apply-pure-callback, mark private
               sift value
                 case some
                   link returned
-                  flex bindings, make hash
-                  flex index, 0
 
-                  walk params
-                    take parameter
-                    bindings.set(parameter.name, get(arguments, index))
+                  fork test, not(expression-contains-closure(returned))
+                    hold
+                      flex bindings, make hash
+                      flex index, 0
 
-                    save index, add(index, 1)
+                      walk params
+                        take parameter
+                        bindings.set(parameter.name, get(arguments, index))
 
-                  back replace-variable-in-expression(returned, bindings)
+                        save index, add(index, 1)
+
+                      back replace-variable-in-expression(returned, bindings)
 
                 case none
                   firm idle, 0

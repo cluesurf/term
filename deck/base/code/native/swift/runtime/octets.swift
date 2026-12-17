@@ -215,6 +215,12 @@ enum octets {
         handle.data.append(UInt8(truncatingIfNeeded: byte))
     }
 
+    static func builderSetByte(_ handle: SeedByteBuilder, _ offset: Int, _ byte: Int) {
+        if offset >= 0 && offset < handle.data.count {
+            handle.data[offset] = UInt8(truncatingIfNeeded: byte)
+        }
+    }
+
     static func builderAppendText(_ handle: SeedByteBuilder, _ text: String) {
         handle.data.append(contentsOf: text.utf8)
     }

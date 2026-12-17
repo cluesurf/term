@@ -1,0 +1,1006 @@
+# Regression suite for P0 silent miscompilations and P1 cross-backend
+# codegen parity fixes across stream fusion, TypeScript, Swift, Kotlin,
+# and the 4-backend `lace` emitter.
+
+load @term/base/float
+  find power
+  find square-root
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/compiler/parser/diagnostic
+  find position, name source-position
+  find span
+
+load @term/compiler/compile/node
+  find binary-op
+  find closure-param
+  find expression
+  find float-type
+  find function-param
+  find map-entry
+  find number-type
+  find statement
+  find string-type
+  find template-part
+  find type
+  find unary-op
+
+load @term/compiler/compile/node/walk
+  find expressions-in
+
+load @term/compiler/ir/fusion
+  find fuse-collections-with-report
+  find is-pure-callback
+
+load @term/compiler/compile/ts/names
+  find to-pascal, name ts-pascal
+
+load @term/compiler/compile/swift/names
+  find camel, name swift-camel
+  find float-text, name swift-float-text
+  find pascal, name swift-pascal
+  find vname, name swift-vname
+
+load @term/compiler/compile/kotlin/names
+  find float-literal, name kotlin-float-literal
+  find kotlin-pascal
+
+load @term/compiler/compile/lace
+  find lace-declaration
+  find lace-expression
+  find lace-integer-kind
+  find lace-mode
+  find lace-parameter
+  find lace-step
+  find lace-target
+  find lace-value-type
+  find make-field-read
+  find make-lace-list-type
+  find emit-lace-rust
+  find emit-lace-typescript
+  find emit-lace-swift
+  find emit-lace-kotlin
+
+load ../support/compiling
+  find compile-choice
+  find compile-text
+  find emit-text
+
+task test-span, mark private
+  like span
+
+  firm origin
+    make source-position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task variable-node, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, test-span()
+
+task integer-node, mark private
+  take value, like number
+  like expression
+
+  firm whole-type, number-type()
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, test-span()
+      bind type, make some, whole-type
+
+task float-node, mark private
+  take value, like float
+  like expression
+
+  firm decimal-type, float-type()
+
+  back
+    make expression.float
+      bind value, value
+      bind span, test-span()
+      bind type, make some, decimal-type
+
+task string-node, mark private
+  take value, like text
+  like expression
+
+  firm text-type, string-type()
+
+  back
+    make expression.string
+      bind value, value
+      bind span, test-span()
+      bind type, make some, text-type
+
+task call-node, mark private
+  take callee-name, like text
+  take arguments, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, variable-node(callee-name)
+      bind args, arguments
+      bind span, test-span()
+
+task unary-closure, mark private
+  take parameter-name, like text
+  take returned, like expression
+  like expression
+
+  flex parameters, make list
+
+  parameters.push
+    make closure-param
+      bind name, parameter-name
+
+  flex body, make list
+
+  body.push
+    make statement.return
+      bind value, make some, returned
+      bind span, test-span()
+
+  back
+    make expression.closure
+      bind params, parameters
+      bind body, body
+      bind span, test-span()
+
+task wrap-in-function, mark private
+  take function-name, like text
+  take parameter-name, like text
+  take body, like list, like statement
+  like list, like statement
+
+  flex parameters, make list
+
+  parameters.push
+    make function-param
+      bind name, parameter-name
+
+  flex program, make list
+
+  program.push
+    make statement.function
+      bind name, function-name
+      bind params, parameters
+      bind body, body
+      bind generics, make list
+      bind span, test-span()
+
+  back program
+
+# ---- 1. M-01: Stream fusion template, map, closure, and member nick substitution ----
+
+test 'M-01: stream fusion substitutes variables inside template and map expressions without capturing outer bindings'
+  # Outer `firm x, 'OUTER'` plus `items.map(x -> 'tag-{x}').filter(s -> is-unequal(s, ''))`
+  flex template-parts, make list
+
+  template-parts.push
+    make template-part.chunk
+      bind value, 'tag-'
+
+  template-parts.push
+    make template-part.value
+      bind value, variable-node('x')
+
+  firm tag-template
+    make expression.template
+      bind parts, template-parts
+      bind span, test-span()
+
+  firm map-callback, unary-closure('x', tag-template)
+  firm unequal-op, make binary-op.unequal
+  firm keep-non-empty
+    unary-closure
+      's'
+      make expression.binary
+        bind op, unequal-op
+        bind left, variable-node('s')
+        bind right, string-node('')
+        bind span, test-span()
+
+  flex map-args, make list
+  map-args.push(variable-node('items'))
+  map-args.push(map-callback)
+
+  flex filter-args, make list
+  filter-args.push(call-node('map', map-args))
+  filter-args.push(keep-non-empty)
+
+  flex body, make list
+
+  body.push
+    make statement.let
+      bind name, 'x'
+      bind init, string-node('OUTER')
+      bind mutable, false
+      bind span, test-span()
+
+  body.push
+    make statement.return
+      bind value, make some, call-node('filter', filter-args)
+      bind span, test-span()
+
+  firm program, wrap-in-function('tag-items', 'items', body)
+  firm report, fuse-collections-with-report(program)
+
+  want, is-equal(report.fused-count, 1)
+  want, is-equal(report.eliminated-stages, 2)
+
+  # Inside the synthesized template, the interpolated variable must be
+  # the fresh loop item (NEVER bare `x`, which would read `'OUTER'`)!
+  flex found-template, false
+  flex saw-stale-x, false
+
+  walk expressions-in(report.program)
+    take node
+
+    sift node
+      case template
+        save found-template, true
+
+        walk parts
+          take part
+
+          sift part
+            case value
+              sift value
+                case variable
+                  fork test, is-equal(name, 'x')
+                    hold save saw-stale-x, true
+                miss firm idle, 0
+            case chunk
+              firm idle, 0
+      miss firm idle, 0
+
+  want, found-template
+  want, not(saw-stale-x)
+
+  # Also verify `map` literal substitution replaces both key and value
+  flex entries, make list
+
+  entries.push
+    make map-entry
+      bind key, variable-node('k')
+      bind value, variable-node('k')
+
+  firm map-literal
+    make expression.map
+      bind entries, entries
+      bind span, test-span()
+
+  firm to-map-callback, unary-closure('k', map-literal)
+  firm keep-all
+    unary-closure
+      'm'
+      make expression.boolean
+        bind value, true
+        bind span, test-span()
+
+  flex m-args, make list
+  m-args.push(variable-node('keys'))
+  m-args.push(to-map-callback)
+
+  flex f-args, make list
+  f-args.push(call-node('map', m-args))
+  f-args.push(keep-all)
+
+  flex map-body, make list
+
+  map-body.push
+    make statement.return
+      bind value, make some, call-node('filter', f-args)
+      bind span, test-span()
+
+  firm map-report, fuse-collections-with-report(wrap-in-function('keys-to-maps', 'keys', map-body))
+
+  want, is-equal(map-report.fused-count, 1)
+
+  flex found-map, false
+  flex saw-stale-k, false
+
+  walk expressions-in(map-report.program)
+    take node
+
+    sift node
+      case map
+        save found-map, true
+
+        walk entries
+          take entry
+
+          sift entry.key
+            case variable
+              fork test, is-equal(name, 'k')
+                hold save saw-stale-k, true
+            miss firm idle, 0
+
+          sift entry.value
+            case variable
+              fork test, is-equal(name, 'k')
+                hold save saw-stale-k, true
+            miss firm idle, 0
+      miss firm idle, 0
+
+  want, found-map
+  want, not(saw-stale-k)
+
+test 'M-01: stream fusion preserves member nick and declines beta-reduction on nested closures'
+  firm member-with-nick
+    make expression.member
+      bind target, variable-node('row')
+      bind name, 'base-url'
+      bind nick, 'baseURL'
+      bind span, test-span()
+
+  firm read-nick-callback, unary-closure('row', member-with-nick)
+  firm keep-non-empty
+    unary-closure
+      'u'
+      make expression.binary
+        bind op, make binary-op.unequal
+        bind left, variable-node('u')
+        bind right, string-node('')
+        bind span, test-span()
+
+  flex map-args, make list
+  map-args.push(variable-node('rows'))
+  map-args.push(read-nick-callback)
+
+  flex filter-args, make list
+  filter-args.push(call-node('map', map-args))
+  filter-args.push(keep-non-empty)
+
+  flex body, make list
+
+  body.push
+    make statement.return
+      bind value, make some, call-node('filter', filter-args)
+      bind span, test-span()
+
+  firm nick-report, fuse-collections-with-report(wrap-in-function('read-urls', 'rows', body))
+
+  want, is-equal(nick-report.fused-count, 1)
+
+  flex preserved-nick, false
+
+  walk expressions-in(nick-report.program)
+    take node
+
+    sift node
+      case member
+        fork test, and(is-equal(name, 'base-url'), is-equal(nick, 'baseURL'))
+          hold save preserved-nick, true
+      miss firm idle, 0
+
+  want, preserved-nick
+
+  # Nested closure returned from map callback declines beta-reduction
+  # (keeps direct call so inner closure parameter cannot capture outer vars)
+  firm inner-closure, unary-closure('y', variable-node('x'))
+  firm outer-closure, unary-closure('x', inner-closure)
+
+  flex nested-map-args, make list
+  nested-map-args.push(variable-node('xs'))
+  nested-map-args.push(outer-closure)
+
+  flex nested-filter-args, make list
+  nested-filter-args.push(call-node('map', nested-map-args))
+  nested-filter-args.push
+    unary-closure
+      'fn'
+      make expression.boolean
+        bind value, true
+        bind span, test-span()
+
+  flex nested-body, make list
+
+  nested-body.push
+    make statement.return
+      bind value, make some, call-node('filter', nested-filter-args)
+      bind span, test-span()
+
+  firm nested-report, fuse-collections-with-report(wrap-in-function('make-closures', 'xs', nested-body))
+
+  want, is-equal(nested-report.fused-count, 1)
+
+  flex saw-direct-closure-call, false
+
+  walk expressions-in(nested-report.program)
+    take node
+
+    sift node
+      case call
+        sift callee
+          case closure
+            save saw-direct-closure-call, true
+          miss firm idle, 0
+      miss firm idle, 0
+
+  want, saw-direct-closure-call
+
+# ---- 2. M-06: Stream fusion rejects overflowable integer ops and signed -1 divisors ----
+
+test 'M-06: stream fusion treats integer +, -, *, unary -, and / -1 as impure while allowing float arithmetic'
+  flex empty-functions, make hash
+  firm whole-type, number-type()
+  firm decimal-type, float-type()
+
+  firm int-plus
+    unary-closure
+      'n'
+      make expression.binary
+        bind op, make binary-op.plus
+        bind left, variable-node('n')
+        bind right, integer-node(1)
+        bind span, test-span()
+        bind type, make some, whole-type
+
+  firm int-minus
+    unary-closure
+      'n'
+      make expression.binary
+        bind op, make binary-op.minus
+        bind left, variable-node('n')
+        bind right, integer-node(1)
+        bind span, test-span()
+        bind type, make some, whole-type
+
+  firm int-times
+    unary-closure
+      'n'
+      make expression.binary
+        bind op, make binary-op.times
+        bind left, variable-node('n')
+        bind right, integer-node(2)
+        bind span, test-span()
+        bind type, make some, whole-type
+
+  firm int-negate
+    unary-closure
+      'n'
+      make expression.unary
+        bind op, make unary-op.negate
+        bind operand, variable-node('n')
+        bind span, test-span()
+        bind type, make some, whole-type
+
+  firm div-minus-one
+    unary-closure
+      'n'
+      make expression.binary
+        bind op, make binary-op.divide
+        bind left, variable-node('n')
+        bind right, integer-node(-1)
+        bind span, test-span()
+        bind type, make some, whole-type
+
+  firm rem-minus-one
+    unary-closure
+      'n'
+      make expression.binary
+        bind op, make binary-op.remainder
+        bind left, variable-node('n')
+        bind right, integer-node(-1)
+        bind span, test-span()
+        bind type, make some, whole-type
+
+  firm float-plus
+    unary-closure
+      'n'
+      make expression.binary
+        bind op, make binary-op.plus
+        bind left, variable-node('n')
+        bind right, float-node(1.0)
+        bind span, test-span()
+        bind type, make some, decimal-type
+
+  firm float-negate
+    unary-closure
+      'n'
+      make expression.unary
+        bind op, make unary-op.negate
+        bind operand, variable-node('n')
+        bind span, test-span()
+        bind type, make some, decimal-type
+
+  want, not(is-pure-callback(int-plus, empty-functions))
+  want, not(is-pure-callback(int-minus, empty-functions))
+  want, not(is-pure-callback(int-times, empty-functions))
+  want, not(is-pure-callback(int-negate, empty-functions))
+  want, not(is-pure-callback(div-minus-one, empty-functions))
+  want, not(is-pure-callback(rem-minus-one, empty-functions))
+  want, is-pure-callback(float-plus, empty-functions)
+  want, is-pure-callback(float-negate, empty-functions)
+
+  # End-to-end: `take(map(xs, n -> n + 1), 1)` must NOT fuse so overflow traps stay observable
+  flex map-args, make list
+  map-args.push(variable-node('xs'))
+  map-args.push(int-plus)
+
+  flex take-args, make list
+  take-args.push(call-node('map', map-args))
+  take-args.push(integer-node(1))
+
+  flex body, make list
+
+  body.push
+    make statement.return
+      bind value, make some, call-node('take', take-args)
+      bind span, test-span()
+
+  firm report, fuse-collections-with-report(wrap-in-function('keep-trap', 'xs', body))
+
+  want, is-equal(report.fused-count, 0)
+  want, is-equal(report.skipped-impure-count, 1)
+
+# ---- 3. M-02 & M-13: TypeScript field mutation to-member and taken-set ----
+
+test 'M-02 and M-13: TypeScript mutations use to-member for acronyms/keywords and taken-set guards globals'
+  firm source
+    role term
+      form inner-config
+        link base-url, like text
+        link to-json, like text
+        link default, like boolean
+        link class, like text
+
+      form wrapper
+        link inner, like inner-config
+
+      task update-wrapper
+        take input, like wrapper
+        like wrapper
+
+        flex current, input
+        save current.inner.base-url, 'https://new.test'
+        save current.inner.to-json, 'ok'
+        save current.inner.default, true
+        save current.inner.class, 'hero'
+        back current
+
+  firm outcome
+    compile-text source
+      make compile-choice
+        bind file, 'ts-mutation.term'
+        bind stdlib, 'node'
+
+  want, outcome.ok
+
+  firm emitted, emit-text(outcome, 'typescript')
+
+  want, text-contains(emitted, 'baseURL:')
+  want, text-contains(emitted, 'toJSON:')
+  want, text-contains(emitted, 'default:')
+  want, text-contains(emitted, 'class:')
+  want, not(text-contains(emitted, 'baseUrl:'))
+  want, not(text-contains(emitted, 'toJson:'))
+  want, not(text-contains(emitted, 'default_:'))
+  want, not(text-contains(emitted, 'class_:'))
+
+  # M-13 TypeScript taken-set guards
+  want, is-equal(ts-pascal('uint8-array'), 'Uint8ArrayForm')
+  want, is-equal(ts-pascal('big-int'), 'BigIntForm')
+  want, is-equal(ts-pascal('text-encoder'), 'TextEncoderForm')
+  want, is-equal(ts-pascal('text-decoder'), 'TextDecoderForm')
+  want, is-equal(ts-pascal('response'), 'ResponseForm')
+  want, is-equal(ts-pascal('request'), 'RequestForm')
+  want, is-equal(ts-pascal('headers'), 'HeadersForm')
+  want, is-equal(ts-pascal('record'), 'RecordForm')
+  want, is-equal(ts-pascal('array-buffer'), 'ArrayBufferForm')
+  want, is-equal(ts-pascal('data-view'), 'DataViewForm')
+  want, is-equal(ts-pascal('URL'), 'URLForm')
+  want, is-equal(ts-pascal('JSON'), 'JSONForm')
+  want, is-equal(ts-pascal('Math'), 'MathForm')
+
+# ---- 4. M-04, M-07, M-13, M-15: Swift vname, non-finite floats, keywords, lastIndexOf ----
+
+test 'M-04, M-07, M-13, M-15: Swift closure/guard vname, non-finite floats, keywords, and scalar lastIndexOf'
+  firm source
+    role term
+      task swift-closure-and-guard
+        take n, like number
+        like number
+
+        firm bump
+          task
+            take self, like number
+            like number
+            back add(self, 1)
+
+        flex result, bump(n)
+
+        fork
+          mark unsafe
+          halt 'oops'
+
+        halt take
+          take self
+          firm seen, self.note
+          fork test, is-unequal(seen, '')
+            hold save result, add(result, 1)
+
+        back result
+
+  firm outcome
+    compile-text source
+      make compile-choice
+        bind file, 'swift-vname.term'
+        bind stdlib, 'swift'
+
+  want, outcome.ok
+
+  firm emitted, emit-text(outcome, 'swift')
+
+  want, text-contains(emitted, '(slf: Int)')
+  want, text-contains(emitted, 'let slf = termException(error)')
+  want, not(text-contains(emitted, '(`self`: Int)'))
+  want, not(text-contains(emitted, 'let `self` = termException(error)'))
+
+  # M-07 Swift float-text for Infinity, -Infinity, NaN
+  firm positive-inf, power(10.0, 400.0)
+  firm negative-inf, multiply(-1.0, positive-inf)
+  firm not-a-number, square-root(-1.0)
+
+  want, is-equal(swift-float-text(positive-inf), 'Double.infinity')
+  want, is-equal(swift-float-text(negative-inf), '(-Double.infinity)')
+  want, is-equal(swift-float-text(not-a-number), 'Double.nan')
+  want, is-equal(swift-float-text(42.0), '42.0')
+
+  # M-13 Swift keywords and taken-set
+  want, is-equal(swift-camel('Self'), '`Self`')
+  want, is-equal(swift-camel('Type'), '`Type`')
+  want, is-equal(swift-camel('Protocol'), '`Protocol`')
+  want, is-equal(swift-camel('precedencegroup'), '`precedencegroup`')
+  want, is-equal(swift-pascal('self'), 'SelfForm')
+  want, is-equal(swift-pascal('type'), 'TypeForm')
+  want, is-equal(swift-pascal('protocol'), 'ProtocolForm')
+  want, is-equal(swift-vname('self'), 'slf')
+
+  # M-15 Swift TermText.lastIndexOf uses unicodeScalars step and empty-needle fast exit
+  firm text-source
+    role term
+      task text-size
+        take haystack, like text
+        like number
+
+        back haystack.length
+
+  firm text-outcome
+    compile-text text-source
+      make compile-choice
+        bind file, 'swift-last-index.term'
+        bind stdlib, 'swift'
+
+  want, text-outcome.ok
+
+  firm swift-text-code, emit-text(text-outcome, 'swift')
+
+  want, text-contains(swift-text-code, 'if n.isEmpty \{ return length(s) \}')
+  want, text-contains(swift-text-code, 'from = s.unicodeScalars.index(after: found)')
+  want, not(text-contains(swift-text-code, 'from = s.utf8.index(after: found)'))
+
+# ---- 5. M-07, M-08, M-12, M-13, M-14: Kotlin float, \f escape, guard scope, shadowed types, termEqual ----
+
+test 'M-07, M-08, M-12, M-13, M-14: Kotlin non-finite floats, form-feed escape, guard local scope, shadowed types, cycle-safe termEqual'
+  # M-07 Kotlin float-literal
+  firm positive-inf, power(10.0, 400.0)
+  firm negative-inf, multiply(-1.0, positive-inf)
+  firm not-a-number, square-root(-1.0)
+
+  want, is-equal(kotlin-float-literal(positive-inf), 'Double.POSITIVE_INFINITY')
+  want, is-equal(kotlin-float-literal(negative-inf), 'Double.NEGATIVE_INFINITY')
+  want, is-equal(kotlin-float-literal(not-a-number), 'Double.NaN')
+  want, is-equal(kotlin-float-literal(7.0), '7.0')
+
+  # M-13 Kotlin jvm-shadowed-set
+  want, is-equal(kotlin-pascal('exception'), 'TermException')
+  want, is-equal(kotlin-pascal('set'), 'TermSet')
+  want, is-equal(kotlin-pascal('sequence'), 'TermSequence')
+  want, is-equal(kotlin-pascal('comparable'), 'TermComparable')
+  want, is-equal(kotlin-pascal('iterator'), 'TermIterator')
+  want, is-equal(kotlin-pascal('iterable'), 'TermIterable')
+  want, is-equal(kotlin-pascal('triple'), 'TermTriple')
+  want, is-equal(kotlin-pascal('byte'), 'TermByte')
+  want, is-equal(kotlin-pascal('short'), 'TermShort')
+  want, is-equal(kotlin-pascal('float'), 'TermFloat')
+  want, is-equal(kotlin-pascal('char'), 'TermChar')
+  want, is-equal(kotlin-pascal('enum'), 'TermEnum')
+  want, is-equal(kotlin-pascal('class'), 'TermClass')
+
+  # M-08 Kotlin string + template form-feed (\u000c, never \f) and $ escaping
+  firm form-feed, rune-to-text(12)
+  firm kotlin-escape-source
+    'task show-special\n  take tag, like text\n  like text\n  firm raw, \'a{form-feed}$price\'\n  back \'\{tag\}{form-feed}$cost\{raw\}\'\n'
+
+  firm escape-outcome
+    compile-text kotlin-escape-source
+      make compile-choice
+        bind file, 'kotlin-escape.term'
+        bind stdlib, 'kotlin'
+
+  want, escape-outcome.ok
+
+  firm kotlin-escape-code, emit-text(escape-outcome, 'kotlin')
+
+  want, text-contains(kotlin-escape-code, '\\u000c')
+  want, text-contains(kotlin-escape-code, '\\$price')
+  want, text-contains(kotlin-escape-code, '\\$cost')
+  want, not(text-contains(kotlin-escape-code, '\\f'))
+
+  # M-12 Kotlin guard emits try-body BEFORE binding caught.name and restores local-names after catch
+  firm guard-source
+    role term
+      load @term/base/list
+        find list
+
+      form callback-box
+        link fn
+          like task
+            take x, like number
+            like number
+
+      task boom
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task run-guarded
+        take flag, like boolean
+        like list, like callback-box
+
+        flex out, make list
+
+        fork
+          mark unsafe
+          out.push(make callback-box, bind fn, boom)
+
+          fork test, flag
+            hold halt 'oops'
+
+        halt take
+          take boom
+          firm message, boom.note
+
+          fork test, is-unequal(message, '')
+            hold
+              out.push
+                make callback-box
+                  bind fn
+                    task
+                      take n, like number
+                      like number
+                      back n
+
+        out.push(make callback-box, bind fn, boom)
+        back out
+
+  firm guard-outcome
+    compile-text guard-source
+      make compile-choice
+        bind file, 'kotlin-guard.term'
+        bind stdlib, 'kotlin'
+
+  want, guard-outcome.ok
+
+  firm kotlin-guard-code, emit-text(guard-outcome, 'kotlin')
+
+  want, text-contains(kotlin-guard-code, 'CallbackBox(fn = ::boom)')
+  want, not(text-contains(kotlin-guard-code, 'CallbackBox(fn = boom)'))
+  want, text-contains(kotlin-guard-code, 'val boom = if (thrown is IndexOutOfBoundsException)')
+
+  # M-14 Kotlin termEqual includes cycle-safe IdentityHashMap guard
+  firm eq-source
+    role term
+      task same-lists
+        take a, like list, like float
+        take b, like list, like float
+        like boolean
+        back is-equal(a, b)
+
+  firm eq-outcome
+    compile-text eq-source
+      make compile-choice
+        bind file, 'kotlin-eq.term'
+        bind stdlib, 'kotlin'
+
+  want, eq-outcome.ok
+
+  firm kotlin-eq-code, emit-text(eq-outcome, 'kotlin')
+
+  want, text-contains(kotlin-eq-code, 'private fun termEqualSeen(')
+  want, text-contains(kotlin-eq-code, 'java.util.IdentityHashMap')
+  want, text-contains(kotlin-eq-code, 'fun termEqual(a: Any?, b: Any?): Boolean = termEqualSeen(a, b, 0, null)')
+
+# ---- 6. M-10: Lace 4-backend codegen fixes ----
+
+test 'M-10: lace 4-backend codegen escapes keywords and control chars, formats non-text, fixes Kotlin L/length and signed LEB128, and avoids Buffer'
+  firm form-feed, rune-to-text(12)
+  firm nul-char, rune-to-text(0)
+
+  # Text lace declaration using reserved words (`class`, `type`, `in`),
+  # `$` + control chars, non-text number expression, `.length`, `sink-offset`, and binary `==`/`/`
+  flex text-params, make list
+
+  text-params.push
+    make lace-parameter
+      bind name, 'type'
+      bind value-type, make lace-value-type.text-type
+
+  text-params.push
+    make lace-parameter
+      bind name, 'in'
+      bind value-type, make lace-value-type.number-type
+
+  flex text-steps, make list
+
+  text-steps.push
+    make lace-step.emit-literal
+      bind content, '$price{form-feed}{nul-char}'
+
+  text-steps.push
+    make lace-step.emit-expression
+      bind value
+        make lace-expression.variable-read
+          bind name, 'in'
+          bind value-type, make lace-value-type.number-type
+
+  text-steps.push
+    make lace-step.bind-local
+      bind name, 'len'
+      bind mutable, false
+      bind value, make-field-read('type', 'length', make lace-value-type.number-type)
+
+  flex eq-operands, make list
+  eq-operands.push
+    make lace-expression.variable-read
+      bind name, 'len'
+      bind value-type, make lace-value-type.number-type
+  eq-operands.push
+    make lace-expression.number-literal
+      bind value, 4
+
+  flex div-operands, make list
+  div-operands.push
+    make lace-expression.variable-read
+      bind name, 'in'
+      bind value-type, make lace-value-type.number-type
+  div-operands.push
+    make lace-expression.number-literal
+      bind value, 2
+
+  text-steps.push
+    make lace-step.bind-local
+      bind name, 'half'
+      bind mutable, false
+      bind value
+        make lace-expression.binary-expression
+          bind operator, '/'
+          bind operands, div-operands
+          bind value-type, make lace-value-type.number-type
+
+  flex branch-body, make list
+  branch-body.push
+    make lace-step.capture-offset
+      bind name, 'mark'
+      bind push-into, make none
+
+  text-steps.push
+    make lace-step.fork-step
+      bind condition
+        make lace-expression.binary-expression
+          bind operator, '=='
+          bind operands, eq-operands
+          bind value-type, make lace-value-type.boolean-type
+      bind hold-body, branch-body
+      bind miss-body, make list
+
+  firm text-decl
+    make lace-declaration
+      bind name, 'class'
+      bind mode, make lace-mode.text
+      bind parameters, text-params
+      bind body, text-steps
+
+  firm rust-text, emit-lace-rust(text-decl)
+  firm ts-text, emit-lace-typescript(text-decl)
+  firm swift-text, emit-lace-swift(text-decl)
+  firm kotlin-text, emit-lace-kotlin(text-decl)
+
+  # 1. Reserved word escaping + valid wrapper names
+  want, text-contains(rust-text, 'type_: &str')
+  want, text-contains(rust-text, 'in_: i64')
+  want, text-contains(rust-text, 'pub fn class_to_string(')
+  want, text-contains(ts-text, 'export function class_(')
+  want, text-contains(ts-text, 'in_: number')
+  want, text-contains(ts-text, 'export function classText(')
+  want, text-contains(swift-text, 'public func `class`(')
+  want, text-contains(swift-text, '_ `in`: Int')
+  want, text-contains(swift-text, 'public func classText(')
+  want, text-contains(kotlin-text, 'fun `class`(')
+  want, text-contains(kotlin-text, '`in`: Long')
+  want, text-contains(kotlin-text, 'fun classText(')
+
+  # 2. $ and control char escaping
+  want, text-contains(kotlin-text, '\\$price\\u000c\\u0000')
+  want, not(text-contains(kotlin-text, '\\f'))
+  want, text-contains(rust-text, '$price\\u\{0c\}\\u\{00\}')
+  want, text-contains(swift-text, '$price\\u\{0c\}\\u\{00\}')
+  want, text-contains(ts-text, '$price\\u000c\\u0000')
+
+  # 3. Kotlin Long L suffix + .length fixes on Kotlin & Rust
+  want, text-contains(kotlin-text, '4L')
+  want, text-contains(kotlin-text, '2L')
+  want, text-contains(kotlin-text, 'type.length.toLong()')
+  want, text-contains(rust-text, '(type_.len() as i64)')
+
+  # 5. Text-mode non-string formatting on Rust and Swift
+  want, text-contains(rust-text, 'sink.push_str(&(in_).to_string());')
+  want, text-contains(swift-text, 'sink.append(String(describing: `in`))')
+
+  # 6. TS uses TextEncoder instead of Buffer.byteLength
+  want, text-contains(ts-text, 'new TextEncoder().encode(__lace.join(\'\')).length')
+  want, not(text-contains(ts-text, 'Buffer.byteLength'))
+
+  # 7. TS binary-expression uses === and Math.trunc for /
+  want, text-contains(ts-text, '(len === 4)')
+  want, text-contains(ts-text, 'Math.trunc((in_) / (2))')
+
+  # 4. Signed LEB128 varint bitmasks on Swift and Kotlin
+  flex bytes-params, make list
+
+  bytes-params.push
+    make lace-parameter
+      bind name, 'delta'
+      bind value-type, make lace-value-type.number-type
+
+  flex bytes-steps, make list
+
+  bytes-steps.push
+    make lace-step.emit-integer
+      bind kind, make lace-integer-kind.variable-integer
+      bind value
+        make lace-expression.variable-read
+          bind name, 'delta'
+          bind value-type, make lace-value-type.number-type
+
+  firm bytes-decl
+    make lace-declaration
+      bind name, 'encode-varint'
+      bind mode, make lace-mode.bytes
+      bind parameters, bytes-params
+      bind body, bytes-steps
+
+  firm swift-bytes, emit-lace-swift(bytes-decl)
+  firm kotlin-bytes, emit-lace-kotlin(bytes-decl)
+
+  want, text-contains(swift-bytes, 'UInt64(bitPattern: Int64(delta))')
+  want, text-contains(kotlin-bytes, 'while ((__v and -0x80L) != 0L)')

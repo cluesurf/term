@@ -28,6 +28,7 @@
 # answering 532 of 532 reads.
 load @term/base/list
   find list
+  find get
   find push
   find sort
 
@@ -39,7 +40,9 @@ load @term/base/ordering
 
 load @term/base/text
   find ends-with
+  find split
   find substring
+  find trim
 
 load @term/base/float
   find round-down
@@ -188,6 +191,13 @@ firm roots, make hash
 firm running, make hash
 
 firm versions, make hash
+
+# per-process memo of compiler source file stat lines and package
+# version so `compiler-versions()` stats each file at most once
+# across all cache kinds
+firm source-stat-memo, make hash
+
+firm package-version-memo, make hash
 
 # one cache and one parse memo per project for the life of the
 # process
@@ -616,6 +626,29 @@ task has-compiler-sources, mark private
 # @term/base answers a size and a change time
 # only through `stat`, and the listed files are the compiler's
 # own sources, which are never links
+# Memoized `stat-line` lookup so repeated cache-kind fingerprints
+# never re-stat the same compiler source file in one process.
+task memoized-stat-line, mark private
+  take full, like text
+  like text
+
+  fork test, source-stat-memo.has(full)
+    hold back source-stat-memo.get(full)
+
+  flex line, ''
+
+  fork
+    mark unsafe
+    firm stat, stat-path(full)
+    save line, stat-line(full, stat)
+
+  halt take
+    take problem
+    save line, ''
+
+  save source-stat-memo.{full}, line
+  back line
+
 task compiler-source-hash
   take kind, like text
   like text
@@ -633,16 +666,11 @@ task compiler-source-hash
       walk scope.get(kind)
         take file
         firm full, path-join(root, file)
-        fork
-          mark unsafe
-          firm stat, stat-path(full)
-          parts.push stat-line(full, stat)
+        firm line, memoized-stat-line(full)
 
-        halt take
-          # a listed file that is gone is itself a change, and
-          # contributes nothing
-          take problem
-          turn next
+        fork test, is-unequal(line, '')
+          hold
+            parts.push(line)
 
       back hash-or-empty(parts)
 
@@ -698,15 +726,11 @@ task walk-sources, mark private
       case file
         fork test, ends-with(entry.name, '.ts')
           hold
-            fork
-              mark unsafe
-              firm stat, stat-path(full)
-              parts.push stat-line(full, stat)
+            firm line, memoized-stat-line(full)
 
-            halt take
-              # unreadable entries simply do not contribute
-              take problem
-              turn next
+            fork test, is-unequal(line, '')
+              hold
+                parts.push(line)
 
       case link
         turn next
@@ -733,8 +757,11 @@ task running-file-hash
 # binary or bundle produces the exact same compiler fingerprint
 # across release-build machines and user installs (enabling
 # pre-warmed `<install-root>/cache/stdlib/` hits) while still
-# invalidating whenever the binary bytes change. Falls back to
-# stat metadata only if the running program file cannot be read.
+# invalidating whenever the binary bytes change. Caches the
+# resulting digest in a tiny sidecar keyed by `(size, mtime)` so
+# cold CLI starts never re-read and SHA-256 hash a 60 MB binary.
+# Falls back to stat metadata only if the running program file
+# cannot be read.
 task hash-running-file, mark private
   like text
 
@@ -743,10 +770,65 @@ task hash-running-file, mark private
   fork test, is-equal(file, '')
     hold back ''
 
+  flex stamp, ''
+
+  fork
+    mark unsafe
+    firm stat, stat-path(file)
+    save stamp, '{stat.size}:{round-down(stat.changed)}'
+
+  halt take
+    take stat-problem
+    save stamp, ''
+
+  firm sidecar-dir, cache-home()
+  firm sidecar-file, path-join(sidecar-dir, 'binary-hash-{hash-key(file)}.txt')
+
+  fork test, is-unequal(stamp, '')
+    hold
+      flex cached-hash, ''
+
+      fork
+        mark unsafe
+        fork test, path-exists(sidecar-file)
+          hold
+            firm lines, split(trim(read-path(sidecar-file)), '\n')
+
+            fork test
+              and
+                is-minimum(lines.length, 2)
+                is-equal(trim(get(lines, 0)), stamp)
+              hold
+                firm digest-line, trim(get(lines, 1))
+
+                fork test, is-equal(digest-line.length, 32)
+                  hold
+                    save cached-hash, digest-line
+
+      halt take
+        take cache-problem
+        save cached-hash, ''
+
+      fork test, is-unequal(cached-hash, '')
+        hold back cached-hash
+
   fork
     mark unsafe
     firm content, read-bytes(file)
-    back substring(digest-sha256-bytes-text(content), 0, 32)
+    firm digest, substring(digest-sha256-bytes-text(content), 0, 32)
+
+    fork test, is-unequal(stamp, '')
+      hold
+        fork
+          mark unsafe
+          make-folder(sidecar-dir)
+          write-path(sidecar-file, '{stamp}\n{digest}\n')
+
+        halt take
+          take write-problem
+          firm ignored, true
+
+    back digest
 
   halt take
     take read-problem
@@ -760,26 +842,39 @@ task hash-running-file, mark private
       take stat-problem
       back ''
 
-# the package version, `0` when it cannot be read
+# the package version, `0` when it cannot be read (memoized once
+# per process)
 task package-version
   like text
+
+  firm key, 'version'
+
+  fork test, package-version-memo.has(key)
+    hold back package-version-memo.get(key)
 
   firm root, package-root()
 
   fork test, is-equal(root, '')
-    hold back '0'
+    hold
+      save package-version-memo.{key}, '0'
+      back '0'
+
+  flex resolved, '0'
 
   fork
     mark unsafe
     flex version
       field-text(parse-json(read-path(path-join(root, 'package.json'))), 'version')
-    fork test, is-equal(version, '')
-      hold back '0'
-    back version
+    fork test, is-unequal(version, '')
+      hold
+        save resolved, version
 
   halt take
     take problem
-    back '0'
+    save resolved, '0'
+
+  save package-version-memo.{key}, resolved
+  back resolved
 
 # The platform-independent cache version key for an installed
 # release's immutable pre-warmed stdlib cache:
