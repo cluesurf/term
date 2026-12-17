@@ -38,7 +38,7 @@ import type {
   Source,
 } from '@term/compiler/code/compile/load'
 import type { Program } from '@term/compiler/code/compile/node'
-import { stdlibBase } from '@term/compiler/code/resolve'
+import { stdlibBaseFrom } from '@term/compiler/code/package/paths-disk'
 import * as prelude from '@term/compiler/code/compile/runtime-prelude'
 import {
   swiftListText,
@@ -83,7 +83,7 @@ export function nativePrelude(
     env,
     path => maybeOf(readRuntime(path)),
     maybeOf(usedIn),
-    () => maybeOf(stdlibBase()),
+    () => stdlibBaseFrom(import.meta.url),
     swiftMapText,
     swiftListText,
     linkedFrom ?? '',
