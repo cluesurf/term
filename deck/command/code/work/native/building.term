@@ -61,6 +61,10 @@ load @term/base/float
   find to-decimal
 
 load @term/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
   find to-text, name bytes-to-text
 
 load @term/base/environment
@@ -1180,6 +1184,32 @@ task cargo-dev-config-text
 
   back '# dev build: omit per-project rustflags so shared CARGO_TARGET_DIR caches hit\n'
 
+# `.cargo/config.toml` for fast `release` builds sharing a
+# partitioned `CARGO_TARGET_DIR`: omits per-project unique
+# `--remap-path-prefix={real-toml}` and `-oso_prefix,{real-toml}/`
+# flags from global `RUSTFLAGS` so Cargo reuses 100% of compiled
+# dependency crates across projects while preserving reproducible
+# timestamp env defaults and optional fast Linux linkers.
+task cargo-release-config-text
+  take epoch-toml, like text
+  take fast-linker, like text
+    fall ''
+  like text
+
+  flex linux-section, ''
+
+  fork test, is-equal(fast-linker, 'mold')
+    hold
+      save linux-section
+        '\n[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=mold"]\n'
+
+  fork test, is-equal(fast-linker, 'lld')
+    hold
+      save linux-section
+        '\n[target.\'cfg(target_os = "linux")\']\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n'
+
+  back '# release build: omit per-project rustflags so shared CARGO_TARGET_DIR dependency caches stay hot\n{linux-section}\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n'
+
 # shared target directory for Cargo crate builds: respects
 # `CARGO_TARGET_DIR` when set, else a shared temp cache dir
 task shared-cargo-target-dir
@@ -1192,12 +1222,15 @@ task shared-cargo-target-dir
 
   back path-join(known-directory('temporary'), 'term-cargo-target')
 
-# partitioned shared Cargo target directory keyed by profile and
-# target triple so dev, standard, and cross-target builds reuse
-# artifacts without evicting each other
+# partitioned shared Cargo target directory keyed by profile,
+# target triple, and optional LTO tag so dev, standard, release,
+# and cross-target builds reuse dependency artifacts without
+# evicting each other
 task partitioned-cargo-target-dir
   take profile, like text
   take triple, like text
+    fall ''
+  take lto-tag, like text
     fall ''
   like text
 
@@ -1212,7 +1245,13 @@ task partitioned-cargo-target-dir
     hold
       save target-label, trim(triple)
 
-  firm partition, '{profile}-{target-label}'
+  firm lto-label, trim(lto-tag)
+  flex partition, '{profile}-{target-label}'
+
+  fork test, is-unequal(lto-label, '')
+    hold
+      save partition, '{partition}-{lto-label}'
+
   back path-join(shared-cargo-target-dir(), partition)
 
 # locate the newest LLVM IR file emitted for `binary` inside
@@ -1374,14 +1413,22 @@ task pin-cargo-project, mark private
 
       back
 
+  firm epoch, variable-or('SOURCE_DATE_EPOCH', '315532800')
+  firm epoch-toml, toml-basic(epoch)
+
+  fork test, is-equal(profile, 'release')
+    hold
+      write-text-if-changed path-join(config, 'config.toml')
+        cargo-release-config-text(epoch-toml, fast-linker)
+
+      back
+
   firm real, resolve-real(project)
   firm home, known-directory('home')
   firm cargo-home, variable-or('CARGO_HOME', path-join(home, '.cargo'))
-  firm epoch, variable-or('SOURCE_DATE_EPOCH', '315532800')
   firm real-toml, toml-path(real)
   firm home-toml, toml-path(home)
   firm cargo-home-toml, toml-path(cargo-home)
-  firm epoch-toml, toml-basic(epoch)
 
   # macOS ld64 hashes N_OSO object paths into LC_UUID for C/asm
   # crates (ring/aws-lc-sys) unless -oso_prefix strips the build
@@ -2235,14 +2282,16 @@ task leading-rust-ident, mark private
 
   back fragment
 
-# Scan one Rust unit source in a single O(N) pass, skipping `//`
+# Scan one Rust unit source in a single O(N) pass over raw UTF-8
+# bytes (avoiding O(N²) `rune-code-at` indexing), skipping `//`
 # line comments and `"..."` string literals, and return its
 # distinct identifiers joined by newlines.
-task scan-rust-code-identifiers-joined, mark private
+task scan-rust-code-identifiers-joined
   take source, like text
   like text
 
-  firm total, rune-count(source)
+  firm raw, bytes-from-text(source)
+  firm total, bytes-length(raw)
 
   flex index, 0
   flex in-string, false
@@ -2259,7 +2308,7 @@ task scan-rust-code-identifiers-joined, mark private
   walk test
     hook test, is-below(index, total)
     hook hold
-      firm code, rune-code-at(source, index)
+      firm code, byte-at-or(raw, index, 0)
 
       fork test, in-comment
         hold
@@ -2291,7 +2340,7 @@ task scan-rust-code-identifiers-joined, mark private
         and
           is-equal(code, 47)
           is-below(add(index, 1), total)
-          is-equal(rune-code-at(source, add(index, 1)), 47)
+          is-equal(byte-at-or(raw, add(index, 1), 0), 47)
         hold
           save in-comment, true
           save index, add(index, 2)
@@ -2314,11 +2363,11 @@ task scan-rust-code-identifiers-joined, mark private
             hook test
               and
                 is-below(index, total)
-                is-rust-ident-code(rune-code-at(source, index))
+                is-rust-ident-code(byte-at-or(raw, index, 0))
             hook hold
               save index, add(index, 1)
 
-          firm token, substring(source, start, index)
+          firm token, bytes-to-text(bytes-slice(raw, start, index))
 
           fork test, not(seen.has(token))
             hold
@@ -2666,10 +2715,16 @@ task build-native-typed
                 hold
                   save effective-target-dir, env-target-dir
                 miss
-                  fork test, and(is-fast-profile, not(emit-only))
+                  firm is-release, is-equal(profile, 'release')
+                  firm lto-tag
+                    fork test, is-release
+                      hold 'thin'
+                      miss ''
+
+                  fork test, and(or(is-fast-profile, is-release), not(emit-only))
                     hold
                       save effective-target-dir
-                        partitioned-cargo-target-dir(profile, triple)
+                        partitioned-cargo-target-dir(profile, triple, lto-tag)
 
           firm dep-lines, lean-crates(crates)
           flex workspace-section, ''

@@ -32,6 +32,12 @@ class TermByteBuilder(initialCapacity: Int = 256) {
         count += 1
     }
 
+    fun setByte(offset: Int, byte: Long) {
+        if (offset >= 0 && offset < count) {
+            buffer[offset] = (byte and 0xffL).toByte()
+        }
+    }
+
     fun appendText(text: String) {
         if (text.isEmpty()) {
             return
@@ -251,6 +257,10 @@ object octets {
 
     fun builderAppendByte(handle: TermByteBuilder, byte: Long) {
         handle.appendByte(byte)
+    }
+
+    fun builderSetByte(handle: TermByteBuilder, offset: Long, byte: Long) {
+        handle.setByte(offset.toInt(), byte)
     }
 
     fun builderAppendText(handle: TermByteBuilder, text: String) {

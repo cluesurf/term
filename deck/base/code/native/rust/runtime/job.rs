@@ -11,16 +11,64 @@
 // Reached only through the public task API.
 mod job {
     use std::any::Any;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::future::Future;
     use std::pin::Pin;
     use std::rc::Rc;
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, Waker};
+
+    struct GroupWaiter {
+        remaining: Cell<usize>,
+        tripped: Cell<bool>,
+        waker: RefCell<Option<Waker>>,
+    }
+
+    impl GroupWaiter {
+        fn new(remaining: usize) -> Rc<Self> {
+            Rc::new(Self {
+                remaining: Cell::new(remaining),
+                tripped: Cell::new(false),
+                waker: RefCell::new(None),
+            })
+        }
+
+        fn is_done(&self) -> bool {
+            self.remaining.get() == 0 || self.tripped.get()
+        }
+
+        fn register_waker(&self, waker: &Waker) {
+            let mut slot = self.waker.borrow_mut();
+            let replace = match slot.as_ref() {
+                Some(existing) => !existing.will_wake(waker),
+                None => true,
+            };
+            if replace {
+                *slot = Some(waker.clone());
+            }
+        }
+
+        fn notify(&self, state: &'static str) {
+            let current = self.remaining.get();
+            if current > 0 {
+                self.remaining.set(current - 1);
+            }
+            if state != "done" {
+                self.tripped.set(true);
+            }
+            if self.is_done() {
+                if let Some(waker) = self.waker.borrow_mut().take() {
+                    waker.wake();
+                }
+            }
+        }
+    }
 
     pub struct Job {
         state: &'static str,
         result: Option<Rc<dyn Any>>,
         raised: Option<super::TermException>,
+        waiters: Vec<Waker>,
+        group_waiters: Vec<Rc<GroupWaiter>>,
     }
 
     #[derive(Clone)]
@@ -31,13 +79,43 @@ mod job {
             self.0.borrow().state == "running"
         }
 
-        // the job's outcome, once: a cancel that came first keeps the job cancelled
-        fn settle(&self, state: &'static str, result: Option<Rc<dyn Any>>, raised: Option<super::TermException>) {
+        fn register_waiter(&self, waker: &Waker) {
+            let mut job = self.0.borrow_mut();
+            if job.state == "running" && !job.waiters.iter().any(|existing| existing.will_wake(waker)) {
+                job.waiters.push(waker.clone());
+            }
+        }
+
+        fn attach_group_waiter(&self, waiter: Rc<GroupWaiter>) -> bool {
             let mut job = self.0.borrow_mut();
             if job.state == "running" {
+                job.group_waiters.push(waiter);
+                true
+            } else {
+                false
+            }
+        }
+
+        // the job's outcome, once: a cancel that came first keeps the job cancelled
+        fn settle(&self, state: &'static str, result: Option<Rc<dyn Any>>, raised: Option<super::TermException>) {
+            let (waiters, group_waiters) = {
+                let mut job = self.0.borrow_mut();
+                if job.state != "running" {
+                    return;
+                }
                 job.state = state;
                 job.result = result;
                 job.raised = raised;
+                (
+                    std::mem::take(&mut job.waiters),
+                    std::mem::take(&mut job.group_waiters),
+                )
+            };
+            for waker in waiters {
+                waker.wake();
+            }
+            for group in group_waiters {
+                group.notify(state);
             }
         }
     }
@@ -81,7 +159,13 @@ mod job {
     }
 
     pub fn spawn(work: Rc<dyn Fn() -> Pin<Box<dyn Future<Output = Rc<dyn Any>>>>>) -> SeedJob {
-        let job = SeedJob(Rc::new(RefCell::new(Job { state: "running", result: None, raised: None })));
+        let job = SeedJob(Rc::new(RefCell::new(Job {
+            state: "running",
+            result: None,
+            raised: None,
+            waiters: Vec::new(),
+            group_waiters: Vec::new(),
+        })));
         // the work's future is made inside the catch too: an async closure runs nothing until it is polled, but a
         // synchronous part of the call that builds it may raise
         let held = job.clone();
@@ -89,8 +173,36 @@ mod job {
         job
     }
 
+    struct SettleJob {
+        job: SeedJob,
+    }
+
+    impl Future for SettleJob {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+            if !self.job.running() {
+                super::__term_progressed();
+                return Poll::Ready(());
+            }
+            self.job.register_waiter(context.waker());
+            if !super::__TERM_STEPPING.with(|s| s.get()) {
+                super::__term_step();
+                if !self.job.running() {
+                    super::__term_progressed();
+                    return Poll::Ready(());
+                }
+                self.job.register_waiter(context.waker());
+            }
+            Poll::Pending
+        }
+    }
+
     pub async fn settle(job: SeedJob) {
-        super::__term_until(move || !job.running()).await
+        if !job.running() {
+            return;
+        }
+        SettleJob { job }.await
     }
 
     // Future that waits until a job stops running or its sleep timer fires, forwarding the real task waker.
@@ -105,11 +217,13 @@ mod job {
 
         fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<bool> {
             if !self.job.running() {
+                super::__term_progressed();
                 return Poll::Ready(true);
             }
             if std::time::Instant::now() >= self.deadline {
                 return Poll::Ready(!self.job.running());
             }
+            self.job.register_waiter(context.waker());
             if let Poll::Ready(()) = self.timer.as_mut().poll(context) {
                 return Poll::Ready(!self.job.running());
             }
@@ -119,6 +233,9 @@ mod job {
 
     // true when the job stopped running before `milliseconds` passed
     pub async fn settle_within(job: SeedJob, milliseconds: i64) -> bool {
+        if !job.running() {
+            return true;
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(milliseconds.max(0) as u64);
         let timer = Box::pin(super::__term_sleep(milliseconds));
         SettleWithin {
@@ -127,6 +244,31 @@ mod job {
             timer,
         }
         .await
+    }
+
+    struct SettleGroup {
+        waiter: Rc<GroupWaiter>,
+    }
+
+    impl Future for SettleGroup {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+            if self.waiter.is_done() {
+                super::__term_progressed();
+                return Poll::Ready(());
+            }
+            self.waiter.register_waker(context.waker());
+            if !super::__TERM_STEPPING.with(|s| s.get()) {
+                super::__term_step();
+                if self.waiter.is_done() {
+                    super::__term_progressed();
+                    return Poll::Ready(());
+                }
+                self.waiter.register_waker(context.waker());
+            }
+            Poll::Pending
+        }
     }
 
     fn snapshot_unique(jobs: &Rc<RefCell<Vec<SeedJob>>>) -> Vec<SeedJob> {
@@ -142,33 +284,54 @@ mod job {
         unique
     }
 
-    // every job stopped, or the first one failed or was cancelled
+    // every job stopped, or the first one failed or was cancelled — O(N) total with O(1) wakeup
     pub async fn settle_group(jobs: Rc<RefCell<Vec<SeedJob>>>) {
         let snapshot = snapshot_unique(&jobs);
-        if snapshot.is_empty()
-            || snapshot.iter().all(|job| !job.running())
-            || snapshot
-                .iter()
-                .any(|job| matches!(job.0.borrow().state, "failed" | "cancelled"))
-        {
+        if snapshot.is_empty() {
             return;
         }
-        super::__term_until(move || {
-            snapshot.iter().all(|job| !job.running())
-                || snapshot
-                    .iter()
-                    .any(|job| matches!(job.0.borrow().state, "failed" | "cancelled"))
-        })
-        .await
+        let mut running = Vec::new();
+        for job in &snapshot {
+            let state = job.0.borrow().state;
+            if matches!(state, "failed" | "cancelled") {
+                return;
+            }
+            if state == "running" {
+                running.push(job.clone());
+            }
+        }
+        if running.is_empty() {
+            return;
+        }
+        let waiter = GroupWaiter::new(running.len());
+        for job in &running {
+            if !job.attach_group_waiter(waiter.clone()) {
+                let state = job.0.borrow().state;
+                waiter.notify(state);
+            }
+        }
+        if waiter.is_done() {
+            return;
+        }
+        SettleGroup { waiter }.await
     }
 
-    // any one job stopped, for any reason (empty list returns immediately)
+    // any one job stopped, for any reason (empty list returns immediately) — O(1) wakeup
     pub async fn settle_any(jobs: Rc<RefCell<Vec<SeedJob>>>) {
         let snapshot = snapshot_unique(&jobs);
         if snapshot.is_empty() || snapshot.iter().any(|job| !job.running()) {
             return;
         }
-        super::__term_until(move || snapshot.iter().any(|job| !job.running())).await
+        let waiter = GroupWaiter::new(1);
+        for job in &snapshot {
+            if !job.attach_group_waiter(waiter.clone()) {
+                return;
+            }
+        }
+        if waiter.is_done() {
+            return;
+        }
+        SettleGroup { waiter }.await
     }
 
     pub fn state(job: SeedJob) -> String {

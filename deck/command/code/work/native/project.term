@@ -64,9 +64,15 @@ load ../build/tree/finding
 load ../build/real-paths
   find relative-here
 
+load @term/base/task
+  find gather
+
 load ./building
   find build-native-typed
+  find built
   find native-build-ask
+  find partitioned-cargo-target-dir
+  find resolve-rust-profile
   find write-text-if-changed
 
 load ./native-value
@@ -235,6 +241,64 @@ task project-programs
 
   back sort(programs, utf16-order)
 
+# Pending native build entry emitted during phase 1 of
+# `call-make-native` and compiled in phase 2.
+form pending-native-build, mark hide
+  link relative, like text
+  link started, like number
+  link ask, like native-build-ask
+
+# Compile a list of `native-build-ask` requests in bounded
+# concurrent batches of `concurrency` jobs.
+task build-programs-parallel, mark async
+  take asks, like list, like native-build-ask
+  take concurrency, like number, fall 4
+  like list, like built
+
+  flex limit, concurrency
+
+  fork test, is-below(limit, 1)
+    hold
+      save limit, 1
+
+  flex results, make list
+  flex offset, 0
+
+  walk test
+    hook test, is-below(offset, asks.length)
+    hook step
+      flex batch, make list
+      flex end-index, add(offset, limit)
+
+      fork test, is-above(end-index, asks.length)
+        hold
+          save end-index, asks.length
+
+      flex cursor, offset
+
+      walk test
+        hook test, is-below(cursor, end-index)
+        hook step
+          firm current-ask, get(asks, cursor)
+
+          batch.push
+            task
+              mark async
+              like built
+              back build-native-typed(current-ask)
+
+          save cursor, add(cursor, 1)
+
+      firm batch-results, wait gather(batch)
+
+      walk batch-results
+        take built-entry
+        results.push(built-entry)
+
+      save offset, end-index
+
+  back results
+
 task call-make-native
   take input, like native-call-ask
   like void
@@ -283,9 +347,29 @@ task call-make-native
         close-typed-run(make run-closing, bind(verdict, 'Nothing built'), bind(next, 'term make --emit {env} <file.term> --main <task>'), bind(failure, 'failure'), bind counts, no-tallies())
 
   firm host, path-join(path-join(root, 'host'), env)
+  flex shared-target-dir, ''
+
+  fork test, and(build, is-equal(env, 'rust'))
+    hold
+      firm rust-profile, resolve-rust-profile(input.profile)
+
+      fork test
+        or
+          is-equal(rust-profile, 'dev')
+          is-equal(rust-profile, 'standard')
+          is-equal(rust-profile, 'release')
+        hold
+          firm lto-tag
+            fork test, is-equal(rust-profile, 'release')
+              hold 'thin'
+              miss ''
+
+          save shared-target-dir
+            partitioned-cargo-target-dir(rust-profile, '', lto-tag)
 
   flex written, 0
   flex failed, 0
+  flex pending-builds, make list
 
   walk programs
     take file, like text
@@ -361,7 +445,17 @@ task call-make-native
         bind folder, path-join(path-directory(stem), 'build')
         bind name, path-file-name(stem)
         bind profile, input.profile
-    firm built, build-native-typed(asked)
+        bind target-dir, shared-target-dir
+
+    pending-builds.push
+      make pending-native-build
+        bind relative, relative
+        bind started, started
+        bind ask, asked
+
+  walk pending-builds
+    take pending-item
+    firm built, build-native-typed(pending-item.ask)
 
     fork test, not(built.ok)
       hold
@@ -369,7 +463,7 @@ task call-make-native
         firm reason, built.reason
 
         report-typed
-          make-typed-item(make item-input, bind(glyph, 'failed'), bind(verb, 'build'), bind(subject, relative), bind(duration, subtract(now-instant().to-epoch-milliseconds(), started)), bind(message, first-lines(reason, 20)), bind(fields, no-item-fields()), bind facts, no-facts())
+          make-typed-item(make item-input, bind(glyph, 'failed'), bind(verb, 'build'), bind(subject, pending-item.relative), bind(duration, subtract(now-instant().to-epoch-milliseconds(), pending-item.started)), bind(message, first-lines(reason, 20)), bind(fields, no-item-fields()), bind facts, no-facts())
 
         turn next
 
@@ -378,7 +472,7 @@ task call-make-native
 
     placed.push(location(show-path(artifact, root)))
     report-typed
-      make-typed-item(make item-input, bind(glyph, 'done'), bind(verb, 'build'), bind(subject, relative), bind(duration, subtract(now-instant().to-epoch-milliseconds(), started)), bind(fields, placed), bind(facts, no-facts()), bind message, no-messages())
+      make-typed-item(make item-input, bind(glyph, 'done'), bind(verb, 'build'), bind(subject, pending-item.relative), bind(duration, subtract(now-instant().to-epoch-milliseconds(), pending-item.started)), bind(fields, placed), bind(facts, no-facts()), bind message, no-messages())
 
   flex counts, make list
   counts.push(count(written, 'written'))

@@ -17,13 +17,76 @@ load @term/base/list
   find list
 
 load @term/base/text/unicode
-  find byte-count
   find rune-to-text
-  find to-runes
 
 load @term/base/text
   find last-index-of
+  find rune-count
   find substring
+
+# Zero-allocation UTF-8 byte length across all five targets.
+bind utf8-byte-count
+  mark private
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      Buffer.byteLength({value}, 'utf8')
+  case browser
+    role typescript
+      ((input: string): number => {
+        const units = input.length
+        let bytes = 0
+        for (let index = 0; index < units; index++) {
+          const code = input.charCodeAt(index)
+          if (code < 0x80) {
+            bytes += 1
+          } else if (code < 0x800) {
+            bytes += 2
+          } else if (code >= 0xD800 && code <= 0xDBFF && index + 1 < units) {
+            const next = input.charCodeAt(index + 1)
+            if (next >= 0xDC00 && next <= 0xDFFF) {
+              bytes += 4
+              index++
+            } else {
+              bytes += 3
+            }
+          } else {
+            bytes += 3
+          }
+        }
+        return bytes
+      })({value})
+  case rust
+    role rust
+      {value}.len() as i64
+  case swift
+    role swift
+      {value}.utf8.count
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val input = {value}
+        val units = input.length
+        var bytes = 0L
+        var index = 0
+        while (index < units) {
+          val code = input[index].code
+          if (code < 0x80) {
+            bytes += 1L
+          } else if (code < 0x800) {
+            bytes += 2L
+          } else if (code in 0xD800..0xDBFF && index + 1 < units && input[index + 1].code in 0xDC00..0xDFFF) {
+            bytes += 4L
+            index += 1
+          } else {
+            bytes += 3L
+          }
+          index += 1
+        }
+        bytes
+      }
 
 # Individual segment written into a `text-sink`, preserving
 # raw binary octets alongside UTF-8 text chunks.
@@ -38,11 +101,52 @@ form sink-segment
 form text-sink, mark shared
   link chunks, like list, like text
   link segments, like list, like sink-segment
+  link has-raw-bytes, like boolean
   link offset, like number
   link indent-level, like number
   link indent-unit, like text
+  link indent-unit-bytes, like number
+  link indent-unit-runes, like number
+  link is-default-indent, like boolean
   link column, like number
   link at-line-start, like boolean
+
+# Pre-cached `\n` + two-space indentation strings for depths 0..32.
+firm newline-indent-cache
+  make list
+    '\n'
+    '\n  '
+    '\n    '
+    '\n      '
+    '\n        '
+    '\n          '
+    '\n            '
+    '\n              '
+    '\n                '
+    '\n                  '
+    '\n                    '
+    '\n                      '
+    '\n                        '
+    '\n                          '
+    '\n                            '
+    '\n                              '
+    '\n                                '
+    '\n                                  '
+    '\n                                    '
+    '\n                                      '
+    '\n                                        '
+    '\n                                          '
+    '\n                                            '
+    '\n                                              '
+    '\n                                                '
+    '\n                                                  '
+    '\n                                                    '
+    '\n                                                      '
+    '\n                                                        '
+    '\n                                                          '
+    '\n                                                            '
+    '\n                                                              '
+    '\n                                                                '
 
 # Repeat `unit` exactly `count` times in linear time.
 task repeat-text, mark private
@@ -65,15 +169,17 @@ task repeat-text, mark private
 
   back pieces.join('')
 
-# Count Unicode scalar values in `value`.
+# Count Unicode scalar values in `value` without allocating.
 task text-rune-count, mark private
   take value, like text
   like number
 
-  firm scalars, to-runes(value)
-  back scalars.length
+  fork test, is-equal(value, '')
+    hold back 0
 
-# Compute the exact UTF-8 byte length of `value`.
+  back rune-count(value)
+
+# Compute the exact UTF-8 byte length of `value` without allocating.
 task utf8-byte-length
   take value, like text
   like number
@@ -81,7 +187,7 @@ task utf8-byte-length
   fork test, is-equal(value, '')
     hold back 0
 
-  back byte-count(value)
+  back utf8-byte-count(value)
 
 # Create an empty `text-sink` with two-space indentation.
 task make-text-sink
@@ -94,9 +200,13 @@ task make-text-sink
     make text-sink
       bind chunks, chunks
       bind segments, segments
+      bind has-raw-bytes, false
       bind offset, 0
       bind indent-level, 0
       bind indent-unit, '  '
+      bind indent-unit-bytes, 2
+      bind indent-unit-runes, 2
+      bind is-default-indent, true
       bind column, 0
       bind at-line-start, true
 
@@ -112,9 +222,13 @@ task make-text-sink-with-indent
     make text-sink
       bind chunks, chunks
       bind segments, segments
+      bind has-raw-bytes, false
       bind offset, 0
       bind indent-level, 0
       bind indent-unit, indent-unit
+      bind indent-unit-bytes, utf8-byte-length(indent-unit)
+      bind indent-unit-runes, text-rune-count(indent-unit)
+      bind is-default-indent, is-equal(indent-unit, '  ')
       bind column, 0
       bind at-line-start, true
 
@@ -129,15 +243,20 @@ task write-text
     hold back sink
 
   sink.chunks.push(value)
-  sink.segments.push(make sink-segment.text-segment, bind content, value)
 
-  save sink.offset, add(sink.offset, utf8-byte-length(value))
+  fork test, sink.has-raw-bytes
+    hold
+      sink.segments.push
+        make sink-segment.text-segment
+          bind content, value
+
+  save sink.offset, add(sink.offset, utf8-byte-count(value))
 
   firm newline-index, last-index-of(value, '\n')
 
   fork test, is-below(newline-index, 0)
     hold
-      save sink.column, add(sink.column, text-rune-count(value))
+      save sink.column, add(sink.column, rune-count(value))
       save sink.at-line-start, false
     miss
       firm tail, substring(value, add(newline-index, 1))
@@ -151,14 +270,37 @@ task write-line
   take sink, like text-sink
   like text-sink
 
-  firm prefix, repeat-text(sink.indent-unit, sink.indent-level)
-  firm line-text, '\n{prefix}'
+  firm depth, sink.indent-level
+
+  flex line-text, ''
+
+  fork test
+    and
+      sink.is-default-indent
+      is-minimum(depth, 0)
+      is-maximum(depth, 32)
+    hold
+      save line-text, newline-indent-cache.get(depth)
+    miss
+      firm prefix, repeat-text(sink.indent-unit, depth)
+      save line-text, '\n{prefix}'
 
   sink.chunks.push(line-text)
-  sink.segments.push(make sink-segment.text-segment, bind content, line-text)
 
-  save sink.offset, add(sink.offset, utf8-byte-length(line-text))
-  save sink.column, text-rune-count(prefix)
+  fork test, sink.has-raw-bytes
+    hold
+      sink.segments.push
+        make sink-segment.text-segment
+          bind content, line-text
+
+  firm positive-depth
+    fork test, is-above(depth, 0)
+      hold depth
+      miss 0
+
+  save sink.offset
+    add(sink.offset, add(1, multiply(positive-depth, sink.indent-unit-bytes)))
+  save sink.column, multiply(positive-depth, sink.indent-unit-runes)
   save sink.at-line-start, true
 
   back sink
@@ -201,6 +343,17 @@ task write-raw-bytes
   fork test, is-equal(octets.length, 0)
     hold back sink
 
+  fork test, not(sink.has-raw-bytes)
+    hold
+      save sink.has-raw-bytes, true
+
+      walk sink.chunks
+        take prior-chunk
+
+        sink.segments.push
+          make sink-segment.text-segment
+            bind content, prior-chunk
+
   flex masked, make list
   flex rendered, make list
   flex last-octet, 0
@@ -214,7 +367,9 @@ task write-raw-bytes
     save last-octet, octet
 
   sink.chunks.push(rendered.join(''))
-  sink.segments.push(make sink-segment.byte-segment, bind octets, masked)
+  sink.segments.push
+    make sink-segment.byte-segment
+      bind octets, masked
 
   save sink.offset, add(sink.offset, masked.length)
 
@@ -265,6 +420,9 @@ task finish-text
 task finish-mixed-bytes
   take sink, like text-sink
   like bytes
+
+  fork test, not(sink.has-raw-bytes)
+    hold back from-text(sink.chunks.join(''))
 
   flex buffers, make list
 
