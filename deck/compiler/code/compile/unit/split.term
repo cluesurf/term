@@ -38,34 +38,21 @@ load @term/base/hash
   find hash
 
 load @term/base/text
-  find index-of
+  find contains
   find split
   find starts-with
   find substring
-  find rune-code-at
 
 load @term/base/text/unicode
   find rune-to-text
 
-task open-mark, mark private
-  like text
+firm open-marker, rune-to-text(57344)
 
-  back rune-to-text(57344)
+firm close-marker, rune-to-text(57345)
 
-task close-mark, mark private
-  like text
+firm end-marker, rune-to-text(57346)
 
-  back rune-to-text(57345)
-
-task end-mark, mark private
-  like text
-
-  back rune-to-text(57346)
-
-task escape-mark, mark private
-  like text
-
-  back rune-to-text(57347)
+firm escape-marker, rune-to-text(57347)
 
 task replace-literal, mark private
   take source, like text
@@ -73,25 +60,26 @@ task replace-literal, mark private
   take replacement, like text
   like text
 
-  fork test, is-below(index-of(source, needle), 0)
+  fork test, not(contains(source, needle))
     hold back source
 
   back join(split(source, needle), replacement)
 
 # Whether `value` contains any private-use marker rune
-# (U+E000..U+E003).
+# (U+E000..U+E003). Uses native `contains` rather than code-point
+# `index-of` so ASCII strings skip surrogate regex scans.
 task contains-marker-rune, mark private
   take value, like text
   like boolean
 
-  fork test, is-minimum(index-of(value, open-mark()), 0)
+  fork test, contains(value, open-marker)
     hold back true
-  fork test, is-minimum(index-of(value, close-mark()), 0)
+  fork test, contains(value, close-marker)
     hold back true
-  fork test, is-minimum(index-of(value, end-mark()), 0)
+  fork test, contains(value, end-marker)
     hold back true
 
-  back is-minimum(index-of(value, escape-mark()), 0)
+  back contains(value, escape-marker)
 
 # Invertible collision-free escape for unit filenames and bodies
 # whenever user string literals or dock code contain
@@ -104,35 +92,32 @@ task escape-unit-payload, mark private
   fork test, not(contains-marker-rune(value))
     hold back value
 
-  firm escape, escape-mark()
+  flex encoded, replace-literal(value, escape-marker, '{escape-marker}3')
+  save encoded, replace-literal(encoded, open-marker, '{escape-marker}0')
+  save encoded, replace-literal(encoded, close-marker, '{escape-marker}1')
 
-  flex encoded, replace-literal(value, escape, '{escape}3')
-  save encoded, replace-literal(encoded, open-mark(), '{escape}0')
-  save encoded, replace-literal(encoded, close-mark(), '{escape}1')
-
-  back replace-literal(encoded, end-mark(), '{escape}2')
+  back replace-literal(encoded, end-marker, '{escape-marker}2')
 
 # Inverse of `escape-unit-payload`. Restores every escaped
 # U+E000..U+E003 rune inside a marked unit while leaving
-# unescaped text untouched. Scans in O(N) via one `split` on the
-# escape rune instead of repeated grapheme `index-of` calls.
+# unescaped text untouched. Fast-paths with zero allocation when
+# the escape rune does not appear.
 task unescape-unit-payload, mark private
   take value, like text
   like text
 
-  firm escape, escape-mark()
-  firm chunks, split(value, escape)
+  fork test, not(contains(value, escape-marker))
+    hold back value
+
+  firm chunks, split(value, escape-marker)
 
   fork test, is-maximum(chunks.length, 1)
     hold back value
 
-  firm open, open-mark()
-  firm close, close-mark()
-  firm end, end-mark()
   flex pieces, like list, like text
     make list
 
-  push(pieces, get(chunks, 0))
+  pieces.push(get(chunks, 0))
 
   flex chunk-index, 1
 
@@ -143,45 +128,45 @@ task unescape-unit-payload, mark private
 
       fork test, is-equal(part, '')
         hold
-          push(pieces, escape)
+          pieces.push(escape-marker)
 
           save chunk-index, add(chunk-index, 1)
           turn next
 
       fork test, starts-with(part, '0')
         hold
-          push(pieces, open)
-          push(pieces, substring(part, 1, part.length))
+          pieces.push(open-marker)
+          pieces.push(substring(part, 1))
 
           save chunk-index, add(chunk-index, 1)
           turn next
 
       fork test, starts-with(part, '1')
         hold
-          push(pieces, close)
-          push(pieces, substring(part, 1, part.length))
+          pieces.push(close-marker)
+          pieces.push(substring(part, 1))
 
           save chunk-index, add(chunk-index, 1)
           turn next
 
       fork test, starts-with(part, '2')
         hold
-          push(pieces, end)
-          push(pieces, substring(part, 1, part.length))
+          pieces.push(end-marker)
+          pieces.push(substring(part, 1))
 
           save chunk-index, add(chunk-index, 1)
           turn next
 
       fork test, starts-with(part, '3')
         hold
-          push(pieces, escape)
-          push(pieces, substring(part, 1, part.length))
+          pieces.push(escape-marker)
+          pieces.push(substring(part, 1))
 
           save chunk-index, add(chunk-index, 1)
           turn next
 
-      push(pieces, escape)
-      push(pieces, part)
+      pieces.push(escape-marker)
+      pieces.push(part)
 
       save chunk-index, add(chunk-index, 1)
 
@@ -197,10 +182,10 @@ task is-valid-unit-file, mark private
     hold back false
   fork test
     or
-      is-minimum(index-of(file, '\n'), 0)
-      is-minimum(index-of(file, '\r'), 0)
-      is-minimum(index-of(file, '"'), 0)
-      is-minimum(index-of(file, '\''), 0)
+      contains(file, '\n')
+      contains(file, '\r')
+      contains(file, '"')
+      contains(file, '\'')
     hold back false
 
   back true
@@ -243,21 +228,20 @@ form marked-segment
 # emissions never trigger quadratic Unicode grapheme index
 # scans. Preserves stray U+E000..U+E002 runes inside plain text
 # and inside unit bodies identically to the original
-# character-cursor scan.
+# character-cursor scan, and avoids allocating intermediate lists
+# for single-piece gaps between adjacent units.
 task scan-marked-segments
   take source, like text
   like list, like marked-segment
 
-  firm open, open-mark()
-  firm chunks, split(source, open)
   flex out, like list, like marked-segment
     make list
 
-  fork test, is-maximum(chunks.length, 1)
+  fork test, not(contains(source, open-marker))
     hold
       fork test, is-unequal(source, '')
         hold
-          push out
+          out.push
             make marked-segment
               bind is-unit, false
               bind raw-file, ''
@@ -266,15 +250,17 @@ task scan-marked-segments
 
       back out
 
-  firm close, close-mark()
-  firm end, end-mark()
+  firm chunks, split(source, open-marker)
+  flex plain-single, ''
+  flex has-plain-single, false
   flex plain-pieces, like list, like text
     make list
   firm first-chunk, get(chunks, 0)
 
   fork test, is-unequal(first-chunk, '')
     hold
-      push(plain-pieces, first-chunk)
+      save plain-single, first-chunk
+      save has-plain-single, true
 
   flex chunk-index, 1
 
@@ -282,11 +268,26 @@ task scan-marked-segments
     hook test, is-below(chunk-index, chunks.length)
     hook hold
       firm chunk, get(chunks, chunk-index)
-      firm header-parts, split(chunk, close)
+      firm header-parts, split(chunk, close-marker)
 
       fork test, is-below(header-parts.length, 2)
         hold
-          push(plain-pieces, '{open}{chunk}')
+          firm stray, '{open-marker}{chunk}'
+
+          fork test, is-above(plain-pieces.length, 0)
+            hold
+              plain-pieces.push(stray)
+            miss
+              fork test, has-plain-single
+                hold
+                  plain-pieces.push(plain-single)
+                  plain-pieces.push(stray)
+
+                  save plain-single, ''
+                  save has-plain-single, false
+                miss
+                  save plain-single, stray
+                  save has-plain-single, true
 
           save chunk-index, add(chunk-index, 1)
           turn next
@@ -295,13 +296,28 @@ task scan-marked-segments
 
       fork test, not(is-valid-unit-file(raw-file))
         hold
-          push(plain-pieces, '{open}{chunk}')
+          firm stray, '{open-marker}{chunk}'
+
+          fork test, is-above(plain-pieces.length, 0)
+            hold
+              plain-pieces.push(stray)
+            miss
+              fork test, has-plain-single
+                hold
+                  plain-pieces.push(plain-single)
+                  plain-pieces.push(stray)
+
+                  save plain-single, ''
+                  save has-plain-single, false
+                miss
+                  save plain-single, stray
+                  save has-plain-single, true
 
           save chunk-index, add(chunk-index, 1)
           turn next
 
-      firm after-close, join-tail(header-parts, close)
-      firm end-parts, split(after-close, end)
+      firm after-close, join-tail(header-parts, close-marker)
+      firm end-parts, split(after-close, end-marker)
       flex found-end, false
       flex raw-body, ''
       flex tail, ''
@@ -311,12 +327,12 @@ task scan-marked-segments
         hold
           save found-end, true
           save raw-body, get(end-parts, 0)
-          save tail, join-tail(end-parts, end)
+          save tail, join-tail(end-parts, end-marker)
         miss
           flex body-pieces, like list, like text
             make list
 
-          push(body-pieces, after-close)
+          body-pieces.push(after-close)
 
           flex scan-index, add(chunk-index, 1)
 
@@ -324,33 +340,48 @@ task scan-marked-segments
             hook test, is-below(scan-index, chunks.length)
             hook hold
               firm next-chunk, get(chunks, scan-index)
-              firm next-end-parts, split(next-chunk, end)
+              firm next-end-parts, split(next-chunk, end-marker)
 
               fork test, is-minimum(next-end-parts.length, 2)
                 hold
-                  push(body-pieces, '{open}{get(next-end-parts, 0)}')
+                  body-pieces.push('{open-marker}{get(next-end-parts, 0)}')
 
                   save raw-body, join(body-pieces, '')
-                  save tail, join-tail(next-end-parts, end)
+                  save tail, join-tail(next-end-parts, end-marker)
                   save found-end, true
                   save next-index, add(scan-index, 1)
 
                   halt
                 miss
-                  push(body-pieces, '{open}{next-chunk}')
+                  body-pieces.push('{open-marker}{next-chunk}')
 
                   save scan-index, add(scan-index, 1)
 
       fork test, not(found-end)
         hold
-          push(plain-pieces, '{open}{chunk}')
+          firm stray, '{open-marker}{chunk}'
+
+          fork test, is-above(plain-pieces.length, 0)
+            hold
+              plain-pieces.push(stray)
+            miss
+              fork test, has-plain-single
+                hold
+                  plain-pieces.push(plain-single)
+                  plain-pieces.push(stray)
+
+                  save plain-single, ''
+                  save has-plain-single, false
+                miss
+                  save plain-single, stray
+                  save has-plain-single, true
 
           save chunk-index, add(chunk-index, 1)
           turn next
 
       fork test, is-above(plain-pieces.length, 0)
         hold
-          push out
+          out.push
             make marked-segment
               bind is-unit, false
               bind raw-file, ''
@@ -358,8 +389,20 @@ task scan-marked-segments
               bind text, join(plain-pieces, '')
 
           save plain-pieces, make list
+        miss
+          fork test, has-plain-single
+            hold
+              out.push
+                make marked-segment
+                  bind is-unit, false
+                  bind raw-file, ''
+                  bind raw-body, ''
+                  bind text, plain-single
 
-      push out
+              save plain-single, ''
+              save has-plain-single, false
+
+      out.push
         make marked-segment
           bind is-unit, true
           bind raw-file, raw-file
@@ -368,18 +411,28 @@ task scan-marked-segments
 
       fork test, is-unequal(tail, '')
         hold
-          push(plain-pieces, tail)
+          save plain-single, tail
+          save has-plain-single, true
 
       save chunk-index, next-index
 
   fork test, is-above(plain-pieces.length, 0)
     hold
-      push out
+      out.push
         make marked-segment
           bind is-unit, false
           bind raw-file, ''
           bind raw-body, ''
           bind text, join(plain-pieces, '')
+    miss
+      fork test, has-plain-single
+        hold
+          out.push
+            make marked-segment
+              bind is-unit, false
+              bind raw-file, ''
+              bind raw-body, ''
+              bind text, plain-single
 
   back out
 
@@ -397,7 +450,7 @@ task mark-unit
   firm safe-file, escape-unit-payload(file)
   firm safe-text, escape-unit-payload(text)
 
-  back '{open-mark()}{safe-file}{close-mark()}{safe-text}{end-mark()}'
+  back '{open-marker}{safe-file}{close-marker}{safe-text}{end-marker}'
 
 # the program as one file, every valid unit envelope removed
 # while preserving any literal U+E000..U+E002 runes in user
@@ -405,6 +458,9 @@ task mark-unit
 task unmarked
   take text, like text
   like text
+
+  fork test, not(contains(text, open-marker))
+    hold back text
 
   firm segments, scan-marked-segments(text)
   flex kept, like list, like text
@@ -415,9 +471,9 @@ task unmarked
 
     fork test, segment.is-unit
       hold
-        push(kept, unescape-unit-payload(segment.raw-body))
+        kept.push(unescape-unit-payload(segment.raw-body))
       miss
-        push(kept, segment.text)
+        kept.push(segment.text)
 
   back join(kept, '')
 
@@ -437,6 +493,15 @@ form split-program
 task split-units
   take text, like text
   like split-program
+
+  fork test, not(contains(text, open-marker))
+    hold
+      flex empty-units, make list
+
+      back
+        make split-program
+          bind shared, closed-up(text)
+          bind units, empty-units
 
   flex files, like list, like text
     make list
@@ -458,7 +523,7 @@ task split-units
       hold
         fork test, is-unequal(segment.text, '')
           hold
-            push(shared-parts, segment.text)
+            shared-parts.push(segment.text)
 
         turn next
 
@@ -470,19 +535,19 @@ task split-units
         firm place, index-of-file.get(file)
         firm these, get(parts, place)
 
-        push(these, body)
+        these.push(body)
         set(parts, place, these)
       miss
         firm place, files.length
         save index-of-file.{file}, place
 
-        push(files, file)
+        files.push(file)
 
         flex fresh, like list, like text
           make list
 
-        push(fresh, body)
-        push(parts, fresh)
+        fresh.push(body)
+        parts.push(fresh)
 
   flex units, make list
 
@@ -495,30 +560,63 @@ task split-units
         bind file, file
         bind text, '{join(these, '\n\n')}\n'
 
-    push(units, unit)
+    units.push(unit)
 
   back
     make split-program
       bind shared, closed-up(join(shared-parts, ''))
       bind units, units
 
+# Fast-path zero-surrogate-scan strip of leading LF bytes on a
+# chunk following a triple-newline split.
+bind strip-leading-newlines
+  mark private
+  take value, like text
+  like text
+
+  case node
+    role typescript
+      ((input: string): string => {
+        let index = 0
+        const length = input.length
+        while (index < length && input.charCodeAt(index) === 10) index++
+        return index === 0 ? input : input.slice(index)
+      })({value})
+  case browser
+    role typescript
+      ((input: string): string => {
+        let index = 0
+        const length = input.length
+        while (index < length && input.charCodeAt(index) === 10) index++
+        return index === 0 ? input : input.slice(index)
+      })({value})
+  case rust
+    role rust
+      ({value}).trim_start_matches('\n').to_string()
+  case swift
+    role swift
+      String(({value}).drop(while: { $0 == "\n" }))
+  case kotlin
+    role kotlin
+      ({value}).trimStart { it == '\n' }
+
 # the blank lines a removed statement left between two shared
 # parts, closed up: every run of three or more newlines is two.
 # Fast-paths when no triple newline exists and otherwise scans
-# linearly without exploding into single-char lists.
+# linearly without exploding into single-char lists or running
+# surrogate regex checks on every chunk.
 task closed-up, mark private
   take text, like text
   like text
 
-  firm chunks, split(text, '\n\n\n')
-
-  fork test, is-maximum(chunks.length, 1)
+  fork test, not(contains(text, '\n\n\n'))
     hold back text
 
+  firm chunks, split(text, '\n\n\n')
   flex out, like list, like text
     make list
 
-  push(out, get(chunks, 0))
+  out.push(get(chunks, 0))
 
   flex pending, true
   flex chunk-index, 1
@@ -527,20 +625,16 @@ task closed-up, mark private
     hook test, is-below(chunk-index, chunks.length)
     hook hold
       firm chunk, get(chunks, chunk-index)
-      flex start, 0
+      flex rest, chunk
 
-      walk test
-        hook test
-          and(is-below(start, chunk.length), is-equal(rune-code-at(chunk, start), 10))
-        hook hold
-          save start, add(start, 1)
-
-      firm rest, substring(chunk, start, chunk.length)
-
-      fork test, is-above(rest.length, 0)
+      fork test, starts-with(chunk, '\n')
         hold
-          push(out, '\n\n')
-          push(out, rest)
+          save rest, strip-leading-newlines(chunk)
+
+      fork test, is-unequal(rest, '')
+        hold
+          out.push('\n\n')
+          out.push(rest)
 
           save pending, false
         miss
@@ -550,6 +644,6 @@ task closed-up, mark private
 
   fork test, pending
     hold
-      push(out, '\n\n')
+      out.push('\n\n')
 
   back join(out, '')

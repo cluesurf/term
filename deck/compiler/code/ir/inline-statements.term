@@ -48,6 +48,7 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
+  find contains
   find replace-all
   find to-lower-case
 
@@ -64,15 +65,24 @@ load ../compile/node
   find statement
   find type
 
+load ../compile/node/normalize
+  find apply-expression
+  find apply-statement
+  find clone-dynamic-value
+  find normalize-program
+
+load ../compile/node/rebuild
+  find place-expression
+  find place-row-of-expression
+  find place-row-of-statement
+  find place-statement
+
 load ../compile/node/walk
   find expressions-in
   find statements-in
 
 load ../compile/node/rewrite
   find arm-fields
-  find copy-expression
-  find copy-program
-  find copy-statement
   find rewrite-program
   find rewrite-rule
 
@@ -109,16 +119,46 @@ form fresh-names, mark shared
       like text
   link ready, like boolean
 
+# program-wide invariants computed once across all inlining rounds
+form program-inline-facts
+  link defined
+    like hash
+      like text
+      like number
+  link fields-of
+    like hash
+      like text
+      like list, like text
+  link recursive-forms
+    like hash
+      like text
+      like boolean
+  link recursive-form-count, like number
+  link runtime-set
+    like hash
+      like text
+      like boolean
+
 # what one round knows, and what it did
 form inline-round, mark shared
-  link inlinable, like list, like statement
-  link recursive-tasks, like list, like text
+  link inlinable-by-name
+    like hash
+      like text
+      like statement
+  link recursive-set
+    like hash
+      like text
+      like boolean
   link fields-of
     like hash
       like text
       like list, like text
   link names, like fresh-names
   link inlined, like list, like text
+  link inlined-set
+    like hash
+      like text
+      like boolean
   link changed, like boolean
 
 # how a tail `return v` of an inlined body is handed back:
@@ -136,11 +176,47 @@ form hoisted
   link before, like list, like statement
   link call, like expression
 
+# fast structural AST copies replacing `structuredClone` while
+# preserving exact `place-row` clearing semantics
+task fast-copy-statement, mark private
+  take value, like statement
+  like statement
+
+  flex made, apply-statement(value, clone-dynamic-value)
+
+  fork test, is-above(place-row-of-statement(made), 0)
+    hold back place-statement(made, 0)
+
+  back made
+
+task fast-copy-expression, mark private
+  take value, like expression
+  like expression
+
+  flex made, apply-expression(value, clone-dynamic-value)
+
+  fork test, is-above(place-row-of-expression(made), 0)
+    hold back place-expression(made, 0)
+
+  back made
+
+task fast-copy-body, mark private
+  take value, like list, like statement
+  like list, like statement
+
+  back normalize-program(value)
+
 # a name as every backend's spelling sees it: `size-2`, `size_2`
 # and `size2` are one name to Swift's camel case
 task spelled, mark private
   take name, like text
   like text
+
+  fork test
+    and
+      not(contains(name, '-'))
+      not(contains(name, '_'))
+    hold back to-lower-case(name)
 
   back to-lower-case(replace-all(replace-all(name, '-', ''), '_', ''))
 
@@ -462,7 +538,10 @@ task names-form, mark private
 
 task named-type-in, mark private
   take given, like maybe, like type
-  take forms, like list, like text
+  take forms
+    like hash
+      like text
+      like boolean
   like boolean
 
   sift given
@@ -471,7 +550,7 @@ task named-type-in, mark private
 
       sift one
         case named
-          back has-text(forms, name)
+          back forms.has(name)
         miss back false
 
     case none
@@ -479,12 +558,16 @@ task named-type-in, mark private
 
 # whether a body opens or builds a node of a reusable recursive
 # form
-task reuses, mark private
-  take body, like list, like statement
-  take recursive, like list, like text
+task reuses-from, mark private
+  take body-statements, like list, like statement
+  take body-expressions, like list, like expression
+  take recursive
+    like hash
+      like text
+      like boolean
   like boolean
 
-  walk statements-in(body)
+  walk body-statements
     take one
 
     sift one
@@ -493,7 +576,7 @@ task reuses, mark private
           hold back true
       miss turn next
 
-  walk expressions-in(body)
+  walk body-expressions
     take one
 
     sift one
@@ -501,7 +584,7 @@ task reuses, mark private
         fork test
           or
             named-type-in(type, recursive)
-            has-text(recursive, name)
+            recursive.has(name)
           hold back true
 
       miss turn next
@@ -613,12 +696,12 @@ task tail-only, mark private
 
   back true
 
-task calls-itself, mark private
-  take body, like list, like statement
+task calls-itself-from, mark private
+  take body-expressions, like list, like expression
   take own, like text
   like boolean
 
-  walk expressions-in(body)
+  walk body-expressions
     take one
 
     sift one
@@ -633,13 +716,21 @@ task calls-itself, mark private
 
   back false
 
-task count-nodes, mark private
+task calls-itself, mark private
   take body, like list, like statement
+  take own, like text
+  like boolean
+
+  back calls-itself-from(expressions-in(body), own)
+
+task count-nodes-from, mark private
+  take body-statements, like list, like statement
+  take body-expressions, like list, like expression
   like number
 
-  flex count, statements-in(body).length
+  flex count, body-statements.length
 
-  walk expressions-in(body)
+  walk body-expressions
     take one
     save count, add(count, 1)
 
@@ -650,11 +741,12 @@ task count-nodes, mark private
 
   back count
 
-task holds-a-loop, mark private
-  take body, like list, like statement
+task holds-a-loop-from, mark private
+  take body-statements, like list, like statement
+  take body-expressions, like list, like expression
   like boolean
 
-  walk statements-in(body)
+  walk body-statements
     take one
 
     sift one
@@ -670,7 +762,7 @@ task holds-a-loop, mark private
         back true
       miss turn next
 
-  walk expressions-in(body)
+  walk body-expressions
     take one
 
     sift one
@@ -682,22 +774,24 @@ task holds-a-loop, mark private
 
 # every name a body binds: its `let`s and the names its arms
 # read their fields by
-task binds-of, mark private
-  take body, like list, like statement
+task binds-set-of, mark private
+  take body-statements, like list, like statement
   take fields-of
     like hash
       like text
       like list, like text
-  like list, like text
+  like hash
+    like text
+    like boolean
 
-  flex out, make list
+  flex out, make hash
 
-  walk statements-in(body)
+  walk body-statements
     take one
 
     sift one
       case let
-        push(out, name)
+        save out.{name}, true
 
       case match
         # an arm's `binds` measured and walked where they stand,
@@ -710,11 +804,11 @@ task binds-of, mark private
             hold
               walk arm.binds
                 take bound
-                push(out, bound)
+                save out.{bound}, true
             miss
               walk arm-fields(fields-of, subject, arm.label)
                 take bound
-                push(out, bound)
+                save out.{bound}, true
 
       miss turn next
 
@@ -744,16 +838,20 @@ task is-variable, mark private
 
 # whether every write in a body lands in a name it binds, or in
 # a list or a hash it was handed
-task writes-own, mark private
+task writes-own-from, mark private
   take one, like statement
-  take binds, like list, like text
+  take body-statements, like list, like statement
+  take binds
+    like hash
+      like text
+      like boolean
   like boolean
 
   sift one
     case function
       firm task-params, params
 
-      walk statements-in(body)
+      walk body-statements
         take inner
 
         sift inner
@@ -762,7 +860,7 @@ task writes-own, mark private
 
             fork test, is-equal(root, '')
               hold back false
-            fork test, has-text(binds, root)
+            fork test, binds.has(root)
               hold turn next
 
             flex found, false
@@ -804,32 +902,20 @@ task writes-own, mark private
 
     miss back true
 
-# whether a task may be inlined at all
-task is-inlinable, mark private
+# whether a task passes all local inlinability checks before the
+# whole-program value-reference check
+task is-inlinable-candidate, mark private
   take one, like statement
-  take defined
-    like hash
-      like text
-      like number
-  take named, like list, like text
-  take runtime, like list, like text
-  take recursive, like list, like text
-  take fields-of
-    like hash
-      like text
-      like list, like text
+  take facts, like program-inline-facts
   like boolean
 
   sift one
     case function
-      fork test, is-unequal(get-or(defined, name, 0), 1)
+      fork test, is-unequal(get-or(facts.defined, name, 0), 1)
         hold back false
-      fork test
-        or
-          has-text(runtime, name)
-          has-text(named, name)
+      fork test, facts.runtime-set.has(name)
         hold back false
-      fork test, is-equal(body.length, 0)
+      fork test, or(is-equal(body.length, 0), is-above(body.length, 80))
         hold back false
       fork test
         or
@@ -849,53 +935,66 @@ task is-inlinable, mark private
 
       fork test, is-above(generics.length, 0)
         hold back false
-      fork test, is-above(count-nodes(body), 80)
+
+      firm body-statements, statements-in(body)
+
+      fork test, is-above(body-statements.length, 80)
+        hold back false
+
+      firm body-expressions, expressions-in(body)
+
+      fork test, is-above(count-nodes-from(body-statements, body-expressions), 80)
         hold back false
       fork test
         or
-          not(reuses(body, recursive))
+          not(reuses-from(body-statements, body-expressions, facts.recursive-forms))
           not(tail-only(body))
         hold back false
-      fork test, or(holds-a-loop(body), calls-itself(body, name))
+      fork test
+        or
+          holds-a-loop-from(body-statements, body-expressions)
+          calls-itself-from(body-expressions, name)
         hold back false
 
-      firm binds, binds-of(body, fields-of)
+      firm binds, binds-set-of(body-statements, facts.fields-of)
 
       walk params
         take param
 
-        fork test, has-text(binds, param.name)
+        fork test, binds.has(param.name)
           hold back false
 
-      back writes-own(one, binds)
+      back writes-own-from(one, body-statements, binds)
 
     miss back false
 
-task runtime-names, mark private
-  like list, like text
+task runtime-name-set, mark private
+  like hash
+    like text
+    like boolean
 
   firm names, render-names()
-  flex out, make list
+  flex out, make hash
 
-  push(out, names.element)
-  push(out, names.text)
-  push(out, names.dynamic)
-  push(out, names.attribute)
-  push(out, names.bind-attribute)
-  push(out, names.event)
-  push(out, names.show)
-  push(out, names.each)
-  push(out, names.each-keyed)
-  push(out, names.dynamic-view)
-  push(out, names.gate)
-  push(out, names.mount)
-  push(out, names.portal)
-  push(out, names.raise)
-  push(out, names.integers)
+  save out.{names.element}, true
+  save out.{names.text}, true
+  save out.{names.dynamic}, true
+  save out.{names.attribute}, true
+  save out.{names.bind-attribute}, true
+  save out.{names.event}, true
+  save out.{names.show}, true
+  save out.{names.each}, true
+  save out.{names.each-keyed}, true
+  save out.{names.dynamic-view}, true
+  save out.{names.gate}, true
+  save out.{names.mount}, true
+  save out.{names.portal}, true
+  save out.{names.raise}, true
+  save out.{names.integers}, true
 
   walk render-support()
     take one
-    push(out, one)
+    save out.{one}, true
 
   back out
 
@@ -1035,10 +1134,13 @@ task target-of, mark private
           # `name` with the task's own
           firm called, name
 
+          fork test, not(round.inlinable-by-name.has(called))
+            hold back make none
+
           fork test
             or
               is-equal(called, owner)
-              has-text(round.recursive-tasks, owner)
+              round.recursive-set.has(owner)
             hold back make none
 
           # a call through a local or a parameter is never the
@@ -1052,22 +1154,152 @@ task target-of, mark private
           fork test, is-local(binding)
             hold back make none
 
-          walk round.inlinable
-            take one
-
-            sift one
-              case function
-                fork test, is-equal(name, called)
-                  hold
-                    flex found, one
-                    back make some, found
-              miss turn next
-
-          back make none
+          flex found, round.inlinable-by-name.get(called)
+          back make some, found
 
         miss back make none
 
     miss back make none
+
+# Whether a single call expression directly targets an inlinable
+# task (or has an argument that does), with zero allocation.
+task expression-has-inlinable-call, mark private
+  take value, like expression
+  take owner, like text
+  take round, like inline-round
+  like boolean
+
+  sift value
+    case call
+      sift callee
+        case variable
+          firm called, name
+
+          fork test
+            and
+              round.inlinable-by-name.has(called)
+              is-unequal(called, owner)
+              not(is-local(binding))
+            hold back true
+
+        miss firm nothing, 0
+
+      walk args
+        take arg
+
+        sift arg
+          case call
+            sift callee
+              case variable
+                firm arg-called, name
+
+                fork test
+                  and
+                    round.inlinable-by-name.has(arg-called)
+                    is-unequal(arg-called, owner)
+                    not(is-local(binding))
+                  hold back true
+
+              miss turn next
+
+          miss turn next
+
+      back false
+
+    miss back false
+
+# Zero-allocation read-only pre-scan matching every site
+# `walk-body` can rewrite. Avoids cloning and rewriting the ~99%
+# of functions that never call any inlinable task.
+task body-has-inlinable-call, mark private
+  take body, like list, like statement
+  take owner, like text
+  take round, like inline-round
+  like boolean
+
+  walk body
+    take one
+
+    sift one
+      case expression
+        fork test, expression-has-inlinable-call(expr, owner, round)
+          hold back true
+
+      case let
+        sift init
+          case call
+            sift callee
+              case variable
+                firm called, name
+
+                fork test
+                  and
+                    round.inlinable-by-name.has(called)
+                    is-unequal(called, owner)
+                    not(is-local(binding))
+                  hold back true
+
+              miss turn next
+
+          miss turn next
+
+      case while
+        fork test, body-has-inlinable-call(body, owner, round)
+          hold back true
+
+      case for-each
+        fork test, body-has-inlinable-call(body, owner, round)
+          hold back true
+
+      case guard
+        fork test, body-has-inlinable-call(body, owner, round)
+          hold back true
+
+        sift catch
+          case some
+            link clause
+            fork test, body-has-inlinable-call(clause.body, owner, round)
+              hold back true
+          case none
+            turn next
+
+      case function
+        fork test, body-has-inlinable-call(body, owner, round)
+          hold back true
+
+      case if
+        walk branches
+          take branch
+
+          fork test, body-has-inlinable-call(branch.body, owner, round)
+            hold back true
+
+        sift otherwise
+          case some
+            link other
+            fork test, body-has-inlinable-call(other, owner, round)
+              hold back true
+          case none
+            turn next
+
+      case match
+        walk cases
+          take arm
+
+          fork test, body-has-inlinable-call(arm.body, owner, round)
+            hold back true
+
+        sift otherwise
+          case some
+            link other
+            fork test, body-has-inlinable-call(other, owner, round)
+              hold back true
+          case none
+            turn next
+
+      miss turn next
+
+  back false
 
 task local-variable, mark private
   take name, like text
@@ -1303,12 +1535,12 @@ task hand-back, mark private
       flex out, make list
       firm assigned
         make statement.assign
-          bind target, copy-expression(variable)
+          bind target, fast-copy-expression(variable)
           bind op, make set
           bind value, value
           bind span, span
 
-      push(out, assigned)
+      out.push(assigned)
       back out
 
 # each tail return handed back
@@ -1402,20 +1634,21 @@ task expand, mark private
     case function
       # each call and raise of the copy gains the frame of the
       # call it replaces (compile/frames.tree)
-      firm copied, carry-frames-in(copy-program(body), outer)
+      firm copied, carry-frames-in(fast-copy-body(body), outer)
+      firm copied-statements, statements-in(copied)
       flex renamed, make hash
       flex substituted-names, make list
       flex substituted, make list
-      flex written, make list
+      flex written-set, make hash
 
-      walk statements-in(copied)
+      walk copied-statements
         take one
 
         sift one
           case assign
             sift target
               case variable
-                push(written, name)
+                save written-set.{name}, true
               miss turn next
           miss turn next
 
@@ -1431,11 +1664,12 @@ task expand, mark private
           miss firm nothing, 0
 
         firm param-name, param.name
+        firm is-written, written-set.has(param-name)
 
-        fork test, and(plain, not(has-text(written, param-name)))
+        fork test, and(plain, not(is-written))
           hold
-            push(substituted-names, param-name)
-            push(substituted, float-literal-for(arg, param.type))
+            substituted-names.push(param-name)
+            substituted.push(float-literal-for(arg, param.type))
           miss
             firm made-name, fresh-name(round.names, param-name)
             save renamed.{param-name}, made-name
@@ -1443,16 +1677,16 @@ task expand, mark private
               make statement.let
                 bind name, made-name
                 bind init, arg
-                bind mutable, has-text(written, param-name)
+                bind mutable, is-written
                 bind span, expression-span(arg)
                 bind type, param.type
 
-            push(out, made)
+            out.push(made)
 
       # every name the body binds, renamed, in the order met; an
       # arm reading its fields by their own names given them
       # renamed
-      walk statements-in(copied)
+      walk copied-statements
         take one
 
         sift one
@@ -1470,7 +1704,7 @@ task expand, mark private
               flex given-binds, make list
               walk arm.binds
                 take bound-name
-                push(given-binds, bound-name)
+                given-binds.push(bound-name)
 
               fork test
                 and
@@ -1494,13 +1728,15 @@ task expand, mark private
       firm rewritten, rewrite-program(copied, rule)
       save round.changed, true
 
-      fork test, not(has-text(round.inlined, name))
+      fork test, not(round.inlined-set.has(name))
         hold
-          push(round.inlined, name)
+          save round.inlined-set.{name}, true
+
+          round.inlined.push(name)
 
       walk tails(rewritten, back-to)
         take one
-        push(out, one)
+        out.push(one)
 
     miss firm nothing, 0
 
@@ -1701,53 +1937,17 @@ task walk-body, mark private
 
   back out
 
-task inline-statements
+# Program-wide facts that never change across inlining rounds:
+# top-level function definition counts, variant field lists,
+# reusable recursive form names, and render-runtime helper names.
+task gather-program-inline-facts, mark private
   take program, like list, like statement
-  like inline-result
-
-  firm names
-    make fresh-names
-      bind used, make hash
-      bind made, make hash
-      bind ready, false
-
-  flex inlined, make list
-  flex out, program
-  flex round-at, 0
-
-  walk test
-    hook test, is-below(round-at, 3)
-    hook hold
-      firm next, inline-round-of(out, names, inlined)
-
-      fork test, not(next.changed)
-        hold halt
-
-      save out, next.program
-      save round-at, add(round-at, 1)
-
-  back
-    make inline-result
-      bind program, out
-      bind inlined, inlined
-
-form round-result
-  link program, like list, like statement
-  link changed, like boolean
-
-task inline-round-of, mark private
-  take program, like list, like statement
-  take names, like fresh-names
-  take inlined, like list, like text
-  like round-result
-
-  firm unchanged
-    make round-result
-      bind program, program
-      bind changed, false
+  like program-inline-facts
 
   flex defined, make hash
-  flex fns, make list
+  flex fields-of, make hash
+  flex recursive-forms, make hash
+  flex recursive-form-count, 0
 
   walk program
     take one
@@ -1756,51 +1956,6 @@ task inline-round-of, mark private
       case function
         save defined.{name}, add(get-or(defined, name, 0), 1)
 
-        push(fns, one)
-      miss turn next
-
-  # the names used other than as a direct call's callee: a task
-  # held as a value is never inlined
-  flex seen, make hash
-  flex as-callee, make hash
-
-  walk expressions-in(program)
-    take one
-
-    sift one
-      case variable
-        fork test, not(is-local(binding))
-          hold
-            save seen.{name}, add(get-or(seen, name, 0), 1)
-
-      case call
-        sift callee
-          case variable
-            fork test, not(is-local(binding))
-              hold
-                save as-callee.{name}, add(get-or(as-callee, name, 0), 1)
-          miss turn next
-
-      miss turn next
-
-  flex named, make list
-
-  walk seen.keys()
-    take key
-
-    fork test, is-above(get-or(seen, key, 0), get-or(as-callee, key, 0))
-      hold
-        push(named, key)
-
-  # each variant's fields in order, for an arm that reads them
-  # by their own names, and the reusable recursive forms
-  flex fields-of, make hash
-  flex recursive, make list
-
-  walk program
-    take one
-
-    sift one
       case record-type
         firm form-name, name
         flex own, false
@@ -1812,7 +1967,7 @@ task inline-round-of, mark private
 
           walk variant.fields
             take field
-            push(field-names, field.name)
+            field-names.push(field.name)
 
             fork test, names-form(field.type, form-name)
               hold
@@ -1835,25 +1990,154 @@ task inline-round-of, mark private
             field-less
             own
           hold
-            push(recursive, form-name)
+            save recursive-forms.{form-name}, true
+            save recursive-form-count, add(recursive-form-count, 1)
 
             walk variants
               take variant
-              push(recursive, variant.name)
+              save recursive-forms.{variant.name}, true
 
       miss turn next
 
-  firm runtime, runtime-names()
-  flex inlinable, make list
+  back
+    make program-inline-facts
+      bind defined, defined
+      bind fields-of, fields-of
+      bind recursive-forms, recursive-forms
+      bind recursive-form-count, recursive-form-count
+      bind runtime-set, runtime-name-set()
 
-  walk fns
+task inline-statements
+  take program, like list, like statement
+  like inline-result
+
+  firm facts, gather-program-inline-facts(program)
+
+  fork test, is-equal(facts.recursive-form-count, 0)
+    hold
+      flex none-inlined, make list
+
+      back
+        make inline-result
+          bind program, program
+          bind inlined, none-inlined
+
+  firm names
+    make fresh-names
+      bind used, make hash
+      bind made, make hash
+      bind ready, false
+
+  flex inlined, make list
+  flex inlined-set, make hash
+  flex out, program
+  flex round-at, 0
+
+  walk test
+    hook test, is-below(round-at, 3)
+    hook hold
+      firm next, inline-round-of(out, facts, names, inlined, inlined-set)
+
+      fork test, not(next.changed)
+        hold halt
+
+      save out, next.program
+      save inlined, next.inlined
+      save inlined-set, next.inlined-set
+      save round-at, add(round-at, 1)
+
+  back
+    make inline-result
+      bind program, out
+      bind inlined, inlined
+
+form round-result
+  link program, like list, like statement
+  link inlined, like list, like text
+  link inlined-set
+    like hash
+      like text
+      like boolean
+  link changed, like boolean
+
+task inline-round-of, mark private
+  take program, like list, like statement
+  take facts, like program-inline-facts
+  take names, like fresh-names
+  take inlined, like list, like text
+  take inlined-set
+    like hash
+      like text
+      like boolean
+  like round-result
+
+  firm unchanged
+    make round-result
+      bind program, program
+      bind inlined, inlined
+      bind inlined-set, inlined-set
+      bind changed, false
+
+  # Filter locally inlinable candidates first so the whole-program
+  # value-reference scan tracks only candidate names (and exits
+  # immediately when zero candidates exist).
+  flex candidates, make list
+  flex candidate-names, make hash
+
+  walk program
     take one
 
-    fork test, is-inlinable(one, defined, named, runtime, recursive, fields-of)
-      hold
-        push(inlinable, one)
+    sift one
+      case function
+        fork test, is-inlinable-candidate(one, facts)
+          hold
+            candidates.push(one)
+            save candidate-names.{name}, true
+      miss turn next
 
-  fork test, is-equal(inlinable.length, 0)
+  fork test, is-equal(candidates.length, 0)
+    hold back unchanged
+
+  # the candidate names used other than as a direct call's callee:
+  # a task held as a value is never inlined
+  flex seen, make hash
+  flex as-callee, make hash
+
+  walk expressions-in(program)
+    take one
+
+    sift one
+      case variable
+        fork test, and(candidate-names.has(name), not(is-local(binding)))
+          hold
+            save seen.{name}, add(get-or(seen, name, 0), 1)
+
+      case call
+        sift callee
+          case variable
+            fork test, and(candidate-names.has(name), not(is-local(binding)))
+              hold
+                save as-callee.{name}, add(get-or(as-callee, name, 0), 1)
+          miss turn next
+
+      miss turn next
+
+  flex inlinable-by-name, make hash
+  flex inlinable-count, 0
+
+  walk candidates
+    take one
+
+    sift one
+      case function
+        fork test, is-above(get-or(seen, name, 0), get-or(as-callee, name, 0))
+          hold turn next
+
+        save inlinable-by-name.{name}, one
+        save inlinable-count, add(inlinable-count, 1)
+      miss turn next
+
+  fork test, is-equal(inlinable-count, 0)
     hold back unchanged
 
   fork test, not(names.ready)
@@ -1862,32 +2146,20 @@ task inline-round-of, mark private
 
       save names.ready, true
 
-  # the tasks that call themselves, which nothing is inlined
-  # into
-  flex recursive-tasks, make list
-
-  walk fns
-    take one
-
-    sift one
-      case function
-        fork test, calls-itself(body, name)
-          hold
-            push(recursive-tasks, name)
-      miss turn next
-
+  flex recursive-set, make hash
   firm round
     make inline-round
-      bind inlinable, inlinable
-      bind recursive-tasks, recursive-tasks
-      bind fields-of, fields-of
+      bind inlinable-by-name, inlinable-by-name
+      bind recursive-set, recursive-set
+      bind fields-of, facts.fields-of
       bind names, names
       bind inlined, inlined
+      bind inlined-set, inlined-set
       bind changed, false
 
-  # every task is inlined into, the inlinable ones too (their
-  # callees first), the inlinable bodies read as they were at
-  # the round's start
+  # every task that actually calls an inlinable task (and is not
+  # self-recursive) is cloned and rewritten; untouched tasks pass
+  # through with zero cloning and zero traversal overhead
   flex out, make list
 
   walk program
@@ -1895,32 +2167,37 @@ task inline-round-of, mark private
 
     sift one
       case function
-        firm copy, copy-statement(one)
+        fork test, not(body-has-inlinable-call(body, name, round))
+          hold
+            out.push(one)
+            turn next
+
+        fork test, calls-itself(body, name)
+          hold
+            save round.recursive-set.{name}, true
+
+            out.push(one)
+            turn next
+
+        firm copy, fast-copy-statement(one)
 
         sift copy
           case function
             save copy.body, walk-body(body, name, round)
 
-            push(out, copy)
-          miss push(out, copy)
+            out.push(copy)
+          miss out.push(copy)
 
-      miss push(out, one)
+      miss out.push(one)
 
   fork test, not(round.changed)
     hold back unchanged
 
-  # the names inlined this round join the caller's list, which
-  # the round wrote to as it went
-  walk round.inlined
-    take one
-
-    fork test, not(has-text(inlined, one))
-      hold
-        push(inlined, one)
-
   back
     make round-result
       bind program, out
+      bind inlined, round.inlined
+      bind inlined-set, round.inlined-set
       bind changed, true
 
 task is-local, mark private
@@ -2074,8 +2351,11 @@ task call-graph-reaches, mark private
   fork test, not(edges.has(start))
     hold back false
 
-  flex visited, like list, like text
-    make list
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
   flex queue, like list, like text
     make list
 
@@ -2085,10 +2365,11 @@ task call-graph-reaches, mark private
     fork test, is-equal(next-name, goal)
       hold back true
 
-    fork test, not(has-text(visited, next-name))
+    fork test, not(visited.has(next-name))
       hold
-        push(visited, next-name)
-        push(queue, next-name)
+        save visited.{next-name}, true
+
+        queue.push(next-name)
 
   flex cursor, 0
 
@@ -2105,10 +2386,11 @@ task call-graph-reaches, mark private
             fork test, is-equal(neighbor, goal)
               hold back true
 
-            fork test, not(has-text(visited, neighbor))
+            fork test, not(visited.has(neighbor))
               hold
-                push(visited, neighbor)
-                push(queue, neighbor)
+                save visited.{neighbor}, true
+
+                queue.push(neighbor)
 
       save cursor, add(cursor, 1)
 
@@ -2122,6 +2404,11 @@ task compute-call-graph-sccs
 
   flex function-names, like list, like text
     make list
+  flex function-name-set
+    like hash
+      like text
+      like boolean
+    make hash
   flex edges
     like hash
       like text
@@ -2134,9 +2421,11 @@ task compute-call-graph-sccs
     sift top
       case function
         link name
-        fork test, not(has-text(function-names, name))
+        fork test, not(function-name-set.has(name))
           hold
-            push(function-names, name)
+            save function-name-set.{name}, true
+
+            function-names.push(name)
       miss turn next
 
   walk program
@@ -2148,6 +2437,11 @@ task compute-call-graph-sccs
         link body
         flex callees, like list, like text
           make list
+        flex callee-set
+          like hash
+            like text
+            like boolean
+          make hash
 
         walk expressions-in(body)
           take expr
@@ -2160,10 +2454,12 @@ task compute-call-graph-sccs
               fork test
                 and
                   is-unequal(target, '')
-                  has-text(function-names, target)
-                  not(has-text(callees, target))
+                  function-name-set.has(target)
+                  not(callee-set.has(target))
                 hold
-                  push(callees, target)
+                  save callee-set.{target}, true
+
+                  callees.push(target)
             miss turn next
 
         edges.set(name, callees)
@@ -2171,19 +2467,22 @@ task compute-call-graph-sccs
 
   flex sccs, like list, like call-graph-scc
     make list
-  flex assigned, like list, like text
-    make list
+  flex assigned
+    like hash
+      like text
+      like boolean
+    make hash
   firm limit, add(multiply(function-names.length, function-names.length), 8)
 
   walk function-names
     take source-name
 
-    fork test, has-text(assigned, source-name)
+    fork test, assigned.has(source-name)
       hold turn next
 
     flex members, like list, like text
       make list
-    push(members, source-name)
+    members.push(source-name)
 
     walk function-names
       take peer-name
@@ -2196,7 +2495,7 @@ task compute-call-graph-sccs
           call-graph-reaches(source-name, peer-name, edges, limit)
           call-graph-reaches(peer-name, source-name, edges, limit)
         hold
-          push(members, peer-name)
+          members.push(peer-name)
 
     flex is-recursive-scc, is-above(members.length, 1)
 
@@ -2208,9 +2507,9 @@ task compute-call-graph-sccs
 
     walk members
       take member
-      push(assigned, member)
+      save assigned.{member}, true
 
-    push sccs
+    sccs.push
       make call-graph-scc
         bind members, members
         bind is-recursive, is-recursive-scc
@@ -2218,8 +2517,11 @@ task compute-call-graph-sccs
   # Order bottom-up: leaf SCCs with no unplaced outgoing edges first.
   flex ordered, like list, like call-graph-scc
     make list
-  flex placed, like list, like text
-    make list
+  flex placed
+    like hash
+      like text
+      like boolean
+    make hash
   flex pass, 0
   firm maximum-passes, add(sccs.length, 2)
 
@@ -2230,7 +2532,7 @@ task compute-call-graph-sccs
         take component
         firm representative, get(component.members, 0)
 
-        fork test, has-text(placed, representative)
+        fork test, placed.has(representative)
           hold turn next
 
         flex ready, true
@@ -2246,17 +2548,17 @@ task compute-call-graph-sccs
                 fork test
                   and
                     not(has-text(component.members, target))
-                    not(has-text(placed, target))
+                    not(placed.has(target))
                   hold
                     save ready, false
 
         fork test, ready
           hold
-            push(ordered, component)
+            ordered.push(component)
 
             walk component.members
               take member
-              push(placed, member)
+              save placed.{member}, true
 
       save pass, add(pass, 1)
 
@@ -2265,9 +2567,9 @@ task compute-call-graph-sccs
     take component
     firm representative, get(component.members, 0)
 
-    fork test, not(has-text(placed, representative))
+    fork test, not(placed.has(representative))
       hold
-        push(ordered, component)
+        ordered.push(component)
 
   back ordered
 

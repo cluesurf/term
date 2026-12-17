@@ -149,6 +149,11 @@ form fusion-state, mark shared
       like text
       like boolean
   link operations, like operation-registry
+  link scoped-locals
+    like hash
+      like text
+      like boolean
+  link local-stack, like list, like text
   link fused-count, like number
   link skipped-impure-count, like number
   link eliminated-stages, like number
@@ -2026,271 +2031,492 @@ task fuse-consumer-value, mark private
         bind result-name, result-name
         bind result-type, consumer.result-type
 
+# ---- Zero-allocation pre-scan and scoped local undo ----
+task is-stage-call-name, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'map')
+      is-equal(name, 'filter')
+      is-equal(name, 'flat-map')
+      is-equal(name, 'flatMap')
+      is-equal(name, 'take')
+      is-equal(name, 'take-first')
+      is-equal(name, 'drop')
+      is-equal(name, 'drop-first')
+
+task is-fusion-call-name, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-stage-call-name(name)
+      is-equal(name, 'reduce')
+      is-equal(name, 'fold')
+
+task expression-is-stage-candidate, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case call
+      sift callee
+        case variable
+          back is-stage-call-name(name)
+        case member
+          back is-stage-call-name(name)
+        miss back false
+    miss back false
+
+task expression-is-fusion-candidate, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case call
+      sift callee
+        case variable
+          back is-fusion-call-name(name)
+        case member
+          back is-fusion-call-name(name)
+        miss back false
+    miss back false
+
+task statement-has-fusable-chain
+  mark private
+  mark roam
+  take current, like statement
+  like boolean
+
+  sift current
+    case let
+      back expression-is-fusion-candidate(init)
+
+    case return
+      sift value
+        case some
+          link returned
+          back expression-is-fusion-candidate(returned)
+        case none
+          back false
+
+    case assign
+      sift op
+        case set
+          back expression-is-fusion-candidate(value)
+        miss back false
+
+    case for-each
+      fork test
+        and
+          not(parallel)
+          expression-is-stage-candidate(iterable)
+        hold back true
+
+      back block-has-fusable-chain(body)
+
+    case if
+      walk branches
+        take branch
+
+        fork test, block-has-fusable-chain(branch.body)
+          hold back true
+
+      sift otherwise
+        case some
+          link fallback-body
+          back block-has-fusable-chain(fallback-body)
+        case none
+          back false
+
+    case while
+      back block-has-fusable-chain(body)
+
+    case match
+      walk cases
+        take branch
+
+        fork test, block-has-fusable-chain(branch.body)
+          hold back true
+
+      sift otherwise
+        case some
+          link fallback-body
+          back block-has-fusable-chain(fallback-body)
+        case none
+          back false
+
+    case guard
+      fork test, block-has-fusable-chain(body)
+        hold back true
+
+      sift catch
+        case some
+          link clause
+          back block-has-fusable-chain(clause.body)
+        case none
+          back false
+
+    case function
+      back block-has-fusable-chain(body)
+
+    miss back false
+
+task block-has-fusable-chain
+  mark private
+  mark roam
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take current
+
+    fork test, statement-has-fusable-chain(current)
+      hold back true
+
+  back false
+
+task push-fusion-local, mark private
+  take state, like fusion-state
+  take name, like text
+
+  fork test, not(state.scoped-locals.has(name))
+    hold
+      state.scoped-locals.set(name, true)
+      state.local-stack.push(name)
+
+task restore-fusion-locals
+  mark private
+  mark roam
+  take state, like fusion-state
+  take mark, like number
+
+  walk test
+    hook test, is-above(state.local-stack.length, mark)
+    hook hold
+      firm removed, state.local-stack.pop()
+      state.scoped-locals.delete(removed)
+
 # ---- Block and statement rewriting ----
-task fuse-statement-list, mark private
+task fuse-statement-list
+  mark private
+  mark roam
   take statements, like list, like statement
   take state, like fusion-state
-  take locals
-    like hash
-      like text
-      like boolean
   like list, like statement
 
+  fork test, not(block-has-fusable-chain(statements))
+    hold back statements
+
   flex output, make list
-  firm scoped, copy-boolean-map(locals)
+  firm mark, state.local-stack.length
 
   walk statements
     take current
 
     sift current
       case let
-        sift match-consumer-expression(init, scoped, state)
-          case some
-            link consumer
-
-            sift fuse-consumer-value(consumer, state, scoped)
+        fork test, expression-is-fusion-candidate(init)
+          hold
+            sift match-consumer-expression(init, state.scoped-locals, state)
               case some
-                link fused
+                link consumer
 
-                walk fused.statements
-                  take generated
-                  push(output, generated)
+                sift fuse-consumer-value(consumer, state, state.scoped-locals)
+                  case some
+                    link fused
 
-                save current.init
-                  variable-expression(fused.result-name, span, fused.result-type)
+                    walk fused.statements
+                      take generated
+                      output.push(generated)
 
-                push(output, current)
+                    save current.init
+                      variable-expression(fused.result-name, span, fused.result-type)
+
+                    output.push(current)
+
+                  case none
+                    output.push(current)
 
               case none
-                push(output, current)
+                output.push(current)
+          miss
+            output.push(current)
 
-          case none
-            push(output, current)
-
-        scoped.set(name, true)
+        push-fusion-local(state, name)
 
       case return
         sift value
           case some
             link returned
 
-            sift match-consumer-expression(returned, scoped, state)
-              case some
-                link consumer
-
-                sift fuse-consumer-value(consumer, state, scoped)
+            fork test, expression-is-fusion-candidate(returned)
+              hold
+                sift match-consumer-expression(returned, state.scoped-locals, state)
                   case some
-                    link fused
+                    link consumer
 
-                    walk fused.statements
-                      take generated
-                      push(output, generated)
+                    sift fuse-consumer-value(consumer, state, state.scoped-locals)
+                      case some
+                        link fused
 
-                    firm returned-variable
-                      variable-expression(fused.result-name, span, fused.result-type)
-                    save current.value, make some, returned-variable
+                        walk fused.statements
+                          take generated
+                          output.push(generated)
 
-                    push(output, current)
+                        firm returned-variable
+                          variable-expression(fused.result-name, span, fused.result-type)
+                        save current.value, make some, returned-variable
+
+                        output.push(current)
+
+                      case none
+                        output.push(current)
 
                   case none
-                    push(output, current)
-
-              case none
-                push(output, current)
+                    output.push(current)
+              miss
+                output.push(current)
 
           case none
-            push(output, current)
+            output.push(current)
 
       case assign
         sift op
           case set
-            sift match-consumer-expression(value, scoped, state)
-              case some
-                link consumer
-
-                sift fuse-consumer-value(consumer, state, scoped)
+            fork test, expression-is-fusion-candidate(value)
+              hold
+                sift match-consumer-expression(value, state.scoped-locals, state)
                   case some
-                    link fused
+                    link consumer
 
-                    walk fused.statements
-                      take generated
-                      push(output, generated)
+                    sift fuse-consumer-value(consumer, state, state.scoped-locals)
+                      case some
+                        link fused
 
-                    save current.value
-                      variable-expression(fused.result-name, span, fused.result-type)
+                        walk fused.statements
+                          take generated
+                          output.push(generated)
 
-                    push(output, current)
+                        save current.value
+                          variable-expression(fused.result-name, span, fused.result-type)
+
+                        output.push(current)
+
+                      case none
+                        output.push(current)
 
                   case none
-                    push(output, current)
+                    output.push(current)
+              miss
+                output.push(current)
 
-              case none
-                push(output, current)
-
-          miss push(output, current)
+          miss output.push(current)
 
       case for-each
-        firm loop-locals, copy-boolean-map(scoped)
+        flex rewritten-body, body
 
-        loop-locals.set(item, true)
-
-        fork test, is-unequal(index, '')
+        fork test, block-has-fusable-chain(body)
           hold
-            loop-locals.set(index, true)
+            firm loop-mark, state.local-stack.length
 
-        firm rewritten-body, fuse-statement-list(body, state, loop-locals)
-        firm pipeline, unwind-pipeline(iterable, scoped, state)
+            push-fusion-local(state, item)
+
+            fork test, is-unequal(index, '')
+              hold
+                push-fusion-local(state, index)
+
+            save rewritten-body, fuse-statement-list(body, state)
+            restore-fusion-locals(state, loop-mark)
 
         fork test
           and
             not(parallel)
-            is-above(pipeline.stages.length, 0)
+            expression-is-stage-candidate(iterable)
           hold
-            fork test, pipeline-stages-are-pure(pipeline.stages, scoped, state)
+            firm pipeline, unwind-pipeline(iterable, state.scoped-locals, state)
+
+            fork test, is-above(pipeline.stages.length, 0)
               hold
-                flex loop-label, label
-
-                fork test, is-equal(loop-label, '')
+                fork test, pipeline-stages-are-pure(pipeline.stages, state.scoped-locals, state)
                   hold
-                    save loop-label, fresh-fusion-name(state, 'fused-loop')
+                    flex loop-label, label
 
-                flex leaf-body, make list
+                    fork test, is-equal(loop-label, '')
+                      hold
+                        save loop-label, fresh-fusion-name(state, 'fused-loop')
 
-                fork test, is-unequal(index, '')
-                  hold
-                    push output
-                      make statement.let
-                        bind name, index
-                        bind init, integer-expression(0, span)
-                        bind mutable, true
-                        bind span, span
-                        bind type, some-number-type()
+                    flex leaf-body, make list
 
-                walk rewritten-body
-                  take body-statement
-                  push(leaf-body, body-statement)
+                    fork test, is-unequal(index, '')
+                      hold
+                        output.push
+                          make statement.let
+                            bind name, index
+                            bind init, integer-expression(0, span)
+                            bind mutable, true
+                            bind span, span
+                            bind type, some-number-type()
 
-                fork test, is-unequal(index, '')
-                  hold
-                    push leaf-body
-                      make statement.assign
-                        bind target
-                          variable-expression(index, span, some-number-type())
-                        bind op, make assign-op.add
-                        bind value, integer-expression(1, span)
-                        bind span, span
+                    walk rewritten-body
+                      take body-statement
+                      leaf-body.push(body-statement)
 
-                firm bundle
-                  synthesize-fused-loop pipeline.source
-                    pipeline.stages
-                    item
-                    leaf-body
-                    loop-label
-                    span
-                    state
+                    fork test, is-unequal(index, '')
+                      hold
+                        leaf-body.push
+                          make statement.assign
+                            bind target
+                              variable-expression(index, span, some-number-type())
+                            bind op, make assign-op.add
+                            bind value, integer-expression(1, span)
+                            bind span, span
 
-                walk bundle.prelude
-                  take prelude-statement
-                  push(output, prelude-statement)
+                    firm bundle
+                      synthesize-fused-loop pipeline.source
+                        pipeline.stages
+                        item
+                        leaf-body
+                        loop-label
+                        span
+                        state
 
-                push(output, bundle.loop)
+                    walk bundle.prelude
+                      take prelude-statement
+                      output.push(prelude-statement)
 
-                save state.fused-count, add(state.fused-count, 1)
-                save state.eliminated-stages
-                  add(state.eliminated-stages, pipeline.stages.length)
+                    output.push(bundle.loop)
+
+                    save state.fused-count, add(state.fused-count, 1)
+                    save state.eliminated-stages
+                      add(state.eliminated-stages, pipeline.stages.length)
+                  miss
+                    save state.skipped-impure-count, add(state.skipped-impure-count, 1)
+                    save current.body, rewritten-body
+
+                    output.push(current)
               miss
-                save state.skipped-impure-count, add(state.skipped-impure-count, 1)
                 save current.body, rewritten-body
 
-                push(output, current)
+                output.push(current)
           miss
             save current.body, rewritten-body
 
-            push(output, current)
+            output.push(current)
 
       case if
         flex next-branches, make list
 
         walk branches
           take branch
-          save branch.body, fuse-statement-list(branch.body, state, scoped)
 
-          push(next-branches, branch)
+          fork test, block-has-fusable-chain(branch.body)
+            hold
+              save branch.body, fuse-statement-list(branch.body, state)
+
+          next-branches.push(branch)
 
         save current.branches, next-branches
 
         sift otherwise
           case some
             link fallback-body
-            firm fused-fallback, fuse-statement-list(fallback-body, state, scoped)
-            save current.otherwise, make some, fused-fallback
+
+            fork test, block-has-fusable-chain(fallback-body)
+              hold
+                firm fused-fallback, fuse-statement-list(fallback-body, state)
+                save current.otherwise, make some, fused-fallback
           case none
             firm idle, 0
 
-        push(output, current)
+        output.push(current)
 
       case while
-        save current.body, fuse-statement-list(body, state, scoped)
+        fork test, block-has-fusable-chain(body)
+          hold
+            save current.body, fuse-statement-list(body, state)
 
-        push(output, current)
+        output.push(current)
 
       case match
         flex next-cases, make list
 
         walk cases
           take branch
-          firm arm-locals, copy-boolean-map(scoped)
 
-          walk branch.binds
-            take bound
-            arm-locals.set(bound, true)
+          fork test, block-has-fusable-chain(branch.body)
+            hold
+              firm arm-mark, state.local-stack.length
 
-          save branch.body, fuse-statement-list(branch.body, state, arm-locals)
+              walk branch.binds
+                take bound
+                push-fusion-local(state, bound)
 
-          push(next-cases, branch)
+              save branch.body, fuse-statement-list(branch.body, state)
+              restore-fusion-locals(state, arm-mark)
+
+          next-cases.push(branch)
 
         save current.cases, next-cases
 
         sift otherwise
           case some
             link fallback-body
-            firm fused-fallback, fuse-statement-list(fallback-body, state, scoped)
-            save current.otherwise, make some, fused-fallback
+
+            fork test, block-has-fusable-chain(fallback-body)
+              hold
+                firm fused-fallback, fuse-statement-list(fallback-body, state)
+                save current.otherwise, make some, fused-fallback
           case none
             firm idle, 0
 
-        push(output, current)
+        output.push(current)
 
       case guard
-        save current.body, fuse-statement-list(body, state, scoped)
+        fork test, block-has-fusable-chain(body)
+          hold
+            save current.body, fuse-statement-list(body, state)
 
         sift catch
           case some
             link clause
-            firm catch-locals, copy-boolean-map(scoped)
 
-            catch-locals.set(clause.name, true)
+            fork test, block-has-fusable-chain(clause.body)
+              hold
+                firm catch-mark, state.local-stack.length
 
-            save clause.body, fuse-statement-list(clause.body, state, catch-locals)
-            save current.catch, make some, clause
+                push-fusion-local(state, clause.name)
+
+                save clause.body, fuse-statement-list(clause.body, state)
+                restore-fusion-locals(state, catch-mark)
+
+                save current.catch, make some, clause
 
           case none
             firm idle, 0
 
-        push(output, current)
+        output.push(current)
 
       case function
-        firm function-locals, copy-boolean-map(scoped)
+        fork test, block-has-fusable-chain(body)
+          hold
+            firm function-mark, state.local-stack.length
 
-        walk params
-          take parameter
-          function-locals.set(parameter.name, true)
+            walk params
+              take parameter
+              push-fusion-local(state, parameter.name)
 
-        save current.body, fuse-statement-list(body, state, function-locals)
+            save current.body, fuse-statement-list(body, state)
+            restore-fusion-locals(state, function-mark)
 
-        push(output, current)
+        output.push(current)
 
-      miss push(output, current)
+      miss output.push(current)
+
+  restore-fusion-locals(state, mark)
 
   back output
 
@@ -2300,6 +2526,15 @@ task fuse-collections-with-report
   take program, like list, like statement
   like fusion-report
 
+  fork test, not(block-has-fusable-chain(program))
+    hold
+      back
+        make fusion-report
+          bind program, program
+          bind fused-count, 0
+          bind skipped-impure-count, 0
+          bind eliminated-stages, 0
+
   firm state
     make fusion-state
       bind used-names, make hash
@@ -2307,6 +2542,8 @@ task fuse-collections-with-report
       bind native-bindings, make hash
       bind method-overrides, make hash
       bind operations, build-operation-registry(program)
+      bind scoped-locals, make hash
+      bind local-stack, make list
       bind fused-count, 0
       bind skipped-impure-count, 0
       bind eliminated-stages, 0
@@ -2314,8 +2551,7 @@ task fuse-collections-with-report
 
   survey-program-names(program, state)
 
-  flex top-locals, make hash
-  firm rewritten, fuse-statement-list(program, state, top-locals)
+  firm rewritten, fuse-statement-list(program, state)
 
   back
     make fusion-report

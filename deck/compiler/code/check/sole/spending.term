@@ -81,10 +81,6 @@ load ../../compile/node
   find function-param
   find closure-param
 
-load ../../compile/node/reach
-  find reach-statements
-  find reach-expression
-
 load ../effects
   find raise-sets-of
 
@@ -174,6 +170,8 @@ form sole-var
 form sole-path
   link dead, like boolean
   link vars, like list, like sole-var
+  link has-last, like boolean
+  link has-loan, like boolean
   link last-oneshot, like boolean
   link last-linear, like boolean
   link last-loan-of, like text
@@ -261,6 +259,7 @@ form sole-walk
     like hash
       like text
       like boolean
+  link has-local-loans, like boolean
 
 # ---- owner lists & paths ----
 task singleton-owner-list
@@ -292,21 +291,34 @@ task union-text-lists
   like list, like text
   mark private
 
+  fork test, is-equal(left.length, 0)
+    hold
+      fork test, is-maximum(right.length, 1)
+        hold back right
+
+  fork test, is-equal(right.length, 0)
+    hold
+      fork test, is-maximum(left.length, 1)
+        hold back left
+
   flex combined, make list
+  flex seen, make hash
 
   walk left
     take item
 
-    fork test, not(contains(combined, item))
+    fork test, not(seen.has(item))
       hold
-        push(combined, item)
+        seen.set(item, true)
+        combined.push(item)
 
   walk right
     take item
 
-    fork test, not(contains(combined, item))
+    fork test, not(seen.has(item))
       hold
-        push(combined, item)
+        seen.set(item, true)
+        combined.push(item)
 
   back combined
 
@@ -318,7 +330,23 @@ task slot-loan-owners
   fork test, is-above(slot.loan-owners.length, 0)
     hold back slot.loan-owners
 
+  fork test, is-equal(slot.loan-of, '')
+    hold back slot.loan-owners
+
   back singleton-owner-list(slot.loan-of)
+
+task slot-has-active-loan
+  take slot, like sole-slot
+  like boolean
+  mark private
+
+  fork test, slot.loan-released
+    hold back false
+
+  back
+    or
+      is-above(slot.loan-owners.length, 0)
+      is-unequal(slot.loan-of, '')
 
 task path-last-loan-owners
   take path, like sole-path
@@ -326,6 +354,9 @@ task path-last-loan-owners
   mark private
 
   fork test, is-above(path.last-loan-owners.length, 0)
+    hold back path.last-loan-owners
+
+  fork test, is-equal(path.last-loan-of, '')
     hold back path.last-loan-owners
 
   back singleton-owner-list(path.last-loan-of)
@@ -531,6 +562,8 @@ task empty-path
     make sole-path
       bind dead, false
       bind vars, make list
+      bind has-last, false
+      bind has-loan, false
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
@@ -544,10 +577,15 @@ task clear-last
   like sole-path
   mark private
 
+  fork test, not(path.has-last)
+    hold back path
+
   back
     make sole-path
       bind dead, path.dead
       bind vars, path.vars
+      bind has-last, false
+      bind has-loan, path.has-loan
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
@@ -571,6 +609,8 @@ task with-last-owners
     make sole-path
       bind dead, path.dead
       bind vars, path.vars
+      bind has-last, true
+      bind has-loan, path.has-loan
       bind last-oneshot, oneshot
       bind last-linear, linear
       bind last-loan-of, first-owner-name(loan-owners)
@@ -654,6 +694,8 @@ task with-slot
     make sole-path
       bind dead, path.dead
       bind vars, vars
+      bind has-last, path.has-last
+      bind has-loan, or(path.has-loan, slot-has-active-loan(slot))
       bind last-oneshot, path.last-oneshot
       bind last-linear, path.last-linear
       bind last-loan-of, path.last-loan-of
@@ -714,6 +756,8 @@ task ended
     make sole-path
       bind dead, true
       bind vars, path.vars
+      bind has-last, false
+      bind has-loan, path.has-loan
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
@@ -727,10 +771,15 @@ task revived
   like sole-path
   mark private
 
+  fork test, and(not(path.dead), not(path.has-last))
+    hold back path
+
   back
     make sole-path
       bind dead, false
       bind vars, path.vars
+      bind has-last, false
+      bind has-loan, path.has-loan
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
@@ -815,6 +864,28 @@ task merge-slots
   like sole-slot
   mark private
 
+  # Fast zero-allocation path when both branches left a plain
+  # non-loan, non-partially-moved binding in the same state
+  fork test
+    and
+      and
+        is-equal(left.count, right.count)
+        and(is-equal(left.depth, right.depth), is-equal(left.linear, right.linear))
+      and
+        and
+          is-equal(left.oneshot, right.oneshot)
+          and(is-equal(left.loan-of, ''), is-equal(right.loan-of, ''))
+        and
+          and
+            is-equal(left.loan-owners.length, 0)
+            is-equal(right.loan-owners.length, 0)
+          and
+            and
+              is-equal(left.moved-fields.length, 0)
+              is-equal(right.moved-fields.length, 0)
+            is-equal(left.sort, right.sort)
+    hold back left
+
   flex merged-count, left.count
   flex merged-first, left.first
 
@@ -835,7 +906,7 @@ task merge-slots
   flex right-owners, slot-loan-owners(right)
   flex left-has-loan, is-above(left-owners.length, 0)
   flex right-has-loan, is-above(right-owners.length, 0)
-  flex merged-owners, make list
+  flex merged-owners, left.loan-owners
   flex merged-loan-of, ''
   flex merged-loan-mut, false
   flex merged-loan-released, false
@@ -893,8 +964,18 @@ task merge-slots
         hold
           save merged-sort, right.sort
 
-  flex merged-moved-fields, union-text-lists(left.moved-fields, right.moved-fields)
-  flex merged-field-first, merge-span-hashes(left.field-first, right.field-first)
+  flex merged-moved-fields, left.moved-fields
+  flex merged-field-first, left.field-first
+
+  fork test, is-above(right.moved-fields.length, 0)
+    hold
+      fork test, is-equal(left.moved-fields.length, 0)
+        hold
+          save merged-moved-fields, right.moved-fields
+          save merged-field-first, right.field-first
+        miss
+          save merged-moved-fields, union-text-lists(left.moved-fields, right.moved-fields)
+          save merged-field-first, merge-span-hashes(left.field-first, right.field-first)
 
   back
     make sole-slot
@@ -928,9 +1009,6 @@ task join-paths-checked
   like sole-path
   mark private
 
-  flex best, make hash
-  flex order, make list
-  flex any-live, false
   flex live-arms, make list
 
   walk arms
@@ -938,35 +1016,25 @@ task join-paths-checked
 
     fork test, not(arm.dead)
       hold
-        save any-live, true
+        live-arms.push(arm)
 
-        push(live-arms, arm)
-
-        walk arm.vars
-          take entry
-
-          fork test, best.has(entry.name)
-            hold
-              flex had, best.get(entry.name)
-              save best.{entry.name}, merge-slots(had, entry.slot)
-            miss
-              save best.{entry.name}, entry.slot
-
-              push(order, entry.name)
-
-  fork test, not(any-live)
+  fork test, is-equal(live-arms.length, 0)
     hold
       flex kept, make list
+      flex kept-has-loan, false
 
       fork test, is-above(arms.length, 0)
         hold
-          flex head-arm, get(arms, 0)
+          flex head-arm, arms.get(0)
           save kept, head-arm.vars
+          save kept-has-loan, head-arm.has-loan
 
       back
         make sole-path
           bind dead, true
           bind vars, kept
+          bind has-last, false
+          bind has-loan, kept-has-loan
           bind last-oneshot, false
           bind last-linear, false
           bind last-loan-of, ''
@@ -975,13 +1043,62 @@ task join-paths-checked
           bind last-loan-span, make none
           bind last-sort, ''
 
+  fork test, is-equal(live-arms.length, 1)
+    hold back clear-last(live-arms.get(0))
+
+  flex best, make hash
+  flex order, make list
+
+  walk live-arms
+    take arm
+
+    walk arm.vars
+      take entry
+
+      fork test, best.has(entry.name)
+        hold
+          flex had, best.get(entry.name)
+          save best.{entry.name}, merge-slots(had, entry.slot)
+        miss
+          save best.{entry.name}, entry.slot
+          order.push(entry.name)
+
   # enforce strict linear branch consistency across all live
-  # arms
-  fork test, is-above(live-arms.length, 1)
+  # arms (lazily index arm slots only when `before` actually has
+  # an unspent linear binding)
+  flex has-unspent-linear, false
+
+  walk before.vars
+    take entry
+    flex pre, entry.slot
+
+    fork test
+      and
+        and(pre.linear, is-equal(pre.count, 0))
+        is-equal(pre.loan-of, '')
+      hold
+        save has-unspent-linear, true
+
+        halt
+
+  fork test, has-unspent-linear
     hold
+      flex arm-maps, make list
+
+      walk live-arms
+        take arm
+        flex arm-map, make hash
+
+        walk arm.vars
+          take arm-entry
+          save arm-map.{arm-entry.name}, arm-entry.slot
+
+        arm-maps.push(arm-map)
+
       walk before.vars
         take entry
         flex pre, entry.slot
+
         fork test
           and
             and(pre.linear, is-equal(pre.count, 0))
@@ -990,20 +1107,19 @@ task join-paths-checked
             flex some-spent, false
             flex some-unspent, false
 
-            walk live-arms
-              take arm
+            walk arm-maps
+              take arm-map
 
-              sift slot-on(arm, entry.name)
-                case some
-                  link after-slot
+              fork test, arm-map.has(entry.name)
+                hold
+                  flex after-slot, arm-map.get(entry.name)
 
                   fork test, is-above(after-slot.count, 0)
                     hold
                       save some-spent, true
                     miss
                       save some-unspent, true
-
-                case none
+                miss
                   save some-unspent, true
 
             fork test, and(some-spent, some-unspent)
@@ -1036,12 +1152,12 @@ task join-paths-checked
                       flex field-moved-arm, false
                       flex field-kept-arm, false
 
-                      walk live-arms
-                        take arm
+                      walk arm-maps
+                        take arm-map
 
-                        sift slot-on(arm, entry.name)
-                          case some
-                            link after-slot
+                        fork test, arm-map.has(entry.name)
+                          hold
+                            flex after-slot, arm-map.get(entry.name)
 
                             fork test
                               or
@@ -1051,8 +1167,7 @@ task join-paths-checked
                                 save field-moved-arm, true
                               miss
                                 save field-kept-arm, true
-
-                          case none
+                          miss
                             save field-kept-arm, true
 
                       fork test, and(field-moved-arm, field-kept-arm)
@@ -1073,20 +1188,29 @@ task join-paths-checked
                             single-refusal(kind, from, here, message, hint)
 
   flex vars, make list
+  flex joined-has-loan, false
 
   walk order
     take each-name
+    flex slot-value, best.get(each-name)
+
+    fork test, slot-has-active-loan(slot-value)
+      hold
+        save joined-has-loan, true
+
     flex joined
       make sole-var
         bind name, each-name
-        bind slot, best.get(each-name)
+        bind slot, slot-value
 
-    push(vars, joined)
+    vars.push(joined)
 
   back
     make sole-path
       bind dead, false
       bind vars, vars
+      bind has-last, false
+      bind has-loan, joined-has-loan
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
@@ -1659,13 +1783,17 @@ task active-loan-of
   like text
   mark private
 
+  fork test, not(path.has-loan)
+    hold back ''
+
   walk path.vars
     take entry
     flex slot, entry.slot
+
     fork test
       and
-        contains(slot-loan-owners(slot), owner)
         not(slot.loan-released)
+        contains(slot-loan-owners(slot), owner)
       hold
         fork test, or(not(mut-only), slot.loan-mut)
           hold back entry.name
@@ -1709,6 +1837,9 @@ task is-loan-variable-expression
   like boolean
   mark private
 
+  fork test, not(path.has-loan)
+    hold back false
+
   sift node
     case variable
       link name, name variable-name
@@ -1722,109 +1853,986 @@ task is-loan-variable-expression
 
     miss back false
 
-# collect every variable name referenced by a list of
-# expressions into `target`
-task collect-mentioned-names-from-expressions
-  take expressions, like list, like expression
-  take target, like list, like text
-  like list, like text
+# shared wrapper around a variable-name set so in-place inserts
+# remain visible to callers under value semantics on every target
+form name-set, mark shared
+  link items
+    like hash
+      like text
+      like boolean
+
+# direct zero-allocation AST walk collecting every variable name
+# mentioned anywhere inside an expression into `out.items`
+task collect-mentioned-names-in-expression
+  take node, like expression
+  take out, like name-set
+  like void
   mark private
 
-  walk expressions
+  sift node
+    case variable
+      link name, name variable-name
+      out.items.set(variable-name, true)
+
+    case member
+      link target
+      link index
+      collect-mentioned-names-in-expression(target, out)
+
+      sift index
+        case some
+          link key
+          collect-mentioned-names-in-expression(key, out)
+        case none
+          back
+
+    case call
+      link callee
+      link args
+      collect-mentioned-names-in-expression(callee, out)
+
+      walk args
+        take argument
+        collect-mentioned-names-in-expression(argument, out)
+
+    case binary
+      link left
+      link right
+      collect-mentioned-names-in-expression(left, out)
+      collect-mentioned-names-in-expression(right, out)
+
+    case unary
+      link operand
+      collect-mentioned-names-in-expression(operand, out)
+
+    case array
+      link items
+
+      walk items
+        take item
+        collect-mentioned-names-in-expression(item, out)
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+        collect-mentioned-names-in-expression(entry.key, out)
+        collect-mentioned-names-in-expression(entry.value, out)
+
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+        collect-mentioned-names-in-expression(field.value, out)
+
+      walk positional
+        take item
+        collect-mentioned-names-in-expression(item, out)
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner
+            collect-mentioned-names-in-expression(inner, out)
+          case chunk
+            turn next
+
+    case await
+      link expr, name inner
+      collect-mentioned-names-in-expression(inner, out)
+
+    case closure
+      link body, name closure-body
+      collect-mentioned-names-in-block(closure-body, out)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+        collect-mentioned-names-in-expression(branch.cond, out)
+        collect-mentioned-names-in-expression(branch.value, out)
+
+      sift otherwise
+        case some
+          link other
+          collect-mentioned-names-in-expression(other, out)
+        case none
+          back
+
+    miss back
+
+task collect-mentioned-names-in-statement
+  take node, like statement
+  take out, like name-set
+  like void
+  mark private
+
+  sift node
+    case let
+      link init
+      collect-mentioned-names-in-expression(init, out)
+
+    case assign
+      link target
+      link value
+      collect-mentioned-names-in-expression(target, out)
+      collect-mentioned-names-in-expression(value, out)
+
+    case expression
+      link expr
+      collect-mentioned-names-in-expression(expr, out)
+
+    case return
+      link value
+
+      sift value
+        case some
+          link inner
+          collect-mentioned-names-in-expression(inner, out)
+        case none
+          back
+
+    case throw
+      link value
+      collect-mentioned-names-in-expression(value, out)
+
+    case hold
+      link expr
+      collect-mentioned-names-in-expression(expr, out)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+        collect-mentioned-names-in-expression(branch.cond, out)
+        collect-mentioned-names-in-block(branch.body, out)
+
+      sift otherwise
+        case some
+          link other
+          collect-mentioned-names-in-block(other, out)
+        case none
+          back
+
+    case match
+      link subject
+      link cases
+      link otherwise
+      collect-mentioned-names-in-expression(subject, out)
+
+      walk cases
+        take arm
+        collect-mentioned-names-in-block(arm.body, out)
+
+      sift otherwise
+        case some
+          link other
+          collect-mentioned-names-in-block(other, out)
+        case none
+          back
+
+    case while
+      link cond
+      link body
+      link must, name loop-must
+      link down
+      collect-mentioned-names-in-expression(cond, out)
+      collect-mentioned-names-in-block(body, out)
+
+      walk loop-must
+        take invariant
+        collect-mentioned-names-in-expression(invariant, out)
+
+      sift down
+        case some
+          link measure
+          collect-mentioned-names-in-expression(measure, out)
+        case none
+          back
+
+    case for-each
+      link iterable
+      link body
+      link must, name loop-must
+      collect-mentioned-names-in-expression(iterable, out)
+      collect-mentioned-names-in-block(body, out)
+
+      walk loop-must
+        take invariant
+        collect-mentioned-names-in-expression(invariant, out)
+
+    case guard
+      link body
+      link catch
+      collect-mentioned-names-in-block(body, out)
+
+      sift catch
+        case some
+          link clause
+          collect-mentioned-names-in-block(clause.body, out)
+        case none
+          back
+
+    case function
+      link params
+      link body
+      link have, name task-have
+      link must, name task-must
+      link down
+
+      walk params
+        take parameter
+
+        sift parameter.fallback
+          case some
+            link fallback-expression
+            collect-mentioned-names-in-expression(fallback-expression, out)
+          case none
+            turn next
+
+      collect-mentioned-names-in-block(body, out)
+
+      walk task-have
+        take condition
+        collect-mentioned-names-in-expression(condition, out)
+
+      walk task-must
+        take postcondition
+        collect-mentioned-names-in-expression(postcondition, out)
+
+      sift down
+        case some
+          link measure
+          collect-mentioned-names-in-expression(measure, out)
+        case none
+          back
+
+    miss back
+
+task collect-mentioned-names-in-block
+  take statements, like list, like statement
+  take out, like name-set
+  like void
+  mark private
+
+  walk statements
+    take one
+    collect-mentioned-names-in-statement(one, out)
+
+# short-circuiting zero-allocation check for whether an
+# expression or statement references `target`
+task expression-mentions-name
+  take node, like expression
+  take target, like text
+  like boolean
+  mark private
+
+  sift node
+    case variable
+      link name, name variable-name
+      back is-equal(variable-name, target)
+
+    case member
+      link target, name member-target
+      link index
+
+      fork test, expression-mentions-name(member-target, target)
+        hold back true
+
+      sift index
+        case some
+          link key
+          back expression-mentions-name(key, target)
+        case none
+          back false
+
+    case call
+      link callee
+      link args
+
+      fork test, expression-mentions-name(callee, target)
+        hold back true
+
+      walk args
+        take argument
+
+        fork test, expression-mentions-name(argument, target)
+          hold back true
+
+      back false
+
+    case binary
+      link left
+      link right
+
+      fork test, expression-mentions-name(left, target)
+        hold back true
+
+      back expression-mentions-name(right, target)
+
+    case unary
+      link operand
+      back expression-mentions-name(operand, target)
+
+    case array
+      link items
+
+      walk items
+        take item
+
+        fork test, expression-mentions-name(item, target)
+          hold back true
+
+      back false
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+
+        fork test, expression-mentions-name(entry.key, target)
+          hold back true
+
+        fork test, expression-mentions-name(entry.value, target)
+          hold back true
+
+      back false
+
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+
+        fork test, expression-mentions-name(field.value, target)
+          hold back true
+
+      walk positional
+        take item
+
+        fork test, expression-mentions-name(item, target)
+          hold back true
+
+      back false
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner
+
+            fork test, expression-mentions-name(inner, target)
+              hold back true
+          case chunk
+            turn next
+
+      back false
+
+    case await
+      link expr, name inner
+      back expression-mentions-name(inner, target)
+
+    case closure
+      link body, name closure-body
+      back block-mentions-name(closure-body, target)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, expression-mentions-name(branch.cond, target)
+          hold back true
+
+        fork test, expression-mentions-name(branch.value, target)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back expression-mentions-name(other, target)
+        case none
+          back false
+
+    miss back false
+
+task statement-mentions-name
+  take node, like statement
+  take target, like text
+  like boolean
+  mark private
+
+  sift node
+    case let
+      link init
+      back expression-mentions-name(init, target)
+
+    case assign
+      link target, name assign-target
+      link value
+
+      fork test, expression-mentions-name(assign-target, target)
+        hold back true
+
+      back expression-mentions-name(value, target)
+
+    case expression
+      link expr
+      back expression-mentions-name(expr, target)
+
+    case return
+      link value
+
+      sift value
+        case some
+          link inner
+          back expression-mentions-name(inner, target)
+        case none
+          back false
+
+    case throw
+      link value
+      back expression-mentions-name(value, target)
+
+    case hold
+      link expr
+      back expression-mentions-name(expr, target)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, expression-mentions-name(branch.cond, target)
+          hold back true
+
+        fork test, block-mentions-name(branch.body, target)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back block-mentions-name(other, target)
+        case none
+          back false
+
+    case match
+      link subject
+      link cases
+      link otherwise
+
+      fork test, expression-mentions-name(subject, target)
+        hold back true
+
+      walk cases
+        take arm
+
+        fork test, block-mentions-name(arm.body, target)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back block-mentions-name(other, target)
+        case none
+          back false
+
+    case while
+      link cond
+      link body
+      link must, name loop-must
+      link down
+
+      fork test, expression-mentions-name(cond, target)
+        hold back true
+
+      fork test, block-mentions-name(body, target)
+        hold back true
+
+      walk loop-must
+        take invariant
+
+        fork test, expression-mentions-name(invariant, target)
+          hold back true
+
+      sift down
+        case some
+          link measure
+          back expression-mentions-name(measure, target)
+        case none
+          back false
+
+    case for-each
+      link iterable
+      link body
+      link must, name loop-must
+
+      fork test, expression-mentions-name(iterable, target)
+        hold back true
+
+      fork test, block-mentions-name(body, target)
+        hold back true
+
+      walk loop-must
+        take invariant
+
+        fork test, expression-mentions-name(invariant, target)
+          hold back true
+
+      back false
+
+    case guard
+      link body
+      link catch
+
+      fork test, block-mentions-name(body, target)
+        hold back true
+
+      sift catch
+        case some
+          link clause
+          back block-mentions-name(clause.body, target)
+        case none
+          back false
+
+    case function
+      link params
+      link body
+      link have, name task-have
+      link must, name task-must
+      link down
+
+      walk params
+        take parameter
+
+        sift parameter.fallback
+          case some
+            link fallback-expression
+
+            fork test, expression-mentions-name(fallback-expression, target)
+              hold back true
+          case none
+            turn next
+
+      fork test, block-mentions-name(body, target)
+        hold back true
+
+      walk task-have
+        take condition
+
+        fork test, expression-mentions-name(condition, target)
+          hold back true
+
+      walk task-must
+        take postcondition
+
+        fork test, expression-mentions-name(postcondition, target)
+          hold back true
+
+      sift down
+        case some
+          link measure
+          back expression-mentions-name(measure, target)
+        case none
+          back false
+
+    miss back false
+
+task block-mentions-name
+  take statements, like list, like statement
+  take target, like text
+  like boolean
+  mark private
+
+  walk statements
     take one
 
-    sift one
-      case variable
-        link name, name variable-name
+    fork test, statement-mentions-name(one, target)
+      hold back true
 
-        fork test, not(contains(target, variable-name))
-          hold
-            push(target, variable-name)
-      miss turn next
+  back false
 
-  back target
-
-# collect every variable name mentioned in
-# `statements[from-index .. end]`
-task statement-slice-names
-  take statements, like list, like statement
-  take from-index, like number
-  like list, like text
+# whether a statement reads its `live-after` continuation set
+# inside `spend-statement`
+task statement-uses-live-after
+  take node, like statement
+  like boolean
   mark private
 
-  flex remaining, make list
-  flex position, from-index
+  sift node
+    case if
+      back true
+    case match
+      back true
+    case while
+      back true
+    case for-each
+      back true
+    case guard
+      back true
+    miss back false
 
-  walk test
-    hook test, is-below(position, statements.length)
-    hook hold
-      push(remaining, get(statements, position))
-
-      save position, add(position, 1)
-
-  fork test, is-equal(remaining.length, 0)
-    hold back make list
-
-  flex seen, reach-statements(remaining, skipped-keys())
-  back collect-mentioned-names-from-expressions(seen.expressions, make list)
-
-# names live from `statements[from-index .. end]` union
-# enclosing `live-after`
-task continuation-names
-  take live-after, like list, like text
-  take statements, like list, like statement
-  take from-index, like number
-  like list, like text
+# zero-allocation check for whether a body can ever create a
+# local scoped loan (so bodies without local loans skip
+# continuation liveness and dead-loan release completely)
+task expression-may-create-local-loan
+  take node, like expression
+  like boolean
   mark private
 
-  flex tail-names, statement-slice-names(statements, from-index)
-  back union-text-lists(live-after, tail-names)
+  fork test, is-loan-type(expression-type(node))
+    hold back true
+
+  sift node
+    case call
+      link callee
+      link args
+      flex called, callee-name(callee)
+
+      fork test
+        or
+          is-equal(called, 'loan')
+          or
+            is-equal(called, 'borrow')
+            or(is-equal(called, 'loan-mut'), is-equal(called, 'borrow-mut'))
+        hold back true
+
+      fork test, expression-may-create-local-loan(callee)
+        hold back true
+
+      walk args
+        take argument
+
+        fork test, expression-may-create-local-loan(argument)
+          hold back true
+
+      back false
+
+    case record
+      link name
+      link fields
+      link positional
+
+      fork test, or(is-equal(name, 'loan'), is-equal(name, 'loan-mut'))
+        hold back true
+
+      walk fields
+        take field
+
+        fork test, expression-may-create-local-loan(field.value)
+          hold back true
+
+      walk positional
+        take item
+
+        fork test, expression-may-create-local-loan(item)
+          hold back true
+
+      back false
+
+    case member
+      link target
+      link index
+
+      fork test, expression-may-create-local-loan(target)
+        hold back true
+
+      sift index
+        case some
+          link key
+          back expression-may-create-local-loan(key)
+        case none
+          back false
+
+    case binary
+      link left
+      link right
+
+      fork test, expression-may-create-local-loan(left)
+        hold back true
+
+      back expression-may-create-local-loan(right)
+
+    case unary
+      link operand
+      back expression-may-create-local-loan(operand)
+
+    case array
+      link items
+
+      walk items
+        take item
+
+        fork test, expression-may-create-local-loan(item)
+          hold back true
+
+      back false
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+
+        fork test, expression-may-create-local-loan(entry.key)
+          hold back true
+
+        fork test, expression-may-create-local-loan(entry.value)
+          hold back true
+
+      back false
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner
+
+            fork test, expression-may-create-local-loan(inner)
+              hold back true
+          case chunk
+            turn next
+
+      back false
+
+    case await
+      link expr, name inner
+      back expression-may-create-local-loan(inner)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, expression-may-create-local-loan(branch.cond)
+          hold back true
+
+        fork test, expression-may-create-local-loan(branch.value)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back expression-may-create-local-loan(other)
+        case none
+          back false
+
+    miss back false
+
+task statement-may-create-local-loan
+  take node, like statement
+  like boolean
+  mark private
+
+  sift node
+    case let
+      link init
+      link type
+
+      fork test, is-loan-type(type)
+        hold back true
+
+      back expression-may-create-local-loan(init)
+
+    case assign
+      link target
+      link value
+
+      fork test, expression-may-create-local-loan(target)
+        hold back true
+
+      back expression-may-create-local-loan(value)
+
+    case expression
+      link expr
+      back expression-may-create-local-loan(expr)
+
+    case return
+      link value
+
+      sift value
+        case some
+          link inner
+          back expression-may-create-local-loan(inner)
+        case none
+          back false
+
+    case throw
+      link value
+      back expression-may-create-local-loan(value)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, expression-may-create-local-loan(branch.cond)
+          hold back true
+
+        fork test, body-may-create-local-loan(branch.body)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back body-may-create-local-loan(other)
+        case none
+          back false
+
+    case match
+      link subject
+      link cases
+      link otherwise
+
+      fork test, expression-may-create-local-loan(subject)
+        hold back true
+
+      walk cases
+        take arm
+
+        fork test, body-may-create-local-loan(arm.body)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back body-may-create-local-loan(other)
+        case none
+          back false
+
+    case while
+      link cond
+      link body
+
+      fork test, expression-may-create-local-loan(cond)
+        hold back true
+
+      back body-may-create-local-loan(body)
+
+    case for-each
+      link iterable
+      link body
+
+      fork test, expression-may-create-local-loan(iterable)
+        hold back true
+
+      back body-may-create-local-loan(body)
+
+    case guard
+      link body
+      link catch
+
+      fork test, body-may-create-local-loan(body)
+        hold back true
+
+      sift catch
+        case some
+          link clause
+          back body-may-create-local-loan(clause.body)
+        case none
+          back false
+
+    miss back false
+
+task body-may-create-local-loan
+  take statements, like list, like statement
+  like boolean
+  mark private
+
+  walk statements
+    take one
+
+    fork test, statement-may-create-local-loan(one)
+      hold back true
+
+  back false
 
 # names live across a loop body: enclosing `live-after` union
 # any variable already bound before the loop that is mentioned
 # in the loop condition or body (so loop back-edges never
 # release an outer loan while later iterations still read it)
 task loop-continuation-names
-  take live-after, like list, like text
+  take live-after
+    like hash
+      like text
+      like boolean
   take path, like sole-path
   take condition, like maybe, like expression
   take body, like list, like statement
   take excluded-names, like list, like text
-  like list, like text
+  like hash
+    like text
+    like boolean
   mark private
 
-  flex mentioned, make list
+  flex mentioned, make name-set, bind items, make hash
 
   sift condition
     case some
       link condition-expression
-      flex seen-condition, reach-expression(condition-expression, skipped-keys())
-      save mentioned
-        collect-mentioned-names-from-expressions(seen-condition.expressions, mentioned)
+      collect-mentioned-names-in-expression(condition-expression, mentioned)
     case none
-      save mentioned, mentioned
+      flex no-condition, 0
 
   fork test, is-above(body.length, 0)
     hold
-      flex seen-body, reach-statements(body, skipped-keys())
-      save mentioned
-        collect-mentioned-names-from-expressions(seen-body.expressions, mentioned)
+      collect-mentioned-names-in-block(body, mentioned)
 
-  flex back-edge-names, make list
+  flex bound-set, make hash
 
-  walk mentioned
+  walk path.vars
+    take entry
+    bound-set.set(entry.name, true)
+
+  flex excluded-set, make hash
+
+  walk excluded-names
+    take excluded
+    excluded-set.set(excluded, true)
+
+  flex result-live, clone-bool-hash(live-after)
+
+  walk mentioned.items.keys()
     take candidate
 
     fork test
       and
-        is-bound-on(path, candidate)
-        not(contains(excluded-names, candidate))
+        bound-set.has(candidate)
+        not(excluded-set.has(candidate))
       hold
-        fork test, not(contains(back-edge-names, candidate))
-          hold
-            push(back-edge-names, candidate)
+        result-live.set(candidate, true)
 
-  back union-text-lists(live-after, back-edge-names)
+  back result-live
 
 # whether `name` is referenced in `statements[from-index .. end]`
 # before any same-block `let` shadows `name`; if a same-block
@@ -1846,16 +2854,14 @@ task name-liveness-in-slice
   walk test
     hook test, is-below(position, statements.length)
     hook hold
-      flex one, get(statements, position)
+      flex one, statements.get(position)
 
       sift one
         case let
           link name, name let-name
           link init
-          flex seen-init, reach-expression(init, skipped-keys())
-          flex init-names, collect-mentioned-names-from-expressions(seen-init.expressions, make list)
 
-          fork test, contains(init-names, name)
+          fork test, expression-mentions-name(init, name)
             hold
               back
                 make slice-liveness
@@ -1870,12 +2876,7 @@ task name-liveness-in-slice
                   bind shadowed, true
 
         miss
-          flex single, make list
-          push(single, one)
-          flex seen-stmt, reach-statements(single, skipped-keys())
-          flex stmt-names, collect-mentioned-names-from-expressions(seen-stmt.expressions, make list)
-
-          fork test, contains(stmt-names, name)
+          fork test, statement-mentions-name(one, name)
             hold
               back
                 make slice-liveness
@@ -1910,34 +2911,45 @@ task release-dead-loans
   take path, like sole-path
   take statements, like list, like statement
   take from-index, like number
-  take live-after, like list, like text
+  take live-after
+    like hash
+      like text
+      like boolean
   like sole-path
   mark private
+
+  fork test, not(path.has-loan)
+    hold back path
 
   flex has-active-local, false
 
   walk path.vars
     take entry
     flex slot, entry.slot
+
     fork test
       and
-        is-above(slot-loan-owners(slot).length, 0)
-        and(not(slot-is-parameter-only-loan(slot)), not(slot.loan-released))
+        slot-has-active-loan(slot)
+        not(slot-is-parameter-only-loan(slot))
       hold
         save has-active-local, true
+
+        halt
 
   fork test, not(has-active-local)
     hold back path
 
   flex vars, make list
+  flex released-any, false
+  flex remaining-has-loan, false
 
   walk path.vars
     take entry
     flex slot, entry.slot
     flex is-active-local
       and
-        is-above(slot-loan-owners(slot).length, 0)
-        and(not(slot-is-parameter-only-loan(slot)), not(slot.loan-released))
+        slot-has-active-loan(slot)
+        not(slot-is-parameter-only-loan(slot))
 
     fork test, is-active-local
       hold
@@ -1949,7 +2961,7 @@ task release-dead-loans
             # shadowed outer loan: remains active whenever the
             # outer continuation after this block still uses its
             # base name
-            save keep-alive, contains(live-after, shadowed-base)
+            save keep-alive, live-after.has(shadowed-base)
           miss
             flex slice-info, name-liveness-in-slice(entry.name, statements, from-index)
 
@@ -1959,10 +2971,12 @@ task release-dead-loans
               miss
                 fork test, not(slice-info.shadowed)
                   hold
-                    save keep-alive, contains(live-after, entry.name)
+                    save keep-alive, live-after.has(entry.name)
 
         fork test, not(keep-alive)
           hold
+            save released-any, true
+
             flex freed
               make sole-slot
                 bind count, slot.count
@@ -1980,19 +2994,29 @@ task release-dead-loans
                 bind moved-fields, slot.moved-fields
                 bind field-first, slot.field-first
 
-            push vars
+            vars.push
               make sole-var
                 bind name, entry.name
                 bind slot, freed
           miss
-            push(vars, entry)
+            save remaining-has-loan, true
+            vars.push(entry)
       miss
-        push(vars, entry)
+        fork test, slot-has-active-loan(slot)
+          hold
+            save remaining-has-loan, true
+
+        vars.push(entry)
+
+  fork test, not(released-any)
+    hold back path
 
   back
     make sole-path
       bind dead, path.dead
       bind vars, vars
+      bind has-last, path.has-last
+      bind has-loan, remaining-has-loan
       bind last-oneshot, path.last-oneshot
       bind last-linear, path.last-linear
       bind last-loan-of, path.last-loan-of
@@ -2136,7 +3160,7 @@ task check-no-active-loans-at-await
   like void
   mark private
 
-  fork test, path.dead
+  fork test, or(path.dead, not(path.has-loan))
     hold back
 
   flex from, walk-in.from
@@ -4804,11 +5828,98 @@ task spend-block
   take path, like sole-path
   take statements, like list, like statement
   take depth, like number
-  take live-after, like list, like text
+  take live-after
+    like hash
+      like text
+      like boolean
   like sole-path
   mark private
 
   flex at, path
+
+  fork test, or(at.dead, is-equal(statements.length, 0))
+    hold back at
+
+  # Fast path: when this body contains no local loan-creating
+  # constructs, no local scoped loan can ever exist on `at`, so
+  # continuation liveness and dead-loan release are skipped
+  fork test, not(walk-in.has-local-loans)
+    hold
+      walk statements
+        take one
+
+        fork test, at.dead
+          hold back at
+
+        save at, spend-statement(walk-in, at, one, depth, live-after)
+
+      back at
+
+  # Single-statement block has no intra-block tail
+  fork test, is-equal(statements.length, 1)
+    hold
+      save at, release-dead-loans(at, statements, 0, live-after)
+      back spend-statement(walk-in, at, statements.get(0), depth, live-after)
+
+  # Only compound statements (`if`, `match`, `while`, `for-each`,
+  # `guard`) before the final statement need suffix liveness
+  flex has-early-compound, false
+  flex scan-limit, subtract(statements.length, 1)
+  flex scan-index, 0
+
+  walk test
+    hook test, is-below(scan-index, scan-limit)
+    hook hold
+      fork test, statement-uses-live-after(statements.get(scan-index))
+        hold
+          save has-early-compound, true
+
+          halt
+
+      save scan-index, add(scan-index, 1)
+
+  fork test, not(has-early-compound)
+    hold
+      flex index, 0
+
+      walk statements
+        take one
+
+        fork test, at.dead
+          hold back at
+
+        save at, release-dead-loans(at, statements, index, live-after)
+        save at, spend-statement(walk-in, at, one, depth, live-after)
+        save index, add(index, 1)
+
+      back at
+
+  # O(block AST) single backward pass: visit each statement at
+  # most once and snapshot suffix liveness only at compound
+  # statements before the tail
+  flex running-live, make name-set, bind items, clone-bool-hash(live-after)
+  flex compound-snapshots, make list
+  flex back-index, subtract(statements.length, 1)
+
+  walk test
+    hook test, is-minimum(back-index, 0)
+    hook hold
+      flex current-statement, statements.get(back-index)
+
+      fork test
+        and
+          is-below(back-index, scan-limit)
+          statement-uses-live-after(current-statement)
+        hold
+          compound-snapshots.push(clone-bool-hash(running-live.items))
+
+      fork test, is-above(back-index, 0)
+        hold
+          collect-mentioned-names-in-statement(current-statement, running-live)
+
+      save back-index, subtract(back-index, 1)
+
+  flex snapshot-cursor, subtract(compound-snapshots.length, 1)
   flex index, 0
 
   walk statements
@@ -4817,11 +5928,18 @@ task spend-block
     fork test, at.dead
       hold back at
 
-    # release any local scoped loans no longer referenced in the
-    # remainder of this block OR in any enclosing continuation /
-    # loop back-edge
     save at, release-dead-loans(at, statements, index, live-after)
-    flex statement-live-after, continuation-names(live-after, statements, add(index, 1))
+
+    flex statement-live-after, live-after
+
+    fork test
+      and
+        is-below(index, scan-limit)
+        statement-uses-live-after(one)
+      hold
+        save statement-live-after, compound-snapshots.get(snapshot-cursor)
+        save snapshot-cursor, subtract(snapshot-cursor, 1)
+
     save at, spend-statement(walk-in, at, one, depth, statement-live-after)
     save index, add(index, 1)
 
@@ -4832,7 +5950,10 @@ task spend-maybe-block
   take path, like sole-path
   take given, like maybe, like list, like statement
   take depth, like number
-  take live-after, like list, like text
+  take live-after
+    like hash
+      like text
+      like boolean
   like sole-path
   mark private
 
@@ -5061,6 +6182,8 @@ task restore-arm-scope
     make sole-path
       bind dead, arm-after.dead
       bind vars, next-vars
+      bind has-last, false
+      bind has-loan, or(arm-after.has-loan, before.has-loan)
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
@@ -5193,7 +6316,10 @@ task spend-statement
   take path, like sole-path
   take node, like statement
   take depth, like number
-  take live-after, like list, like text
+  take live-after
+    like hash
+      like text
+      like boolean
   like sole-path
   mark private
 
@@ -5713,13 +6839,18 @@ task spend-statement
               bind result-type, walk-in.result-type
               bind guard-throws, walk-in.guard-throws
               bind guard-outer-names, walk-in.guard-outer-names
+              bind has-local-loans, walk-in.has-local-loans
 
-      flex loop-live-after
-        loop-continuation-names live-after
-          at
-          make some, cond
-          body
-          make list
+      flex loop-live-after, live-after
+
+      fork test, walk-in.has-local-loans
+        hold
+          save loop-live-after
+            loop-continuation-names live-after
+              at
+              make some, cond
+              body
+              make list
       flex turn, spend-expression(loop-walk, at, cond, true, inner)
       save turn, spend-block(loop-walk, turn, body, inner, loop-live-after)
 
@@ -5746,20 +6877,25 @@ task spend-statement
       # `item`
       save at, spend-expression(walk-in, at, iterable, true, depth)
       flex inner, add(depth, 1)
-      flex excluded-names, make list
+      flex loop-live-after, live-after
 
-      push(excluded-names, item)
-
-      fork test, is-unequal(index, '')
+      fork test, walk-in.has-local-loans
         hold
-          push(excluded-names, index)
+          flex excluded-names, make list
 
-      flex loop-live-after
-        loop-continuation-names live-after
-          at
-          make none
-          body
-          excluded-names
+          excluded-names.push(item)
+
+          fork test, is-unequal(index, '')
+            hold
+              excluded-names.push(index)
+
+          save loop-live-after
+            loop-continuation-names live-after
+              at
+              make none
+              body
+              excluded-names
+
       flex item-type, iterable-element-type(expression-type(iterable))
       flex turn
         bind-typed at
@@ -5801,6 +6937,7 @@ task spend-statement
               bind result-type, walk-in.result-type
               bind guard-throws, walk-in.guard-throws
               bind guard-outer-names, walk-in.guard-outer-names
+              bind has-local-loans, walk-in.has-local-loans
 
       save turn, spend-block(body-walk, turn, body, inner, loop-live-after)
 
@@ -5927,23 +7064,28 @@ task spend-statement
       link span, name guard-span
       flex body-live-after, live-after
 
-      sift catch
-        case some
-          link clause
-          flex catch-names, statement-slice-names(clause.body, 0)
-          flex filtered-catch, make list
+      fork test, walk-in.has-local-loans
+        hold
+          sift catch
+            case some
+              link clause
+              flex catch-names, make name-set, bind items, make hash
 
-          walk catch-names
-            take candidate
+              collect-mentioned-names-in-block(clause.body, catch-names)
 
-            fork test, is-unequal(candidate, clause.name)
-              hold
-                push(filtered-catch, candidate)
+              flex merged-live, clone-bool-hash(live-after)
 
-          save body-live-after, union-text-lists(live-after, filtered-catch)
+              walk catch-names.items.keys()
+                take candidate
 
-        case none
-          save body-live-after, body-live-after
+                fork test, is-unequal(candidate, clause.name)
+                  hold
+                    merged-live.set(candidate, true)
+
+              save body-live-after, merged-live
+
+            case none
+              save body-live-after, body-live-after
 
       flex outer-names, make hash
 
@@ -5963,6 +7105,7 @@ task spend-statement
           bind result-type, walk-in.result-type
           bind guard-throws, make some, throw-collector
           bind guard-outer-names, outer-names
+          bind has-local-loans, walk-in.has-local-loans
       flex tried, spend-block(guard-walk, at, body, depth, body-live-after)
       flex handler-start
         build-guard-handler-start walk-in
@@ -6059,24 +7202,9 @@ task spend-body-with
   like void
   mark private
 
-  flex finished, spend-block(walk-in, start, body, 0, make list)
+  flex finished, spend-block(walk-in, start, body, 0, make hash)
 
   check-linear-exit(walk-in, finished, 0, body-span)
-
-task skipped-keys
-  like list, like text
-  mark private
-
-  flex skip, make list
-
-  push(skip, 'span')
-  push(skip, 'type')
-  push(skip, 'result')
-  push(skip, 'declared')
-  push(skip, 'stubBody')
-  push(skip, 'stubShape')
-
-  back skip
 
 form free-variable-use
   link name, like text
@@ -6560,6 +7688,7 @@ task spend-closure
       bind guard-throws, make none
       bind guard-outer-names, make hash
       bind task-name, walk-in.task-name
+      bind has-local-loans, body-may-create-local-loan(body)
 
   spend-body-with(inner-walk, body, inner-start, closure-span)
 
@@ -6655,10 +7784,18 @@ task maybe-type-needs-check
     case none
       back false
 
-# whether a function body performs an await or calls an async
-# task/dock
-task body-suspends-async
-  take body, like list, like statement
+# direct single-pass async scanner for transitive async
+# propagation (eliminates repeated `reach-statements` walks)
+form async-body-scan, mark shared
+  link suspends, like boolean
+  link callees, like list, like text
+  link seen
+    like hash
+      like text
+      like boolean
+
+task scan-async-in-expression
+  take node, like expression
   take async-tasks
     like hash
       like text
@@ -6667,35 +7804,309 @@ task body-suspends-async
     like hash
       like text
       like boolean
-  like boolean
+  take task-params
+    like hash
+      like text
+      like list, like function-param
+  take out, like async-body-scan
+  like void
   mark private
 
-  flex seen, reach-statements(body, skipped-keys())
+  fork test, out.suspends
+    hold back
 
-  walk seen.expressions
+  sift node
+    case await
+      save out.suspends, true
+
+    case call
+      link callee
+      link args
+      link background
+
+      fork test, not(background)
+        hold
+          flex called, callee-name(callee)
+
+          fork test
+            or
+              async-tasks.has(called)
+              is-async-dock-call(callee, async-docks)
+            hold
+              save out.suspends, true
+              back
+
+          fork test
+            and
+              is-unequal(called, '')
+              and(task-params.has(called), not(out.seen.has(called)))
+            hold
+              out.seen.set(called, true)
+              out.callees.push(called)
+
+      scan-async-in-expression(callee, async-tasks, async-docks, task-params, out)
+
+      walk args
+        take argument
+
+        fork test, out.suspends
+          hold back
+
+        scan-async-in-expression(argument, async-tasks, async-docks, task-params, out)
+
+    case member
+      link target
+      link index
+      scan-async-in-expression(target, async-tasks, async-docks, task-params, out)
+
+      sift index
+        case some
+          link key
+          scan-async-in-expression(key, async-tasks, async-docks, task-params, out)
+        case none
+          back
+
+    case binary
+      link left
+      link right
+      scan-async-in-expression(left, async-tasks, async-docks, task-params, out)
+      scan-async-in-expression(right, async-tasks, async-docks, task-params, out)
+
+    case unary
+      link operand
+      scan-async-in-expression(operand, async-tasks, async-docks, task-params, out)
+
+    case array
+      link items
+
+      walk items
+        take item
+
+        fork test, out.suspends
+          hold back
+
+        scan-async-in-expression(item, async-tasks, async-docks, task-params, out)
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+
+        fork test, out.suspends
+          hold back
+
+        scan-async-in-expression(entry.key, async-tasks, async-docks, task-params, out)
+        scan-async-in-expression(entry.value, async-tasks, async-docks, task-params, out)
+
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+
+        fork test, out.suspends
+          hold back
+
+        scan-async-in-expression(field.value, async-tasks, async-docks, task-params, out)
+
+      walk positional
+        take item
+
+        fork test, out.suspends
+          hold back
+
+        scan-async-in-expression(item, async-tasks, async-docks, task-params, out)
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        fork test, out.suspends
+          hold back
+
+        sift part
+          case value
+            link inner
+            scan-async-in-expression(inner, async-tasks, async-docks, task-params, out)
+          case chunk
+            turn next
+
+    case closure
+      link body, name closure-body
+      scan-async-in-block(closure-body, async-tasks, async-docks, task-params, out)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, out.suspends
+          hold back
+
+        scan-async-in-expression(branch.cond, async-tasks, async-docks, task-params, out)
+        scan-async-in-expression(branch.value, async-tasks, async-docks, task-params, out)
+
+      sift otherwise
+        case some
+          link other
+          scan-async-in-expression(other, async-tasks, async-docks, task-params, out)
+        case none
+          back
+
+    miss back
+
+task scan-async-in-statement
+  take node, like statement
+  take async-tasks
+    like hash
+      like text
+      like boolean
+  take async-docks
+    like hash
+      like text
+      like boolean
+  take task-params
+    like hash
+      like text
+      like list, like function-param
+  take out, like async-body-scan
+  like void
+  mark private
+
+  fork test, out.suspends
+    hold back
+
+  sift node
+    case let
+      link init
+      scan-async-in-expression(init, async-tasks, async-docks, task-params, out)
+
+    case assign
+      link target
+      link value
+      scan-async-in-expression(target, async-tasks, async-docks, task-params, out)
+      scan-async-in-expression(value, async-tasks, async-docks, task-params, out)
+
+    case expression
+      link expr
+      scan-async-in-expression(expr, async-tasks, async-docks, task-params, out)
+
+    case return
+      link value
+
+      sift value
+        case some
+          link inner
+          scan-async-in-expression(inner, async-tasks, async-docks, task-params, out)
+        case none
+          back
+
+    case throw
+      link value
+      scan-async-in-expression(value, async-tasks, async-docks, task-params, out)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, out.suspends
+          hold back
+
+        scan-async-in-expression(branch.cond, async-tasks, async-docks, task-params, out)
+        scan-async-in-block(branch.body, async-tasks, async-docks, task-params, out)
+
+      sift otherwise
+        case some
+          link other
+          scan-async-in-block(other, async-tasks, async-docks, task-params, out)
+        case none
+          back
+
+    case match
+      link subject
+      link cases
+      link otherwise
+      scan-async-in-expression(subject, async-tasks, async-docks, task-params, out)
+
+      walk cases
+        take arm
+
+        fork test, out.suspends
+          hold back
+
+        scan-async-in-block(arm.body, async-tasks, async-docks, task-params, out)
+
+      sift otherwise
+        case some
+          link other
+          scan-async-in-block(other, async-tasks, async-docks, task-params, out)
+        case none
+          back
+
+    case while
+      link cond
+      link body
+      scan-async-in-expression(cond, async-tasks, async-docks, task-params, out)
+      scan-async-in-block(body, async-tasks, async-docks, task-params, out)
+
+    case for-each
+      link iterable
+      link body
+      scan-async-in-expression(iterable, async-tasks, async-docks, task-params, out)
+      scan-async-in-block(body, async-tasks, async-docks, task-params, out)
+
+    case guard
+      link body
+      link catch
+      scan-async-in-block(body, async-tasks, async-docks, task-params, out)
+
+      sift catch
+        case some
+          link clause
+          scan-async-in-block(clause.body, async-tasks, async-docks, task-params, out)
+        case none
+          back
+
+    case function
+      link body
+      scan-async-in-block(body, async-tasks, async-docks, task-params, out)
+
+    miss back
+
+task scan-async-in-block
+  take statements, like list, like statement
+  take async-tasks
+    like hash
+      like text
+      like boolean
+  take async-docks
+    like hash
+      like text
+      like boolean
+  take task-params
+    like hash
+      like text
+      like list, like function-param
+  take out, like async-body-scan
+  like void
+  mark private
+
+  walk statements
     take one
 
-    sift one
-      case await
-        back true
+    fork test, out.suspends
+      hold back
 
-      case call
-        link callee
-        link background
-
-        fork test, not(background)
-          hold
-            flex called, callee-name(callee)
-
-            fork test
-              or
-                async-tasks.has(called)
-                is-async-dock-call(callee, async-docks)
-              hold back true
-
-      miss turn next
-
-  back false
+    scan-async-in-statement(one, async-tasks, async-docks, task-params, out)
 
 # record async dock declarations from a top-level native
 # statement
@@ -6731,55 +8142,444 @@ task collect-async-dock
 
 # whether a task body locally constructs or types any loan or
 # linear carrier, so tasks without top-level loan/sole
-# signatures are never skipped
+# signatures are never skipped (zero-allocation direct walk)
+task expression-uses-tracked
+  take expr, like expression
+  like boolean
+  mark private
+
+  fork test, maybe-type-needs-check(expression-type(expr))
+    hold back true
+
+  sift expr
+    case call
+      link callee
+      link args
+      flex called, callee-name(callee)
+
+      fork test
+        or
+          is-equal(called, 'loan')
+          or
+            is-equal(called, 'loan-mut')
+            or
+              is-equal(called, 'borrow')
+              or
+                is-equal(called, 'borrow-mut')
+                or
+                  is-equal(called, 'once')
+                  or
+                    is-equal(called, 'linear')
+                    is-equal(called, 'mult-one')
+        hold back true
+
+      fork test, expression-uses-tracked(callee)
+        hold back true
+
+      walk args
+        take argument
+
+        fork test, expression-uses-tracked(argument)
+          hold back true
+
+      back false
+
+    case record
+      link name, name record-name
+      link fields
+      link positional
+
+      fork test
+        or
+          is-equal(record-name, 'loan')
+          or
+            is-equal(record-name, 'loan-mut')
+            or
+              is-equal(record-name, 'once')
+              or
+                is-equal(record-name, 'linear')
+                is-equal(record-name, 'mult-one')
+        hold back true
+
+      walk fields
+        take field
+
+        fork test, expression-uses-tracked(field.value)
+          hold back true
+
+      walk positional
+        take item
+
+        fork test, expression-uses-tracked(item)
+          hold back true
+
+      back false
+
+    case member
+      link target
+      link index
+
+      fork test, expression-uses-tracked(target)
+        hold back true
+
+      sift index
+        case some
+          link key
+          back expression-uses-tracked(key)
+        case none
+          back false
+
+    case binary
+      link left
+      link right
+
+      fork test, expression-uses-tracked(left)
+        hold back true
+
+      back expression-uses-tracked(right)
+
+    case unary
+      link operand
+      back expression-uses-tracked(operand)
+
+    case array
+      link items
+
+      walk items
+        take item
+
+        fork test, expression-uses-tracked(item)
+          hold back true
+
+      back false
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+
+        fork test, expression-uses-tracked(entry.key)
+          hold back true
+
+        fork test, expression-uses-tracked(entry.value)
+          hold back true
+
+      back false
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner
+
+            fork test, expression-uses-tracked(inner)
+              hold back true
+          case chunk
+            turn next
+
+      back false
+
+    case await
+      link expr, name inner
+      back expression-uses-tracked(inner)
+
+    case closure
+      link params, name closure-params
+      link body, name closure-body
+      link result, name closure-result
+
+      walk closure-params
+        take parameter
+
+        fork test, maybe-type-needs-check(parameter.type)
+          hold back true
+
+      fork test, maybe-type-needs-check(closure-result)
+        hold back true
+
+      back body-uses-tracked(closure-body)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, expression-uses-tracked(branch.cond)
+          hold back true
+
+        fork test, expression-uses-tracked(branch.value)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back expression-uses-tracked(other)
+        case none
+          back false
+
+    miss back false
+
+task statement-uses-tracked
+  take one, like statement
+  like boolean
+  mark private
+
+  sift one
+    case let
+      link init
+      link type
+
+      fork test, maybe-type-needs-check(type)
+        hold back true
+
+      back expression-uses-tracked(init)
+
+    case assign
+      link target
+      link value
+
+      fork test, expression-uses-tracked(target)
+        hold back true
+
+      back expression-uses-tracked(value)
+
+    case expression
+      link expr
+      back expression-uses-tracked(expr)
+
+    case return
+      link value
+
+      sift value
+        case some
+          link inner
+          back expression-uses-tracked(inner)
+        case none
+          back false
+
+    case throw
+      link value
+      back expression-uses-tracked(value)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, expression-uses-tracked(branch.cond)
+          hold back true
+
+        fork test, body-uses-tracked(branch.body)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back body-uses-tracked(other)
+        case none
+          back false
+
+    case match
+      link subject
+      link cases
+      link otherwise
+
+      fork test, expression-uses-tracked(subject)
+        hold back true
+
+      walk cases
+        take arm
+
+        fork test, maybe-type-needs-check(arm.type)
+          hold back true
+
+        fork test, body-uses-tracked(arm.body)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back body-uses-tracked(other)
+        case none
+          back false
+
+    case while
+      link cond
+      link body
+
+      fork test, expression-uses-tracked(cond)
+        hold back true
+
+      back body-uses-tracked(body)
+
+    case for-each
+      link iterable
+      link body
+
+      fork test, expression-uses-tracked(iterable)
+        hold back true
+
+      back body-uses-tracked(body)
+
+    case guard
+      link body
+      link catch
+
+      fork test, body-uses-tracked(body)
+        hold back true
+
+      sift catch
+        case some
+          link clause
+          back body-uses-tracked(clause.body)
+        case none
+          back false
+
+    case function
+      link params
+      link body
+      link result
+
+      walk params
+        take param
+
+        fork test
+          or
+            is-equal(param.width, '1')
+            or
+              is-equal(param.width, 'once')
+              or
+                is-equal(param.width, 'linear')
+                or
+                  is-equal(param.width, 'mult-one')
+                  maybe-type-needs-check(param.type)
+          hold back true
+
+      fork test, maybe-type-needs-check(result)
+        hold back true
+
+      back body-uses-tracked(body)
+
+    miss back false
+
 task body-uses-tracked
   take body, like list, like statement
   like boolean
   mark private
 
-  flex seen, reach-statements(body, skipped-keys())
-
-  walk seen.statements
+  walk body
     take one
 
-    sift one
-      case let
-        fork test, maybe-type-needs-check(type)
-          hold back true
-
-      case function
-        walk params
-          take param
-
-          fork test
-            or
-              is-equal(param.width, '1')
-              or
-                is-equal(param.width, 'once')
-                or
-                  is-equal(param.width, 'linear')
-                  or
-                    is-equal(param.width, 'mult-one')
-                    maybe-type-needs-check(param.type)
-            hold back true
-
-        fork test, maybe-type-needs-check(result)
-          hold back true
-
-      miss turn next
-
-  walk seen.expressions
-    take expr
-
-    fork test, maybe-type-needs-check(expression-type(expr))
+    fork test, statement-uses-tracked(one)
       hold back true
 
-    sift expr
-      case call
-        link callee
-        flex called, callee-name(callee)
+  back false
 
-        fork test
+# zero-allocation per-function check for whether a top-level
+# task can possibly reference any sole, linear, or loan type or
+# construct (so unrelated functions in large bundled programs
+# skip full Pass 2 typestate walks)
+task type-may-be-tracked
+  take given, like type
+  take forms, like sole-forms
+  like boolean
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+
+      fork test
+        or
+          is-loan-raw(given)
+          or
+            is-linear-carrier(name, args.length)
+            or(forms.sole.has(name), forms.linear.has(name))
+        hold back true
+
+      walk args
+        take argument
+
+        fork test, type-may-be-tracked(argument, forms)
+          hold back true
+
+      back false
+
+    case array
+      link element
+      back type-may-be-tracked(element, forms)
+
+    case map
+      link key, name map-key
+      link value, name map-value
+      back
+        or
+          type-may-be-tracked(map-key, forms)
+          type-may-be-tracked(map-value, forms)
+
+    case function
+      link params, name function-params
+      link result, name function-result
+
+      walk function-params
+        take parameter
+
+        fork test, type-may-be-tracked(parameter, forms)
+          hold back true
+
+      back type-may-be-tracked(function-result, forms)
+
+    miss back false
+
+task maybe-type-may-be-tracked
+  take given, like maybe, like type
+  take forms, like sole-forms
+  like boolean
+  mark private
+
+  sift given
+    case some
+      link held
+      back type-may-be-tracked(held, forms)
+    case none
+      back false
+
+task expression-may-touch-tracked
+  take node, like expression
+  take forms, like sole-forms
+  take tracked-call-tasks
+    like hash
+      like text
+      like boolean
+  take tracked-variants
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  fork test, maybe-type-may-be-tracked(expression-type(node), forms)
+    hold back true
+
+  sift node
+    case call
+      link callee
+      link args
+      flex called, callee-name(callee)
+
+      fork test
+        or
+          tracked-call-tasks.has(called)
           or
             is-equal(called, 'loan')
             or
@@ -6793,26 +8593,367 @@ task body-uses-tracked
                     or
                       is-equal(called, 'linear')
                       is-equal(called, 'mult-one')
+        hold back true
+
+      fork test, expression-may-touch-tracked(callee, forms, tracked-call-tasks, tracked-variants)
+        hold back true
+
+      walk args
+        take argument
+
+        fork test, expression-may-touch-tracked(argument, forms, tracked-call-tasks, tracked-variants)
           hold back true
 
-      case record
-        link name, name record-name
+      back false
+
+    case record
+      link name, name record-name
+      link fields
+      link positional
+
+      fork test
+        or
+          forms.sole.has(record-name)
+          or
+            forms.linear.has(record-name)
+            or
+              is-equal(record-name, 'loan')
+              or
+                is-equal(record-name, 'loan-mut')
+                or
+                  is-equal(record-name, 'once')
+                  or
+                    is-equal(record-name, 'linear')
+                    is-equal(record-name, 'mult-one')
+        hold back true
+
+      walk fields
+        take field
+
+        fork test, expression-may-touch-tracked(field.value, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+      walk positional
+        take item
+
+        fork test, expression-may-touch-tracked(item, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+      back false
+
+    case member
+      link target
+      link index
+
+      fork test, expression-may-touch-tracked(target, forms, tracked-call-tasks, tracked-variants)
+        hold back true
+
+      sift index
+        case some
+          link key
+          back expression-may-touch-tracked(key, forms, tracked-call-tasks, tracked-variants)
+        case none
+          back false
+
+    case binary
+      link left
+      link right
+
+      fork test, expression-may-touch-tracked(left, forms, tracked-call-tasks, tracked-variants)
+        hold back true
+
+      back expression-may-touch-tracked(right, forms, tracked-call-tasks, tracked-variants)
+
+    case unary
+      link operand
+      back expression-may-touch-tracked(operand, forms, tracked-call-tasks, tracked-variants)
+
+    case array
+      link items
+
+      walk items
+        take item
+
+        fork test, expression-may-touch-tracked(item, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+      back false
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+
+        fork test, expression-may-touch-tracked(entry.key, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+        fork test, expression-may-touch-tracked(entry.value, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+      back false
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner
+
+            fork test, expression-may-touch-tracked(inner, forms, tracked-call-tasks, tracked-variants)
+              hold back true
+          case chunk
+            turn next
+
+      back false
+
+    case await
+      link expr, name inner
+      back expression-may-touch-tracked(inner, forms, tracked-call-tasks, tracked-variants)
+
+    case closure
+      link params, name closure-params
+      link body, name closure-body
+      link result, name closure-result
+
+      walk closure-params
+        take parameter
+
+        fork test, maybe-type-may-be-tracked(parameter.type, forms)
+          hold back true
+
+      fork test, maybe-type-may-be-tracked(closure-result, forms)
+        hold back true
+
+      back body-may-touch-tracked(closure-body, forms, tracked-call-tasks, tracked-variants)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, expression-may-touch-tracked(branch.cond, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+        fork test, expression-may-touch-tracked(branch.value, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back expression-may-touch-tracked(other, forms, tracked-call-tasks, tracked-variants)
+        case none
+          back false
+
+    miss back false
+
+task statement-may-touch-tracked
+  take node, like statement
+  take forms, like sole-forms
+  take tracked-call-tasks
+    like hash
+      like text
+      like boolean
+  take tracked-variants
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  sift node
+    case let
+      link init
+      link type
+
+      fork test, maybe-type-may-be-tracked(type, forms)
+        hold back true
+
+      back expression-may-touch-tracked(init, forms, tracked-call-tasks, tracked-variants)
+
+    case assign
+      link target
+      link value
+
+      fork test, expression-may-touch-tracked(target, forms, tracked-call-tasks, tracked-variants)
+        hold back true
+
+      back expression-may-touch-tracked(value, forms, tracked-call-tasks, tracked-variants)
+
+    case expression
+      link expr
+      back expression-may-touch-tracked(expr, forms, tracked-call-tasks, tracked-variants)
+
+    case return
+      link value
+
+      sift value
+        case some
+          link inner
+          back expression-may-touch-tracked(inner, forms, tracked-call-tasks, tracked-variants)
+        case none
+          back false
+
+    case throw
+      link value
+      back expression-may-touch-tracked(value, forms, tracked-call-tasks, tracked-variants)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        fork test, expression-may-touch-tracked(branch.cond, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+        fork test, body-may-touch-tracked(branch.body, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back body-may-touch-tracked(other, forms, tracked-call-tasks, tracked-variants)
+        case none
+          back false
+
+    case match
+      link subject
+      link cases
+      link otherwise
+
+      fork test, expression-may-touch-tracked(subject, forms, tracked-call-tasks, tracked-variants)
+        hold back true
+
+      walk cases
+        take arm
 
         fork test
           or
-            is-equal(record-name, 'loan')
-            or
-              is-equal(record-name, 'loan-mut')
-              or
-                is-equal(record-name, 'once')
-                or
-                  is-equal(record-name, 'linear')
-                  is-equal(record-name, 'mult-one')
+            tracked-variants.has(arm.label)
+            maybe-type-may-be-tracked(arm.type, forms)
           hold back true
 
-      miss turn next
+        fork test, body-may-touch-tracked(arm.body, forms, tracked-call-tasks, tracked-variants)
+          hold back true
+
+      sift otherwise
+        case some
+          link other
+          back body-may-touch-tracked(other, forms, tracked-call-tasks, tracked-variants)
+        case none
+          back false
+
+    case while
+      link cond
+      link body
+
+      fork test, expression-may-touch-tracked(cond, forms, tracked-call-tasks, tracked-variants)
+        hold back true
+
+      back body-may-touch-tracked(body, forms, tracked-call-tasks, tracked-variants)
+
+    case for-each
+      link iterable
+      link body
+
+      fork test, expression-may-touch-tracked(iterable, forms, tracked-call-tasks, tracked-variants)
+        hold back true
+
+      back body-may-touch-tracked(body, forms, tracked-call-tasks, tracked-variants)
+
+    case guard
+      link body
+      link catch
+
+      fork test, body-may-touch-tracked(body, forms, tracked-call-tasks, tracked-variants)
+        hold back true
+
+      sift catch
+        case some
+          link clause
+          back body-may-touch-tracked(clause.body, forms, tracked-call-tasks, tracked-variants)
+        case none
+          back false
+
+    case function
+      link params
+      link body
+      link result
+
+      walk params
+        take param
+
+        fork test
+          or
+            is-linear-param(param, forms)
+            maybe-type-may-be-tracked(param.type, forms)
+          hold back true
+
+      fork test, maybe-type-may-be-tracked(result, forms)
+        hold back true
+
+      back body-may-touch-tracked(body, forms, tracked-call-tasks, tracked-variants)
+
+    miss back false
+
+task body-may-touch-tracked
+  take body, like list, like statement
+  take forms, like sole-forms
+  take tracked-call-tasks
+    like hash
+      like text
+      like boolean
+  take tracked-variants
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  walk body
+    take one
+
+    fork test, statement-may-touch-tracked(one, forms, tracked-call-tasks, tracked-variants)
+      hold back true
 
   back false
+
+task function-may-touch-tracked
+  take params, like list, like function-param
+  take result, like maybe, like type
+  take body, like list, like statement
+  take forms, like sole-forms
+  take tracked-call-tasks
+    like hash
+      like text
+      like boolean
+  take tracked-variants
+    like hash
+      like text
+      like boolean
+  like boolean
+  mark private
+
+  walk params
+    take parameter
+
+    fork test
+      or
+        is-linear-param(parameter, forms)
+        maybe-type-may-be-tracked(parameter.type, forms)
+      hold back true
+
+  fork test, maybe-type-may-be-tracked(result, forms)
+    hold back true
+
+  back body-may-touch-tracked(body, forms, tracked-call-tasks, tracked-variants)
 
 task append-unique-number
   take items, like list, like number
@@ -6837,6 +8978,318 @@ task append-unique-text
   fork test, not(items.contains(value))
     hold
       items.push(value)
+
+form task-summary-collector, mark shared
+  link forms, like sole-forms
+  link parameter-index
+    like hash
+      like text
+      like number
+  link parameter-types
+    like hash
+      like text
+      like maybe, like type
+  link consumed-parameters, like list, like number
+  link loaned-parameters, like list, like number
+  link mutably-loaned-parameters, like list, like number
+  link partial-moved-fields, like list, like text
+  link seen-moved-fields
+    like hash
+      like text
+      like boolean
+  link closure-capture-count, like number
+  link loop-count, like number
+
+task summarize-task-expression
+  take inner-expression, like expression
+  take out, like task-summary-collector
+  like void
+  mark private
+
+  sift inner-expression
+    case closure
+      link body, name closure-body
+      save out.closure-capture-count, add(out.closure-capture-count, 1)
+      summarize-task-block(closure-body, out)
+
+    case member
+      link target, name member-target
+      link name, name member-field
+      link type, name member-type
+      link index
+
+      sift member-target
+        case variable
+          link name, name owner-name
+          link type, name owner-type
+          flex owner-sort, sole-type-name(owner-type)
+          flex field-moves
+            or
+              is-sole-type(member-type, out.forms)
+              field-is-sole-in(out.forms.field-inventory, owner-sort, member-field)
+
+          fork test, field-moves
+            hold
+              flex moved-key, '{owner-name}.{member-field}'
+
+              fork test, not(out.seen-moved-fields.has(moved-key))
+                hold
+                  out.seen-moved-fields.set(moved-key, true)
+                  out.partial-moved-fields.push(moved-key)
+
+        miss flex not-variable, 0
+
+      summarize-task-expression(member-target, out)
+
+      sift index
+        case some
+          link key
+          summarize-task-expression(key, out)
+        case none
+          back
+
+    case call
+      link callee, name call-callee
+      link args, name call-arguments
+      flex called-name, callee-name(call-callee)
+      flex is-loan-call
+        or
+          is-equal(called-name, 'loan')
+          is-equal(called-name, 'borrow')
+      flex is-loan-mut-call
+        or
+          is-equal(called-name, 'loan-mut')
+          is-equal(called-name, 'borrow-mut')
+
+      summarize-task-expression(call-callee, out)
+
+      walk call-arguments
+        take argument
+
+        sift argument
+          case variable
+            link name, name argument-name
+
+            fork test, out.parameter-index.has(argument-name)
+              hold
+                flex index-value, out.parameter-index.get(argument-name)
+
+                fork test, is-loan-mut-call
+                  hold
+                    append-unique-number(out.mutably-loaned-parameters, index-value)
+                  miss
+                    fork test, is-loan-call
+                      hold
+                        append-unique-number(out.loaned-parameters, index-value)
+                      miss
+                        fork test
+                          is-sole-type out.parameter-types.get(argument-name), out.forms
+                          hold
+                            append-unique-number out.consumed-parameters
+                              index-value
+
+          miss flex not-variable, 0
+
+        summarize-task-expression(argument, out)
+
+    case binary
+      link left
+      link right
+      summarize-task-expression(left, out)
+      summarize-task-expression(right, out)
+
+    case unary
+      link operand
+      summarize-task-expression(operand, out)
+
+    case array
+      link items
+
+      walk items
+        take item
+        summarize-task-expression(item, out)
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+        summarize-task-expression(entry.key, out)
+        summarize-task-expression(entry.value, out)
+
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+        summarize-task-expression(field.value, out)
+
+      walk positional
+        take item
+        summarize-task-expression(item, out)
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner
+            summarize-task-expression(inner, out)
+          case chunk
+            turn next
+
+    case await
+      link expr, name inner
+      summarize-task-expression(inner, out)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+        summarize-task-expression(branch.cond, out)
+        summarize-task-expression(branch.value, out)
+
+      sift otherwise
+        case some
+          link other
+          summarize-task-expression(other, out)
+        case none
+          back
+
+    miss back
+
+task summarize-task-statement
+  take inner-statement, like statement
+  take out, like task-summary-collector
+  like void
+  mark private
+
+  sift inner-statement
+    case let
+      link init
+      summarize-task-expression(init, out)
+
+    case assign
+      link target
+      link value
+      summarize-task-expression(target, out)
+      summarize-task-expression(value, out)
+
+    case expression
+      link expr
+      summarize-task-expression(expr, out)
+
+    case return
+      link value, name return-maybe
+
+      sift return-maybe
+        case some
+          link returned-expression
+
+          sift returned-expression
+            case variable
+              link name, name returned-name
+
+              fork test, out.parameter-index.has(returned-name)
+                hold
+                  fork test
+                    is-sole-type(out.parameter-types.get(returned-name), out.forms)
+                    hold
+                      append-unique-number out.consumed-parameters
+                        out.parameter-index.get(returned-name)
+
+            miss flex not-variable, 0
+
+          summarize-task-expression(returned-expression, out)
+
+        case none
+          back
+
+    case throw
+      link value
+      summarize-task-expression(value, out)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+        summarize-task-expression(branch.cond, out)
+        summarize-task-block(branch.body, out)
+
+      sift otherwise
+        case some
+          link other
+          summarize-task-block(other, out)
+        case none
+          back
+
+    case match
+      link subject
+      link cases
+      link otherwise
+      summarize-task-expression(subject, out)
+
+      walk cases
+        take arm
+        summarize-task-block(arm.body, out)
+
+      sift otherwise
+        case some
+          link other
+          summarize-task-block(other, out)
+        case none
+          back
+
+    case while
+      link cond
+      link body
+      save out.loop-count, add(out.loop-count, 1)
+      summarize-task-expression(cond, out)
+      summarize-task-block(body, out)
+
+    case for-each
+      link iterable
+      link body
+      save out.loop-count, add(out.loop-count, 1)
+      summarize-task-expression(iterable, out)
+      summarize-task-block(body, out)
+
+    case guard
+      link body
+      link catch
+      summarize-task-block(body, out)
+
+      sift catch
+        case some
+          link clause
+          summarize-task-block(clause.body, out)
+        case none
+          back
+
+    case function
+      link body
+      save out.closure-capture-count, add(out.closure-capture-count, 1)
+      summarize-task-block(body, out)
+
+    miss back
+
+task summarize-task-block
+  take statements, like list, like statement
+  take out, like task-summary-collector
+  like void
+  mark private
+
+  walk statements
+    take one
+    summarize-task-statement(one, out)
 
 # Pass 1: collect per-task ownership, partial field-move,
 # closure-capture, loop, and parallel send/sync escape summaries
@@ -6869,8 +9322,6 @@ task collect-typestate-summary
         flex loaned-parameters, make list
         flex mutably-loaned-parameters, make list
         flex partial-moved-fields, make list
-        flex closure-capture-count, 0
-        flex loop-count, 0
         flex concurrent-escapes, make list
         flex position, 0
 
@@ -6889,120 +9340,20 @@ task collect-typestate-summary
 
           save position, add(position, 1)
 
-        flex reached, reach-statements(task-body, skipped-keys())
+        flex collector
+          make task-summary-collector
+            bind forms, forms
+            bind parameter-index, parameter-index
+            bind parameter-types, parameter-types
+            bind consumed-parameters, consumed-parameters
+            bind loaned-parameters, loaned-parameters
+            bind mutably-loaned-parameters, mutably-loaned-parameters
+            bind partial-moved-fields, partial-moved-fields
+            bind seen-moved-fields, make hash
+            bind closure-capture-count, 0
+            bind loop-count, 0
 
-        walk reached.statements
-          take inner-statement
-
-          sift inner-statement
-            case while
-              save loop-count, add(loop-count, 1)
-            case for-each
-              save loop-count, add(loop-count, 1)
-            case function
-              save closure-capture-count, add(closure-capture-count, 1)
-            miss turn next
-
-        walk reached.expressions
-          take inner-expression
-
-          sift inner-expression
-            case closure
-              save closure-capture-count, add(closure-capture-count, 1)
-
-            case member
-              link target, name member-target
-              link name, name member-field
-              link type, name member-type
-
-              sift member-target
-                case variable
-                  link name, name owner-name
-                  link type, name owner-type
-                  flex owner-sort, sole-type-name(owner-type)
-                  flex field-moves
-                    or
-                      is-sole-type(member-type, forms)
-                      field-is-sole-in(forms.field-inventory, owner-sort, member-field)
-
-                  fork test, field-moves
-                    hold
-                      append-unique-text partial-moved-fields
-                        '{owner-name}.{member-field}'
-
-                miss turn next
-
-            case call
-              link callee, name call-callee
-              link args, name call-arguments
-              flex called-name, callee-name(call-callee)
-              flex is-loan-call
-                or
-                  is-equal(called-name, 'loan')
-                  is-equal(called-name, 'borrow')
-              flex is-loan-mut-call
-                or
-                  is-equal(called-name, 'loan-mut')
-                  is-equal(called-name, 'borrow-mut')
-
-              walk call-arguments
-                take argument
-
-                sift argument
-                  case variable
-                    link name, name argument-name
-
-                    fork test, parameter-index.has(argument-name)
-                      hold
-                        flex index-value, parameter-index.get(argument-name)
-
-                        fork test, is-loan-mut-call
-                          hold
-                            append-unique-number(mutably-loaned-parameters, index-value)
-                          miss
-                            fork test, is-loan-call
-                              hold
-                                append-unique-number(loaned-parameters, index-value)
-                              miss
-                                fork test
-                                  is-sole-type parameter-types.get(argument-name), forms
-                                  hold
-                                    append-unique-number consumed-parameters
-                                      index-value
-
-                  miss turn next
-
-            miss turn next
-
-        walk reached.statements
-          take inner-statement
-
-          sift inner-statement
-            case return
-              link value, name return-maybe
-
-              sift return-maybe
-                case some
-                  link returned-expression
-
-                  sift returned-expression
-                    case variable
-                      link name, name returned-name
-
-                      fork test, parameter-index.has(returned-name)
-                        hold
-                          fork test
-                            is-sole-type(parameter-types.get(returned-name), forms)
-                            hold
-                              append-unique-number consumed-parameters
-                                parameter-index.get(returned-name)
-
-                    miss turn next
-
-                case none
-                  turn next
-
-            miss turn next
+        summarize-task-block(task-body, collector)
 
         fork test, escapes.tasks.has(task-name)
           hold
@@ -7015,12 +9366,12 @@ task collect-typestate-summary
         flex task-summary
           make task-ownership-summary
             bind task-name, task-name
-            bind consumed-parameters, consumed-parameters
-            bind loaned-parameters, loaned-parameters
-            bind mutably-loaned-parameters, mutably-loaned-parameters
-            bind partial-moved-fields, partial-moved-fields
-            bind closure-capture-count, closure-capture-count
-            bind loop-count, loop-count
+            bind consumed-parameters, collector.consumed-parameters
+            bind loaned-parameters, collector.loaned-parameters
+            bind mutably-loaned-parameters, collector.mutably-loaned-parameters
+            bind partial-moved-fields, collector.partial-moved-fields
+            bind closure-capture-count, collector.closure-capture-count
+            bind loop-count, collector.loop-count
             bind concurrent-escapes, concurrent-escapes
         save task-summaries.{task-name}, task-summary
 
@@ -7038,13 +9389,23 @@ task collect-typestate-summary
 #   summary, and per-task ownership/partial-move/closure/loop summaries.
 # - Pass 2 verifies flow-sensitive moves, loans, branches, loops, closures, and
 #   field-level partial moves/re-initializations across every task.
-task analyze-sole-typestate
+task run-sole-typestate
   take program, like list, like statement
   take file, like text
+  take include-summary, like boolean
   like typestate-analysis-result
+  mark private
 
   flex field-inventory, collect-sole-field-inventory(program)
-  flex parallel-escapes, collect-parallel-escape-summary(program, file)
+  flex parallel-escapes
+    make parallel-escape-summary
+      bind tasks, make hash
+      bind has-concurrency, false
+
+  fork test, include-summary
+    hold
+      save parallel-escapes, collect-parallel-escape-summary(program, file)
+
   flex sole-names, make hash
   flex linear-names, make hash
   flex shared-names, make hash
@@ -7073,7 +9434,7 @@ task analyze-sole-typestate
 
         walk fields
           take field
-          push(names, field.name)
+          names.push(field.name)
 
           fork test, type-needs-check(field.type)
             hold
@@ -7090,9 +9451,9 @@ task analyze-sole-typestate
 
           walk variant.fields
             take field
-            push(names, field.name)
-            push(v-types, field.type)
-            push(v-names, field.name)
+            names.push(field.name)
+            v-types.push(field.type)
+            v-names.push(field.name)
 
             fork test, type-needs-check(field.type)
               hold
@@ -7207,11 +9568,44 @@ task analyze-sole-typestate
           bind summary, empty-summary
           bind diagnostics, found.diagnostics
 
-  # propagate async transitively so implicit await-by-default
-  # calls to tasks whose body awaits are recognized as
-  # suspension points even before resolve-async
+  # propagate async transitively in one AST scan + O(call edges)
+  # fixed-point loop so implicit await-by-default calls to tasks
+  # whose body awaits are recognized as suspension points
+  flex pending-async-names, make list
+  flex pending-async-callees, make hash
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        link body
+        link stub
+
+        fork test, and(not(stub), not(async-task-names.has(name)))
+          hold
+            flex scan-result
+              make async-body-scan
+                bind suspends, false
+                bind callees, make list
+                bind seen, make hash
+
+            scan-async-in-block(body, async-task-names, async-docks, task-params, scan-result)
+
+            fork test, scan-result.suspends
+              hold
+                save async-task-names.{name}, true
+              miss
+                fork test, is-above(scan-result.callees.length, 0)
+                  hold
+                    pending-async-names.push(name)
+                    save pending-async-callees.{name}, scan-result.callees
+
+      miss turn next
+
   flex pass-index, 0
-  flex pass-limit, program.length
+  flex pass-limit, pending-async-names.length
   flex async-changed, true
 
   walk test
@@ -7222,23 +9616,22 @@ task analyze-sole-typestate
     hook hold
       save async-changed, false
 
-      walk program
-        take top
+      walk pending-async-names
+        take candidate-name
 
-        sift top
-          case function
-            link name
-            link body
-            link stub
+        fork test, not(async-task-names.has(candidate-name))
+          hold
+            flex candidate-callees, pending-async-callees.get(candidate-name)
 
-            fork test, and(not(stub), not(async-task-names.has(name)))
-              hold
-                fork test, body-suspends-async(body, async-task-names, async-docks)
-                  hold
-                    save async-task-names.{name}, true
-                    save async-changed, true
+            walk candidate-callees
+              take called-name
 
-          miss turn next
+              fork test, async-task-names.has(called-name)
+                hold
+                  save async-task-names.{candidate-name}, true
+                  save async-changed, true
+
+                  halt
 
       save pass-index, add(pass-index, 1)
 
@@ -7255,7 +9648,7 @@ task analyze-sole-typestate
 
           fork test, is-equal(chain-name, 'exception')
             hold
-              push(exception-names, name)
+              exception-names.push(name)
 
       case function
         fork test, is-above(raises.length, 0)
@@ -7289,8 +9682,66 @@ task analyze-sole-typestate
       bind parallel-escapes, parallel-escapes
 
   # Pass 1: collect per-task ownership, move, loan, closure, and
-  # escape summaries
-  flex summary, collect-typestate-summary(program, file, forms)
+  # escape summaries (only when requested by `analyze-sole-typestate`)
+  flex summary
+    make program-typestate-summary
+      bind field-inventory, field-inventory
+      bind parallel-escapes, parallel-escapes
+      bind tasks, make hash
+
+  fork test, include-summary
+    hold
+      save summary, collect-typestate-summary(program, file, forms)
+
+  # Precompute tasks whose signature takes/returns any tracked
+  # type and variants holding any tracked field so Pass 2 can
+  # skip functions that cannot touch any tracked value
+  flex tracked-call-tasks, make hash
+
+  walk program
+    take top
+
+    sift top
+      case function
+        link name
+        link params
+        link result
+        flex is-tracked-callee, maybe-type-may-be-tracked(result, forms)
+
+        fork test, not(is-tracked-callee)
+          hold
+            walk params
+              take parameter
+
+              fork test
+                or
+                  is-linear-param(parameter, forms)
+                  maybe-type-may-be-tracked(parameter.type, forms)
+                hold
+                  save is-tracked-callee, true
+
+                  halt
+
+        fork test, is-tracked-callee
+          hold
+            tracked-call-tasks.set(name, true)
+
+      miss turn next
+
+  flex tracked-variants, make hash
+
+  walk variant-fields.keys()
+    take variant-key
+    flex variant-types, variant-fields.get(variant-key)
+
+    walk variant-types
+      take field-type
+
+      fork test, type-may-be-tracked(field-type, forms)
+        hold
+          tracked-variants.set(variant-key, true)
+
+          halt
 
   # Pass 2: verify flow-sensitive transitions across branches,
   # loops, closures, and fields
@@ -7308,49 +9759,58 @@ task analyze-sole-typestate
 
         fork test, not(stub)
           hold
-            flex from, file
+            fork test
+              function-may-touch-tracked params
+                result
+                body
+                forms
+                tracked-call-tasks
+                tracked-variants
+              hold
+                flex from, file
 
-            sift span.file
-              case some
-                link written
-                save from, written
-              case none
-                flex nothing, 0
+                sift span.file
+                  case some
+                    link written
+                    save from, written
+                  case none
+                    flex nothing, 0
 
-            flex walk-in
-              make sole-walk
-                bind forms, forms
-                bind found, found
-                bind from, from
-                bind parallel-depth, 0
-                bind loop-depths, make hash
-                bind result-type, result
-                bind guard-throws, make none
-                bind guard-outer-names, make hash
-                bind task-name, current-task-name
-            flex start, empty-path()
+                flex walk-in
+                  make sole-walk
+                    bind forms, forms
+                    bind found, found
+                    bind from, from
+                    bind parallel-depth, 0
+                    bind loop-depths, make hash
+                    bind result-type, result
+                    bind guard-throws, make none
+                    bind guard-outer-names, make hash
+                    bind task-name, current-task-name
+                    bind has-local-loans, body-may-create-local-loan(body)
+                flex start, empty-path()
 
-            walk params
-              take param
-              flex p-span, make some, span
+                walk params
+                  take param
+                  flex p-span, make some, span
 
-              sift param.span
-                case some
-                  link ps
-                  save p-span, make some, ps
-                case none
-                  flex nothing, 0
+                  sift param.span
+                    case some
+                      link ps
+                      save p-span, make some, ps
+                    case none
+                      flex nothing, 0
 
-              save start
-                bind-typed start
-                  param.name
-                  0
-                  param.type
-                  is-linear-param(param, forms)
-                  p-span
-                  forms
+                  save start
+                    bind-typed start
+                      param.name
+                      0
+                      param.type
+                      is-linear-param(param, forms)
+                      p-span
+                      forms
 
-            spend-body-with(walk-in, body, start, span)
+                spend-body-with(walk-in, body, start, span)
 
       miss flex nothing, 0
 
@@ -7360,12 +9820,19 @@ task analyze-sole-typestate
       bind summary, summary
       bind diagnostics, found.diagnostics
 
+task analyze-sole-typestate
+  take program, like list, like statement
+  take file, like text
+  like typestate-analysis-result
+
+  back run-sole-typestate(program, file, true)
+
 task check-sole-uses
   take program, like list, like statement
   take file, like text
   like list, like diagnostic
 
-  back analyze-sole-typestate(program, file).diagnostics
+  back run-sole-typestate(program, file, false).diagnostics
 
 # ---- generics ----
 # Composition by meet: `list<sole>`, `maybe<sole>`,
@@ -7518,6 +9985,293 @@ task refuse-generic-once
     here
     single-refusal(kind, from, here, message, hint)
 
+task check-sole-generics-in-expression
+  take found-collector, like sole-found
+  take expr, like expression
+  take sole-names
+    like hash
+      like text
+      like boolean
+  take shared-names
+    like hash
+      like text
+      like boolean
+  take from, like text
+  like void
+  mark private
+
+  flex found
+    unsafe-sole-generic-maybe(expression-type(expr), sole-names, shared-names)
+
+  fork test, is-unequal(found, '')
+    hold
+      refuse-generic-once found-collector
+        found
+        'this value'
+        expression-span(expr)
+        from
+
+  sift expr
+    case member
+      link target
+      link index
+      check-sole-generics-in-expression(found-collector, target, sole-names, shared-names, from)
+
+      sift index
+        case some
+          link key
+          check-sole-generics-in-expression(found-collector, key, sole-names, shared-names, from)
+        case none
+          back
+
+    case call
+      link callee
+      link args
+      check-sole-generics-in-expression(found-collector, callee, sole-names, shared-names, from)
+
+      walk args
+        take argument
+        check-sole-generics-in-expression(found-collector, argument, sole-names, shared-names, from)
+
+    case binary
+      link left
+      link right
+      check-sole-generics-in-expression(found-collector, left, sole-names, shared-names, from)
+      check-sole-generics-in-expression(found-collector, right, sole-names, shared-names, from)
+
+    case unary
+      link operand
+      check-sole-generics-in-expression(found-collector, operand, sole-names, shared-names, from)
+
+    case array
+      link items
+
+      walk items
+        take item
+        check-sole-generics-in-expression(found-collector, item, sole-names, shared-names, from)
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+        check-sole-generics-in-expression(found-collector, entry.key, sole-names, shared-names, from)
+        check-sole-generics-in-expression(found-collector, entry.value, sole-names, shared-names, from)
+
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+        check-sole-generics-in-expression(found-collector, field.value, sole-names, shared-names, from)
+
+      walk positional
+        take item
+        check-sole-generics-in-expression(found-collector, item, sole-names, shared-names, from)
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link inner
+            check-sole-generics-in-expression(found-collector, inner, sole-names, shared-names, from)
+          case chunk
+            turn next
+
+    case await
+      link expr, name inner
+      check-sole-generics-in-expression(found-collector, inner, sole-names, shared-names, from)
+
+    case closure
+      link body, name closure-body
+      check-sole-generics-in-block(found-collector, closure-body, sole-names, shared-names, from)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+        check-sole-generics-in-expression(found-collector, branch.cond, sole-names, shared-names, from)
+        check-sole-generics-in-expression(found-collector, branch.value, sole-names, shared-names, from)
+
+      sift otherwise
+        case some
+          link other
+          check-sole-generics-in-expression(found-collector, other, sole-names, shared-names, from)
+        case none
+          back
+
+    miss back
+
+task check-sole-generics-in-statement
+  take found-collector, like sole-found
+  take one, like statement
+  take sole-names
+    like hash
+      like text
+      like boolean
+  take shared-names
+    like hash
+      like text
+      like boolean
+  take from, like text
+  like void
+  mark private
+
+  sift one
+    case let
+      link name
+      link init
+      link type
+      link span
+      flex found, unsafe-sole-generic-maybe(type, sole-names, shared-names)
+
+      fork test, is-unequal(found, '')
+        hold
+          refuse-generic-once found-collector, found, 'the local "{name}"', span, from
+
+      check-sole-generics-in-expression(found-collector, init, sole-names, shared-names, from)
+
+    case assign
+      link target
+      link value
+      check-sole-generics-in-expression(found-collector, target, sole-names, shared-names, from)
+      check-sole-generics-in-expression(found-collector, value, sole-names, shared-names, from)
+
+    case expression
+      link expr
+      check-sole-generics-in-expression(found-collector, expr, sole-names, shared-names, from)
+
+    case return
+      link value
+
+      sift value
+        case some
+          link inner
+          check-sole-generics-in-expression(found-collector, inner, sole-names, shared-names, from)
+        case none
+          back
+
+    case throw
+      link value
+      check-sole-generics-in-expression(found-collector, value, sole-names, shared-names, from)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+        check-sole-generics-in-expression(found-collector, branch.cond, sole-names, shared-names, from)
+        check-sole-generics-in-block(found-collector, branch.body, sole-names, shared-names, from)
+
+      sift otherwise
+        case some
+          link other
+          check-sole-generics-in-block(found-collector, other, sole-names, shared-names, from)
+        case none
+          back
+
+    case match
+      link subject
+      link cases
+      link otherwise
+      check-sole-generics-in-expression(found-collector, subject, sole-names, shared-names, from)
+
+      walk cases
+        take arm
+        check-sole-generics-in-block(found-collector, arm.body, sole-names, shared-names, from)
+
+      sift otherwise
+        case some
+          link other
+          check-sole-generics-in-block(found-collector, other, sole-names, shared-names, from)
+        case none
+          back
+
+    case while
+      link cond
+      link body
+      check-sole-generics-in-expression(found-collector, cond, sole-names, shared-names, from)
+      check-sole-generics-in-block(found-collector, body, sole-names, shared-names, from)
+
+    case for-each
+      link iterable
+      link body
+      check-sole-generics-in-expression(found-collector, iterable, sole-names, shared-names, from)
+      check-sole-generics-in-block(found-collector, body, sole-names, shared-names, from)
+
+    case guard
+      link body
+      link catch
+      check-sole-generics-in-block(found-collector, body, sole-names, shared-names, from)
+
+      sift catch
+        case some
+          link clause
+          check-sole-generics-in-block(found-collector, clause.body, sole-names, shared-names, from)
+        case none
+          back
+
+    case function
+      link name
+      link params
+      link body
+      link result
+      link span
+      flex shown, written-name(name)
+
+      walk params
+        take param
+        flex found, unsafe-sole-generic-maybe(param.type, sole-names, shared-names)
+
+        fork test, is-unequal(found, '')
+          hold
+            refuse-generic-once found-collector
+              found
+              'the parameter "{param.name}" of "{shown}"'
+              span
+              from
+
+      flex found, unsafe-sole-generic-maybe(result, sole-names, shared-names)
+
+      fork test, is-unequal(found, '')
+        hold
+          refuse-generic-once found-collector
+            found
+            'the result of "{shown}"'
+            span
+            from
+
+      check-sole-generics-in-block(found-collector, body, sole-names, shared-names, from)
+
+    miss back
+
+task check-sole-generics-in-block
+  take found-collector, like sole-found
+  take body, like list, like statement
+  take sole-names
+    like hash
+      like text
+      like boolean
+  take shared-names
+    like hash
+      like text
+      like boolean
+  take from, like text
+  like void
+  mark private
+
+  walk body
+    take one
+    check-sole-generics-in-statement(found-collector, one, sole-names, shared-names, from)
+
 task check-body-sole-generics
   take found-collector, like sole-found
   take body, like list, like statement
@@ -7534,57 +10288,7 @@ task check-body-sole-generics
   like void
   mark private
 
-  flex seen, reach-statements(body, skipped-keys())
-
-  walk seen.statements
-    take one
-
-    sift one
-      case let
-        flex found, unsafe-sole-generic-maybe(type, sole-names, shared-names)
-
-        fork test, is-unequal(found, '')
-          hold
-            refuse-generic-once found-collector, found, 'the local "{name}"', span, from
-
-      case function
-        flex shown, written-name(name)
-
-        walk params
-          take param
-          flex found, unsafe-sole-generic-maybe(param.type, sole-names, shared-names)
-          fork test, is-unequal(found, '')
-            hold
-              refuse-generic-once found-collector
-                found
-                'the parameter "{param.name}" of "{shown}"'
-                span
-                from
-
-        flex found, unsafe-sole-generic-maybe(result, sole-names, shared-names)
-
-        fork test, is-unequal(found, '')
-          hold
-            refuse-generic-once found-collector
-              found
-              'the result of "{shown}"'
-              span
-              from
-
-      miss turn next
-
-  walk seen.expressions
-    take expr
-    flex found
-      unsafe-sole-generic-maybe(expression-type(expr), sole-names, shared-names)
-
-    fork test, is-unequal(found, '')
-      hold
-        refuse-generic-once found-collector
-          found
-          'this value'
-          expression-span(expr)
-          from
+  check-sole-generics-in-block(found-collector, body, sole-names, shared-names, from)
 
 task check-sole-generics
   take program, like list, like statement
