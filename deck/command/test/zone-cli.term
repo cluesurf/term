@@ -1,0 +1,285 @@
+# Integration tests for `term zone` verbs and top-level shortcuts
+# (`term set`, `term get`, `term pull`, `term push`, `term load`).
+#
+# Verifies:
+# 1. `zone-set-verb`: dry-run default, `--commit` write for plain
+#    config, and strict rejection of secret/alias values in argv
+# 2. `zone-get-verb`: plain config lookup, environment override,
+#    refusal of stdout for declared secrets, and missing key handling
+# 3. `zone-lint-verb`: clean manifest, collision/duplicate detection,
+#    and zero legacy `zone.tree` fallback
+# 4. `zone-inspect-verb` and `zone-list-verb`: non-secret metadata,
+#    names-only listing, and `--alias` expansion
+# 5. `zone-load-verb`: fail-closed missing-required-secrets check
+#    against `./.base/@tree/code/lock.code.term`
+# 6. CLI wiring in `deck/command/code/line/base.term`
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+  find write-path
+
+load @term/base/file/directory
+  find make, name make-directory
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains
+
+load @term/command/work/zone-verbs
+  find read-last-zone-result
+  find zone-base-path
+  find zone-cache-path
+  find zone-get-verb
+  find zone-inspect-verb
+  find zone-lint-verb
+  find zone-list-verb
+  find zone-load-verb
+  find zone-lock-path
+  find zone-set-verb
+
+task seed-sample-zone, mark private
+  take folder, like text
+  like void
+
+  firm zone-directory, path-join(path-join(folder, 'base'), 'zone')
+  make-directory(zone-directory)
+
+  flex base-lines, like list, like text
+    make list
+  base-lines.push('zone project, \'atlas-api\'')
+  base-lines.push('  provider \'bitwarden\'')
+  base-lines.push('  organization \'cluesurf\'')
+  base-lines.push('  set api-origin, \'https://api.clue.surf\'')
+  base-lines.push('  set log-level, \'info\'')
+  base-lines.push('  environment \'production\'')
+  base-lines.push('    set log-level, \'warn\'')
+
+  flex lock-lines, like list, like text
+    make list
+  lock-lines.push('lock project, \'atlas-api\'')
+  lock-lines.push('  secret database-url')
+  lock-lines.push('    alias \'db-url\'')
+  lock-lines.push('  secret optional-metrics-token')
+  lock-lines.push('    need false')
+  lock-lines.push('  environment \'production\'')
+  lock-lines.push('    secret stripe-secret-key')
+
+  write-path(zone-base-path(folder), '{join(base-lines, '\n')}\n')
+  write-path(zone-lock-path(folder), '{join(lock-lines, '\n')}\n')
+
+test 'zone-set-verb previews by default, writes plain config on commit, and rejects secret in argv'
+  firm folder, temp-folder('term-zone-cli-set-')
+  seed-sample-zone(folder)
+
+  # Dry-run by default: does not write api-timeout yet.
+  zone-set-verb('api-timeout', '30', 'production', false, folder, wait true)
+  firm dry-outcome, read-last-zone-result()
+  want, dry-outcome.ok
+  want, is-equal(dry-outcome.code, 'dry-run')
+  want, not(contains(read-whole(zone-base-path(folder)), 'api-timeout'))
+
+  # With --commit: writes plain config to ./base/zone/base.term.
+  zone-set-verb('api-timeout', '30', 'production', true, folder, wait true)
+  firm save-outcome, read-last-zone-result()
+  want, save-outcome.ok
+  want, is-equal(save-outcome.code, 'saved-plain')
+  want, contains(read-whole(zone-base-path(folder)), 'set api-timeout, \'30\'')
+
+  # Passing a declared secret value in argv is ALWAYS rejected.
+  zone-set-verb('stripe-secret-key', 'sk-live-never-allow', 'production', true, folder, wait true)
+  firm secret-reject, read-last-zone-result()
+  want, not(secret-reject.ok)
+  want, is-equal(secret-reject.code, 'rejected-secret-in-argv')
+  want, not(contains(read-whole(zone-base-path(folder)), 'sk-live-never-allow'))
+
+  # Passing a secret alias value in argv is also rejected.
+  zone-set-verb('db-url', 'postgres://never-allow', 'production', true, folder, wait true)
+  firm alias-reject, read-last-zone-result()
+  want, not(alias-reject.ok)
+  want, is-equal(alias-reject.code, 'rejected-secret-in-argv')
+  want, not(contains(read-whole(zone-base-path(folder)), 'postgres://never-allow'))
+
+  # Omitting value for a secret returns prompt-required.
+  zone-set-verb('stripe-secret-key', '', 'production', false, folder, wait true)
+  firm prompt-outcome, read-last-zone-result()
+  want, prompt-outcome.ok
+  want, is-equal(prompt-outcome.code, 'prompt-required')
+
+test 'zone-get-verb returns plain values and refuses stdout for secrets'
+  firm folder, temp-folder('term-zone-cli-get-')
+  seed-sample-zone(folder)
+
+  # Plain root setting
+  zone-get-verb('api-origin', 'root', folder, wait true)
+  firm root-plain, read-last-zone-result()
+  want, root-plain.ok
+  want, is-equal(root-plain.code, 'plain-value')
+  want, is-equal(root-plain.message, 'https://api.clue.surf')
+
+  # Plain environment override
+  zone-get-verb('log-level', 'production', folder, wait true)
+  firm prod-plain, read-last-zone-result()
+  want, prod-plain.ok
+  want, is-equal(prod-plain.code, 'plain-value')
+  want, is-equal(prod-plain.message, 'warn')
+
+  # Declared secret refuses stdout
+  zone-get-verb('database-url', 'production', folder, wait true)
+  firm secret-refuse, read-last-zone-result()
+  want, not(secret-refuse.ok)
+  want, is-equal(secret-refuse.code, 'secret-clipboard-required')
+  want, contains(secret-refuse.message, 'term zone copy database-url')
+
+  # Secret alias also refuses stdout
+  zone-get-verb('db-url', 'production', folder, wait true)
+  firm alias-refuse, read-last-zone-result()
+  want, not(alias-refuse.ok)
+  want, is-equal(alias-refuse.code, 'secret-clipboard-required')
+
+  # Unknown key returns not-found
+  zone-get-verb('does-not-exist', 'production', folder, wait true)
+  firm missing-key, read-last-zone-result()
+  want, not(missing-key.ok)
+  want, is-equal(missing-key.code, 'not-found')
+
+test 'zone-lint-verb passes clean manifests, catches collisions, and rejects legacy zone.tree'
+  firm clean-folder, temp-folder('term-zone-cli-lint-clean-')
+  seed-sample-zone(clean-folder)
+
+  zone-lint-verb(clean-folder, wait true)
+  firm clean-outcome, read-last-zone-result()
+  want, clean-outcome.ok
+  want, is-equal(clean-outcome.code, 'lint-clean')
+
+  # Legacy zone.tree alone must NOT be treated as a valid manifest.
+  firm legacy-folder, temp-folder('term-zone-cli-lint-legacy-')
+  flex legacy-lines, like list, like text
+    make list
+  legacy-lines.push('zone legacy')
+  legacy-lines.push('  bind foo, <bar>')
+  write-path(path-join(legacy-folder, 'zone.tree'), '{join(legacy-lines, '\n')}\n')
+
+  zone-lint-verb(legacy-folder, wait true)
+  firm legacy-outcome, read-last-zone-result()
+  want, not(legacy-outcome.ok)
+  want, is-equal(legacy-outcome.code, 'lint-issues')
+  want, contains(join(legacy-outcome.output-lines, '\n'), 'missing-manifest')
+
+  # Broken manifest with plain-secret collision and duplicate secret.
+  firm broken-folder, temp-folder('term-zone-cli-lint-broken-')
+  firm broken-zone-dir, path-join(path-join(broken-folder, 'base'), 'zone')
+  make-directory(broken-zone-dir)
+  flex broken-base-lines, like list, like text
+    make list
+  broken-base-lines.push('zone project, \'\'')
+  broken-base-lines.push('  set database-url, \'plain\'')
+  flex broken-lock-lines, like list, like text
+    make list
+  broken-lock-lines.push('lock project, \'\'')
+  broken-lock-lines.push('  secret database-url')
+  broken-lock-lines.push('  secret database-url')
+  write-path(zone-base-path(broken-folder), '{join(broken-base-lines, '\n')}\n')
+  write-path(zone-lock-path(broken-folder), '{join(broken-lock-lines, '\n')}\n')
+
+  zone-lint-verb(broken-folder, wait true)
+  firm broken-outcome, read-last-zone-result()
+  firm broken-text, join(broken-outcome.output-lines, '\n')
+  want, not(broken-outcome.ok)
+  want, contains(broken-text, 'missing-project')
+  want, contains(broken-text, 'missing-provider')
+  want, contains(broken-text, 'plain-secret-collision')
+  want, contains(broken-text, 'duplicate-secret')
+
+test 'zone-inspect-verb and zone-list-verb emit metadata and names without values'
+  firm folder, temp-folder('term-zone-cli-inspect-list-')
+  seed-sample-zone(folder)
+
+  zone-inspect-verb('production', folder, wait true)
+  firm inspect-outcome, read-last-zone-result()
+  firm inspect-text, join(inspect-outcome.output-lines, '\n')
+  want, inspect-outcome.ok
+  want, is-equal(inspect-outcome.code, 'inspected')
+  want, contains(inspect-text, 'project: atlas-api')
+  want, contains(inspect-text, 'provider: bitwarden')
+  want, contains(inspect-text, 'organization: cluesurf')
+  want, contains(inspect-text, 'lock.code.term')
+  want, not(contains(inspect-text, 'https://api.clue.surf'))
+
+  # List without aliases
+  zone-list-verb('production', false, folder, wait true)
+  firm list-plain, read-last-zone-result()
+  firm list-plain-text, join(list-plain.output-lines, ',')
+  want, list-plain.ok
+  want, is-equal(list-plain.code, 'listed')
+  want, contains(list-plain-text, 'api-origin')
+  want, contains(list-plain-text, 'log-level')
+  want, contains(list-plain-text, 'database-url')
+  want, contains(list-plain-text, 'stripe-secret-key')
+  want, not(contains(list-plain-text, 'db-url'))
+  want, not(contains(list-plain-text, 'https://api.clue.surf'))
+
+  # List with --alias
+  zone-list-verb('production', true, folder, wait true)
+  firm list-alias, read-last-zone-result()
+  want, list-alias.ok
+  want, contains(join(list-alias.output-lines, ','), 'db-url')
+
+test 'zone-load-verb fails closed on missing required secrets and passes when sealed cache satisfies them'
+  firm folder, temp-folder('term-zone-cli-load-')
+  seed-sample-zone(folder)
+
+  flex empty-args, like list, like text
+    make list
+
+  # Missing sealed cache fails closed without leaking values.
+  zone-load-verb('production', 'node', empty-args, folder, wait true)
+  firm missing-outcome, read-last-zone-result()
+  want, not(missing-outcome.ok)
+  want, is-equal(missing-outcome.code, 'missing-required-secrets')
+  want, contains(missing-outcome.message, 'database-url')
+  want, contains(missing-outcome.message, 'stripe-secret-key')
+
+  # Populate sealed cache at ./.base/@tree/code/lock.code.term.
+  firm cache-dir, path-join(path-join(path-join(folder, '.base'), '@tree'), 'code')
+  make-directory(cache-dir)
+  flex cache-lines, like list, like text
+    make list
+  cache-lines.push('cache')
+  cache-lines.push('  entry \'database-url\'')
+  cache-lines.push('  entry \'stripe-secret-key\'')
+  write-path(zone-cache-path(folder), '{join(cache-lines, '\n')}\n')
+
+  zone-load-verb('production', 'node', empty-args, folder, wait true)
+  firm ready-outcome, read-last-zone-result()
+  want, ready-outcome.ok
+  want, is-equal(ready-outcome.code, 'load-ready')
+
+test 'base.term wires hook zone and top-level set, get, pull, push, load shortcuts'
+  flex line-path, 'deck/command/code/line/base.term'
+
+  fork test, not(path-exists(line-path))
+    hold
+      save line-path, 'code/line/base.term'
+
+  firm line-source, read-whole(line-path)
+
+  want, contains(line-source, 'hook zone')
+  want, contains(line-source, 'task zone-set-verb')
+  want, contains(line-source, 'task zone-get-verb')
+  want, contains(line-source, 'task zone-pull-verb')
+  want, contains(line-source, 'task zone-push-verb')
+  want, contains(line-source, 'task zone-load-verb')
+  want, contains(line-source, 'task zone-lint-verb')
+  want, contains(line-source, 'task zone-inspect-verb')
+  want, contains(line-source, 'task zone-list-verb')
+  want, contains(line-source, 'task zone-diagnose-verb')
