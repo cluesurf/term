@@ -114,6 +114,9 @@ load ../../compile/node
 load ../../compile/type-text
   find show-type
 
+load ../../compile/surface
+  find is-presence-builtin
+
 load ../../compile/text-methods
   find is-string-method
   find host-method
@@ -1286,7 +1289,10 @@ task arrange-arguments
         flex named
           or
             or(or(st.functions.has(label.name), st.overload-groups.has(label.name)), or(st.method-names.has(label.name), st.records.has(label.name)))
-            or(st.variant-enum.has(label.name), is-foldable(label.name))
+            or
+              st.variant-enum.has(label.name)
+              is-foldable(label.name)
+              is-presence-builtin(label.name)
         fork test, and(not(contains(signature-names, label.written)), named)
           hold
             push(chosen, label.at)
@@ -6590,6 +6596,18 @@ task check-while
       enter-loop(st, label-of(loop-label), loop-span)
       flex checked, check-body-at(st, loop-body, env, result, false)
       save node.body, checked
+
+      fork test, is-above(loop-must.length, 0)
+        hold
+          flex checked-invariants, make list
+
+          walk loop-must
+            take invariant
+            firm inferred-invariant, infer-expression(st, invariant, env)
+            checked-invariants.push(inferred-invariant.node)
+
+          save node.must, checked-invariants
+
       leave-loop(st)
       back node
     miss back node
@@ -13216,6 +13234,349 @@ task deferred-argument-ready
           back false
         miss back true
 
+# whether a top-level function or native binding declared in `symbol-module`
+# is actually visible under `written-name` inside the current file (so a
+# transitive stdlib helper such as `native/*/shape`'s `is-present` does not
+# silently hijack the universal built-in predicate in files that did not import it)
+task is-presence-symbol-visible
+  take state, like infer-state
+  take symbol-module, like text
+  take written-name, like text
+  like boolean
+  mark private
+
+  fork test
+    or
+      is-equal(symbol-module, state.current-file)
+      is-equal(symbol-module, '')
+      is-equal(state.scopes.length, 0)
+    hold back true
+
+  sift scope-of(state.scopes, state.current-file)
+    case some
+      link own
+      flex reach, new-file-set()
+
+      fork test, own.has-plain
+        hold
+          sift targets-of(own.plain, written-name)
+            case some
+              link targets
+
+              walk targets
+                take target
+                gather-exported(state.scopes, target, reach)
+
+            case none
+              flex ignored-plain, 0
+        miss
+          sift targets-of(own.finds, written-name)
+            case some
+              link targets
+
+              walk targets
+                take target
+                gather-exported(state.scopes, target, reach)
+
+            case none
+              flex ignored-find, 0
+
+      sift targets-of(own.aliases, written-name)
+        case some
+          link targets
+
+          walk targets
+            take target
+            gather-exported(state.scopes, target, reach)
+
+        case none
+          flex ignored-alias, 0
+
+      back holds-file(reach, symbol-module)
+
+    case none
+      back false
+
+# whether an explicit local, parameter, mask method, overload, top-level task,
+# native binding, or imported task shadows the universal `is-absent` /
+# `is-present` predicate in the current scope
+task is-presence-shadowed
+  take state, like infer-state
+  take environment
+    like hash
+      like text
+      like scheme
+  take name, like text
+  like boolean
+  mark private
+
+  fork test
+    or
+      environment.has(name)
+      state.mask-methods.has(name)
+    hold back true
+
+  fork test, state.overload-groups.has(name)
+    hold
+      walk state.overload-groups.get(name)
+        take candidate
+
+        fork test, not(state.symbol-ids.has(candidate))
+          hold back true
+
+        firm identity, state.symbol-ids.get(candidate)
+
+        fork test, is-presence-symbol-visible(state, identity.module, name)
+          hold back true
+
+  fork test, state.functions.has(name)
+    hold
+      fork test, not(state.symbol-ids.has(name))
+        hold back true
+
+      firm identity, state.symbol-ids.get(name)
+      back is-presence-symbol-visible(state, identity.module, name)
+
+  back false
+
+# whether `form-name` is a 2-variant union form whose cases are `none` and `some`
+# (covering `@term/base/maybe` as well as any custom `maybe`-shaped union form)
+task is-maybe-union-form
+  take state, like infer-state
+  take form-name, like text
+  like boolean
+  mark private
+
+  fork test
+    and
+      state.union-tags.has(form-name)
+      state.enums.has(form-name)
+      enum-holds(state, form-name, 'none')
+      enum-holds(state, form-name, 'some')
+    hold
+      back is-equal(state.enums.get(form-name).length, 2)
+
+  back false
+
+# lower universal built-in `is-absent(value)` / `is-present(value)` into standard
+# typed AST nodes so every backend and every prover handles it automatically
+task lower-presence-call
+  take state, like infer-state
+  take current, like expression
+  take name, like text
+  take call-span, like span
+  take environment
+    like hash
+      like text
+      like scheme
+  like inferred
+  mark private
+
+  firm absent, is-equal(name, 'is-absent')
+  flex compare-operator, make binary-op.unequal
+
+  fork test, absent
+    hold
+      save compare-operator, make binary-op.equal
+
+  firm call-arguments, arguments-of(current)
+
+  fork test, is-unequal(call-arguments.length, 1)
+    hold
+      say state
+        make type-mismatch
+        call-span
+        '"{name}" takes one value'
+
+      firm poisoned-arity, error-type()
+      back inferred-of(poisoned-arity, with-type(current, poisoned-arity))
+
+  firm argument-inferred, infer-expression(state, call-arguments.get(0), environment)
+  firm resolved-type, unfold-held(state, resolve-held(state, argument-inferred.type))
+
+  fork test, is-error-type(resolved-type)
+    hold
+      firm poisoned-argument, error-type()
+      back inferred-of(poisoned-argument, with-type(current, poisoned-argument))
+
+  firm typed-argument, with-type(argument-inferred.node, resolved-type)
+  firm result-type, boolean-type()
+
+  sift resolved-type
+    case string
+      firm empty-text
+        make expression.string
+          bind value, ''
+          bind span, call-span
+          bind type, make some, string-type()
+      firm lowered-text
+        make expression.binary
+          bind op, compare-operator
+          bind left, typed-argument
+          bind right, empty-text
+          bind span, call-span
+          bind type, make some, result-type
+
+      back inferred-of(result-type, lowered-text)
+
+    case array
+      firm list-length
+        make expression.member
+          bind target, typed-argument
+          bind name, 'length'
+          bind span, call-span
+          bind type, make some, number-type()
+      firm zero-list
+        make expression.integer
+          bind value, 0
+          bind span, call-span
+          bind type, make some, number-type()
+      firm lowered-list
+        make expression.binary
+          bind op, compare-operator
+          bind left, list-length
+          bind right, zero-list
+          bind span, call-span
+          bind type, make some, result-type
+
+      back inferred-of(result-type, lowered-list)
+
+    case bytes
+      firm bytes-length
+        make expression.member
+          bind target, typed-argument
+          bind name, 'length'
+          bind span, call-span
+          bind type, make some, number-type()
+      firm zero-bytes
+        make expression.integer
+          bind value, 0
+          bind span, call-span
+          bind type, make some, number-type()
+      firm lowered-bytes
+        make expression.binary
+          bind op, compare-operator
+          bind left, bytes-length
+          bind right, zero-bytes
+          bind span, call-span
+          bind type, make some, result-type
+
+      back inferred-of(result-type, lowered-bytes)
+
+    case map
+      firm hash-size
+        make expression.member
+          bind target, typed-argument
+          bind name, 'size'
+          bind span, call-span
+          bind type, make some, number-type()
+      firm zero-hash
+        make expression.integer
+          bind value, 0
+          bind span, call-span
+          bind type, make some, number-type()
+      firm lowered-hash
+        make expression.binary
+          bind op, compare-operator
+          bind left, hash-size
+          bind right, zero-hash
+          bind span, call-span
+          bind type, make some, result-type
+
+      back inferred-of(result-type, lowered-hash)
+
+    case named
+      link name, name form-name
+      firm empty-method, method-of(state, form-name, 'is-empty')
+
+      fork test
+        and
+          is-unequal(empty-method, '')
+          state.functions.has(empty-method)
+        hold
+          firm method-signature, state.functions.get(empty-method)
+
+          fork test
+            and
+              is-maximum(method-signature.min-args, 1)
+              is-minimum(method-signature.params.length, 1)
+              is-equal(text-at(method-signature.names, 0), 'self')
+            hold
+              firm empty-callee
+                make expression.variable
+                  bind name, empty-method
+                  bind span, call-span
+              flex empty-arguments, make list
+              empty-arguments.push(typed-argument)
+
+              firm empty-call
+                make expression.call
+                  bind callee, empty-callee
+                  bind args, empty-arguments
+                  bind span, call-span
+              firm empty-inferred
+                infer-call-with(state, empty-call, environment, make some, result-type)
+
+              expect state
+                empty-inferred.type
+                result-type
+                call-span
+                '"{name}" via "{form-name}.is-empty"'
+
+              fork test, absent
+                hold back inferred-of(result-type, with-type(empty-inferred.node, result-type))
+
+              firm negated
+                make expression.unary
+                  bind op, make unary-op.not
+                  bind operand, empty-inferred.node
+                  bind span, call-span
+                  bind type, make some, result-type
+
+              back inferred-of(result-type, negated)
+
+      fork test, is-maybe-union-form(state, form-name)
+        hold
+          firm tag-field, state.union-tags.get(form-name)
+          firm tag-read
+            make expression.member
+              bind target, typed-argument
+              bind name, tag-field
+              bind tag, form-name
+              bind span, call-span
+              bind type, make some, string-type()
+          firm none-text
+            make expression.string
+              bind value, 'none'
+              bind span, call-span
+              bind type, make some, string-type()
+          firm lowered-maybe
+            make expression.binary
+              bind op, compare-operator
+              bind left, tag-read
+              bind right, none-text
+              bind span, call-span
+              bind type, make some, result-type
+
+          back inferred-of(result-type, lowered-maybe)
+
+      say state
+        make type-mismatch
+        call-span
+        '"{name}" expects text, bytes, list, hash, maybe, or a form with "is-empty", got {show-type(resolved-type)}'
+
+      firm poisoned-form, error-type()
+      back inferred-of(poisoned-form, with-type(current, poisoned-form))
+
+    miss
+      say state
+        make type-mismatch
+        call-span
+        '"{name}" expects text, bytes, list, hash, maybe, or a form with "is-empty", got {show-type(resolved-type)}'
+
+      firm poisoned-other, error-type()
+      back inferred-of(poisoned-other, with-type(current, poisoned-other))
+
 # without one, a native collection
 # method's result, a first-class task, a host function or a mask's task
 task infer-call
@@ -13251,6 +13612,15 @@ task infer-call-with
   flex call-span, expression-span(node)
   flex left-out, make list
   flex name, callee-name(current)
+
+  # universal built-in presence predicates (`is-absent` and `is-present`) lowered
+  # into standard typed AST nodes unless shadowed in the current scope
+  fork test
+    and
+      is-presence-builtin(name)
+      not(is-presence-shadowed(st, env, name))
+    hold
+      back lower-presence-call(st, current, name, call-span, env)
 
   # `inspect(value)`: the text of the value as its Term construction, walked by its
   # static type. `print(value)` writes
