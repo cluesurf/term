@@ -19,4 +19,61 @@ object shape {
         else -> "object"
     }
     fun isPresent(value: Any?): Boolean = value != null
+
+    fun <K, V, R> hashLookup(
+        map: Map<K, V>,
+        key: K,
+        onFound: (V) -> R,
+        missing: R,
+    ): R {
+        val value = map[key]
+        if (value != null) {
+            return onFound(value)
+        }
+        if (map.containsKey(key)) {
+            @Suppress("UNCHECKED_CAST")
+            return onFound(value as V)
+        }
+        return missing
+    }
+
+    fun <K, V> hashLookupOr(map: Map<K, V>, key: K, fallback: V): V {
+        val value = map[key]
+        if (value != null) {
+            return value
+        }
+        if (map.containsKey(key)) {
+            @Suppress("UNCHECKED_CAST")
+            return value as V
+        }
+        return fallback
+    }
+
+    fun <K, V> hashClear(map: MutableMap<K, V>): MutableMap<K, V> {
+        map.clear()
+        return map
+    }
+
+    fun <K, V, W> hashMapValues(
+        source: Map<K, V>,
+        target: MutableMap<K, W>,
+        transform: (V) -> W,
+    ): MutableMap<K, W> {
+        for ((entryKey, entryValue) in source.entries) {
+            target[entryKey] = transform(entryValue)
+        }
+        return target
+    }
+
+    fun <K, V, S> hashFoldEntries(
+        map: Map<K, V>,
+        initial: S,
+        combine: (S, K, V) -> S,
+    ): S {
+        var state = initial
+        for ((entryKey, entryValue) in map.entries) {
+            state = combine(state, entryKey, entryValue)
+        }
+        return state
+    }
 }

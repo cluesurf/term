@@ -3,6 +3,7 @@
 // compatible. Standard RFC 4648 padded base64 and strict ASCII hex codecs with lookup tables,
 // lossy U+FFFD UTF-8 decoding, clamped slicing, single-allocation join, and SeedByteBuilder.
 mod octets {
+    use std::any::Any;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -312,5 +313,73 @@ mod octets {
             Ok(cell) => cell.into_inner(),
             Err(shared) => shared.borrow().clone(),
         }
+    }
+
+    pub fn try_decode_text_box(value: impl AsRef<[u8]>) -> Rc<dyn Any> {
+        match try_decode_utf8(value) {
+            Some(decoded) => Rc::new(decoded),
+            None => Rc::new(()),
+        }
+    }
+
+    pub fn try_from_hex_box(text: impl AsRef<str>) -> Rc<dyn Any> {
+        match try_from_hex(text) {
+            Some(decoded) => Rc::new(decoded),
+            None => Rc::new(()),
+        }
+    }
+
+    pub fn try_from_base64_box(text: impl AsRef<str>) -> Rc<dyn Any> {
+        match try_from_base64(text) {
+            Some(decoded) => Rc::new(decoded),
+            None => Rc::new(()),
+        }
+    }
+
+    pub fn try_is_present(value: Rc<dyn Any>) -> bool {
+        value.downcast_ref::<()>().is_none()
+    }
+
+    pub fn try_as_text(value: Rc<dyn Any>) -> String {
+        match value.downcast_ref::<String>() {
+            Some(text) => text.clone(),
+            None => String::new(),
+        }
+    }
+
+    pub fn try_as_bytes(value: Rc<dyn Any>) -> Vec<u8> {
+        match value.downcast_ref::<Vec<u8>>() {
+            Some(raw) => raw.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn allocate(count: i64) -> Vec<u8> {
+        vec![0_u8; if count <= 0 { 0 } else { count as usize }]
+    }
+
+    pub fn byte_at(value: impl AsRef<[u8]>, index: i64) -> i64 {
+        let bytes = value.as_ref();
+        if index < 0 || (index as usize) >= bytes.len() {
+            -1
+        } else {
+            bytes[index as usize] as i64
+        }
+    }
+
+    pub fn to_byte_list(value: impl AsRef<[u8]>) -> Vec<i64> {
+        value.as_ref().iter().map(|octet| *octet as i64).collect()
+    }
+
+    pub fn from_byte_list(values: Rc<RefCell<Vec<i64>>>) -> Vec<u8> {
+        values
+            .borrow()
+            .iter()
+            .map(|item| (*item & 255) as u8)
+            .collect()
+    }
+
+    pub fn utf8_byte_length(value: impl AsRef<str>) -> i64 {
+        value.as_ref().len() as i64
     }
 }

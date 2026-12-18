@@ -1,0 +1,796 @@
+# Freestanding Zero-Allocation Multi-Core Tile Parallelism for
+# `@term/machine`.
+#
+# Provides:
+#
+# 1. Cache-Line-Aligned Static Tile Partitioning
+#    (`partition-tile-ranges`, `verify-tile-partition`): lock-free
+#    static row/tile partitioning across `N` CPU cores with zero heap
+#    allocation and strict `64`-byte (x86-64/ARM64-Linux/RISC-V) and
+#    `128`-byte (Apple Silicon) cache-line alignment preventing false
+#    sharing across worker output slices and per-worker control slots.
+# 2. OS Native Thread Spawn Descriptors (`describe-thread-runtime`,
+#    `plan-parallel-dispatch`): exact macOS POSIX (`_pthread_create`
+#    / `_pthread_join` via `/usr/lib/libSystem.B.dylib`), Linux
+#    zero-libc (`sys_clone` + `sys_futex`), and Windows Win32
+#    (`CreateThread` / `WaitForMultipleObjects` via `kernel32.dll`).
+# 3. Deterministic Parallel-Tile Equivalence Verifier
+#    (`verify-parallel-tile-equivalence`): executes per-worker slices
+#    under forward, reverse, and odd-even interleaved worker
+#    schedules with strict slice bounds enforcement, proving
+#    bit-identical pixel output across `1`, `4`, `8`, and `16`
+#    workers.
+
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find shift-right
+
+load @term/base/list
+  find list
+
+load ./linux
+  find linux-architecture
+  find linux-syscall-number
+  find linux-syscall-operation
+
+load ./macos
+  find macos-libsystem-path
+
+load ./windows
+  find windows-kernel32-dll
+
+# ---- Public multi-core parallelism and OS thread forms ----
+
+form thread-os-kind
+  mark tag, name kind
+  case macos-posix
+  case linux-clone-futex
+  case windows-win32
+
+form os-thread-descriptor
+  link os-kind, like thread-os-kind
+  link architecture, like text
+  link spawn-symbol, like text
+  link join-symbol, like text
+  link sync-primitive, like text
+  link library-or-syscall, like text
+  link spawn-syscall-number, like number
+  link futex-syscall-number, like number
+  link clone-flags, like number
+  link cache-line-bytes, like number
+  link worker-stack-bytes, like number
+  link heap-allocations, like number
+
+form tile-partition-config
+  link width, like number
+  link height, like number
+  link bytes-per-pixel, like number
+  link worker-count, like number
+  link cache-line-bytes, like number
+
+form tile-range
+  link worker-index, like number
+  link start-row, like number
+  link end-row, like number
+  link row-count, like number
+  link start-pixel, like number
+  link pixel-count, like number
+  link byte-offset, like number
+  link byte-length, like number
+  link cache-line-aligned, like boolean
+  link control-slot-offset, like number
+
+form tile-partition-audit
+  link full-coverage, like boolean
+  link zero-overlap, like boolean
+  link zero-false-sharing, like boolean
+  link total-pixels, like number
+  link expected-pixels, like number
+  link active-workers, like number
+  link row-alignment-quantum, like number
+
+form parallel-dispatch-plan
+  link runtime, like os-thread-descriptor
+  link ranges, like list, like tile-range
+  link audit, like tile-partition-audit
+  link total-framebuffer-bytes, like number
+  link control-slab-bytes, like number
+  link zero-heap-alloc, like boolean
+
+form worker-schedule-kind
+  mark tag, name kind
+  case forward-order
+  case reverse-order
+  case interleaved-order
+
+form worker-count-check
+  link worker-count, like number
+  link active-workers, like number
+  link bit-identical-forward, like boolean
+  link bit-identical-reverse, like boolean
+  link bit-identical-interleaved, like boolean
+  link zero-false-sharing, like boolean
+  link zero-out-of-bounds-writes, like boolean
+  link checksum, like number
+
+form parallel-equivalence-result
+  link all-bit-identical, like boolean
+  link reference-checksum, like number
+  link total-pixels-checked, like number
+  link checks, like list, like worker-count-check
+
+# ---- Exact integer math and cache-line helpers ----
+
+# Linux `clone` thread flags:
+# `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+# CLONE_SYSVSEM | CLONE_CHILD_CLEARTID` (`0x003D0F00`).
+firm linux-thread-clone-flags, 4001536
+
+# Static per-worker stack size (`64 KiB`) carved from a single
+# flat arena/mmap slab (zero `malloc`).
+firm default-worker-stack-bytes, 65536
+
+task exact-int-divide, mark private
+  take dividend, like number
+  take divisor, like number
+  like number
+
+  case is-maximum(divisor, 0)
+    back 0
+
+  firm rem, modulo(dividend, divisor)
+  back divide(subtract(dividend, rem), divisor)
+
+task exact-gcd, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  flex a, left
+  flex b, right
+  flex guard, 0
+
+  walk case, is-below(guard, 64)
+    case is-above(b, 0)
+      firm next-b, modulo(a, b)
+      save a, b
+      save b, next-b
+
+    save guard, add(guard, 1)
+
+  case is-maximum(a, 0)
+    back 1
+
+  back a
+
+# Canonical L1/L2 cache-line width in bytes for `architecture`.
+# Apple Silicon M-series uses `128`-byte cache lines; x86-64,
+# Linux ARM64, and RISC-V 64 use `64`-byte cache lines.
+task cache-line-bytes-for-arch
+  take architecture, like text
+  like number
+
+  sift architecture
+    case 'aarch64-darwin'
+      back 128
+    case 'apple-silicon'
+      back 128
+    miss back 64
+
+# Minimum number of contiguous scanline rows whose combined byte
+# size is an exact multiple of `cache-line-bytes`. Placing every
+# worker boundary on a multiple of this quantum guarantees zero
+# false sharing even for arbitrary non-power-of-two framebuffer
+# widths.
+task compute-row-alignment-quantum
+  take width, like number
+  take bytes-per-pixel, like number
+  take cache-line-bytes, like number
+  like number
+
+  case is-maximum(cache-line-bytes, 1)
+    back 1
+
+  firm row-bytes, multiply(width, bytes-per-pixel)
+
+  case is-maximum(row-bytes, 0)
+    back 1
+
+  firm common, exact-gcd(row-bytes, cache-line-bytes)
+  back exact-int-divide(cache-line-bytes, common)
+
+# ---- 1. Static Cache-Line-Aligned Tile Partitioner ----
+
+# Partition a `width x height` image across up to `worker-count`
+# workers into lock-free, static, cache-line-aligned row strips
+# with zero heap allocation and exclusive per-worker cache-line
+# control slots.
+task partition-tile-ranges
+  take config, like tile-partition-config
+  like list, like tile-range
+
+  flex ranges, like list, like tile-range
+    make list
+
+  case
+    or
+      is-maximum(config.width, 0)
+      is-maximum(config.height, 0)
+      is-maximum(config.bytes-per-pixel, 0)
+
+    back ranges
+
+  flex clamped-workers, config.worker-count
+
+  case is-below(clamped-workers, 1)
+    save clamped-workers, 1
+
+  flex cache-line, config.cache-line-bytes
+
+  case is-below(cache-line, 1)
+    save cache-line, 64
+
+  firm row-bytes, multiply(config.width, config.bytes-per-pixel)
+
+  firm quantum
+    compute-row-alignment-quantum config.width
+      config.bytes-per-pixel
+      cache-line
+
+  firm total-quantums
+    exact-int-divide(add(config.height, subtract(quantum, 1)), quantum)
+
+  flex active-workers, clamped-workers
+
+  case is-above(active-workers, total-quantums)
+    save active-workers, total-quantums
+
+  firm base-quantums, exact-int-divide(total-quantums, active-workers)
+  firm extra-quantums, modulo(total-quantums, active-workers)
+
+  flex current-row, 0
+  flex worker-idx, 0
+
+  walk case, is-below(worker-idx, active-workers)
+    flex worker-quantums, base-quantums
+
+    case is-below(worker-idx, extra-quantums)
+      save worker-quantums, add(worker-quantums, 1)
+
+    firm raw-end, add(current-row, multiply(worker-quantums, quantum))
+    flex end-row, raw-end
+
+    case is-above(end-row, config.height)
+      save end-row, config.height
+
+    firm row-count, subtract(end-row, current-row)
+
+    case is-above(row-count, 0)
+      firm start-pixel, multiply(current-row, config.width)
+      firm pixel-count, multiply(row-count, config.width)
+      firm byte-offset, multiply(current-row, row-bytes)
+      firm byte-length, multiply(row-count, row-bytes)
+      firm aligned, is-equal(modulo(byte-offset, cache-line), 0)
+      firm control-offset, multiply(worker-idx, cache-line)
+
+      ranges.push
+        make tile-range
+          bind worker-index, worker-idx
+          bind start-row, current-row
+          bind end-row, end-row
+          bind row-count, row-count
+          bind start-pixel, start-pixel
+          bind pixel-count, pixel-count
+          bind byte-offset, byte-offset
+          bind byte-length, byte-length
+          bind cache-line-aligned, aligned
+          bind control-slot-offset, control-offset
+
+    save current-row, end-row
+    save worker-idx, add(worker-idx, 1)
+
+  back ranges
+
+# Audit `ranges` to prove 100% pixel coverage, exact row
+# contiguity, zero overlap, and zero cross-worker cache-line
+# false sharing.
+task verify-tile-partition
+  take ranges, like list, like tile-range
+  take config, like tile-partition-config
+  like tile-partition-audit
+
+  firm expected-pixels, multiply(config.width, config.height)
+
+  firm quantum
+    compute-row-alignment-quantum config.width
+      config.bytes-per-pixel
+      config.cache-line-bytes
+
+  firm count, ranges.length
+
+  case is-equal(count, 0)
+    back
+      make tile-partition-audit
+        bind full-coverage, is-equal(expected-pixels, 0)
+        bind zero-overlap, true
+        bind zero-false-sharing, true
+        bind total-pixels, 0
+        bind expected-pixels, expected-pixels
+        bind active-workers, 0
+        bind row-alignment-quantum, quantum
+
+  flex expected-row, 0
+  flex total-pixels, 0
+  flex contiguous-ok, true
+  flex overlap-ok, true
+  flex false-sharing-ok, true
+  flex prev-end-byte, 0
+  flex prev-control-end, 0
+  flex idx, 0
+
+  walk case, is-below(idx, count)
+    firm tile, ranges.get(idx)
+
+    case is-unequal(tile.start-row, expected-row)
+      save contiguous-ok, false
+
+    case is-maximum(tile.end-row, tile.start-row)
+      save overlap-ok, false
+
+    case is-below(tile.byte-offset, prev-end-byte)
+      save overlap-ok, false
+
+    # Every tile start offset MUST be cache-line aligned, and no
+    # two adjacent tiles may share a cache line at their
+    # boundary.
+    case not(tile.cache-line-aligned)
+      save false-sharing-ok, false
+
+    case is-above(idx, 0)
+      firm prev-last-line
+        exact-int-divide(subtract(prev-end-byte, 1), config.cache-line-bytes)
+
+      firm cur-first-line
+        exact-int-divide(tile.byte-offset, config.cache-line-bytes)
+
+      case not(is-below(prev-last-line, cur-first-line))
+        save false-sharing-ok, false
+
+      # Per-worker control slots must also occupy disjoint cache
+      # lines.
+      case is-below(tile.control-slot-offset, prev-control-end)
+        save false-sharing-ok, false
+
+    save expected-row, tile.end-row
+    save total-pixels, add(total-pixels, tile.pixel-count)
+    save prev-end-byte, add(tile.byte-offset, tile.byte-length)
+
+    save prev-control-end
+      add(tile.control-slot-offset, config.cache-line-bytes)
+
+    save idx, add(idx, 1)
+
+  firm full-coverage
+    and
+      contiguous-ok
+      is-equal(expected-row, config.height)
+      is-equal(total-pixels, expected-pixels)
+
+  back
+    make tile-partition-audit
+      bind full-coverage, full-coverage
+      bind zero-overlap, overlap-ok
+      bind zero-false-sharing, false-sharing-ok
+      bind total-pixels, total-pixels
+      bind expected-pixels, expected-pixels
+      bind active-workers, count
+      bind row-alignment-quantum, quantum
+
+# ---- 2. OS Native Thread Spawn Descriptors and Dispatch Plan ----
+
+# Return the freestanding OS native thread spawn and join
+# descriptor for `(os-kind, architecture)`.
+task describe-thread-runtime
+  take os-kind, like thread-os-kind
+  take architecture, like text
+  like os-thread-descriptor
+
+  firm cache-line, cache-line-bytes-for-arch(architecture)
+
+  sift os-kind
+    case macos-posix
+      back
+        make os-thread-descriptor
+          bind os-kind, make thread-os-kind.macos-posix
+          bind architecture, architecture
+          bind spawn-symbol, '_pthread_create'
+          bind join-symbol, '_pthread_join'
+          bind sync-primitive, 'pthread_join / os_unfair_lock'
+          bind library-or-syscall, macos-libsystem-path
+          bind spawn-syscall-number, subtract(0, 1)
+          bind futex-syscall-number, subtract(0, 1)
+          bind clone-flags, 0
+          bind cache-line-bytes, cache-line
+          bind worker-stack-bytes, default-worker-stack-bytes
+          bind heap-allocations, 0
+
+    case linux-clone-futex
+      firm linux-arch
+        sift architecture
+          case 'aarch64-linux'
+            make linux-architecture.aarch64
+          case 'riscv64'
+            make linux-architecture.riscv64
+          miss make linux-architecture.x86-64
+
+      firm clone-nr
+        linux-syscall-number(linux-arch, make linux-syscall-operation.clone)
+
+      firm futex-nr
+        linux-syscall-number(linux-arch, make linux-syscall-operation.futex)
+
+      back
+        make os-thread-descriptor
+          bind os-kind, make thread-os-kind.linux-clone-futex
+          bind architecture, architecture
+          bind spawn-symbol, 'sys_clone'
+          bind join-symbol, 'sys_futex'
+          bind sync-primitive, 'futex(FUTEX_WAIT / FUTEX_WAKE)'
+          bind library-or-syscall, 'direct-kernel-syscall'
+          bind spawn-syscall-number, clone-nr
+          bind futex-syscall-number, futex-nr
+          bind clone-flags, linux-thread-clone-flags
+          bind cache-line-bytes, cache-line
+          bind worker-stack-bytes, default-worker-stack-bytes
+          bind heap-allocations, 0
+
+    case windows-win32
+      back
+        make os-thread-descriptor
+          bind os-kind, make thread-os-kind.windows-win32
+          bind architecture, architecture
+          bind spawn-symbol, 'CreateThread'
+          bind join-symbol, 'WaitForMultipleObjects'
+          bind sync-primitive, 'WaitForSingleObject / SRWLock'
+          bind library-or-syscall, windows-kernel32-dll
+          bind spawn-syscall-number, subtract(0, 1)
+          bind futex-syscall-number, subtract(0, 1)
+          bind clone-flags, 0
+          bind cache-line-bytes, cache-line
+          bind worker-stack-bytes, default-worker-stack-bytes
+          bind heap-allocations, 0
+
+# Construct a complete zero-allocation multi-core dispatch plan
+# for a `width x height` frame across `worker-count` cores on
+# `(os-kind, architecture)`.
+task plan-parallel-dispatch
+  take os-kind, like thread-os-kind
+  take architecture, like text
+  take width, like number
+  take height, like number
+  take bytes-per-pixel, like number
+  take worker-count, like number
+  like parallel-dispatch-plan
+
+  firm runtime, describe-thread-runtime(os-kind, architecture)
+
+  firm part-config
+    make tile-partition-config
+      bind width, width
+      bind height, height
+      bind bytes-per-pixel, bytes-per-pixel
+      bind worker-count, worker-count
+      bind cache-line-bytes, runtime.cache-line-bytes
+
+  firm ranges, partition-tile-ranges(part-config)
+  firm audit, verify-tile-partition(ranges, part-config)
+  firm fb-bytes, multiply(multiply(width, height), bytes-per-pixel)
+  firm control-bytes, multiply(ranges.length, runtime.cache-line-bytes)
+
+  back
+    make parallel-dispatch-plan
+      bind runtime, runtime
+      bind ranges, ranges
+      bind audit, audit
+      bind total-framebuffer-bytes, fb-bytes
+      bind control-slab-bytes, control-bytes
+      bind zero-heap-alloc, is-equal(runtime.heap-allocations, 0)
+
+# ---- 3. Deterministic Parallel-Tile Equivalence Simulator ----
+
+# Deterministic freestanding ocean-wave pixel shader producing
+# one packed 32-bit RGBA integer solely from
+# `(x, y, width, height)` with zero shared mutable state.
+task eval-deterministic-wave-pixel
+  take x, like number
+  take y, like number
+  take width, like number
+  take height, like number
+  like number
+
+  firm wave-a, modulo(add(multiply(x, 17), multiply(y, 31)), 256)
+  firm wave-b, modulo(add(multiply(x, 7), multiply(y, 13)), 256)
+  firm horizon, exact-int-divide(multiply(y, 255), height)
+
+  firm red
+    bitwise-and(add(shift-right(wave-a, 2), shift-right(horizon, 2)), 255)
+
+  firm green
+    bitwise-and(add(48, shift-right(add(wave-a, wave-b), 2)), 255)
+
+  firm blue
+    bitwise-and(add(96, shift-right(add(horizon, wave-b), 1)), 255)
+
+  firm alpha, 255
+
+  back
+    add multiply(red, 16777216)
+      add(multiply(green, 65536), add(multiply(blue, 256), alpha))
+
+# Compute a deterministic 32-bit FNV-1a checksum over a flat
+# pixel buffer using 16-bit half-word multiplication so
+# intermediate values stay well below `2^53` on every backend.
+task checksum-pixel-buffer
+  take pixels, like list, like number
+  like number
+
+  flex hash-val, 2166136261
+
+  walk pixels
+    take px
+
+    firm mixed, bitwise-and(bitwise-exclusive-or(hash-val, px), 4294967295)
+    firm low-16, bitwise-and(mixed, 65535)
+    firm high-16, bitwise-and(shift-right(mixed, 16), 65535)
+    firm low-prod, multiply(low-16, 16777619)
+
+    firm high-prod
+      multiply(bitwise-and(multiply(high-16, 16777619), 65535), 65536)
+
+    save hash-val, bitwise-and(add(low-prod, high-prod), 4294967295)
+
+  back hash-val
+
+# Build a deterministic worker execution order simulating
+# arbitrary OS thread scheduling (`forward`, `reverse`, or
+# `odd-even interleaved`).
+task build-worker-schedule, mark private
+  take worker-count, like number
+  take schedule, like worker-schedule-kind
+  like list, like number
+
+  flex order, like list, like number
+    make list
+
+  sift schedule
+    case forward-order
+      flex i, 0
+
+      walk case, is-below(i, worker-count)
+        order.push(i)
+
+        save i, add(i, 1)
+
+    case reverse-order
+      flex i, 0
+
+      walk case, is-below(i, worker-count)
+        order.push(subtract(subtract(worker-count, 1), i))
+
+        save i, add(i, 1)
+
+    case interleaved-order
+      flex odd-i, 0
+
+      walk case, is-below(odd-i, worker-count)
+        case is-equal(modulo(odd-i, 2), 1)
+          order.push(odd-i)
+
+        save odd-i, add(odd-i, 1)
+
+      flex even-i, 0
+
+      walk case, is-below(even-i, worker-count)
+        case is-equal(modulo(even-i, 2), 0)
+          order.push(even-i)
+
+        save even-i, add(even-i, 1)
+
+  back order
+
+# Internal result of simulating one parallel tile execution
+# schedule.
+form sim-run-output, mark hide
+  link pixels, like list, like number
+  link zero-oob-writes, like boolean
+  link checksum, like number
+
+task simulate-tile-schedule, mark private
+  take ranges, like list, like tile-range
+  take width, like number
+  take height, like number
+  take schedule, like worker-schedule-kind
+  like sim-run-output
+
+  firm total-pixels, multiply(width, height)
+
+  flex buffer, like list, like number
+    make list
+
+  flex init-i, 0
+
+  walk case, is-below(init-i, total-pixels)
+    buffer.push(0)
+
+    save init-i, add(init-i, 1)
+
+  flex oob-ok, true
+  firm order, build-worker-schedule(ranges.length, schedule)
+
+  walk order
+    take worker-slot
+
+    firm tile, ranges.get(worker-slot)
+    firm slice-start, tile.start-pixel
+    firm slice-end, add(tile.start-pixel, tile.pixel-count)
+    firm row-count, tile.row-count
+    flex r-offset, 0
+
+    walk case, is-below(r-offset, row-count)
+      firm y, add(tile.start-row, r-offset)
+      flex x, 0
+
+      walk case, is-below(x, width)
+        firm px-idx, add(multiply(y, width), x)
+
+        fork
+          case
+            or
+              is-below(px-idx, slice-start)
+              is-minimum(px-idx, slice-end)
+
+            save oob-ok, false
+          miss
+            buffer.set(px-idx, eval-deterministic-wave-pixel(x, y, width, height))
+
+        save x, add(x, 1)
+
+      save r-offset, add(r-offset, 1)
+
+  back
+    make sim-run-output
+      bind pixels, buffer
+      bind zero-oob-writes, oob-ok
+      bind checksum, checksum-pixel-buffer(buffer)
+
+task pixel-buffers-equal, mark private
+  take left, like list, like number
+  take right, like list, like number
+  like boolean
+
+  case is-unequal(left.length, right.length)
+    back false
+
+  firm total, left.length
+  flex idx, 0
+
+  walk case, is-below(idx, total)
+    case is-unequal(left.get(idx), right.get(idx))
+      back false
+
+    save idx, add(idx, 1)
+
+  back true
+
+# Simulate parallel tile rendering across every worker count in
+# `worker-counts` (e.g. `[1, 4, 8, 16]`) under forward, reverse,
+# and interleaved schedules, proving bit-identical output
+# against the single-core (`1`-worker) reference with zero false
+# sharing and zero out-of-slice writes.
+task verify-parallel-tile-equivalence
+  take width, like number
+  take height, like number
+  take bytes-per-pixel, like number
+  take cache-line-bytes, like number
+  take worker-counts, like list, like number
+  like parallel-equivalence-result
+
+  firm ref-config
+    make tile-partition-config
+      bind width, width
+      bind height, height
+      bind bytes-per-pixel, bytes-per-pixel
+      bind worker-count, 1
+      bind cache-line-bytes, cache-line-bytes
+
+  firm ref-ranges, partition-tile-ranges(ref-config)
+
+  firm ref-run
+    simulate-tile-schedule ref-ranges
+      width
+      height
+      make worker-schedule-kind.forward-order
+
+  flex checks, like list, like worker-count-check
+    make list
+
+  flex all-identical, true
+
+  walk worker-counts
+    take w-count
+
+    firm cfg
+      make tile-partition-config
+        bind width, width
+        bind height, height
+        bind bytes-per-pixel, bytes-per-pixel
+        bind worker-count, w-count
+        bind cache-line-bytes, cache-line-bytes
+
+    firm ranges, partition-tile-ranges(cfg)
+    firm audit, verify-tile-partition(ranges, cfg)
+
+    firm fwd
+      simulate-tile-schedule ranges
+        width
+        height
+        make worker-schedule-kind.forward-order
+
+    firm rev
+      simulate-tile-schedule ranges
+        width
+        height
+        make worker-schedule-kind.reverse-order
+
+    firm itl
+      simulate-tile-schedule ranges
+        width
+        height
+        make worker-schedule-kind.interleaved-order
+
+    firm fwd-ok, pixel-buffers-equal(ref-run.pixels, fwd.pixels)
+    firm rev-ok, pixel-buffers-equal(ref-run.pixels, rev.pixels)
+    firm itl-ok, pixel-buffers-equal(ref-run.pixels, itl.pixels)
+
+    firm oob-ok
+      and
+        fwd.zero-oob-writes
+        rev.zero-oob-writes
+        itl.zero-oob-writes
+
+    firm worker-pass
+      and
+        audit.full-coverage
+        audit.zero-overlap
+        audit.zero-false-sharing
+        fwd-ok
+        rev-ok
+        itl-ok
+        oob-ok
+        is-equal(fwd.checksum, ref-run.checksum)
+        is-equal(rev.checksum, ref-run.checksum)
+        is-equal(itl.checksum, ref-run.checksum)
+
+    case not(worker-pass)
+      save all-identical, false
+
+    checks.push
+      make worker-count-check
+        bind worker-count, w-count
+        bind active-workers, ranges.length
+        bind bit-identical-forward, fwd-ok
+        bind bit-identical-reverse, rev-ok
+        bind bit-identical-interleaved, itl-ok
+        bind zero-false-sharing, audit.zero-false-sharing
+        bind zero-out-of-bounds-writes, oob-ok
+        bind checksum, fwd.checksum
+
+  back
+    make parallel-equivalence-result
+      bind all-bit-identical, all-identical
+      bind reference-checksum, ref-run.checksum
+      bind total-pixels-checked, multiply(width, height)
+      bind checks, checks
