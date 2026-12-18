@@ -55,6 +55,9 @@ load @term/base/boolean
 load @term/base/float
   find to-decimal
 
+load @term/base/math
+  find round-down
+
 load @term/base/path
   find relative-path
 
@@ -214,6 +217,7 @@ load ../language-server
   find analysis-resolver-for-preamble
   find resolver-for-env
   find package-root
+  find package-root-in
   find uri-for
   find no-value
   find is-defined
@@ -646,7 +650,7 @@ task compile-document-for-emit
       save inner, rewritten.text
 
   firm entry, ready-graph(server, doc.file)
-  firm root, package-root(doc.file)
+  firm root, package-root-in(server, doc.file)
   firm asked, resolver-for-env(server, doc, root, target-env)
 
   flex resolve, no-value()
@@ -2427,7 +2431,7 @@ task analyze-now
                 bind map, identity-mapping()
                 bind program, empty-program
                 bind typed, false
-                bind index, build-index(empty-program, doc.text)
+                bind index, build-index(empty-program, doc.text, early-tree)
                 bind summary, empty-summary()
                 bind diagnostics, manifest-diags
                 bind findings, empty-findings
@@ -2650,6 +2654,13 @@ task analyze-now
       is-equal(is-own-reader-role(role), false)
       is-above(own-prog.length, 0)
 
+  flex index-tree, like maybe, like root-node
+    make none
+
+  fork test, map.identity
+    hold
+      save index-tree, early-tree
+
   fork test, reuse-compiled
     hold
       fork test, server.config.lint-enable
@@ -2676,6 +2687,10 @@ task analyze-now
                     fork test, is-truthy(cached-tree)
                       hold
                         save suppress, suppressions(cached-tree)
+
+                        fork test, map.identity
+                          hold
+                            save index-tree, make some, cached-tree
                       miss
                         firm reparsed
                           parse-tolerant
@@ -2683,6 +2698,10 @@ task analyze-now
                               bind file, doc.file
                               bind text, doc.text
                         save suppress, suppressions(reparsed.tree)
+
+                        fork test, map.identity
+                          hold
+                            save index-tree, make some, reparsed.tree
             firm sevs, lint-severities(server.config)
             firm setting
               make lint-setting
@@ -2712,6 +2731,11 @@ task analyze-now
                 role
                 lean
                 no-value()
+
+            fork test, map.identity
+              hold
+                save index-tree, make some, local.tree
+
             sift local.program
               case some
                 link prog
@@ -2778,6 +2802,7 @@ task analyze-now
                 role
                 lean
                 no-value()
+            save index-tree, make some, local-inner.tree
             sift local-inner.program
               case some
                 link prog
@@ -2828,7 +2853,19 @@ task analyze-now
     miss
       save summary, merge-summary(summary, summarize(program))
 
-  flex index, build-index(program, inner)
+  sift index-tree
+    case none
+      fork test, is-truthy(entry)
+        hold
+          firm cached-inner, graph-cached-tree(entry.graph, doc.file, inner)
+
+          fork test, is-truthy(cached-inner)
+            hold
+              save index-tree, make some, cached-inner
+    case some
+      firm skipped, true
+
+  flex index, build-index(program, inner, index-tree)
 
   # whole-closure signatures (span-free), so signature help and
   # argument ranking work for imported tasks
@@ -3016,11 +3053,105 @@ task mill-single-group, mark private
 
   back out
 
+form recovery-budget, mark shared
+  link remaining, like number
+
+# Divide-and-conquer recovery of valid body statements inside a
+# broken `task`: mills whole contiguous slices first and only
+# bisects failing halves, bounded by `budget.remaining` so
+# keystroke latency stays O(K log K) even on huge broken tasks.
+task recover-body-slice, mark private
+  take prefix, like list, like node
+  take candidates, like list, like node
+  take start, like number
+  take end, like number
+  take file, like text
+  take role-maybe, like maybe, like text
+  take lean, like boolean
+  take budget, like recovery-budget
+  like list, like node
+
+  flex recovered, like list, like node
+    make list
+
+  fork test, or(not(is-below(start, end)), is-maximum(budget.remaining, 0))
+    hold back recovered
+
+  save budget.remaining, subtract(budget.remaining, 1)
+
+  flex trial, like list, like node
+    make list
+
+  walk prefix
+    take head-node
+    push(trial, head-node)
+
+  flex at, start
+
+  walk test
+    hook test, is-below(at, end)
+    hook hold
+      push(trial, get(candidates, at))
+      save at, add(at, 1)
+
+  sift
+    mill-single-group
+      make group, bind nodes, trial
+      file
+      role-maybe
+      lean
+    case some
+      flex keep-at, start
+
+      walk test
+        hook test, is-below(keep-at, end)
+        hook hold
+          push(recovered, get(candidates, keep-at))
+          save keep-at, add(keep-at, 1)
+
+      back recovered
+    case none
+      fork test, is-equal(subtract(end, start), 1)
+        hold back recovered
+
+      firm middle, round-down(divide(add(start, end), 2))
+      firm left
+        call recover-body-slice
+          bind prefix, prefix
+          bind candidates, candidates
+          bind start, start
+          bind end, middle
+          bind file, file
+          bind role-maybe, role-maybe
+          bind lean, lean
+          bind budget, budget
+
+      walk left
+        take item
+        push(recovered, item)
+
+      firm right
+        call recover-body-slice
+          bind prefix, prefix
+          bind candidates, candidates
+          bind start, middle
+          bind end, end
+          bind file, file
+          bind role-maybe, role-maybe
+          bind lean, lean
+          bind budget, budget
+
+      walk right
+        take item
+        push(recovered, item)
+
+      back recovered
+
 # Recover valid top-level statements when a syntax or mill error
 # broke one block in the file: every healthy top-level
 # definition is milled independently, and for a broken `task` we
 # also try keeping its signature plus every body child that
-# still mills cleanly.
+# still mills cleanly via bounded binary splitting.
 task recover-milled-program, mark private
   take file, like text
   take text, like text
@@ -3062,11 +3193,11 @@ task recover-milled-program, mark private
                           # build the task signature prefix
                           # (`task <name>` +
                           # `take`/`like`/`mark`/`free`/`seat`)
-                          flex kept, like list, like node
+                          flex prefix, like list, like node
                             make list
 
-                          push(kept, get(nodes, 0))
-                          push(kept, get(nodes, 1))
+                          push(prefix, get(nodes, 0))
+                          push(prefix, get(nodes, 1))
 
                           flex body-candidates, like list, like node
                             make list
@@ -3080,35 +3211,39 @@ task recover-milled-program, mark private
                               fork test
                                 is-task-signature-head(head-word-of-node(child))
                                 hold
-                                  push(kept, child)
+                                  push(prefix, child)
                                 miss
                                   push(body-candidates, child)
 
                               save idx, add(idx, 1)
 
-                          # keep each body statement that does
-                          # not break milling the task
-                          walk body-candidates
-                            take candidate
-                            flex trial, like list, like node
-                              make list
+                          # bisect body statements under a strict
+                          # attempt cap so large broken tasks stay
+                          # O(K log K) per keystroke
+                          firm budget
+                            make recovery-budget
+                              bind remaining, 32
+                          firm valid-body
+                            call recover-body-slice
+                              bind prefix, prefix
+                              bind candidates, body-candidates
+                              bind start, 0
+                              bind end, body-candidates.length
+                              bind file, file
+                              bind role-maybe, role-maybe
+                              bind lean, lean
+                              bind budget, budget
 
-                            walk kept
-                              take prev
-                              push(trial, prev)
+                          flex kept, like list, like node
+                            make list
 
-                            push(trial, candidate)
+                          walk prefix
+                            take head-node
+                            push(kept, head-node)
 
-                            sift
-                              mill-single-group
-                                make group, bind nodes, trial
-                                file
-                                role-maybe
-                                lean
-                              case some
-                                push(kept, candidate)
-                              case none
-                                firm skipped, true
+                          walk valid-body
+                            take body-node
+                            push(kept, body-node)
 
                           sift
                             mill-single-group
@@ -3123,7 +3258,20 @@ task recover-milled-program, mark private
                                 take stmt
                                 push(out, stmt)
                             case none
-                              firm skipped, true
+                              sift
+                                mill-single-group
+                                  make group, bind nodes, prefix
+                                  file
+                                  role-maybe
+                                  lean
+                                case some
+                                  link sig-task
+
+                                  walk sig-task
+                                    take stmt
+                                    push(out, stmt)
+                                case none
+                                  firm skipped, true
 
                     miss firm skipped, true
 

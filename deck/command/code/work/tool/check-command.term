@@ -65,15 +65,26 @@ load @term/base/json
 # build and workers lanes' ports, where make.ts and role-of.ts
 # were docked (term-cli-in-term-0069)
 load @term/command/work/build/role-reading
+  find role-reader
   find make-role-reader
   find role-of
 
 load @term/command/work/build/project/resolving
+  find project-resolver
   find make-project-resolver
 
 load @term/command/work/build/project/compiling
   find compile-in-project
   find project-hands
+  find project-request
+  find memo-hands
+
+load @term/command/work/cache/compile-store
+  find process-cache
+
+load @term/command/work/cache/node-compile-cache
+  find compile-cache-state
+  find compile-cache-clean
 
 load @term/command/work/build/deck-finding
   find deck-finder
@@ -152,6 +163,14 @@ load @term/compiler/parser/token
 
 load @term/compiler/compile/program/entry
   find caller-hands
+  find compile-text
+
+load @term/compiler/compile/loading-parses
+  find parse-memo
+  find fresh-parse-memo
+
+load @term/compiler/compile/cache/store
+  find compile-cache
 
 load @term/compiler/compile/loading
   find source, name module-source
@@ -245,16 +264,104 @@ task exporting, mark private
 
   back exported.get(key)
 
-task scan-once, mark private
+form scan-cache-entry
+  link state, like compile-cache
+  link clean
+    like task
+      take file, like text
+      like boolean
+
+# Shared per-project check session hoisted across every file in
+# `term check` (and across `--fix` rounds) so role readers,
+# deck finders, project resolvers, parse memos, and compile
+# caches are built once per root instead of per file.
+form scan-session, mark shared
+  link root, like text
+  link reader, like role-reader
+  link finder, like deck-finder
+  link install-root, like text
+  link memo, like parse-memo
+  link resolvers
+    like hash
+      like text
+      like project-resolver
+  link caches
+    like hash
+      like text
+      like scan-cache-entry
+
+task make-scan-session, mark private
   take root, like text
+  like scan-session
+
+  back
+    make scan-session
+      bind root, root
+      bind reader, make-role-reader(root)
+      bind finder, make-deck-finder()
+      bind install-root, find-install-root()
+      bind memo, fresh-parse-memo(2048)
+      bind resolvers, make hash
+      bind caches, make hash
+
+task scan-resolver-for, mark private
+  take session, like scan-session
+  take resolver-root, like text
+  like project-resolver
+
+  fork test, session.resolvers.has(resolver-root)
+    hold back session.resolvers.get(resolver-root)
+
+  flex fallback-root, session.install-root
+
+  fork test, is-equal(fallback-root, '')
+    hold
+      save fallback-root, resolver-root
+
+  firm resolver, make-project-resolver(resolver-root, 'node', fallback-root)
+
+  session.resolvers.set(resolver-root, resolver)
+
+  back resolver
+
+task scan-cache-for, mark private
+  take session, like scan-session
+  take resolver-root, like text
+  like scan-cache-entry
+
+  fork test, session.caches.has(resolver-root)
+    hold back session.caches.get(resolver-root)
+
+  firm host-cache, process-cache(resolver-root)
+  firm entry
+    make scan-cache-entry
+      bind state, compile-cache-state(host-cache)
+      bind clean, compile-cache-clean(host-cache)
+
+  session.caches.set(resolver-root, entry)
+
+  back entry
+
+# After `--fix` writes a file to disk, drop cached file reads on
+# any held project resolvers so subsequent scans observe the
+# updated text (the parse memo and compile cache re-key by text).
+task invalidate-scan-session, mark private
+  take session, like scan-session
+  like void
+
+  walk session.resolvers.values()
+    take resolver
+    resolver.reads.clear()
+
+task scan-once-in, mark private
+  take session, like scan-session
   take file, like text
   like scanned
 
   firm source, read-whole(file)
-  firm reader, make-role-reader(root)
   flex role, ''
 
-  sift role-of(reader, file)
+  sift role-of(session.reader, file)
     case some
       link value
       save role, value
@@ -273,19 +380,17 @@ task scan-once, mark private
       link text, name unit-text
       save text, unit-text
 
-  firm finder, make-deck-finder()
-  firm resolver-root, standalone-root-for(finder, root, file)
-  flex fallback-root, find-install-root()
+  firm resolver-root, standalone-root-for(session.finder, session.root, file)
+  firm resolver, scan-resolver-for(session, resolver-root)
+  firm cache-entry, scan-cache-for(session, resolver-root)
+  firm request, project-request(file, text, resolver, session.reader)
+  firm hands, memo-hands(resolver, session.memo)
 
-  fork test, is-equal(fallback-root, '')
-    hold
-      save fallback-root, resolver-root
+  save hands.clean, cache-entry.clean
+  save request.hands, make some, hands
+  save request.cache, make some, cache-entry.state
 
-  firm result
-    compile-in-project file
-      text
-      make-project-resolver(resolver-root, 'node', fallback-root)
-      reader
+  firm result, compile-text(request)
 
   # its errors when it failed, its warnings (unused,
   # termination, unchecked holds) when it compiled
@@ -306,9 +411,9 @@ task scan-once, mark private
         is-equal(item.file, '')
       hold
         firm placed, place-problem(built, item).diagnostic
-        diagnostics.push(enrich-standalone-diagnostic(placed, finder))
+        diagnostics.push(enrich-standalone-diagnostic(placed, session.finder))
       miss
-        diagnostics.push(enrich-standalone-diagnostic(item, finder))
+        diagnostics.push(enrich-standalone-diagnostic(item, session.finder))
 
   back
     make scanned
@@ -316,6 +421,13 @@ task scan-once, mark private
       bind diagnostics, diagnostics
       bind source, source
       bind text, text
+
+task scan-once, mark private
+  take root, like text
+  take file, like text
+  like scanned
+
+  back scan-once-in(make-scan-session(root), file)
 
 # the fixes of a diagnostic in the scanned file. `place-problem`
 # already maps preprocessed test spans back to `one.source`, and
@@ -974,9 +1086,11 @@ task call-scan-project, mark private
       like text
     make hash
 
+  firm session, make-scan-session(root)
+
   walk files
     take file
-    flex one, scan-once(root, file)
+    flex one, scan-once-in(session, file)
     flex diagnostics
       filter-scan-diagnostics(root, file, one.diagnostics, include-all-warnings)
     flex round, 0
@@ -1006,8 +1120,9 @@ task call-scan-project, mark private
           all-applied.push(each)
 
         scan-write(file, done.text)
+        invalidate-scan-session(session)
 
-        save one, scan-once(root, file)
+        save one, scan-once-in(session, file)
         save diagnostics
           filter-scan-diagnostics(root, file, one.diagnostics, include-all-warnings)
 
@@ -1294,9 +1409,11 @@ task call-scan-single
         case none
           save used-daemon, false
 
+  firm session, make-scan-session(root)
+
   fork test, not(used-daemon)
     hold
-      save one, scan-once(root, file)
+      save one, scan-once-in(session, file)
 
   flex diagnostics
     filter-scan-diagnostics(root, file, one.diagnostics, include-all-warnings)
@@ -1332,8 +1449,9 @@ task call-scan-single
         applied.push(each)
 
       scan-write(file, done.text)
+      invalidate-scan-session(session)
 
-      save one, scan-once(root, file)
+      save one, scan-once-in(session, file)
       save diagnostics
         filter-scan-diagnostics(root, file, one.diagnostics, include-all-warnings)
 
