@@ -232,5 +232,37 @@ const octets = (() => {
 
     builderFinish: (handle: SeedByteBuilder): Uint8Array =>
       handle.buffer.slice(0, handle.length),
+
+    tryDecodeTextBox: (value: Uint8Array): string | null =>
+      tryDecodeUtf8(value),
+
+    tryFromHexBox: (text: string): Uint8Array | null => tryFromHex(text),
+
+    tryFromBase64Box: (text: string): Uint8Array | null =>
+      tryFromBase64(text),
+
+    tryIsPresent: (value: unknown): boolean =>
+      value !== null && value !== undefined,
+
+    tryAsText: (value: unknown): string => String(value),
+
+    tryAsBytes: (value: unknown): Uint8Array =>
+      value instanceof Uint8Array ? value : new Uint8Array(0),
+
+    allocate: (count: number): Uint8Array =>
+      new Uint8Array(Math.max(0, Math.trunc(count))),
+
+    byteAt: (value: Uint8Array, index: number): number => {
+      const at = Math.trunc(index)
+      return at >= 0 && at < value.length ? value[at]! : -1
+    },
+
+    toByteList: (value: Uint8Array): number[] => Array.from(value),
+
+    fromByteList: (values: number[]): Uint8Array =>
+      Uint8Array.from(values, (item) => item & 255),
+
+    utf8ByteLength: (value: string): number =>
+      Buffer.byteLength(value, 'utf8'),
   }
 })()
