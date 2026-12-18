@@ -47,6 +47,7 @@
 load @term/base/list
   find list
   find get
+  find join
 
 load @term/base/hash
   find hash
@@ -111,6 +112,7 @@ load @term/compiler/package/paths
 
 load @term/compiler/package/paths-disk
   find path-exists
+  find code-roots
   find make-code-roots
   find code-root-on-disk
   find package-resolver
@@ -141,6 +143,15 @@ load ./stdlib-finding
   find resolve-stdlib-dir-for, name find-stdlib-dir-for
   find resolve-stdlib-dir, name find-stdlib-dir
   find user-home-folder, name user-home-dir
+
+load ./path-cache
+  find path-cache
+  find make-path-cache
+  find clear-path-cache
+  find cached-package-root
+  find cached-graph-root
+  find cached-stdlib-dir
+  find is-preamble-affected
 
 dock load
   # THE BUILD'S OWN ENGINE (decision 098): one build graph per
@@ -374,6 +385,9 @@ form language-server, mark shared
   link token-counter, like number
   link config, like server-config
   link workspace-folders, like list, like text
+  # memoized path/root lookups cleared when manifests or role
+  # files change on disk
+  link path-cache, like path-cache
 
 # the role and lean readers for a file, and its package root
 # (the empty text for none)
@@ -750,6 +764,7 @@ task make-language-server
       bind token-counter, 0
       bind config, default-server-config()
       bind workspace-folders, make list
+      bind path-cache, make-path-cache()
   save server.workspace
     make-workspace
       workspace-host
@@ -869,6 +884,23 @@ task package-root
     case none
       back ''
 
+# drop memoized package-root, stdlib-dir, and code-root lookups
+# whenever manifests or role files change on disk
+task clear-path-caches
+  take server, like language-server
+  like void
+
+  clear-path-cache(server.path-cache)
+
+# the package root of a file, memoized on the server by file and
+# parent folder so sibling files share one upward disk walk
+task package-root-in
+  take server, like language-server
+  take file, like text
+  like text
+
+  back cached-package-root(server.path-cache, file)
+
 # The role, lean and deck readers for a file: its package's
 # build graph's own (decision 098 rule 5), so a file is read as
 # `term make` reads it. A file outside every package has none
@@ -877,7 +909,7 @@ task readers-for
   take file, like text
   like file-readers
 
-  flex root, package-root(file)
+  flex root, package-root-in(server, file)
 
   fork test, is-equal(root, '')
     hold
@@ -925,6 +957,13 @@ task graph-root
 
   back file
 
+task graph-root-in, mark private
+  take server, like language-server
+  take file, like text
+  like text
+
+  back cached-graph-root(server.path-cache, file)
+
 # A file's build graph, made when none holds its root, and
 # marked asked. A new graph is seeded with every unsaved text,
 # and neither walks nor turns on its first request: it has read
@@ -936,7 +975,7 @@ task graph-for
   take file, like text
   like graph-entry
 
-  flex root, graph-root(file)
+  flex root, graph-root-in(server, file)
   save server.asks, add(server.asks, 1)
 
   fork test, server.graphs.has(root)
@@ -946,7 +985,7 @@ task graph-for
 
       back kept
 
-  firm package, is-unequal(package-root(file), '')
+  firm package, is-unequal(package-root-in(server, file), '')
   flex made, make-graph-entry(server, root, package)
 
   server.graphs.set(root, made)
@@ -1059,12 +1098,44 @@ task clear-preamble-caches
 
     open.cached-imports.clear()
 
+# drop cached preamble import entries ONLY for open documents
+# whose root or closure is affected by `files` / `config-roots`
+task clear-preamble-caches-for, mark private
+  take server, like language-server
+  take files, like list, like text
+  take config-roots, like list, like text
+  take affected-roots
+    like hash
+      like text
+      like boolean
+  like void
+
+  walk server.documents.values()
+    take open
+    firm open-root, graph-root-in(server, open.file)
+    firm affected
+      call is-preamble-affected
+        bind open-path, open.path
+        bind open-file, open.file
+        bind open-root, open-root
+        bind open-closure, open.closure
+        bind files, files
+        bind config-roots, config-roots
+        bind affected-roots, affected-roots
+        bind canonical-of, canonical
+
+    fork test, affected
+      hold
+        save open.last-preamble-hash, ''
+        open.cached-imports.clear()
+
 # every graph made to turn (a file event reached the server,
 # decision 098 rule 1)
 task turn-graphs
   take server, like language-server
   like void
 
+  clear-path-caches(server)
   clear-preamble-caches(server)
 
   flex entries, make list
@@ -1084,9 +1155,16 @@ task turn-graphs-for
   take config-roots, like list, like text
   like void
 
-  clear-preamble-caches(server)
+  fork test, is-above(config-roots.length, 0)
+    hold
+      clear-path-caches(server)
 
   flex entries, make list
+  flex affected-roots
+    like hash
+      like text
+      like boolean
+    make hash
 
   walk server.graphs.values()
     take one
@@ -1121,6 +1199,9 @@ task turn-graphs-for
     fork test, hit
       hold
         push(entries, one)
+        affected-roots.set(one.root, true)
+
+  clear-preamble-caches-for(server, files, config-roots, affected-roots)
 
   walk entries
     take one
@@ -1132,6 +1213,7 @@ task renew-graph-readers
   take server, like language-server
   like void
 
+  clear-path-caches(server)
   clear-preamble-caches(server)
 
   walk server.graphs.values()
@@ -1217,6 +1299,13 @@ task resolve-stdlib-dir-for
   like maybe, like text
 
   back find-stdlib-dir-for(roots)
+
+task resolve-stdlib-dir-in, mark private
+  take server, like language-server
+  take roots, like list, like text
+  like maybe, like text
+
+  back cached-stdlib-dir(server.path-cache, roots)
 
 # canonical stdlib directory lookup shared by language-server,
 # navigation, completion, and code-actions
@@ -1334,6 +1423,7 @@ task resolve-in-packages-dir, mark private
 # - globally installed `~/.base/@scope/pkg` (when holding a manifest)
 # - relative `./` and `../` imports when `allow-relative` is true (outside any package)
 task resolve-package-fallback, mark private
+  take server, like language-server
   take at, like text
   take import-path, like text
   take origin, like text
@@ -1344,13 +1434,12 @@ task resolve-package-fallback, mark private
     fall make list
   like dynamic
 
-  firm roots, make-code-roots()
   firm code-root-of
     task
       take dir, like text
       like text
 
-      back code-root-on-disk(roots, dir)
+      back code-root-on-disk(server.path-cache.code-roots, dir)
   firm env, native-env-of(target-env)
   flex candidates, make list
 
@@ -1366,11 +1455,11 @@ task resolve-package-fallback, mark private
 
   fork test, is-file-path(origin)
     hold
-      save root, package-root(origin)
+      save root, package-root-in(server, origin)
 
   fork test, and(is-equal(root, ''), is-file-path(at))
     hold
-      save root, package-root(at)
+      save root, package-root-in(server, at)
 
   flex search-roots, make list
 
@@ -1389,7 +1478,7 @@ task resolve-package-fallback, mark private
       hold
         search-roots.push(folder)
 
-  firm stdlib-maybe, resolve-stdlib-dir-for(search-roots)
+  firm stdlib-maybe, resolve-stdlib-dir-in(server, search-roots)
   flex home-base, ''
   firm home, user-home-dir()
 
@@ -1485,6 +1574,7 @@ task resolve-package-fallback, mark private
   back no-value()
 
 task editor-env-resolver, mark private
+  take server, like language-server
   take at, like text
   take target-env, like text
   take workspace-folders, like list, like text
@@ -1499,13 +1589,14 @@ task editor-env-resolver, mark private
       like dynamic
 
       flex base, how-base-maybe(how)
-      back resolve-package-fallback(at, import-path, origin, base, target-env, true, workspace-folders)
+      back resolve-package-fallback(server, at, import-path, origin, base, target-env, true, workspace-folders)
 
 task editor-node-resolver, mark private
+  take server, like language-server
   take at, like text
   like dynamic
 
-  back editor-env-resolver(at, 'node', make list)
+  back editor-env-resolver(server, at, 'node', make list)
 
 # the build resolver a document's package gives for a chosen
 # target env (`node`, `rust`, `swift`, `kotlin`), or for a file
@@ -1539,7 +1630,7 @@ task base-resolver-for-env, mark private
           hold
             save at, '/'
 
-        save made, editor-env-resolver(at, target-env, server.workspace-folders)
+        save made, editor-env-resolver(server, at, target-env, server.workspace-folders)
 
   halt take
     take problem
@@ -1807,12 +1898,13 @@ task resolve-through, mark private
           fork
             mark unsafe
             firm fallback
-              resolve-package-fallback doc.path
+              resolve-package-fallback server
+                doc.path
                 import-path
                 origin
                 how-base-maybe(how)
                 'node'
-                is-equal(package-root(origin), '')
+                is-equal(package-root-in(server, origin), '')
                 server.workspace-folders
             fork test, is-given(fallback)
               hold

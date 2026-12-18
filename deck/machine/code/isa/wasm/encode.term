@@ -1,0 +1,741 @@
+# Pure `@term/base/lace/bytes` WebAssembly 1.0/2.0 instruction
+# encoder with full `v128` SIMD (`0xFD` prefix), minimal unsigned
+# and signed LEB128, and fixed 5-byte padded LEB128 encoding for
+# O(1) zero-shift function-slot hot-patching, plus Wasm ABI metadata.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-right
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/float/bits
+  find float-high-word
+  find float-low-word
+
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-octet-list
+  find write-u32-le
+  find write-u8
+
+load @term/base/list
+  find list
+
+# Structured error raised when a WebAssembly instruction, LEB128
+# value, or fixed-capacity slot violates specification rules.
+mold wasm-encode-error, like defect
+  bind note, 'invalid wasm instruction or slot encoding'
+  bind mark, 400
+  link detail, like text
+
+# WebAssembly C-ABI and runtime target metadata.
+form wasm-abi-spec
+  link architecture, like text
+  link calling-convention, like text
+  link pointer-bytes, like number
+  link stack-alignment, like number
+  link is-big-endian, like boolean
+  link linear-memory-page-bytes, like number
+  link has-simd-v128, like boolean
+  link padded-leb128-bytes, like number
+
+# Return the standard Wasm32 (or Wasm64 when `is-wasm64` is true) ABI metadata.
+task wasm-abi
+  take is-wasm64, like boolean
+  like wasm-abi-spec
+
+  flex arch-name, 'wasm32'
+  flex ptr-bytes, 4
+
+  fork test, is-wasm64
+    hold
+      save arch-name, 'wasm64'
+      save ptr-bytes, 8
+
+  back
+    make wasm-abi-spec
+      bind architecture, arch-name
+      bind calling-convention, 'wasm-c-abi'
+      bind pointer-bytes, ptr-bytes
+      bind stack-alignment, 16
+      bind is-big-endian, false
+      bind linear-memory-page-bytes, 65536
+      bind has-simd-v128, true
+      bind padded-leb128-bytes, 5
+
+# WebAssembly 1.0/2.0 value and block result types.
+form wasm-value-type
+  case wasm-i32
+  case wasm-i64
+  case wasm-f32
+  case wasm-f64
+  case wasm-v128
+  case wasm-funcref
+  case wasm-externref
+  case wasm-void
+
+# Encode a `wasm-value-type` to its canonical binary opcode byte.
+task wasm-value-type-byte
+  take value-type, like wasm-value-type
+  like number
+
+  sift value-type
+    case wasm-i32
+      back 127
+    case wasm-i64
+      back 126
+    case wasm-f32
+      back 125
+    case wasm-f64
+      back 124
+    case wasm-v128
+      back 123
+    case wasm-funcref
+      back 112
+    case wasm-externref
+      back 111
+    case wasm-void
+      back 64
+
+# Write a minimal unsigned LEB128 integer into `sink`.
+task write-uleb128
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  fork test, is-below(value, 0)
+    hold
+      halt wasm-encode-error
+        bind detail, 'unsigned LEB128 value must be non-negative'
+
+  flex remaining, value
+  flex group-index, 0
+
+  walk test
+    hook test, is-below(group-index, 10)
+    hook step
+      firm chunk, bitwise-and(remaining, 127)
+      save remaining, unsigned-shift-right(remaining, 7)
+
+      fork test, is-unequal(remaining, 0)
+        hold write-u8(sink, bitwise-or(chunk, 128))
+        miss
+          write-u8(sink, chunk)
+          back sink
+
+      save group-index, add(group-index, 1)
+
+  back sink
+
+# Write a minimal signed LEB128 integer into `sink`.
+task write-sleb128
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  flex remaining, value
+  flex group-index, 0
+
+  walk test
+    hook test, is-below(group-index, 10)
+    hook step
+      firm chunk, bitwise-and(remaining, 127)
+      save remaining, shift-right(remaining, 7)
+      firm sign-bit, bitwise-and(chunk, 64)
+      firm positive-done, and(is-equal(remaining, 0), is-equal(sign-bit, 0))
+      firm negative-done, and(is-equal(remaining, subtract(0, 1)), is-unequal(sign-bit, 0))
+
+      fork test, or(positive-done, negative-done)
+        hold
+          write-u8(sink, chunk)
+          back sink
+        miss
+          write-u8(sink, bitwise-or(chunk, 128))
+
+      save group-index, add(group-index, 1)
+
+  back sink
+
+# Write a WebAssembly-legal **5-byte padded unsigned LEB128** `u32`
+# into `sink` for O(1) zero-shift binary hot-patching of section
+# sizes and fixed-capacity function body slots.
+task write-uleb128-padded-5
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  fork test, or(is-below(value, 0), is-above(value, 4294967295))
+    hold
+      halt wasm-encode-error
+        bind detail, '5-byte padded LEB128 value must fit in unsigned 32-bit range'
+
+  write-u8(sink, bitwise-or(bitwise-and(value, 127), 128))
+  write-u8(sink, bitwise-or(bitwise-and(unsigned-shift-right(value, 7), 127), 128))
+  write-u8(sink, bitwise-or(bitwise-and(unsigned-shift-right(value, 14), 127), 128))
+  write-u8(sink, bitwise-or(bitwise-and(unsigned-shift-right(value, 21), 127), 128))
+  write-u8(sink, bitwise-and(unsigned-shift-right(value, 28), 15))
+
+  back sink
+
+# Encode a 5-byte padded unsigned LEB128 `u32` as a standalone 5-byte buffer.
+task encode-uleb128-padded-5
+  take value, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128-padded-5(sink, value)
+
+  back finish-bytes(sink)
+
+# Typed WebAssembly 1.0/2.0 + `v128` SIMD instruction AST.
+form wasm-instruction
+  # Control flow
+  case op-unreachable
+  case op-nop
+  case op-block
+    link block-type, like wasm-value-type
+  case op-loop
+    link block-type, like wasm-value-type
+  case op-if
+    link block-type, like wasm-value-type
+  case op-else
+  case op-end
+  case op-br
+    link depth, like number
+  case op-br-if
+    link depth, like number
+  case op-return
+  case op-call
+    link function-index, like number
+  case op-call-indirect
+    link type-index, like number
+    link table-index, like number
+  # Parametric & variables
+  case op-drop
+  case op-select
+  case op-local-get
+    link index, like number
+  case op-local-set
+    link index, like number
+  case op-local-tee
+    link index, like number
+  case op-global-get
+    link index, like number
+  case op-global-set
+    link index, like number
+  # Linear memory
+  case op-i32-load
+    link alignment, like number
+    link offset, like number
+  case op-i64-load
+    link alignment, like number
+    link offset, like number
+  case op-f32-load
+    link alignment, like number
+    link offset, like number
+  case op-f64-load
+    link alignment, like number
+    link offset, like number
+  case op-i32-store
+    link alignment, like number
+    link offset, like number
+  case op-i64-store
+    link alignment, like number
+    link offset, like number
+  case op-f32-store
+    link alignment, like number
+    link offset, like number
+  case op-f64-store
+    link alignment, like number
+    link offset, like number
+  case op-memory-size
+  case op-memory-grow
+  case op-memory-copy
+  case op-memory-fill
+  # Constants
+  case op-i32-const
+    link value, like number
+  case op-i64-const
+    link value, like number
+  case op-f32-const-bits
+    link raw-bits, like number
+  case op-f64-const
+    link value, like float
+  case op-f64-const-bits
+    link low-word, like number
+    link high-word, like number
+  # i32 numeric & comparisons
+  case op-i32-eqz
+  case op-i32-eq
+  case op-i32-ne
+  case op-i32-lt-s
+  case op-i32-lt-u
+  case op-i32-gt-s
+  case op-i32-gt-u
+  case op-i32-le-s
+  case op-i32-ge-s
+  case op-i32-add
+  case op-i32-sub
+  case op-i32-mul
+  case op-i32-div-s
+  case op-i32-div-u
+  case op-i32-rem-s
+  case op-i32-and
+  case op-i32-or
+  case op-i32-xor
+  case op-i32-shl
+  case op-i32-shr-s
+  case op-i32-shr-u
+  # i64 numeric & comparisons
+  case op-i64-eqz
+  case op-i64-eq
+  case op-i64-ne
+  case op-i64-lt-s
+  case op-i64-gt-s
+  case op-i64-add
+  case op-i64-sub
+  case op-i64-mul
+  case op-i64-div-s
+  case op-i64-and
+  case op-i64-or
+  case op-i64-xor
+  case op-i64-shl
+  case op-i64-shr-s
+  case op-i64-shr-u
+  # f32 / f64 numeric & conversions
+  case op-f32-add
+  case op-f32-sub
+  case op-f32-mul
+  case op-f32-div
+  case op-f64-add
+  case op-f64-sub
+  case op-f64-mul
+  case op-f64-div
+  case op-i32-wrap-i64
+  case op-i64-extend-i32-s
+  case op-i64-extend-i32-u
+  # WebAssembly 2.0 `v128` SIMD (`0xFD` prefix)
+  case op-v128-load
+    link alignment, like number
+    link offset, like number
+  case op-v128-store
+    link alignment, like number
+    link offset, like number
+  case op-v128-const
+    link octets, like list, like number
+  case op-i32x4-splat
+  case op-f32x4-splat
+  case op-i32x4-extract-lane
+    link lane, like number
+  case op-i32x4-replace-lane
+    link lane, like number
+  case op-f32x4-extract-lane
+    link lane, like number
+  case op-f32x4-replace-lane
+    link lane, like number
+  case op-v128-not
+  case op-v128-and
+  case op-v128-or
+  case op-v128-xor
+  case op-i32x4-add
+  case op-i32x4-sub
+  case op-i32x4-mul
+  case op-f32x4-add
+  case op-f32x4-sub
+  case op-f32x4-mul
+  case op-f32x4-div
+  case op-f32x4-sqrt
+  case op-f64x2-add
+  case op-f64x2-mul
+
+# Emit a `memarg` pair (`align` as log2 alignment + `offset`).
+task write-memarg, mark private
+  take sink, like byte-sink
+  take alignment, like number
+  take offset, like number
+  like byte-sink
+
+  write-uleb128(sink, alignment)
+  write-uleb128(sink, offset)
+
+  back sink
+
+# Emit a `0xFD` SIMD opcode followed by its uleb128 sub-opcode.
+task write-simd-op, mark private
+  take sink, like byte-sink
+  take simd-opcode, like number
+  like byte-sink
+
+  write-u8(sink, 253)
+  write-uleb128(sink, simd-opcode)
+
+  back sink
+
+# Emit a single WebAssembly 1.0/2.0 instruction into `sink`.
+task encode-wasm-into
+  take sink, like byte-sink
+  take instruction, like wasm-instruction
+  like byte-sink
+
+  sift instruction
+    case op-unreachable
+      write-u8(sink, 0)
+    case op-nop
+      write-u8(sink, 1)
+    case op-block
+      link block-type
+      write-u8(sink, 2)
+      write-u8(sink, wasm-value-type-byte(block-type))
+    case op-loop
+      link block-type
+      write-u8(sink, 3)
+      write-u8(sink, wasm-value-type-byte(block-type))
+    case op-if
+      link block-type
+      write-u8(sink, 4)
+      write-u8(sink, wasm-value-type-byte(block-type))
+    case op-else
+      write-u8(sink, 5)
+    case op-end
+      write-u8(sink, 11)
+    case op-br
+      link depth
+      write-u8(sink, 12)
+      write-uleb128(sink, depth)
+    case op-br-if
+      link depth
+      write-u8(sink, 13)
+      write-uleb128(sink, depth)
+    case op-return
+      write-u8(sink, 15)
+    case op-call
+      link function-index
+      write-u8(sink, 16)
+      write-uleb128(sink, function-index)
+    case op-call-indirect
+      link type-index
+      link table-index
+      write-u8(sink, 17)
+      write-uleb128(sink, type-index)
+      write-uleb128(sink, table-index)
+    case op-drop
+      write-u8(sink, 26)
+    case op-select
+      write-u8(sink, 27)
+    case op-local-get
+      link index
+      write-u8(sink, 32)
+      write-uleb128(sink, index)
+    case op-local-set
+      link index
+      write-u8(sink, 33)
+      write-uleb128(sink, index)
+    case op-local-tee
+      link index
+      write-u8(sink, 34)
+      write-uleb128(sink, index)
+    case op-global-get
+      link index
+      write-u8(sink, 35)
+      write-uleb128(sink, index)
+    case op-global-set
+      link index
+      write-u8(sink, 36)
+      write-uleb128(sink, index)
+    case op-i32-load
+      link alignment
+      link offset
+      write-u8(sink, 40)
+      write-memarg(sink, alignment, offset)
+    case op-i64-load
+      link alignment
+      link offset
+      write-u8(sink, 41)
+      write-memarg(sink, alignment, offset)
+    case op-f32-load
+      link alignment
+      link offset
+      write-u8(sink, 42)
+      write-memarg(sink, alignment, offset)
+    case op-f64-load
+      link alignment
+      link offset
+      write-u8(sink, 43)
+      write-memarg(sink, alignment, offset)
+    case op-i32-store
+      link alignment
+      link offset
+      write-u8(sink, 54)
+      write-memarg(sink, alignment, offset)
+    case op-i64-store
+      link alignment
+      link offset
+      write-u8(sink, 55)
+      write-memarg(sink, alignment, offset)
+    case op-f32-store
+      link alignment
+      link offset
+      write-u8(sink, 56)
+      write-memarg(sink, alignment, offset)
+    case op-f64-store
+      link alignment
+      link offset
+      write-u8(sink, 57)
+      write-memarg(sink, alignment, offset)
+    case op-memory-size
+      write-u8(sink, 63)
+      write-u8(sink, 0)
+    case op-memory-grow
+      write-u8(sink, 64)
+      write-u8(sink, 0)
+    case op-memory-copy
+      write-u8(sink, 252)
+      write-u8(sink, 10)
+      write-u8(sink, 0)
+      write-u8(sink, 0)
+    case op-memory-fill
+      write-u8(sink, 252)
+      write-u8(sink, 11)
+      write-u8(sink, 0)
+    case op-i32-const
+      link value
+      write-u8(sink, 65)
+      write-sleb128(sink, value)
+    case op-i64-const
+      link value
+      write-u8(sink, 66)
+      write-sleb128(sink, value)
+    case op-f32-const-bits
+      link raw-bits
+      write-u8(sink, 67)
+      write-u32-le(sink, raw-bits)
+    case op-f64-const
+      link value
+      write-u8(sink, 68)
+      write-u32-le(sink, float-low-word(value))
+      write-u32-le(sink, float-high-word(value))
+    case op-f64-const-bits
+      link low-word
+      link high-word
+      write-u8(sink, 68)
+      write-u32-le(sink, low-word)
+      write-u32-le(sink, high-word)
+    case op-i32-eqz
+      write-u8(sink, 69)
+    case op-i32-eq
+      write-u8(sink, 70)
+    case op-i32-ne
+      write-u8(sink, 71)
+    case op-i32-lt-s
+      write-u8(sink, 72)
+    case op-i32-lt-u
+      write-u8(sink, 73)
+    case op-i32-gt-s
+      write-u8(sink, 74)
+    case op-i32-gt-u
+      write-u8(sink, 75)
+    case op-i32-le-s
+      write-u8(sink, 76)
+    case op-i32-ge-s
+      write-u8(sink, 78)
+    case op-i32-add
+      write-u8(sink, 106)
+    case op-i32-sub
+      write-u8(sink, 107)
+    case op-i32-mul
+      write-u8(sink, 108)
+    case op-i32-div-s
+      write-u8(sink, 109)
+    case op-i32-div-u
+      write-u8(sink, 110)
+    case op-i32-rem-s
+      write-u8(sink, 111)
+    case op-i32-and
+      write-u8(sink, 113)
+    case op-i32-or
+      write-u8(sink, 114)
+    case op-i32-xor
+      write-u8(sink, 115)
+    case op-i32-shl
+      write-u8(sink, 116)
+    case op-i32-shr-s
+      write-u8(sink, 117)
+    case op-i32-shr-u
+      write-u8(sink, 118)
+    case op-i64-eqz
+      write-u8(sink, 80)
+    case op-i64-eq
+      write-u8(sink, 81)
+    case op-i64-ne
+      write-u8(sink, 82)
+    case op-i64-lt-s
+      write-u8(sink, 83)
+    case op-i64-gt-s
+      write-u8(sink, 85)
+    case op-i64-add
+      write-u8(sink, 124)
+    case op-i64-sub
+      write-u8(sink, 125)
+    case op-i64-mul
+      write-u8(sink, 126)
+    case op-i64-div-s
+      write-u8(sink, 127)
+    case op-i64-and
+      write-u8(sink, 131)
+    case op-i64-or
+      write-u8(sink, 132)
+    case op-i64-xor
+      write-u8(sink, 133)
+    case op-i64-shl
+      write-u8(sink, 134)
+    case op-i64-shr-s
+      write-u8(sink, 135)
+    case op-i64-shr-u
+      write-u8(sink, 136)
+    case op-f32-add
+      write-u8(sink, 146)
+    case op-f32-sub
+      write-u8(sink, 147)
+    case op-f32-mul
+      write-u8(sink, 148)
+    case op-f32-div
+      write-u8(sink, 149)
+    case op-f64-add
+      write-u8(sink, 160)
+    case op-f64-sub
+      write-u8(sink, 161)
+    case op-f64-mul
+      write-u8(sink, 162)
+    case op-f64-div
+      write-u8(sink, 163)
+    case op-i32-wrap-i64
+      write-u8(sink, 167)
+    case op-i64-extend-i32-s
+      write-u8(sink, 172)
+    case op-i64-extend-i32-u
+      write-u8(sink, 173)
+    case op-v128-load
+      link alignment
+      link offset
+      write-simd-op(sink, 0)
+      write-memarg(sink, alignment, offset)
+    case op-v128-store
+      link alignment
+      link offset
+      write-simd-op(sink, 11)
+      write-memarg(sink, alignment, offset)
+    case op-v128-const
+      link octets
+
+      fork test, is-unequal(octets.length, 16)
+        hold
+          halt wasm-encode-error
+            bind detail, 'v128.const requires exactly 16 octets'
+
+      write-simd-op(sink, 12)
+      write-octet-list(sink, octets)
+    case op-i32x4-splat
+      write-simd-op(sink, 17)
+    case op-f32x4-splat
+      write-simd-op(sink, 19)
+    case op-i32x4-extract-lane
+      link lane
+
+      fork test, or(is-below(lane, 0), is-above(lane, 3))
+        hold
+          halt wasm-encode-error
+            bind detail, 'i32x4 lane index must be in 0..3'
+
+      write-simd-op(sink, 27)
+      write-u8(sink, lane)
+    case op-i32x4-replace-lane
+      link lane
+
+      fork test, or(is-below(lane, 0), is-above(lane, 3))
+        hold
+          halt wasm-encode-error
+            bind detail, 'i32x4 lane index must be in 0..3'
+
+      write-simd-op(sink, 28)
+      write-u8(sink, lane)
+    case op-f32x4-extract-lane
+      link lane
+
+      fork test, or(is-below(lane, 0), is-above(lane, 3))
+        hold
+          halt wasm-encode-error
+            bind detail, 'f32x4 lane index must be in 0..3'
+
+      write-simd-op(sink, 31)
+      write-u8(sink, lane)
+    case op-f32x4-replace-lane
+      link lane
+
+      fork test, or(is-below(lane, 0), is-above(lane, 3))
+        hold
+          halt wasm-encode-error
+            bind detail, 'f32x4 lane index must be in 0..3'
+
+      write-simd-op(sink, 32)
+      write-u8(sink, lane)
+    case op-v128-not
+      write-simd-op(sink, 77)
+    case op-v128-and
+      write-simd-op(sink, 78)
+    case op-v128-or
+      write-simd-op(sink, 80)
+    case op-v128-xor
+      write-simd-op(sink, 81)
+    case op-i32x4-add
+      write-simd-op(sink, 174)
+    case op-i32x4-sub
+      write-simd-op(sink, 177)
+    case op-i32x4-mul
+      write-simd-op(sink, 181)
+    case op-f32x4-add
+      write-simd-op(sink, 228)
+    case op-f32x4-sub
+      write-simd-op(sink, 229)
+    case op-f32x4-mul
+      write-simd-op(sink, 230)
+    case op-f32x4-div
+      write-simd-op(sink, 231)
+    case op-f32x4-sqrt
+      write-simd-op(sink, 227)
+    case op-f64x2-add
+      write-simd-op(sink, 240)
+    case op-f64x2-mul
+      write-simd-op(sink, 242)
+
+  back sink
+
+# Encode a single WebAssembly instruction into raw bytes.
+task encode-wasm-instruction
+  take instruction, like wasm-instruction
+  like bytes
+
+  firm sink, make-byte-sink()
+  encode-wasm-into(sink, instruction)
+
+  back finish-bytes(sink)
+
+# Encode a sequence of WebAssembly instructions into raw bytes.
+task encode-wasm-instructions
+  take instructions, like list, like wasm-instruction
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk instructions
+    take instruction
+
+    encode-wasm-into(sink, instruction)
+
+  back finish-bytes(sink)

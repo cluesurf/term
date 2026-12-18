@@ -1,0 +1,2713 @@
+# Stage 2/3 Region-SSA TIR to Target-Neutral Machine LIR
+# Instruction Selector for `@term/machine`.
+#
+# Lowers optimized Region-SSA `tir-module` functions into
+# target-neutral `lir-module` form for any `target-spec`:
+#
+# - Explicit block-parameter phi edge resolution with cycle-safe
+#   parallel copy sequentialization and critical-edge splitting.
+# - Checked and proof-elided unchecked integer arithmetic,
+#   division/remainder zero-check splitting, floating-point ops,
+#   bitwise/shift operations (with ISA clobber annotations on
+#   x86-64 `rax`/`rdx`/`rcx`), comparisons, and casts.
+# - Stack `alloca` layout via `lea` + `stack-slot`, `gep`
+#   address arithmetic, `load`/`store`, and `bounds-check`.
+# - ABI-pinned direct, indirect, and tail calls with exact
+#   caller-saved clobber sets and consistent CFG predecessors,
+#   successors, and loop-depth annotations.
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../tir/form
+  find tir-align-up
+  find tir-block
+  find tir-block-param
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-switch-arm
+  find tir-terminator
+  find tir-type
+  find tir-type-byte-size
+  find tir-type-is-float
+  find tir-type-is-signed
+
+load ../lir/form
+  find abi-kind
+  find cond-code
+  find lir-block
+  find lir-function
+  find lir-global
+  find lir-inst
+  find lir-module
+  find lir-op
+  find lir-param
+  find make-inst
+  find make-vreg
+  find make-vreg-fixed
+  find make-vreg-remat
+  find operand
+  find reg-class
+  find reloc-kind
+  find target-spec
+  find trap-kind
+  find vreg
+
+# ---- internal mutable selection state ----
+
+form parallel-copy-pair, mark hide
+  link destination, like vreg
+  link source, like vreg
+
+form select-state
+  mark hide
+  mark shared
+  link target, like target-spec
+  link next-vreg-id, like number
+  link next-inst-id, like number
+  link next-block-id, like number
+  link value-vregs
+    like hash
+      like number
+      like vreg
+  link value-types
+    like hash
+      like number
+      like tir-type
+  link block-params
+    like hash
+      like number
+      like list, like tir-block-param
+  link alloca-bytes, like number
+  link has-call, like boolean
+  link extra-blocks, like list, like lir-block
+
+# ---- type & target helpers ----
+
+# Return the register bank (`gpr` or `fpr`) for a TIR type.
+task tir-type-reg-class, mark private
+  take value-type, like tir-type
+  like reg-class
+
+  fork test, tir-type-is-float(value-type)
+    hold back make reg-class.fpr
+
+  back make reg-class.gpr
+
+# Return the scalar register bit-width for a TIR type on `target`.
+task tir-type-reg-width, mark private
+  take value-type, like tir-type
+  take target, like target-spec
+  like number
+
+  sift value-type
+    case f32
+      back 32
+    case f64
+      back 64
+    case i32
+      back 32
+    case u32
+      back 32
+    case void
+      back 0
+    miss back target.word-width
+
+# Return the exact memory access width in bits for a TIR type.
+task tir-type-memory-bits, mark private
+  take value-type, like tir-type
+  take target, like target-spec
+  like number
+
+  sift value-type
+    case i8
+      back 8
+    case u8
+      back 8
+    case bool
+      back 8
+    case i16
+      back 16
+    case u16
+      back 16
+    case i32
+      back 32
+    case u32
+      back 32
+    case f32
+      back 32
+    case i64
+      back 64
+    case u64
+      back 64
+    case f64
+      back 64
+    case ptr
+      back target.pointer-width
+    miss back target.word-width
+
+# Check whether `target` is an x86-64 architecture (SysV or Win64).
+task target-is-x86-64, mark private
+  take target, like target-spec
+  like boolean
+
+  sift target.abi
+    case sysv-amd64
+      back true
+    case win64
+      back true
+    miss back false
+
+# Return the larger of two numbers.
+task larger-number, mark private
+  take first, like number
+  take second, like number
+  like number
+
+  fork test, is-above(first, second)
+    hold back first
+
+  back second
+
+# Allocate a fresh unpinned virtual register.
+task fresh-vreg, mark private
+  take state, like select-state
+  take bank, like reg-class
+  take width, like number
+  like vreg
+
+  firm id, state.next-vreg-id
+  save state.next-vreg-id, add(id, 1)
+
+  back
+    make-vreg
+      bind id, id
+      bind reg-class, bank
+      bind width, width
+
+# Allocate a fresh unpinned general-purpose virtual register.
+task fresh-gpr, mark private
+  take state, like select-state
+  take width, like number
+  like vreg
+
+  firm bank, make reg-class.gpr
+  back fresh-vreg(state, bank, width)
+
+# Allocate a fresh fixed physical register vreg.
+task fresh-fixed-vreg, mark private
+  take state, like select-state
+  take bank, like reg-class
+  take width, like number
+  take preg-id, like number
+  like vreg
+
+  firm id, state.next-vreg-id
+  save state.next-vreg-id, add(id, 1)
+
+  back
+    make-vreg-fixed
+      bind id, id
+      bind reg-class, bank
+      bind width, width
+      bind preg-id, preg-id
+
+# Allocate a fresh fixed general-purpose register vreg.
+task fresh-fixed-gpr, mark private
+  take state, like select-state
+  take width, like number
+  take preg-id, like number
+  like vreg
+
+  firm bank, make reg-class.gpr
+  back fresh-fixed-vreg(state, bank, width, preg-id)
+
+# Allocate a fresh fixed floating-point register vreg.
+task fresh-fixed-fpr, mark private
+  take state, like select-state
+  take width, like number
+  take preg-id, like number
+  like vreg
+
+  firm bank, make reg-class.fpr
+  back fresh-fixed-vreg(state, bank, width, preg-id)
+
+# Allocate a fresh instruction identifier.
+task fresh-inst-id, mark private
+  take state, like select-state
+  like number
+
+  firm id, state.next-inst-id
+  save state.next-inst-id, add(id, 1)
+
+  back id
+
+# Allocate a fresh basic block identifier.
+task fresh-block-id, mark private
+  take state, like select-state
+  like number
+
+  firm id, state.next-block-id
+  save state.next-block-id, add(id, 1)
+
+  back id
+
+# Look up the LIR `vreg` assigned to a TIR SSA value id, allocating
+# a fallback GPR if an unreferenced id is requested.
+task vreg-of-value, mark private
+  take state, like select-state
+  take value-id, like number
+  like vreg
+
+  fork test, state.value-vregs.has(value-id)
+    hold back state.value-vregs.get(value-id)
+
+  firm fallback, fresh-gpr(state, state.target.word-width)
+  state.value-vregs.set(value-id, fallback)
+
+  back fallback
+
+# Look up the `tir-type` recorded for a TIR SSA value id.
+task type-of-value, mark private
+  take state, like select-state
+  take value-id, like number
+  like tir-type
+
+  fork test, state.value-types.has(value-id)
+    hold back state.value-types.get(value-id)
+
+  back make tir-type.i64
+
+# ---- LIR instruction construction helpers ----
+
+task make-full-inst, mark private
+  take state, like select-state
+  take op, like lir-op
+  take defs, like list, like vreg
+  take uses, like list, like vreg
+  take operands, like list, like operand
+  take width, like number
+  take cond, like maybe, like cond-code
+  take target-block, like maybe, like number
+  take fallthrough-block, like maybe, like number
+  take callee, like maybe, like text
+  take trap, like maybe, like trap-kind
+  take clobbers, like list, like number
+  take is-copy, like boolean
+  like lir-inst
+
+  back
+    make lir-inst
+      bind id, fresh-inst-id(state)
+      bind op, op
+      bind defs, defs
+      bind uses, uses
+      bind operands, operands
+      bind width, width
+      bind cond, cond
+      bind target-block, target-block
+      bind fallthrough-block, fallthrough-block
+      bind callee, callee
+      bind trap, trap
+      bind clobbers, clobbers
+      bind is-copy, is-copy
+
+task emit-mov-imm, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take destination, like vreg
+  take value, like number
+  like list, like lir-inst
+
+  flex defs, make list
+  defs.push(destination)
+
+  flex operands, make list
+  operands.push make operand.reg, bind value, destination
+  operands.push
+    make operand.imm
+      bind value, value
+      bind width, destination.width
+
+  out.push
+    make-inst
+      bind id, fresh-inst-id(state)
+      bind op, make lir-op.mov-imm
+      bind defs, defs
+      bind uses, make list
+      bind operands, operands
+      bind width, destination.width
+
+  back out
+
+task emit-mov-reg, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take destination, like vreg
+  take source, like vreg
+  like list, like lir-inst
+
+  fork test, is-equal(destination.id, source.id)
+    hold back out
+
+  flex defs, make list
+  defs.push(destination)
+
+  flex uses, make list
+  uses.push(source)
+
+  flex operands, make list
+  operands.push make operand.reg, bind value, destination
+  operands.push make operand.reg, bind value, source
+
+  out.push
+    make-inst
+      bind id, fresh-inst-id(state)
+      bind op, make lir-op.mov
+      bind defs, defs
+      bind uses, uses
+      bind operands, operands
+      bind width, destination.width
+
+  back out
+
+task emit-copy-fixed, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take destination, like vreg
+  take source, like vreg
+  like list, like lir-inst
+
+  flex defs, make list
+  defs.push(destination)
+
+  flex uses, make list
+  uses.push(source)
+
+  flex operands, make list
+  operands.push make operand.reg, bind value, destination
+  operands.push make operand.reg, bind value, source
+
+  out.push
+    make-inst
+      bind id, fresh-inst-id(state)
+      bind op, make lir-op.copy-fixed
+      bind defs, defs
+      bind uses, uses
+      bind operands, operands
+      bind width, destination.width
+
+  back out
+
+task emit-binary-op, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take op, like lir-op
+  take destination, like vreg
+  take left, like vreg
+  take right, like vreg
+  take clobbers, like list, like number
+  like list, like lir-inst
+
+  flex defs, make list
+  defs.push(destination)
+
+  flex uses, make list
+  uses.push(left)
+  uses.push(right)
+
+  flex operands, make list
+  operands.push make operand.reg, bind value, destination
+  operands.push make operand.reg, bind value, left
+  operands.push make operand.reg, bind value, right
+
+  firm no-cond, like maybe, like cond-code
+    make none
+  firm no-block, like maybe, like number
+    make none
+  firm no-callee, like maybe, like text
+    make none
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  out.push
+    make-full-inst
+      bind state, state
+      bind op, op
+      bind defs, defs
+      bind uses, uses
+      bind operands, operands
+      bind width, destination.width
+      bind cond, no-cond
+      bind target-block, no-block
+      bind fallthrough-block, no-block
+      bind callee, no-callee
+      bind trap, no-trap
+      bind clobbers, clobbers
+      bind is-copy, false
+
+  back out
+
+task emit-unary-op, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take op, like lir-op
+  take destination, like vreg
+  take source, like vreg
+  take width, like number
+  like list, like lir-inst
+
+  flex defs, make list
+  defs.push(destination)
+
+  flex uses, make list
+  uses.push(source)
+
+  flex operands, make list
+  operands.push make operand.reg, bind value, destination
+  operands.push make operand.reg, bind value, source
+
+  out.push
+    make-inst
+      bind id, fresh-inst-id(state)
+      bind op, op
+      bind defs, defs
+      bind uses, uses
+      bind operands, operands
+      bind width, width
+
+  back out
+
+task emit-cmp-and-set, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take is-float, like boolean
+  take condition, like cond-code
+  take destination, like vreg
+  take left, like vreg
+  take right, like vreg
+  like list, like lir-inst
+
+  firm cmp-op
+    fork test, is-float
+      hold make lir-op.fcmp
+      miss make lir-op.cmp
+  firm cmp-width, larger-number(left.width, right.width)
+
+  flex cmp-uses, make list
+  cmp-uses.push(left)
+  cmp-uses.push(right)
+
+  flex cmp-operands, make list
+  cmp-operands.push make operand.reg, bind value, left
+  cmp-operands.push make operand.reg, bind value, right
+
+  out.push
+    make-inst
+      bind id, fresh-inst-id(state)
+      bind op, cmp-op
+      bind defs, make list
+      bind uses, cmp-uses
+      bind operands, cmp-operands
+      bind width, cmp-width
+
+  flex set-defs, make list
+  set-defs.push(destination)
+
+  flex set-operands, make list
+  set-operands.push make operand.reg, bind value, destination
+
+  firm no-block, like maybe, like number
+    make none
+  firm no-callee, like maybe, like text
+    make none
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  out.push
+    make-full-inst
+      bind state, state
+      bind op, make lir-op.set-cond
+      bind defs, set-defs
+      bind uses, make list
+      bind operands, set-operands
+      bind width, destination.width
+      bind cond, make some, bind value, condition
+      bind target-block, no-block
+      bind fallthrough-block, no-block
+      bind callee, no-callee
+      bind trap, no-trap
+      bind clobbers, make list
+      bind is-copy, false
+
+  back out
+
+task emit-jmp, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take target-id, like number
+  like list, like lir-inst
+
+  firm no-cond, like maybe, like cond-code
+    make none
+  firm no-block, like maybe, like number
+    make none
+  firm no-callee, like maybe, like text
+    make none
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  out.push
+    make-full-inst
+      bind state, state
+      bind op, make lir-op.jmp
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 0
+      bind cond, no-cond
+      bind target-block, make some, bind value, target-id
+      bind fallthrough-block, no-block
+      bind callee, no-callee
+      bind trap, no-trap
+      bind clobbers, make list
+      bind is-copy, false
+
+  back out
+
+task emit-flag-branch, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take condition, like cond-code
+  take taken-id, like number
+  take fallthrough-id, like number
+  like list, like lir-inst
+
+  firm no-callee, like maybe, like text
+    make none
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  out.push
+    make-full-inst
+      bind state, state
+      bind op, make lir-op.br-cond
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 0
+      bind cond, make some, bind value, condition
+      bind target-block, make some, bind value, taken-id
+      bind fallthrough-block, make some, bind value, fallthrough-id
+      bind callee, no-callee
+      bind trap, no-trap
+      bind clobbers, make list
+      bind is-copy, false
+
+  back out
+
+task emit-value-branch, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take cond-vreg, like vreg
+  take then-id, like number
+  take else-id, like number
+  like list, like lir-inst
+
+  flex uses, make list
+  uses.push(cond-vreg)
+
+  flex operands, make list
+  operands.push make operand.reg, bind value, cond-vreg
+
+  firm no-callee, like maybe, like text
+    make none
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  out.push
+    make-full-inst
+      bind state, state
+      bind op, make lir-op.br-cond
+      bind defs, make list
+      bind uses, uses
+      bind operands, operands
+      bind width, cond-vreg.width
+      bind cond, make some, bind value, make cond-code.ne
+      bind target-block, make some, bind value, then-id
+      bind fallthrough-block, make some, bind value, else-id
+      bind callee, no-callee
+      bind trap, no-trap
+      bind clobbers, make list
+      bind is-copy, false
+
+  back out
+
+task emit-trap-inst, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take kind, like trap-kind
+  like list, like lir-inst
+
+  firm no-cond, like maybe, like cond-code
+    make none
+  firm no-block, like maybe, like number
+    make none
+  firm no-callee, like maybe, like text
+    make none
+
+  out.push
+    make-full-inst
+      bind state, state
+      bind op, make lir-op.trap
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 0
+      bind cond, no-cond
+      bind target-block, no-block
+      bind fallthrough-block, no-block
+      bind callee, no-callee
+      bind trap, make some, bind value, kind
+      bind clobbers, make list
+      bind is-copy, false
+
+  back out
+
+# ---- parallel copy sequentialization for block-parameter edges ----
+
+# Check whether any pending move reads `vreg-id` as its source.
+task pending-uses-vreg, mark private
+  take pending, like list, like parallel-copy-pair
+  take vreg-id, like number
+  like boolean
+
+  walk pending
+    take pair
+
+    fork test, is-equal(pair.source.id, vreg-id)
+      hold back true
+
+  back false
+
+# Remove the entry at `remove-index` from `pending`.
+task remove-pair-at, mark private
+  take pending, like list, like parallel-copy-pair
+  take remove-index, like number
+  like list, like parallel-copy-pair
+
+  flex result, make list
+  flex index, 0
+
+  walk pending
+    take pair
+
+    fork test, is-unequal(index, remove-index)
+      hold
+        result.push(pair)
+
+    save index, add(index, 1)
+
+  back result
+
+# Emit a cycle-safe sequentialization of parallel block-parameter
+# copies (`target.parameters[i] <- arguments[i]`) into `out`.
+task emit-parallel-copies, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take target-block-id, like number
+  take arguments, like list, like number
+  like list, like lir-inst
+
+  fork test, not(state.block-params.has(target-block-id))
+    hold back out
+
+  firm params, state.block-params.get(target-block-id)
+  flex pending, like list, like parallel-copy-pair
+    make list
+  flex index, 0
+
+  firm pair-limit
+    fork test, is-below(params.length, arguments.length)
+      hold params.length
+      miss arguments.length
+
+  walk test
+    hook test, is-below(index, pair-limit)
+    hook step
+      firm param, params.get(index)
+      firm dst-vreg, vreg-of-value(state, param.value-id)
+      firm src-vreg, vreg-of-value(state, arguments.get(index))
+      fork test, is-unequal(dst-vreg.id, src-vreg.id)
+        hold
+          pending.push
+            make parallel-copy-pair
+              bind destination, dst-vreg
+              bind source, src-vreg
+      save index, add(index, 1)
+
+  flex result, out
+  firm max-steps, add(multiply(pending.length, 3), 8)
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, max-steps)
+    hook step
+      fork test, is-above(pending.length, 0)
+        hold
+          # Find a copy whose destination is not read by any remaining copy.
+          flex ready-index, -1
+          flex scan, 0
+          firm scan-limit, pending.length
+
+          walk test
+            hook test, is-below(scan, scan-limit)
+            hook step
+              fork test, is-below(ready-index, 0)
+                hold
+                  firm candidate, pending.get(scan)
+                  fork test, not(pending-uses-vreg(pending, candidate.destination.id))
+                    hold
+                      save ready-index, scan
+              save scan, add(scan, 1)
+
+          fork test, is-minimum(ready-index, 0)
+            hold
+              firm ready, pending.get(ready-index)
+              save result, emit-mov-reg(state, result, ready.destination, ready.source)
+              save pending, remove-pair-at(pending, ready-index)
+            miss
+              # Every remaining copy is part of a cycle: break the first cycle
+              # by moving its source into a fresh temporary register.
+              firm broken, pending.get(0)
+              firm temp-vreg, fresh-vreg(state, broken.source.reg-class, broken.source.width)
+              save result, emit-mov-reg(state, result, temp-vreg, broken.source)
+
+              flex updated, make list
+
+              walk pending
+                take pair
+
+                fork test, is-equal(pair.source.id, broken.source.id)
+                  hold
+                    updated.push
+                      make parallel-copy-pair
+                        bind destination, pair.destination
+                        bind source, temp-vreg
+                  miss
+                    updated.push(pair)
+
+              save pending, updated
+      save step, add(step, 1)
+
+  back result
+
+# Create an edge-split trampoline block holding parallel copies for
+# a conditional branch or switch arm, returning the block id to
+# jump to (or `target-id` directly when no copies are needed).
+task resolve-edge-target, mark private
+  take state, like select-state
+  take target-id, like number
+  take arguments, like list, like number
+  take label-prefix, like text
+  like number
+
+  fork test, is-equal(arguments.length, 0)
+    hold back target-id
+  fork test, not(state.block-params.has(target-id))
+    hold back target-id
+
+  firm params, state.block-params.get(target-id)
+
+  fork test, is-equal(params.length, 0)
+    hold back target-id
+
+  flex edge-insts, make list
+  save edge-insts, emit-parallel-copies(state, edge-insts, target-id, arguments)
+
+  fork test, is-equal(edge-insts.length, 0)
+    hold back target-id
+
+  save edge-insts, emit-jmp(state, edge-insts, target-id)
+
+  firm edge-id, fresh-block-id(state)
+  flex succs, make list
+  succs.push(target-id)
+
+  state.extra-blocks.push
+    make lir-block
+      bind id, edge-id
+      bind label, '{label-prefix}_edge_{edge-id}'
+      bind insts, edge-insts
+      bind predecessors, make list
+      bind successors, succs
+      bind loop-depth, 0
+      bind is-cold, false
+
+  back edge-id
+
+# ---- call ABI lowering ----
+
+# Lower direct, indirect, or tail call arguments into fixed ABI
+# argument registers, emit the call with caller-saved clobbers, and
+# move any return value out of the fixed ABI return register.
+task emit-call-sequence, mark private
+  take state, like select-state
+  take out, like list, like lir-inst
+  take is-indirect, like boolean
+  take callee-name, like text
+  take callee-ptr-id, like number
+  take arguments, like list, like number
+  take result-id, like number
+  take result-type, like tir-type
+  like list, like lir-inst
+
+  save state.has-call, true
+
+  firm target, state.target
+  flex insts, out
+  flex call-uses, make list
+  flex call-operands, make list
+
+  fork test, is-indirect
+    hold
+      firm ptr-vreg, vreg-of-value(state, callee-ptr-id)
+      call-uses.push(ptr-vreg)
+      call-operands.push make operand.reg, bind value, ptr-vreg
+
+  flex gpr-slot, 0
+  flex fpr-slot, 0
+  flex positional-slot, 0
+  flex is-win64, false
+
+  sift target.abi
+    case win64
+      save is-win64, true
+    miss save is-win64, false
+
+  walk arguments
+    take arg-id
+    firm arg-vreg, vreg-of-value(state, arg-id)
+    firm is-fp, tir-type-is-float(type-of-value(state, arg-id))
+
+    fork test, is-win64
+      hold
+        fork test, is-fp
+          hold
+            fork test, is-below(positional-slot, target.arg-fprs.length)
+              hold
+                firm preg-id, target.arg-fprs.get(positional-slot)
+                firm fixed-arg, fresh-fixed-fpr(state, arg-vreg.width, preg-id)
+                save insts, emit-copy-fixed(state, insts, fixed-arg, arg-vreg)
+                call-uses.push(fixed-arg)
+                call-operands.push make operand.reg, bind value, fixed-arg
+              miss
+                call-uses.push(arg-vreg)
+                call-operands.push make operand.reg, bind value, arg-vreg
+          miss
+            fork test, is-below(positional-slot, target.arg-gprs.length)
+              hold
+                firm preg-id, target.arg-gprs.get(positional-slot)
+                firm fixed-arg, fresh-fixed-gpr(state, arg-vreg.width, preg-id)
+                save insts, emit-copy-fixed(state, insts, fixed-arg, arg-vreg)
+                call-uses.push(fixed-arg)
+                call-operands.push make operand.reg, bind value, fixed-arg
+              miss
+                call-uses.push(arg-vreg)
+                call-operands.push make operand.reg, bind value, arg-vreg
+        save positional-slot, add(positional-slot, 1)
+      miss
+        fork test, is-fp
+          hold
+            fork test, is-below(fpr-slot, target.arg-fprs.length)
+              hold
+                firm preg-id, target.arg-fprs.get(fpr-slot)
+                firm fixed-arg, fresh-fixed-fpr(state, arg-vreg.width, preg-id)
+                save insts, emit-copy-fixed(state, insts, fixed-arg, arg-vreg)
+                call-uses.push(fixed-arg)
+                call-operands.push make operand.reg, bind value, fixed-arg
+              miss
+                call-uses.push(arg-vreg)
+                call-operands.push make operand.reg, bind value, arg-vreg
+            save fpr-slot, add(fpr-slot, 1)
+          miss
+            fork test, is-below(gpr-slot, target.arg-gprs.length)
+              hold
+                firm preg-id, target.arg-gprs.get(gpr-slot)
+                firm fixed-arg, fresh-fixed-gpr(state, arg-vreg.width, preg-id)
+                save insts, emit-copy-fixed(state, insts, fixed-arg, arg-vreg)
+                call-uses.push(fixed-arg)
+                call-operands.push make operand.reg, bind value, fixed-arg
+              miss
+                call-uses.push(arg-vreg)
+                call-operands.push make operand.reg, bind value, arg-vreg
+            save gpr-slot, add(gpr-slot, 1)
+
+  # Combine caller-saved GPRs and FPRs into the call's clobber set.
+  flex clobbers, make list
+
+  walk target.caller-saved-gprs
+    take reg-id
+    clobbers.push(reg-id)
+
+  walk target.caller-saved-fprs
+    take reg-id
+    clobbers.push(reg-id)
+
+  flex call-defs, make list
+  flex has-return, false
+  flex fixed-ret-vreg, fresh-gpr(state, target.word-width)
+  flex dest-vreg, fixed-ret-vreg
+
+  fork test, is-minimum(result-id, 0)
+    hold
+      sift result-type
+        case void
+          save has-return, false
+        miss
+          save has-return, true
+          save dest-vreg, vreg-of-value(state, result-id)
+          firm ret-is-fp, tir-type-is-float(result-type)
+          flex ret-preg, 0
+
+          fork test, ret-is-fp
+            hold
+              fork test, is-above(target.ret-fprs.length, 0)
+                hold
+                  save ret-preg, target.ret-fprs.get(0)
+            miss
+              fork test, is-above(target.ret-gprs.length, 0)
+                hold
+                  save ret-preg, target.ret-gprs.get(0)
+
+          save fixed-ret-vreg
+            fresh-fixed-vreg
+              bind state, state
+              bind bank, dest-vreg.reg-class
+              bind width, dest-vreg.width
+              bind preg-id, ret-preg
+          call-defs.push(fixed-ret-vreg)
+
+  firm call-op
+    fork test, is-indirect
+      hold make lir-op.call-indirect
+      miss make lir-op.call-direct
+  flex maybe-callee, like maybe, like text
+    make none
+
+  fork test, not(is-indirect)
+    hold
+      save maybe-callee, make some, bind value, callee-name
+  firm no-cond, like maybe, like cond-code
+    make none
+  firm no-block, like maybe, like number
+    make none
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  insts.push
+    make-full-inst
+      bind state, state
+      bind op, call-op
+      bind defs, call-defs
+      bind uses, call-uses
+      bind operands, call-operands
+      bind width, target.pointer-width
+      bind cond, no-cond
+      bind target-block, no-block
+      bind fallthrough-block, no-block
+      bind callee, maybe-callee
+      bind trap, no-trap
+      bind clobbers, clobbers
+      bind is-copy, false
+
+  fork test, has-return
+    hold
+      save insts, emit-copy-fixed(state, insts, dest-vreg, fixed-ret-vreg)
+
+  back insts
+
+# ---- per-block instruction & terminator selection ----
+
+# Map a TIR `trap` code string into a structured `trap-kind`.
+task trap-kind-from-code, mark private
+  take code, like text
+  like trap-kind
+
+  sift code
+    case 'overflow'
+      back make trap-kind.overflow
+    case 'integer-overflow'
+      back make trap-kind.overflow
+    case 'index-out-of-bounds'
+      back make trap-kind.bounds
+    case 'bounds'
+      back make trap-kind.bounds
+    case 'division-by-zero'
+      back make trap-kind.div-zero
+    case 'div-zero'
+      back make trap-kind.div-zero
+    miss back make trap-kind.unreachable
+
+# Select one `tir-block` into one or more `lir-block`s (splitting
+# when checked division/remainder introduces a zero-check branch or
+# when `switch` chains compare arms).
+task select-tir-block, mark private
+  take state, like select-state
+  take block, like tir-block
+  like list, like lir-block
+
+  firm target, state.target
+  firm is-x64, target-is-x86-64(target)
+
+  flex x64-div-clobbers, make list
+  flex x64-shift-clobbers, make list
+
+  fork test, is-x64
+    hold
+      x64-div-clobbers.push(0)
+      x64-div-clobbers.push(2)
+      x64-shift-clobbers.push(1)
+
+  flex emitted-blocks, make list
+  flex current-id, block.id
+  flex current-label, block.label
+  flex current-insts, make list
+
+  walk block.instructions
+    take inst
+
+    sift inst.op
+      case const-int
+        link value
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-imm(state, current-insts, dst, value)
+
+      case const-bool
+        link value
+        firm dst, vreg-of-value(state, inst.result)
+        firm int-val
+          fork test, value
+            hold 1
+            miss 0
+        save current-insts, emit-mov-imm(state, current-insts, dst, int-val)
+
+      case const-null
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-imm(state, current-insts, dst, 0)
+
+      case const-float
+        link value
+        firm dst, vreg-of-value(state, inst.result)
+        firm zero-gpr, fresh-gpr(state, target.word-width)
+        save current-insts, emit-mov-imm(state, current-insts, zero-gpr, 0)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.itof
+            bind destination, dst
+            bind source, zero-gpr
+            bind width, dst.width
+
+      case const-rodata
+        link blob-index
+        firm dst, vreg-of-value(state, inst.result)
+        flex defs, make list
+        defs.push(dst)
+
+        flex operands, make list
+        operands.push make operand.reg, bind value, dst
+        operands.push
+          make operand.sym
+            bind name, '__term_rodata_{blob-index}'
+            bind reloc, make reloc-kind.pcrel32
+            bind addend, 0
+
+        current-insts.push
+          make-inst
+            bind id, fresh-inst-id(state)
+            bind op, make lir-op.lea
+            bind defs, defs
+            bind uses, make list
+            bind operands, operands
+            bind width, target.pointer-width
+
+      case add-checked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        firm op-kind
+          fork test, inst.proof-proven-safe
+            hold make lir-op.add
+            miss make lir-op.add-checked
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, op-kind
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case sub-checked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        firm op-kind
+          fork test, inst.proof-proven-safe
+            hold make lir-op.sub
+            miss make lir-op.sub-checked
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, op-kind
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case mul-checked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        firm op-kind
+          fork test, inst.proof-proven-safe
+            hold make lir-op.mul
+            miss make lir-op.mul-checked
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, op-kind
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case neg-checked
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        firm src, vreg-of-value(state, source-id)
+        fork test, inst.proof-proven-safe
+          hold
+            save current-insts
+              emit-unary-op
+                bind state, state
+                bind out, current-insts
+                bind op, make lir-op.neg
+                bind destination, dst
+                bind source, src
+                bind width, dst.width
+          miss
+            firm zero-reg, fresh-gpr(state, dst.width)
+            save current-insts, emit-mov-imm(state, current-insts, zero-reg, 0)
+            save current-insts
+              emit-binary-op
+                bind state, state
+                bind out, current-insts
+                bind op, make lir-op.sub-checked
+                bind destination, dst
+                bind left, zero-reg
+                bind right, src
+                bind clobbers, make list
+
+      case div-checked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        firm left-vreg, vreg-of-value(state, left)
+        firm right-vreg, vreg-of-value(state, right)
+        firm div-op
+          fork test, tir-type-is-signed(inst.result-type)
+            hold make lir-op.div-signed
+            miss make lir-op.div-unsigned
+
+        fork test, not(inst.proof-proven-safe)
+          hold
+            firm zero-vreg, fresh-gpr(state, right-vreg.width)
+            save current-insts, emit-mov-imm(state, current-insts, zero-vreg, 0)
+
+            flex cmp-uses, make list
+            cmp-uses.push(right-vreg)
+            cmp-uses.push(zero-vreg)
+
+            flex cmp-ops, make list
+            cmp-ops.push make operand.reg, bind value, right-vreg
+            cmp-ops.push make operand.reg, bind value, zero-vreg
+
+            current-insts.push
+              make-inst
+                bind id, fresh-inst-id(state)
+                bind op, make lir-op.cmp
+                bind defs, make list
+                bind uses, cmp-uses
+                bind operands, cmp-ops
+                bind width, right-vreg.width
+
+            firm trap-id, fresh-block-id(state)
+            firm cont-id, fresh-block-id(state)
+
+            flex trap-insts, make list
+            save trap-insts, emit-trap-inst(state, trap-insts, make trap-kind.div-zero)
+
+            state.extra-blocks.push
+              make lir-block
+                bind id, trap-id
+                bind label, 'trap_div_zero_{trap-id}'
+                bind insts, trap-insts
+                bind predecessors, make list
+                bind successors, make list
+                bind loop-depth, 0
+                bind is-cold, true
+
+            save current-insts
+              emit-flag-branch
+                bind state, state
+                bind out, current-insts
+                bind condition, make cond-code.eq
+                bind taken-id, trap-id
+                bind fallthrough-id, cont-id
+
+            flex split-succs, make list
+            split-succs.push(cont-id)
+            split-succs.push(trap-id)
+
+            emitted-blocks.push
+              make lir-block
+                bind id, current-id
+                bind label, current-label
+                bind insts, current-insts
+                bind predecessors, make list
+                bind successors, split-succs
+                bind loop-depth, 0
+                bind is-cold, false
+
+            save current-id, cont-id
+            save current-label, '{block.label}_div_{cont-id}'
+            save current-insts, make list
+
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, div-op
+            bind destination, dst
+            bind left, left-vreg
+            bind right, right-vreg
+            bind clobbers, x64-div-clobbers
+
+      case rem-checked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        firm left-vreg, vreg-of-value(state, left)
+        firm right-vreg, vreg-of-value(state, right)
+        firm rem-op
+          fork test, tir-type-is-signed(inst.result-type)
+            hold make lir-op.rem-signed
+            miss make lir-op.rem-unsigned
+
+        fork test, not(inst.proof-proven-safe)
+          hold
+            firm zero-vreg, fresh-gpr(state, right-vreg.width)
+            save current-insts, emit-mov-imm(state, current-insts, zero-vreg, 0)
+
+            flex cmp-uses, make list
+            cmp-uses.push(right-vreg)
+            cmp-uses.push(zero-vreg)
+
+            flex cmp-ops, make list
+            cmp-ops.push make operand.reg, bind value, right-vreg
+            cmp-ops.push make operand.reg, bind value, zero-vreg
+
+            current-insts.push
+              make-inst
+                bind id, fresh-inst-id(state)
+                bind op, make lir-op.cmp
+                bind defs, make list
+                bind uses, cmp-uses
+                bind operands, cmp-ops
+                bind width, right-vreg.width
+
+            firm trap-id, fresh-block-id(state)
+            firm cont-id, fresh-block-id(state)
+
+            flex trap-insts, make list
+            save trap-insts, emit-trap-inst(state, trap-insts, make trap-kind.div-zero)
+
+            state.extra-blocks.push
+              make lir-block
+                bind id, trap-id
+                bind label, 'trap_rem_zero_{trap-id}'
+                bind insts, trap-insts
+                bind predecessors, make list
+                bind successors, make list
+                bind loop-depth, 0
+                bind is-cold, true
+
+            save current-insts
+              emit-flag-branch
+                bind state, state
+                bind out, current-insts
+                bind condition, make cond-code.eq
+                bind taken-id, trap-id
+                bind fallthrough-id, cont-id
+
+            flex split-succs, make list
+            split-succs.push(cont-id)
+            split-succs.push(trap-id)
+
+            emitted-blocks.push
+              make lir-block
+                bind id, current-id
+                bind label, current-label
+                bind insts, current-insts
+                bind predecessors, make list
+                bind successors, split-succs
+                bind loop-depth, 0
+                bind is-cold, false
+
+            save current-id, cont-id
+            save current-label, '{block.label}_rem_{cont-id}'
+            save current-insts, make list
+
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, rem-op
+            bind destination, dst
+            bind left, left-vreg
+            bind right, right-vreg
+            bind clobbers, x64-div-clobbers
+
+      case add-unchecked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.add
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case sub-unchecked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.sub
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case mul-unchecked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.mul
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case div-unchecked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        firm div-op
+          fork test, tir-type-is-signed(inst.result-type)
+            hold make lir-op.div-signed
+            miss make lir-op.div-unsigned
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, div-op
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, x64-div-clobbers
+
+      case rem-unchecked
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        firm rem-op
+          fork test, tir-type-is-signed(inst.result-type)
+            hold make lir-op.rem-signed
+            miss make lir-op.rem-unsigned
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, rem-op
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, x64-div-clobbers
+
+      case neg-unchecked
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.neg
+            bind destination, dst
+            bind source, vreg-of-value(state, source-id)
+            bind width, dst.width
+
+      case fadd
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.fadd
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case fsub
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.fsub
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case fmul
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.fmul
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case fdiv
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.fdiv
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case fneg
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.fneg
+            bind destination, dst
+            bind source, vreg-of-value(state, source-id)
+            bind width, dst.width
+
+      case bit-and
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.bit-and
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case bit-or
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.bit-or
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case bit-xor
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.bit-xor
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case bit-not
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.bit-not
+            bind destination, dst
+            bind source, vreg-of-value(state, source-id)
+            bind width, dst.width
+
+      case shl
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.shl
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, x64-shift-clobbers
+
+      case shr-signed
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.shr-arith
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, x64-shift-clobbers
+
+      case shr-unsigned
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.shr-logical
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, x64-shift-clobbers
+
+      case bool-not
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        firm one-vreg, fresh-gpr(state, dst.width)
+        save current-insts, emit-mov-imm(state, current-insts, one-vreg, 1)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.bit-xor
+            bind destination, dst
+            bind left, vreg-of-value(state, source-id)
+            bind right, one-vreg
+            bind clobbers, make list
+
+      case bool-and
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.bit-and
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case bool-or
+        link left
+        link right
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-binary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.bit-or
+            bind destination, dst
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+            bind clobbers, make list
+
+      case cmp-eq
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.eq
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-ne
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.ne
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-lt
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.lt
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-le
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.le
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-gt
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.gt
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-ge
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.ge
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-ult
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.ult
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-ule
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.ule
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-ugt
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.ugt
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case cmp-uge
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, false
+            bind condition, make cond-code.uge
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case fcmp-eq
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, true
+            bind condition, make cond-code.eq
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case fcmp-ne
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, true
+            bind condition, make cond-code.ne
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case fcmp-lt
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, true
+            bind condition, make cond-code.lt
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case fcmp-le
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, true
+            bind condition, make cond-code.le
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case fcmp-gt
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, true
+            bind condition, make cond-code.gt
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case fcmp-ge
+        link left
+        link right
+        save current-insts
+          emit-cmp-and-set
+            bind state, state
+            bind out, current-insts
+            bind is-float, true
+            bind condition, make cond-code.ge
+            bind destination, vreg-of-value(state, inst.result)
+            bind left, vreg-of-value(state, left)
+            bind right, vreg-of-value(state, right)
+
+      case sext
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        firm src-bits, tir-type-memory-bits(type-of-value(state, source-id), target)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.sign-extend
+            bind destination, dst
+            bind source, vreg-of-value(state, source-id)
+            bind width, src-bits
+
+      case zext
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        firm src-bits, tir-type-memory-bits(type-of-value(state, source-id), target)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.zero-extend
+            bind destination, dst
+            bind source, vreg-of-value(state, source-id)
+            bind width, src-bits
+
+      case trunc
+        link operand, name source-id
+        link target-type
+        firm dst, vreg-of-value(state, inst.result)
+        firm target-bits, tir-type-memory-bits(target-type, target)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.trunc
+            bind destination, dst
+            bind source, vreg-of-value(state, source-id)
+            bind width, target-bits
+
+      case int-to-float
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.itof
+            bind destination, dst
+            bind source, vreg-of-value(state, source-id)
+            bind width, dst.width
+
+      case float-to-int
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts
+          emit-unary-op
+            bind state, state
+            bind out, current-insts
+            bind op, make lir-op.ftoi
+            bind destination, dst
+            bind source, vreg-of-value(state, source-id)
+            bind width, dst.width
+
+      case bitcast
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-reg(state, current-insts, dst, vreg-of-value(state, source-id))
+
+      case ptr-to-int
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-reg(state, current-insts, dst, vreg-of-value(state, source-id))
+
+      case int-to-ptr
+        link operand, name source-id
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-reg(state, current-insts, dst, vreg-of-value(state, source-id))
+
+      case copy
+        link source
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-reg(state, current-insts, dst, vreg-of-value(state, source))
+
+      case alloca
+        link byte-size
+        link alignment
+        firm dst, vreg-of-value(state, inst.result)
+        firm safe-align, larger-number(alignment, 8)
+        firm safe-size, larger-number(byte-size, 8)
+        firm slot-offset, tir-align-up(state.alloca-bytes, safe-align)
+        save state.alloca-bytes, tir-align-up(add(slot-offset, safe-size), 8)
+
+        flex defs, make list
+        defs.push(dst)
+
+        flex operands, make list
+        operands.push make operand.reg, bind value, dst
+        operands.push
+          make operand.stack-slot
+            bind index, -1
+            bind offset, slot-offset
+            bind width, safe-size
+
+        current-insts.push
+          make-inst
+            bind id, fresh-inst-id(state)
+            bind op, make lir-op.lea
+            bind defs, defs
+            bind uses, make list
+            bind operands, operands
+            bind width, target.pointer-width
+
+      case arena-alloc
+        link byte-size
+        link alignment
+        firm dst, vreg-of-value(state, inst.result)
+        firm safe-align, larger-number(alignment, 8)
+        firm safe-size, larger-number(byte-size, 8)
+        firm slot-offset, tir-align-up(state.alloca-bytes, safe-align)
+        save state.alloca-bytes, tir-align-up(add(slot-offset, safe-size), 8)
+
+        flex defs, make list
+        defs.push(dst)
+
+        flex operands, make list
+        operands.push make operand.reg, bind value, dst
+        operands.push
+          make operand.stack-slot
+            bind index, -1
+            bind offset, slot-offset
+            bind width, safe-size
+
+        current-insts.push
+          make-inst
+            bind id, fresh-inst-id(state)
+            bind op, make lir-op.lea
+            bind defs, defs
+            bind uses, make list
+            bind operands, operands
+            bind width, target.pointer-width
+
+      case gep
+        link base
+        link index
+        link stride
+        link field-offset
+        firm dst, vreg-of-value(state, inst.result)
+        firm base-vreg, vreg-of-value(state, base)
+        flex running-ptr, base-vreg
+
+        fork test, and(is-minimum(index, 0), is-unequal(stride, 0))
+          hold
+            firm idx-vreg, vreg-of-value(state, index)
+            flex scaled-vreg, idx-vreg
+
+            fork test, is-unequal(stride, 1)
+              hold
+                firm stride-vreg, fresh-gpr(state, target.pointer-width)
+                save current-insts, emit-mov-imm(state, current-insts, stride-vreg, stride)
+                save scaled-vreg, fresh-gpr(state, target.pointer-width)
+                save current-insts
+                  emit-binary-op
+                    bind state, state
+                    bind out, current-insts
+                    bind op, make lir-op.mul
+                    bind destination, scaled-vreg
+                    bind left, idx-vreg
+                    bind right, stride-vreg
+                    bind clobbers, make list
+
+            firm step-dst
+              fork test, is-equal(field-offset, 0)
+                hold dst
+                miss fresh-gpr(state, target.pointer-width)
+            save current-insts
+              emit-binary-op
+                bind state, state
+                bind out, current-insts
+                bind op, make lir-op.add
+                bind destination, step-dst
+                bind left, running-ptr
+                bind right, scaled-vreg
+                bind clobbers, make list
+            save running-ptr, step-dst
+
+        fork test, is-unequal(field-offset, 0)
+          hold
+            firm off-vreg, fresh-gpr(state, target.pointer-width)
+            save current-insts, emit-mov-imm(state, current-insts, off-vreg, field-offset)
+            save current-insts
+              emit-binary-op
+                bind state, state
+                bind out, current-insts
+                bind op, make lir-op.add
+                bind destination, dst
+                bind left, running-ptr
+                bind right, off-vreg
+                bind clobbers, make list
+          miss
+            fork test, is-unequal(running-ptr.id, dst.id)
+              hold
+                save current-insts, emit-mov-reg(state, current-insts, dst, running-ptr)
+
+      case bounds-check
+        link index
+        link length
+        fork test, not(inst.proof-proven-safe)
+          hold
+            firm idx-vreg, vreg-of-value(state, index)
+            firm len-vreg, vreg-of-value(state, length)
+            flex uses, make list
+            uses.push(idx-vreg)
+            uses.push(len-vreg)
+
+            flex operands, make list
+            operands.push make operand.reg, bind value, idx-vreg
+            operands.push make operand.reg, bind value, len-vreg
+
+            current-insts.push
+              make-inst
+                bind id, fresh-inst-id(state)
+                bind op, make lir-op.bounds-check
+                bind defs, make list
+                bind uses, uses
+                bind operands, operands
+                bind width, larger-number(idx-vreg.width, len-vreg.width)
+
+      case load
+        link address
+        link value-type
+        firm dst, vreg-of-value(state, inst.result)
+        firm addr-vreg, vreg-of-value(state, address)
+        firm mem-bits, tir-type-memory-bits(value-type, target)
+        firm no-index, like maybe, like vreg
+          make none
+
+        flex defs, make list
+        defs.push(dst)
+
+        flex uses, make list
+        uses.push(addr-vreg)
+
+        flex operands, make list
+        operands.push make operand.reg, bind value, dst
+        operands.push
+          make operand.mem
+            bind base-reg, addr-vreg
+            bind index-reg, no-index
+            bind scale, 1
+            bind offset, 0
+            bind width, mem-bits
+
+        current-insts.push
+          make-inst
+            bind id, fresh-inst-id(state)
+            bind op, make lir-op.mem-load
+            bind defs, defs
+            bind uses, uses
+            bind operands, operands
+            bind width, mem-bits
+
+      case store
+        link address
+        link value
+        link value-type
+        firm addr-vreg, vreg-of-value(state, address)
+        firm val-vreg, vreg-of-value(state, value)
+        firm mem-bits, tir-type-memory-bits(value-type, target)
+        firm no-index, like maybe, like vreg
+          make none
+
+        flex uses, make list
+        uses.push(addr-vreg)
+        uses.push(val-vreg)
+
+        flex operands, make list
+        operands.push
+          make operand.mem
+            bind base-reg, addr-vreg
+            bind index-reg, no-index
+            bind scale, 1
+            bind offset, 0
+            bind width, mem-bits
+        operands.push make operand.reg, bind value, val-vreg
+
+        current-insts.push
+          make-inst
+            bind id, fresh-inst-id(state)
+            bind op, make lir-op.mem-store
+            bind defs, make list
+            bind uses, uses
+            bind operands, operands
+            bind width, mem-bits
+
+      case span-make
+        link pointer
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-reg(state, current-insts, dst, vreg-of-value(state, pointer))
+
+      case span-ptr
+        link span-value
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-reg(state, current-insts, dst, vreg-of-value(state, span-value))
+
+      case span-len
+        firm dst, vreg-of-value(state, inst.result)
+        save current-insts, emit-mov-imm(state, current-insts, dst, 0)
+
+      case call
+        link callee
+        link arguments
+        save current-insts
+          emit-call-sequence
+            bind state, state
+            bind out, current-insts
+            bind is-indirect, false
+            bind callee-name, callee
+            bind callee-ptr-id, -1
+            bind arguments, arguments
+            bind result-id, inst.result
+            bind result-type, inst.result-type
+
+      case tail-call
+        link callee
+        link arguments
+        save current-insts
+          emit-call-sequence
+            bind state, state
+            bind out, current-insts
+            bind is-indirect, false
+            bind callee-name, callee
+            bind callee-ptr-id, -1
+            bind arguments, arguments
+            bind result-id, inst.result
+            bind result-type, inst.result-type
+
+      case call-indirect
+        link callee-pointer
+        link arguments
+        save current-insts
+          emit-call-sequence
+            bind state, state
+            bind out, current-insts
+            bind is-indirect, true
+            bind callee-name, ''
+            bind callee-ptr-id, callee-pointer
+            bind arguments, arguments
+            bind result-id, inst.result
+            bind result-type, inst.result-type
+
+      case trap
+        link code
+        save current-insts, emit-trap-inst(state, current-insts, trap-kind-from-code(code))
+
+      case syscall
+        link syscall-number
+        link arguments
+        save current-insts
+          emit-call-sequence
+            bind state, state
+            bind out, current-insts
+            bind is-indirect, false
+            bind callee-name, '__term_syscall_{syscall-number}'
+            bind callee-ptr-id, -1
+            bind arguments, arguments
+            bind result-id, inst.result
+            bind result-type, inst.result-type
+
+      miss
+        current-insts.push
+          make-inst
+            bind id, fresh-inst-id(state)
+            bind op, make lir-op.nop
+            bind defs, make list
+            bind uses, make list
+            bind operands, make list
+            bind width, 0
+
+  # Lower the block's Region-SSA terminator.
+  flex final-succs, make list
+
+  sift block.terminator
+    case ret
+      link has-value
+      link value, name ret-id
+
+      fork test, has-value
+        hold
+          firm ret-vreg, vreg-of-value(state, ret-id)
+          flex uses, make list
+          uses.push(ret-vreg)
+
+          flex operands, make list
+          operands.push make operand.reg, bind value, ret-vreg
+
+          current-insts.push
+            make-inst
+              bind id, fresh-inst-id(state)
+              bind op, make lir-op.ret
+              bind defs, make list
+              bind uses, uses
+              bind operands, operands
+              bind width, ret-vreg.width
+        miss
+          current-insts.push
+            make-inst
+              bind id, fresh-inst-id(state)
+              bind op, make lir-op.ret
+              bind defs, make list
+              bind uses, make list
+              bind operands, make list
+              bind width, 0
+
+    case jump
+      link target, name target-id
+      link arguments
+      save current-insts, emit-parallel-copies(state, current-insts, target-id, arguments)
+      save current-insts, emit-jmp(state, current-insts, target-id)
+      final-succs.push(target-id)
+
+    case branch
+      link condition
+      link then-target
+      link then-arguments
+      link else-target
+      link else-arguments
+      firm resolved-then
+        resolve-edge-target
+          bind state, state
+          bind target-id, then-target
+          bind arguments, then-arguments
+          bind label-prefix, '{current-label}_then'
+      firm resolved-else
+        resolve-edge-target
+          bind state, state
+          bind target-id, else-target
+          bind arguments, else-arguments
+          bind label-prefix, '{current-label}_else'
+      save current-insts
+        emit-value-branch
+          bind state, state
+          bind out, current-insts
+          bind cond-vreg, vreg-of-value(state, condition)
+          bind then-id, resolved-then
+          bind else-id, resolved-else
+      final-succs.push(resolved-then)
+
+      fork test, is-unequal(resolved-else, resolved-then)
+        hold
+          final-succs.push(resolved-else)
+
+    case switch
+      link discriminant
+      link arms
+      link default-target
+      link default-arguments
+      firm disc-vreg, vreg-of-value(state, discriminant)
+      firm resolved-default
+        resolve-edge-target
+          bind state, state
+          bind target-id, default-target
+          bind arguments, default-arguments
+          bind label-prefix, '{current-label}_default'
+      firm arm-count, arms.length
+
+      fork test, is-equal(arm-count, 0)
+        hold
+          save current-insts, emit-jmp(state, current-insts, resolved-default)
+          final-succs.push(resolved-default)
+        miss
+          flex arm-index, 0
+
+          walk test
+            hook test, is-below(arm-index, arm-count)
+            hook step
+              firm arm, arms.get(arm-index)
+              firm arm-target
+                resolve-edge-target
+                  bind state, state
+                  bind target-id, arm.target-block
+                  bind arguments, arm.target-arguments
+                  bind label-prefix, '{current-label}_arm_{arm-index}'
+              firm is-last, is-equal(add(arm-index, 1), arm-count)
+              firm next-fallthrough
+                fork test, is-last
+                  hold resolved-default
+                  miss fresh-block-id(state)
+              firm case-vreg, fresh-gpr(state, disc-vreg.width)
+              save current-insts, emit-mov-imm(state, current-insts, case-vreg, arm.case-value)
+
+              flex cmp-uses, make list
+              cmp-uses.push(disc-vreg)
+              cmp-uses.push(case-vreg)
+
+              flex cmp-ops, make list
+              cmp-ops.push make operand.reg, bind value, disc-vreg
+              cmp-ops.push make operand.reg, bind value, case-vreg
+
+              current-insts.push
+                make-inst
+                  bind id, fresh-inst-id(state)
+                  bind op, make lir-op.cmp
+                  bind defs, make list
+                  bind uses, cmp-uses
+                  bind operands, cmp-ops
+                  bind width, disc-vreg.width
+
+              save current-insts
+                emit-flag-branch
+                  bind state, state
+                  bind out, current-insts
+                  bind condition, make cond-code.eq
+                  bind taken-id, arm-target
+                  bind fallthrough-id, next-fallthrough
+
+              fork test, is-last
+                hold
+                  final-succs.push(arm-target)
+
+                  fork test, is-unequal(resolved-default, arm-target)
+                    hold
+                      final-succs.push(resolved-default)
+                miss
+                  flex arm-succs, make list
+                  arm-succs.push(arm-target)
+                  arm-succs.push(next-fallthrough)
+                  emitted-blocks.push
+                    make lir-block
+                      bind id, current-id
+                      bind label, current-label
+                      bind insts, current-insts
+                      bind predecessors, make list
+                      bind successors, arm-succs
+                      bind loop-depth, 0
+                      bind is-cold, false
+                  save current-id, next-fallthrough
+                  save current-label, '{block.label}_sw_{next-fallthrough}'
+                  save current-insts, make list
+              save arm-index, add(arm-index, 1)
+
+    case unreachable
+      save current-insts, emit-trap-inst(state, current-insts, make trap-kind.unreachable)
+
+  emitted-blocks.push
+    make lir-block
+      bind id, current-id
+      bind label, current-label
+      bind insts, current-insts
+      bind predecessors, make list
+      bind successors, final-succs
+      bind loop-depth, 0
+      bind is-cold, false
+
+  back emitted-blocks
+
+# ---- CFG predecessor & loop-depth finalization ----
+
+task contains-number, mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, needle)
+      hold back true
+
+  back false
+
+# Populate exact `predecessors` lists and back-edge `loop-depth`
+# estimates across all finalized blocks in a function.
+task finalize-cfg-blocks, mark private
+  take blocks, like list, like lir-block
+  like list, like lir-block
+
+  flex index-by-id, make hash
+  flex preds-by-id, make hash
+  flex block-idx, 0
+
+  walk blocks
+    take blk
+    index-by-id.set(blk.id, block-idx)
+    preds-by-id.set(blk.id, make list)
+    save block-idx, add(block-idx, 1)
+
+  walk blocks
+    take blk
+
+    walk blk.successors
+      take succ-id
+
+      fork test, preds-by-id.has(succ-id)
+        hold
+          firm existing, preds-by-id.get(succ-id)
+          fork test, not(contains-number(existing, blk.id))
+            hold
+              existing.push(blk.id)
+
+  # Mark any block sitting inside a back-edge span `[header, tail]`
+  # with `loop-depth = 1` so register allocation protects hot loops.
+  flex depth-by-idx, make list
+  flex init-idx, 0
+
+  walk test
+    hook test, is-below(init-idx, blocks.length)
+    hook step
+      depth-by-idx.push(0)
+      save init-idx, add(init-idx, 1)
+
+  flex scan-idx, 0
+
+  walk blocks
+    take blk
+
+    walk blk.successors
+      take succ-id
+
+      fork test, index-by-id.has(succ-id)
+        hold
+          firm succ-pos, index-by-id.get(succ-id)
+          fork test, is-maximum(succ-pos, scan-idx)
+            hold
+              flex span-pos, succ-pos
+              walk test
+                hook test, is-maximum(span-pos, scan-idx)
+                hook step
+                  depth-by-idx.set(span-pos, 1)
+                  save span-pos, add(span-pos, 1)
+
+    save scan-idx, add(scan-idx, 1)
+
+  flex finalized, make list
+  flex out-idx, 0
+
+  walk blocks
+    take blk
+    firm preds, get-or(preds-by-id, blk.id, make list)
+    firm depth, depth-by-idx.get(out-idx)
+    finalized.push
+      make lir-block
+        bind id, blk.id
+        bind label, blk.label
+        bind insts, blk.insts
+        bind predecessors, preds
+        bind successors, blk.successors
+        bind loop-depth, depth
+        bind is-cold, blk.is-cold
+    save out-idx, add(out-idx, 1)
+
+  back finalized
+
+# ---- public TIR-to-LIR selection entry points ----
+
+# Select a single Region-SSA `tir-function` into a target-neutral
+# `lir-function` for `target`.
+task select-tir-function-to-lir
+  take function, like tir-function
+  take target, like target-spec
+  like lir-function
+
+  flex max-block-id, 0
+
+  walk function.blocks
+    take blk
+
+    fork test, is-minimum(blk.id, max-block-id)
+      hold
+        save max-block-id, add(blk.id, 1)
+
+  firm state
+    make select-state
+      bind target, target
+      bind next-vreg-id, 1
+      bind next-inst-id, 1
+      bind next-block-id, max-block-id
+      bind value-vregs, make hash
+      bind value-types, make hash
+      bind block-params, make hash
+      bind alloca-bytes, 0
+      bind has-call, false
+      bind extra-blocks, make list
+
+  # Pass 1: allocate LIR vregs for all formal parameters, block
+  # parameters, and instruction results so cross-block edges
+  # resolve in a single pass.
+  flex lir-params, make list
+
+  walk function.parameters
+    take param
+    firm bank, tir-type-reg-class(param.param-type)
+    firm width, tir-type-reg-width(param.param-type, target)
+    firm vreg-val, fresh-vreg(state, bank, width)
+    state.value-vregs.set(param.value-id, vreg-val)
+    state.value-types.set(param.value-id, param.param-type)
+    lir-params.push
+      make lir-param
+        bind vreg, vreg-val
+        bind width, width
+        bind is-float, tir-type-is-float(param.param-type)
+
+  walk function.blocks
+    take blk
+    state.block-params.set(blk.id, blk.parameters)
+
+    walk blk.parameters
+      take bparam
+      state.value-types.set(bparam.value-id, bparam.param-type)
+
+      fork test, not(state.value-vregs.has(bparam.value-id))
+        hold
+          firm bank, tir-type-reg-class(bparam.param-type)
+          firm width, tir-type-reg-width(bparam.param-type, target)
+          state.value-vregs.set(bparam.value-id, fresh-vreg(state, bank, width))
+
+    walk blk.instructions
+      take inst
+
+      fork test, is-minimum(inst.result, 0)
+        hold
+          state.value-types.set(inst.result, inst.result-type)
+
+          fork test, not(state.value-vregs.has(inst.result))
+            hold
+              firm bank, tir-type-reg-class(inst.result-type)
+              firm width, tir-type-reg-width(inst.result-type, target)
+              flex allocated, fresh-vreg(state, bank, width)
+
+              sift inst.op
+                case const-int
+                  link value
+                  save allocated
+                    make-vreg-remat
+                      bind id, allocated.id
+                      bind reg-class, bank
+                      bind width, width
+                      bind imm-value, value
+                miss save allocated, allocated
+
+              state.value-vregs.set(inst.result, allocated)
+
+  # Pass 2: lower every TIR block in order, keeping hot blocks
+  # contiguous and placing cold trap/edge blocks afterward.
+  flex raw-blocks, make list
+
+  walk function.blocks
+    take blk
+    firm lowered, select-tir-block(state, blk)
+
+    walk lowered
+      take out-blk
+      raw-blocks.push(out-blk)
+
+  walk state.extra-blocks
+    take extra-blk
+    fork test, not(extra-blk.is-cold)
+      hold
+        raw-blocks.push(extra-blk)
+
+  walk state.extra-blocks
+    take extra-blk
+    fork test, extra-blk.is-cold
+      hold
+        raw-blocks.push(extra-blk)
+
+  firm final-blocks, finalize-cfg-blocks(raw-blocks)
+  firm ret-width, tir-type-reg-width(function.return-type, target)
+  firm ret-is-float, tir-type-is-float(function.return-type)
+
+  back
+    make lir-function
+      bind name, function.name
+      bind params, lir-params
+      bind return-width, ret-width
+      bind return-is-float, ret-is-float
+      bind blocks, final-blocks
+      bind next-vreg-id, state.next-vreg-id
+      bind next-inst-id, state.next-inst-id
+      bind is-leaf, not(state.has-call)
+      bind stack-slots, 0
+      bind frame-size, state.alloca-bytes
+      bind zero-page-bytes, 0
+
+# Select an entire Region-SSA `tir-module` into a target-neutral
+# `lir-module` for `target`.
+task select-tir-module-to-lir, mark roam
+  take module, like tir-module
+  take target, like target-spec
+  like lir-module
+
+  flex lir-functions, make list
+
+  walk module.functions
+    take func
+    lir-functions.push(select-tir-function-to-lir(func, target))
+
+  flex lir-globals, make list
+
+  walk module.globals
+    take glob
+    lir-globals.push
+      make lir-global
+        bind name, glob.name
+        bind size, larger-number(tir-type-byte-size(glob.global-type), 8)
+        bind alignment, 8
+        bind is-readonly, not(glob.mutable)
+
+  back
+    make lir-module
+      bind target, target
+      bind functions, lir-functions
+      bind globals, lir-globals
