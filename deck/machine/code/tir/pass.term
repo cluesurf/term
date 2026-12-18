@@ -1,0 +1,3458 @@
+# Stage 1 Region-SSA Optimization Pipeline for `@term/machine`.
+#
+# Implements six sound, composable optimization passes over
+# `tir-module`:
+#
+# 1. SROA (Scalar Replacement of Aggregates for non-escaping stack structs)
+# 2. Proof-Guided Elision + Relational `Walk` Bounds Domain (bounds,
+#    overflow, and division-by-zero check elimination)
+# 3. SCCP (Sparse Conditional Constant Propagation, folding, branch pruning)
+# 4. GVN / Local CSE (value numbering with commutative canonicalization)
+# 5. TCO (Self-tail-call conversion into block-parameter loop back-edges)
+# 6. DCE (Reachability block pruning and fixed-point dead instruction removal)
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-not
+  find bitwise-or
+  find shift-left
+  find shift-right
+  find unsigned-shift-right
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./form
+  find tir-block
+  find tir-block-param
+  find tir-find-block
+  find tir-function
+  find tir-function-has-call
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-op-has-side-effects
+  find tir-op-is-pure
+  find tir-op-uses
+  find tir-proof-fact
+  find tir-remap-op
+  find tir-remap-terminator
+  find tir-switch-arm
+  find tir-terminator
+  find tir-terminator-targets
+  find tir-terminator-uses
+  find tir-type
+  find tir-type-maximum-int
+  find tir-type-minimum-int
+  find tir-type-name
+
+# ---- optimization report and result forms ----
+
+form tir-pass-report
+  link constants-folded, like number
+  link branches-pruned, like number
+  link cse-eliminated, like number
+  link dce-removed-instructions, like number
+  link dce-removed-blocks, like number
+  link overflow-checks-elided, like number
+  link div-checks-elided, like number
+  link bounds-checks-elided, like number
+  link tail-calls-eliminated, like number
+  link sroa-promoted-structs, like number
+  link sroa-promoted-fields, like number
+
+form tir-optimize-result
+  link module, like tir-module
+  link report, like tir-pass-report
+
+form pass-counters
+  mark hide
+  mark shared
+  link constants-folded, like number
+  link branches-pruned, like number
+  link cse-eliminated, like number
+  link dce-removed-instructions, like number
+  link dce-removed-blocks, like number
+  link overflow-checks-elided, like number
+  link div-checks-elided, like number
+  link bounds-checks-elided, like number
+  link tail-calls-eliminated, like number
+  link sroa-promoted-structs, like number
+  link sroa-promoted-fields, like number
+
+task make-pass-counters, mark private
+  like pass-counters
+
+  back
+    make pass-counters
+      bind constants-folded, 0
+      bind branches-pruned, 0
+      bind cse-eliminated, 0
+      bind dce-removed-instructions, 0
+      bind dce-removed-blocks, 0
+      bind overflow-checks-elided, 0
+      bind div-checks-elided, 0
+      bind bounds-checks-elided, 0
+      bind tail-calls-eliminated, 0
+      bind sroa-promoted-structs, 0
+      bind sroa-promoted-fields, 0
+
+task counters-to-report, mark private
+  take counters, like pass-counters
+  like tir-pass-report
+
+  back
+    make tir-pass-report
+      bind constants-folded, counters.constants-folded
+      bind branches-pruned, counters.branches-pruned
+      bind cse-eliminated, counters.cse-eliminated
+      bind dce-removed-instructions, counters.dce-removed-instructions
+      bind dce-removed-blocks, counters.dce-removed-blocks
+      bind overflow-checks-elided, counters.overflow-checks-elided
+      bind div-checks-elided, counters.div-checks-elided
+      bind bounds-checks-elided, counters.bounds-checks-elided
+      bind tail-calls-eliminated, counters.tail-calls-eliminated
+      bind sroa-promoted-structs, counters.sroa-promoted-structs
+      bind sroa-promoted-fields, counters.sroa-promoted-fields
+
+# ---- shared substitution helper ----
+
+form subst-table
+  mark hide
+  mark shared
+  link entries
+    like hash
+      like number
+      like number
+
+task resolve-subst, mark private
+  take table, like subst-table
+  take id, like number
+  like number
+
+  flex current, id
+  flex steps, 0
+
+  walk test
+    hook test
+      and
+        table.entries.has(current)
+        is-below(steps, 64)
+    hook step
+      firm next-id, table.entries.get-or(current, current)
+      fork test, is-equal(next-id, current)
+        hold back current
+      save current, next-id
+      save steps, add(steps, 1)
+
+  back current
+
+task apply-subst-to-function, mark private
+  take function, like tir-function
+  take table, like subst-table
+  like tir-function
+
+  firm lookup
+    task resolve
+      take value-id, like number
+      like number
+
+      back resolve-subst(table, value-id)
+  flex next-blocks, make list
+
+  walk function.blocks
+    take block
+    flex next-instructions, make list
+
+    walk block.instructions
+      take inst
+      next-instructions.push
+        make tir-instruction
+          bind result, inst.result
+          bind result-type, inst.result-type
+          bind op, tir-remap-op(inst.op, lookup)
+          bind proof-proven-safe, inst.proof-proven-safe
+          bind source-label, inst.source-label
+
+    next-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, next-instructions
+        bind terminator, tir-remap-terminator(block.terminator, lookup)
+
+  back
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, next-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+# ---- Pass 1: SROA (Scalar Replacement of Aggregates) ----
+
+task is-struct-type, mark private
+  take given, like tir-type
+  like boolean
+
+  sift given
+    case struct
+      back true
+    miss back false
+
+task pass-sroa-function
+  take function, like tir-function
+  take counters, like pass-counters
+  like tir-function
+
+  # Step 1: discover candidate struct allocas and
+  # constant-offset field GEPs.
+  flex candidate-allocas
+    like hash
+      like number
+      like number
+    make hash
+  flex escaped-allocas
+    like hash
+      like number
+      like boolean
+    make hash
+  flex gep-owner
+    like hash
+      like number
+      like number
+    make hash
+  flex gep-offset
+    like hash
+      like number
+      like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case alloca
+          link allocated-type
+
+          fork test, is-struct-type(allocated-type)
+            hold
+              candidate-allocas.set(inst.result, block.id)
+
+        case gep
+          link base
+          link index
+          link field-offset
+
+          fork test
+            and
+              candidate-allocas.has(base)
+              is-below(index, 0)
+            hold
+              gep-owner.set(inst.result, base)
+              gep-offset.set(inst.result, field-offset)
+            miss
+              fork test, candidate-allocas.has(base)
+                hold
+                  escaped-allocas.set(base, true)
+
+        miss turn next
+
+  # Step 2: check escape across all instructions and
+  # terminators.
+  flex store-outside-def
+    like hash
+      like number
+      like boolean
+    make hash
+  flex store-count-per-field
+    like hash
+      like text
+      like number
+    make hash
+  flex all-uses-in-def-block
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case gep
+          link base
+          link index
+
+          fork test, candidate-allocas.has(base)
+            hold
+              fork test, is-minimum(index, 0)
+                hold
+                  escaped-allocas.set(base, true)
+
+              firm def-blk, candidate-allocas.get-or(base, subtract(0, 1))
+
+              fork test, is-unequal(block.id, def-blk)
+                hold
+                  all-uses-in-def-block.set(base, false)
+
+        case load
+          link address
+
+          fork test, gep-owner.has(address)
+            hold
+              firm owner, gep-owner.get-or(address, subtract(0, 1))
+              firm def-blk, candidate-allocas.get-or(owner, subtract(0, 1))
+
+              fork test, is-unequal(block.id, def-blk)
+                hold
+                  all-uses-in-def-block.set(owner, false)
+            miss
+              fork test, candidate-allocas.has(address)
+                hold
+                  escaped-allocas.set(address, true)
+
+        case store
+          link address
+          link value
+
+          # If an alloca or field pointer is stored as a VALUE,
+          # it escapes!
+          fork test, candidate-allocas.has(value)
+            hold
+              escaped-allocas.set(value, true)
+
+          fork test, gep-owner.has(value)
+            hold
+              escaped-allocas.set(gep-owner.get-or(value, subtract(0, 1)), true)
+
+          fork test, gep-owner.has(address)
+            hold
+              firm owner, gep-owner.get-or(address, subtract(0, 1))
+              firm offset, gep-offset.get-or(address, 0)
+              firm def-blk, candidate-allocas.get-or(owner, subtract(0, 1))
+              firm key, '{owner}:{offset}'
+
+              store-count-per-field.set key
+                add(store-count-per-field.get-or(key, 0), 1)
+
+              fork test, is-unequal(block.id, def-blk)
+                hold
+                  store-outside-def.set(owner, true)
+                  all-uses-in-def-block.set(owner, false)
+            miss
+              fork test, candidate-allocas.has(address)
+                hold
+                  escaped-allocas.set(address, true)
+
+        miss
+          walk tir-op-uses(inst.op)
+            take used-id
+
+            fork test, candidate-allocas.has(used-id)
+              hold
+                escaped-allocas.set(used-id, true)
+
+            fork test, gep-owner.has(used-id)
+              hold
+                escaped-allocas.set(gep-owner.get-or(used-id, subtract(0, 1)), true)
+
+    walk tir-terminator-uses(block.terminator)
+      take used-id
+
+      fork test, candidate-allocas.has(used-id)
+        hold
+          escaped-allocas.set(used-id, true)
+
+      fork test, gep-owner.has(used-id)
+        hold
+          escaped-allocas.set(gep-owner.get-or(used-id, subtract(0, 1)), true)
+
+  # Step 3: determine promotable allocas (non-escaping and never
+  # stored outside def block).
+  flex promotable
+    like hash
+      like number
+      like boolean
+    make hash
+  flex promoted-count, 0
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case alloca
+          firm id, inst.result
+
+          fork test
+            and
+              candidate-allocas.has(id)
+              not(escaped-allocas.get-or(id, false))
+              not(store-outside-def.get-or(id, false))
+            hold
+              promotable.set(id, true)
+
+              save promoted-count, add(promoted-count, 1)
+
+        miss turn next
+
+  fork test, is-equal(promoted-count, 0)
+    hold back function
+
+  # Step 4: simulate stores in defining blocks and resolve every
+  # load.
+  flex field-values
+    like hash
+      like text
+      like number
+    make hash
+  firm subst, make subst-table, bind entries, make hash
+  flex unresolved-alloca
+    like hash
+      like number
+      like boolean
+    make hash
+
+  # First sweep: defining blocks in order (captures intra-block
+  # mutations cleanly).
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case store
+          link address
+          link value
+
+          fork test, gep-owner.has(address)
+            hold
+              firm owner, gep-owner.get-or(address, subtract(0, 1))
+
+              fork test
+                and
+                  promotable.get-or(owner, false)
+                  is-equal(block.id, candidate-allocas.get-or(owner, subtract(0, 1)))
+                hold
+                  firm offset, gep-offset.get-or(address, 0)
+                  firm key, '{owner}:{offset}'
+
+                  field-values.set(key, resolve-subst(subst, value))
+
+        case load
+          link address
+
+          fork test, gep-owner.has(address)
+            hold
+              firm owner, gep-owner.get-or(address, subtract(0, 1))
+
+              fork test
+                and
+                  promotable.get-or(owner, false)
+                  is-equal(block.id, candidate-allocas.get-or(owner, subtract(0, 1)))
+                hold
+                  firm offset, gep-offset.get-or(address, 0)
+                  firm key, '{owner}:{offset}'
+
+                  fork test, field-values.has(key)
+                    hold
+                      subst.entries.set(inst.result, field-values.get-or(key, 0))
+                    miss
+                      unresolved-alloca.set(owner, true)
+
+        miss turn next
+
+  # Second sweep: resolve cross-block loads (valid because def
+  # block dominates uses and no other block writes).
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case load
+          link address
+
+          fork test, gep-owner.has(address)
+            hold
+              firm owner, gep-owner.get-or(address, subtract(0, 1))
+
+              fork test
+                and
+                  promotable.get-or(owner, false)
+                  is-unequal(block.id, candidate-allocas.get-or(owner, subtract(0, 1)))
+                hold
+                  firm offset, gep-offset.get-or(address, 0)
+                  firm key, '{owner}:{offset}'
+
+                  fork test, field-values.has(key)
+                    hold
+                      subst.entries.set(inst.result, field-values.get-or(key, 0))
+                    miss
+                      unresolved-alloca.set(owner, true)
+
+        miss turn next
+
+  # Step 5: strip promoted alloca/gep/store/load instructions
+  # and apply substitutions.
+  flex final-promoted
+    like hash
+      like number
+      like boolean
+    make hash
+  flex struct-wins, 0
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case alloca
+          firm id, inst.result
+
+          fork test
+            and
+              promotable.get-or(id, false)
+              not(unresolved-alloca.get-or(id, false))
+            hold
+              final-promoted.set(id, true)
+
+              save struct-wins, add(struct-wins, 1)
+
+        miss turn next
+
+  fork test, is-equal(struct-wins, 0)
+    hold back function
+
+  save counters.sroa-promoted-structs, add(counters.sroa-promoted-structs, struct-wins)
+  flex next-blocks, make list
+
+  walk function.blocks
+    take block
+    flex next-insts, make list
+
+    walk block.instructions
+      take inst
+      flex drop-inst, false
+
+      sift inst.op
+        case alloca
+          fork test, final-promoted.get-or(inst.result, false)
+            hold
+              save drop-inst, true
+
+        case gep
+          fork test, gep-owner.has(inst.result)
+            hold
+              firm owner, gep-owner.get-or(inst.result, subtract(0, 1))
+
+              fork test, final-promoted.get-or(owner, false)
+                hold
+                  save drop-inst, true
+
+        case store
+          link address
+
+          fork test, gep-owner.has(address)
+            hold
+              firm owner, gep-owner.get-or(address, subtract(0, 1))
+
+              fork test, final-promoted.get-or(owner, false)
+                hold
+                  save drop-inst, true
+
+        case load
+          link address
+
+          fork test, gep-owner.has(address)
+            hold
+              firm owner, gep-owner.get-or(address, subtract(0, 1))
+
+              fork test, final-promoted.get-or(owner, false)
+                hold
+                  save drop-inst, true
+                  save counters.sroa-promoted-fields
+                    add(counters.sroa-promoted-fields, 1)
+
+        miss save drop-inst, false
+
+      fork test, not(drop-inst)
+        hold
+          next-insts.push(inst)
+
+    next-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, next-insts
+        bind terminator, block.terminator
+
+  firm cleaned
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, next-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+  back apply-subst-to-function(cleaned, subst)
+
+# ---- Pass 2: Proof-Guided Elision + Relational Walk Bounds Domain ----
+
+form interval-fact, mark hide
+  link has-minimum, like boolean
+  link minimum-value, like number
+  link has-maximum, like boolean
+  link maximum-value, like number
+  link non-zero, like boolean
+  link non-negative, like boolean
+
+task unknown-interval, mark private
+  like interval-fact
+
+  back
+    make interval-fact
+      bind has-minimum, false
+      bind minimum-value, 0
+      bind has-maximum, false
+      bind maximum-value, 0
+      bind non-zero, false
+      bind non-negative, false
+
+task constant-interval, mark private
+  take value, like number
+  like interval-fact
+
+  back
+    make interval-fact
+      bind has-minimum, true
+      bind minimum-value, value
+      bind has-maximum, true
+      bind maximum-value, value
+      bind non-zero, is-unequal(value, 0)
+      bind non-negative, is-minimum(value, 0)
+
+task merge-interval, mark private
+  take left, like interval-fact
+  take right, like interval-fact
+  like interval-fact
+
+  flex has-min, or(left.has-minimum, right.has-minimum)
+  flex min-val, left.minimum-value
+
+  fork test, and(left.has-minimum, right.has-minimum)
+    hold
+      fork test, is-above(right.minimum-value, left.minimum-value)
+        hold
+          save min-val, right.minimum-value
+    miss
+      fork test, right.has-minimum
+        hold
+          save min-val, right.minimum-value
+
+  flex has-max, or(left.has-maximum, right.has-maximum)
+  flex max-val, left.maximum-value
+
+  fork test, and(left.has-maximum, right.has-maximum)
+    hold
+      fork test, is-below(right.maximum-value, left.maximum-value)
+        hold
+          save max-val, right.maximum-value
+    miss
+      fork test, right.has-maximum
+        hold
+          save max-val, right.maximum-value
+
+  flex non-neg, or(left.non-negative, right.non-negative)
+
+  fork test, and(has-min, is-minimum(min-val, 0))
+    hold
+      save non-neg, true
+
+  flex non-zero, or(left.non-zero, right.non-zero)
+
+  fork test, and(has-min, is-above(min-val, 0))
+    hold
+      save non-zero, true
+
+  fork test, and(has-max, is-below(max-val, 0))
+    hold
+      save non-zero, true
+
+  back
+    make interval-fact
+      bind has-minimum, has-min
+      bind minimum-value, min-val
+      bind has-maximum, has-max
+      bind maximum-value, max-val
+      bind non-zero, non-zero
+      bind non-negative, non-neg
+
+task interval-in-type-bounds, mark private
+  take low-f, like float
+  take high-f, like float
+  take target-type, like tir-type
+  like boolean
+
+  firm min-f, to-decimal(tir-type-minimum-int(target-type))
+  firm max-f, to-decimal(tir-type-maximum-int(target-type))
+
+  back
+    and
+      is-minimum(low-f, min-f)
+      is-maximum(high-f, max-f)
+
+task float-min-4, mark private
+  take a, like float
+  take b, like float
+  take c, like float
+  take d, like float
+  like float
+
+  flex best, a
+
+  fork test, is-below(b, best)
+    hold
+      save best, b
+
+  fork test, is-below(c, best)
+    hold
+      save best, c
+
+  fork test, is-below(d, best)
+    hold
+      save best, d
+
+  back best
+
+task float-max-4, mark private
+  take a, like float
+  take b, like float
+  take c, like float
+  take d, like float
+  like float
+
+  flex best, a
+
+  fork test, is-above(b, best)
+    hold
+      save best, b
+
+  fork test, is-above(c, best)
+    hold
+      save best, c
+
+  fork test, is-above(d, best)
+    hold
+      save best, d
+
+  back best
+
+# Extract (left, right, kind) from a comparison instruction.
+form cmp-summary, mark hide
+  link kind, like text
+  link left, like number
+  link right, like number
+
+task summarize-cmp, mark private
+  take op, like tir-op
+  like maybe, like cmp-summary
+
+  sift op
+    case cmp-lt
+      link left
+      link right
+      back
+        make some
+          bind value
+            make cmp-summary
+              bind kind, 'lt'
+              bind left, left
+              bind right, right
+
+    case cmp-le
+      link left
+      link right
+      back
+        make some
+          bind value
+            make cmp-summary
+              bind kind, 'le'
+              bind left, left
+              bind right, right
+
+    case cmp-gt
+      link left
+      link right
+      back
+        make some
+          bind value
+            make cmp-summary
+              bind kind, 'gt'
+              bind left, left
+              bind right, right
+
+    case cmp-ge
+      link left
+      link right
+      back
+        make some
+          bind value
+            make cmp-summary
+              bind kind, 'ge'
+              bind left, left
+              bind right, right
+
+    case cmp-ne
+      link left
+      link right
+      back
+        make some
+          bind value
+            make cmp-summary
+              bind kind, 'ne'
+              bind left, left
+              bind right, right
+
+    case cmp-eq
+      link left
+      link right
+      back
+        make some
+          bind value
+            make cmp-summary
+              bind kind, 'eq'
+              bind left, left
+              bind right, right
+
+    miss back make none
+
+task lookup-inst, mark private
+  take inst-map
+    like hash
+      like number
+      like tir-instruction
+  take value-id, like number
+  like maybe, like tir-instruction
+
+  fork test, inst-map.has(value-id)
+    hold back make some, bind value, inst-map.get(value-id)
+
+  back make none
+
+# Check if a value is an `add-checked(base, const 1)` or
+# `add-unchecked(base, const 1)`.
+task is-unit-increment-of, mark private
+  take inst-map
+    like hash
+      like number
+      like tir-instruction
+  take const-ints
+    like hash
+      like number
+      like number
+  take candidate-id, like number
+  take base-id, like number
+  like boolean
+
+  fork test, not(inst-map.has(candidate-id))
+    hold back false
+
+  firm maybe-inst, lookup-inst(inst-map, candidate-id)
+
+  sift maybe-inst
+    case some
+      link value, name inst
+
+      sift inst.op
+        case add-checked
+          link left
+          link right
+          back
+            and
+              is-equal(left, base-id)
+              is-equal(const-ints.get-or(right, 0), 1)
+
+        case add-unchecked
+          link left
+          link right
+          back
+            and
+              is-equal(left, base-id)
+              is-equal(const-ints.get-or(right, 0), 1)
+
+        miss back false
+
+    case none
+      back false
+
+# Check if a value is a `sub-checked(base, const 1)` or
+# `sub-unchecked(base, const 1)`.
+task is-unit-decrement-of, mark private
+  take inst-map
+    like hash
+      like number
+      like tir-instruction
+  take const-ints
+    like hash
+      like number
+      like number
+  take candidate-id, like number
+  take base-id, like number
+  like boolean
+
+  fork test, not(inst-map.has(candidate-id))
+    hold back false
+
+  firm maybe-inst, lookup-inst(inst-map, candidate-id)
+
+  sift maybe-inst
+    case some
+      link value, name inst
+
+      sift inst.op
+        case sub-checked
+          link left
+          link right
+          back
+            and
+              is-equal(left, base-id)
+              is-equal(const-ints.get-or(right, 0), 1)
+
+        case sub-unchecked
+          link left
+          link right
+          back
+            and
+              is-equal(left, base-id)
+              is-equal(const-ints.get-or(right, 0), 1)
+
+        miss back false
+
+    case none
+      back false
+
+form walk-invariant, mark hide
+  link offset-value, like number
+  link partner-value, like number
+  link length-value, like number
+  link offset-constant, like number
+
+task pass-proof-elide-function, mark roam
+  take function, like tir-function
+  take counters, like pass-counters
+  like tir-function
+
+  # Collect global instruction index, constants, span lengths,
+  # and load owners.
+  flex inst-map
+    like hash
+      like number
+      like tir-instruction
+    make hash
+  flex const-ints
+    like hash
+      like number
+      like number
+    make hash
+  flex span-len-ids
+    like hash
+      like number
+      like boolean
+    make hash
+  flex span-len-owner
+    like hash
+      like number
+      like number
+    make hash
+  flex load-slot-of
+    like hash
+      like number
+      like number
+    make hash
+  flex global-intervals
+    like hash
+      like number
+      like interval-fact
+    make hash
+  flex global-upper-bound
+    like hash
+      like number
+      like number
+    make hash
+  flex walk-relations, make list
+
+  # Seed from explicit function `proof-facts`.
+  walk function.proof-facts
+    take fact
+    firm iv
+      make interval-fact
+        bind has-minimum, fact.has-minimum
+        bind minimum-value, fact.minimum-value
+        bind has-maximum, fact.has-maximum
+        bind maximum-value, fact.maximum-value
+        bind non-zero, fact.non-zero
+        bind non-negative, fact.non-negative
+    firm existing, global-intervals.get-or(fact.value-id, unknown-interval())
+
+    global-intervals.set(fact.value-id, merge-interval(existing, iv))
+
+    fork test, is-minimum(fact.bounded-by-value, 0)
+      hold
+        global-upper-bound.set(fact.value-id, fact.bounded-by-value)
+
+    fork test, fact.has-walk-relation
+      hold
+        walk-relations.push
+          make walk-invariant
+            bind offset-value, fact.value-id
+            bind partner-value, fact.walk-partner-value
+            bind length-value, fact.walk-length-value
+            bind offset-constant, fact.walk-offset-constant
+
+  # Scan all instructions for constants, span-len, and
+  # stack-slot loads.
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      fork test, is-minimum(inst.result, 0)
+        hold
+          inst-map.set(inst.result, inst)
+
+      sift inst.op
+        case const-int
+          link value
+          const-ints.set(inst.result, value)
+          global-intervals.set(inst.result, constant-interval(value))
+
+        case span-len
+          link span-value
+          span-len-ids.set(inst.result, true)
+          span-len-owner.set(inst.result, span-value)
+          global-intervals.set inst.result
+            make interval-fact
+              bind has-minimum, true
+              bind minimum-value, 0
+              bind has-maximum, true
+              bind maximum-value, 1073741823
+              bind non-zero, false
+              bind non-negative, true
+
+        case load
+          link address
+          load-slot-of.set(inst.result, address)
+        miss turn next
+
+  # Detect monotonic non-negative stack-alloca loop counters:
+  # initialized to 0 and only updated by `+ 1` stores.
+  flex slot-init-zero
+    like hash
+      like number
+      like boolean
+    make hash
+  flex slot-only-inc
+    like hash
+      like number
+      like boolean
+    make hash
+  flex slot-store-count
+    like hash
+      like number
+      like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case store
+          link address
+          link value
+          firm seen, slot-store-count.get-or(address, 0)
+
+          slot-store-count.set(address, add(seen, 1))
+
+          fork test, is-equal(seen, 0)
+            hold
+              fork test
+                and
+                  const-ints.has(value)
+                  is-equal(const-ints.get-or(value, 1), 0)
+                hold
+                  slot-init-zero.set(address, true)
+                  slot-only-inc.set(address, true)
+            miss
+              flex valid-step, false
+
+              fork test, inst-map.has(value)
+                hold
+                  firm maybe-step, lookup-inst(inst-map, value)
+
+                  sift maybe-step
+                    case some
+                      link value, name step-inst
+
+                      sift step-inst.op
+                        case add-checked
+                          link left
+                          link right
+
+                          fork test
+                            and
+                              is-equal(load-slot-of.get-or(left, subtract(0, 1)), address)
+                              const-ints.has(right)
+                              is-above(const-ints.get-or(right, 0), 0)
+                            hold
+                              save valid-step, true
+
+                        case add-unchecked
+                          link left
+                          link right
+
+                          fork test
+                            and
+                              is-equal(load-slot-of.get-or(left, subtract(0, 1)), address)
+                              const-ints.has(right)
+                              is-above(const-ints.get-or(right, 0), 0)
+                            hold
+                              save valid-step, true
+
+                        miss save valid-step, false
+
+                    case none
+                      save valid-step, false
+
+              fork test, not(valid-step)
+                hold
+                  slot-only-inc.set(address, false)
+
+        miss turn next
+
+  # Detect dual-counter relational Walk invariants on block
+  # parameters: Preheader jumps with (0, len), back-edge jumps
+  # with (off + 1, rem - 1) => inductive invariant
+  # `off + rem == len`.
+  walk function.blocks
+    take header
+
+    fork test, is-minimum(header.parameters.length, 1)
+      hold
+        flex incoming-args, make list
+
+        walk function.blocks
+          take pred
+
+          sift pred.terminator
+            case jump
+              link target
+              link arguments
+
+              fork test, is-equal(target, header.id)
+                hold
+                  incoming-args.push(arguments)
+
+            case branch
+              link then-target
+              link then-arguments
+              link else-target
+              link else-arguments
+
+              fork test, is-equal(then-target, header.id)
+                hold
+                  incoming-args.push(then-arguments)
+
+              fork test, is-equal(else-target, header.id)
+                hold
+                  incoming-args.push(else-arguments)
+
+            miss turn next
+
+        # Check every block parameter for monotonic 0 -> +1
+        # counter.
+        flex p-idx, 0
+
+        walk test
+          hook test, is-below(p-idx, header.parameters.length)
+          hook step
+            firm p-val, header.parameters.get(p-idx).value-id
+            flex has-zero-init, false
+            flex all-safe-edge, is-above(incoming-args.length, 0)
+            walk incoming-args
+              take args
+
+              fork test, is-below(p-idx, args.length)
+                hold
+                  firm arg-id, args.get(p-idx)
+
+                  fork test
+                    and
+                      const-ints.has(arg-id)
+                      is-equal(const-ints.get-or(arg-id, 1), 0)
+                    hold
+                      save has-zero-init, true
+                    miss
+                      fork test
+                        not(is-unit-increment-of(inst-map, const-ints, arg-id, p-val))
+                        hold
+                          save all-safe-edge, false
+                miss
+                  save all-safe-edge, false
+            fork test, and(has-zero-init, all-safe-edge)
+              hold
+                firm prev-iv, global-intervals.get-or(p-val, unknown-interval())
+                firm non-neg-iv
+                  make interval-fact
+                    bind has-minimum, true
+                    bind minimum-value, 0
+                    bind has-maximum, false
+                    bind maximum-value, 0
+                    bind non-zero, false
+                    bind non-negative, true
+
+                global-intervals.set(p-val, merge-interval(prev-iv, non-neg-iv))
+            save p-idx, add(p-idx, 1)
+
+        # Check pairs of parameters (i, j) for dual-counter Walk
+        # relation off + rem == len!
+        fork test
+          and
+            is-minimum(header.parameters.length, 2)
+            is-equal(incoming-args.length, 2)
+          hold
+            firm edge-0, incoming-args.get(0)
+            firm edge-1, incoming-args.get(1)
+            flex i-idx, 0
+
+            walk test
+              hook test, is-below(i-idx, header.parameters.length)
+              hook step
+                flex j-idx, 0
+                walk test
+                  hook test, is-below(j-idx, header.parameters.length)
+                  hook step
+                    fork test, is-unequal(i-idx, j-idx)
+                      hold
+                        firm off-id, header.parameters.get(i-idx).value-id
+                        firm rem-id, header.parameters.get(j-idx).value-id
+
+                        fork test
+                          and
+                            is-below(i-idx, edge-0.length)
+                            is-below(j-idx, edge-0.length)
+                            is-below(i-idx, edge-1.length)
+                            is-below(j-idx, edge-1.length)
+                          hold
+                            # Orientation A: edge-0 is init (0,
+                            # len), edge-1 is step (off+1,
+                            # rem-1).
+                            fork test
+                              and
+                                const-ints.has(edge-0.get(i-idx))
+                                is-equal(const-ints.get-or(edge-0.get(i-idx), 1), 0)
+                                is-unit-increment-of(inst-map, const-ints, edge-1.get(i-idx), off-id)
+                                is-unit-decrement-of(inst-map, const-ints, edge-1.get(j-idx), rem-id)
+                              hold
+                                walk-relations.push
+                                  make walk-invariant
+                                    bind offset-value, off-id
+                                    bind partner-value, rem-id
+                                    bind length-value, edge-0.get(j-idx)
+                                    bind offset-constant, 0
+
+                            # Orientation B: edge-1 is init (0,
+                            # len), edge-0 is step (off+1,
+                            # rem-1).
+                            fork test
+                              and
+                                const-ints.has(edge-1.get(i-idx))
+                                is-equal(const-ints.get-or(edge-1.get(i-idx), 1), 0)
+                                is-unit-increment-of(inst-map, const-ints, edge-0.get(i-idx), off-id)
+                                is-unit-decrement-of(inst-map, const-ints, edge-0.get(j-idx), rem-id)
+                              hold
+                                walk-relations.push
+                                  make walk-invariant
+                                    bind offset-value, off-id
+                                    bind partner-value, rem-id
+                                    bind length-value, edge-1.get(j-idx)
+                                    bind offset-constant, 0
+                    save j-idx, add(j-idx, 1)
+                save i-idx, add(i-idx, 1)
+
+  # Build predecessor counts and single-predecessor branch
+  # refinements.
+  flex pred-count
+    like hash
+      like number
+      like number
+    make hash
+  flex branch-pred-cond
+    like hash
+      like number
+      like number
+    make hash
+  flex branch-pred-is-then
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk tir-terminator-targets(block.terminator)
+      take tgt
+      pred-count.set(tgt, add(pred-count.get-or(tgt, 0), 1))
+
+    sift block.terminator
+      case branch
+        link condition
+        link then-target
+        link else-target
+        branch-pred-cond.set(then-target, condition)
+        branch-pred-is-then.set(then-target, true)
+        branch-pred-cond.set(else-target, condition)
+        branch-pred-is-then.set(else-target, false)
+
+      miss turn next
+
+  # Rewrite each block using block-local refined intervals &
+  # Walk invariants.
+  flex next-blocks, make list
+
+  walk function.blocks
+    take block
+    flex local-intervals
+      like hash
+        like number
+        like interval-fact
+      make hash
+    flex local-upper-bound
+      like hash
+        like number
+        like number
+      make hash
+    flex slot-upper-bound
+      like hash
+        like number
+        like number
+      make hash
+
+    # Apply dominating single-predecessor branch predicate
+    # refinement!
+    fork test
+      and
+        is-equal(pred-count.get-or(block.id, 0), 1)
+        branch-pred-cond.has(block.id)
+      hold
+        flex cond-id, branch-pred-cond.get-or(block.id, subtract(0, 1))
+        firm is-then, branch-pred-is-then.get-or(block.id, false)
+
+        fork test, inst-map.has(cond-id)
+          hold
+            firm maybe-cond, lookup-inst(inst-map, cond-id)
+
+            sift maybe-cond
+              case some
+                link value, name cond-inst
+                firm maybe-cmp, summarize-cmp(cond-inst.op)
+
+                sift maybe-cmp
+                  case some
+                    link value, name cmp
+
+                    fork test, is-then
+                      hold
+                        sift cmp.kind
+                          case 'lt'
+                            # a < b on then-edge
+                            local-upper-bound.set(cmp.left, cmp.right)
+
+                            fork test, load-slot-of.has(cmp.left)
+                              hold
+                                slot-upper-bound.set
+                                  load-slot-of.get-or(cmp.left, subtract(0, 1))
+                                  cmp.right
+
+                            firm rhs-iv
+                              global-intervals.get-or(cmp.right, unknown-interval())
+
+                            fork test, rhs-iv.has-maximum
+                              hold
+                                firm refined
+                                  make interval-fact
+                                    bind has-minimum, false
+                                    bind minimum-value, 0
+                                    bind has-maximum, true
+                                    bind maximum-value
+                                      subtract(rhs-iv.maximum-value, 1)
+                                    bind non-zero, false
+                                    bind non-negative, false
+
+                                local-intervals.set(cmp.left, refined)
+
+                          case 'le'
+                            firm rhs-iv
+                              global-intervals.get-or(cmp.right, unknown-interval())
+
+                            fork test, rhs-iv.has-maximum
+                              hold
+                                firm refined
+                                  make interval-fact
+                                    bind has-minimum, false
+                                    bind minimum-value, 0
+                                    bind has-maximum, true
+                                    bind maximum-value, rhs-iv.maximum-value
+                                    bind non-zero, false
+                                    bind non-negative, false
+
+                                local-intervals.set(cmp.left, refined)
+
+                          case 'gt'
+                            firm rhs-iv
+                              global-intervals.get-or(cmp.right, unknown-interval())
+
+                            fork test, rhs-iv.has-minimum
+                              hold
+                                firm low-bound, add(rhs-iv.minimum-value, 1)
+                                firm refined
+                                  make interval-fact
+                                    bind has-minimum, true
+                                    bind minimum-value, low-bound
+                                    bind has-maximum, false
+                                    bind maximum-value, 0
+                                    bind non-zero, is-above(low-bound, 0)
+                                    bind non-negative, is-minimum(low-bound, 0)
+
+                                local-intervals.set(cmp.left, refined)
+
+                          case 'ge'
+                            firm rhs-iv
+                              global-intervals.get-or(cmp.right, unknown-interval())
+
+                            fork test, rhs-iv.has-minimum
+                              hold
+                                firm low-bound, rhs-iv.minimum-value
+                                firm refined
+                                  make interval-fact
+                                    bind has-minimum, true
+                                    bind minimum-value, low-bound
+                                    bind has-maximum, false
+                                    bind maximum-value, 0
+                                    bind non-zero, is-above(low-bound, 0)
+                                    bind non-negative, is-minimum(low-bound, 0)
+
+                                local-intervals.set(cmp.left, refined)
+
+                          case 'ne'
+                            fork test
+                              and
+                                const-ints.has(cmp.right)
+                                is-equal(const-ints.get-or(cmp.right, 1), 0)
+                              hold
+                                local-intervals.set cmp.left
+                                  make interval-fact
+                                    bind has-minimum, false
+                                    bind minimum-value, 0
+                                    bind has-maximum, false
+                                    bind maximum-value, 0
+                                    bind non-zero, true
+                                    bind non-negative, false
+
+                          miss save cond-id, cond-id
+                      miss
+                        # False edge: `!(a == 0)` => `a != 0`,
+                        # `!(a <= 0)` => `a > 0`.
+                        sift cmp.kind
+                          case 'eq'
+                            fork test
+                              and
+                                const-ints.has(cmp.right)
+                                is-equal(const-ints.get-or(cmp.right, 1), 0)
+                              hold
+                                local-intervals.set cmp.left
+                                  make interval-fact
+                                    bind has-minimum, false
+                                    bind minimum-value, 0
+                                    bind has-maximum, false
+                                    bind maximum-value, 0
+                                    bind non-zero, true
+                                    bind non-negative, false
+
+                          case 'le'
+                            firm rhs-iv
+                              global-intervals.get-or(cmp.right, unknown-interval())
+
+                            fork test, rhs-iv.has-minimum
+                              hold
+                                firm low-bound, add(rhs-iv.minimum-value, 1)
+
+                                local-intervals.set cmp.left
+                                  make interval-fact
+                                    bind has-minimum, true
+                                    bind minimum-value, low-bound
+                                    bind has-maximum, false
+                                    bind maximum-value, 0
+                                    bind non-zero, is-above(low-bound, 0)
+                                    bind non-negative, is-minimum(low-bound, 0)
+
+                          miss save cond-id, cond-id
+
+                  case none
+                    save cond-id, cond-id
+
+              case none
+                save cond-id, cond-id
+
+    # Helper lookup over merged global + local interval facts.
+    flex mutated-slots-in-block
+      like hash
+        like number
+        like boolean
+      make hash
+    flex next-insts, make list
+
+    walk block.instructions
+      take inst
+      flex emitted-inst, inst
+      flex drop-inst, false
+
+      # Propagate slot counter facts to fresh loads before
+      # mutation!
+      sift inst.op
+        case load
+          link address
+
+          fork test
+            and
+              slot-init-zero.get-or(address, false)
+              slot-only-inc.get-or(address, false)
+            hold
+              firm non-neg-iv
+                make interval-fact
+                  bind has-minimum, true
+                  bind minimum-value, 0
+                  bind has-maximum, false
+                  bind maximum-value, 0
+                  bind non-zero, false
+                  bind non-negative, true
+
+              local-intervals.set inst.result
+                merge-interval(local-intervals.get-or(inst.result, unknown-interval()), non-neg-iv)
+
+              fork test
+                and
+                  slot-upper-bound.has(address)
+                  not(mutated-slots-in-block.get-or(address, false))
+                hold
+                  local-upper-bound.set inst.result
+                    slot-upper-bound.get-or(address, subtract(0, 1))
+
+        case store
+          link address
+          mutated-slots-in-block.set(address, true)
+        miss save drop-inst, false
+
+      sift inst.op
+        case bounds-check
+          link index
+          link length
+          firm idx-iv
+            merge-interval global-intervals.get-or(index, unknown-interval())
+              local-intervals.get-or(index, unknown-interval())
+          firm len-iv
+            merge-interval global-intervals.get-or(length, unknown-interval())
+              local-intervals.get-or(length, unknown-interval())
+          flex proven-upper, false
+          firm local-ub, local-upper-bound.get-or(index, subtract(0, 1))
+          firm global-ub, global-upper-bound.get-or(index, subtract(0, 1))
+
+          fork test, is-equal(local-ub, length)
+            hold
+              save proven-upper, true
+
+          fork test, is-equal(global-ub, length)
+            hold
+              save proven-upper, true
+
+          # Two `span-len` instructions over the same SSA span
+          # value have equal length!
+          fork test, span-len-owner.has(length)
+            hold
+              firm target-span, span-len-owner.get-or(length, subtract(0, 1))
+
+              fork test
+                and
+                  span-len-owner.has(local-ub)
+                  is-equal(span-len-owner.get-or(local-ub, subtract(0, 2)), target-span)
+                hold
+                  save proven-upper, true
+
+              fork test
+                and
+                  span-len-owner.has(global-ub)
+                  is-equal(span-len-owner.get-or(global-ub, subtract(0, 2)), target-span)
+                hold
+                  save proven-upper, true
+
+          fork test
+            and
+              idx-iv.has-maximum
+              len-iv.has-minimum
+              is-below(idx-iv.maximum-value, len-iv.minimum-value)
+            hold
+              save proven-upper, true
+
+          # Check relational Walk invariant: off + rem == len +
+          # k (k <= 0) with rem >= 1!
+          walk walk-relations
+            take rel
+
+            fork test
+              and
+                is-equal(rel.offset-value, index)
+                is-equal(rel.length-value, length)
+                is-maximum(rel.offset-constant, 0)
+              hold
+                firm partner-iv
+                  merge-interval
+                    global-intervals.get-or(rel.partner-value, unknown-interval())
+                    local-intervals.get-or(rel.partner-value, unknown-interval())
+
+                fork test
+                  and
+                    partner-iv.has-minimum
+                    is-minimum(partner-iv.minimum-value, 1)
+                  hold
+                    save proven-upper, true
+
+          fork test, and(idx-iv.non-negative, proven-upper)
+            hold
+              save drop-inst, true
+              save counters.bounds-checks-elided, add(counters.bounds-checks-elided, 1)
+
+        case add-checked
+          link left
+          link right
+          firm left-iv
+            merge-interval global-intervals.get-or(left, unknown-interval())
+              local-intervals.get-or(left, unknown-interval())
+          firm right-iv
+            merge-interval global-intervals.get-or(right, unknown-interval())
+              local-intervals.get-or(right, unknown-interval())
+          flex safe-add, false
+
+          fork test
+            and
+              left-iv.has-minimum
+              left-iv.has-maximum
+              right-iv.has-minimum
+              right-iv.has-maximum
+            hold
+              firm lo-f
+                add to-decimal(left-iv.minimum-value)
+                  to-decimal(right-iv.minimum-value)
+              firm hi-f
+                add to-decimal(left-iv.maximum-value)
+                  to-decimal(right-iv.maximum-value)
+
+              fork test, interval-in-type-bounds(lo-f, hi-f, inst.result-type)
+                hold
+                  save safe-add, true
+
+                  local-intervals.set inst.result
+                    make interval-fact
+                      bind has-minimum, true
+                      bind minimum-value, to-number(lo-f)
+                      bind has-maximum, true
+                      bind maximum-value, to-number(hi-f)
+                      bind non-zero
+                        or
+                          is-above(to-number(lo-f), 0)
+                          is-below(to-number(hi-f), 0)
+                      bind non-negative, is-minimum(to-number(lo-f), 0)
+
+          # Loop counter increment `idx + 1` where
+          # `0 <= idx < span-len` never overflows i64.
+          fork test
+            and
+              not(safe-add)
+              left-iv.non-negative
+              is-equal(const-ints.get-or(right, 0), 1)
+            hold
+              firm ub-local, local-upper-bound.get-or(left, subtract(0, 1))
+              firm ub-global, global-upper-bound.get-or(left, subtract(0, 1))
+
+              fork test
+                or
+                  span-len-ids.get-or(ub-local, false)
+                  span-len-ids.get-or(ub-global, false)
+                hold
+                  save safe-add, true
+
+              # Also safe if `left` is the offset of a Walk
+              # invariant bounded by a span-len!
+              walk walk-relations
+                take rel
+
+                fork test
+                  and
+                    is-equal(rel.offset-value, left)
+                    span-len-ids.get-or(rel.length-value, false)
+                  hold
+                    firm partner-iv
+                      merge-interval
+                        global-intervals.get-or(rel.partner-value, unknown-interval())
+                        local-intervals.get-or(rel.partner-value, unknown-interval())
+
+                    fork test
+                      and
+                        partner-iv.has-minimum
+                        is-minimum(partner-iv.minimum-value, 1)
+                      hold
+                        save safe-add, true
+
+          fork test, safe-add
+            hold
+              save counters.overflow-checks-elided
+                add(counters.overflow-checks-elided, 1)
+              save emitted-inst
+                make tir-instruction
+                  bind result, inst.result
+                  bind result-type, inst.result-type
+                  bind op
+                    make tir-op.add-unchecked
+                      bind left, left
+                      bind right, right
+                  bind proof-proven-safe, true
+                  bind source-label, inst.source-label
+
+        case sub-checked
+          link left
+          link right
+          firm left-iv
+            merge-interval global-intervals.get-or(left, unknown-interval())
+              local-intervals.get-or(left, unknown-interval())
+          firm right-iv
+            merge-interval global-intervals.get-or(right, unknown-interval())
+              local-intervals.get-or(right, unknown-interval())
+          flex safe-sub, false
+
+          fork test
+            and
+              left-iv.has-minimum
+              left-iv.has-maximum
+              right-iv.has-minimum
+              right-iv.has-maximum
+            hold
+              firm lo-f
+                subtract to-decimal(left-iv.minimum-value)
+                  to-decimal(right-iv.maximum-value)
+              firm hi-f
+                subtract to-decimal(left-iv.maximum-value)
+                  to-decimal(right-iv.minimum-value)
+
+              fork test, interval-in-type-bounds(lo-f, hi-f, inst.result-type)
+                hold
+                  save safe-sub, true
+
+                  local-intervals.set inst.result
+                    make interval-fact
+                      bind has-minimum, true
+                      bind minimum-value, to-number(lo-f)
+                      bind has-maximum, true
+                      bind maximum-value, to-number(hi-f)
+                      bind non-zero
+                        or
+                          is-above(to-number(lo-f), 0)
+                          is-below(to-number(hi-f), 0)
+                      bind non-negative, is-minimum(to-number(lo-f), 0)
+
+          # Walk-counter decrement `rem - 1` when `rem >= 1`
+          # stays non-negative and overflow-free.
+          fork test
+            and
+              not(safe-sub)
+              left-iv.has-minimum
+              is-minimum(left-iv.minimum-value, 1)
+              is-equal(const-ints.get-or(right, 0), 1)
+            hold
+              save safe-sub, true
+
+          fork test, safe-sub
+            hold
+              save counters.overflow-checks-elided
+                add(counters.overflow-checks-elided, 1)
+              save emitted-inst
+                make tir-instruction
+                  bind result, inst.result
+                  bind result-type, inst.result-type
+                  bind op
+                    make tir-op.sub-unchecked
+                      bind left, left
+                      bind right, right
+                  bind proof-proven-safe, true
+                  bind source-label, inst.source-label
+
+        case mul-checked
+          link left
+          link right
+          firm left-iv
+            merge-interval global-intervals.get-or(left, unknown-interval())
+              local-intervals.get-or(left, unknown-interval())
+          firm right-iv
+            merge-interval global-intervals.get-or(right, unknown-interval())
+              local-intervals.get-or(right, unknown-interval())
+
+          fork test
+            and
+              left-iv.has-minimum
+              left-iv.has-maximum
+              right-iv.has-minimum
+              right-iv.has-maximum
+            hold
+              firm p1
+                multiply to-decimal(left-iv.minimum-value)
+                  to-decimal(right-iv.minimum-value)
+              firm p2
+                multiply to-decimal(left-iv.minimum-value)
+                  to-decimal(right-iv.maximum-value)
+              firm p3
+                multiply to-decimal(left-iv.maximum-value)
+                  to-decimal(right-iv.minimum-value)
+              firm p4
+                multiply to-decimal(left-iv.maximum-value)
+                  to-decimal(right-iv.maximum-value)
+              firm lo-f, float-min-4(p1, p2, p3, p4)
+              firm hi-f, float-max-4(p1, p2, p3, p4)
+
+              fork test, interval-in-type-bounds(lo-f, hi-f, inst.result-type)
+                hold
+                  save counters.overflow-checks-elided
+                    add(counters.overflow-checks-elided, 1)
+
+                  local-intervals.set inst.result
+                    make interval-fact
+                      bind has-minimum, true
+                      bind minimum-value, to-number(lo-f)
+                      bind has-maximum, true
+                      bind maximum-value, to-number(hi-f)
+                      bind non-zero
+                        or
+                          is-above(to-number(lo-f), 0)
+                          is-below(to-number(hi-f), 0)
+                      bind non-negative, is-minimum(to-number(lo-f), 0)
+
+                  save emitted-inst
+                    make tir-instruction
+                      bind result, inst.result
+                      bind result-type, inst.result-type
+                      bind op
+                        make tir-op.mul-unchecked
+                          bind left, left
+                          bind right, right
+                      bind proof-proven-safe, true
+                      bind source-label, inst.source-label
+
+        case div-checked
+          link left
+          link right
+          firm left-iv
+            merge-interval global-intervals.get-or(left, unknown-interval())
+              local-intervals.get-or(left, unknown-interval())
+          firm right-iv
+            merge-interval global-intervals.get-or(right, unknown-interval())
+              local-intervals.get-or(right, unknown-interval())
+          firm not-neg-one
+            or
+              right-iv.non-negative
+              and(const-ints.has(right), is-unequal(const-ints.get-or(right, subtract(0, 1)), subtract(0, 1)))
+          firm left-not-min
+            and
+              left-iv.has-minimum
+              is-above(left-iv.minimum-value, tir-type-minimum-int(inst.result-type))
+
+          fork test
+            and
+              right-iv.non-zero
+              or(not-neg-one, left-not-min)
+            hold
+              save counters.div-checks-elided, add(counters.div-checks-elided, 1)
+              save emitted-inst
+                make tir-instruction
+                  bind result, inst.result
+                  bind result-type, inst.result-type
+                  bind op
+                    make tir-op.div-unchecked
+                      bind left, left
+                      bind right, right
+                  bind proof-proven-safe, true
+                  bind source-label, inst.source-label
+
+        case rem-checked
+          link left
+          link right
+          firm right-iv
+            merge-interval global-intervals.get-or(right, unknown-interval())
+              local-intervals.get-or(right, unknown-interval())
+
+          fork test, right-iv.non-zero
+            hold
+              save counters.div-checks-elided, add(counters.div-checks-elided, 1)
+              save emitted-inst
+                make tir-instruction
+                  bind result, inst.result
+                  bind result-type, inst.result-type
+                  bind op
+                    make tir-op.rem-unchecked
+                      bind left, left
+                      bind right, right
+                  bind proof-proven-safe, true
+                  bind source-label, inst.source-label
+
+        miss save drop-inst, false
+
+      fork test, not(drop-inst)
+        hold
+          next-insts.push(emitted-inst)
+
+    next-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, next-insts
+        bind terminator, block.terminator
+
+  back
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, next-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+# ---- Pass 3: SCCP (Constant Folding & Branch Pruning) ----
+
+task pass-sccp-function
+  take function, like tir-function
+  take counters, like pass-counters
+  like tir-function
+
+  flex const-ints
+    like hash
+      like number
+      like number
+    make hash
+  flex const-floats
+    like hash
+      like number
+      like float
+    make hash
+  flex const-bools
+    like hash
+      like number
+      like boolean
+    make hash
+  firm subst, make subst-table, bind entries, make hash
+  firm lookup
+    task resolve
+      take value-id, like number
+      like number
+
+      back resolve-subst(subst, value-id)
+
+  # Iterative constant folding + branch pruning over blocks.
+  flex next-blocks, make list
+
+  walk function.blocks
+    take block
+    flex next-insts, make list
+
+    walk block.instructions
+      take inst
+      firm remapped-op, tir-remap-op(inst.op, lookup)
+      flex folded-op, remapped-op
+      flex did-fold, false
+      flex did-subst, false
+
+      sift remapped-op
+        case const-int
+          link value
+          const-ints.set(inst.result, value)
+        case const-float
+          link value
+          const-floats.set(inst.result, value)
+        case const-bool
+          link value
+          const-bools.set(inst.result, value)
+        case copy
+          link source
+          subst.entries.set(inst.result, source)
+
+          save did-subst, true
+
+        case add-checked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm lv, const-ints.get-or(left, 0)
+              firm rv, const-ints.get-or(right, 0)
+              firm sum-f, add(to-decimal(lv), to-decimal(rv))
+
+              fork test, interval-in-type-bounds(sum-f, sum-f, inst.result-type)
+                hold
+                  firm val, to-number(sum-f)
+
+                  const-ints.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case sub-checked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm lv, const-ints.get-or(left, 0)
+              firm rv, const-ints.get-or(right, 0)
+              firm diff-f, subtract(to-decimal(lv), to-decimal(rv))
+
+              fork test, interval-in-type-bounds(diff-f, diff-f, inst.result-type)
+                hold
+                  firm val, to-number(diff-f)
+
+                  const-ints.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case mul-checked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm lv, const-ints.get-or(left, 0)
+              firm rv, const-ints.get-or(right, 0)
+              firm prod-f, multiply(to-decimal(lv), to-decimal(rv))
+
+              fork test, interval-in-type-bounds(prod-f, prod-f, inst.result-type)
+                hold
+                  firm val, to-number(prod-f)
+
+                  const-ints.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case div-checked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm lv, const-ints.get-or(left, 0)
+              firm rv, const-ints.get-or(right, 0)
+
+              fork test
+                and
+                  is-unequal(rv, 0)
+                  not(and(is-equal(lv, tir-type-minimum-int(inst.result-type)), is-equal(rv, subtract(0, 1))))
+                hold
+                  firm val, to-number(divide(to-decimal(lv), to-decimal(rv)))
+
+                  const-ints.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case rem-checked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm lv, const-ints.get-or(left, 0)
+              firm rv, const-ints.get-or(right, 0)
+
+              fork test, is-unequal(rv, 0)
+                hold
+                  firm q, to-number(divide(to-decimal(lv), to-decimal(rv)))
+                  firm val, subtract(lv, multiply(q, rv))
+
+                  const-ints.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case neg-checked
+          link operand
+
+          fork test, const-ints.has(operand)
+            hold
+              firm ov, const-ints.get-or(operand, 0)
+              firm neg-f, subtract(0.0, to-decimal(ov))
+
+              fork test, interval-in-type-bounds(neg-f, neg-f, inst.result-type)
+                hold
+                  firm val, to-number(neg-f)
+
+                  const-ints.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case add-unchecked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val, add(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+            miss
+              fork test
+                and
+                  const-ints.has(right)
+                  is-equal(const-ints.get-or(right, 1), 0)
+                hold
+                  subst.entries.set(inst.result, left)
+
+                  save did-subst, true
+                  save did-fold, true
+                miss
+                  fork test
+                    and
+                      const-ints.has(left)
+                      is-equal(const-ints.get-or(left, 1), 0)
+                    hold
+                      subst.entries.set(inst.result, right)
+
+                      save did-subst, true
+                      save did-fold, true
+
+        case sub-unchecked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                subtract(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+            miss
+              fork test, is-equal(left, right)
+                hold
+                  const-ints.set(inst.result, 0)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, 0
+                      bind result-type, inst.result-type
+                  save did-fold, true
+                miss
+                  fork test
+                    and
+                      const-ints.has(right)
+                      is-equal(const-ints.get-or(right, 1), 0)
+                    hold
+                      subst.entries.set(inst.result, left)
+
+                      save did-subst, true
+                      save did-fold, true
+
+        case mul-unchecked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                multiply(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+            miss
+              fork test
+                or
+                  and(const-ints.has(right), is-equal(const-ints.get-or(right, 1), 0))
+                  and(const-ints.has(left), is-equal(const-ints.get-or(left, 1), 0))
+                hold
+                  const-ints.set(inst.result, 0)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, 0
+                      bind result-type, inst.result-type
+                  save did-fold, true
+                miss
+                  fork test
+                    and
+                      const-ints.has(right)
+                      is-equal(const-ints.get-or(right, 0), 1)
+                    hold
+                      subst.entries.set(inst.result, left)
+
+                      save did-subst, true
+                      save did-fold, true
+                    miss
+                      fork test
+                        and
+                          const-ints.has(left)
+                          is-equal(const-ints.get-or(left, 0), 1)
+                        hold
+                          subst.entries.set(inst.result, right)
+
+                          save did-subst, true
+                          save did-fold, true
+
+        case div-unchecked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm rv, const-ints.get-or(right, 0)
+
+              fork test, is-unequal(rv, 0)
+                hold
+                  firm val
+                    to-number
+                      divide(to-decimal(const-ints.get-or(left, 0)), to-decimal(rv))
+
+                  const-ints.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case rem-unchecked
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm rv, const-ints.get-or(right, 0)
+
+              fork test, is-unequal(rv, 0)
+                hold
+                  firm lv, const-ints.get-or(left, 0)
+                  firm q, to-number(divide(to-decimal(lv), to-decimal(rv)))
+                  firm val, subtract(lv, multiply(q, rv))
+
+                  const-ints.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-int
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case fadd
+          link left
+          link right
+
+          fork test
+            and
+              const-floats.has(left)
+              const-floats.has(right)
+            hold
+              firm val
+                add(const-floats.get-or(left, 0.0), const-floats.get-or(right, 0.0))
+
+              const-floats.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-float
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case fsub
+          link left
+          link right
+
+          fork test
+            and
+              const-floats.has(left)
+              const-floats.has(right)
+            hold
+              firm val
+                subtract const-floats.get-or(left, 0.0), const-floats.get-or(right, 0.0)
+
+              const-floats.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-float
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case fmul
+          link left
+          link right
+
+          fork test
+            and
+              const-floats.has(left)
+              const-floats.has(right)
+            hold
+              firm val
+                multiply const-floats.get-or(left, 0.0), const-floats.get-or(right, 0.0)
+
+              const-floats.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-float
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case fdiv
+          link left
+          link right
+
+          fork test
+            and
+              const-floats.has(left)
+              const-floats.has(right)
+            hold
+              firm rv, const-floats.get-or(right, 0.0)
+
+              fork test, is-unequal(rv, 0.0)
+                hold
+                  firm val, divide(const-floats.get-or(left, 0.0), rv)
+
+                  const-floats.set(inst.result, val)
+
+                  save folded-op
+                    make tir-op.const-float
+                      bind value, val
+                      bind result-type, inst.result-type
+                  save did-fold, true
+
+        case bit-and
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                bitwise-and(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case bit-or
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                bitwise-or(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case bit-xor
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                bitwise-exclusive-or const-ints.get-or(left, 0)
+                  const-ints.get-or(right, 0)
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case shl
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                shift-left(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case shr-signed
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                shift-right(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case shr-unsigned
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                unsigned-shift-right const-ints.get-or(left, 0)
+                  const-ints.get-or(right, 0)
+
+              const-ints.set(inst.result, val)
+
+              save folded-op
+                make tir-op.const-int
+                  bind value, val
+                  bind result-type, inst.result-type
+              save did-fold, true
+
+        case bool-not
+          link operand
+
+          fork test, const-bools.has(operand)
+            hold
+              firm val, not(const-bools.get-or(operand, false))
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        case bool-and
+          link left
+          link right
+
+          fork test
+            and
+              const-bools.has(left)
+              const-bools.has(right)
+            hold
+              firm val
+                and
+                  const-bools.get-or(left, false)
+                  const-bools.get-or(right, false)
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        case bool-or
+          link left
+          link right
+
+          fork test
+            and
+              const-bools.has(left)
+              const-bools.has(right)
+            hold
+              firm val
+                or
+                  const-bools.get-or(left, false)
+                  const-bools.get-or(right, false)
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        case cmp-eq
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                is-equal(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        case cmp-ne
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                is-unequal(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        case cmp-lt
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                is-below(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        case cmp-le
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                is-maximum(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        case cmp-gt
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                is-above(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        case cmp-ge
+          link left
+          link right
+
+          fork test, and(const-ints.has(left), const-ints.has(right))
+            hold
+              firm val
+                is-minimum(const-ints.get-or(left, 0), const-ints.get-or(right, 0))
+
+              const-bools.set(inst.result, val)
+
+              save folded-op, make tir-op.const-bool, bind value, val
+              save did-fold, true
+
+        miss save did-fold, false
+
+      fork test, did-fold
+        hold
+          save counters.constants-folded, add(counters.constants-folded, 1)
+
+      fork test, not(did-subst)
+        hold
+          next-insts.push
+            make tir-instruction
+              bind result, inst.result
+              bind result-type, inst.result-type
+              bind op, folded-op
+              bind proof-proven-safe, or(inst.proof-proven-safe, did-fold)
+              bind source-label, inst.source-label
+
+    # Prune constant branches and switches!
+    firm remapped-term, tir-remap-terminator(block.terminator, lookup)
+    flex pruned-term, remapped-term
+
+    sift remapped-term
+      case branch
+        link condition
+        link then-target
+        link then-arguments
+        link else-target
+        link else-arguments
+
+        fork test, const-bools.has(condition)
+          hold
+            save counters.branches-pruned, add(counters.branches-pruned, 1)
+
+            fork test, const-bools.get-or(condition, false)
+              hold
+                save pruned-term
+                  make tir-terminator.jump
+                    bind target, then-target
+                    bind arguments, then-arguments
+              miss
+                save pruned-term
+                  make tir-terminator.jump
+                    bind target, else-target
+                    bind arguments, else-arguments
+
+      case switch
+        link discriminant
+        link arms
+        link default-target
+        link default-arguments
+
+        fork test, const-ints.has(discriminant)
+          hold
+            firm d-val, const-ints.get-or(discriminant, 0)
+            flex chosen-target, default-target
+            flex chosen-args, default-arguments
+
+            walk arms
+              take arm
+
+              fork test, is-equal(arm.case-value, d-val)
+                hold
+                  save chosen-target, arm.target-block
+                  save chosen-args, arm.target-arguments
+
+            save counters.branches-pruned, add(counters.branches-pruned, 1)
+            save pruned-term
+              make tir-terminator.jump
+                bind target, chosen-target
+                bind arguments, chosen-args
+
+      miss save pruned-term, remapped-term
+
+    next-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, next-insts
+        bind terminator, pruned-term
+
+  firm folded-fn
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, next-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+  back apply-subst-to-function(folded-fn, subst)
+
+# ---- Pass 4: GVN / Local CSE ----
+
+task ordered-pair-key, mark private
+  take tag, like text
+  take left, like number
+  take right, like number
+  take type-key, like text
+  like text
+
+  fork test, is-above(left, right)
+    hold back '{tag}:{right}:{left}:{type-key}'
+
+  back '{tag}:{left}:{right}:{type-key}'
+
+task gvn-expression-key
+  mark private
+  mark roam
+  take inst, like tir-instruction
+  like text
+
+  firm tk, tir-type-name(inst.result-type)
+
+  sift inst.op
+    case const-int
+      link value
+      back 'ci:{value}:{tk}'
+    case const-bool
+      link value
+      back 'cb:{value}'
+    case add-checked
+      link left
+      link right
+      back ordered-pair-key('addc', left, right, tk)
+    case add-unchecked
+      link left
+      link right
+      back ordered-pair-key('addu', left, right, tk)
+    case sub-checked
+      link left
+      link right
+      back 'subc:{left}:{right}:{tk}'
+    case sub-unchecked
+      link left
+      link right
+      back 'subu:{left}:{right}:{tk}'
+    case mul-checked
+      link left
+      link right
+      back ordered-pair-key('mulc', left, right, tk)
+    case mul-unchecked
+      link left
+      link right
+      back ordered-pair-key('mulu', left, right, tk)
+    case div-checked
+      link left
+      link right
+      back 'divc:{left}:{right}:{tk}'
+    case div-unchecked
+      link left
+      link right
+      back 'divu:{left}:{right}:{tk}'
+    case rem-checked
+      link left
+      link right
+      back 'remc:{left}:{right}:{tk}'
+    case rem-unchecked
+      link left
+      link right
+      back 'remu:{left}:{right}:{tk}'
+    case fadd
+      link left
+      link right
+      back ordered-pair-key('fadd', left, right, tk)
+    case fsub
+      link left
+      link right
+      back 'fsub:{left}:{right}:{tk}'
+    case fmul
+      link left
+      link right
+      back ordered-pair-key('fmul', left, right, tk)
+    case fdiv
+      link left
+      link right
+      back 'fdiv:{left}:{right}:{tk}'
+    case bit-and
+      link left
+      link right
+      back ordered-pair-key('band', left, right, tk)
+    case bit-or
+      link left
+      link right
+      back ordered-pair-key('bor', left, right, tk)
+    case bit-xor
+      link left
+      link right
+      back ordered-pair-key('bxor', left, right, tk)
+    case shl
+      link left
+      link right
+      back 'shl:{left}:{right}:{tk}'
+    case shr-signed
+      link left
+      link right
+      back 'shrs:{left}:{right}:{tk}'
+    case shr-unsigned
+      link left
+      link right
+      back 'shru:{left}:{right}:{tk}'
+    case cmp-eq
+      link left
+      link right
+      back ordered-pair-key('eq', left, right, tk)
+    case cmp-ne
+      link left
+      link right
+      back ordered-pair-key('ne', left, right, tk)
+    case cmp-lt
+      link left
+      link right
+      back 'lt:{left}:{right}:{tk}'
+    case cmp-le
+      link left
+      link right
+      back 'le:{left}:{right}:{tk}'
+    case cmp-gt
+      link left
+      link right
+      back 'gt:{left}:{right}:{tk}'
+    case cmp-ge
+      link left
+      link right
+      back 'ge:{left}:{right}:{tk}'
+    case span-ptr
+      link span-value
+      back 'sp:{span-value}'
+    case span-len
+      link span-value
+      back 'sl:{span-value}'
+
+    case gep
+      link base
+      link index
+      link stride
+      link field-offset
+      back 'gep:{base}:{index}:{stride}:{field-offset}'
+
+    miss back ''
+
+task pass-gvn-function, mark roam
+  take function, like tir-function
+  take counters, like pass-counters
+  like tir-function
+
+  firm subst, make subst-table, bind entries, make hash
+  flex next-blocks, make list
+
+  walk function.blocks
+    take block
+    flex value-table
+      like hash
+        like text
+        like number
+      make hash
+    flex next-insts, make list
+
+    walk block.instructions
+      take inst
+      firm lookup
+        task resolve
+          take value-id, like number
+          like number
+
+          back resolve-subst(subst, value-id)
+      firm remapped
+        make tir-instruction
+          bind result, inst.result
+          bind result-type, inst.result-type
+          bind op, tir-remap-op(inst.op, lookup)
+          bind proof-proven-safe, inst.proof-proven-safe
+          bind source-label, inst.source-label
+      firm key, gvn-expression-key(remapped)
+
+      fork test
+        and
+          is-unequal(key, '')
+          is-minimum(remapped.result, 0)
+        hold
+          fork test, value-table.has(key)
+            hold
+              subst.entries.set remapped.result
+                value-table.get-or(key, remapped.result)
+
+              save counters.cse-eliminated, add(counters.cse-eliminated, 1)
+            miss
+              value-table.set(key, remapped.result)
+              next-insts.push(remapped)
+        miss
+          next-insts.push(remapped)
+
+    firm lookup-term
+      task resolve
+        take value-id, like number
+        like number
+
+        back resolve-subst(subst, value-id)
+
+    next-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, next-insts
+        bind terminator, tir-remap-terminator(block.terminator, lookup-term)
+
+  firm cleaned
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, next-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+  back apply-subst-to-function(cleaned, subst)
+
+# ---- Pass 5: TCO (Tail-Call Optimization into Loop Back-Edge) ----
+
+task is-self-tail-call-block, mark private
+  take fn-name, like text
+  take block, like tir-block
+  like boolean
+
+  fork test, is-equal(block.instructions.length, 0)
+    hold back false
+
+  firm last-inst, block.instructions.get(subtract(block.instructions.length, 1))
+
+  sift block.terminator
+    case ret
+      link has-value
+      link value
+
+      sift last-inst.op
+        case tail-call
+          link callee
+
+          fork test, is-equal(callee, fn-name)
+            hold
+              back
+                or
+                  not(has-value)
+                  is-equal(value, last-inst.result)
+
+        case call
+          link callee
+
+          fork test, is-equal(callee, fn-name)
+            hold
+              back
+                or
+                  not(has-value)
+                  is-equal(value, last-inst.result)
+
+        miss back false
+
+    miss back false
+
+  back false
+
+task self-tail-call-arguments, mark private
+  take block, like tir-block
+  like list, like number
+
+  firm last-inst, block.instructions.get(subtract(block.instructions.length, 1))
+
+  sift last-inst.op
+    case tail-call
+      link arguments
+      back arguments
+    case call
+      link arguments
+      back arguments
+    miss
+      flex empty, make list
+      back empty
+
+task pass-tco-function, mark roam
+  take function, like tir-function
+  take counters, like pass-counters
+  like tir-function
+
+  fork test, is-equal(function.blocks.length, 0)
+    hold back function
+
+  # Verify at least one self-tail-call exists and entry block 0
+  # has no predecessors.
+  firm entry-id, function.blocks.get(0).id
+
+  flex has-tail-call, false
+  flex entry-has-pred, false
+
+  walk function.blocks
+    take block
+
+    fork test, is-self-tail-call-block(function.name, block)
+      hold
+        save has-tail-call, true
+
+    walk tir-terminator-targets(block.terminator)
+      take tgt
+
+      fork test, is-equal(tgt, entry-id)
+        hold
+          save entry-has-pred, true
+
+  fork test, or(not(has-tail-call), entry-has-pred)
+    hold back function
+
+  # Compute fresh block ID for the TCO loop header (max existing
+  # block ID + 1).
+  flex max-block-id, 0
+
+  walk function.blocks
+    take block
+
+    fork test, is-above(block.id, max-block-id)
+      hold
+        save max-block-id, block.id
+
+  firm loop-block-id, add(max-block-id, 1)
+
+  # Allocate fresh SSA block parameters on the TCO loop header
+  # mirroring `function.parameters`.
+  flex next-val, function.next-value-id
+  flex loop-params, make list
+  flex entry-jump-args, make list
+  firm param-remap, make subst-table, bind entries, make hash
+
+  walk function.parameters
+    take orig-param
+    firm fresh-id, next-val
+    save next-val, add(next-val, 1)
+
+    param-remap.entries.set(orig-param.value-id, fresh-id)
+    entry-jump-args.push(orig-param.value-id)
+    loop-params.push
+      make tir-block-param
+        bind value-id, fresh-id
+        bind param-type, orig-param.param-type
+        bind name, 'tco-{orig-param.name}'
+
+  firm lookup
+    task resolve
+      take value-id, like number
+      like number
+
+      back resolve-subst(param-remap, value-id)
+
+  # Build new entry trampoline block (same ID as original entry)
+  # jumping to `tco-loop`.
+  flex empty-params, make list
+  flex empty-insts, make list
+  flex new-blocks, make list
+
+  new-blocks.push
+    make tir-block
+      bind id, entry-id
+      bind label, 'tco-entry'
+      bind parameters, empty-params
+      bind instructions, empty-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, loop-block-id
+          bind arguments, entry-jump-args
+
+  # Transform original blocks: original entry becomes
+  # `tco-loop`, tail-calls become back-edge jumps!
+  flex blk-idx, 0
+
+  walk test
+    hook test, is-below(blk-idx, function.blocks.length)
+    hook step
+      firm orig, function.blocks.get(blk-idx)
+      flex target-id, orig.id
+      flex target-label, orig.label
+      flex target-params, orig.parameters
+      fork test, is-equal(blk-idx, 0)
+        hold
+          save target-id, loop-block-id
+          save target-label, 'tco-loop'
+          save target-params, loop-params
+      fork test, is-self-tail-call-block(function.name, orig)
+        hold
+          firm call-args, self-tail-call-arguments(orig)
+          flex remapped-args, make list
+          walk call-args
+            take arg-id
+            remapped-args.push(lookup(arg-id))
+
+          flex trimmed-insts, make list
+          flex keep-count, subtract(orig.instructions.length, 1)
+          flex i-idx, 0
+
+          walk test
+            hook test, is-below(i-idx, keep-count)
+            hook step
+              firm inst, orig.instructions.get(i-idx)
+              trimmed-insts.push
+                make tir-instruction
+                  bind result, inst.result
+                  bind result-type, inst.result-type
+                  bind op, tir-remap-op(inst.op, lookup)
+                  bind proof-proven-safe, inst.proof-proven-safe
+                  bind source-label, inst.source-label
+              save i-idx, add(i-idx, 1)
+
+          save counters.tail-calls-eliminated, add(counters.tail-calls-eliminated, 1)
+
+          new-blocks.push
+            make tir-block
+              bind id, target-id
+              bind label, target-label
+              bind parameters, target-params
+              bind instructions, trimmed-insts
+              bind terminator
+                make tir-terminator.jump
+                  bind target, loop-block-id
+                  bind arguments, remapped-args
+        miss
+          flex remapped-insts, make list
+
+          walk orig.instructions
+            take inst
+            remapped-insts.push
+              make tir-instruction
+                bind result, inst.result
+                bind result-type, inst.result-type
+                bind op, tir-remap-op(inst.op, lookup)
+                bind proof-proven-safe, inst.proof-proven-safe
+                bind source-label, inst.source-label
+
+          new-blocks.push
+            make tir-block
+              bind id, target-id
+              bind label, target-label
+              bind parameters, target-params
+              bind instructions, remapped-insts
+              bind terminator, tir-remap-terminator(orig.terminator, lookup)
+      save blk-idx, add(blk-idx, 1)
+
+  firm provisional
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, new-blocks
+      bind next-value-id, next-val
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+  firm updated-leaf, not(tir-function-has-call(provisional))
+
+  back
+    make tir-function
+      bind name, provisional.name
+      bind parameters, provisional.parameters
+      bind return-type, provisional.return-type
+      bind blocks, provisional.blocks
+      bind next-value-id, provisional.next-value-id
+      bind alloc-zero, provisional.alloc-zero
+      bind leaf, updated-leaf
+      bind calling-convention, provisional.calling-convention
+      bind proof-facts, provisional.proof-facts
+      bind is-exported, provisional.is-exported
+
+# ---- Pass 6: DCE (Unreachable Block & Dead Instruction Removal) ----
+
+task pass-dce-function, mark roam
+  take function, like tir-function
+  take counters, like pass-counters
+  like tir-function
+
+  fork test, is-equal(function.blocks.length, 0)
+    hold back function
+
+  # Step 1: BFS block reachability from entry block.
+  flex reachable
+    like hash
+      like number
+      like boolean
+    make hash
+  flex worklist, make list
+  firm entry-id, function.blocks.get(0).id
+
+  reachable.set(entry-id, true)
+  worklist.push(entry-id)
+
+  flex cursor, 0
+  flex guard, 0
+  firm max-guard, add(multiply(function.blocks.length, 4), 16)
+
+  walk test
+    hook test
+      and
+        is-below(cursor, worklist.length)
+        is-below(guard, max-guard)
+    hook step
+      firm current-id, worklist.get(cursor)
+      save cursor, add(cursor, 1)
+      save guard, add(guard, 1)
+      firm maybe-blk, tir-find-block(function, current-id)
+      sift maybe-blk
+        case some
+          link value, name blk
+
+          walk tir-terminator-targets(blk.terminator)
+            take tgt
+
+            fork test, not(reachable.get-or(tgt, false))
+              hold
+                reachable.set(tgt, true)
+                worklist.push(tgt)
+
+        case none
+          save guard, guard
+
+  flex live-blocks, make list
+
+  walk function.blocks
+    take block
+
+    fork test, reachable.get-or(block.id, false)
+      hold
+        live-blocks.push(block)
+      miss
+        save counters.dce-removed-blocks, add(counters.dce-removed-blocks, 1)
+
+  # Step 2: fixed-point liveness over SSA values in reachable
+  # blocks.
+  flex live-values
+    like hash
+      like number
+      like boolean
+    make hash
+  flex def-inst
+    like hash
+      like number
+      like tir-instruction
+    make hash
+
+  walk live-blocks
+    take block
+
+    walk tir-terminator-uses(block.terminator)
+      take used-id
+      live-values.set(used-id, true)
+
+    walk block.instructions
+      take inst
+
+      fork test, is-minimum(inst.result, 0)
+        hold
+          def-inst.set(inst.result, inst)
+
+      fork test, tir-op-has-side-effects(inst.op)
+        hold
+          walk tir-op-uses(inst.op)
+            take used-id
+            live-values.set(used-id, true)
+
+  flex changed, true
+  flex rounds, 0
+
+  walk test
+    hook test, and(changed, is-below(rounds, 64))
+    hook step
+      save changed, false
+      save rounds, add(rounds, 1)
+      walk live-blocks
+        take block
+
+        walk block.instructions
+          take inst
+
+          fork test
+            and
+              is-minimum(inst.result, 0)
+              live-values.get-or(inst.result, false)
+            hold
+              walk tir-op-uses(inst.op)
+                take used-id
+
+                fork test, not(live-values.get-or(used-id, false))
+                  hold
+                    live-values.set(used-id, true)
+
+                    save changed, true
+
+  # Step 3: drop every dead non-side-effecting instruction.
+  flex cleaned-blocks, make list
+
+  walk live-blocks
+    take block
+    flex kept-insts, make list
+
+    walk block.instructions
+      take inst
+      firm is-live
+        and
+          is-minimum(inst.result, 0)
+          live-values.get-or(inst.result, false)
+      firm must-keep, or(is-live, tir-op-has-side-effects(inst.op))
+
+      fork test, must-keep
+        hold
+          kept-insts.push(inst)
+        miss
+          save counters.dce-removed-instructions
+            add(counters.dce-removed-instructions, 1)
+
+    cleaned-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, kept-insts
+        bind terminator, block.terminator
+
+  back
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, cleaned-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+# ---- full optimization pipeline entry points ----
+
+task optimize-tir-function, mark roam
+  take function, like tir-function
+  take counters, like pass-counters
+  like tir-function
+
+  firm after-sroa, pass-sroa-function(function, counters)
+  firm after-proof-1, pass-proof-elide-function(after-sroa, counters)
+  firm after-sccp-1, pass-sccp-function(after-proof-1, counters)
+  firm after-gvn, pass-gvn-function(after-sccp-1, counters)
+  firm after-proof-2, pass-proof-elide-function(after-gvn, counters)
+  firm after-tco, pass-tco-function(after-proof-2, counters)
+  firm after-sccp-2, pass-sccp-function(after-tco, counters)
+
+  back pass-dce-function(after-sccp-2, counters)
+
+# Optimize an entire `tir-module` and return both the optimized
+# module and telemetry report.
+task optimize-tir-module-with-report, mark roam
+  take module, like tir-module
+  like tir-optimize-result
+
+  firm counters, make-pass-counters()
+  flex opt-functions, make list
+  walk module.functions
+    take item
+    opt-functions.push(optimize-tir-function(item, counters))
+
+  firm total-elided
+    add module.elided-checks
+      add counters.overflow-checks-elided
+        add(counters.div-checks-elided, counters.bounds-checks-elided)
+  firm opt-module
+    make tir-module
+      bind name, module.name
+      bind rodata, module.rodata
+      bind globals, module.globals
+      bind records, module.records
+      bind functions, opt-functions
+      bind fragment-gaps, module.fragment-gaps
+      bind elided-checks, total-elided
+
+  back
+    make tir-optimize-result
+      bind module, opt-module
+      bind report, counters-to-report(counters)
+
+# Optimize a `tir-module`, returning the optimized `tir-module`.
+task optimize-tir-module, mark roam
+  take module, like tir-module
+  like tir-module
+
+  firm result, optimize-tir-module-with-report(module)
+  back result.module

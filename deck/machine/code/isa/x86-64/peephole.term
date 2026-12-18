@@ -1,0 +1,776 @@
+# Sound x86-64 peephole optimizer and constant-pool
+# `r15 + disp8` helper.
+#
+# Passes:
+#
+# - `mov reg, 0` -> `xor reg32, reg32` (2-byte zero-idiom breaking false
+#   dependency chains, skipped whenever the next instruction consumes EFLAGS).
+# - Self-move elimination (`mov r64, r64`, `movaps/movdqa/movss/movsd/movq`,
+#   preserving `mov r32, r32` since 32-bit moves intentionally zero-extend).
+# - Identity arithmetic elimination (`add/sub/or/xor/shift r64, 0`, skipped
+#   whenever the next instruction consumes EFLAGS).
+# - `lea` fusion (`mov dst, base; add/sub dst, imm` -> `lea dst, [base +- imm]`,
+#   `mov dst, base; add dst, index` -> `lea dst, [base + index]`, and
+#   `mov dst, idx; shl dst, 1..3; add dst, base` -> `lea dst, [base + idx*scale]`).
+# - Fallthrough branch elimination (`jmp L; L:` and `jcc L; L:`).
+# - Constant-pool `r15 + disp8` anchoring with deduplication and alignment.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/bytes
+  find bytes
+  find length, name bytes-length
+  find to-hex
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/bytes
+  find byte-sink
+  find byte-sink-offset
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u8
+  find write-u32-le
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./form
+  find mem-base-disp
+  find mem-index
+  find x64-alu-op
+  find x64-inst
+  find x64-mem
+  find x64-reg
+  find x64-reg-code
+  find x64-reg-equals
+  find x64-reg-is-gpr
+  find x64-shift-op
+  find x64-width
+
+# Return true when `inst` reads CPU status flags (EFLAGS)
+# produced by a preceding instruction.
+task inst-reads-flags, mark private
+  take inst, like x64-inst
+  like boolean
+
+  sift inst
+    case jcc-label
+      link condition
+      link target
+      back true
+    case jcc-rel8
+      link condition
+      link offset
+      back true
+    case jcc-rel32
+      link condition
+      link offset
+      back true
+    case setcc-r
+      link condition
+      link destination
+      back true
+
+    case cmovcc-rr
+      link condition
+      link width
+      link destination
+      link source
+      back true
+
+    case cmovcc-rm
+      link condition
+      link width
+      link destination
+      link memory
+      back true
+
+    miss back false
+
+# Return true when the instruction immediately following `index`
+# may read EFLAGS.
+task next-reads-flags, mark private
+  take instructions, like list, like x64-inst
+  take index, like number
+  like boolean
+
+  firm next-index, add(index, 1)
+
+  fork test, is-minimum(next-index, instructions.length)
+    hold back false
+
+  back inst-reads-flags(instructions.get(next-index))
+
+# Return true when `value` fits in a signed 32-bit displacement.
+task fits-i32, mark private
+  take value, like number
+  like boolean
+
+  back
+    and
+      is-minimum(value, subtract(0, 2147483648))
+      is-maximum(value, 2147483647)
+
+# Return true when `operation` is `op-shl`.
+task is-shift-left, mark private
+  take operation, like x64-shift-op
+  like boolean
+
+  sift operation
+    case op-shl
+      back true
+    miss back false
+
+# Return true when `width` is `w64`.
+task is-w64, mark private
+  take width, like x64-width
+  like boolean
+
+  sift width
+    case w64
+      back true
+    miss back false
+
+# Return true when `width` is `w32` or `w64`.
+task is-w32-or-w64, mark private
+  take width, like x64-width
+  like boolean
+
+  sift width
+    case w32
+      back true
+    case w64
+      back true
+    miss back false
+
+# Return true when `inst` is a redundant no-op move or identity
+# arithmetic operation that can be dropped safely at `index`.
+task is-redundant-inst, mark private
+  take instructions, like list, like x64-inst
+  take index, like number
+  like boolean
+
+  firm inst, instructions.get(index)
+
+  sift inst
+    case mov-rr
+      link width
+      link destination
+      link source
+
+      # Preserve 32-bit `mov eax, eax` because it intentionally
+      # zeroes bits 63..32.
+      back
+        and
+          is-w64(width)
+          x64-reg-equals(destination, source)
+
+    case movaps-rr
+      link destination
+      link source
+      back x64-reg-equals(destination, source)
+    case movups-rr
+      link destination
+      link source
+      back x64-reg-equals(destination, source)
+    case movdqa-rr
+      link destination
+      link source
+      back x64-reg-equals(destination, source)
+    case movdqu-rr
+      link destination
+      link source
+      back x64-reg-equals(destination, source)
+    case movss-rr
+      link destination
+      link source
+      back x64-reg-equals(destination, source)
+    case movsd-rr
+      link destination
+      link source
+      back x64-reg-equals(destination, source)
+    case movq-xx
+      link destination
+      link source
+      back x64-reg-equals(destination, source)
+
+    case alu-ri
+      link operation
+      link width
+      link destination
+      link immediate
+
+      fork test, or(not(is-w64(width)), is-unequal(immediate, 0))
+        hold back false
+      fork test, next-reads-flags(instructions, index)
+        hold back false
+
+      sift operation
+        case op-add
+          back true
+        case op-sub
+          back true
+        case op-or
+          back true
+        case op-xor
+          back true
+        miss back false
+
+    case shift-ri
+      link operation
+      link width
+      link destination
+      link count
+
+      fork test, or(not(is-w64(width)), is-unequal(count, 0))
+        hold back false
+
+      back not(next-reads-flags(instructions, index))
+
+    case jmp-label
+      link target
+      firm next-index, add(index, 1)
+
+      fork test, is-minimum(next-index, instructions.length)
+        hold back false
+
+      sift instructions.get(next-index)
+        case label
+          link name
+          back is-equal(target, name)
+        miss back false
+
+    case jcc-label
+      link condition
+      link target
+      firm next-index, add(index, 1)
+
+      fork test, is-minimum(next-index, instructions.length)
+        hold back false
+
+      sift instructions.get(next-index)
+        case label
+          link name
+          back is-equal(target, name)
+        miss back false
+
+    miss back false
+
+# Try to fuse a 3-instruction scaled index pattern:
+# `mov dst, idx; shl dst, 1|2|3; add dst, base` ->
+# `lea dst, [base + idx*scale]`.
+task try-fuse-scaled-lea, mark private
+  take instructions, like list, like x64-inst
+  take index, like number
+  like maybe, head x64-inst
+
+  firm third-index, add(index, 2)
+
+  fork test, is-minimum(third-index, instructions.length)
+    hold back make none
+  fork test, next-reads-flags(instructions, third-index)
+    hold back make none
+
+  sift instructions.get(index)
+    case mov-rr
+      link width
+      link destination
+      link source
+
+      fork test, not(is-w64(width))
+        hold back make none
+
+      # `rsp` cannot be encoded as a SIB index register.
+      fork test, is-equal(x64-reg-code(source), 4)
+        hold back make none
+
+      sift instructions.get(add(index, 1))
+        case shift-ri
+          link operation
+          link width, name shift-width
+          link destination, name shift-dst
+          link count
+
+          fork test, not(is-w64(shift-width))
+            hold back make none
+          fork test, not(x64-reg-equals(destination, shift-dst))
+            hold back make none
+          fork test, not(is-shift-left(operation))
+            hold back make none
+
+          flex scale, 0
+
+          sift count
+            case 1
+              save scale, 2
+            case 2
+              save scale, 4
+            case 3
+              save scale, 8
+            miss back make none
+
+          sift instructions.get(third-index)
+            case alu-rr
+              link operation, name add-op
+              link width, name add-width
+              link destination, name add-dst
+              link source, name base-reg
+
+              fork test, not(is-w64(add-width))
+                hold back make none
+              fork test, not(x64-reg-equals(destination, add-dst))
+                hold back make none
+              fork test, x64-reg-equals(destination, base-reg)
+                hold back make none
+
+              sift add-op
+                case op-add
+                  firm fused
+                    make lea
+                      bind destination, destination
+                      bind memory, mem-index(base-reg, source, scale, 0)
+
+                  back make some, bind value, fused
+
+                miss back make none
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+# Try to fuse a 2-instruction `mov + add/sub` pair into one
+# `lea` instruction:
+#
+# - `mov dst, base; add dst, imm` -> `lea dst, [base + imm]`
+# - `mov dst, base; sub dst, imm` -> `lea dst, [base - imm]`
+# - `mov dst, base; add dst, idx` -> `lea dst, [base + idx]` (when `idx != rsp`)
+task try-fuse-pair-lea, mark private
+  take instructions, like list, like x64-inst
+  take index, like number
+  like maybe, head x64-inst
+
+  firm next-index, add(index, 1)
+
+  fork test, is-minimum(next-index, instructions.length)
+    hold back make none
+  fork test, next-reads-flags(instructions, next-index)
+    hold back make none
+
+  sift instructions.get(index)
+    case mov-rr
+      link width
+      link destination
+      link source
+
+      fork test, not(is-w64(width))
+        hold back make none
+
+      sift instructions.get(next-index)
+        case alu-ri
+          link operation
+          link width, name alu-width
+          link destination, name alu-dst
+          link immediate
+
+          fork test
+            or
+              not(is-w64(alu-width))
+              not(x64-reg-equals(destination, alu-dst))
+            hold back make none
+
+          sift operation
+            case op-add
+              fork test, not(fits-i32(immediate))
+                hold back make none
+
+              firm fused
+                make lea
+                  bind destination, destination
+                  bind memory, mem-base-disp(source, immediate)
+
+              back make some, bind value, fused
+
+            case op-sub
+              firm negated, subtract(0, immediate)
+
+              fork test, not(fits-i32(negated))
+                hold back make none
+
+              firm fused
+                make lea
+                  bind destination, destination
+                  bind memory, mem-base-disp(source, negated)
+
+              back make some, bind value, fused
+
+            miss back make none
+
+        case alu-rr
+          link operation
+          link width, name alu-width
+          link destination, name alu-dst
+          link source, name other-reg
+
+          fork test
+            or
+              not(is-w64(alu-width))
+              not(x64-reg-equals(destination, alu-dst))
+            hold back make none
+          fork test, x64-reg-equals(destination, other-reg)
+            hold back make none
+
+          sift operation
+            case op-add
+              # Avoid encoding `rsp` as the SIB index; swap
+              # base/index if needed.
+              fork test, is-unequal(x64-reg-code(other-reg), 4)
+                hold
+                  firm fused
+                    make lea
+                      bind destination, destination
+                      bind memory, mem-index(source, other-reg, 1, 0)
+
+                  back make some, bind value, fused
+                miss
+                  fork test, is-equal(x64-reg-code(source), 4)
+                    hold back make none
+
+                  firm fused
+                    make lea
+                      bind destination, destination
+                      bind memory, mem-index(other-reg, source, 1, 0)
+
+                  back make some, bind value, fused
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+# Rewrite a single instruction when a shorter or faster
+# equivalent exists: `mov reg, 0` (and `movabs reg, 0`) ->
+# `xor reg32, reg32` (2 bytes, breaks dependency chains,
+# zero-extends to 64 bits; skipped if next reads EFLAGS).
+task rewrite-single-inst, mark private
+  take instructions, like list, like x64-inst
+  take index, like number
+  like x64-inst
+
+  firm inst, instructions.get(index)
+
+  fork test, next-reads-flags(instructions, index)
+    hold back inst
+
+  sift inst
+    case mov-ri
+      link width
+      link destination
+      link immediate
+
+      fork test
+        and(is-w32-or-w64(width), is-equal(immediate, 0))
+        hold
+          back
+            make alu-rr
+              bind operation, make op-xor
+              bind width, make w32
+              bind destination, destination
+              bind source, destination
+
+      back inst
+
+    case movabs-ri64
+      link destination
+      link low
+      link high
+      link symbol
+
+      sift symbol
+        case some
+          link value, name target-symbol
+          back inst
+
+        case none
+          fork test, and(is-equal(low, 0), is-equal(high, 0))
+            hold
+              back
+                make alu-rr
+                  bind operation, make op-xor
+                  bind width, make w32
+                  bind destination, destination
+                  bind source, destination
+
+          back inst
+
+    miss back inst
+
+# Run one pass of x86-64 peephole optimizations over
+# `instructions`.
+task peephole-x64-once, mark private
+  take instructions, like list, like x64-inst
+  like list, like x64-inst
+
+  firm total, instructions.length
+
+  flex result, make list
+  flex index, 0
+  flex skip-remaining, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook step
+      fork test, is-above(skip-remaining, 0)
+        hold
+          save skip-remaining, subtract(skip-remaining, 1)
+        miss
+          fork test, is-redundant-inst(instructions, index)
+            hold
+              save skip-remaining, 0
+            miss
+              sift try-fuse-scaled-lea(instructions, index)
+                case some
+                  link value, name fused-scaled
+                  result.push(fused-scaled)
+
+                  save skip-remaining, 2
+
+                case none
+                  sift try-fuse-pair-lea(instructions, index)
+                    case some
+                      link value, name fused-pair
+                      result.push(fused-pair)
+
+                      save skip-remaining, 1
+                    case none
+                      result.push(rewrite-single-inst(instructions, index))
+      save index, add(index, 1)
+
+  back result
+
+# Run x86-64 peephole optimizations to fixpoint (bounded at 4
+# passes).
+task peephole-x64
+  take instructions, like list, like x64-inst
+  like list, like x64-inst
+
+  flex current, instructions
+  flex converged, false
+  flex pass, 0
+
+  walk test
+    hook test, is-below(pass, 4)
+    hook step
+      fork test, not(converged)
+        hold
+          firm next, peephole-x64-once(current)
+          firm prev-len, current.length
+          save current, next
+
+          fork test, is-equal(next.length, prev-len)
+            hold
+              save converged, true
+      save pass, add(pass, 1)
+
+  back current
+
+# ---- Constant-pool `r15 + disp8` anchoring helper ----
+#
+# Packs deduplicated 4/8/16-byte constants into a contiguous
+# read-only pool anchored at `r15` (with an optional bias such
+# as `+128` so offsets `-128..+127` cover 256 bytes of constants
+# using compact 1-byte `disp8` encodings).
+
+form x64-const-pool, mark shared
+  link sink, like byte-sink
+  link bias, like number
+  link entries
+    like hash
+      like text
+      like number
+
+# Create a new constant pool anchored at `r15` with `bias` (pass
+# `0` for `[r15 + offset]` or `128` to span 256 bytes using
+# signed `disp8`).
+task make-x64-const-pool
+  take bias, like number
+  like x64-const-pool
+
+  back
+    make x64-const-pool
+      bind sink, make-byte-sink()
+      bind bias, bias
+      bind entries, make hash
+
+# Align the pool cursor up to `alignment` bytes (power of two).
+task align-pool, mark private
+  take pool, like x64-const-pool
+  take alignment, like number
+  like number
+
+  firm cur, byte-sink-offset(pool.sink)
+
+  fork test, is-maximum(alignment, 1)
+    hold back cur
+
+  firm remainder, modulo(cur, alignment)
+
+  fork test, is-equal(remainder, 0)
+    hold back cur
+
+  firm pad, subtract(alignment, remainder)
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, pad)
+    hook step
+      write-u8(pool.sink, 0)
+      save step, add(step, 1)
+
+  back byte-sink-offset(pool.sink)
+
+# Intern raw constant bytes at `alignment` and return the byte
+# offset from the start of the pool.
+task const-pool-intern
+  take pool, like x64-const-pool
+  take data, like bytes
+  take alignment, like number
+  like number
+
+  firm key, '{alignment}:{to-hex(data)}'
+
+  fork test, pool.entries.has(key)
+    hold back pool.entries.get(key)
+
+  firm offset, align-pool(pool, alignment)
+
+  write-bytes(pool.sink, data)
+  pool.entries.set(key, offset)
+
+  back offset
+
+# Intern one 32-bit little-endian constant (for `u32` / `i32` /
+# IEEE-754 `f32` bits).
+task const-pool-add-u32
+  take pool, like x64-const-pool
+  take bits, like number
+  like number
+
+  firm temp, make-byte-sink()
+
+  write-u32-le(temp, bitwise-and(bits, 4294967295))
+
+  back
+    const-pool-intern
+      bind pool, pool
+      bind data, finish-bytes(temp)
+      bind alignment, 4
+
+# Intern one 64-bit little-endian constant split into
+# `(low, high)` 32-bit halves.
+task const-pool-add-u64
+  take pool, like x64-const-pool
+  take low, like number
+  take high, like number
+  like number
+
+  firm temp, make-byte-sink()
+
+  write-u32-le(temp, bitwise-and(low, 4294967295))
+  write-u32-le(temp, bitwise-and(high, 4294967295))
+
+  back
+    const-pool-intern
+      bind pool, pool
+      bind data, finish-bytes(temp)
+      bind alignment, 8
+
+# Intern a 16-byte aligned SIMD `f32x4` constant from four
+# 32-bit IEEE-754 bit lanes.
+task const-pool-add-f32x4
+  take pool, like x64-const-pool
+  take lane-0, like number
+  take lane-1, like number
+  take lane-2, like number
+  take lane-3, like number
+  like number
+
+  firm temp, make-byte-sink()
+
+  write-u32-le(temp, bitwise-and(lane-0, 4294967295))
+  write-u32-le(temp, bitwise-and(lane-1, 4294967295))
+  write-u32-le(temp, bitwise-and(lane-2, 4294967295))
+  write-u32-le(temp, bitwise-and(lane-3, 4294967295))
+
+  back
+    const-pool-intern
+      bind pool, pool
+      bind data, finish-bytes(temp)
+      bind alignment, 16
+
+# Build the `[r15 + (offset - bias)]` memory operand for a
+# pooled constant. When `offset - bias` is in `-128..127`, the
+# encoder emits a compact `disp8`.
+task const-pool-mem-r15
+  take pool, like x64-const-pool
+  take offset, like number
+  like x64-mem
+
+  firm pool-base, make r15
+  back mem-base-disp(pool-base, subtract(offset, pool.bias))
+
+# Emit a `movss destination, [r15 + disp]` instruction loading a
+# pooled scalar f32.
+task const-pool-load-ss
+  take pool, like x64-const-pool
+  take destination, like x64-reg
+  take offset, like number
+  like x64-inst
+
+  back
+    make movss-rm
+      bind destination, destination
+      bind memory, const-pool-mem-r15(pool, offset)
+
+# Emit a `movsd destination, [r15 + disp]` instruction loading a
+# pooled scalar f64.
+task const-pool-load-sd
+  take pool, like x64-const-pool
+  take destination, like x64-reg
+  take offset, like number
+  like x64-inst
+
+  back
+    make movsd-rm
+      bind destination, destination
+      bind memory, const-pool-mem-r15(pool, offset)
+
+# Emit a `movaps destination, [r15 + disp]` instruction loading
+# a pooled 16-byte vector.
+task const-pool-load-ps
+  take pool, like x64-const-pool
+  take destination, like x64-reg
+  take offset, like number
+  like x64-inst
+
+  back
+    make movaps-rm
+      bind destination, destination
+      bind memory, const-pool-mem-r15(pool, offset)
+
+# Materialize the finalized read-only constant pool bytes.
+task const-pool-bytes
+  take pool, like x64-const-pool
+  like bytes
+
+  back finish-bytes(pool.sink)

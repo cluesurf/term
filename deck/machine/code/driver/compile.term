@@ -1,0 +1,806 @@
+# End-to-End Native Compiler Driver for `@term/machine`.
+#
+# Drives a Term AST (`list<statement>`) or Region-SSA `tir-module`
+# through the complete pure-Term native compilation pipeline with
+# zero external compilers, linkers, assemblers, or signers:
+#
+#   1. AST -> Region-SSA TIR (`tir/lower`)
+#   2. SSA Optimization: SROA, Proof-Guided Elision, SCCP, GVN,
+#      TCO, DCE (`tir/pass`)
+#   3. TIR -> Target-Neutral Machine LIR (`driver/select`)
+#   4. Target Legalization & Cold Trap Outlining (`lir/legalize`)
+#   5. Multi-ABI Parameter/Return & Frame Lowering (`lir/abi`)
+#   6. Register Allocation: Tier 0 LSRA (`regalloc/linear-scan`)
+#      or Tier 1 Iterated Register Coalescing (`regalloc/coalesce`)
+#      with fail-closed interference & clobber verification
+#   7. ISA Emission, Peephole Optimization, `.s` Assembly, and
+#      Bit-Exact Encoding (`driver/emit-aarch64`, `driver/emit-x86-64`)
+#   8. Native Container Linking & Self-Verification (`emit/macho`
+#      with pure-Term SHA-256 `LC_CODE_SIGNATURE`, `emit/elf`
+#      strict W^X / tiny PIE, `emit/pe` PE32+ IAT, plus
+#      `@term/audit/dock-audit` fail-closed binary audit).
+
+load @term/audit/dock-audit
+  find audit-native-binary
+
+load @term/base/bytes
+  find bytes
+  find from-text
+  find length, name bytes-length
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/compile/node
+  find statement
+
+load ../tir/form
+  find tir-find-function
+  find tir-module
+
+load ../tir/lower
+  find lower-program
+
+load ../tir/pass
+  find optimize-tir-module-with-report
+
+load ../lir/form
+  find lir-module
+  find target-by-name
+  find target-spec
+
+load ../lir/legalize
+  find legalize-function
+
+load ../lir/abi
+  find lower-abi-prologue-epilogue
+  find plan-function-frame
+
+load ../regalloc/linear-scan
+  find alloc-result
+  find allocate-linear-scan
+
+load ../regalloc/coalesce
+  find allocate-coalescing
+
+load ../isa/aarch64/form
+  find a64-reloc-kind
+
+load ../isa/x86-64/form
+  find x64-reloc-kind
+
+load ../emit/macho
+  find emit-macho-executable
+  find macho-architecture
+  find macho-image-input
+  find macho-relocation
+  find macho-relocation-kind
+  find macho-section-kind
+  find macho-symbol
+  find verify-macho-code-signature
+
+load ../emit/elf
+  find elf-file-kind
+  find elf-image-input
+  find elf-machine
+  find elf-relocation
+  find elf-relocation-kind
+  find elf-section-kind
+  find elf-symbol
+  find emit-elf-executable
+  find verify-elf-wx-invariants
+
+load ../emit/pe
+  find emit-pe-executable
+  find pe-architecture
+  find pe-image-input
+  find pe-subsystem
+  find verify-pe-headers
+
+load ./select
+  find select-tir-module-to-lir
+
+load ./emit-aarch64
+  find allocated-lir-function
+  find emit-a64-module
+  find emitted-a64-module
+
+load ./emit-x86-64
+  find emit-x64-module
+  find emitted-x64-module
+  find x64-os-kind
+
+# ---- public compiler option & result forms ----
+
+# Configuration controlling target triple, register-allocation tier,
+# entry symbol, assembly text generation, hot-patch slot padding,
+# and tiny static PIE ELF emission.
+form machine-compile-options
+  link target-name, like text
+    fall 'aarch64-darwin'
+  link tier, like number
+    fall 0
+  link entry-name, like text
+    fall 'main'
+  link emit-asm, like boolean
+    fall true
+  link hot-patch-slots, like boolean
+    fall false
+  link tiny-elf, like boolean
+    fall false
+
+# Complete output of a native machine compilation run.
+form machine-compile-result
+  link ok, like boolean
+  link binary, like bytes
+  link assembly, like text
+  link entry-symbol, like text
+  link code-size, like number
+  link binary-size, like number
+  link proof-elided-checks, like number
+  link audit-passed, like boolean
+  link diagnostics, like list, like text
+
+# Construct default `machine-compile-options` for `target-name`.
+task default-machine-compile-options
+  take target-name, like text
+  like machine-compile-options
+
+  back
+    make machine-compile-options
+      bind target-name, target-name
+      bind tier, 0
+      bind entry-name, 'main'
+      bind emit-asm, true
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+# ---- internal helpers ----
+
+task make-error-result, mark private
+  take diagnostics, like list, like text
+  take proof-elided, like number
+  like machine-compile-result
+
+  back
+    make machine-compile-result
+      bind ok, false
+      bind binary, from-text('')
+      bind assembly, ''
+      bind entry-symbol, ''
+      bind code-size, 0
+      bind binary-size, 0
+      bind proof-elided-checks, proof-elided
+      bind audit-passed, false
+      bind diagnostics, diagnostics
+
+# Run legalization, ABI parameter/return lowering, and Tier 0/1
+# register allocation over every function in `lir-mod`, failing
+# closed if any interference conflict or clobber violation occurs.
+task allocate-lir-module
+  mark private
+  mark roam
+  take lir-mod, like lir-module
+  take tier, like number
+  take diagnostics, like list, like text
+  like list, like allocated-lir-function
+
+  firm target, lir-mod.target
+  flex allocated, like list, like allocated-lir-function
+    make list
+
+  walk lir-mod.functions
+    take func
+    firm leg-res, legalize-function(func, target)
+    flex empty-callee, make list
+    firm frame-plan
+      plan-function-frame
+        bind func, leg-res.function
+        bind target, target
+        bind used-regs, empty-callee
+        bind spill-slots, 0
+        bind outgoing-arg-slots, 0
+        bind zero-page-base, 0
+    firm abi-fn, lower-abi-prologue-epilogue(leg-res.function, target, frame-plan)
+    flex alloc, allocate-linear-scan(abi-fn, target)
+
+    fork test, is-unequal(tier, 0)
+      hold
+        firm t1, allocate-coalescing(abi-fn, target)
+        save alloc, t1.alloc
+
+    fork test, is-above(alloc.conflicts, 0)
+      hold
+        diagnostics.push('register allocation conflict in {func.name}: {alloc.conflicts} conflicts')
+
+    fork test, is-above(alloc.clobber-violations, 0)
+      hold
+        diagnostics.push('register allocation clobber violation in {func.name}: {alloc.clobber-violations} violations')
+
+    allocated.push
+      make allocated-lir-function
+        bind function, alloc.function
+        bind used-callee-saved, alloc.used-callee-saved
+        bind spill-slot-count, alloc.spill-slot-count
+
+  back allocated
+
+# Convert AArch64 emitted symbols & relocations and wrap into a
+# signed 64-bit Apple Silicon Mach-O executable.
+task link-a64-macho
+  mark private
+  mark roam
+  take emitted, like emitted-a64-module
+  take proof-elided, like number
+  take diagnostics, like list, like text
+  like machine-compile-result
+
+  firm empty-bytes, from-text('')
+  flex symbols, like list, like macho-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+    symbols.push
+      make macho-symbol
+        bind name, sym.name
+        bind section, make macho-section-kind.text
+        bind offset, sym.offset
+        bind is-external, sym.is-external
+
+  flex relocations, like list, like macho-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+    sift rel.kind
+      case b26
+        relocations.push
+          make macho-relocation
+            bind kind, make macho-relocation-kind.aarch64-call-26
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case adrp21
+        relocations.push
+          make macho-relocation
+            bind kind, make macho-relocation-kind.aarch64-adr-21
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      miss turn next
+
+  flex no-imports, like list, like text
+    make list
+  firm macho-res
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make macho-architecture.aarch64
+        bind identifier, 'term-machine'
+        bind text-bytes, emitted.text-bytes
+        bind const-bytes, empty-bytes
+        bind cstring-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, emitted.entry-offset
+        bind entry-symbol-name, emitted.entry-symbol
+        bind symbols, symbols
+        bind relocations, relocations
+        bind libsystem-imports, no-imports
+
+  firm sig-ok, verify-macho-code-signature(macho-res.binary)
+
+  fork test, not(sig-ok)
+    hold
+      diagnostics.push('Mach-O LC_CODE_SIGNATURE verification failed')
+
+  flex allowed, like list, like text
+    make list
+  allowed.push('main')
+
+  firm audit, audit-native-binary(macho-res.binary, allowed)
+
+  fork test, not(audit.passed)
+    hold
+      walk audit.findings
+        take finding
+        diagnostics.push('dock-audit ({finding.kind}): {finding.detail}')
+
+  firm passed, and(sig-ok, audit.passed, is-equal(diagnostics.length, 0))
+
+  back
+    make machine-compile-result
+      bind ok, passed
+      bind binary, macho-res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, bytes-length(emitted.text-bytes)
+      bind binary-size, bytes-length(macho-res.binary)
+      bind proof-elided-checks, proof-elided
+      bind audit-passed, and(sig-ok, audit.passed)
+      bind diagnostics, diagnostics
+
+# Convert AArch64 emitted symbols & relocations and wrap into a
+# strict W^X or tiny static PIE Linux AArch64 ELF64 executable.
+task link-a64-elf
+  mark private
+  mark roam
+  take emitted, like emitted-a64-module
+  take tiny-elf, like boolean
+  take proof-elided, like number
+  take diagnostics, like list, like text
+  like machine-compile-result
+
+  firm empty-bytes, from-text('')
+  flex symbols, like list, like elf-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+    symbols.push
+      make elf-symbol
+        bind name, sym.name
+        bind section, make elf-section-kind.text
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-global, sym.is-external
+
+  flex relocations, like list, like elf-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+    sift rel.kind
+      case b26
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.aarch64-call-26
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case adrp21
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.aarch64-adr-21
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      miss turn next
+
+  firm file-kind
+    fork test, tiny-elf
+      hold make elf-file-kind.static-pie
+      miss make elf-file-kind.executable
+  firm elf-res
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make elf-machine.aarch64
+        bind kind, file-kind
+        bind text-bytes, emitted.text-bytes
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, emitted.entry-offset
+        bind entry-symbol-name, emitted.entry-symbol
+        bind symbols, symbols
+        bind relocations, relocations
+        bind tiny-mode, tiny-elf
+
+  firm wx-ok, verify-elf-wx-invariants(elf-res.binary)
+
+  fork test, not(wx-ok)
+    hold
+      diagnostics.push('ELF64 W^X invariant verification failed')
+
+  flex audit-ok, wx-ok
+
+  fork test, not(tiny-elf)
+    hold
+      flex allowed, like list, like text
+        make list
+      allowed.push('_start')
+
+      firm audit, audit-native-binary(elf-res.binary, allowed)
+      save audit-ok, and(wx-ok, audit.passed)
+
+      fork test, not(audit.passed)
+        hold
+          walk audit.findings
+            take finding
+            diagnostics.push('dock-audit ({finding.kind}): {finding.detail}')
+
+  firm passed, and(audit-ok, is-equal(diagnostics.length, 0))
+
+  back
+    make machine-compile-result
+      bind ok, passed
+      bind binary, elf-res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, bytes-length(emitted.text-bytes)
+      bind binary-size, bytes-length(elf-res.binary)
+      bind proof-elided-checks, proof-elided
+      bind audit-passed, audit-ok
+      bind diagnostics, diagnostics
+
+# Convert x86-64 emitted symbols & relocations and wrap into a
+# strict W^X or tiny static PIE Linux x86-64 ELF64 executable.
+task link-x64-elf
+  mark private
+  mark roam
+  take emitted, like emitted-x64-module
+  take tiny-elf, like boolean
+  take proof-elided, like number
+  take diagnostics, like list, like text
+  like machine-compile-result
+
+  firm empty-bytes, from-text('')
+  flex symbols, like list, like elf-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+    symbols.push
+      make elf-symbol
+        bind name, sym.name
+        bind section, make elf-section-kind.text
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-global, sym.is-external
+
+  flex relocations, like list, like elf-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+    sift rel.kind
+      case rel32
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case rip32
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case abs64
+        relocations.push
+          make elf-relocation
+            bind kind, make elf-relocation-kind.x86-64-absolute-64
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+
+  firm file-kind
+    fork test, tiny-elf
+      hold make elf-file-kind.static-pie
+      miss make elf-file-kind.executable
+  firm elf-res
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make elf-machine.x86-64
+        bind kind, file-kind
+        bind text-bytes, emitted.text-bytes
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, emitted.entry-offset
+        bind entry-symbol-name, emitted.entry-symbol
+        bind symbols, symbols
+        bind relocations, relocations
+        bind tiny-mode, tiny-elf
+
+  firm wx-ok, verify-elf-wx-invariants(elf-res.binary)
+
+  fork test, not(wx-ok)
+    hold
+      diagnostics.push('ELF64 W^X invariant verification failed')
+
+  flex audit-ok, wx-ok
+
+  fork test, not(tiny-elf)
+    hold
+      flex allowed, like list, like text
+        make list
+      allowed.push('_start')
+
+      firm audit, audit-native-binary(elf-res.binary, allowed)
+      save audit-ok, and(wx-ok, audit.passed)
+
+      fork test, not(audit.passed)
+        hold
+          walk audit.findings
+            take finding
+            diagnostics.push('dock-audit ({finding.kind}): {finding.detail}')
+
+  firm passed, and(audit-ok, is-equal(diagnostics.length, 0))
+
+  back
+    make machine-compile-result
+      bind ok, passed
+      bind binary, elf-res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, bytes-length(emitted.text-bytes)
+      bind binary-size, bytes-length(elf-res.binary)
+      bind proof-elided-checks, proof-elided
+      bind audit-passed, audit-ok
+      bind diagnostics, diagnostics
+
+# Convert x86-64 emitted symbols & relocations and wrap into a
+# signed macOS x86-64 Mach-O executable.
+task link-x64-macho
+  mark private
+  mark roam
+  take emitted, like emitted-x64-module
+  take proof-elided, like number
+  take diagnostics, like list, like text
+  like machine-compile-result
+
+  firm empty-bytes, from-text('')
+  flex symbols, like list, like macho-symbol
+    make list
+
+  walk emitted.symbols
+    take sym
+    symbols.push
+      make macho-symbol
+        bind name, sym.name
+        bind section, make macho-section-kind.text
+        bind offset, sym.offset
+        bind is-external, sym.is-external
+
+  flex relocations, like list, like macho-relocation
+    make list
+
+  walk emitted.relocations
+    take rel
+    sift rel.kind
+      case rel32
+        relocations.push
+          make macho-relocation
+            bind kind, make macho-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case rip32
+        relocations.push
+          make macho-relocation
+            bind kind, make macho-relocation-kind.x86-64-relative-32
+            bind at-offset, rel.offset
+            bind target-symbol, rel.symbol
+            bind addend, rel.addend
+      case abs64
+        turn next
+
+  flex no-imports, like list, like text
+    make list
+  firm macho-res
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make macho-architecture.x86-64
+        bind identifier, 'term-machine'
+        bind text-bytes, emitted.text-bytes
+        bind const-bytes, empty-bytes
+        bind cstring-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, emitted.entry-offset
+        bind entry-symbol-name, emitted.entry-symbol
+        bind symbols, symbols
+        bind relocations, relocations
+        bind libsystem-imports, no-imports
+
+  firm sig-ok, verify-macho-code-signature(macho-res.binary)
+
+  fork test, not(sig-ok)
+    hold
+      diagnostics.push('Mach-O LC_CODE_SIGNATURE verification failed')
+
+  flex allowed, like list, like text
+    make list
+  allowed.push('main')
+
+  firm audit, audit-native-binary(macho-res.binary, allowed)
+
+  fork test, not(audit.passed)
+    hold
+      walk audit.findings
+        take finding
+        diagnostics.push('dock-audit ({finding.kind}): {finding.detail}')
+
+  firm passed, and(sig-ok, audit.passed, is-equal(diagnostics.length, 0))
+
+  back
+    make machine-compile-result
+      bind ok, passed
+      bind binary, macho-res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, bytes-length(emitted.text-bytes)
+      bind binary-size, bytes-length(macho-res.binary)
+      bind proof-elided-checks, proof-elided
+      bind audit-passed, and(sig-ok, audit.passed)
+      bind diagnostics, diagnostics
+
+# Wrap pre-linked Windows x86-64 `.text` into a PE32+ executable
+# with a minimal `kernel32.dll` IAT and verify headers + dock-audit.
+task link-x64-pe
+  mark private
+  mark roam
+  take emitted, like emitted-x64-module
+  take proof-elided, like number
+  take diagnostics, like list, like text
+  like machine-compile-result
+
+  firm empty-bytes, from-text('')
+  flex default-imports, like list, like text
+    make list
+  firm pe-res
+    emit-pe-executable
+      make pe-image-input
+        bind architecture, make pe-architecture.x86-64
+        bind subsystem, make pe-subsystem.console
+        bind text-bytes, emitted.text-bytes
+        bind rdata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind entry-offset, emitted.entry-offset
+        bind import-dll, 'kernel32.dll'
+        bind import-symbols, default-imports
+
+  firm headers-ok, verify-pe-headers(pe-res.binary)
+
+  fork test, not(headers-ok)
+    hold
+      diagnostics.push('PE32+ header verification failed')
+
+  flex allowed, like list, like text
+    make list
+  firm audit, audit-native-binary(pe-res.binary, allowed)
+
+  fork test, not(audit.passed)
+    hold
+      walk audit.findings
+        take finding
+        diagnostics.push('dock-audit ({finding.kind}): {finding.detail}')
+
+  firm passed, and(headers-ok, audit.passed, is-equal(diagnostics.length, 0))
+
+  back
+    make machine-compile-result
+      bind ok, passed
+      bind binary, pe-res.binary
+      bind assembly, emitted.assembly
+      bind entry-symbol, emitted.entry-symbol
+      bind code-size, bytes-length(emitted.text-bytes)
+      bind binary-size, bytes-length(pe-res.binary)
+      bind proof-elided-checks, proof-elided
+      bind audit-passed, and(headers-ok, audit.passed)
+      bind diagnostics, diagnostics
+
+# ---- public compilation entry points ----
+
+# Compile a Region-SSA `tir-module` end to end into a standalone
+# verified native executable (Mach-O, ELF64, or PE32+) plus
+# optional `.s` assembly.
+task compile-tir-to-machine, mark roam
+  take mod, like tir-module
+  take opts, like machine-compile-options
+  like machine-compile-result
+
+  flex diagnostics, like list, like text
+    make list
+
+  fork test, is-above(mod.fragment-gaps.length, 0)
+    hold
+      walk mod.fragment-gaps
+        take gap
+        diagnostics.push('fragment gap in {gap.function-name} ({gap.construct}): {gap.reason}')
+      back make-error-result(diagnostics, mod.elided-checks)
+
+  firm opt-res, optimize-tir-module-with-report(mod)
+  firm opt-mod, opt-res.module
+  firm proof-elided, opt-mod.elided-checks
+
+  firm maybe-entry, tir-find-function(opt-mod, opts.entry-name)
+
+  sift maybe-entry
+    case none
+      diagnostics.push('entry function "{opts.entry-name}" not found in module')
+      back make-error-result(diagnostics, proof-elided)
+    case some
+      save diagnostics, diagnostics
+
+  firm maybe-target, target-by-name(opts.target-name)
+
+  sift maybe-target
+    case none
+      diagnostics.push('unsupported target "{opts.target-name}"')
+      back make-error-result(diagnostics, proof-elided)
+    case some
+      link value, name target
+      firm lir-mod, select-tir-module-to-lir(opt-mod, target)
+      firm allocated, allocate-lir-module(lir-mod, opts.tier, diagnostics)
+
+      fork test, is-above(diagnostics.length, 0)
+        hold back make-error-result(diagnostics, proof-elided)
+
+      sift opts.target-name
+        case 'aarch64-darwin'
+          firm emitted
+            emit-a64-module
+              bind functions, allocated
+              bind entry-name, opts.entry-name
+              bind is-macos, true
+              bind hot-patch-slots, opts.hot-patch-slots
+              bind emit-asm, opts.emit-asm
+          back link-a64-macho(emitted, proof-elided, diagnostics)
+
+        case 'aarch64-linux'
+          firm emitted
+            emit-a64-module
+              bind functions, allocated
+              bind entry-name, opts.entry-name
+              bind is-macos, false
+              bind hot-patch-slots, opts.hot-patch-slots
+              bind emit-asm, opts.emit-asm
+          back link-a64-elf(emitted, opts.tiny-elf, proof-elided, diagnostics)
+
+        case 'x86-64-linux'
+          firm os-linux, make x64-os-kind.linux
+          firm emitted
+            emit-x64-module
+              bind functions, allocated
+              bind target, target
+              bind entry-name, opts.entry-name
+              bind os-kind, os-linux
+              bind hot-patch-slots, opts.hot-patch-slots
+              bind emit-asm, opts.emit-asm
+          back link-x64-elf(emitted, opts.tiny-elf, proof-elided, diagnostics)
+
+        case 'x86-64-darwin'
+          firm os-macos, make x64-os-kind.macos
+          firm emitted
+            emit-x64-module
+              bind functions, allocated
+              bind target, target
+              bind entry-name, opts.entry-name
+              bind os-kind, os-macos
+              bind hot-patch-slots, opts.hot-patch-slots
+              bind emit-asm, opts.emit-asm
+          back link-x64-macho(emitted, proof-elided, diagnostics)
+
+        case 'x86-64-windows'
+          firm os-win, make x64-os-kind.windows
+          firm emitted
+            emit-x64-module
+              bind functions, allocated
+              bind target, target
+              bind entry-name, opts.entry-name
+              bind os-kind, os-win
+              bind hot-patch-slots, opts.hot-patch-slots
+              bind emit-asm, opts.emit-asm
+          back link-x64-pe(emitted, proof-elided, diagnostics)
+
+        miss
+          diagnostics.push('target "{opts.target-name}" does not have a native executable emitter wired in driver/compile')
+          back make-error-result(diagnostics, proof-elided)
+
+# Compile a Term AST (`list<statement>`) directly into a standalone
+# verified native executable via `lower-program` and
+# `compile-tir-to-machine`.
+task compile-statements-to-machine, mark roam
+  take stmts, like list, like statement
+  take opts, like machine-compile-options
+  like machine-compile-result
+
+  firm tir-mod, lower-program('main', stmts)
+  back compile-tir-to-machine(tir-mod, opts)

@@ -1,0 +1,663 @@
+# Bit-exact TI MSP430 16-bit little-endian instruction encoder built
+# on `@term/base/lace/bytes`. Supports Format I (double-operand),
+# Format II (single-operand), Format III (conditional/unconditional
+# jumps), constant-generator operands, emulated instructions (`ret`,
+# `nop`, `clrc`, `setc`, `dint`, `eint`), and the 32-byte interrupt
+# vector table (`0xFFE0..0xFFFF`).
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/exception
+  find defect
+
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-u16-le
+
+load @term/base/list
+  find list
+
+# Structured error raised when an MSP430 register, addressing mode,
+# width, or jump displacement violates hardware encoding bounds.
+mold msp430-encode-error, like defect
+  bind note, 'invalid MSP430 instruction operand'
+  bind mark, 400
+  link detail, like text
+
+# MSP430 Format I (double-operand) opcode selector.
+form msp430-double-op
+  case op-mov
+  case op-add
+  case op-addc
+  case op-subc
+  case op-sub
+  case op-cmp
+  case op-dadd
+  case op-bit
+  case op-bic
+  case op-bis
+  case op-xor
+  case op-and
+
+# MSP430 Format II (single-operand) opcode selector.
+form msp430-single-op
+  case op-rrc
+  case op-swpb
+  case op-rra
+  case op-sxt
+  case op-push
+  case op-call
+
+# MSP430 Format III jump condition selector.
+form msp430-jump-cond
+  case cond-jne
+  case cond-jeq
+  case cond-jnc
+  case cond-jc
+  case cond-jn
+  case cond-jge
+  case cond-jl
+  case cond-jmp
+
+# MSP430 operand covering all architectural addressing modes plus
+# hardware constant-generator encodings (`r2`/`r3`).
+form msp430-operand
+  case reg-direct
+    link register, like number
+  case indexed
+    link register, like number
+    link offset, like number
+  case symbolic
+    link offset, like number
+  case absolute
+    link address, like number
+  case indirect
+    link register, like number
+  case indirect-increment
+    link register, like number
+  case immediate
+    link value, like number
+  case constant-zero
+  case constant-one
+  case constant-two
+  case constant-four
+  case constant-eight
+  case constant-minus-one
+
+# Complete MSP430 instruction AST (Format I, II, III, and emulated).
+form msp430-inst
+  case label
+    link name, like text
+  case double
+    link operation, like msp430-double-op
+    link is-byte, like boolean
+    link source, like msp430-operand
+    link destination, like msp430-operand
+  case single
+    link operation, like msp430-single-op
+    link is-byte, like boolean
+    link operand, like msp430-operand
+  case reti
+  case jump
+    link condition, like msp430-jump-cond
+    link word-offset, like number
+  case ret
+  case nop
+  case clrc
+  case setc
+  case dint
+  case eint
+
+# Encoded source or destination addressing fields plus optional 16-bit
+# extension word.
+form encoded-operand, mark hide
+  link register-code, like number
+  link mode-bits, like number
+  link has-extension, like boolean
+  link extension-word, like number
+
+# Interrupt vector override for the 16-entry MSP430 vector table.
+form msp430-vector-entry
+  link vector-index, like number
+  link address, like number
+
+# Select the hardware constant-generator operand when `value` matches
+# `{0, 1, 2, 4, 8, -1, 0xFFFF}`, otherwise fall back to `@PC+` immediate.
+task msp430-immediate-auto
+  take value, like number
+  like msp430-operand
+
+  fork test, is-equal(value, 0)
+    hold back make constant-zero
+
+  fork test, is-equal(value, 1)
+    hold back make constant-one
+
+  fork test, is-equal(value, 2)
+    hold back make constant-two
+
+  fork test, is-equal(value, 4)
+    hold back make constant-four
+
+  fork test, is-equal(value, 8)
+    hold back make constant-eight
+
+  fork test, or(is-equal(value, subtract(0, 1)), is-equal(value, 0xFFFF))
+    hold back make constant-minus-one
+
+  back
+    make immediate
+      bind value, bitwise-and(value, 0xFFFF)
+
+# Validate that `register` is in `0..15`.
+task require-msp430-reg, mark private
+  take register, like number
+  like number
+
+  fork test, or(is-below(register, 0), is-above(register, 15))
+    hold
+      halt msp430-encode-error
+        bind detail, 'MSP430 register index must be between 0 and 15'
+
+  back register
+
+# Return the 4-bit Format I opcode (`4..15`).
+task double-op-code, mark private
+  take operation, like msp430-double-op
+  like number
+
+  sift operation
+    case op-mov
+      back 4
+    case op-add
+      back 5
+    case op-addc
+      back 6
+    case op-subc
+      back 7
+    case op-sub
+      back 8
+    case op-cmp
+      back 9
+    case op-dadd
+      back 10
+    case op-bit
+      back 11
+    case op-bic
+      back 12
+    case op-bis
+      back 13
+    case op-xor
+      back 14
+    case op-and
+      back 15
+
+# Return the base opcode word for Format II (`0x1000..0x1280`).
+task single-op-base, mark private
+  take operation, like msp430-single-op
+  like number
+
+  sift operation
+    case op-rrc
+      back 0x1000
+    case op-swpb
+      back 0x1080
+    case op-rra
+      back 0x1100
+    case op-sxt
+      back 0x1180
+    case op-push
+      back 0x1200
+    case op-call
+      back 0x1280
+
+# Return true when Format II `operation` supports `.b` byte width.
+task single-op-allows-byte, mark private
+  take operation, like msp430-single-op
+  like boolean
+
+  sift operation
+    case op-rrc
+      back true
+    case op-rra
+      back true
+    case op-push
+      back true
+    miss
+      back false
+
+# Return true when Format II `operation` accepts immediate/constant sources.
+task single-op-allows-immediate, mark private
+  take operation, like msp430-single-op
+  like boolean
+
+  sift operation
+    case op-push
+      back true
+    case op-call
+      back true
+    miss
+      back false
+
+# Return the 3-bit Format III condition code (`0..7`).
+task jump-cond-code, mark private
+  take condition, like msp430-jump-cond
+  like number
+
+  sift condition
+    case cond-jne
+      back 0
+    case cond-jeq
+      back 1
+    case cond-jnc
+      back 2
+    case cond-jc
+      back 3
+    case cond-jn
+      back 4
+    case cond-jge
+      back 5
+    case cond-jl
+      back 6
+    case cond-jmp
+      back 7
+
+# Encode a source addressing operand (`As` in `0..3`).
+task encode-source-operand, mark private
+  take operand, like msp430-operand
+  like encoded-operand
+
+  sift operand
+    case reg-direct
+      link register
+
+      back
+        make encoded-operand
+          bind register-code, require-msp430-reg(register)
+          bind mode-bits, 0
+          bind has-extension, false
+          bind extension-word, 0
+
+    case indexed
+      link register
+      link offset
+
+      firm reg, require-msp430-reg(register)
+
+      fork test, or(is-equal(reg, 2), is-equal(reg, 3))
+        hold
+          halt msp430-encode-error
+            bind detail, 'MSP430 indexed mode cannot use r2 (SR) or r3 (CG2)'
+
+      back
+        make encoded-operand
+          bind register-code, reg
+          bind mode-bits, 1
+          bind has-extension, true
+          bind extension-word, bitwise-and(offset, 0xFFFF)
+
+    case symbolic
+      link offset
+
+      back
+        make encoded-operand
+          bind register-code, 0
+          bind mode-bits, 1
+          bind has-extension, true
+          bind extension-word, bitwise-and(offset, 0xFFFF)
+
+    case absolute
+      link address
+
+      back
+        make encoded-operand
+          bind register-code, 2
+          bind mode-bits, 1
+          bind has-extension, true
+          bind extension-word, bitwise-and(address, 0xFFFF)
+
+    case indirect
+      link register
+
+      firm reg, require-msp430-reg(register)
+
+      fork test, or(is-equal(reg, 2), is-equal(reg, 3))
+        hold
+          halt msp430-encode-error
+            bind detail, 'MSP430 indirect mode cannot use r2 (SR) or r3 (CG2)'
+
+      back
+        make encoded-operand
+          bind register-code, reg
+          bind mode-bits, 2
+          bind has-extension, false
+          bind extension-word, 0
+
+    case indirect-increment
+      link register
+
+      firm reg, require-msp430-reg(register)
+
+      fork test, or(is-equal(reg, 0), is-equal(reg, 2), is-equal(reg, 3))
+        hold
+          halt msp430-encode-error
+            bind detail, 'MSP430 @Rn+ mode cannot use r0, r2, or r3'
+
+      back
+        make encoded-operand
+          bind register-code, reg
+          bind mode-bits, 3
+          bind has-extension, false
+          bind extension-word, 0
+
+    case immediate
+      link value
+
+      back
+        make encoded-operand
+          bind register-code, 0
+          bind mode-bits, 3
+          bind has-extension, true
+          bind extension-word, bitwise-and(value, 0xFFFF)
+
+    case constant-zero
+      back
+        make encoded-operand
+          bind register-code, 3
+          bind mode-bits, 0
+          bind has-extension, false
+          bind extension-word, 0
+
+    case constant-one
+      back
+        make encoded-operand
+          bind register-code, 3
+          bind mode-bits, 1
+          bind has-extension, false
+          bind extension-word, 0
+
+    case constant-two
+      back
+        make encoded-operand
+          bind register-code, 3
+          bind mode-bits, 2
+          bind has-extension, false
+          bind extension-word, 0
+
+    case constant-four
+      back
+        make encoded-operand
+          bind register-code, 2
+          bind mode-bits, 2
+          bind has-extension, false
+          bind extension-word, 0
+
+    case constant-eight
+      back
+        make encoded-operand
+          bind register-code, 2
+          bind mode-bits, 3
+          bind has-extension, false
+          bind extension-word, 0
+
+    case constant-minus-one
+      back
+        make encoded-operand
+          bind register-code, 3
+          bind mode-bits, 3
+          bind has-extension, false
+          bind extension-word, 0
+
+# Encode a destination addressing operand (`Ad` in `0..1`).
+task encode-dest-operand, mark private
+  take operand, like msp430-operand
+  like encoded-operand
+
+  sift operand
+    case reg-direct
+      link register
+
+      back
+        make encoded-operand
+          bind register-code, require-msp430-reg(register)
+          bind mode-bits, 0
+          bind has-extension, false
+          bind extension-word, 0
+
+    case indexed
+      link register
+      link offset
+
+      firm reg, require-msp430-reg(register)
+
+      fork test, or(is-equal(reg, 2), is-equal(reg, 3))
+        hold
+          halt msp430-encode-error
+            bind detail, 'MSP430 indexed destination cannot use r2 or r3'
+
+      back
+        make encoded-operand
+          bind register-code, reg
+          bind mode-bits, 1
+          bind has-extension, true
+          bind extension-word, bitwise-and(offset, 0xFFFF)
+
+    case symbolic
+      link offset
+
+      back
+        make encoded-operand
+          bind register-code, 0
+          bind mode-bits, 1
+          bind has-extension, true
+          bind extension-word, bitwise-and(offset, 0xFFFF)
+
+    case absolute
+      link address
+
+      back
+        make encoded-operand
+          bind register-code, 2
+          bind mode-bits, 1
+          bind has-extension, true
+          bind extension-word, bitwise-and(address, 0xFFFF)
+
+    miss
+      halt msp430-encode-error
+        bind detail, 'MSP430 destination operand must be register, indexed, symbolic, or absolute'
+
+# Return true when `operand` is an immediate or constant-generator literal.
+task operand-is-immediate, mark private
+  take operand, like msp430-operand
+  like boolean
+
+  sift operand
+    case immediate
+      back true
+    case constant-zero
+      back true
+    case constant-one
+      back true
+    case constant-two
+      back true
+    case constant-four
+      back true
+    case constant-eight
+      back true
+    case constant-minus-one
+      back true
+    miss
+      back false
+
+# Encode one MSP430 instruction into `sink` (1, 2, or 3 little-endian 16-bit words).
+task write-msp430-instruction
+  take sink, like byte-sink
+  take instruction, like msp430-inst
+  like byte-sink
+
+  sift instruction
+    case label
+      back sink
+
+    case double
+      link operation
+      link is-byte
+      link source
+      link destination
+
+      firm src, encode-source-operand(source)
+      firm dst, encode-dest-operand(destination)
+      firm opcode, double-op-code(operation)
+      firm bw-bit
+        fork test, is-byte
+          hold 1
+          miss 0
+
+      flex word, shift-left(opcode, 12)
+      save word, bitwise-or(word, shift-left(src.register-code, 8))
+      save word, bitwise-or(word, shift-left(dst.mode-bits, 7))
+      save word, bitwise-or(word, shift-left(bw-bit, 6))
+      save word, bitwise-or(word, shift-left(src.mode-bits, 4))
+      save word, bitwise-or(word, dst.register-code)
+
+      write-u16-le(sink, word)
+
+      fork test, src.has-extension
+        hold write-u16-le(sink, src.extension-word)
+
+      fork test, dst.has-extension
+        hold write-u16-le(sink, dst.extension-word)
+
+      back sink
+
+    case single
+      link operation
+      link is-byte
+      link operand
+
+      fork test, and(is-byte, not(single-op-allows-byte(operation)))
+        hold
+          halt msp430-encode-error
+            bind detail, 'MSP430 swpb, sxt, and call support word width only'
+
+      fork test, and(operand-is-immediate(operand), not(single-op-allows-immediate(operation)))
+        hold
+          halt msp430-encode-error
+            bind detail, 'MSP430 shift/rotate/sxt operand cannot be an immediate'
+
+      firm encoded, encode-source-operand(operand)
+      firm base-word, single-op-base(operation)
+      firm bw-bit
+        fork test, is-byte
+          hold 1
+          miss 0
+
+      flex word, bitwise-or(base-word, shift-left(bw-bit, 6))
+      save word, bitwise-or(word, shift-left(encoded.mode-bits, 4))
+      save word, bitwise-or(word, encoded.register-code)
+
+      write-u16-le(sink, word)
+
+      fork test, encoded.has-extension
+        hold write-u16-le(sink, encoded.extension-word)
+
+      back sink
+
+    case reti
+      back write-u16-le(sink, 0x1300)
+
+    case jump
+      link condition
+      link word-offset
+
+      fork test, or(is-below(word-offset, subtract(0, 512)), is-above(word-offset, 511))
+        hold
+          halt msp430-encode-error
+            bind detail, 'MSP430 jump offset must be between -512 and 511 words'
+
+      firm code, jump-cond-code(condition)
+      firm masked-offset, bitwise-and(word-offset, 0x03FF)
+      firm word, bitwise-or(0x2000, bitwise-or(shift-left(code, 10), masked-offset))
+
+      back write-u16-le(sink, word)
+
+    case ret
+      back write-u16-le(sink, 0x4130)
+
+    case nop
+      back write-u16-le(sink, 0x4303)
+
+    case clrc
+      back write-u16-le(sink, 0xC312)
+
+    case setc
+      back write-u16-le(sink, 0xD312)
+
+    case dint
+      back write-u16-le(sink, 0xC232)
+
+    case eint
+      back write-u16-le(sink, 0xD232)
+
+# Encode one MSP430 instruction into a standalone `bytes` buffer.
+task encode-msp430-instruction
+  take instruction, like msp430-inst
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-msp430-instruction(sink, instruction)
+
+  back finish-bytes(sink)
+
+# Encode a sequence of MSP430 instructions into a contiguous `bytes` buffer.
+task encode-msp430-program
+  take instructions, like list, like msp430-inst
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk instructions
+    take instruction
+
+    write-msp430-instruction(sink, instruction)
+
+  back finish-bytes(sink)
+
+# Build the 32-byte MSP430 interrupt vector table (`0xFFE0..0xFFFF`,
+# 16 little-endian 16-bit addresses, with vector 15 = `RESET`).
+task build-msp430-vector-table
+  take reset-address, like number
+  take default-address, like number
+  take handlers, like list, like msp430-vector-entry
+  like bytes
+
+  firm sink, make-byte-sink()
+  flex vector-index, 0
+
+  walk test
+    hook test, is-below(vector-index, 16)
+    hook step
+      flex target
+        fork test, is-equal(vector-index, 15)
+          hold reset-address
+          miss default-address
+
+      walk handlers
+        take entry
+
+        fork test, is-equal(entry.vector-index, vector-index)
+          hold save target, entry.address
+
+      write-u16-le(sink, bitwise-and(target, 0xFFFF))
+      save vector-index, add(vector-index, 1)
+
+  back finish-bytes(sink)

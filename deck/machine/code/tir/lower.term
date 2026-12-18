@@ -1,0 +1,4088 @@
+# Stage 1 AST-to-TIR Lowering for `@term/machine`.
+#
+# Lowers backend-neutral Term `list<statement>` ASTs directly
+# into canonical Region-SSA `tir-module` form with explicit
+# machine types, checked and proof-elided unchecked operations,
+# explicit block parameters, `.rodata` UTF-8 blobs, proof fact
+# annotations, and fail-closed `fragment-gap` diagnostics (never
+# silent fallbacks).
+
+load @term/base/bytes
+  find from-text
+  find to-byte-list
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/compile/node
+  find assign-op
+  find binary-op
+  find expression
+  find expression-span
+  find expression-type
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find match-case
+  find statement
+  find statement-branch
+  find type
+  find unary-op
+  find value-branch
+
+load ./form
+  find tir-align-up
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-field-type
+  find tir-fragment-gap
+  find tir-function
+  find tir-global
+  find tir-instruction
+  find tir-larger-number
+  find tir-module
+  find tir-op
+  find tir-proof-fact
+  find tir-ptr-type
+  find tir-record-schema
+  find tir-rodata-blob
+  find tir-switch-arm
+  find tir-terminator
+  find tir-type
+  find tir-type-alignment
+  find tir-type-byte-size
+  find tir-type-is-float
+  find tir-type-maximum-int
+  find tir-type-minimum-int
+  find tir-typed-ptr
+
+# ---- optional external proof-elision hints ----
+
+# Pre-computed elision table handed in from upstream proof
+# checkers (keyed by source line or function name).
+form tir-elision-hints
+  link safe-arith-lines
+    like hash
+      like number
+      like boolean
+  link safe-index-lines
+    like hash
+      like number
+      like boolean
+  link safe-div-lines
+    like hash
+      like number
+      like boolean
+  link proven-functions
+    like hash
+      like text
+      like boolean
+
+task empty-elision-hints
+  like tir-elision-hints
+
+  back
+    make tir-elision-hints
+      bind safe-arith-lines, make hash
+      bind safe-index-lines, make hash
+      bind safe-div-lines, make hash
+      bind proven-functions, make hash
+
+# ---- internal mutable lowering state ----
+
+form lowered-field-slot, mark hide
+  link field-name, like text
+  link byte-offset, like number
+  link field-type, like tir-type
+
+form lowered-record-info, mark hide
+  link record-name, like text
+  link is-tagged-union, like boolean
+  link total-bytes, like number
+  link alignment, like number
+  link fields, like list, like lowered-field-slot
+  link variant-names, like list, like text
+
+form lowered-variant-info, mark hide
+  link variant-name, like text
+  link owner-record, like text
+  link tag-index, like number
+  link total-bytes, like number
+  link alignment, like number
+  link fields, like list, like lowered-field-slot
+
+form loop-target-frame, mark hide
+  link label, like text
+  link continue-block, like number
+  link break-block, like number
+
+form block-builder
+  mark hide
+  mark shared
+  link id, like number
+  link label, like text
+  link parameters, like list, like tir-block-param
+  link instructions, like list, like tir-instruction
+  link terminated, like boolean
+  link terminator, like tir-terminator
+
+form module-lower-context
+  mark hide
+  mark shared
+  link module-name, like text
+  link hints, like tir-elision-hints
+  link rodata, like list, like tir-rodata-blob
+  link rodata-by-text
+    like hash
+      like text
+      like number
+  link globals, like list, like tir-global
+  link global-types
+    like hash
+      like text
+      like tir-type
+  link global-values
+    like hash
+      like text
+      like number
+  link records, like list, like tir-record-schema
+  link record-table
+    like hash
+      like text
+      like lowered-record-info
+  link variant-table
+    like hash
+      like text
+      like lowered-variant-info
+  link function-return-types
+    like hash
+      like text
+      like tir-type
+  link function-return-records
+    like hash
+      like text
+      like text
+  link fragment-gaps, like list, like tir-fragment-gap
+  link elided-checks, like number
+
+form function-lower-context
+  mark hide
+  mark shared
+  link module-context, like module-lower-context
+  link function-name, like text
+  link return-type, like tir-type
+  link overflow-free-function, like boolean
+  link blocks, like list, like block-builder
+  link current-block-index, like number
+  link next-value-id, like number
+  link immutable-bindings
+    like hash
+      like text
+      like number
+  link mutable-slots
+    like hash
+      like text
+      like number
+  link mutable-slot-types
+    like hash
+      like text
+      like tir-type
+  link value-types
+    like hash
+      like number
+      like tir-type
+  link value-record-names
+    like hash
+      like number
+      like text
+  link loop-stack, like list, like loop-target-frame
+  link proof-facts, like list, like tir-proof-fact
+  link is-leaf, like boolean
+  link is-alloc-zero, like boolean
+
+# ---- AST type to TIR type conversion ----
+
+task width-word-to-tir-type, mark private
+  take word, like text
+  like tir-type
+
+  sift word
+    case 'i8'
+      back make tir-type.i8
+    case 'i16'
+      back make tir-type.i16
+    case 'i32'
+      back make tir-type.i32
+    case 'i64'
+      back make tir-type.i64
+    case 'u8'
+      back make tir-type.u8
+    case 'u16'
+      back make tir-type.u16
+    case 'u32'
+      back make tir-type.u32
+    case 'u64'
+      back make tir-type.u64
+    case 'f32'
+      back make tir-type.f32
+    case 'f64'
+      back make tir-type.f64
+    miss back make tir-type.i64
+
+task lower-ast-type, mark roam
+  take ast-type, like type
+  like tir-type
+
+  sift ast-type
+    case number
+      link width
+
+      fork test, is-unequal(width, '')
+        hold back width-word-to-tir-type(width)
+
+      back make tir-type.i64
+    case float
+      back make tir-type.f64
+    case boolean
+      back make tir-type.bool
+    case string
+      back make tir-type.span, bind element, make tir-type.u8
+    case bytes
+      back make tir-type.span, bind element, make tir-type.u8
+    case unit
+      back make tir-type.void
+    case array
+      link element
+      back make tir-type.span, bind element, lower-ast-type(element)
+
+    case named
+      link name
+
+      sift name
+        case 'i8'
+          back make tir-type.i8
+        case 'i16'
+          back make tir-type.i16
+        case 'i32'
+          back make tir-type.i32
+        case 'i64'
+          back make tir-type.i64
+        case 'u8'
+          back make tir-type.u8
+        case 'u16'
+          back make tir-type.u16
+        case 'u32'
+          back make tir-type.u32
+        case 'u64'
+          back make tir-type.u64
+        case 'f32'
+          back make tir-type.f32
+        case 'f64'
+          back make tir-type.f64
+        case 'simd-f32x4'
+          back make tir-type.simd-f32x4
+        case 'simd-u8x16'
+          back make tir-type.simd-u8x16
+        case 'text'
+          back make tir-type.span, bind element, make tir-type.u8
+        case 'number'
+          back make tir-type.i64
+        case 'integer'
+          back make tir-type.i64
+        case 'float'
+          back make tir-type.f64
+        case 'boolean'
+          back make tir-type.bool
+        miss back tir-ptr-type()
+
+    miss back make tir-type.i64
+
+task maybe-type-to-tir
+  mark private
+  mark roam
+  take maybe-ast-type, like maybe, like type
+  take fallback, like tir-type
+  like tir-type
+
+  sift maybe-ast-type
+    case some
+      link value
+      back lower-ast-type(value)
+    case none
+      back fallback
+
+task named-record-from-type, mark private
+  take maybe-ast-type, like maybe, like type
+  like text
+
+  sift maybe-ast-type
+    case some
+      link value
+
+      sift value
+        case named
+          link name
+          back name
+        miss back ''
+
+    case none
+      back ''
+
+# ---- builder utilities ----
+
+task record-fragment-gap, mark private
+  take context, like module-lower-context
+  take function-name, like text
+  take construct, like text
+  take reason, like text
+  take line, like number
+  like void
+
+  context.fragment-gaps.push
+    make tir-fragment-gap
+      bind function-name, function-name
+      bind construct, construct
+      bind reason, reason
+      bind line, line
+
+task intern-rodata-string, mark private
+  take context, like module-lower-context
+  take content, like text
+  like tir-rodata-blob
+
+  fork test, context.rodata-by-text.has(content)
+    hold
+      firm existing-id, context.rodata-by-text.get-or(content, 0)
+      back context.rodata.get(existing-id)
+
+  firm blob-id, context.rodata.length
+  firm raw-bytes, from-text(content)
+  firm octets, to-byte-list(raw-bytes)
+  firm blob
+    make tir-rodata-blob
+      bind id, blob-id
+      bind name, 'rodata-str-{blob-id}'
+      bind octets, octets
+      bind alignment, 1
+      bind is-string, true
+      bind text-preview, content
+
+  context.rodata.push(blob)
+  context.rodata-by-text.set(content, blob-id)
+
+  back blob
+
+task fresh-value, mark private
+  take context, like function-lower-context
+  take value-type, like tir-type
+  like number
+
+  firm id, context.next-value-id
+  save context.next-value-id, add(id, 1)
+
+  context.value-types.set(id, value-type)
+  back id
+
+task create-block, mark private
+  take context, like function-lower-context
+  take label, like text
+  like number
+
+  firm block-id, context.blocks.length
+
+  flex params, make list
+  flex instructions, make list
+
+  context.blocks.push
+    make block-builder
+      bind id, block-id
+      bind label, label
+      bind parameters, params
+      bind instructions, instructions
+      bind terminated, false
+      bind terminator, make tir-terminator.unreachable
+
+  back block-id
+
+task current-block, mark private
+  take context, like function-lower-context
+  like block-builder
+
+  back context.blocks.get(context.current-block-index)
+
+task switch-block, mark private
+  take context, like function-lower-context
+  take block-id, like number
+  like void
+
+  save context.current-block-index, block-id
+
+task emit-instruction, mark private
+  take context, like function-lower-context
+  take op, like tir-op
+  take result-type, like tir-type
+  take proven-safe, like boolean
+  take label, like text
+  like number
+
+  firm block, current-block(context)
+  firm result-id, fresh-value(context, result-type)
+
+  fork test, not(block.terminated)
+    hold
+      block.instructions.push
+        make tir-instruction
+          bind result, result-id
+          bind result-type, result-type
+          bind op, op
+          bind proof-proven-safe, proven-safe
+          bind source-label, label
+
+  back result-id
+
+task emit-void-instruction, mark private
+  take context, like function-lower-context
+  take op, like tir-op
+  take proven-safe, like boolean
+  take label, like text
+  like void
+
+  firm block, current-block(context)
+
+  fork test, not(block.terminated)
+    hold
+      block.instructions.push
+        make tir-instruction
+          bind result, subtract(0, 1)
+          bind result-type, make tir-type.void
+          bind op, op
+          bind proof-proven-safe, proven-safe
+          bind source-label, label
+
+task set-terminator, mark private
+  take context, like function-lower-context
+  take term-node, like tir-terminator
+  like void
+
+  firm block, current-block(context)
+
+  fork test, not(block.terminated)
+    hold
+      save block.terminator, term-node
+      save block.terminated, true
+
+task value-type-of, mark private
+  take context, like function-lower-context
+  take value-id, like number
+  like tir-type
+
+  back context.value-types.get-or(value-id, make tir-type.i64)
+
+task span-element-type, mark private
+  take container-type, like tir-type
+  like tir-type
+
+  sift container-type
+    case span
+      link element
+      back element
+    case array
+      link element
+      back element
+    miss back make tir-type.i64
+
+task is-arith-line-elided, mark private
+  take context, like function-lower-context
+  take line, like number
+  like boolean
+
+  fork test, context.overflow-free-function
+    hold back true
+
+  back context.module-context.hints.safe-arith-lines.get-or(line, false)
+
+task is-div-line-elided, mark private
+  take context, like function-lower-context
+  take line, like number
+  like boolean
+
+  back context.module-context.hints.safe-div-lines.get-or(line, false)
+
+task is-index-line-elided, mark private
+  take context, like function-lower-context
+  take line, like number
+  like boolean
+
+  back context.module-context.hints.safe-index-lines.get-or(line, false)
+
+task add-width-proof-fact, mark private
+  take context, like function-lower-context
+  take value-id, like number
+  take value-type, like tir-type
+  take non-neg, like boolean
+  like void
+
+  flex min-val, tir-type-minimum-int(value-type)
+  firm max-val, tir-type-maximum-int(value-type)
+  flex is-non-neg, non-neg
+
+  fork test, is-minimum(min-val, 0)
+    hold
+      save is-non-neg, true
+
+  fork test, and(non-neg, is-below(min-val, 0))
+    hold
+      save min-val, 0
+
+  context.proof-facts.push
+    make tir-proof-fact
+      bind value-id, value-id
+      bind has-minimum, true
+      bind minimum-value, min-val
+      bind has-maximum, true
+      bind maximum-value, max-val
+      bind non-zero, false
+      bind non-negative, is-non-neg
+      bind bounded-by-value, subtract(0, 1)
+      bind has-walk-relation, false
+      bind walk-partner-value, subtract(0, 1)
+      bind walk-length-value, subtract(0, 1)
+      bind walk-offset-constant, 0
+
+# ---- record schema registration ----
+
+task compute-field-slots
+  mark private
+  mark roam
+  take fields, like list, like form-field
+  take start-offset, like number
+  like list, like lowered-field-slot
+
+  flex cursor, start-offset
+  flex out, make list
+
+  walk fields
+    take field
+    firm lowered-type, lower-ast-type(field.type)
+    firm align, tir-type-alignment(lowered-type)
+    firm size, tir-type-byte-size(lowered-type)
+    firm offset, tir-align-up(cursor, align)
+
+    out.push
+      make lowered-field-slot
+        bind field-name, field.name
+        bind byte-offset, offset
+        bind field-type, lowered-type
+
+    save cursor, add(offset, size)
+
+  back out
+
+task compute-variant-field-slots
+  mark private
+  mark roam
+  take fields, like list, like variant-field
+  take start-offset, like number
+  like list, like lowered-field-slot
+
+  flex cursor, start-offset
+  flex out, make list
+
+  walk fields
+    take field
+    firm lowered-type, lower-ast-type(field.type)
+    firm align, tir-type-alignment(lowered-type)
+    firm size, tir-type-byte-size(lowered-type)
+    firm offset, tir-align-up(cursor, align)
+
+    out.push
+      make lowered-field-slot
+        bind field-name, field.name
+        bind byte-offset, offset
+        bind field-type, lowered-type
+
+    save cursor, add(offset, size)
+
+  back out
+
+task slots-byte-extent
+  mark private
+  mark roam
+  take slots, like list, like lowered-field-slot
+  take initial-bytes, like number
+  like number
+
+  flex maximum-end, initial-bytes
+
+  walk slots
+    take slot
+    firm end-pos, add(slot.byte-offset, tir-type-byte-size(slot.field-type))
+    save maximum-end, tir-larger-number(maximum-end, end-pos)
+
+  back maximum-end
+
+task slots-max-alignment
+  mark private
+  mark roam
+  take slots, like list, like lowered-field-slot
+  take initial-align, like number
+  like number
+
+  flex maximum-align, initial-align
+
+  walk slots
+    take slot
+    firm align, tir-type-alignment(slot.field-type)
+    save maximum-align, tir-larger-number(maximum-align, align)
+
+  back maximum-align
+
+task register-record-type
+  mark private
+  mark roam
+  take context, like module-lower-context
+  take record-name, like text
+  take fields, like list, like form-field
+  take variants, like list, like form-variant
+  like void
+
+  flex schema-fields, make list
+  flex variant-names, make list
+
+  fork test, is-above(variants.length, 0)
+    hold
+      flex max-bytes, 8
+      flex max-align, 8
+      flex variant-index, 0
+      flex variant-slot-lists, make list
+
+      walk variants
+        take variant
+        variant-names.push(variant.name)
+
+        firm v-slots, compute-variant-field-slots(variant.fields, 8)
+
+        variant-slot-lists.push(v-slots)
+
+        firm v-end, slots-byte-extent(v-slots, 8)
+        firm v-align, slots-max-alignment(v-slots, 8)
+        save max-bytes, tir-larger-number(max-bytes, v-end)
+        save max-align, tir-larger-number(max-align, v-align)
+        save variant-index, add(variant-index, 1)
+
+      firm total-bytes, tir-align-up(max-bytes, max-align)
+      flex idx, 0
+
+      walk test
+        hook test, is-below(idx, variants.length)
+        hook step
+          firm variant, variants.get(idx)
+          firm v-slots, variant-slot-lists.get(idx)
+          context.variant-table.set variant.name
+            make lowered-variant-info
+              bind variant-name, variant.name
+              bind owner-record, record-name
+              bind tag-index, idx
+              bind total-bytes, total-bytes
+              bind alignment, max-align
+              bind fields, v-slots
+          save idx, add(idx, 1)
+
+      flex empty-slots, make list
+
+      context.record-table.set record-name
+        make lowered-record-info
+          bind record-name, record-name
+          bind is-tagged-union, true
+          bind total-bytes, total-bytes
+          bind alignment, max-align
+          bind fields, empty-slots
+          bind variant-names, variant-names
+      context.records.push
+        make tir-record-schema
+          bind name, record-name
+          bind fields, schema-fields
+          bind variant-names, variant-names
+          bind is-tagged-union, true
+    miss
+      firm slots, compute-field-slots(fields, 0)
+      firm raw-end, slots-byte-extent(slots, 0)
+      firm align, slots-max-alignment(slots, 1)
+      firm total-bytes, tir-larger-number(tir-align-up(raw-end, align), 8)
+
+      walk slots
+        take slot
+        schema-fields.push
+          make tir-field-type
+            bind name, slot.field-name
+            bind field-type, slot.field-type
+
+      context.record-table.set record-name
+        make lowered-record-info
+          bind record-name, record-name
+          bind is-tagged-union, false
+          bind total-bytes, total-bytes
+          bind alignment, align
+          bind fields, slots
+          bind variant-names, variant-names
+      context.records.push
+        make tir-record-schema
+          bind name, record-name
+          bind fields, schema-fields
+          bind variant-names, variant-names
+          bind is-tagged-union, false
+
+task lookup-record-info, mark private
+  take context, like module-lower-context
+  take record-name, like text
+  like maybe, like lowered-record-info
+
+  fork test, context.record-table.has(record-name)
+    hold
+      back make some, bind value, context.record-table.get(record-name)
+
+  back make none
+
+task lookup-variant-info, mark private
+  take context, like module-lower-context
+  take variant-name, like text
+  like maybe, like lowered-variant-info
+
+  fork test, context.variant-table.has(variant-name)
+    hold
+      back make some, bind value, context.variant-table.get(variant-name)
+
+  back make none
+
+task lookup-field-slot, mark private
+  take context, like module-lower-context
+  take record-name, like text
+  take field-name, like text
+  like maybe, like lowered-field-slot
+
+  fork test, is-unequal(record-name, '')
+    hold
+      firm maybe-record, lookup-record-info(context, record-name)
+
+      sift maybe-record
+        case some
+          link value
+
+          walk value.fields
+            take slot
+
+            fork test, is-equal(slot.field-name, field-name)
+              hold back make some, bind value, slot
+
+        case none
+          back make none
+
+  walk context.records
+    take schema
+    firm maybe-record, lookup-record-info(context, schema.name)
+
+    sift maybe-record
+      case some
+        link value
+
+        walk value.fields
+          take slot
+
+          fork test, is-equal(slot.field-name, field-name)
+            hold back make some, bind value, slot
+
+      case none
+        turn next
+
+  back make none
+
+# ---- expression lowering ----
+
+task emit-binary-op, mark private
+  take context, like function-lower-context
+  take operator, like binary-op
+  take left-id, like number
+  take right-id, like number
+  take line, like number
+  like number
+
+  firm left-type, value-type-of(context, left-id)
+  firm is-float-op, tir-type-is-float(left-type)
+  firm arith-safe, is-arith-line-elided(context, line)
+  firm div-safe, is-div-line-elided(context, line)
+
+  sift operator
+    case plus
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fadd
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'fadd'
+
+      fork test, arith-safe
+        hold
+          save context.module-context.elided-checks
+            add(context.module-context.elided-checks, 1)
+
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.add-unchecked
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'add'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.add-checked
+              bind left, left-id
+              bind right, right-id
+          bind result-type, left-type
+          bind proven-safe, false
+          bind label, 'add'
+
+    case minus
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fsub
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'fsub'
+
+      fork test, arith-safe
+        hold
+          save context.module-context.elided-checks
+            add(context.module-context.elided-checks, 1)
+
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.sub-unchecked
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'sub'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.sub-checked
+              bind left, left-id
+              bind right, right-id
+          bind result-type, left-type
+          bind proven-safe, false
+          bind label, 'sub'
+
+    case times
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fmul
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'fmul'
+
+      fork test, arith-safe
+        hold
+          save context.module-context.elided-checks
+            add(context.module-context.elided-checks, 1)
+
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.mul-unchecked
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'mul'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.mul-checked
+              bind left, left-id
+              bind right, right-id
+          bind result-type, left-type
+          bind proven-safe, false
+          bind label, 'mul'
+
+    case divide
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fdiv
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'fdiv'
+
+      fork test, div-safe
+        hold
+          save context.module-context.elided-checks
+            add(context.module-context.elided-checks, 1)
+
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.div-unchecked
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'div'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.div-checked
+              bind left, left-id
+              bind right, right-id
+          bind result-type, left-type
+          bind proven-safe, false
+          bind label, 'div'
+
+    case remainder
+      fork test, div-safe
+        hold
+          save context.module-context.elided-checks
+            add(context.module-context.elided-checks, 1)
+
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.rem-unchecked
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'rem'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.rem-checked
+              bind left, left-id
+              bind right, right-id
+          bind result-type, left-type
+          bind proven-safe, false
+          bind label, 'rem'
+
+    case equal
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fcmp-eq
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, make tir-type.bool
+              bind proven-safe, true
+              bind label, 'fcmp-eq'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.cmp-eq
+              bind left, left-id
+              bind right, right-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'cmp-eq'
+
+    case unequal
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fcmp-ne
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, make tir-type.bool
+              bind proven-safe, true
+              bind label, 'fcmp-ne'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.cmp-ne
+              bind left, left-id
+              bind right, right-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'cmp-ne'
+
+    case below
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fcmp-lt
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, make tir-type.bool
+              bind proven-safe, true
+              bind label, 'fcmp-lt'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.cmp-lt
+              bind left, left-id
+              bind right, right-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'cmp-lt'
+
+    case at-most
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fcmp-le
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, make tir-type.bool
+              bind proven-safe, true
+              bind label, 'fcmp-le'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.cmp-le
+              bind left, left-id
+              bind right, right-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'cmp-le'
+
+    case above
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fcmp-gt
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, make tir-type.bool
+              bind proven-safe, true
+              bind label, 'fcmp-gt'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.cmp-gt
+              bind left, left-id
+              bind right, right-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'cmp-gt'
+
+    case at-least
+      fork test, is-float-op
+        hold
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.fcmp-ge
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, make tir-type.bool
+              bind proven-safe, true
+              bind label, 'fcmp-ge'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.cmp-ge
+              bind left, left-id
+              bind right, right-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'cmp-ge'
+
+    case both
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.bool-and
+              bind left, left-id
+              bind right, right-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'bool-and'
+
+    case either
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.bool-or
+              bind left, left-id
+              bind right, right-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'bool-or'
+
+task lower-short-circuit-binary
+  mark private
+  mark roam
+  take context, like function-lower-context
+  take is-and, like boolean
+  take left-expr, like expression
+  take right-expr, like expression
+  like number
+
+  firm left-val, lower-expression(context, left-expr)
+  firm rhs-block, create-block(context, 'sc-rhs')
+  firm merge-block, create-block(context, 'sc-merge')
+  firm merge-param-id, fresh-value(context, make tir-type.bool)
+  firm merge-builder, context.blocks.get(merge-block)
+
+  merge-builder.parameters.push
+    make tir-block-param
+      bind value-id, merge-param-id
+      bind param-type, make tir-type.bool
+      bind name, 'sc-result'
+
+  flex empty-args, make list
+  flex short-args, make list
+
+  short-args.push(left-val)
+
+  fork test, is-and
+    hold
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.branch
+            bind condition, left-val
+            bind then-target, rhs-block
+            bind then-arguments, empty-args
+            bind else-target, merge-block
+            bind else-arguments, short-args
+    miss
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.branch
+            bind condition, left-val
+            bind then-target, merge-block
+            bind then-arguments, short-args
+            bind else-target, rhs-block
+            bind else-arguments, empty-args
+
+  switch-block(context, rhs-block)
+
+  firm right-val, lower-expression(context, right-expr)
+  flex rhs-args, make list
+
+  rhs-args.push(right-val)
+  set-terminator
+    bind context, context
+    bind term-node
+      make tir-terminator.jump
+        bind target, merge-block
+        bind arguments, rhs-args
+  switch-block(context, merge-block)
+
+  back merge-param-id
+
+task lower-builtin-call
+  mark private
+  mark roam
+  take context, like function-lower-context
+  take callee-name, like text
+  take arguments, like list, like expression
+  take line, like number
+  like maybe, like number
+
+  sift callee-name
+    case 'add'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.plus
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'subtract'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.minus
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'multiply'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.times
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'divide'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.divide
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'modulo'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.remainder
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'is-equal'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.equal
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'is-unequal'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.unequal
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'is-below'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.below
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'is-maximum'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.at-most
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'is-above'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.above
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'is-minimum'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm op, make binary-op.at-least
+
+          back
+            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+
+    case 'not'
+      fork test, is-equal(arguments.length, 1)
+        hold
+          firm inner-id, lower-expression(context, arguments.get(0))
+          firm out-id
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.bool-not, bind operand, inner-id
+              bind result-type, make tir-type.bool
+              bind proven-safe, true
+              bind label, 'not'
+
+          back make some, bind value, out-id
+
+    case 'and'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          back
+            make some
+              bind value
+                lower-short-circuit-binary context
+                  true
+                  arguments.get(0)
+                  arguments.get(1)
+
+    case 'or'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          back
+            make some
+              bind value
+                lower-short-circuit-binary context
+                  false
+                  arguments.get(0)
+                  arguments.get(1)
+
+    case 'bitwise-and'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm left-type, value-type-of(context, left-id)
+          firm out-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.bit-and
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'bit-and'
+
+          back make some, bind value, out-id
+
+    case 'bitwise-or'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm left-type, value-type-of(context, left-id)
+          firm out-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.bit-or
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'bit-or'
+
+          back make some, bind value, out-id
+
+    case 'bitwise-exclusive-or'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm left-type, value-type-of(context, left-id)
+          firm out-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.bit-xor
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'bit-xor'
+
+          back make some, bind value, out-id
+
+    case 'shift-left'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm left-type, value-type-of(context, left-id)
+          firm out-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.shl
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'shl'
+
+          back make some, bind value, out-id
+
+    case 'shift-right'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm left-type, value-type-of(context, left-id)
+          firm out-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.shr-signed
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'shr-signed'
+
+          back make some, bind value, out-id
+
+    case 'unsigned-shift-right'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm left-id, lower-expression(context, arguments.get(0))
+          firm right-id, lower-expression(context, arguments.get(1))
+          firm left-type, value-type-of(context, left-id)
+          firm out-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.shr-unsigned
+                  bind left, left-id
+                  bind right, right-id
+              bind result-type, left-type
+              bind proven-safe, true
+              bind label, 'shr-unsigned'
+
+          back make some, bind value, out-id
+
+    case 'length'
+      fork test, is-equal(arguments.length, 1)
+        hold
+          firm target-id, lower-expression(context, arguments.get(0))
+          firm out-id
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.span-len, bind span-value, target-id
+              bind result-type, make tir-type.i64
+              bind proven-safe, true
+              bind label, 'span-len'
+
+          back make some, bind value, out-id
+
+    case 'get'
+      fork test, is-equal(arguments.length, 2)
+        hold
+          firm span-id, lower-expression(context, arguments.get(0))
+          firm index-id, lower-expression(context, arguments.get(1))
+          firm span-type, value-type-of(context, span-id)
+          firm element-type, span-element-type(span-type)
+          firm element-size, tir-type-byte-size(element-type)
+          firm element-align, tir-type-alignment(element-type)
+          firm length-id
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.span-len, bind span-value, span-id
+              bind result-type, make tir-type.i64
+              bind proven-safe, true
+              bind label, 'span-len'
+
+          fork test, is-index-line-elided(context, line)
+            hold
+              save context.module-context.elided-checks
+                add(context.module-context.elided-checks, 1)
+            miss
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.bounds-check
+                    bind index, index-id
+                    bind length, length-id
+                bind proven-safe, false
+                bind label, 'bounds-check'
+
+          firm ptr-id
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.span-ptr, bind span-value, span-id
+              bind result-type, tir-typed-ptr(element-type)
+              bind proven-safe, true
+              bind label, 'span-ptr'
+          firm elem-addr
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.gep
+                  bind base, ptr-id
+                  bind index, index-id
+                  bind stride, element-size
+                  bind field-offset, 0
+                  bind field-name, ''
+              bind result-type, tir-typed-ptr(element-type)
+              bind proven-safe, true
+              bind label, 'array-gep'
+          firm loaded
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.load
+                  bind address, elem-addr
+                  bind value-type, element-type
+                  bind alignment, element-align
+              bind result-type, element-type
+              bind proven-safe, true
+              bind label, 'array-load'
+
+          back make some, bind value, loaded
+
+    miss back make none
+
+  back make none
+
+task lower-expression
+  mark private
+  mark roam
+  take context, like function-lower-context
+  take node, like expression
+  like number
+
+  firm at, expression-span(node)
+  firm line, at.start.line
+
+  sift node
+    case integer
+      link value
+      link type
+      firm lowered-type, maybe-type-to-tir(type, make tir-type.i64)
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, value
+              bind result-type, lowered-type
+          bind result-type, lowered-type
+          bind proven-safe, true
+          bind label, 'const-int'
+
+    case float
+      link value
+      link type
+      firm lowered-type, maybe-type-to-tir(type, make tir-type.f64)
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-float
+              bind value, value
+              bind result-type, lowered-type
+          bind result-type, lowered-type
+          bind proven-safe, true
+          bind label, 'const-float'
+
+    case boolean
+      link value
+      back
+        emit-instruction
+          bind context, context
+          bind op, make tir-op.const-bool, bind value, value
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'const-bool'
+
+    case string
+      link value
+      firm blob, intern-rodata-string(context.module-context, value)
+      firm ptr-id
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-rodata
+              bind blob-index, blob.id
+              bind byte-length, blob.octets.length
+          bind result-type, tir-typed-ptr(make tir-type.u8)
+          bind proven-safe, true
+          bind label, 'rodata-ptr'
+      firm len-id
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, blob.octets.length
+              bind result-type, make tir-type.i64
+          bind result-type, make tir-type.i64
+          bind proven-safe, true
+          bind label, 'rodata-len'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.span-make
+              bind pointer, ptr-id
+              bind length, len-id
+          bind result-type, make tir-type.span, bind element, make tir-type.u8
+          bind proven-safe, true
+          bind label, 'string-span'
+
+    case unit
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, 0
+              bind result-type, make tir-type.void
+          bind result-type, make tir-type.void
+          bind proven-safe, true
+          bind label, 'unit'
+
+    case null
+      back
+        emit-instruction
+          bind context, context
+          bind op, make tir-op.const-null
+          bind result-type, tir-ptr-type()
+          bind proven-safe, true
+          bind label, 'null'
+
+    case variable
+      link name
+
+      fork test, context.mutable-slots.has(name)
+        hold
+          firm slot-id, context.mutable-slots.get-or(name, 0)
+          firm slot-type, context.mutable-slot-types.get-or(name, make tir-type.i64)
+          firm slot-align, tir-type-alignment(slot-type)
+          firm loaded
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.load
+                  bind address, slot-id
+                  bind value-type, slot-type
+                  bind alignment, slot-align
+              bind result-type, slot-type
+              bind proven-safe, true
+              bind label, name
+
+          fork test, context.value-record-names.has(slot-id)
+            hold
+              context.value-record-names.set loaded
+                context.value-record-names.get-or(slot-id, '')
+
+          back loaded
+
+      fork test, context.immutable-bindings.has(name)
+        hold back context.immutable-bindings.get-or(name, 0)
+
+      fork test, context.module-context.global-values.has(name)
+        hold
+          firm global-val, context.module-context.global-values.get-or(name, 0)
+          firm global-type
+            context.module-context.global-types.get-or(name, make tir-type.i64)
+
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.const-int
+                  bind value, global-val
+                  bind result-type, global-type
+              bind result-type, global-type
+              bind proven-safe, true
+              bind label, name
+
+      record-fragment-gap context.module-context
+        context.function-name
+        'variable'
+        'unresolved variable {name}'
+        line
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, 0
+              bind result-type, make tir-type.i64
+          bind result-type, make tir-type.i64
+          bind proven-safe, false
+          bind label, 'unresolved'
+
+    case binary
+      link op
+      link left
+      link right
+
+      sift op
+        case both
+          back lower-short-circuit-binary(context, true, left, right)
+        case either
+          back lower-short-circuit-binary(context, false, left, right)
+        miss
+          firm left-id, lower-expression(context, left)
+          firm right-id, lower-expression(context, right)
+
+          back emit-binary-op(context, op, left-id, right-id, line)
+
+    case unary
+      link op
+      link operand
+      firm inner-id, lower-expression(context, operand)
+      firm inner-type, value-type-of(context, inner-id)
+
+      sift op
+        case not
+          back
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.bool-not, bind operand, inner-id
+              bind result-type, make tir-type.bool
+              bind proven-safe, true
+              bind label, 'not'
+
+        case negate
+          fork test, tir-type-is-float(inner-type)
+            hold
+              back
+                emit-instruction
+                  bind context, context
+                  bind op, make tir-op.fneg, bind operand, inner-id
+                  bind result-type, inner-type
+                  bind proven-safe, true
+                  bind label, 'fneg'
+
+          fork test, is-arith-line-elided(context, line)
+            hold
+              save context.module-context.elided-checks
+                add(context.module-context.elided-checks, 1)
+
+              back
+                emit-instruction
+                  bind context, context
+                  bind op, make tir-op.neg-unchecked, bind operand, inner-id
+                  bind result-type, inner-type
+                  bind proven-safe, true
+                  bind label, 'neg'
+
+          back
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.neg-checked, bind operand, inner-id
+              bind result-type, inner-type
+              bind proven-safe, false
+              bind label, 'neg'
+
+    case call
+      link callee
+      link args
+      link type
+
+      sift callee
+        case variable
+          link name
+          firm builtin-result, lower-builtin-call(context, name, args, line)
+
+          sift builtin-result
+            case some
+              link value
+              back value
+
+            case none
+              flex arg-ids, make list
+              walk args
+                take arg-expr
+                arg-ids.push(lower-expression(context, arg-expr))
+
+              save context.is-leaf, false
+              firm fallback-ret
+                context.module-context.function-return-types.get-or name
+                  make tir-type.i64
+              firm call-ret, maybe-type-to-tir(type, fallback-ret)
+              firm call-id
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.call
+                      bind callee, name
+                      bind arguments, arg-ids
+                  bind result-type, call-ret
+                  bind proven-safe, false
+                  bind label, 'call-{name}'
+
+              fork test, context.module-context.function-return-records.has(name)
+                hold
+                  context.value-record-names.set call-id
+                    context.module-context.function-return-records.get-or(name, '')
+
+              back call-id
+
+        miss
+          firm callee-id, lower-expression(context, callee)
+          flex arg-ids, make list
+          walk args
+            take arg-expr
+            arg-ids.push(lower-expression(context, arg-expr))
+
+          save context.is-leaf, false
+          firm call-ret, maybe-type-to-tir(type, make tir-type.i64)
+
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.call-indirect
+                  bind callee-pointer, callee-id
+                  bind arguments, arg-ids
+              bind result-type, call-ret
+              bind proven-safe, false
+              bind label, 'call-indirect'
+
+    case record
+      link name
+      link fields
+      link positional
+
+      # Check tagged-union variant constructor first.
+      fork test, context.module-context.variant-table.has(name)
+        hold
+          firm maybe-variant, lookup-variant-info(context.module-context, name)
+
+          sift maybe-variant
+            case some
+              link value
+              firm alloc-id
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.alloca
+                      bind allocated-type, tir-ptr-type()
+                      bind count, 1
+                      bind byte-size, value.total-bytes
+                      bind alignment, value.alignment
+                  bind result-type, tir-ptr-type()
+                  bind proven-safe, true
+                  bind label, 'variant-{name}'
+
+              context.value-record-names.set(alloc-id, value.owner-record)
+
+              firm tag-val
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.const-int
+                      bind value, value.tag-index
+                      bind result-type, make tir-type.i64
+                  bind result-type, make tir-type.i64
+                  bind proven-safe, true
+                  bind label, 'tag'
+              firm tag-addr
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.gep
+                      bind base, alloc-id
+                      bind index, subtract(0, 1)
+                      bind stride, 0
+                      bind field-offset, 0
+                      bind field-name, 'tag'
+                  bind result-type, tir-typed-ptr(make tir-type.i64)
+                  bind proven-safe, true
+                  bind label, 'tag-gep'
+
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.store
+                    bind address, tag-addr
+                    bind value, tag-val
+                    bind value-type, make tir-type.i64
+                    bind alignment, 8
+                bind proven-safe, true
+                bind label, 'tag-store'
+
+              walk fields
+                take fv
+                firm f-val, lower-expression(context, fv.value)
+
+                walk value.fields
+                  take slot
+
+                  fork test, is-equal(slot.field-name, fv.name)
+                    hold
+                      firm f-addr
+                        emit-instruction
+                          bind context, context
+                          bind op
+                            make tir-op.gep
+                              bind base, alloc-id
+                              bind index, subtract(0, 1)
+                              bind stride, 0
+                              bind field-offset, slot.byte-offset
+                              bind field-name, slot.field-name
+                          bind result-type, tir-typed-ptr(slot.field-type)
+                          bind proven-safe, true
+                          bind label, 'gep-{slot.field-name}'
+
+                      emit-void-instruction
+                        bind context, context
+                        bind op
+                          make tir-op.store
+                            bind address, f-addr
+                            bind value, f-val
+                            bind value-type, slot.field-type
+                            bind alignment, tir-type-alignment(slot.field-type)
+                        bind proven-safe, true
+                        bind label, 'store-{slot.field-name}'
+
+              back alloc-id
+
+            case none
+              back 0
+
+      # Plain record struct allocation on stack (eligible for
+      # SROA!).
+      flex total-bytes, 8
+      flex alignment, 8
+      flex struct-fields, make list
+      flex slots, make list
+
+      fork test, context.module-context.record-table.has(name)
+        hold
+          firm maybe-rec, lookup-record-info(context.module-context, name)
+
+          sift maybe-rec
+            case some
+              link value
+              save total-bytes, value.total-bytes
+              save alignment, value.alignment
+              save slots, value.fields
+            case none
+              save total-bytes, 8
+        miss
+          # Anonymous / undeclared record: infer layout directly
+          # from field values.
+          flex cursor, 0
+
+          walk fields
+            take fv
+            slots.push
+              make lowered-field-slot
+                bind field-name, fv.name
+                bind byte-offset, cursor
+                bind field-type, make tir-type.i64
+
+            save cursor, add(cursor, 8)
+
+          save total-bytes, tir-larger-number(cursor, 8)
+          save alignment, 8
+
+      walk slots
+        take slot
+        struct-fields.push
+          make tir-field-type
+            bind name, slot.field-name
+            bind field-type, slot.field-type
+
+      firm struct-type
+        make tir-type.struct
+          bind name, name
+          bind fields, struct-fields
+      firm alloc-id
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.alloca
+              bind allocated-type, struct-type
+              bind count, 1
+              bind byte-size, total-bytes
+              bind alignment, alignment
+          bind result-type, tir-typed-ptr(struct-type)
+          bind proven-safe, true
+          bind label, 'record-{name}'
+
+      context.value-record-names.set(alloc-id, name)
+
+      walk fields
+        take fv
+        firm f-val, lower-expression(context, fv.value)
+
+        walk slots
+          take slot
+
+          fork test, is-equal(slot.field-name, fv.name)
+            hold
+              firm f-addr
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.gep
+                      bind base, alloc-id
+                      bind index, subtract(0, 1)
+                      bind stride, 0
+                      bind field-offset, slot.byte-offset
+                      bind field-name, slot.field-name
+                  bind result-type, tir-typed-ptr(slot.field-type)
+                  bind proven-safe, true
+                  bind label, 'gep-{slot.field-name}'
+
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.store
+                    bind address, f-addr
+                    bind value, f-val
+                    bind value-type, slot.field-type
+                    bind alignment, tir-type-alignment(slot.field-type)
+                bind proven-safe, true
+                bind label, 'store-{slot.field-name}'
+
+      flex pos-index, 0
+
+      walk test
+        hook test
+          and
+            is-below(pos-index, positional.length)
+            is-below(pos-index, slots.length)
+        hook step
+          firm p-val, lower-expression(context, positional.get(pos-index))
+          firm slot, slots.get(pos-index)
+          firm f-addr
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.gep
+                  bind base, alloc-id
+                  bind index, subtract(0, 1)
+                  bind stride, 0
+                  bind field-offset, slot.byte-offset
+                  bind field-name, slot.field-name
+              bind result-type, tir-typed-ptr(slot.field-type)
+              bind proven-safe, true
+              bind label, 'gep-{slot.field-name}'
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.store
+                bind address, f-addr
+                bind value, p-val
+                bind value-type, slot.field-type
+                bind alignment, tir-type-alignment(slot.field-type)
+            bind proven-safe, true
+            bind label, 'store-{slot.field-name}'
+          save pos-index, add(pos-index, 1)
+
+      back alloc-id
+
+    case array
+      link items
+      link type
+      flex elem-type, make tir-type.i64
+      flex lowered-items, make list
+
+      walk items
+        take item-expr
+        firm item-id, lower-expression(context, item-expr)
+
+        lowered-items.push(item-id)
+
+      fork test, is-above(lowered-items.length, 0)
+        hold
+          save elem-type, value-type-of(context, lowered-items.get(0))
+
+      sift type
+        case some
+          link declared
+
+          sift declared
+            case array
+              link element
+              save elem-type, lower-ast-type(element)
+            miss save elem-type, elem-type
+
+        case none
+          save elem-type, elem-type
+
+      firm elem-size, tir-type-byte-size(elem-type)
+      firm elem-align, tir-type-alignment(elem-type)
+      firm stride, tir-align-up(elem-size, elem-align)
+      firm count, lowered-items.length
+      firm total-bytes, tir-larger-number(multiply(stride, count), elem-align)
+      firm arr-type
+        make tir-type.array
+          bind element, elem-type
+          bind count, count
+      firm buf-id
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.alloca
+              bind allocated-type, arr-type
+              bind count, count
+              bind byte-size, total-bytes
+              bind alignment, elem-align
+          bind result-type, tir-typed-ptr(elem-type)
+          bind proven-safe, true
+          bind label, 'array-buf'
+      flex idx, 0
+
+      walk test
+        hook test, is-below(idx, count)
+        hook step
+          firm idx-const
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.const-int
+                  bind value, idx
+                  bind result-type, make tir-type.i64
+              bind result-type, make tir-type.i64
+              bind proven-safe, true
+              bind label, 'elem-idx'
+          firm elem-addr
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.gep
+                  bind base, buf-id
+                  bind index, idx-const
+                  bind stride, stride
+                  bind field-offset, 0
+                  bind field-name, ''
+              bind result-type, tir-typed-ptr(elem-type)
+              bind proven-safe, true
+              bind label, 'elem-gep'
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.store
+                bind address, elem-addr
+                bind value, lowered-items.get(idx)
+                bind value-type, elem-type
+                bind alignment, elem-align
+            bind proven-safe, true
+            bind label, 'elem-store'
+          save idx, add(idx, 1)
+
+      firm len-const
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, count
+              bind result-type, make tir-type.i64
+          bind result-type, make tir-type.i64
+          bind proven-safe, true
+          bind label, 'array-len'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.span-make
+              bind pointer, buf-id
+              bind length, len-const
+          bind result-type, make tir-type.span, bind element, elem-type
+          bind proven-safe, true
+          bind label, 'array-span'
+
+    case member
+      link target
+      link name
+      link index
+      firm target-id, lower-expression(context, target)
+
+      sift index
+        case some
+          link idx-expr
+          firm idx-id, lower-expression(context, idx-expr)
+          firm target-type, value-type-of(context, target-id)
+          firm elem-type, span-element-type(target-type)
+          firm elem-size, tir-type-byte-size(elem-type)
+          firm elem-align, tir-type-alignment(elem-type)
+          firm stride, tir-align-up(elem-size, elem-align)
+          firm len-id
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.span-len, bind span-value, target-id
+              bind result-type, make tir-type.i64
+              bind proven-safe, true
+              bind label, 'span-len'
+
+          fork test, is-index-line-elided(context, line)
+            hold
+              save context.module-context.elided-checks
+                add(context.module-context.elided-checks, 1)
+            miss
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.bounds-check
+                    bind index, idx-id
+                    bind length, len-id
+                bind proven-safe, false
+                bind label, 'bounds-check'
+
+          firm ptr-id
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.span-ptr, bind span-value, target-id
+              bind result-type, tir-typed-ptr(elem-type)
+              bind proven-safe, true
+              bind label, 'span-ptr'
+          firm elem-addr
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.gep
+                  bind base, ptr-id
+                  bind index, idx-id
+                  bind stride, stride
+                  bind field-offset, 0
+                  bind field-name, ''
+              bind result-type, tir-typed-ptr(elem-type)
+              bind proven-safe, true
+              bind label, 'idx-gep'
+
+          back
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.load
+                  bind address, elem-addr
+                  bind value-type, elem-type
+                  bind alignment, elem-align
+              bind result-type, elem-type
+              bind proven-safe, true
+              bind label, 'idx-load'
+
+        case none
+          fork test, is-equal(name, 'length')
+            hold
+              firm target-type, value-type-of(context, target-id)
+              flex is-span-target, false
+
+              sift target-type
+                case span
+                  save is-span-target, true
+                miss save is-span-target, false
+
+              fork test, is-span-target
+                hold
+                  back
+                    emit-instruction
+                      bind context, context
+                      bind op, make tir-op.span-len, bind span-value, target-id
+                      bind result-type, make tir-type.i64
+                      bind proven-safe, true
+                      bind label, 'span-len'
+
+          firm rec-name, context.value-record-names.get-or(target-id, '')
+          firm maybe-slot, lookup-field-slot(context.module-context, rec-name, name)
+
+          sift maybe-slot
+            case some
+              link value
+              firm f-addr
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.gep
+                      bind base, target-id
+                      bind index, subtract(0, 1)
+                      bind stride, 0
+                      bind field-offset, value.byte-offset
+                      bind field-name, value.field-name
+                  bind result-type, tir-typed-ptr(value.field-type)
+                  bind proven-safe, true
+                  bind label, 'gep-{name}'
+
+              back
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.load
+                      bind address, f-addr
+                      bind value-type, value.field-type
+                      bind alignment, tir-type-alignment(value.field-type)
+                  bind result-type, value.field-type
+                  bind proven-safe, true
+                  bind label, 'load-{name}'
+
+            case none
+              record-fragment-gap context.module-context
+                context.function-name
+                'member'
+                'unknown field {name}'
+                line
+
+              back
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.const-int
+                      bind value, 0
+                      bind result-type, make tir-type.i64
+                  bind result-type, make tir-type.i64
+                  bind proven-safe, false
+                  bind label, 'missing-field'
+
+    case conditional
+      link branches
+      link otherwise
+      link type
+      firm res-type, maybe-type-to-tir(type, make tir-type.i64)
+      firm merge-block, create-block(context, 'cond-merge')
+      firm merge-param-id, fresh-value(context, res-type)
+      firm merge-builder, context.blocks.get(merge-block)
+
+      merge-builder.parameters.push
+        make tir-block-param
+          bind value-id, merge-param-id
+          bind param-type, res-type
+          bind name, 'cond-val'
+
+      flex empty-args, make list
+
+      walk branches
+        take branch
+        firm cond-id, lower-expression(context, branch.cond)
+        firm then-block, create-block(context, 'cond-then')
+        firm next-block, create-block(context, 'cond-next')
+
+        set-terminator
+          bind context, context
+          bind term-node
+            make tir-terminator.branch
+              bind condition, cond-id
+              bind then-target, then-block
+              bind then-arguments, empty-args
+              bind else-target, next-block
+              bind else-arguments, empty-args
+        switch-block(context, then-block)
+
+        firm branch-val, lower-expression(context, branch.value)
+        flex jump-args, make list
+
+        jump-args.push(branch-val)
+        set-terminator
+          bind context, context
+          bind term-node
+            make tir-terminator.jump
+              bind target, merge-block
+              bind arguments, jump-args
+        switch-block(context, next-block)
+
+      sift otherwise
+        case some
+          link else-expr
+          firm else-val, lower-expression(context, else-expr)
+          flex else-args, make list
+
+          else-args.push(else-val)
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, merge-block
+                bind arguments, else-args
+
+        case none
+          firm zero-val
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.const-int
+                  bind value, 0
+                  bind result-type, res-type
+              bind result-type, res-type
+              bind proven-safe, true
+              bind label, 'cond-default'
+          flex def-args, make list
+
+          def-args.push(zero-val)
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, merge-block
+                bind arguments, def-args
+
+      switch-block(context, merge-block)
+      back merge-param-id
+
+    case closure
+      record-fragment-gap context.module-context
+        context.function-name
+        'closure'
+        'closures require environment capture lowering'
+        line
+      emit-void-instruction
+        bind context, context
+        bind op
+          make tir-op.trap
+            bind code, 'fragment-gap'
+            bind message, 'closure not yet lowered'
+        bind proven-safe, false
+        bind label, 'gap-closure'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op, make tir-op.const-null
+          bind result-type, tir-ptr-type()
+          bind proven-safe, false
+          bind label, 'gap-closure-val'
+
+    case await
+      record-fragment-gap context.module-context
+        context.function-name
+        'await'
+        'async await requires coroutine state-machine lowering'
+        line
+      emit-void-instruction
+        bind context, context
+        bind op
+          make tir-op.trap
+            bind code, 'fragment-gap'
+            bind message, 'await not yet lowered'
+        bind proven-safe, false
+        bind label, 'gap-await'
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, 0
+              bind result-type, make tir-type.i64
+          bind result-type, make tir-type.i64
+          bind proven-safe, false
+          bind label, 'gap-await-val'
+
+    case map
+      record-fragment-gap context.module-context
+        context.function-name
+        'map'
+        'hash map literal requires runtime table lowering'
+        line
+
+      back
+        emit-instruction
+          bind context, context
+          bind op, make tir-op.const-null
+          bind result-type, tir-ptr-type()
+          bind proven-safe, false
+          bind label, 'gap-map'
+
+    case template
+      record-fragment-gap context.module-context
+        context.function-name
+        'template'
+        'string template interpolation requires arena formatter lowering'
+        line
+
+      back
+        emit-instruction
+          bind context, context
+          bind op, make tir-op.const-null
+          bind result-type, tir-ptr-type()
+          bind proven-safe, false
+          bind label, 'gap-template'
+
+    case hole
+      link name
+      record-fragment-gap context.module-context
+        context.function-name
+        'hole'
+        'unresolved hole {name}'
+        line
+
+      back
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, 0
+              bind result-type, make tir-type.i64
+          bind result-type, make tir-type.i64
+          bind proven-safe, false
+          bind label, 'gap-hole'
+
+# ---- proof-fact ingestion from AST `have` / `hold` predicates ----
+
+task ingest-ast-predicate-fact, mark private
+  take context, like function-lower-context
+  take predicate, like expression
+  like void
+
+  sift predicate
+    case binary
+      link op
+      link left
+      link right
+
+      sift left
+        case variable
+          link name
+
+          fork test, context.immutable-bindings.has(name)
+            hold
+              firm val-id, context.immutable-bindings.get-or(name, 0)
+
+              sift right
+                case integer
+                  link value
+
+                  sift op
+                    case at-least
+                      context.proof-facts.push
+                        make tir-proof-fact
+                          bind value-id, val-id
+                          bind has-minimum, true
+                          bind minimum-value, value
+                          bind has-maximum, false
+                          bind maximum-value, 0
+                          bind non-zero, is-above(value, 0)
+                          bind non-negative, is-minimum(value, 0)
+                          bind bounded-by-value, subtract(0, 1)
+                          bind has-walk-relation, false
+                          bind walk-partner-value, subtract(0, 1)
+                          bind walk-length-value, subtract(0, 1)
+                          bind walk-offset-constant, 0
+
+                    case above
+                      firm min-val, add(value, 1)
+
+                      context.proof-facts.push
+                        make tir-proof-fact
+                          bind value-id, val-id
+                          bind has-minimum, true
+                          bind minimum-value, min-val
+                          bind has-maximum, false
+                          bind maximum-value, 0
+                          bind non-zero, is-above(min-val, 0)
+                          bind non-negative, is-minimum(min-val, 0)
+                          bind bounded-by-value, subtract(0, 1)
+                          bind has-walk-relation, false
+                          bind walk-partner-value, subtract(0, 1)
+                          bind walk-length-value, subtract(0, 1)
+                          bind walk-offset-constant, 0
+
+                    case at-most
+                      context.proof-facts.push
+                        make tir-proof-fact
+                          bind value-id, val-id
+                          bind has-minimum, false
+                          bind minimum-value, 0
+                          bind has-maximum, true
+                          bind maximum-value, value
+                          bind non-zero, is-below(value, 0)
+                          bind non-negative, false
+                          bind bounded-by-value, subtract(0, 1)
+                          bind has-walk-relation, false
+                          bind walk-partner-value, subtract(0, 1)
+                          bind walk-length-value, subtract(0, 1)
+                          bind walk-offset-constant, 0
+
+                    case below
+                      firm max-val, subtract(value, 1)
+
+                      context.proof-facts.push
+                        make tir-proof-fact
+                          bind value-id, val-id
+                          bind has-minimum, false
+                          bind minimum-value, 0
+                          bind has-maximum, true
+                          bind maximum-value, max-val
+                          bind non-zero, is-below(max-val, 0)
+                          bind non-negative, false
+                          bind bounded-by-value, subtract(0, 1)
+                          bind has-walk-relation, false
+                          bind walk-partner-value, subtract(0, 1)
+                          bind walk-length-value, subtract(0, 1)
+                          bind walk-offset-constant, 0
+
+                    case unequal
+                      fork test, is-equal(value, 0)
+                        hold
+                          context.proof-facts.push
+                            make tir-proof-fact
+                              bind value-id, val-id
+                              bind has-minimum, false
+                              bind minimum-value, 0
+                              bind has-maximum, false
+                              bind maximum-value, 0
+                              bind non-zero, true
+                              bind non-negative, false
+                              bind bounded-by-value, subtract(0, 1)
+                              bind has-walk-relation, false
+                              bind walk-partner-value, subtract(0, 1)
+                              bind walk-length-value, subtract(0, 1)
+                              bind walk-offset-constant, 0
+
+                    miss back
+
+                miss back
+
+        miss back
+
+    miss back
+
+# ---- statement lowering ----
+
+task apply-assign-op, mark private
+  take context, like function-lower-context
+  take op, like assign-op
+  take current-id, like number
+  take rhs-id, like number
+  take line, like number
+  like number
+
+  sift op
+    case set
+      back rhs-id
+    case add
+      firm bin-op, make binary-op.plus
+      back emit-binary-op(context, bin-op, current-id, rhs-id, line)
+    case subtract
+      firm bin-op, make binary-op.minus
+      back emit-binary-op(context, bin-op, current-id, rhs-id, line)
+    case multiply
+      firm bin-op, make binary-op.times
+      back emit-binary-op(context, bin-op, current-id, rhs-id, line)
+    case divide
+      firm bin-op, make binary-op.divide
+      back emit-binary-op(context, bin-op, current-id, rhs-id, line)
+
+task find-loop-frame, mark private
+  take context, like function-lower-context
+  take label, like text
+  like maybe, like loop-target-frame
+
+  fork test, is-equal(context.loop-stack.length, 0)
+    hold back make none
+  fork test, is-equal(label, '')
+    hold
+      back
+        make some
+          bind value, context.loop-stack.get(subtract(context.loop-stack.length, 1))
+
+  flex index, subtract(context.loop-stack.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook step
+      firm frame, context.loop-stack.get(index)
+      fork test, is-equal(frame.label, label)
+        hold back make some, bind value, frame
+      save index, subtract(index, 1)
+
+  back make none
+
+task parse-integer-label, mark private
+  take label, like text
+  like maybe, like number
+
+  sift label
+    case '0'
+      back make some, bind value, 0
+    case '1'
+      back make some, bind value, 1
+    case '2'
+      back make some, bind value, 2
+    case '3'
+      back make some, bind value, 3
+    case '4'
+      back make some, bind value, 4
+    case '5'
+      back make some, bind value, 5
+    case '6'
+      back make some, bind value, 6
+    case '7'
+      back make some, bind value, 7
+    case '8'
+      back make some, bind value, 8
+    case '9'
+      back make some, bind value, 9
+    case 'true'
+      back make some, bind value, 1
+    case 'false'
+      back make some, bind value, 0
+    miss back make none
+
+task lower-statement-list
+  mark private
+  mark roam
+  take context, like function-lower-context
+  take statements, like list, like statement
+  like void
+
+  walk statements
+    take stmt
+
+    fork test, current-block(context).terminated
+      hold back
+
+    lower-statement(context, stmt)
+
+task lower-statement
+  mark private
+  mark roam
+  take context, like function-lower-context
+  take stmt, like statement
+  like void
+
+  sift stmt
+    case let
+      link name
+      link init
+      link mutable
+      link type
+      firm init-id, lower-expression(context, init)
+      firm inferred-type, value-type-of(context, init-id)
+      firm binding-type, maybe-type-to-tir(type, inferred-type)
+
+      fork test, mutable
+        hold
+          firm size, tir-type-byte-size(binding-type)
+          firm align, tir-type-alignment(binding-type)
+          firm slot-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.alloca
+                  bind allocated-type, binding-type
+                  bind count, 1
+                  bind byte-size, tir-larger-number(size, 1)
+                  bind alignment, align
+              bind result-type, tir-typed-ptr(binding-type)
+              bind proven-safe, true
+              bind label, 'slot-{name}'
+
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.store
+                bind address, slot-id
+                bind value, init-id
+                bind value-type, binding-type
+                bind alignment, align
+            bind proven-safe, true
+            bind label, 'init-{name}'
+          context.mutable-slots.set(name, slot-id)
+          context.mutable-slot-types.set(name, binding-type)
+
+          fork test, context.value-record-names.has(init-id)
+            hold
+              context.value-record-names.set slot-id
+                context.value-record-names.get-or(init-id, '')
+        miss
+          context.immutable-bindings.set(name, init-id)
+
+    case assign
+      link target
+      link op
+      link value
+      link span, name assign-span
+      link place-row, name assign-place
+      firm line, assign-span.start.line
+      firm rhs-id, lower-expression(context, value)
+
+      sift target
+        case variable
+          link name
+
+          fork test, context.mutable-slots.has(name)
+            hold
+              firm slot-id, context.mutable-slots.get-or(name, 0)
+              firm slot-type, context.mutable-slot-types.get-or(name, make tir-type.i64)
+              firm align, tir-type-alignment(slot-type)
+              flex next-id, rhs-id
+
+              sift op
+                case set
+                  save next-id, rhs-id
+
+                miss
+                  firm current-id
+                    emit-instruction
+                      bind context, context
+                      bind op
+                        make tir-op.load
+                          bind address, slot-id
+                          bind value-type, slot-type
+                          bind alignment, align
+                      bind result-type, slot-type
+                      bind proven-safe, true
+                      bind label, name
+                  save next-id, apply-assign-op(context, op, current-id, rhs-id, line)
+
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.store
+                    bind address, slot-id
+                    bind value, next-id
+                    bind value-type, slot-type
+                    bind alignment, align
+                bind proven-safe, true
+                bind label, 'save-{name}'
+            miss
+              record-fragment-gap context.module-context
+                context.function-name
+                'assign'
+                'assignment to non-mutable variable {name}'
+                line
+
+        case member
+          link target, name container-expr
+          link name, name field-name
+          link index
+          firm base-id, lower-expression(context, container-expr)
+
+          sift index
+            case some
+              link idx-expr
+              firm idx-id, lower-expression(context, idx-expr)
+              firm base-type, value-type-of(context, base-id)
+              firm elem-type, span-element-type(base-type)
+              firm elem-size, tir-type-byte-size(elem-type)
+              firm elem-align, tir-type-alignment(elem-type)
+              firm stride, tir-align-up(elem-size, elem-align)
+              firm len-id
+                emit-instruction
+                  bind context, context
+                  bind op, make tir-op.span-len, bind span-value, base-id
+                  bind result-type, make tir-type.i64
+                  bind proven-safe, true
+                  bind label, 'span-len'
+
+              fork test, is-index-line-elided(context, line)
+                hold
+                  save context.module-context.elided-checks
+                    add(context.module-context.elided-checks, 1)
+                miss
+                  emit-void-instruction
+                    bind context, context
+                    bind op
+                      make tir-op.bounds-check
+                        bind index, idx-id
+                        bind length, len-id
+                    bind proven-safe, false
+                    bind label, 'bounds-check'
+
+              firm ptr-id
+                emit-instruction
+                  bind context, context
+                  bind op, make tir-op.span-ptr, bind span-value, base-id
+                  bind result-type, tir-typed-ptr(elem-type)
+                  bind proven-safe, true
+                  bind label, 'span-ptr'
+              firm elem-addr
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.gep
+                      bind base, ptr-id
+                      bind index, idx-id
+                      bind stride, stride
+                      bind field-offset, 0
+                      bind field-name, ''
+                  bind result-type, tir-typed-ptr(elem-type)
+                  bind proven-safe, true
+                  bind label, 'assign-idx-gep'
+              flex next-id, rhs-id
+
+              sift op
+                case set
+                  save next-id, rhs-id
+
+                miss
+                  firm current-id
+                    emit-instruction
+                      bind context, context
+                      bind op
+                        make tir-op.load
+                          bind address, elem-addr
+                          bind value-type, elem-type
+                          bind alignment, elem-align
+                      bind result-type, elem-type
+                      bind proven-safe, true
+                      bind label, 'assign-idx-load'
+                  save next-id, apply-assign-op(context, op, current-id, rhs-id, line)
+
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.store
+                    bind address, elem-addr
+                    bind value, next-id
+                    bind value-type, elem-type
+                    bind alignment, elem-align
+                bind proven-safe, true
+                bind label, 'assign-idx-store'
+
+            case none
+              firm rec-name, context.value-record-names.get-or(base-id, '')
+              firm maybe-slot
+                lookup-field-slot(context.module-context, rec-name, field-name)
+
+              sift maybe-slot
+                case some
+                  link value, name slot
+                  firm align, tir-type-alignment(slot.field-type)
+                  firm field-addr
+                    emit-instruction
+                      bind context, context
+                      bind op
+                        make tir-op.gep
+                          bind base, base-id
+                          bind index, subtract(0, 1)
+                          bind stride, 0
+                          bind field-offset, slot.byte-offset
+                          bind field-name, slot.field-name
+                      bind result-type, tir-typed-ptr(slot.field-type)
+                      bind proven-safe, true
+                      bind label, 'gep-{field-name}'
+                  flex next-id, rhs-id
+
+                  sift op
+                    case set
+                      save next-id, rhs-id
+
+                    miss
+                      firm current-id
+                        emit-instruction
+                          bind context, context
+                          bind op
+                            make tir-op.load
+                              bind address, field-addr
+                              bind value-type, slot.field-type
+                              bind alignment, align
+                          bind result-type, slot.field-type
+                          bind proven-safe, true
+                          bind label, 'load-{field-name}'
+                      save next-id
+                        apply-assign-op(context, op, current-id, rhs-id, line)
+
+                  emit-void-instruction
+                    bind context, context
+                    bind op
+                      make tir-op.store
+                        bind address, field-addr
+                        bind value, next-id
+                        bind value-type, slot.field-type
+                        bind alignment, align
+                    bind proven-safe, true
+                    bind label, 'store-{field-name}'
+
+                case none
+                  record-fragment-gap context.module-context
+                    context.function-name
+                    'assign-member'
+                    'unknown field {field-name}'
+                    line
+
+        miss
+          record-fragment-gap context.module-context
+            context.function-name
+            'assign'
+            'unsupported assignment target'
+            line
+
+    case expression
+      link expr
+      lower-expression(context, expr)
+
+    case if
+      link branches
+      link otherwise
+      firm merge-block, create-block(context, 'if-merge')
+      flex empty-args, make list
+      flex any-falls-through, false
+
+      walk branches
+        take branch
+        firm cond-id, lower-expression(context, branch.cond)
+        firm then-block, create-block(context, 'if-then')
+        firm next-block, create-block(context, 'if-next')
+
+        set-terminator
+          bind context, context
+          bind term-node
+            make tir-terminator.branch
+              bind condition, cond-id
+              bind then-target, then-block
+              bind then-arguments, empty-args
+              bind else-target, next-block
+              bind else-arguments, empty-args
+        switch-block(context, then-block)
+        lower-statement-list(context, branch.body)
+
+        fork test, not(current-block(context).terminated)
+          hold
+            save any-falls-through, true
+
+            set-terminator
+              bind context, context
+              bind term-node
+                make tir-terminator.jump
+                  bind target, merge-block
+                  bind arguments, empty-args
+
+        switch-block(context, next-block)
+
+      sift otherwise
+        case some
+          link else-body
+          lower-statement-list(context, else-body)
+        case none
+          save any-falls-through, any-falls-through
+
+      fork test, not(current-block(context).terminated)
+        hold
+          save any-falls-through, true
+
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, merge-block
+                bind arguments, empty-args
+
+      switch-block(context, merge-block)
+
+      fork test, not(any-falls-through)
+        hold
+          set-terminator(context, make tir-terminator.unreachable)
+
+    case while
+      link cond
+      link body
+      link must, name loop-invariants
+      link label
+      firm header-block, create-block(context, 'while-header')
+      firm body-block, create-block(context, 'while-body')
+      firm exit-block, create-block(context, 'while-exit')
+      flex empty-args, make list
+
+      walk loop-invariants
+        take inv-expr
+        ingest-ast-predicate-fact(context, inv-expr)
+
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.jump
+            bind target, header-block
+            bind arguments, empty-args
+      switch-block(context, header-block)
+
+      firm cond-id, lower-expression(context, cond)
+
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.branch
+            bind condition, cond-id
+            bind then-target, body-block
+            bind then-arguments, empty-args
+            bind else-target, exit-block
+            bind else-arguments, empty-args
+      context.loop-stack.push
+        make loop-target-frame
+          bind label, label
+          bind continue-block, header-block
+          bind break-block, exit-block
+      switch-block(context, body-block)
+      lower-statement-list(context, body)
+
+      fork test, not(current-block(context).terminated)
+        hold
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, header-block
+                bind arguments, empty-args
+
+      context.loop-stack.pop()
+      switch-block(context, exit-block)
+
+    case for-each
+      link item
+      link index
+      link iterable
+      link body
+      link label
+      link span
+      firm line, span.start.line
+      firm span-id, lower-expression(context, iterable)
+      firm span-type, value-type-of(context, span-id)
+      firm elem-type, span-element-type(span-type)
+      firm elem-size, tir-type-byte-size(elem-type)
+      firm elem-align, tir-type-alignment(elem-type)
+      firm stride, tir-align-up(elem-size, elem-align)
+      firm ptr-id
+        emit-instruction
+          bind context, context
+          bind op, make tir-op.span-ptr, bind span-value, span-id
+          bind result-type, tir-typed-ptr(elem-type)
+          bind proven-safe, true
+          bind label, 'foreach-ptr'
+      firm len-id
+        emit-instruction
+          bind context, context
+          bind op, make tir-op.span-len, bind span-value, span-id
+          bind result-type, make tir-type.i64
+          bind proven-safe, true
+          bind label, 'foreach-len'
+      firm zero-id
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, 0
+              bind result-type, make tir-type.i64
+          bind result-type, make tir-type.i64
+          bind proven-safe, true
+          bind label, 'foreach-zero'
+      firm header-block, create-block(context, 'foreach-header')
+      firm body-block, create-block(context, 'foreach-body')
+      firm latch-block, create-block(context, 'foreach-latch')
+      firm exit-block, create-block(context, 'foreach-exit')
+      firm idx-param, fresh-value(context, make tir-type.i64)
+      firm header-builder, context.blocks.get(header-block)
+
+      header-builder.parameters.push
+        make tir-block-param
+          bind value-id, idx-param
+          bind param-type, make tir-type.i64
+          bind name, 'foreach-idx'
+
+      # Attach proof fact: idx >= 0 (Walk-domain + bounds pass
+      # proves idx < len).
+      context.proof-facts.push
+        make tir-proof-fact
+          bind value-id, idx-param
+          bind has-minimum, true
+          bind minimum-value, 0
+          bind has-maximum, false
+          bind maximum-value, 0
+          bind non-zero, false
+          bind non-negative, true
+          bind bounded-by-value, len-id
+          bind has-walk-relation, false
+          bind walk-partner-value, subtract(0, 1)
+          bind walk-length-value, len-id
+          bind walk-offset-constant, 0
+
+      flex init-args, make list
+      flex empty-args, make list
+
+      init-args.push(zero-id)
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.jump
+            bind target, header-block
+            bind arguments, init-args
+      switch-block(context, header-block)
+
+      firm cond-id
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.cmp-lt
+              bind left, idx-param
+              bind right, len-id
+          bind result-type, make tir-type.bool
+          bind proven-safe, true
+          bind label, 'foreach-cond'
+
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.branch
+            bind condition, cond-id
+            bind then-target, body-block
+            bind then-arguments, empty-args
+            bind else-target, exit-block
+            bind else-arguments, empty-args
+      switch-block(context, body-block)
+
+      fork test, is-index-line-elided(context, line)
+        hold
+          save context.module-context.elided-checks
+            add(context.module-context.elided-checks, 1)
+        miss
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.bounds-check
+                bind index, idx-param
+                bind length, len-id
+            bind proven-safe, false
+            bind label, 'foreach-bounds'
+
+      firm elem-addr
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.gep
+              bind base, ptr-id
+              bind index, idx-param
+              bind stride, stride
+              bind field-offset, 0
+              bind field-name, ''
+          bind result-type, tir-typed-ptr(elem-type)
+          bind proven-safe, true
+          bind label, 'foreach-gep'
+      firm elem-val
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.load
+              bind address, elem-addr
+              bind value-type, elem-type
+              bind alignment, elem-align
+          bind result-type, elem-type
+          bind proven-safe, true
+          bind label, item
+
+      context.immutable-bindings.set(item, elem-val)
+
+      fork test, is-unequal(index, '')
+        hold
+          context.immutable-bindings.set(index, idx-param)
+
+      context.loop-stack.push
+        make loop-target-frame
+          bind label, label
+          bind continue-block, latch-block
+          bind break-block, exit-block
+      lower-statement-list(context, body)
+
+      fork test, not(current-block(context).terminated)
+        hold
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, latch-block
+                bind arguments, empty-args
+
+      context.loop-stack.pop()
+      switch-block(context, latch-block)
+
+      firm one-id
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, 1
+              bind result-type, make tir-type.i64
+          bind result-type, make tir-type.i64
+          bind proven-safe, true
+          bind label, 'foreach-step'
+      firm next-idx
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.add-checked
+              bind left, idx-param
+              bind right, one-id
+          bind result-type, make tir-type.i64
+          bind proven-safe, false
+          bind label, 'foreach-next'
+      flex next-args, make list
+
+      next-args.push(next-idx)
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.jump
+            bind target, header-block
+            bind arguments, next-args
+      switch-block(context, exit-block)
+
+    case match
+      link subject
+      link cases
+      link otherwise
+      link type-arms
+      link span
+      firm line, span.start.line
+
+      fork test, type-arms
+        hold
+          record-fragment-gap context.module-context
+            context.function-name
+            'match-type-arms'
+            'dynamic type-arm match requires runtime type tags'
+            line
+
+          back
+
+      firm subject-id, lower-expression(context, subject)
+      firm merge-block, create-block(context, 'match-merge')
+      firm default-block, create-block(context, 'match-default')
+      flex empty-args, make list
+      flex is-variant-match, false
+
+      walk cases
+        take arm
+
+        fork test, context.module-context.variant-table.has(arm.label)
+          hold
+            save is-variant-match, true
+
+      flex disc-id, subject-id
+
+      fork test, is-variant-match
+        hold
+          firm tag-addr
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.gep
+                  bind base, subject-id
+                  bind index, subtract(0, 1)
+                  bind stride, 0
+                  bind field-offset, 0
+                  bind field-name, 'tag'
+              bind result-type, tir-typed-ptr(make tir-type.i64)
+              bind proven-safe, true
+              bind label, 'match-tag-gep'
+          save disc-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.load
+                  bind address, tag-addr
+                  bind value-type, make tir-type.i64
+                  bind alignment, 8
+              bind result-type, make tir-type.i64
+              bind proven-safe, true
+              bind label, 'match-tag'
+
+      firm switch-origin, context.current-block-index
+      flex switch-arms, make list
+      flex any-falls-through, false
+
+      walk cases
+        take arm
+        firm arm-block, create-block(context, 'match-{arm.label}')
+        flex case-num, 0
+        flex matched-variant, false
+
+        fork test, context.module-context.variant-table.has(arm.label)
+          hold
+            firm maybe-v, lookup-variant-info(context.module-context, arm.label)
+
+            sift maybe-v
+              case some
+                link value
+                save case-num, value.tag-index
+                save matched-variant, true
+              case none
+                save case-num, 0
+          miss
+            firm parsed-num, parse-integer-label(arm.label)
+
+            sift parsed-num
+              case some
+                link value
+                save case-num, value
+
+              case none
+                record-fragment-gap context.module-context
+                  context.function-name
+                  'match-case'
+                  'unsupported match label {arm.label}'
+                  line
+
+        switch-arms.push
+          make tir-switch-arm
+            bind case-value, case-num
+            bind target-block, arm-block
+            bind target-arguments, empty-args
+        switch-block(context, arm-block)
+
+        fork test, matched-variant
+          hold
+            firm maybe-v, lookup-variant-info(context.module-context, arm.label)
+
+            sift maybe-v
+              case some
+                link value
+                flex bind-idx, 0
+
+                walk test
+                  hook test, is-below(bind-idx, arm.binds.length)
+                  hook step
+                    firm local-name, arm.binds.get(bind-idx)
+                    flex field-name, local-name
+                    fork test, is-below(bind-idx, arm.bind-fields.length)
+                      hold
+                        firm declared-field, arm.bind-fields.get(bind-idx)
+
+                        fork test, is-unequal(declared-field, '')
+                          hold
+                            save field-name, declared-field
+                    walk value.fields
+                      take slot
+
+                      fork test, is-equal(slot.field-name, field-name)
+                        hold
+                          firm f-addr
+                            emit-instruction
+                              bind context, context
+                              bind op
+                                make tir-op.gep
+                                  bind base, subject-id
+                                  bind index, subtract(0, 1)
+                                  bind stride, 0
+                                  bind field-offset, slot.byte-offset
+                                  bind field-name, slot.field-name
+                              bind result-type, tir-typed-ptr(slot.field-type)
+                              bind proven-safe, true
+                              bind label, 'arm-gep-{field-name}'
+                          firm f-val
+                            emit-instruction
+                              bind context, context
+                              bind op
+                                make tir-op.load
+                                  bind address, f-addr
+                                  bind value-type, slot.field-type
+                                  bind alignment, tir-type-alignment(slot.field-type)
+                              bind result-type, slot.field-type
+                              bind proven-safe, true
+                              bind label, local-name
+
+                          context.immutable-bindings.set(local-name, f-val)
+                    save bind-idx, add(bind-idx, 1)
+
+              case none
+                save matched-variant, false
+
+        lower-statement-list(context, arm.body)
+
+        fork test, not(current-block(context).terminated)
+          hold
+            save any-falls-through, true
+
+            set-terminator
+              bind context, context
+              bind term-node
+                make tir-terminator.jump
+                  bind target, merge-block
+                  bind arguments, empty-args
+
+      switch-block(context, switch-origin)
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.switch
+            bind discriminant, disc-id
+            bind arms, switch-arms
+            bind default-target, default-block
+            bind default-arguments, empty-args
+      switch-block(context, default-block)
+
+      sift otherwise
+        case some
+          link else-body
+          lower-statement-list(context, else-body)
+        case none
+          save any-falls-through, any-falls-through
+
+      fork test, not(current-block(context).terminated)
+        hold
+          save any-falls-through, true
+
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, merge-block
+                bind arguments, empty-args
+
+      switch-block(context, merge-block)
+
+      fork test, not(any-falls-through)
+        hold
+          set-terminator(context, make tir-terminator.unreachable)
+
+    case break
+      link label
+      link span
+      firm maybe-frame, find-loop-frame(context, label)
+
+      sift maybe-frame
+        case some
+          link value
+          flex empty-args, make list
+
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, value.break-block
+                bind arguments, empty-args
+
+        case none
+          record-fragment-gap context.module-context
+            context.function-name
+            'break'
+            'break outside enclosing loop'
+            span.start.line
+
+    case continue
+      link label
+      link span
+      firm maybe-frame, find-loop-frame(context, label)
+
+      sift maybe-frame
+        case some
+          link value
+          flex empty-args, make list
+
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, value.continue-block
+                bind arguments, empty-args
+
+        case none
+          record-fragment-gap context.module-context
+            context.function-name
+            'continue'
+            'continue outside enclosing loop'
+            span.start.line
+
+    case return
+      link value
+
+      sift value
+        case some
+          link ret-expr
+
+          # Detect self-tail-call so TCO converts recursion to a
+          # loop.
+          flex handled-tail, false
+
+          sift ret-expr
+            case call
+              link callee
+              link args
+
+              sift callee
+                case variable
+                  link name
+
+                  fork test, is-equal(name, context.function-name)
+                    hold
+                      flex arg-ids, make list
+                      walk args
+                        take arg-expr
+                        arg-ids.push(lower-expression(context, arg-expr))
+
+                      save context.is-leaf, false
+                      firm tail-id
+                        emit-instruction
+                          bind context, context
+                          bind op
+                            make tir-op.tail-call
+                              bind callee, name
+                              bind arguments, arg-ids
+                          bind result-type, context.return-type
+                          bind proven-safe, false
+                          bind label, 'tail-call-{name}'
+
+                      set-terminator
+                        bind context, context
+                        bind term-node
+                          make tir-terminator.ret
+                            bind has-value, true
+                            bind value, tail-id
+
+                      save handled-tail, true
+
+                miss save handled-tail, false
+
+            miss save handled-tail, false
+
+          fork test, handled-tail
+            hold back
+
+          firm ret-id, lower-expression(context, ret-expr)
+
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.ret
+                bind has-value, true
+                bind value, ret-id
+
+        case none
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.ret
+                bind has-value, false
+                bind value, subtract(0, 1)
+
+    case hold
+      link expr
+      ingest-ast-predicate-fact(context, expr)
+
+    case exit
+      emit-void-instruction
+        bind context, context
+        bind op
+          make tir-op.trap
+            bind code, 'exit'
+            bind message, 'program exit'
+        bind proven-safe, false
+        bind label, 'exit'
+      set-terminator(context, make tir-terminator.unreachable)
+
+    case debug
+      back
+    case probe
+      back
+
+    case guard
+      link span
+      record-fragment-gap context.module-context
+        context.function-name
+        'guard'
+        'exception guard requires unwind table lowering'
+        span.start.line
+
+    case throw
+      link span
+      record-fragment-gap context.module-context
+        context.function-name
+        'throw'
+        'exception throw requires unwind table lowering'
+        span.start.line
+      emit-void-instruction
+        bind context, context
+        bind op
+          make tir-op.trap
+            bind code, 'throw'
+            bind message, 'unhandled exception'
+        bind proven-safe, false
+        bind label, 'throw-trap'
+      set-terminator(context, make tir-terminator.unreachable)
+
+    miss back
+
+# ---- function & module lowering entry points ----
+
+task lower-function-statement
+  mark private
+  mark roam
+  take module-context, like module-lower-context
+  take fn-name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  take result-type, like maybe, like type
+  take result-width, like text
+  take preconditions, like list, like expression
+  take is-private, like boolean
+  like tir-function
+
+  flex ret-tir, maybe-type-to-tir(result-type, make tir-type.i64)
+
+  fork test, is-unequal(result-width, '')
+    hold
+      save ret-tir, width-word-to-tir-type(result-width)
+
+  flex blocks, make list
+  flex loop-stack, make list
+  flex proof-facts, make list
+  firm fn-overflow-free, module-context.hints.proven-functions.get-or(fn-name, false)
+  firm context
+    make function-lower-context
+      bind module-context, module-context
+      bind function-name, fn-name
+      bind return-type, ret-tir
+      bind overflow-free-function, fn-overflow-free
+      bind blocks, blocks
+      bind current-block-index, 0
+      bind next-value-id, 0
+      bind immutable-bindings, make hash
+      bind mutable-slots, make hash
+      bind mutable-slot-types, make hash
+      bind value-types, make hash
+      bind value-record-names, make hash
+      bind loop-stack, loop-stack
+      bind proof-facts, proof-facts
+      bind is-leaf, true
+      bind is-alloc-zero, true
+
+  create-block(context, 'entry')
+
+  flex tir-params, make list
+
+  walk params
+    take param
+    flex param-type, maybe-type-to-tir(param.type, make tir-type.i64)
+    fork test, is-unequal(param.width, '')
+      hold
+        save param-type, width-word-to-tir-type(param.width)
+
+    firm val-id, fresh-value(context, param-type)
+
+    tir-params.push
+      make tir-block-param
+        bind value-id, val-id
+        bind param-type, param-type
+        bind name, param.name
+    context.immutable-bindings.set(param.name, val-id)
+
+    firm rec-name, named-record-from-type(param.type)
+
+    fork test, is-unequal(rec-name, '')
+      hold
+        context.value-record-names.set(val-id, rec-name)
+
+    flex is-nat, false
+
+    sift param.refine
+      case some
+        save is-nat, true
+      case none
+        save is-nat, false
+
+    fork test, or(is-unequal(param.width, ''), is-nat)
+      hold
+        add-width-proof-fact(context, val-id, param-type, is-nat)
+
+  walk preconditions
+    take pre-expr
+    ingest-ast-predicate-fact(context, pre-expr)
+
+  lower-statement-list(context, body)
+
+  # Ensure exit block has an explicit terminator.
+  fork test, not(current-block(context).terminated)
+    hold
+      sift ret-tir
+        case void
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.ret
+                bind has-value, false
+                bind value, subtract(0, 1)
+
+        miss
+          firm default-zero
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.const-int
+                  bind value, 0
+                  bind result-type, ret-tir
+              bind result-type, ret-tir
+              bind proven-safe, true
+              bind label, 'implicit-ret'
+
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.ret
+                bind has-value, true
+                bind value, default-zero
+
+  flex final-blocks, make list
+
+  walk context.blocks
+    take builder
+    final-blocks.push
+      make tir-block
+        bind id, builder.id
+        bind label, builder.label
+        bind parameters, builder.parameters
+        bind instructions, builder.instructions
+        bind terminator, builder.terminator
+
+  back
+    make tir-function
+      bind name, fn-name
+      bind parameters, tir-params
+      bind return-type, ret-tir
+      bind blocks, final-blocks
+      bind next-value-id, context.next-value-id
+      bind alloc-zero, context.is-alloc-zero
+      bind leaf, context.is-leaf
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, context.proof-facts
+      bind is-exported, not(is-private)
+
+# Lower a Term AST `list<statement>` into a canonical Region-SSA
+# `tir-module`.
+task lower-program-with-hints, mark roam
+  take module-name, like text
+  take program, like list, like statement
+  take hints, like tir-elision-hints
+  like tir-module
+
+  flex rodata, make list
+  flex globals, make list
+  flex records, make list
+  flex gaps, make list
+  firm module-context
+    make module-lower-context
+      bind module-name, module-name
+      bind hints, hints
+      bind rodata, rodata
+      bind rodata-by-text, make hash
+      bind globals, globals
+      bind global-types, make hash
+      bind global-values, make hash
+      bind records, records
+      bind record-table, make hash
+      bind variant-table, make hash
+      bind function-return-types, make hash
+      bind function-return-records, make hash
+      bind fragment-gaps, gaps
+      bind elided-checks, 0
+
+  # Pass 1: register record schemas, function signatures, and
+  # static globals.
+  walk program
+    take stmt
+
+    sift stmt
+      case record-type
+        link name
+        link fields
+        link variants
+        register-record-type(module-context, name, fields, variants)
+
+      case function
+        link name
+        link result
+        link result-width
+        flex ret-tir, maybe-type-to-tir(result, make tir-type.i64)
+
+        fork test, is-unequal(result-width, '')
+          hold
+            save ret-tir, width-word-to-tir-type(result-width)
+
+        module-context.function-return-types.set(name, ret-tir)
+
+        firm ret-rec, named-record-from-type(result)
+
+        fork test, is-unequal(ret-rec, '')
+          hold
+            module-context.function-return-records.set(name, ret-rec)
+
+      case let
+        link name
+        link init
+        link mutable
+        link type
+        link span
+
+        sift init
+          case integer
+            link value
+            firm g-type, maybe-type-to-tir(type, make tir-type.i64)
+
+            module-context.global-types.set(name, g-type)
+            module-context.global-values.set(name, value)
+            module-context.globals.push
+              make tir-global
+                bind name, name
+                bind global-type, g-type
+                bind mutable, mutable
+                bind initial-integer, value
+                bind initial-rodata, subtract(0, 1)
+
+          case string
+            link value
+            firm blob, intern-rodata-string(module-context, value)
+            firm g-type, make tir-type.span, bind element, make tir-type.u8
+
+            module-context.global-types.set(name, g-type)
+            module-context.globals.push
+              make tir-global
+                bind name, name
+                bind global-type, g-type
+                bind mutable, mutable
+                bind initial-integer, 0
+                bind initial-rodata, blob.id
+
+          miss
+            record-fragment-gap module-context
+              '<module>'
+              'module-let'
+              'non-constant global initializer for {name}'
+              span.start.line
+
+      case view
+        link name
+        link span
+        record-fragment-gap module-context
+          name
+          'view'
+          'UI view components are outside native machine TIR fragment'
+          span.start.line
+
+      case dock
+        link span
+        record-fragment-gap module-context
+          '<module>'
+          'dock'
+          'CLI/HTTP dock declarations lower outside TIR'
+          span.start.line
+
+      case native
+        link alias
+        link span
+        record-fragment-gap module-context
+          alias
+          'native'
+          'host native module import requires FFI binding layer'
+          span.start.line
+
+      miss turn next
+
+  # Pass 2: lower all concrete function bodies.
+  flex functions, make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        link name
+        link params
+        link body
+        link result
+        link result-width
+        link stub
+        link async
+        link private
+        link have, name fn-preconditions
+        link span
+
+        fork test, stub
+          hold turn next
+
+        fork test, async
+          hold
+            record-fragment-gap module-context
+              name
+              'async-function'
+              'async functions require state-machine lowering'
+              span.start.line
+
+            turn next
+
+        functions.push
+          lower-function-statement
+            bind module-context, module-context
+            bind fn-name, name
+            bind params, params
+            bind body, body
+            bind result-type, result
+            bind result-width, result-width
+            bind preconditions, fn-preconditions
+            bind is-private, private
+
+      miss turn next
+
+  back
+    make tir-module
+      bind name, module-name
+      bind rodata, module-context.rodata
+      bind globals, module-context.globals
+      bind records, module-context.records
+      bind functions, functions
+      bind fragment-gaps, module-context.fragment-gaps
+      bind elided-checks, module-context.elided-checks
+
+# Lower a Term AST `list<statement>` into TIR with default empty
+# elision hints.
+task lower-program, mark roam
+  take module-name, like text
+  take program, like list, like statement
+  like tir-module
+
+  back lower-program-with-hints(module-name, program, empty-elision-hints())

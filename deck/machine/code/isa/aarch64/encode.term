@@ -1,0 +1,2937 @@
+# Bit-exact ARMv8-A / Apple Silicon AArch64 instruction encoder
+# built on `@term/base/lace/bytes`. Encodes individual 32-bit
+# little-endian machine words as well as complete functions with
+# two-pass intra-function label resolution and external symbol
+# relocation emission.
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-not
+  find bitwise-or
+  find shift-left
+  find shift-right
+  find unsigned-shift-right
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-u32-le
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./form
+  find a64-bitmask
+  find a64-cond
+  find a64-encoded-function
+  find a64-extend
+  find a64-index-mode
+  find a64-inst
+  find a64-mem-width
+  find a64-reg
+  find a64-reloc
+  find a64-reloc-kind
+  find a64-shift
+  find a64-vec-lane
+  find cond-code
+  find cond-invert
+  find mem-width-size
+  find reg-code
+  find reg-ftype
+  find reg-is-64
+  find reg-is-sp
+  find reg-sf
+  find shift-code
+
+# ---- Bitfield packing & formatting helpers ----
+
+# Mask a number to an unsigned 32-bit integer (`0..0xffffffff`).
+task mask-u32
+  take value, like number
+  like number
+
+  back bitwise-and(value, 4294967295)
+
+# Insert `value` masked by `mask` into `word` at bit `position`.
+task pack-bits, mark private
+  take word, like number
+  take value, like number
+  take mask, like number
+  take position, like number
+  like number
+
+  firm masked, bitwise-and(value, mask)
+  firm shifted, shift-left(masked, position)
+
+  back bitwise-or(word, shifted)
+
+# Format a 32-bit unsigned instruction word as 8 lowercase hex
+# digits.
+task format-u32-hex
+  take word, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  firm value, mask-u32(word)
+
+  flex result, ''
+  flex shift-index, 28
+
+  walk test
+    hook test, is-minimum(shift-index, 0)
+    hook step
+      firm nibble, bitwise-and(unsigned-shift-right(value, shift-index), 15)
+      firm digit, digits.char-at(nibble)
+      save result, '{result}{digit}'
+      save shift-index, subtract(shift-index, 4)
+
+  back result
+
+# ---- ARMv8 logical bitmask immediate encoder & decoder ----
+
+# Read bit `position` (0..63) from a 64-bit `(high-32, low-32)`
+# pair.
+task read-bit-64, mark private
+  take high-32, like number
+  take low-32, like number
+  take position, like number
+  like number
+
+  fork test, is-below(position, 32)
+    hold
+      back bitwise-and(unsigned-shift-right(low-32, position), 1)
+    miss
+      firm upper-shift, subtract(position, 32)
+      back bitwise-and(unsigned-shift-right(high-32, upper-shift), 1)
+
+# Encode a 64-bit `(high-32, low-32)` or 32-bit `(0, low-32)`
+# logical immediate into ARMv8 `(n-bit, rotate, size-bits)`,
+# returning `none` when the value is not a valid AArch64 bitmask
+# immediate.
+task encode-bitmask-64
+  take is-64, like boolean
+  take high-32, like number
+  take low-32, like number
+  like maybe, like a64-bitmask
+
+  firm low, mask-u32(low-32)
+  firm high
+    fork test, is-64
+      hold
+        mask-u32(high-32)
+      miss
+        low
+
+  # All-zeros and all-ones are never valid logical immediates.
+  fork test, and(is-equal(high, 0), is-equal(low, 0))
+    hold back make none
+  fork test
+    and
+      is-equal(high, 4294967295)
+      is-equal(low, 4294967295)
+    hold back make none
+
+  # Shrink element size down to the minimal repeating period.
+  flex element-size
+    fork test, is-64
+      hold
+        64
+      miss
+        32
+  flex pattern, low
+
+  fork test
+    and
+      is-equal(element-size, 64)
+      is-equal(high, low)
+    hold
+      save element-size, 32
+
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, 4)
+    hook step
+      fork test
+        or
+          is-equal(element-size, 64)
+          is-maximum(element-size, 2)
+        hold
+          back
+            encode-bitmask-finish
+              bind element-size, element-size
+              bind high, high
+              bind low, low
+              bind pattern, pattern
+      firm half, unsigned-shift-right(element-size, 1)
+      firm half-mask, subtract(shift-left(1, half), 1)
+      firm lower-half, bitwise-and(pattern, half-mask)
+      firm upper-half, bitwise-and(unsigned-shift-right(pattern, half), half-mask)
+      fork test, is-equal(lower-half, upper-half)
+        hold
+          save element-size, half
+          save pattern, lower-half
+        miss
+          back
+            encode-bitmask-finish
+              bind element-size, element-size
+              bind high, high
+              bind low, low
+              bind pattern, pattern
+      save step, add(step, 1)
+
+  back
+    encode-bitmask-finish
+      bind element-size, element-size
+      bind high, high
+      bind low, low
+      bind pattern, pattern
+
+# Verify the reduced element has a single cyclic run of ones and
+# pack `(n-bit, rotate, size-bits)`.
+task encode-bitmask-finish, mark private
+  take element-size, like number
+  take high, like number
+  take low, like number
+  take pattern, like number
+  like maybe, like a64-bitmask
+
+  flex ones, 0
+  flex rising-edges, 0
+  flex start-bit, 0
+  flex bit-index, 0
+
+  walk test
+    hook test, is-below(bit-index, element-size)
+    hook step
+      firm previous-index
+        fork test, is-equal(bit-index, 0)
+          hold
+            subtract(element-size, 1)
+          miss
+            subtract(bit-index, 1)
+      firm current-bit
+        fork test, is-equal(element-size, 64)
+          hold
+            read-bit-64
+              bind high-32, high
+              bind low-32, low
+              bind position, bit-index
+          miss
+            bitwise-and(unsigned-shift-right(pattern, bit-index), 1)
+      firm previous-bit
+        fork test, is-equal(element-size, 64)
+          hold
+            read-bit-64
+              bind high-32, high
+              bind low-32, low
+              bind position, previous-index
+          miss
+            bitwise-and(unsigned-shift-right(pattern, previous-index), 1)
+      fork test, is-equal(current-bit, 1)
+        hold
+          save ones, add(ones, 1)
+      fork test
+        and
+          is-equal(previous-bit, 0)
+          is-equal(current-bit, 1)
+        hold
+          save rising-edges, add(rising-edges, 1)
+          save start-bit, bit-index
+      save bit-index, add(bit-index, 1)
+
+  fork test
+    or
+      is-equal(ones, 0)
+      is-equal(ones, element-size)
+      is-unequal(rising-edges, 1)
+    hold back make none
+
+  firm rotate
+    fork test, is-equal(start-bit, 0)
+      hold
+        0
+      miss
+        subtract(element-size, start-bit)
+  firm n-bit
+    fork test, is-equal(element-size, 64)
+      hold
+        1
+      miss
+        0
+  firm size-prefix, bitwise-and(bitwise-not(subtract(multiply(element-size, 2), 1)), 63)
+  firm size-bits
+    fork test, is-equal(element-size, 64)
+      hold
+        subtract(ones, 1)
+      miss
+        bitwise-or(size-prefix, subtract(ones, 1))
+
+  back
+    make some
+      bind value
+        make a64-bitmask
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+# Convenience wrapper encoding a safe-integer logical immediate.
+task encode-bitmask-immediate
+  take is-64, like boolean
+  take value, like number
+  like maybe, like a64-bitmask
+
+  firm low, mask-u32(value)
+  firm high, mask-u32(unsigned-shift-right(value, 32))
+
+  back
+    encode-bitmask-64
+      bind is-64, is-64
+      bind high-32, high
+      bind low-32, low
+
+# Decode ARMv8 `(n-bit, rotate, size-bits)` back into a
+# lowercase hex literal string (`0x...`) for assembly printing.
+task decode-bitmask-hex
+  take is-64, like boolean
+  take n-bit, like number
+  take rotate, like number
+  take size-bits, like number
+  like text
+
+  firm inverted, bitwise-and(bitwise-not(size-bits), 63)
+  flex element-size, 2
+
+  fork test, is-equal(n-bit, 1)
+    hold
+      save element-size, 64
+    hook test, is-minimum(inverted, 32)
+    hold
+      save element-size, 32
+    hook test, is-minimum(inverted, 16)
+    hold
+      save element-size, 16
+    hook test, is-minimum(inverted, 8)
+    hold
+      save element-size, 8
+    hook test, is-minimum(inverted, 4)
+    hold
+      save element-size, 4
+
+  firm levels, subtract(element-size, 1)
+  firm ones, add(bitwise-and(size-bits, levels), 1)
+  firm rot, bitwise-and(rotate, levels)
+
+  flex low-word, 0
+  flex high-word, 0
+  firm total-bits
+    fork test, is-64
+      hold
+        64
+      miss
+        32
+  flex bit-index, 0
+
+  walk test
+    hook test, is-below(bit-index, total-bits)
+    hook step
+      firm lane-pos, modulo(bit-index, element-size)
+      firm source-pos, modulo(add(lane-pos, rot), element-size)
+      fork test, is-below(source-pos, ones)
+        hold
+          fork test, is-below(bit-index, 32)
+            hold
+              save low-word, bitwise-or(low-word, shift-left(1, bit-index))
+            miss
+              firm upper-bit, subtract(bit-index, 32)
+              save high-word, bitwise-or(high-word, shift-left(1, upper-bit))
+      save bit-index, add(bit-index, 1)
+
+  firm low-hex, format-u32-hex(low-word)
+
+  fork test, and(is-64, is-unequal(high-word, 0))
+    hold
+      firm high-hex, format-u32-hex(high-word)
+      back '0x{high-hex}{low-hex}'
+
+  back '0x{low-hex}'
+
+# ---- Family encoders ----
+
+# Data Processing (Immediate): ADD/ADDS/SUB/SUBS.
+task encode-add-sub-imm, mark private
+  take op-bit, like number
+  take set-flags, like number
+  take destination, like a64-reg
+  take source, like a64-reg
+  take immediate, like number
+  take shift-12, like boolean
+  like number
+
+  firm sf, reg-sf(destination)
+  firm sh
+    fork test, shift-12
+      hold
+        1
+      miss
+        0
+
+  flex word, 0x11000000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, op-bit, 1, 30)
+  save word, pack-bits(word, set-flags, 1, 29)
+  save word, pack-bits(word, sh, 1, 22)
+  save word, pack-bits(word, immediate, 4095, 10)
+  save word, pack-bits(word, reg-code(source), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Move Wide (Immediate): MOVN (`opc=0`), MOVZ (`opc=2`), MOVK
+# (`opc=3`).
+task encode-move-wide, mark private
+  take opc, like number
+  take destination, like a64-reg
+  take immediate, like number
+  take shift, like number
+  like number
+
+  firm sf, reg-sf(destination)
+  firm hw, bitwise-and(unsigned-shift-right(shift, 4), 3)
+
+  flex word, 0x12800000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, opc, 3, 29)
+  save word, pack-bits(word, hw, 3, 21)
+  save word, pack-bits(word, immediate, 65535, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# PC-Relative Addressing: ADR (`op=0`) / ADRP (`op=1`).
+task encode-pc-rel, mark private
+  take op-bit, like number
+  take destination, like a64-reg
+  take imm21, like number
+  like number
+
+  firm immlo, bitwise-and(imm21, 3)
+  firm immhi, bitwise-and(shift-right(imm21, 2), 0x7ffff)
+
+  flex word, 0x10000000
+  save word, pack-bits(word, op-bit, 1, 31)
+  save word, pack-bits(word, immlo, 3, 29)
+  save word, pack-bits(word, immhi, 0x7ffff, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Logical (Immediate): AND (`0`), ORR (`1`), EOR (`2`), ANDS
+# (`3`).
+task encode-logical-imm, mark private
+  take opc, like number
+  take destination, like a64-reg
+  take source, like a64-reg
+  take n-bit, like number
+  take rotate, like number
+  take size-bits, like number
+  like number
+
+  firm sf, reg-sf(destination)
+
+  flex word, 0x12000000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, opc, 3, 29)
+  save word, pack-bits(word, n-bit, 1, 22)
+  save word, pack-bits(word, rotate, 63, 16)
+  save word, pack-bits(word, size-bits, 63, 10)
+  save word, pack-bits(word, reg-code(source), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Bitfield: SBFM (`opc=0`), BFM (`opc=1`), UBFM (`opc=2`).
+task encode-bitfield, mark private
+  take opc, like number
+  take destination, like a64-reg
+  take source, like a64-reg
+  take rotate, like number
+  take size-bits, like number
+  like number
+
+  firm sf, reg-sf(destination)
+
+  flex word, 0x13000000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, opc, 3, 29)
+  save word, pack-bits(word, sf, 1, 22)
+  save word, pack-bits(word, rotate, 63, 16)
+  save word, pack-bits(word, size-bits, 63, 10)
+  save word, pack-bits(word, reg-code(source), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Add/Subtract (Shifted Register).
+task encode-add-sub-reg, mark private
+  take op-bit, like number
+  take set-flags, like number
+  take destination, like a64-reg
+  take left, like a64-reg
+  take right, like a64-reg
+  take shift-kind, like a64-shift
+  take shift-amount, like number
+  like number
+
+  firm sf, reg-sf(destination)
+
+  flex word, 0x0b000000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, op-bit, 1, 30)
+  save word, pack-bits(word, set-flags, 1, 29)
+  save word, pack-bits(word, shift-code(shift-kind), 3, 22)
+  save word, pack-bits(word, reg-code(right), 31, 16)
+  save word, pack-bits(word, shift-amount, 63, 10)
+  save word, pack-bits(word, reg-code(left), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Logical (Shifted Register).
+task encode-logical-reg, mark private
+  take opc, like number
+  take negate, like number
+  take destination, like a64-reg
+  take left, like a64-reg
+  take right, like a64-reg
+  take shift-kind, like a64-shift
+  take shift-amount, like number
+  like number
+
+  firm sf, reg-sf(destination)
+
+  flex word, 0x0a000000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, opc, 3, 29)
+  save word, pack-bits(word, shift-code(shift-kind), 3, 22)
+  save word, pack-bits(word, negate, 1, 21)
+  save word, pack-bits(word, reg-code(right), 31, 16)
+  save word, pack-bits(word, shift-amount, 63, 10)
+  save word, pack-bits(word, reg-code(left), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Data Processing (2 Source): UDIV/SDIV/LSLV/LSRV/ASRV.
+task encode-dp-2src, mark private
+  take opcode, like number
+  take destination, like a64-reg
+  take left, like a64-reg
+  take right, like a64-reg
+  like number
+
+  firm sf, reg-sf(destination)
+
+  flex word, 0x1ac00000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, reg-code(right), 31, 16)
+  save word, pack-bits(word, opcode, 63, 10)
+  save word, pack-bits(word, reg-code(left), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Data Processing (3 Source): MADD (`o0=0`), MSUB (`o0=1`).
+task encode-dp-3src, mark private
+  take o0, like number
+  take destination, like a64-reg
+  take left, like a64-reg
+  take right, like a64-reg
+  take accumulator, like a64-reg
+  like number
+
+  firm sf, reg-sf(destination)
+
+  flex word, 0x1b000000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, reg-code(right), 31, 16)
+  save word, pack-bits(word, o0, 1, 15)
+  save word, pack-bits(word, reg-code(accumulator), 31, 10)
+  save word, pack-bits(word, reg-code(left), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Data Processing (1 Source): RBIT (`0`), CLZ (`4`).
+task encode-dp-1src, mark private
+  take opcode, like number
+  take destination, like a64-reg
+  take source, like a64-reg
+  like number
+
+  firm sf, reg-sf(destination)
+
+  flex word, 0x5ac00000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, opcode, 63, 10)
+  save word, pack-bits(word, reg-code(source), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Conditional Select: CSEL (`op=0, op2=0`), CSINC
+# (`op=0, op2=1`).
+task encode-cond-select, mark private
+  take op-bit, like number
+  take op2, like number
+  take destination, like a64-reg
+  take left, like a64-reg
+  take right, like a64-reg
+  take condition, like a64-cond
+  like number
+
+  firm sf, reg-sf(destination)
+
+  flex word, 0x1a800000
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, op-bit, 1, 30)
+  save word, pack-bits(word, reg-code(right), 31, 16)
+  save word, pack-bits(word, cond-code(condition), 15, 12)
+  save word, pack-bits(word, op2, 3, 10)
+  save word, pack-bits(word, reg-code(left), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Load/Store unsigned scaled immediate (integer 8/16/32/64).
+task encode-ldst-uimm, mark private
+  take is-load, like boolean
+  take reg-operand, like a64-reg
+  take base, like a64-reg
+  take offset, like number
+  take width, like a64-mem-width
+  like number
+
+  firm size, mem-width-size(width)
+  firm opc
+    fork test, is-load
+      hold
+        1
+      miss
+        0
+  firm scaled-imm, shift-right(offset, size)
+
+  flex word, 956301312
+  save word, pack-bits(word, size, 3, 30)
+  save word, pack-bits(word, opc, 3, 22)
+  save word, pack-bits(word, scaled-imm, 4095, 10)
+  save word, pack-bits(word, reg-code(base), 31, 5)
+  save word, pack-bits(word, reg-code(reg-operand), 31, 0)
+
+  back mask-u32(word)
+
+# Load/Store unscaled (`mode=0`), post-index (`mode=1`),
+# pre-index (`mode=3`).
+task encode-ldst-imm9, mark private
+  take is-load, like boolean
+  take index-bits, like number
+  take reg-operand, like a64-reg
+  take base, like a64-reg
+  take offset, like number
+  take width, like a64-mem-width
+  like number
+
+  firm size, mem-width-size(width)
+  firm opc
+    fork test, is-load
+      hold
+        1
+      miss
+        0
+
+  flex word, 939524096
+  save word, pack-bits(word, size, 3, 30)
+  save word, pack-bits(word, opc, 3, 22)
+  save word, pack-bits(word, offset, 511, 12)
+  save word, pack-bits(word, index-bits, 3, 10)
+  save word, pack-bits(word, reg-code(base), 31, 5)
+  save word, pack-bits(word, reg-code(reg-operand), 31, 0)
+
+  back mask-u32(word)
+
+# Load/Store register offset `[base, index, lsl/sxtw #scale]`.
+task encode-ldst-reg, mark private
+  take is-load, like boolean
+  take reg-operand, like a64-reg
+  take base, like a64-reg
+  take index, like a64-reg
+  take extend, like a64-extend
+  take scaled, like boolean
+  take width, like a64-mem-width
+  like number
+
+  firm size, mem-width-size(width)
+  firm opc
+    fork test, is-load
+      hold
+        1
+      miss
+        0
+  firm option
+    sift extend
+      case extend-lsl
+        3
+      case extend-sxtw
+        6
+  firm s-bit
+    fork test, scaled
+      hold
+        1
+      miss
+        0
+
+  flex word, 941623296
+  save word, pack-bits(word, size, 3, 30)
+  save word, pack-bits(word, opc, 3, 22)
+  save word, pack-bits(word, reg-code(index), 31, 16)
+  save word, pack-bits(word, option, 7, 13)
+  save word, pack-bits(word, s-bit, 1, 12)
+  save word, pack-bits(word, reg-code(base), 31, 5)
+  save word, pack-bits(word, reg-code(reg-operand), 31, 0)
+
+  back mask-u32(word)
+
+# Load/Store Pair (LDP/STP) for X, W, D, S, and Q registers.
+task encode-ldp-stp, mark private
+  take is-load, like boolean
+  take first, like a64-reg
+  take second, like a64-reg
+  take base, like a64-reg
+  take offset, like number
+  take mode, like a64-index-mode
+  like number
+
+  flex opc, 2
+  flex v-bit, 0
+  flex scale-shift, 3
+
+  sift first
+    case x
+      save opc, 2
+      save v-bit, 0
+      save scale-shift, 3
+    case w
+      save opc, 0
+      save v-bit, 0
+      save scale-shift, 2
+    case d
+      save opc, 1
+      save v-bit, 1
+      save scale-shift, 3
+    case s
+      save opc, 0
+      save v-bit, 1
+      save scale-shift, 2
+    case q
+      save opc, 2
+      save v-bit, 1
+      save scale-shift, 4
+    miss
+      save opc, 2
+      save v-bit, 0
+      save scale-shift, 3
+
+  firm mode-bits
+    sift mode
+      case index-post
+        1
+      case index-offset
+        2
+      case index-pre
+        3
+  firm l-bit
+    fork test, is-load
+      hold
+        1
+      miss
+        0
+  firm imm7, shift-right(offset, scale-shift)
+
+  flex word, 671088640
+  save word, pack-bits(word, opc, 3, 30)
+  save word, pack-bits(word, v-bit, 1, 26)
+  save word, pack-bits(word, mode-bits, 7, 23)
+  save word, pack-bits(word, l-bit, 1, 22)
+  save word, pack-bits(word, imm7, 127, 15)
+  save word, pack-bits(word, reg-code(second), 31, 10)
+  save word, pack-bits(word, reg-code(base), 31, 5)
+  save word, pack-bits(word, reg-code(first), 31, 0)
+
+  back mask-u32(word)
+
+# Load Register (Literal / PC-relative) for X, W, D, S, Q.
+task encode-ldr-literal, mark private
+  take target, like a64-reg
+  take offset, like number
+  like number
+
+  flex base-word, 1476395008
+
+  sift target
+    case w
+      save base-word, 402653184
+    case x
+      save base-word, 1476395008
+    case s
+      save base-word, 469762048
+    case d
+      save base-word, 1543503872
+    case q
+      save base-word, 2617245696
+    miss save base-word, 1476395008
+
+  firm imm19, shift-right(offset, 2)
+
+  flex word, base-word
+  save word, pack-bits(word, imm19, 524287, 5)
+  save word, pack-bits(word, reg-code(target), 31, 0)
+
+  back mask-u32(word)
+
+# Load/Store FP/SIMD unsigned scaled offset (`s`, `d`, `q`).
+task encode-ldst-fp, mark private
+  take is-load, like boolean
+  take reg-operand, like a64-reg
+  take base, like a64-reg
+  take offset, like number
+  like number
+
+  flex base-word, 0
+  flex scale-shift, 3
+
+  sift reg-operand
+    case s
+      save scale-shift, 2
+      save base-word
+        fork test, is-load
+          hold
+            3175088128
+          miss
+            3170893824
+
+    case d
+      save scale-shift, 3
+      save base-word
+        fork test, is-load
+          hold
+            4248829952
+          miss
+            4244635648
+
+    case q
+      save scale-shift, 4
+      save base-word
+        fork test, is-load
+          hold
+            1035993088
+          miss
+            1031798784
+
+    miss
+      save scale-shift, 3
+      save base-word
+        fork test, is-load
+          hold
+            4248829952
+          miss
+            4244635648
+
+  firm imm12, shift-right(offset, scale-shift)
+
+  flex word, base-word
+  save word, pack-bits(word, imm12, 4095, 10)
+  save word, pack-bits(word, reg-code(base), 31, 5)
+  save word, pack-bits(word, reg-code(reg-operand), 31, 0)
+
+  back mask-u32(word)
+
+# Scalar FP 2-source (`fmul=0`, `fdiv=1`, `fadd=2`, `fsub=3`).
+task encode-fp-2src, mark private
+  take opcode, like number
+  take destination, like a64-reg
+  take left, like a64-reg
+  take right, like a64-reg
+  like number
+
+  firm ftype, reg-ftype(destination)
+
+  flex word, 505415680
+  save word, pack-bits(word, ftype, 3, 22)
+  save word, pack-bits(word, reg-code(right), 31, 16)
+  save word, pack-bits(word, opcode, 15, 12)
+  save word, pack-bits(word, reg-code(left), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Scalar FP 1-source (`fmov=0`, `fabs=1`, `fneg=2`, `fsqrt=3`).
+task encode-fp-1src, mark private
+  take opcode, like number
+  take destination, like a64-reg
+  take source, like a64-reg
+  like number
+
+  firm ftype, reg-ftype(destination)
+
+  flex word, 505430016
+  save word, pack-bits(word, ftype, 3, 22)
+  save word, pack-bits(word, opcode, 63, 15)
+  save word, pack-bits(word, reg-code(source), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# 128-bit NEON 3-same helper.
+task encode-vec-3same, mark private
+  take base-word, like number
+  take destination, like a64-reg
+  take left, like a64-reg
+  take right, like a64-reg
+  like number
+
+  flex word, base-word
+  save word, pack-bits(word, reg-code(right), 31, 16)
+  save word, pack-bits(word, reg-code(left), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# 128-bit NEON 2-reg misc helper.
+task encode-vec-2misc, mark private
+  take base-word, like number
+  take destination, like a64-reg
+  take source, like a64-reg
+  like number
+
+  flex word, base-word
+  save word, pack-bits(word, reg-code(source), 31, 5)
+  save word, pack-bits(word, reg-code(destination), 31, 0)
+
+  back mask-u32(word)
+
+# Encode branches and PC-relative instructions with an explicit
+# byte offset.
+task encode-branch-imm26, mark private
+  take is-link, like boolean
+  take byte-offset, like number
+  like number
+
+  firm base-word
+    fork test, is-link
+      hold
+        2483027968
+      miss
+        335544320
+  firm imm26, shift-right(byte-offset, 2)
+
+  back mask-u32(pack-bits(base-word, imm26, 67108863, 0))
+
+task encode-b-cond-word, mark private
+  take condition, like a64-cond
+  take byte-offset, like number
+  like number
+
+  firm imm19, shift-right(byte-offset, 2)
+
+  flex word, 1409286144
+  save word, pack-bits(word, imm19, 524287, 5)
+  save word, pack-bits(word, cond-code(condition), 15, 0)
+
+  back mask-u32(word)
+
+task encode-cbz-word, mark private
+  take is-non-zero, like boolean
+  take source, like a64-reg
+  take byte-offset, like number
+  like number
+
+  firm sf, reg-sf(source)
+  firm op-bit
+    fork test, is-non-zero
+      hold
+        1
+      miss
+        0
+  firm imm19, shift-right(byte-offset, 2)
+
+  flex word, 872415232
+  save word, pack-bits(word, sf, 1, 31)
+  save word, pack-bits(word, op-bit, 1, 24)
+  save word, pack-bits(word, imm19, 524287, 5)
+  save word, pack-bits(word, reg-code(source), 31, 0)
+
+  back mask-u32(word)
+
+task encode-tbz-word, mark private
+  take is-non-zero, like boolean
+  take source, like a64-reg
+  take bit, like number
+  take byte-offset, like number
+  like number
+
+  firm b5, bitwise-and(unsigned-shift-right(bit, 5), 1)
+  firm b40, bitwise-and(bit, 31)
+  firm op-bit
+    fork test, is-non-zero
+      hold
+        1
+      miss
+        0
+  firm imm14, shift-right(byte-offset, 2)
+
+  flex word, 905969664
+  save word, pack-bits(word, b5, 1, 31)
+  save word, pack-bits(word, op-bit, 1, 24)
+  save word, pack-bits(word, b40, 31, 19)
+  save word, pack-bits(word, imm14, 16383, 5)
+  save word, pack-bits(word, reg-code(source), 31, 0)
+
+  back mask-u32(word)
+
+# ---- Primary single-instruction 32-bit word encoder ----
+
+# Encode one self-contained AArch64 instruction into its exact
+# unsigned 32-bit ARMv8-A machine word. Label-targeting branches
+# and symbol references encode with a zero placeholder offset
+# (use `encode-a64-function` to resolve labels and emit
+# relocations).
+task encode-a64-word
+  take instruction, like a64-inst
+  like number
+
+  sift instruction
+    case label
+      back 0
+
+    case add-imm
+      link destination
+      link source
+      link immediate
+      link shift-12
+      back
+        encode-add-sub-imm
+          bind op-bit, 0
+          bind set-flags, 0
+          bind destination, destination
+          bind source, source
+          bind immediate, immediate
+          bind shift-12, shift-12
+
+    case adds-imm
+      link destination
+      link source
+      link immediate
+      link shift-12
+      back
+        encode-add-sub-imm
+          bind op-bit, 0
+          bind set-flags, 1
+          bind destination, destination
+          bind source, source
+          bind immediate, immediate
+          bind shift-12, shift-12
+
+    case sub-imm
+      link destination
+      link source
+      link immediate
+      link shift-12
+      back
+        encode-add-sub-imm
+          bind op-bit, 1
+          bind set-flags, 0
+          bind destination, destination
+          bind source, source
+          bind immediate, immediate
+          bind shift-12, shift-12
+
+    case subs-imm
+      link destination
+      link source
+      link immediate
+      link shift-12
+      back
+        encode-add-sub-imm
+          bind op-bit, 1
+          bind set-flags, 1
+          bind destination, destination
+          bind source, source
+          bind immediate, immediate
+          bind shift-12, shift-12
+
+    case cmp-imm
+      link source
+      link immediate
+      link shift-12
+      firm zero-dest
+        fork test, reg-is-64(source)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-add-sub-imm
+          bind op-bit, 1
+          bind set-flags, 1
+          bind destination, zero-dest
+          bind source, source
+          bind immediate, immediate
+          bind shift-12, shift-12
+
+    case cmn-imm
+      link source
+      link immediate
+      link shift-12
+      firm zero-dest
+        fork test, reg-is-64(source)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-add-sub-imm
+          bind op-bit, 0
+          bind set-flags, 1
+          bind destination, zero-dest
+          bind source, source
+          bind immediate, immediate
+          bind shift-12, shift-12
+
+    case movz
+      link destination
+      link immediate
+      link shift
+      back
+        encode-move-wide
+          bind opc, 2
+          bind destination, destination
+          bind immediate, immediate
+          bind shift, shift
+
+    case movk
+      link destination
+      link immediate
+      link shift
+      back
+        encode-move-wide
+          bind opc, 3
+          bind destination, destination
+          bind immediate, immediate
+          bind shift, shift
+
+    case movn
+      link destination
+      link immediate
+      link shift
+      back
+        encode-move-wide
+          bind opc, 0
+          bind destination, destination
+          bind immediate, immediate
+          bind shift, shift
+
+    case adr
+      link destination
+      back
+        encode-pc-rel
+          bind op-bit, 0
+          bind destination, destination
+          bind imm21, 0
+
+    case adr-imm
+      link destination
+      link offset
+      back
+        encode-pc-rel
+          bind op-bit, 0
+          bind destination, destination
+          bind imm21, offset
+
+    case adrp
+      link destination
+      back
+        encode-pc-rel
+          bind op-bit, 1
+          bind destination, destination
+          bind imm21, 0
+
+    case adrp-imm
+      link destination
+      link page-offset
+      back
+        encode-pc-rel
+          bind op-bit, 1
+          bind destination, destination
+          bind imm21, page-offset
+
+    case add-imm-symbol
+      link destination
+      link source
+      back
+        encode-add-sub-imm
+          bind op-bit, 0
+          bind set-flags, 0
+          bind destination, destination
+          bind source, source
+          bind immediate, 0
+          bind shift-12, false
+
+    case ldr-symbol-pageoff
+      link target
+      link base
+
+      sift target
+        case w
+          back
+            encode-ldst-uimm
+              bind is-load, true
+              bind reg-operand, target
+              bind base, base
+              bind offset, 0
+              bind width, make width-32
+
+        case s
+          back
+            encode-ldst-fp
+              bind is-load, true
+              bind reg-operand, target
+              bind base, base
+              bind offset, 0
+
+        case d
+          back
+            encode-ldst-fp
+              bind is-load, true
+              bind reg-operand, target
+              bind base, base
+              bind offset, 0
+
+        case q
+          back
+            encode-ldst-fp
+              bind is-load, true
+              bind reg-operand, target
+              bind base, base
+              bind offset, 0
+
+        miss
+          back
+            encode-ldst-uimm
+              bind is-load, true
+              bind reg-operand, target
+              bind base, base
+              bind offset, 0
+              bind width, make width-64
+
+    case and-imm
+      link destination
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      back
+        encode-logical-imm
+          bind opc, 0
+          bind destination, destination
+          bind source, source
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+    case orr-imm
+      link destination
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      back
+        encode-logical-imm
+          bind opc, 1
+          bind destination, destination
+          bind source, source
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+    case eor-imm
+      link destination
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      back
+        encode-logical-imm
+          bind opc, 2
+          bind destination, destination
+          bind source, source
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+    case ands-imm
+      link destination
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      back
+        encode-logical-imm
+          bind opc, 3
+          bind destination, destination
+          bind source, source
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+    case tst-imm
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      firm zero-dest
+        fork test, reg-is-64(source)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-logical-imm
+          bind opc, 3
+          bind destination, zero-dest
+          bind source, source
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+    case lsl-imm
+      link destination
+      link source
+      link amount
+      firm bits
+        fork test, reg-is-64(destination)
+          hold
+            64
+          miss
+            32
+      firm mask, subtract(bits, 1)
+      firm immr, bitwise-and(subtract(bits, amount), mask)
+      firm imms, subtract(mask, amount)
+
+      back
+        encode-bitfield
+          bind opc, 2
+          bind destination, destination
+          bind source, source
+          bind rotate, immr
+          bind size-bits, imms
+
+    case lsr-imm
+      link destination
+      link source
+      link amount
+      firm imms
+        fork test, reg-is-64(destination)
+          hold
+            63
+          miss
+            31
+
+      back
+        encode-bitfield
+          bind opc, 2
+          bind destination, destination
+          bind source, source
+          bind rotate, amount
+          bind size-bits, imms
+
+    case asr-imm
+      link destination
+      link source
+      link amount
+      firm imms
+        fork test, reg-is-64(destination)
+          hold
+            63
+          miss
+            31
+
+      back
+        encode-bitfield
+          bind opc, 0
+          bind destination, destination
+          bind source, source
+          bind rotate, amount
+          bind size-bits, imms
+
+    case ubfm
+      link destination
+      link source
+      link rotate
+      link size-bits
+      back
+        encode-bitfield
+          bind opc, 2
+          bind destination, destination
+          bind source, source
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+    case sbfm
+      link destination
+      link source
+      link rotate
+      link size-bits
+      back
+        encode-bitfield
+          bind opc, 0
+          bind destination, destination
+          bind source, source
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+    case sxtw
+      link destination
+      link source
+      back
+        encode-bitfield
+          bind opc, 0
+          bind destination, destination
+          bind source, source
+          bind rotate, 0
+          bind size-bits, 31
+
+    case sxtb
+      link destination
+      link source
+      back
+        encode-bitfield
+          bind opc, 0
+          bind destination, destination
+          bind source, source
+          bind rotate, 0
+          bind size-bits, 7
+
+    case sxth
+      link destination
+      link source
+      back
+        encode-bitfield
+          bind opc, 0
+          bind destination, destination
+          bind source, source
+          bind rotate, 0
+          bind size-bits, 15
+
+    case uxtb
+      link destination
+      link source
+      back
+        encode-bitfield
+          bind opc, 2
+          bind destination, make w, bind index, reg-code(destination)
+          bind source, source
+          bind rotate, 0
+          bind size-bits, 7
+
+    case uxth
+      link destination
+      link source
+      back
+        encode-bitfield
+          bind opc, 2
+          bind destination, make w, bind index, reg-code(destination)
+          bind source, source
+          bind rotate, 0
+          bind size-bits, 15
+
+    case add-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-add-sub-reg
+          bind op-bit, 0
+          bind set-flags, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case adds-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-add-sub-reg
+          bind op-bit, 0
+          bind set-flags, 1
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case sub-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-add-sub-reg
+          bind op-bit, 1
+          bind set-flags, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case subs-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-add-sub-reg
+          bind op-bit, 1
+          bind set-flags, 1
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case and-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-logical-reg
+          bind opc, 0
+          bind negate, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case orr-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-logical-reg
+          bind opc, 1
+          bind negate, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case eor-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-logical-reg
+          bind opc, 2
+          bind negate, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case orn-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-logical-reg
+          bind opc, 1
+          bind negate, 1
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case bic-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      back
+        encode-logical-reg
+          bind opc, 0
+          bind negate, 1
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case mvn
+      link destination
+      link source
+      firm zero-reg
+        fork test, reg-is-64(destination)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-logical-reg
+          bind opc, 1
+          bind negate, 1
+          bind destination, destination
+          bind left, zero-reg
+          bind right, source
+          bind shift-kind, make shift-lsl
+          bind shift-amount, 0
+
+    case mov
+      link destination
+      link source
+
+      fork test, or(reg-is-sp(destination), reg-is-sp(source))
+        hold
+          back
+            encode-add-sub-imm
+              bind op-bit, 0
+              bind set-flags, 0
+              bind destination, destination
+              bind source, source
+              bind immediate, 0
+              bind shift-12, false
+        miss
+          firm zero-reg
+            fork test, reg-is-64(destination)
+              hold
+                make xzr
+              miss
+                make wzr
+
+          back
+            encode-logical-reg
+              bind opc, 1
+              bind negate, 0
+              bind destination, destination
+              bind left, zero-reg
+              bind right, source
+              bind shift-kind, make shift-lsl
+              bind shift-amount, 0
+
+    case lslv
+      link destination
+      link left
+      link right
+      back
+        encode-dp-2src
+          bind opcode, 8
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case lsrv
+      link destination
+      link left
+      link right
+      back
+        encode-dp-2src
+          bind opcode, 9
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case asrv
+      link destination
+      link left
+      link right
+      back
+        encode-dp-2src
+          bind opcode, 10
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case mul
+      link destination
+      link left
+      link right
+      firm zero-acc
+        fork test, reg-is-64(destination)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-dp-3src
+          bind o0, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind accumulator, zero-acc
+
+    case madd
+      link destination
+      link left
+      link right
+      link accumulator
+      back
+        encode-dp-3src
+          bind o0, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind accumulator, accumulator
+
+    case msub
+      link destination
+      link left
+      link right
+      link accumulator
+      back
+        encode-dp-3src
+          bind o0, 1
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind accumulator, accumulator
+
+    case sdiv
+      link destination
+      link left
+      link right
+      back
+        encode-dp-2src
+          bind opcode, 3
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case udiv
+      link destination
+      link left
+      link right
+      back
+        encode-dp-2src
+          bind opcode, 2
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case cmp-reg
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm zero-dest
+        fork test, reg-is-64(left)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-add-sub-reg
+          bind op-bit, 1
+          bind set-flags, 1
+          bind destination, zero-dest
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case cmn-reg
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm zero-dest
+        fork test, reg-is-64(left)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-add-sub-reg
+          bind op-bit, 0
+          bind set-flags, 1
+          bind destination, zero-dest
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case tst-reg
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm zero-dest
+        fork test, reg-is-64(left)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-logical-reg
+          bind opc, 3
+          bind negate, 0
+          bind destination, zero-dest
+          bind left, left
+          bind right, right
+          bind shift-kind, shift-kind
+          bind shift-amount, shift-amount
+
+    case csel
+      link destination
+      link left
+      link right
+      link condition
+      back
+        encode-cond-select
+          bind op-bit, 0
+          bind op2, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind condition, condition
+
+    case csinc
+      link destination
+      link left
+      link right
+      link condition
+      back
+        encode-cond-select
+          bind op-bit, 0
+          bind op2, 1
+          bind destination, destination
+          bind left, left
+          bind right, right
+          bind condition, condition
+
+    case cset
+      link destination
+      link condition
+      firm zero-reg
+        fork test, reg-is-64(destination)
+          hold
+            make xzr
+          miss
+            make wzr
+
+      back
+        encode-cond-select
+          bind op-bit, 0
+          bind op2, 1
+          bind destination, destination
+          bind left, zero-reg
+          bind right, zero-reg
+          bind condition, cond-invert(condition)
+
+    case clz
+      link destination
+      link source
+      back
+        encode-dp-1src
+          bind opcode, 4
+          bind destination, destination
+          bind source, source
+
+    case rbit
+      link destination
+      link source
+      back
+        encode-dp-1src
+          bind opcode, 0
+          bind destination, destination
+          bind source, source
+
+    case ldr-imm
+      link target
+      link base
+      link offset
+      link width
+      back
+        encode-ldst-uimm
+          bind is-load, true
+          bind reg-operand, target
+          bind base, base
+          bind offset, offset
+          bind width, width
+
+    case str-imm
+      link source
+      link base
+      link offset
+      link width
+      back
+        encode-ldst-uimm
+          bind is-load, false
+          bind reg-operand, source
+          bind base, base
+          bind offset, offset
+          bind width, width
+
+    case ldur
+      link target
+      link base
+      link offset
+      link width
+      back
+        encode-ldst-imm9
+          bind is-load, true
+          bind index-bits, 0
+          bind reg-operand, target
+          bind base, base
+          bind offset, offset
+          bind width, width
+
+    case stur
+      link source
+      link base
+      link offset
+      link width
+      back
+        encode-ldst-imm9
+          bind is-load, false
+          bind index-bits, 0
+          bind reg-operand, source
+          bind base, base
+          bind offset, offset
+          bind width, width
+
+    case ldr-pre
+      link target
+      link base
+      link offset
+      link width
+      back
+        encode-ldst-imm9
+          bind is-load, true
+          bind index-bits, 3
+          bind reg-operand, target
+          bind base, base
+          bind offset, offset
+          bind width, width
+
+    case ldr-post
+      link target
+      link base
+      link offset
+      link width
+      back
+        encode-ldst-imm9
+          bind is-load, true
+          bind index-bits, 1
+          bind reg-operand, target
+          bind base, base
+          bind offset, offset
+          bind width, width
+
+    case str-pre
+      link source
+      link base
+      link offset
+      link width
+      back
+        encode-ldst-imm9
+          bind is-load, false
+          bind index-bits, 3
+          bind reg-operand, source
+          bind base, base
+          bind offset, offset
+          bind width, width
+
+    case str-post
+      link source
+      link base
+      link offset
+      link width
+      back
+        encode-ldst-imm9
+          bind is-load, false
+          bind index-bits, 1
+          bind reg-operand, source
+          bind base, base
+          bind offset, offset
+          bind width, width
+
+    case ldr-reg
+      link target
+      link base
+      link index
+      link extend
+      link scaled
+      link width
+      back
+        encode-ldst-reg
+          bind is-load, true
+          bind reg-operand, target
+          bind base, base
+          bind index, index
+          bind extend, extend
+          bind scaled, scaled
+          bind width, width
+
+    case str-reg
+      link source
+      link base
+      link index
+      link extend
+      link scaled
+      link width
+      back
+        encode-ldst-reg
+          bind is-load, false
+          bind reg-operand, source
+          bind base, base
+          bind index, index
+          bind extend, extend
+          bind scaled, scaled
+          bind width, width
+
+    case ldp
+      link first
+      link second
+      link base
+      link offset
+      link mode
+      back
+        encode-ldp-stp
+          bind is-load, true
+          bind first, first
+          bind second, second
+          bind base, base
+          bind offset, offset
+          bind mode, mode
+
+    case stp
+      link first
+      link second
+      link base
+      link offset
+      link mode
+      back
+        encode-ldp-stp
+          bind is-load, false
+          bind first, first
+          bind second, second
+          bind base, base
+          bind offset, offset
+          bind mode, mode
+
+    case ldr-literal
+      link target
+      back encode-ldr-literal(target, 0)
+    case ldr-literal-imm
+      link target
+      link offset
+      back encode-ldr-literal(target, offset)
+    case b
+      back encode-branch-imm26(false, 0)
+    case b-imm
+      link offset
+      back encode-branch-imm26(false, offset)
+    case bl
+      back encode-branch-imm26(true, 0)
+    case bl-imm
+      link offset
+      back encode-branch-imm26(true, offset)
+    case br
+      link target
+      back mask-u32(pack-bits(3592355840, reg-code(target), 31, 5))
+    case blr
+      link target
+      back mask-u32(pack-bits(3594452992, reg-code(target), 31, 5))
+    case ret
+      link target
+      back mask-u32(pack-bits(3596550144, reg-code(target), 31, 5))
+    case b-cond
+      link condition
+      back encode-b-cond-word(condition, 0)
+    case b-cond-imm
+      link condition
+      link offset
+      back encode-b-cond-word(condition, offset)
+
+    case cbz
+      link source
+      back
+        encode-cbz-word
+          bind is-non-zero, false
+          bind source, source
+          bind byte-offset, 0
+
+    case cbz-imm
+      link source
+      link offset
+      back
+        encode-cbz-word
+          bind is-non-zero, false
+          bind source, source
+          bind byte-offset, offset
+
+    case cbnz
+      link source
+      back
+        encode-cbz-word
+          bind is-non-zero, true
+          bind source, source
+          bind byte-offset, 0
+
+    case cbnz-imm
+      link source
+      link offset
+      back
+        encode-cbz-word
+          bind is-non-zero, true
+          bind source, source
+          bind byte-offset, offset
+
+    case tbz
+      link source
+      link bit
+      back
+        encode-tbz-word
+          bind is-non-zero, false
+          bind source, source
+          bind bit, bit
+          bind byte-offset, 0
+
+    case tbz-imm
+      link source
+      link bit
+      link offset
+      back
+        encode-tbz-word
+          bind is-non-zero, false
+          bind source, source
+          bind bit, bit
+          bind byte-offset, offset
+
+    case tbnz
+      link source
+      link bit
+      back
+        encode-tbz-word
+          bind is-non-zero, true
+          bind source, source
+          bind bit, bit
+          bind byte-offset, 0
+
+    case tbnz-imm
+      link source
+      link bit
+      link offset
+      back
+        encode-tbz-word
+          bind is-non-zero, true
+          bind source, source
+          bind bit, bit
+          bind byte-offset, offset
+
+    case svc
+      link immediate
+      back mask-u32(pack-bits(3556769793, immediate, 65535, 5))
+    case brk
+      link immediate
+      back mask-u32(pack-bits(3558866944, immediate, 65535, 5))
+    case nop
+      back 3573751839
+
+    case fadd
+      link destination
+      link left
+      link right
+      back
+        encode-fp-2src
+          bind opcode, 2
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case fsub
+      link destination
+      link left
+      link right
+      back
+        encode-fp-2src
+          bind opcode, 3
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case fmul
+      link destination
+      link left
+      link right
+      back
+        encode-fp-2src
+          bind opcode, 0
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case fdiv
+      link destination
+      link left
+      link right
+      back
+        encode-fp-2src
+          bind opcode, 1
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case fsqrt
+      link destination
+      link source
+      back
+        encode-fp-1src
+          bind opcode, 3
+          bind destination, destination
+          bind source, source
+
+    case fmadd
+      link destination
+      link left
+      link right
+      link accumulator
+      firm ftype, reg-ftype(destination)
+      flex word, 520093696
+      save word, pack-bits(word, ftype, 3, 22)
+      save word, pack-bits(word, reg-code(right), 31, 16)
+      save word, pack-bits(word, reg-code(accumulator), 31, 10)
+      save word, pack-bits(word, reg-code(left), 31, 5)
+      save word, pack-bits(word, reg-code(destination), 31, 0)
+
+      back mask-u32(word)
+
+    case fneg
+      link destination
+      link source
+      back
+        encode-fp-1src
+          bind opcode, 2
+          bind destination, destination
+          bind source, source
+
+    case fabs
+      link destination
+      link source
+      back
+        encode-fp-1src
+          bind opcode, 1
+          bind destination, destination
+          bind source, source
+
+    case fmov-reg
+      link destination
+      link source
+      back
+        encode-fp-1src
+          bind opcode, 0
+          bind destination, destination
+          bind source, source
+
+    case fmov-gp-to-fp
+      link destination
+      link source
+      firm is-double, is-equal(reg-ftype(destination), 1)
+      firm base-word
+        fork test, is-double
+          hold
+            2657550336
+          miss
+            505872384
+      flex word, base-word
+      save word, pack-bits(word, reg-code(source), 31, 5)
+      save word, pack-bits(word, reg-code(destination), 31, 0)
+
+      back mask-u32(word)
+
+    case fmov-fp-to-gp
+      link destination
+      link source
+      firm is-double, is-equal(reg-ftype(source), 1)
+      firm base-word
+        fork test, is-double
+          hold
+            2657484800
+          miss
+            505806848
+      flex word, base-word
+      save word, pack-bits(word, reg-code(source), 31, 5)
+      save word, pack-bits(word, reg-code(destination), 31, 0)
+
+      back mask-u32(word)
+
+    case fcmp
+      link left
+      link right
+      firm ftype, reg-ftype(left)
+      flex word, 505421824
+      save word, pack-bits(word, ftype, 3, 22)
+      save word, pack-bits(word, reg-code(right), 31, 16)
+      save word, pack-bits(word, reg-code(left), 31, 5)
+
+      back mask-u32(word)
+
+    case fcmp-zero
+      link source
+      firm ftype, reg-ftype(source)
+      flex word, 505421832
+      save word, pack-bits(word, ftype, 3, 22)
+      save word, pack-bits(word, reg-code(source), 31, 5)
+
+      back mask-u32(word)
+
+    case fcvt
+      link destination
+      link source
+      firm dst-is-double, is-equal(reg-ftype(destination), 1)
+      firm base-word
+        fork test, dst-is-double
+          hold
+            505593856
+          miss
+            509755392
+      flex word, base-word
+      save word, pack-bits(word, reg-code(source), 31, 5)
+      save word, pack-bits(word, reg-code(destination), 31, 0)
+
+      back mask-u32(word)
+
+    case scvtf
+      link destination
+      link source
+      firm sf, reg-sf(source)
+      firm ftype, reg-ftype(destination)
+      flex word, 505544704
+      save word, pack-bits(word, sf, 1, 31)
+      save word, pack-bits(word, ftype, 3, 22)
+      save word, pack-bits(word, reg-code(source), 31, 5)
+      save word, pack-bits(word, reg-code(destination), 31, 0)
+
+      back mask-u32(word)
+
+    case fcvtzs
+      link destination
+      link source
+      firm sf, reg-sf(destination)
+      firm ftype, reg-ftype(source)
+      flex word, 506986496
+      save word, pack-bits(word, sf, 1, 31)
+      save word, pack-bits(word, ftype, 3, 22)
+      save word, pack-bits(word, reg-code(source), 31, 5)
+      save word, pack-bits(word, reg-code(destination), 31, 0)
+
+      back mask-u32(word)
+
+    case ldr-fp
+      link target
+      link base
+      link offset
+      back
+        encode-ldst-fp
+          bind is-load, true
+          bind reg-operand, target
+          bind base, base
+          bind offset, offset
+
+    case str-fp
+      link source
+      link base
+      link offset
+      back
+        encode-ldst-fp
+          bind is-load, false
+          bind reg-operand, source
+          bind base, base
+          bind offset, offset
+
+    case vfadd
+      link destination
+      link left
+      link right
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x4e60d400
+          miss 0x4e20d400
+
+      back
+        encode-vec-3same
+          bind base-word, base-word
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vfsub
+      link destination
+      link left
+      link right
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x4ee0d400
+          miss 0x4ea0d400
+
+      back
+        encode-vec-3same
+          bind base-word, base-word
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vfmul
+      link destination
+      link left
+      link right
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x6e60dc00
+          miss 0x6e20dc00
+
+      back
+        encode-vec-3same
+          bind base-word, base-word
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vfdiv
+      link destination
+      link left
+      link right
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x6e60fc00
+          miss 0x6e20fc00
+
+      back
+        encode-vec-3same
+          bind base-word, base-word
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vfsqrt
+      link destination
+      link source
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x6ee1f800
+          miss 0x6ea1f800
+
+      back
+        encode-vec-2misc
+          bind base-word, base-word
+          bind destination, destination
+          bind source, source
+
+    case vfmla
+      link destination
+      link left
+      link right
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x4e60cc00
+          miss 0x4e20cc00
+
+      back
+        encode-vec-3same
+          bind base-word, base-word
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vfmax
+      link destination
+      link left
+      link right
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x4e60f400
+          miss 0x4e20f400
+
+      back
+        encode-vec-3same
+          bind base-word, base-word
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vfmin
+      link destination
+      link left
+      link right
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x4ee0f400
+          miss 0x4ea0f400
+
+      back
+        encode-vec-3same
+          bind base-word, base-word
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vadd
+      link destination
+      link left
+      link right
+      link lane
+      firm base-word
+        sift lane
+          case lane-16b
+            0x4e208400
+          case lane-2d
+            0x4ee08400
+          case lane-4s
+            0x4ea08400
+
+      back
+        encode-vec-3same
+          bind base-word, base-word
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vand
+      link destination
+      link left
+      link right
+      back
+        encode-vec-3same
+          bind base-word, 0x4e201c00
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vorr
+      link destination
+      link left
+      link right
+      back
+        encode-vec-3same
+          bind base-word, 0x4ea01c00
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case veor
+      link destination
+      link left
+      link right
+      back
+        encode-vec-3same
+          bind base-word, 0x6e201c00
+          bind destination, destination
+          bind left, left
+          bind right, right
+
+    case vdup-gp
+      link destination
+      link source
+      link lane
+      firm base-word
+        sift lane
+          case lane-16b
+            0x4e010c00
+          case lane-2d
+            0x4e080c00
+          case lane-4s
+            0x4e040c00
+
+      back
+        encode-vec-2misc
+          bind base-word, base-word
+          bind destination, destination
+          bind source, source
+
+    case vdup-lane
+      link destination
+      link source
+      link lane
+      link element
+      firm imm5
+        sift lane
+          case lane-16b
+            bitwise-or(shift-left(bitwise-and(element, 15), 1), 1)
+          case lane-2d
+            bitwise-or(shift-left(bitwise-and(element, 1), 4), 8)
+          case lane-4s
+            bitwise-or(shift-left(bitwise-and(element, 3), 3), 4)
+      flex word, 0x4e000400
+      save word, pack-bits(word, imm5, 31, 16)
+      save word, pack-bits(word, reg-code(source), 31, 5)
+      save word, pack-bits(word, reg-code(destination), 31, 0)
+
+      back mask-u32(word)
+
+    case vfcvtzs
+      link destination
+      link source
+      link lane
+      firm base-word
+        sift lane
+          case lane-2d
+            0x4ee1b800
+          miss 0x4ea1b800
+
+      back
+        encode-vec-2misc
+          bind base-word, base-word
+          bind destination, destination
+          bind source, source
+
+# ---- Streaming sink & two-pass function encoder ----
+
+# Emit one instruction as a 32-bit little-endian word into
+# `sink`. Zero-byte `label` markers emit no bytes.
+task encode-a64-instruction
+  take sink, like byte-sink
+  take instruction, like a64-inst
+  like byte-sink
+
+  sift instruction
+    case label
+      back sink
+    miss
+      firm word, encode-a64-word(instruction)
+      back write-u32-le(sink, word)
+
+# Construct a relocation entry targeting `symbol` at `offset`.
+task make-relocation, mark private
+  take offset, like number
+  take kind, like a64-reloc-kind
+  take symbol, like text
+  like a64-reloc
+
+  back
+    make a64-reloc
+      bind offset, offset
+      bind kind, kind
+      bind symbol, symbol
+      bind addend, 0
+
+# Encode a full function instruction sequence with two-pass
+# label resolution. Intra-function labels resolve PC-relative
+# offsets directly into the emitted 32-bit words; external
+# symbols emit zero-offset placeholders plus typed `a64-reloc`
+# records.
+task encode-a64-function
+  take instructions, like list, like a64-inst
+  like a64-encoded-function
+
+  # Pass 1: record exact byte offsets for every `label`.
+  flex label-offsets
+    like hash
+      like text
+      like number
+    make hash
+  flex byte-offset, 0
+
+  walk instructions
+    take instruction
+
+    sift instruction
+      case label
+        link name
+        label-offsets.set(name, byte-offset)
+      miss save byte-offset, add(byte-offset, 4)
+
+  # Pass 2: emit little-endian 32-bit words & resolve
+  # labels/relocs.
+  firm sink, make-byte-sink()
+
+  flex relocations, like list, like a64-reloc
+    make list
+  flex current-offset, 0
+
+  walk instructions
+    take instruction
+
+    sift instruction
+      case label
+        save current-offset, current-offset
+
+      case b
+        link target
+
+        fork test, label-offsets.has(target)
+          hold
+            firm delta, subtract(label-offsets.get-or(target, 0), current-offset)
+
+            write-u32-le(sink, encode-branch-imm26(false, delta))
+          miss
+            write-u32-le(sink, encode-branch-imm26(false, 0))
+            relocations.push
+              make-relocation
+                bind offset, current-offset
+                bind kind, make b26
+                bind symbol, target
+
+        save current-offset, add(current-offset, 4)
+
+      case bl
+        link target
+
+        fork test, label-offsets.has(target)
+          hold
+            firm delta, subtract(label-offsets.get-or(target, 0), current-offset)
+
+            write-u32-le(sink, encode-branch-imm26(true, delta))
+          miss
+            write-u32-le(sink, encode-branch-imm26(true, 0))
+            relocations.push
+              make-relocation
+                bind offset, current-offset
+                bind kind, make b26
+                bind symbol, target
+
+        save current-offset, add(current-offset, 4)
+
+      case b-cond
+        link condition
+        link target
+
+        fork test, label-offsets.has(target)
+          hold
+            firm delta, subtract(label-offsets.get-or(target, 0), current-offset)
+
+            write-u32-le(sink, encode-b-cond-word(condition, delta))
+          miss
+            write-u32-le(sink, encode-b-cond-word(condition, 0))
+            relocations.push
+              make-relocation
+                bind offset, current-offset
+                bind kind, make cond19
+                bind symbol, target
+
+        save current-offset, add(current-offset, 4)
+
+      case cbz
+        link source
+        link target
+
+        fork test, label-offsets.has(target)
+          hold
+            firm delta, subtract(label-offsets.get-or(target, 0), current-offset)
+
+            write-u32-le(sink, encode-cbz-word(false, source, delta))
+          miss
+            write-u32-le(sink, encode-cbz-word(false, source, 0))
+            relocations.push
+              make-relocation
+                bind offset, current-offset
+                bind kind, make cbz19
+                bind symbol, target
+
+        save current-offset, add(current-offset, 4)
+
+      case cbnz
+        link source
+        link target
+
+        fork test, label-offsets.has(target)
+          hold
+            firm delta, subtract(label-offsets.get-or(target, 0), current-offset)
+
+            write-u32-le(sink, encode-cbz-word(true, source, delta))
+          miss
+            write-u32-le(sink, encode-cbz-word(true, source, 0))
+            relocations.push
+              make-relocation
+                bind offset, current-offset
+                bind kind, make cbz19
+                bind symbol, target
+
+        save current-offset, add(current-offset, 4)
+
+      case tbz
+        link source
+        link bit
+        link target
+        firm delta
+          fork test, label-offsets.has(target)
+            hold
+              subtract(label-offsets.get-or(target, 0), current-offset)
+            miss
+              0
+
+        write-u32-le(sink, encode-tbz-word(false, source, bit, delta))
+
+        save current-offset, add(current-offset, 4)
+
+      case tbnz
+        link source
+        link bit
+        link target
+        firm delta
+          fork test, label-offsets.has(target)
+            hold
+              subtract(label-offsets.get-or(target, 0), current-offset)
+            miss
+              0
+
+        write-u32-le(sink, encode-tbz-word(true, source, bit, delta))
+
+        save current-offset, add(current-offset, 4)
+
+      case adr
+        link destination
+        link target
+        firm delta
+          fork test, label-offsets.has(target)
+            hold
+              subtract(label-offsets.get-or(target, 0), current-offset)
+            miss
+              0
+
+        write-u32-le(sink, encode-pc-rel(0, destination, delta))
+
+        save current-offset, add(current-offset, 4)
+
+      case adrp
+        link destination
+        link symbol
+
+        fork test, label-offsets.has(symbol)
+          hold
+            firm target-page, shift-right(label-offsets.get-or(symbol, 0), 12)
+            firm pc-page, shift-right(current-offset, 12)
+            firm page-delta, subtract(target-page, pc-page)
+
+            write-u32-le(sink, encode-pc-rel(1, destination, page-delta))
+          miss
+            write-u32-le(sink, encode-pc-rel(1, destination, 0))
+            relocations.push
+              make-relocation
+                bind offset, current-offset
+                bind kind, make adrp21
+                bind symbol, symbol
+
+        save current-offset, add(current-offset, 4)
+
+      case add-imm-symbol
+        link destination
+        link source
+        link symbol
+        firm add-word
+          encode-add-sub-imm
+            bind op-bit, 0
+            bind set-flags, 0
+            bind destination, destination
+            bind source, source
+            bind immediate, 0
+            bind shift-12, false
+
+        write-u32-le(sink, add-word)
+        relocations.push
+          make-relocation
+            bind offset, current-offset
+            bind kind, make add12
+            bind symbol, symbol
+
+        save current-offset, add(current-offset, 4)
+
+      case ldr-symbol-pageoff
+        link target
+        link base
+        link symbol
+        write-u32-le(sink, encode-a64-word(instruction))
+        relocations.push
+          make-relocation
+            bind offset, current-offset
+            bind kind, make ldr12
+            bind symbol, symbol
+
+        save current-offset, add(current-offset, 4)
+
+      case ldr-literal
+        link target
+        link label
+        firm delta
+          fork test, label-offsets.has(label)
+            hold
+              subtract(label-offsets.get-or(label, 0), current-offset)
+            miss
+              0
+
+        write-u32-le(sink, encode-ldr-literal(target, delta))
+
+        save current-offset, add(current-offset, 4)
+
+      miss
+        write-u32-le(sink, encode-a64-word(instruction))
+
+        save current-offset, add(current-offset, 4)
+
+  back
+    make a64-encoded-function
+      bind code, finish-bytes(sink)
+      bind relocations, relocations
+      bind label-offsets, label-offsets

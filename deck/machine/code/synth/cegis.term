@@ -1,0 +1,1181 @@
+# Counterexample-Guided Inductive Synthesis (CEGIS) loop and
+# pluggable untrusted candidate proposers for `@term/machine`.
+#
+# Architecture:
+#
+# - Proposers (built-in algebraic/e-graph/strength-reduction/FMA/
+#   branchless rewriters OR external untrusted AI/LLM oracles)
+#   are treated with ZERO trust.
+# - Every proposed candidate passes through `verify-equivalence`
+#   in `./verify`.
+# - Any unsound candidate (including hallucinated AI rewrites) is
+#   refuted with a concrete failing `counterexample` witness that
+#   is fed back into subsequent synthesis rounds.
+# - A candidate is accepted ONLY when formally proved equivalent
+#   AND strictly cheaper under the target hardware cost profile.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./spec
+  find analyze-parallelism
+  find estimate-hardware-cost
+  find expr-structurally-equal
+  find format-math-expr
+  find hardware-cost
+  find is-power-of-two-exponent
+  find is-strictly-cheaper
+  find math-expr
+  find math-spec
+  find parallelism-plan
+  find power-of-two
+  find precondition
+  find target-profile
+
+load ./verify
+  find counterexample
+  find is-proven-non-negative
+  find normalize-expr
+  find proof-certificate
+  find verify-equivalence
+  find verify-result
+
+# ---- Public CEGIS and proposer types ----
+
+form proposed-candidate
+  link label, like text
+  link source, like text
+  link expression, like math-expr
+  link strategy-note, like text
+
+form proposer-feedback
+  link round, like number
+  link rejected-label, like text
+  link witness, like counterexample
+
+# One round entry for external untrusted AI candidate injection.
+form scripted-ai-round
+  link round, like number
+  link require-feedback, like boolean
+  link candidates, like list, like proposed-candidate
+
+# Pluggable untrusted candidate proposer interface. Supports
+# built-in e-graph/algebraic rewriters, scripted external AI/LLM
+# candidate streams, arbitrary top-level callback proposers, and
+# composed multi-oracle chains with zero trust.
+form candidate-proposer
+  mark tag, name kind
+  case builtin-egraph
+  case scripted-ai
+    link name, like text
+    link script, like list, like scripted-ai-round
+  case custom
+    link name, like text
+    link propose
+      like task
+        take specification, like math-spec
+        take target, like target-profile
+        take round, like number
+        take feedback, like list, like proposer-feedback
+        like list, like proposed-candidate
+  case combined
+    link name, like text
+    link proposers, like list, like candidate-proposer
+
+form cegis-configuration
+  link max-rounds, like number
+    fall 8
+  link require-strict-improvement, like boolean
+    fall true
+
+form cegis-attempt
+  link round, like number
+  link label, like text
+  link source, like text
+  link status, like text
+  link candidate-cost, like number
+  link counterexample, like maybe, like counterexample
+  link reason, like text
+
+form cegis-result
+  link converged, like boolean
+  link improved, like boolean
+  link best-expression, like math-expr
+  link baseline-cost, like hardware-cost
+  link best-cost, like hardware-cost
+  link certificate, like maybe, like proof-certificate
+  link parallelism, like parallelism-plan
+  link rounds-run, like number
+  link attempts, like list, like cegis-attempt
+  link rejected-witnesses, like list, like proposer-feedback
+
+# ---- Configuration and feedback helpers ----
+
+task default-cegis-configuration
+  like cegis-configuration
+
+  back
+    make cegis-configuration
+      bind max-rounds, 8
+      bind require-strict-improvement, true
+
+task feedback-has-negative-input
+  take feedback, like list, like proposer-feedback
+  like boolean
+
+  walk feedback
+    take item
+
+    walk item.witness.inputs
+      take binding
+
+      fork test, is-below(binding.value, 0)
+        hold back true
+
+  back false
+
+# ---- Built-in algebraic / e-graph / lowering rewrites ----
+
+task constant-int-or, mark private
+  take expression, like math-expr
+  take fallback, like number
+  like number
+
+  sift expression
+    case constant
+      link value
+      back value
+    miss back fallback
+
+task is-constant-node, mark private
+  take expression, like math-expr
+  like boolean
+
+  sift expression
+    case constant
+      back true
+    miss back false
+
+# Build exact branchless signed division by `2^shift-count`:
+# `((x + ((x >> 63) & (2^k - 1))) >> k)`.
+task make-signed-pow2-div-shift
+  take dividend, like math-expr
+  take shift-count, like number
+  like math-expr
+
+  firm mask, subtract(power-of-two(shift-count), 1)
+  firm sign-mask
+    make math-expr.shift-right-arithmetic
+      bind value, dividend
+      bind amount, make math-expr.constant, bind value, 63
+  firm bias
+    make math-expr.bit-and
+      bind left, sign-mask
+      bind right, make math-expr.constant, bind value, mask
+  firm adjusted
+    make math-expr.add
+      bind left, dividend
+      bind right, bias
+
+  back
+    make math-expr.shift-right-arithmetic
+      bind value, adjusted
+      bind amount, make math-expr.constant, bind value, shift-count
+
+# Build branchless select-based clamp:
+# `sel(hi - sel(v - lo, v, lo), sel(v - lo, v, lo), hi)`.
+task make-branchless-clamp
+  take target-expr, like math-expr
+  take low, like math-expr
+  take high, like math-expr
+  like math-expr
+
+  firm raised
+    make math-expr.select-non-negative
+      bind condition
+        make math-expr.subtract
+          bind left, target-expr
+          bind right, low
+      bind when-non-negative, target-expr
+      bind when-negative, low
+
+  back
+    make math-expr.select-non-negative
+      bind condition
+        make math-expr.subtract
+          bind left, high
+          bind right, raised
+      bind when-non-negative, raised
+      bind when-negative, high
+
+# Strength-reduce `multiply` by power of two, `divide` by power
+# of two (direct shift if non-negative, sign-biased shift
+# otherwise), and `modulo` by power of two (bit-and when
+# non-negative).
+task rewrite-strength-reduce, mark private
+  take expression, like math-expr
+  take preconditions, like list, like precondition
+  like math-expr
+
+  sift expression
+    case constant
+      back expression
+    case variable
+      back expression
+    case array-read
+      back expression
+
+    case add
+      link left
+      link right
+      back
+        make math-expr.add
+          bind left, rewrite-strength-reduce(left, preconditions)
+          bind right, rewrite-strength-reduce(right, preconditions)
+
+    case subtract
+      link left
+      link right
+      back
+        make math-expr.subtract
+          bind left, rewrite-strength-reduce(left, preconditions)
+          bind right, rewrite-strength-reduce(right, preconditions)
+
+    case multiply
+      link left
+      link right
+      firm new-left, rewrite-strength-reduce(left, preconditions)
+      firm new-right, rewrite-strength-reduce(right, preconditions)
+
+      fork test, is-constant-node(new-right)
+        hold
+          firm exponent, is-power-of-two-exponent(constant-int-or(new-right, 0))
+
+          fork test, is-above(exponent, 0)
+            hold
+              back
+                make math-expr.shift-left
+                  bind value, new-left
+                  bind amount, make math-expr.constant, bind value, exponent
+
+      fork test, is-constant-node(new-left)
+        hold
+          firm exponent, is-power-of-two-exponent(constant-int-or(new-left, 0))
+
+          fork test, is-above(exponent, 0)
+            hold
+              back
+                make math-expr.shift-left
+                  bind value, new-right
+                  bind amount, make math-expr.constant, bind value, exponent
+
+      back
+        make math-expr.multiply
+          bind left, new-left
+          bind right, new-right
+
+    case divide
+      link left
+      link right
+      firm new-left, rewrite-strength-reduce(left, preconditions)
+      firm new-right, rewrite-strength-reduce(right, preconditions)
+
+      fork test, is-constant-node(new-right)
+        hold
+          firm exponent, is-power-of-two-exponent(constant-int-or(new-right, 0))
+
+          fork test, is-above(exponent, 0)
+            hold
+              fork test, is-proven-non-negative(new-left, preconditions)
+                hold
+                  back
+                    make math-expr.shift-right-arithmetic
+                      bind value, new-left
+                      bind amount, make math-expr.constant, bind value, exponent
+
+              back make-signed-pow2-div-shift(new-left, exponent)
+
+      back
+        make math-expr.divide
+          bind left, new-left
+          bind right, new-right
+
+    case modulo
+      link left
+      link right
+      firm new-left, rewrite-strength-reduce(left, preconditions)
+      firm new-right, rewrite-strength-reduce(right, preconditions)
+
+      fork test, is-constant-node(new-right)
+        hold
+          firm exponent, is-power-of-two-exponent(constant-int-or(new-right, 0))
+
+          fork test
+            and
+              is-above(exponent, 0)
+              is-proven-non-negative(new-left, preconditions)
+            hold
+              firm mask, subtract(power-of-two(exponent), 1)
+
+              back
+                make math-expr.bit-and
+                  bind left, new-left
+                  bind right, make math-expr.constant, bind value, mask
+
+      back
+        make math-expr.modulo
+          bind left, new-left
+          bind right, new-right
+
+    case negate
+      link operand
+      back
+        make math-expr.negate
+          bind operand, rewrite-strength-reduce(operand, preconditions)
+    case absolute
+      link operand
+      back
+        make math-expr.absolute
+          bind operand, rewrite-strength-reduce(operand, preconditions)
+
+    case minimum
+      link left
+      link right
+      back
+        make math-expr.minimum
+          bind left, rewrite-strength-reduce(left, preconditions)
+          bind right, rewrite-strength-reduce(right, preconditions)
+
+    case maximum
+      link left
+      link right
+      back
+        make math-expr.maximum
+          bind left, rewrite-strength-reduce(left, preconditions)
+          bind right, rewrite-strength-reduce(right, preconditions)
+
+    case clamp
+      link value, name target-expr
+      link low
+      link high
+      back
+        make math-expr.clamp
+          bind value, rewrite-strength-reduce(target-expr, preconditions)
+          bind low, rewrite-strength-reduce(low, preconditions)
+          bind high, rewrite-strength-reduce(high, preconditions)
+
+    case fused-multiply-add
+      link factor-left
+      link factor-right
+      link addend
+      back
+        make math-expr.fused-multiply-add
+          bind factor-left, rewrite-strength-reduce(factor-left, preconditions)
+          bind factor-right, rewrite-strength-reduce(factor-right, preconditions)
+          bind addend, rewrite-strength-reduce(addend, preconditions)
+
+    case shift-left
+      link value, name target-expr
+      link amount
+      back
+        make math-expr.shift-left
+          bind value, rewrite-strength-reduce(target-expr, preconditions)
+          bind amount, rewrite-strength-reduce(amount, preconditions)
+
+    case shift-right-arithmetic
+      link value, name target-expr
+      link amount
+      back
+        make math-expr.shift-right-arithmetic
+          bind value, rewrite-strength-reduce(target-expr, preconditions)
+          bind amount, rewrite-strength-reduce(amount, preconditions)
+
+    case shift-right-logical
+      link value, name target-expr
+      link amount
+      back
+        make math-expr.shift-right-logical
+          bind value, rewrite-strength-reduce(target-expr, preconditions)
+          bind amount, rewrite-strength-reduce(amount, preconditions)
+
+    case bit-and
+      link left
+      link right
+      back
+        make math-expr.bit-and
+          bind left, rewrite-strength-reduce(left, preconditions)
+          bind right, rewrite-strength-reduce(right, preconditions)
+
+    case bit-or
+      link left
+      link right
+      back
+        make math-expr.bit-or
+          bind left, rewrite-strength-reduce(left, preconditions)
+          bind right, rewrite-strength-reduce(right, preconditions)
+
+    case bit-xor
+      link left
+      link right
+      back
+        make math-expr.bit-xor
+          bind left, rewrite-strength-reduce(left, preconditions)
+          bind right, rewrite-strength-reduce(right, preconditions)
+
+    case bit-not
+      link operand
+      back
+        make math-expr.bit-not
+          bind operand, rewrite-strength-reduce(operand, preconditions)
+
+    case select-non-negative
+      link condition
+      link when-non-negative
+      link when-negative
+      back
+        make math-expr.select-non-negative
+          bind condition, rewrite-strength-reduce(condition, preconditions)
+          bind when-non-negative
+            rewrite-strength-reduce(when-non-negative, preconditions)
+          bind when-negative, rewrite-strength-reduce(when-negative, preconditions)
+
+# Fuse `add(multiply(a, b), c)` and `add(c, multiply(a, b))`
+# into `fused-multiply-add(a, b, c)`.
+task rewrite-fma-fusion, mark private
+  take expression, like math-expr
+  like math-expr
+
+  sift expression
+    case add
+      link left
+      link right
+      firm fused-left, rewrite-fma-fusion(left)
+      firm fused-right, rewrite-fma-fusion(right)
+
+      sift fused-left
+        case multiply
+          link left, name factor-left
+          link right, name factor-right
+          back
+            make math-expr.fused-multiply-add
+              bind factor-left, factor-left
+              bind factor-right, factor-right
+              bind addend, fused-right
+
+        miss
+          sift fused-right
+            case multiply
+              link left, name factor-left
+              link right, name factor-right
+              back
+                make math-expr.fused-multiply-add
+                  bind factor-left, factor-left
+                  bind factor-right, factor-right
+                  bind addend, fused-left
+
+            miss
+              back
+                make math-expr.add
+                  bind left, fused-left
+                  bind right, fused-right
+
+    case subtract
+      link left
+      link right
+      back
+        make math-expr.subtract
+          bind left, rewrite-fma-fusion(left)
+          bind right, rewrite-fma-fusion(right)
+
+    case multiply
+      link left
+      link right
+      back
+        make math-expr.multiply
+          bind left, rewrite-fma-fusion(left)
+          bind right, rewrite-fma-fusion(right)
+
+    case divide
+      link left
+      link right
+      back
+        make math-expr.divide
+          bind left, rewrite-fma-fusion(left)
+          bind right, rewrite-fma-fusion(right)
+
+    case modulo
+      link left
+      link right
+      back
+        make math-expr.modulo
+          bind left, rewrite-fma-fusion(left)
+          bind right, rewrite-fma-fusion(right)
+
+    case negate
+      link operand
+      back make math-expr.negate, bind operand, rewrite-fma-fusion(operand)
+    case absolute
+      link operand
+      back make math-expr.absolute, bind operand, rewrite-fma-fusion(operand)
+
+    case minimum
+      link left
+      link right
+      back
+        make math-expr.minimum
+          bind left, rewrite-fma-fusion(left)
+          bind right, rewrite-fma-fusion(right)
+
+    case maximum
+      link left
+      link right
+      back
+        make math-expr.maximum
+          bind left, rewrite-fma-fusion(left)
+          bind right, rewrite-fma-fusion(right)
+
+    case clamp
+      link value, name target-expr
+      link low
+      link high
+      back
+        make math-expr.clamp
+          bind value, rewrite-fma-fusion(target-expr)
+          bind low, rewrite-fma-fusion(low)
+          bind high, rewrite-fma-fusion(high)
+
+    miss back expression
+
+# Rewrite `absolute`, `minimum`, `maximum`, `clamp` to
+# branchless `select-non-negative` form.
+task rewrite-branchless-select, mark private
+  take expression, like math-expr
+  like math-expr
+
+  sift expression
+    case absolute
+      link operand
+      firm inner, rewrite-branchless-select(operand)
+
+      back
+        make math-expr.select-non-negative
+          bind condition, inner
+          bind when-non-negative, inner
+          bind when-negative, make math-expr.negate, bind operand, inner
+
+    case minimum
+      link left
+      link right
+      firm new-left, rewrite-branchless-select(left)
+      firm new-right, rewrite-branchless-select(right)
+
+      back
+        make math-expr.select-non-negative
+          bind condition
+            make math-expr.subtract
+              bind left, new-right
+              bind right, new-left
+          bind when-non-negative, new-left
+          bind when-negative, new-right
+
+    case maximum
+      link left
+      link right
+      firm new-left, rewrite-branchless-select(left)
+      firm new-right, rewrite-branchless-select(right)
+
+      back
+        make math-expr.select-non-negative
+          bind condition
+            make math-expr.subtract
+              bind left, new-left
+              bind right, new-right
+          bind when-non-negative, new-left
+          bind when-negative, new-right
+
+    case clamp
+      link value, name target-expr
+      link low
+      link high
+      back
+        make-branchless-clamp
+          bind target-expr, rewrite-branchless-select(target-expr)
+          bind low, rewrite-branchless-select(low)
+          bind high, rewrite-branchless-select(high)
+
+    case add
+      link left
+      link right
+      back
+        make math-expr.add
+          bind left, rewrite-branchless-select(left)
+          bind right, rewrite-branchless-select(right)
+
+    case subtract
+      link left
+      link right
+      back
+        make math-expr.subtract
+          bind left, rewrite-branchless-select(left)
+          bind right, rewrite-branchless-select(right)
+
+    case multiply
+      link left
+      link right
+      back
+        make math-expr.multiply
+          bind left, rewrite-branchless-select(left)
+          bind right, rewrite-branchless-select(right)
+
+    miss back expression
+
+# Rewrite `absolute(x)` to two's-complement bitmask abs
+# `(x ^ (x >> 63)) - (x >> 63)` (branchless with zero select).
+task rewrite-bitmask-abs, mark private
+  take expression, like math-expr
+  like math-expr
+
+  sift expression
+    case absolute
+      link operand
+      firm inner, rewrite-bitmask-abs(operand)
+      firm mask
+        make math-expr.shift-right-arithmetic
+          bind value, inner
+          bind amount, make math-expr.constant, bind value, 63
+
+      back
+        make math-expr.subtract
+          bind left
+            make math-expr.bit-xor
+              bind left, inner
+              bind right, mask
+          bind right, mask
+
+    case add
+      link left
+      link right
+      back
+        make math-expr.add
+          bind left, rewrite-bitmask-abs(left)
+          bind right, rewrite-bitmask-abs(right)
+
+    case subtract
+      link left
+      link right
+      back
+        make math-expr.subtract
+          bind left, rewrite-bitmask-abs(left)
+          bind right, rewrite-bitmask-abs(right)
+
+    miss back expression
+
+# Rewrite `(~a) | (~b) -> ~(a & b)` and
+# `(~a) & (~b) -> ~(a | b)` to eliminate one bitwise negation
+# instruction.
+task rewrite-de-morgan-factor, mark private
+  take expression, like math-expr
+  like math-expr
+
+  sift expression
+    case bit-or
+      link left
+      link right
+      firm new-left, rewrite-de-morgan-factor(left)
+      firm new-right, rewrite-de-morgan-factor(right)
+
+      sift new-left
+        case bit-not
+          link operand, name inner-left
+
+          sift new-right
+            case bit-not
+              link operand, name inner-right
+              back
+                make math-expr.bit-not
+                  bind operand
+                    make math-expr.bit-and
+                      bind left, inner-left
+                      bind right, inner-right
+
+            miss
+              back
+                make math-expr.bit-or
+                  bind left, new-left
+                  bind right, new-right
+
+        miss
+          back
+            make math-expr.bit-or
+              bind left, new-left
+              bind right, new-right
+
+    case bit-and
+      link left
+      link right
+      firm new-left, rewrite-de-morgan-factor(left)
+      firm new-right, rewrite-de-morgan-factor(right)
+
+      sift new-left
+        case bit-not
+          link operand, name inner-left
+
+          sift new-right
+            case bit-not
+              link operand, name inner-right
+              back
+                make math-expr.bit-not
+                  bind operand
+                    make math-expr.bit-or
+                      bind left, inner-left
+                      bind right, inner-right
+
+            miss
+              back
+                make math-expr.bit-and
+                  bind left, new-left
+                  bind right, new-right
+
+        miss
+          back
+            make math-expr.bit-and
+              bind left, new-left
+              bind right, new-right
+
+    miss back expression
+
+# ---- Built-in, scripted-AI, and composite proposers ----
+
+task egraph-propose-round, mark private
+  take specification, like math-spec
+  take target, like target-profile
+  take round, like number
+  take feedback, like list, like proposer-feedback
+  like list, like proposed-candidate
+
+  flex proposals, like list, like proposed-candidate
+    make list
+
+  fork test, is-equal(round, 0)
+    hold
+      # 1. Algebraic normal form (eliminates *0, +0, double negation, etc.)
+      firm simplified, normalize-expr(specification.body, specification.preconditions)
+
+      fork test, not(expr-structurally-equal(simplified, specification.body))
+        hold
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-algebraic-simplify'
+              bind source, 'egraph-algebraic'
+              bind expression, simplified
+              bind strategy-note
+                'canonical algebraic simplification and constant folding'
+
+      # 2. Strength reduction on original and simplified trees
+      firm reduced-raw
+        rewrite-strength-reduce(specification.body, specification.preconditions)
+
+      fork test, not(expr-structurally-equal(reduced-raw, specification.body))
+        hold
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-strength-reduce'
+              bind source, 'strength-reduction'
+              bind expression, reduced-raw
+              bind strategy-note
+                'replace power-of-two multiply/divide/modulo with shifts and masks'
+
+      firm reduced-norm
+        rewrite-strength-reduce(simplified, specification.preconditions)
+
+      fork test
+        and
+          not(expr-structurally-equal(reduced-norm, simplified))
+          not(expr-structurally-equal(reduced-norm, reduced-raw))
+        hold
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-simplify-then-strength-reduce'
+              bind source, 'strength-reduction'
+              bind expression, reduced-norm
+              bind strategy-note
+                'algebraic simplify followed by power-of-two strength reduction'
+
+      # 3. FMA fusion (accepted on targets with hardware FMA, rejected on 6502)
+      firm fma-raw, rewrite-fma-fusion(specification.body)
+
+      fork test, not(expr-structurally-equal(fma-raw, specification.body))
+        hold
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-fma-fusion'
+              bind source, 'egraph-algebraic'
+              bind expression, fma-raw
+              bind strategy-note, 'fuse multiply-add into FMA for {target.target-id}'
+
+      firm fma-norm, rewrite-fma-fusion(simplified)
+
+      fork test
+        and
+          not(expr-structurally-equal(fma-norm, simplified))
+          not(expr-structurally-equal(fma-norm, fma-raw))
+        hold
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-simplify-then-fma'
+              bind source, 'egraph-algebraic'
+              bind expression, fma-norm
+              bind strategy-note
+                'simplify then fuse multiply-add for {target.target-id}'
+
+      # 4. De Morgan factoring (~a | ~b -> ~(a & b))
+      firm factored, rewrite-de-morgan-factor(specification.body)
+
+      fork test, not(expr-structurally-equal(factored, specification.body))
+        hold
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-de-morgan-factor'
+              bind source, 'egraph-algebraic'
+              bind expression, factored
+              bind strategy-note, 'factor negated bitwise terms via De Morgan law'
+
+      back proposals
+
+  fork test, is-equal(round, 1)
+    hold
+      # 5. Branchless select lowering for abs/min/max/clamp
+      firm branchless, rewrite-branchless-select(specification.body)
+
+      fork test, not(expr-structurally-equal(branchless, specification.body))
+        hold
+          flex branchless-note, 'eliminate branches using conditional select'
+
+          fork test, feedback-has-negative-input(feedback)
+            hold
+              save branchless-note
+                'counterexample-guided branchless select safe on negative inputs'
+
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-branchless-select'
+              bind source, 'branchless-lowering'
+              bind expression, branchless
+              bind strategy-note, branchless-note
+
+      # 6. Branchless bitmask abs (zero-select two's-complement idiom)
+      firm bitmask-abs, rewrite-bitmask-abs(specification.body)
+
+      fork test, not(expr-structurally-equal(bitmask-abs, specification.body))
+        hold
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-bitmask-abs'
+              bind source, 'branchless-lowering'
+              bind expression, bitmask-abs
+              bind strategy-note, 'branchless two-complement bitmask absolute value'
+
+      # 7. Combined strength-reduce + FMA fusion for compound kernels
+      firm reduced-then-fma
+        rewrite-fma-fusion
+          rewrite-strength-reduce(specification.body, specification.preconditions)
+
+      fork test, not(expr-structurally-equal(reduced-then-fma, specification.body))
+        hold
+          proposals.push
+            make proposed-candidate
+              bind label, 'egraph-strength-reduce-and-fma'
+              bind source, 'egraph-algebraic'
+              bind expression, reduced-then-fma
+              bind strategy-note, 'compose strength reduction with FMA fusion'
+
+      back proposals
+
+  back proposals
+
+task make-egraph-proposer
+  like candidate-proposer
+
+  back make candidate-proposer.builtin-egraph
+
+# Build an untrusted external AI/LLM proposer backed by scripted
+# per-round proposals (optionally gated on receiving
+# counterexample feedback from earlier rounds).
+task make-scripted-ai-proposer
+  take name, like text
+  take script, like list, like scripted-ai-round
+  like candidate-proposer
+
+  back
+    make candidate-proposer.scripted-ai
+      bind name, name
+      bind script, script
+
+# Build a custom pluggable untrusted proposer backed by a
+# top-level Term callback task.
+task make-custom-proposer
+  take name, like text
+  take propose
+    like task
+      take specification, like math-spec
+      take target, like target-profile
+      take round, like number
+      take feedback, like list, like proposer-feedback
+      like list, like proposed-candidate
+  like candidate-proposer
+
+  back
+    make candidate-proposer.custom
+      bind name, name
+      bind propose, propose
+
+# Compose multiple untrusted proposers (e.g., an external AI
+# oracle paired with the built-in algebraic/e-graph proposer).
+task make-combined-proposer
+  take name, like text
+  take proposers, like list, like candidate-proposer
+  like candidate-proposer
+
+  back
+    make candidate-proposer.combined
+      bind name, name
+      bind proposers, proposers
+
+task dispatch-proposer
+  take proposer, like candidate-proposer
+  take specification, like math-spec
+  take target, like target-profile
+  take round, like number
+  take feedback, like list, like proposer-feedback
+  like list, like proposed-candidate
+
+  sift proposer
+    case builtin-egraph
+      back
+        egraph-propose-round
+          bind specification, specification
+          bind target, target
+          bind round, round
+          bind feedback, feedback
+
+    case scripted-ai
+      link script
+      flex out, like list, like proposed-candidate
+        make list
+
+      walk script
+        take entry
+
+        fork test, is-equal(entry.round, round)
+          hold
+            fork test
+              or
+                not(entry.require-feedback)
+                is-above(feedback.length, 0)
+              hold
+                walk entry.candidates
+                  take candidate
+                  out.push(candidate)
+
+      back out
+
+    case custom
+      link propose
+      back
+        call propose
+          bind specification, specification
+          bind target, target
+          bind round, round
+          bind feedback, feedback
+
+    case combined
+      link proposers
+      flex combined, like list, like proposed-candidate
+        make list
+
+      walk proposers
+        take child
+        firm round-items
+          dispatch-proposer
+            bind proposer, child
+            bind specification, specification
+            bind target, target
+            bind round, round
+            bind feedback, feedback
+
+        walk round-items
+          take candidate
+          combined.push(candidate)
+
+      back combined
+
+# ---- Full CEGIS Synthesis Loop ----
+
+# Run the Counterexample-Guided Inductive Synthesis loop:
+#
+# 1. Analyze automatic parallelism & layout from the pure math spec.
+# 2. Measure baseline hardware cost for `target`.
+# 3. For each round, request candidate lowerings from the untrusted
+#    `proposer` (passing concrete counterexample feedback from all
+#    rejected rounds).
+# 4. Run `verify-equivalence` on every novel candidate.
+# 5. Reject unsound candidates with concrete witnesses; reject
+#    inconclusive candidates fail-closed; accept only proved
+#    candidates with strictly lower target hardware cost.
+task run-cegis-loop
+  take specification, like math-spec
+  take target, like target-profile
+  take proposer, like candidate-proposer
+  take configuration, like cegis-configuration
+    fall default-cegis-configuration()
+  like cegis-result
+
+  firm baseline-cost, estimate-hardware-cost(specification.body, target)
+  firm parallelism, analyze-parallelism(specification, target)
+
+  flex best-expression, specification.body
+  flex best-cost, baseline-cost
+  flex best-certificate, like maybe, like proof-certificate
+    make none
+  flex improved, false
+  flex rounds-run, 0
+  flex attempts, like list, like cegis-attempt
+    make list
+  flex feedback, like list, like proposer-feedback
+    make list
+  flex seen-expressions
+    like hash
+      like text
+      like boolean
+    make hash
+
+  seen-expressions.set(format-math-expr(specification.body), true)
+
+  flex round, 0
+  flex stopped, false
+
+  walk test
+    hook test, is-below(round, configuration.max-rounds)
+    hook step
+      fork test, not(stopped)
+        hold
+          firm round-candidates
+            dispatch-proposer
+              bind proposer, proposer
+              bind specification, specification
+              bind target, target
+              bind round, round
+              bind feedback, feedback
+          save rounds-run, add(round, 1)
+          flex novel-in-round, 0
+
+          walk round-candidates
+            take candidate
+            firm expr-key, format-math-expr(candidate.expression)
+            fork test, not(seen-expressions.has(expr-key))
+              hold
+                seen-expressions.set(expr-key, true)
+
+                save novel-in-round, add(novel-in-round, 1)
+                firm candidate-cost
+                  estimate-hardware-cost(candidate.expression, target)
+                firm outcome
+                  verify-equivalence(specification, candidate.expression, target)
+
+                sift outcome
+                  case refuted
+                    link witness
+                    feedback.push
+                      make proposer-feedback
+                        bind round, round
+                        bind rejected-label, candidate.label
+                        bind witness, witness
+                    attempts.push
+                      make cegis-attempt
+                        bind round, round
+                        bind label, candidate.label
+                        bind source, candidate.source
+                        bind status, 'rejected-counterexample'
+                        bind candidate-cost, candidate-cost.composite-score
+                        bind counterexample, make some, bind value, witness
+                        bind reason, witness.reason
+
+                  case inconclusive
+                    link reason
+                    firm no-witness, like maybe, like counterexample
+                      make none
+
+                    attempts.push
+                      make cegis-attempt
+                        bind round, round
+                        bind label, candidate.label
+                        bind source, candidate.source
+                        bind status, 'rejected-inconclusive'
+                        bind candidate-cost, candidate-cost.composite-score
+                        bind counterexample, no-witness
+                        bind reason, reason
+
+                  case proved
+                    link certificate
+                    firm no-witness, like maybe, like counterexample
+                      make none
+                    firm strictly-better, is-strictly-cheaper(candidate-cost, best-cost)
+
+                    fork test
+                      or
+                        not(configuration.require-strict-improvement)
+                        strictly-better
+                      hold
+                        save best-expression, candidate.expression
+                        save best-cost, candidate-cost
+                        save best-certificate, make some, bind value, certificate
+                        save improved, true
+
+                        attempts.push
+                          make cegis-attempt
+                            bind round, round
+                            bind label, candidate.label
+                            bind source, candidate.source
+                            bind status, 'accepted'
+                            bind candidate-cost, candidate-cost.composite-score
+                            bind counterexample, no-witness
+                            bind reason
+                              'proved equivalent with cost reduction {certificate.cost-reduction}'
+                      miss
+                        attempts.push
+                          make cegis-attempt
+                            bind round, round
+                            bind label, candidate.label
+                            bind source, candidate.source
+                            bind status, 'rejected-not-cheaper'
+                            bind candidate-cost, candidate-cost.composite-score
+                            bind counterexample, no-witness
+                            bind reason
+                              'proved equivalent but not strictly cheaper on target'
+
+          fork test
+            and
+              is-equal(novel-in-round, 0)
+              is-above(round, 1)
+            hold
+              save stopped, true
+      save round, add(round, 1)
+
+  back
+    make cegis-result
+      bind converged, improved
+      bind improved, improved
+      bind best-expression, best-expression
+      bind baseline-cost, baseline-cost
+      bind best-cost, best-cost
+      bind certificate, best-certificate
+      bind parallelism, parallelism
+      bind rounds-run, rounds-run
+      bind attempts, attempts
+      bind rejected-witnesses, feedback

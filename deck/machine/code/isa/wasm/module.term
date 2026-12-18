@@ -1,0 +1,484 @@
+# Pure `@term/base/lace/bytes` WebAssembly 1.0/2.0 binary module
+# writer (`\0asm\x01\x00\x00\x00`) supporting Type, Import,
+# Function, Memory, Global, Export, Code, and Data sections, plus
+# fixed-capacity 5-byte padded LEB128 hot-patchable function slots
+# for O(1) zero-shift binary patching.
+mark stable
+
+load @term/base/bytes
+  find bytes
+  find from-text
+  find join-bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/lace/bytes
+  find byte-sink
+  find byte-sink-offset
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u8
+
+load @term/base/list
+  find list
+
+load ./encode
+  find encode-wasm-into
+  find wasm-encode-error
+  find wasm-instruction
+  find wasm-value-type
+  find wasm-value-type-byte
+  find write-uleb128
+  find write-uleb128-padded-5
+
+# Function signature `(params...) -> (results...)` for the Type section.
+form wasm-function-type
+  link parameters, like list, like wasm-value-type
+  link results, like list, like wasm-value-type
+
+# Linear memory specification for the Memory section.
+form wasm-memory-spec
+  link minimum-pages, like number
+  link has-maximum, like boolean
+  link maximum-pages, like number
+
+# Module global variable specification for the Global section.
+form wasm-global-spec
+  link value-type, like wasm-value-type
+  link is-mutable, like boolean
+  link init-instructions, like list, like wasm-instruction
+
+# Export descriptor kind (`func=0`, `table=1`, `memory=2`, `global=3`).
+form wasm-export-kind
+  case export-func
+  case export-table
+  case export-memory
+  case export-global
+
+# Single entry in the Export section.
+form wasm-export
+  link name, like text
+  link kind, like wasm-export-kind
+  link index, like number
+
+# Grouped local variable declaration `(count, value-type)` inside a function body.
+form wasm-local-decl
+  link count, like number
+  link value-type, like wasm-value-type
+
+# Function definition combining its type index, optional name (for WAT),
+# local variable declarations, and instruction sequence (excluding trailing `end`).
+form wasm-function-def
+  link name, like text
+  link type-index, like number
+  link locals, like list, like wasm-local-decl
+  link instructions, like list, like wasm-instruction
+
+# Active data segment initialized at a constant linear-memory offset.
+form wasm-data-segment
+  link memory-offset, like number
+  link payload, like bytes
+
+# Complete WebAssembly binary module specification.
+form wasm-module-spec
+  link types, like list, like wasm-function-type
+  link memories, like list, like wasm-memory-spec
+  link globals, like list, like wasm-global-spec
+  link exports, like list, like wasm-export
+  link functions, like list, like wasm-function-def
+  link data-segments, like list, like wasm-data-segment
+
+# Exact byte coordinates of one fixed-capacity hot-patchable function slot.
+form wasm-slot-layout
+  link function-index, like number
+  link header-offset, like number
+  link body-offset, like number
+  link slot-capacity, like number
+  link used-bytes, like number
+
+# Result of encoding a patchable WebAssembly module with fixed-capacity slots.
+form wasm-patchable-module
+  link binary, like bytes
+  link code-section-size-offset, like number
+  link slots, like list, like wasm-slot-layout
+
+# Encode an export kind to its binary discriminator byte.
+task export-kind-byte, mark private
+  take kind, like wasm-export-kind
+  like number
+
+  sift kind
+    case export-func
+      back 0
+    case export-table
+      back 1
+    case export-memory
+      back 2
+    case export-global
+      back 3
+
+# Write a length-prefixed UTF-8 WebAssembly name into `sink`.
+task write-wasm-name, mark private
+  take sink, like byte-sink
+  take name, like text
+  like byte-sink
+
+  firm encoded, from-text(name)
+  write-uleb128(sink, bytes-length(encoded))
+  write-bytes(sink, encoded)
+
+  back sink
+
+# Write one standard section (`id`, minimal uleb128 payload size, payload bytes).
+task write-section, mark private
+  take sink, like byte-sink
+  take section-id, like number
+  take payload, like bytes
+  like byte-sink
+
+  write-u8(sink, section-id)
+  write-uleb128(sink, bytes-length(payload))
+  write-bytes(sink, payload)
+
+  back sink
+
+# Encode a function body's locals + instructions (without trailing `end`).
+task encode-body-payload, mark private
+  take locals, like list, like wasm-local-decl
+  take instructions, like list, like wasm-instruction
+  like bytes
+
+  firm body-sink, make-byte-sink()
+  write-uleb128(body-sink, locals.length)
+
+  walk locals
+    take local-decl
+
+    write-uleb128(body-sink, local-decl.count)
+    write-u8(body-sink, wasm-value-type-byte(local-decl.value-type))
+
+  walk instructions
+    take instruction
+
+    encode-wasm-into(body-sink, instruction)
+
+  back finish-bytes(body-sink)
+
+# Encode the Type section payload (id `1`).
+task build-type-section, mark private
+  take types, like list, like wasm-function-type
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, types.length)
+
+  walk types
+    take function-type
+
+    write-u8(sink, 96)
+    write-uleb128(sink, function-type.parameters.length)
+
+    walk function-type.parameters
+      take parameter-type
+
+      write-u8(sink, wasm-value-type-byte(parameter-type))
+
+    write-uleb128(sink, function-type.results.length)
+
+    walk function-type.results
+      take result-type
+
+      write-u8(sink, wasm-value-type-byte(result-type))
+
+  back finish-bytes(sink)
+
+# Encode the Function section payload (id `3`).
+task build-function-section, mark private
+  take functions, like list, like wasm-function-def
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, functions.length)
+
+  walk functions
+    take function-def
+
+    write-uleb128(sink, function-def.type-index)
+
+  back finish-bytes(sink)
+
+# Encode the Memory section payload (id `5`).
+task build-memory-section, mark private
+  take memories, like list, like wasm-memory-spec
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, memories.length)
+
+  walk memories
+    take memory-spec
+
+    fork test, memory-spec.has-maximum
+      hold
+        write-u8(sink, 1)
+        write-uleb128(sink, memory-spec.minimum-pages)
+        write-uleb128(sink, memory-spec.maximum-pages)
+      miss
+        write-u8(sink, 0)
+        write-uleb128(sink, memory-spec.minimum-pages)
+
+  back finish-bytes(sink)
+
+# Encode the Global section payload (id `6`).
+task build-global-section, mark private
+  take globals, like list, like wasm-global-spec
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, globals.length)
+
+  walk globals
+    take global-spec
+
+    write-u8(sink, wasm-value-type-byte(global-spec.value-type))
+
+    fork test, global-spec.is-mutable
+      hold write-u8(sink, 1)
+      miss write-u8(sink, 0)
+
+    walk global-spec.init-instructions
+      take instruction
+
+      encode-wasm-into(sink, instruction)
+
+    write-u8(sink, 11)
+
+  back finish-bytes(sink)
+
+# Encode the Export section payload (id `7`).
+task build-export-section, mark private
+  take exports, like list, like wasm-export
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, exports.length)
+
+  walk exports
+    take entry
+
+    write-wasm-name(sink, entry.name)
+    write-u8(sink, export-kind-byte(entry.kind))
+    write-uleb128(sink, entry.index)
+
+  back finish-bytes(sink)
+
+# Encode the Data section payload (id `11`).
+task build-data-section, mark private
+  take segments, like list, like wasm-data-segment
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, segments.length)
+
+  walk segments
+    take segment
+
+    write-u8(sink, 0)
+    encode-wasm-into(sink, make wasm-instruction.op-i32-const, bind value, segment.memory-offset)
+    write-u8(sink, 11)
+    write-uleb128(sink, bytes-length(segment.payload))
+    write-bytes(sink, segment.payload)
+
+  back finish-bytes(sink)
+
+# Write the 8-byte WebAssembly binary magic header and version 1.
+task write-wasm-header, mark private
+  take sink, like byte-sink
+  like byte-sink
+
+  write-u8(sink, 0)
+  write-u8(sink, 97)
+  write-u8(sink, 115)
+  write-u8(sink, 109)
+  write-u8(sink, 1)
+  write-u8(sink, 0)
+  write-u8(sink, 0)
+  write-u8(sink, 0)
+
+  back sink
+
+# Write all pre-code sections (Type, Function, Memory, Global, Export).
+task write-pre-code-sections, mark private
+  take sink, like byte-sink
+  take module-spec, like wasm-module-spec
+  like byte-sink
+
+  fork test, is-above(module-spec.types.length, 0)
+    hold write-section(sink, 1, build-type-section(module-spec.types))
+
+  fork test, is-above(module-spec.functions.length, 0)
+    hold write-section(sink, 3, build-function-section(module-spec.functions))
+
+  fork test, is-above(module-spec.memories.length, 0)
+    hold write-section(sink, 5, build-memory-section(module-spec.memories))
+
+  fork test, is-above(module-spec.globals.length, 0)
+    hold write-section(sink, 6, build-global-section(module-spec.globals))
+
+  fork test, is-above(module-spec.exports.length, 0)
+    hold write-section(sink, 7, build-export-section(module-spec.exports))
+
+  back sink
+
+# Encode a complete, compact, spec-valid binary `.wasm` module.
+task encode-wasm-module
+  take module-spec, like wasm-module-spec
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-wasm-header(sink)
+  write-pre-code-sections(sink, module-spec)
+
+  fork test, is-above(module-spec.functions.length, 0)
+    hold
+      firm code-sink, make-byte-sink()
+      write-uleb128(code-sink, module-spec.functions.length)
+
+      walk module-spec.functions
+        take function-def
+
+        firm payload, encode-body-payload(function-def.locals, function-def.instructions)
+        firm body-size, add(bytes-length(payload), 1)
+        write-uleb128(code-sink, body-size)
+        write-bytes(code-sink, payload)
+        write-u8(code-sink, 11)
+
+      write-section(sink, 10, finish-bytes(code-sink))
+
+  fork test, is-above(module-spec.data-segments.length, 0)
+    hold write-section(sink, 11, build-data-section(module-spec.data-segments))
+
+  back finish-bytes(sink)
+
+# Encode a single fixed-capacity function slot (`5-byte padded LEB128`
+# size header + locals + instructions + `nop` padding + trailing `end`).
+task encode-fixed-slot-bytes
+  take locals, like list, like wasm-local-decl
+  take instructions, like list, like wasm-instruction
+  take slot-capacity, like number
+  like bytes
+
+  firm payload, encode-body-payload(locals, instructions)
+  firm used-bytes, add(bytes-length(payload), 1)
+
+  fork test, is-above(used-bytes, slot-capacity)
+    hold
+      halt wasm-encode-error
+        bind detail, 'function body exceeds fixed hot-patch slot capacity'
+
+  firm pad-bytes, subtract(slot-capacity, used-bytes)
+  firm slot-sink, make-byte-sink()
+  write-uleb128-padded-5(slot-sink, slot-capacity)
+  write-bytes(slot-sink, payload)
+
+  flex pad-index, 0
+
+  walk test
+    hook test, is-below(pad-index, pad-bytes)
+    hook step
+      write-u8(slot-sink, 1)
+      save pad-index, add(pad-index, 1)
+
+  write-u8(slot-sink, 11)
+
+  back finish-bytes(slot-sink)
+
+# Encode a binary `.wasm` module with fixed-capacity 5-byte padded
+# LEB128 function slots so any single function can be hot-patched
+# in O(1) without shifting subsequent function offsets or relinking.
+task encode-wasm-module-patchable
+  take module-spec, like wasm-module-spec
+  take slot-capacity, like number
+  like wasm-patchable-module
+
+  fork test, is-below(slot-capacity, 4)
+    hold
+      halt wasm-encode-error
+        bind detail, 'hot-patch slot capacity must be at least 4 bytes'
+
+  firm sink, make-byte-sink()
+  write-wasm-header(sink)
+  write-pre-code-sections(sink, module-spec)
+
+  flex slots, make list
+  flex code-size-offset, 0
+
+  fork test, is-above(module-spec.functions.length, 0)
+    hold
+      firm count-sink, make-byte-sink()
+      write-uleb128(count-sink, module-spec.functions.length)
+      firm count-bytes, finish-bytes(count-sink)
+      firm slot-stride, add(5, slot-capacity)
+      firm section-payload-size, add(bytes-length(count-bytes), multiply(module-spec.functions.length, slot-stride))
+
+      write-u8(sink, 10)
+      save code-size-offset, byte-sink-offset(sink)
+      write-uleb128-padded-5(sink, section-payload-size)
+      write-bytes(sink, count-bytes)
+
+      flex function-index, 0
+
+      walk module-spec.functions
+        take function-def
+
+        firm header-offset, byte-sink-offset(sink)
+        firm body-offset, add(header-offset, 5)
+        firm payload, encode-body-payload(function-def.locals, function-def.instructions)
+        firm used-bytes, add(bytes-length(payload), 1)
+        firm slot-bytes, encode-fixed-slot-bytes(function-def.locals, function-def.instructions, slot-capacity)
+        write-bytes(sink, slot-bytes)
+
+        slots.push
+          make wasm-slot-layout
+            bind function-index, function-index
+            bind header-offset, header-offset
+            bind body-offset, body-offset
+            bind slot-capacity, slot-capacity
+            bind used-bytes, used-bytes
+
+        save function-index, add(function-index, 1)
+
+  fork test, is-above(module-spec.data-segments.length, 0)
+    hold write-section(sink, 11, build-data-section(module-spec.data-segments))
+
+  back
+    make wasm-patchable-module
+      bind binary, finish-bytes(sink)
+      bind code-section-size-offset, code-size-offset
+      bind slots, slots
+
+# Replace a single function slot inside a patchable `.wasm` binary
+# with zero byte shifts and invariant total module size.
+task patch-wasm-function-slot
+  take binary, like bytes
+  take slot, like wasm-slot-layout
+  take new-locals, like list, like wasm-local-decl
+  take new-instructions, like list, like wasm-instruction
+  like bytes
+
+  firm replacement, encode-fixed-slot-bytes(new-locals, new-instructions, slot.slot-capacity)
+  firm total-length, bytes-length(binary)
+  firm slot-end, add(slot.header-offset, add(5, slot.slot-capacity))
+
+  fork test, is-above(slot-end, total-length)
+    hold
+      halt wasm-encode-error
+        bind detail, 'slot offset exceeds target wasm module length'
+
+  flex pieces, make list
+  pieces.push(bytes-slice(binary, 0, slot.header-offset))
+  pieces.push(replacement)
+  pieces.push(bytes-slice(binary, slot-end, total-length))
+
+  back join-bytes(pieces)

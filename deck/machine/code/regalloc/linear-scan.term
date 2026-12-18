@@ -1,0 +1,1062 @@
+# Stage 4 Tier 0 Fast Linear-Scan Register Allocator (LSRA) for
+# `@term/machine`.
+#
+# Implements O(N log R) linear-scan allocation with:
+#
+# - Active and inactive interval tracking for lifetime hole-filling.
+# - Fixed physical register ABI/instruction constraints.
+# - Exact caller-saved clobber avoidance across calls (values live
+#   across a call never occupy a caller-saved clobbered register).
+# - Move-coalescing register hints and redundant move elimination.
+# - Constant rematerialization (zero stack spills for cheap
+#   immediates) and loop-depth-weighted spill victim selection.
+# - Dedicated scratch-register spill/reload LIR rewriting plus
+#   fail-closed post-allocation interference verification.
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/maybe
+  find maybe
+
+load ../lir/form
+  find reg-class
+  find vreg
+  find operand
+  find lir-op
+  find target-spec
+  find lir-inst
+  find lir-block
+  find lir-function
+  find make-vreg-fixed
+  find make-inst
+  find reg-class-equal
+
+load ./liveness
+  find live-range
+  find live-interval
+  find liveness-result
+  find compute-liveness
+  find ranges-overlap
+  find intervals-overlap
+  find interval-covers-point
+
+# Final allocation location assigned to one virtual register.
+form reg-assignment
+  case assigned-preg
+    link preg, like number
+  case assigned-slot
+    link slot, like number
+  case assigned-remat
+    link imm, like number
+
+# Complete output of a register-allocation pass (shared by Tier
+# 0 LSRA and Tier 1 Coalescing).
+form alloc-result
+  link function, like lir-function
+  link assignments
+    like hash
+      like number
+      like reg-assignment
+  link used-callee-saved, like list, like number
+  link spill-slot-count, like number
+  link spills-emitted, like number
+  link reloads-emitted, like number
+  link remats-emitted, like number
+  link moves-coalesced, like number
+  link conflicts, like number
+  link clobber-violations, like number
+
+# Outcome of post-allocation interference & clobber
+# verification.
+form verify-counts
+  link conflicts, like number
+  link clobber-violations, like number
+
+# Outcome of rewriting one function with spill/reload/remat ops.
+form rewrite-result
+  link function, like lir-function
+  link spills-emitted, like number
+  link reloads-emitted, like number
+  link remats-emitted, like number
+  link moves-coalesced, like number
+
+# Active spill-slot lease so freed slots are reused across
+# non-overlapping spilled intervals.
+form slot-lease
+  link finish, like number
+  link slot, like number
+
+# Shared mutable allocator state for Tier 0 linear scan.
+form lsra-state, mark shared
+  link active, like list, like live-interval
+  link inactive, like list, like live-interval
+  link assignments
+    like hash
+      like number
+      like reg-assignment
+  link active-leases, like list, like slot-lease
+  link free-slots, like list, like number
+  link next-slot, like number
+
+# Check whether `needle` appears in `items`.
+task list-has-number, mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, needle)
+      hold back true
+
+  back false
+
+# Return the allocatable physical register pool for `bank`.
+task reg-pool-for
+  take bank, like reg-class
+  take target, like target-spec
+  like list, like number
+
+  sift bank
+    case fpr
+      back target.allocatable-fprs
+    miss back target.allocatable-gprs
+
+# Return dedicated spill/reload scratch registers for `bank`.
+task scratch-pool-for
+  take bank, like reg-class
+  take target, like target-spec
+  like list, like number
+
+  sift bank
+    case fpr
+      back target.scratch-fprs
+    miss back target.scratch-gprs
+
+# Collect symmetric move-coalescing peer lists from `is-copy`
+# instructions (`mov` and `copy-fixed`).
+task collect-move-hints
+  take func, like lir-function
+  like hash
+    like number
+    like list, like number
+
+  flex peers, make hash
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      fork test
+        and
+          inst.is-copy
+          and(is-equal(inst.defs.length, 1), is-equal(inst.uses.length, 1))
+        hold
+          firm dst-id, inst.defs.get(0).id
+          firm src-id, inst.uses.get(0).id
+
+          fork test, is-unequal(dst-id, src-id)
+            hold
+              firm dst-list, get-or(peers, dst-id, make list)
+              flex next-dst, make list
+              walk dst-list
+                take x
+                next-dst.push(x)
+
+              fork test, not(list-has-number(next-dst, src-id))
+                hold
+                  next-dst.push(src-id)
+
+              peers.set(dst-id, next-dst)
+
+              firm src-list, get-or(peers, src-id, make list)
+              flex next-src, make list
+              walk src-list
+                take x
+                next-src.push(x)
+
+              fork test, not(list-has-number(next-src, dst-id))
+                hold
+                  next-src.push(dst-id)
+
+              peers.set(src-id, next-src)
+
+  back peers
+
+# Extract the assigned physical register id if `vid` currently
+# holds a register (`-1` if unassigned, spilled, or remat).
+task assigned-preg-of
+  take assignments
+    like hash
+      like number
+      like reg-assignment
+  take vid, like number
+  like number
+
+  fork test, not(assignments.has(vid))
+    hold back -1
+
+  firm fallback, make reg-assignment.assigned-slot, bind slot, -1
+  firm entry, get-or(assignments, vid, fallback)
+
+  sift entry
+    case assigned-preg
+      back preg
+    miss back -1
+
+# Release any spill slots whose intervals ended before `point`.
+task expire-spill-slots, mark private
+  take state, like lsra-state
+  take point, like number
+  like void
+
+  flex remaining, make list
+
+  walk state.active-leases
+    take lease
+
+    fork test, is-below(lease.finish, point)
+      hold
+        state.free-slots.push(lease.slot)
+      miss
+        remaining.push(lease)
+
+  save state.active-leases, remaining
+
+# Allocate a reusable spill slot (or rematerialize if cheap) for
+# interval `iv`.
+task spill-or-remat-interval, mark private
+  take state, like lsra-state
+  take iv, like live-interval
+  like void
+
+  sift iv.remat-imm
+    case some
+      state.assignments.set iv.vreg-id
+        make reg-assignment.assigned-remat, bind imm, value
+
+      back
+
+    case none
+      flex slot-id, 0
+
+      fork test, is-above(state.free-slots.length, 0)
+        hold
+          save slot-id, state.free-slots.pop()
+        miss
+          save slot-id, state.next-slot
+          save state.next-slot, add(state.next-slot, 1)
+
+      state.active-leases.push
+        make slot-lease
+          bind finish, iv.finish
+          bind slot, slot-id
+      state.assignments.set iv.vreg-id
+        make reg-assignment.assigned-slot, bind slot, slot-id
+
+# Advance active and inactive sets to `point`: expire finished
+# intervals, move active intervals entering a hole into
+# inactive, and reactivate inactive intervals leaving a hole.
+task advance-active-sets, mark private
+  take state, like lsra-state
+  take point, like number
+  like void
+
+  flex next-active, make list
+  flex next-inactive, make list
+
+  walk state.active
+    take item
+
+    fork test, is-below(item.finish, point)
+      hold turn next
+
+    fork test, interval-covers-point(item, point)
+      hold
+        next-active.push(item)
+      miss
+        next-inactive.push(item)
+
+  walk state.inactive
+    take item
+
+    fork test, is-below(item.finish, point)
+      hold turn next
+
+    fork test, interval-covers-point(item, point)
+      hold
+        next-active.push(item)
+      miss
+        next-inactive.push(item)
+
+  save state.active, next-active
+  save state.inactive, next-inactive
+
+# Compute the set of physical register ids blocked for `cur`
+# (clobbered across calls/insts, held by active same-bank
+# intervals, or held by inactive intervals overlapping `cur`).
+task compute-blocked-pregs, mark private
+  take state, like lsra-state
+  take cur, like live-interval
+  like hash
+    like number
+    like boolean
+
+  flex blocked, make hash
+
+  walk cur.clobbered-pregs
+    take clob
+    blocked.set(clob, true)
+
+  walk state.active
+    take act
+
+    fork test, reg-class-equal(act.reg-class, cur.reg-class)
+      hold
+        firm p, assigned-preg-of(state.assignments, act.vreg-id)
+
+        fork test, is-minimum(p, 0)
+          hold
+            blocked.set(p, true)
+
+  walk state.inactive
+    take inact
+
+    fork test
+      and
+        reg-class-equal(inact.reg-class, cur.reg-class)
+        ranges-overlap(inact.ranges, cur.ranges)
+      hold
+        firm p, assigned-preg-of(state.assignments, inact.vreg-id)
+
+        fork test, is-minimum(p, 0)
+          hold
+            blocked.set(p, true)
+
+  back blocked
+
+# Check whether physical register `preg` conflicts with any
+# overlapping inactive interval or clobber constraint of `cur`.
+task preg-blocked-by-inactive-or-clobber, mark private
+  take state, like lsra-state
+  take cur, like live-interval
+  take preg, like number
+  like boolean
+
+  fork test, list-has-number(cur.clobbered-pregs, preg)
+    hold back true
+
+  walk state.inactive
+    take inact
+
+    fork test
+      and
+        reg-class-equal(inact.reg-class, cur.reg-class)
+        ranges-overlap(inact.ranges, cur.ranges)
+      hold
+        firm p, assigned-preg-of(state.assignments, inact.vreg-id)
+
+        fork test, is-equal(p, preg)
+          hold back true
+
+  back false
+
+# Remove `target-vid` from `state.active` and return whether it
+# was present.
+task remove-from-active, mark private
+  take state, like lsra-state
+  take target-vid, like number
+  like boolean
+
+  flex kept, make list
+  flex removed, false
+
+  walk state.active
+    take item
+
+    fork test, is-equal(item.vreg-id, target-vid)
+      hold
+        save removed, true
+      miss
+        kept.push(item)
+
+  save state.active, kept
+  back removed
+
+# Evict any active or overlapping inactive interval holding
+# `fixed-p` so a fixed-ABI interval can claim `fixed-p` safely.
+task evict-conflicts-for-fixed, mark private
+  take state, like lsra-state
+  take cur, like live-interval
+  take fixed-p, like number
+  like void
+
+  flex next-active, make list
+
+  walk state.active
+    take act
+    firm p, assigned-preg-of(state.assignments, act.vreg-id)
+    fork test
+      and
+        reg-class-equal(act.reg-class, cur.reg-class)
+        is-equal(p, fixed-p)
+      hold
+        spill-or-remat-interval(state, act)
+      miss
+        next-active.push(act)
+
+  save state.active, next-active
+  flex next-inactive, make list
+
+  walk state.inactive
+    take inact
+    firm p, assigned-preg-of(state.assignments, inact.vreg-id)
+    firm collides
+      and
+        reg-class-equal(inact.reg-class, cur.reg-class)
+        is-equal(p, fixed-p)
+        ranges-overlap(inact.ranges, cur.ranges)
+
+    fork test, collides
+      hold
+        spill-or-remat-interval(state, inact)
+      miss
+        next-inactive.push(inact)
+
+  save state.inactive, next-inactive
+
+# Collect deduplicated callee-saved physical registers used by
+# `assignments`.
+task collect-used-callee-saved
+  take assignments
+    like hash
+      like number
+      like reg-assignment
+  take intervals, like list, like live-interval
+  take target, like target-spec
+  like list, like number
+
+  flex seen, make hash
+  flex used, make list
+
+  walk intervals
+    take iv
+    firm p, assigned-preg-of(assignments, iv.vreg-id)
+    fork test, is-minimum(p, 0)
+      hold
+        firm is-callee-gpr, list-has-number(target.callee-saved-gprs, p)
+        firm is-callee-fpr, list-has-number(target.callee-saved-fprs, p)
+
+        fork test
+          and
+            or(is-callee-gpr, is-callee-fpr)
+            not(seen.has(p))
+          hold
+            seen.set(p, true)
+            used.push(p)
+
+  back used
+
+# Extract the assigned spill slot id if `vid` is spilled (`-1`
+# if assigned a physical register or rematerialized).
+task assigned-slot-of, mark private
+  take assignments
+    like hash
+      like number
+      like reg-assignment
+  take vid, like number
+  like number
+
+  fork test, not(assignments.has(vid))
+    hold back -1
+
+  firm fallback, make reg-assignment.assigned-preg, bind preg, -1
+  firm entry, get-or(assignments, vid, fallback)
+
+  sift entry
+    case assigned-slot
+      back slot
+    miss back -1
+
+# Post-allocation fail-closed verifier confirming:
+#
+# - 0 register interference conflicts between any overlapping
+#   non-spilled intervals of the same register class,
+# - 0 spill-slot aliasing conflicts between overlapping spilled
+#   intervals,
+# - 0 fixed-register constraint violations,
+# - 0 call/instruction clobber violations.
+task verify-allocation
+  take intervals, like list, like live-interval
+  take assignments
+    like hash
+      like number
+      like reg-assignment
+  like verify-counts
+
+  flex conflicts, 0
+  flex clobber-violations, 0
+  firm count, intervals.length
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, count)
+    hook hold
+      firm iv-a, intervals.get(i)
+      firm pa, assigned-preg-of(assignments, iv-a.vreg-id)
+      firm sa, assigned-slot-of(assignments, iv-a.vreg-id)
+
+      # Fixed physical register constraint check.
+      sift iv-a.fixed-preg
+        case some
+          fork test, is-unequal(pa, value)
+            hold
+              save conflicts, add(conflicts, 1)
+        case none
+          save conflicts, conflicts
+
+      # Call/instruction clobber check.
+      fork test
+        and
+          is-minimum(pa, 0)
+          list-has-number(iv-a.clobbered-pregs, pa)
+        hold
+          save clobber-violations, add(clobber-violations, 1)
+
+      # Pairwise physical-register and spill-slot interference
+      # check.
+      flex j, add(i, 1)
+
+      walk test
+        hook test, is-below(j, count)
+        hook hold
+          firm iv-b, intervals.get(j)
+          firm pb, assigned-preg-of(assignments, iv-b.vreg-id)
+          firm sb, assigned-slot-of(assignments, iv-b.vreg-id)
+          firm same-preg, and(is-minimum(pa, 0), is-equal(pa, pb))
+          firm same-slot, and(is-minimum(sa, 0), is-equal(sa, sb))
+
+          fork test
+            and
+              or(same-preg, same-slot)
+              intervals-overlap(iv-a, iv-b)
+            hold
+              save conflicts, add(conflicts, 1)
+
+          save j, add(j, 1)
+
+      save i, add(i, 1)
+
+  back
+    make verify-counts
+      bind conflicts, conflicts
+      bind clobber-violations, clobber-violations
+
+# Pick dedicated scratch register `slot-index` (`0` or `1`) for
+# `bank` from `target`, falling back gracefully if fewer than 2.
+task pick-scratch-preg, mark private
+  take bank, like reg-class
+  take slot-index, like number
+  take target, like target-spec
+  like number
+
+  firm pool, scratch-pool-for(bank, target)
+
+  fork test, is-equal(pool.length, 0)
+    hold back 0
+
+  firm wrapped, modulo(slot-index, pool.length)
+  back pool.get(wrapped)
+
+# Rewrite an LIR function using `assignments`:
+#
+# - Maps allocated vregs to their physical register ids.
+# - Drops coalesced same-register moves (`moves-coalesced`).
+# - Inserts `spill-load` / `mov-imm` rematerialization into
+#   dedicated scratch registers before spilled uses.
+# - Inserts `spill-store` from dedicated scratch register after
+#   spilled defs.
+task rewrite-allocated-function
+  take func, like lir-function
+  take assignments
+    like hash
+      like number
+      like reg-assignment
+  take target, like target-spec
+  like rewrite-result
+
+  firm slot-bytes, divide(target.pointer-width, 8)
+
+  flex next-vreg, func.next-vreg-id
+  flex next-inst, func.next-inst-id
+  flex spills-emitted, 0
+  flex reloads-emitted, 0
+  flex remats-emitted, 0
+  flex moves-coalesced, 0
+  flex max-slot, -1
+  flex new-blocks, make list
+
+  walk func.blocks
+    take blk
+    flex new-insts, make list
+
+    walk blk.insts
+      take inst
+
+      # Eliminate trivial coalesced copy (`dst` and `src` share
+      # preg).
+      fork test
+        and
+          inst.is-copy
+          and(is-equal(inst.defs.length, 1), is-equal(inst.uses.length, 1))
+        hold
+          firm dst-p, assigned-preg-of(assignments, inst.defs.get(0).id)
+          firm src-p, assigned-preg-of(assignments, inst.uses.get(0).id)
+
+          fork test
+            and
+              is-minimum(dst-p, 0)
+              is-equal(dst-p, src-p)
+            hold
+              save moves-coalesced, add(moves-coalesced, 1)
+              turn next
+
+      # Skip original `mov-imm` if its single def is
+      # rematerialized directly at each use site.
+      flex skip-remat-def, false
+
+      sift inst.op
+        case mov-imm
+          fork test, is-equal(inst.defs.length, 1)
+            hold
+              firm def-id, inst.defs.get(0).id
+              firm fallback, make reg-assignment.assigned-preg, bind preg, -1
+              firm def-assign, get-or(assignments, def-id, fallback)
+
+              sift def-assign
+                case assigned-remat
+                  save skip-remat-def, true
+                miss save skip-remat-def, false
+
+        miss save skip-remat-def, false
+
+      fork test, skip-remat-def
+        hold turn next
+
+      # Prepare reloads / rematerializations for uses.
+      flex rewritten-uses, make list
+      flex use-scratch-idx, 0
+
+      walk inst.uses
+        take u
+        firm fallback, make reg-assignment.assigned-preg, bind preg, -1
+        firm entry, get-or(assignments, u.id, fallback)
+
+        sift entry
+          case assigned-preg
+            fork test, is-minimum(preg, 0)
+              hold
+                rewritten-uses.push
+                  make-vreg-fixed
+                    bind id, u.id
+                    bind reg-class, u.reg-class
+                    bind width, u.width
+                    bind preg-id, preg
+              miss
+                rewritten-uses.push(u)
+
+          case assigned-remat
+            firm sp, pick-scratch-preg(u.reg-class, use-scratch-idx, target)
+            save use-scratch-idx, add(use-scratch-idx, 1)
+            firm scratch-reg
+              make-vreg-fixed
+                bind id, next-vreg
+                bind reg-class, u.reg-class
+                bind width, u.width
+                bind preg-id, sp
+            save next-vreg, add(next-vreg, 1)
+            flex r-defs, make list
+
+            r-defs.push(scratch-reg)
+
+            flex r-ops, make list
+
+            r-ops.push make operand.reg, bind value, scratch-reg
+            r-ops.push
+              make operand.imm
+                bind value, imm
+                bind width, u.width
+            new-insts.push
+              make-inst
+                bind id, next-inst
+                bind op, make lir-op.mov-imm
+                bind defs, r-defs
+                bind uses, make list
+                bind operands, r-ops
+                bind width, u.width
+
+            save next-inst, add(next-inst, 1)
+            save remats-emitted, add(remats-emitted, 1)
+
+            rewritten-uses.push(scratch-reg)
+
+          case assigned-slot
+            fork test, is-above(slot, max-slot)
+              hold
+                save max-slot, slot
+
+            firm sp, pick-scratch-preg(u.reg-class, use-scratch-idx, target)
+            save use-scratch-idx, add(use-scratch-idx, 1)
+            firm scratch-reg
+              make-vreg-fixed
+                bind id, next-vreg
+                bind reg-class, u.reg-class
+                bind width, u.width
+                bind preg-id, sp
+            save next-vreg, add(next-vreg, 1)
+            flex l-defs, make list
+
+            l-defs.push(scratch-reg)
+
+            flex l-ops, make list
+
+            l-ops.push make operand.reg, bind value, scratch-reg
+            l-ops.push
+              make operand.stack-slot
+                bind index, slot
+                bind offset, multiply(slot, slot-bytes)
+                bind width, u.width
+            new-insts.push
+              make-inst
+                bind id, next-inst
+                bind op, make lir-op.spill-load
+                bind defs, l-defs
+                bind uses, make list
+                bind operands, l-ops
+                bind width, u.width
+
+            save next-inst, add(next-inst, 1)
+            save reloads-emitted, add(reloads-emitted, 1)
+
+            rewritten-uses.push(scratch-reg)
+
+      # Prepare rewritten defs + post-instruction spill stores.
+      flex rewritten-defs, make list
+      flex post-spills, make list
+      flex def-scratch-idx, 0
+
+      walk inst.defs
+        take d
+        firm fallback, make reg-assignment.assigned-preg, bind preg, -1
+        firm entry, get-or(assignments, d.id, fallback)
+
+        sift entry
+          case assigned-preg
+            fork test, is-minimum(preg, 0)
+              hold
+                rewritten-defs.push
+                  make-vreg-fixed
+                    bind id, d.id
+                    bind reg-class, d.reg-class
+                    bind width, d.width
+                    bind preg-id, preg
+              miss
+                rewritten-defs.push(d)
+
+          case assigned-remat
+            firm sp, pick-scratch-preg(d.reg-class, def-scratch-idx, target)
+            save def-scratch-idx, add(def-scratch-idx, 1)
+
+            rewritten-defs.push
+              make-vreg-fixed
+                bind id, d.id
+                bind reg-class, d.reg-class
+                bind width, d.width
+                bind preg-id, sp
+
+          case assigned-slot
+            fork test, is-above(slot, max-slot)
+              hold
+                save max-slot, slot
+
+            firm sp, pick-scratch-preg(d.reg-class, def-scratch-idx, target)
+            save def-scratch-idx, add(def-scratch-idx, 1)
+            firm scratch-reg
+              make-vreg-fixed
+                bind id, next-vreg
+                bind reg-class, d.reg-class
+                bind width, d.width
+                bind preg-id, sp
+            save next-vreg, add(next-vreg, 1)
+
+            rewritten-defs.push(scratch-reg)
+
+            flex s-uses, make list
+            s-uses.push(scratch-reg)
+
+            flex s-ops, make list
+
+            s-ops.push
+              make operand.stack-slot
+                bind index, slot
+                bind offset, multiply(slot, slot-bytes)
+                bind width, d.width
+            s-ops.push make operand.reg, bind value, scratch-reg
+            post-spills.push
+              make-inst
+                bind id, next-inst
+                bind op, make lir-op.spill-store
+                bind defs, make list
+                bind uses, s-uses
+                bind operands, s-ops
+                bind width, d.width
+
+            save next-inst, add(next-inst, 1)
+            save spills-emitted, add(spills-emitted, 1)
+
+      new-insts.push
+        make lir-inst
+          bind id, inst.id
+          bind op, inst.op
+          bind defs, rewritten-defs
+          bind uses, rewritten-uses
+          bind operands, inst.operands
+          bind width, inst.width
+          bind cond, inst.cond
+          bind target-block, inst.target-block
+          bind fallthrough-block, inst.fallthrough-block
+          bind callee, inst.callee
+          bind trap, inst.trap
+          bind clobbers, inst.clobbers
+          bind is-copy, inst.is-copy
+
+      walk post-spills
+        take spill-inst
+        new-insts.push(spill-inst)
+
+    new-blocks.push
+      make lir-block
+        bind id, blk.id
+        bind label, blk.label
+        bind insts, new-insts
+        bind predecessors, blk.predecessors
+        bind successors, blk.successors
+        bind loop-depth, blk.loop-depth
+        bind is-cold, blk.is-cold
+
+  firm total-slots, add(max-slot, 1)
+  firm new-func
+    make lir-function
+      bind name, func.name
+      bind params, func.params
+      bind return-width, func.return-width
+      bind return-is-float, func.return-is-float
+      bind blocks, new-blocks
+      bind next-vreg-id, next-vreg
+      bind next-inst-id, next-inst
+      bind is-leaf, func.is-leaf
+      bind stack-slots, total-slots
+      bind frame-size, func.frame-size
+      bind zero-page-bytes, func.zero-page-bytes
+
+  back
+    make rewrite-result
+      bind function, new-func
+      bind spills-emitted, spills-emitted
+      bind reloads-emitted, reloads-emitted
+      bind remats-emitted, remats-emitted
+      bind moves-coalesced, moves-coalesced
+
+# Run Tier 0 Linear-Scan Register Allocation over `func` for
+# `target`.
+task allocate-linear-scan
+  take func, like lir-function
+  take target, like target-spec
+  like alloc-result
+
+  firm live, compute-liveness(func, target)
+  firm move-peers, collect-move-hints(func)
+  firm state
+    make lsra-state
+      bind active, make list
+      bind inactive, make list
+      bind assignments, make hash
+      bind active-leases, make list
+      bind free-slots, make list
+      bind next-slot, 0
+
+  walk live.intervals
+    take cur
+    advance-active-sets(state, cur.start)
+    expire-spill-slots(state, cur.start)
+
+    # Case 1: fixed physical register constraint (ABI or ISA
+    # pin).
+    flex handled-fixed, false
+
+    sift cur.fixed-preg
+      case some
+        evict-conflicts-for-fixed(state, cur, value)
+        state.assignments.set cur.vreg-id
+          make reg-assignment.assigned-preg, bind preg, value
+        state.active.push(cur)
+
+        save handled-fixed, true
+
+      case none
+        save handled-fixed, false
+
+    fork test, handled-fixed
+      hold turn next
+
+    # Case 2: try move-coalescing hint, then first free legal
+    # reg (including hole-filling into inactive intervals!).
+    firm pool, reg-pool-for(cur.reg-class, target)
+    firm blocked, compute-blocked-pregs(state, cur)
+    flex chosen, -1
+
+    # Check coalescing hint peers first.
+    firm peers, get-or(move-peers, cur.vreg-id, make list)
+
+    walk peers
+      take peer-id
+
+      fork test, is-below(chosen, 0)
+        hold
+          firm hint-p, assigned-preg-of(state.assignments, peer-id)
+
+          fork test
+            and
+              is-minimum(hint-p, 0)
+              and(list-has-number(pool, hint-p), not(blocked.has(hint-p)))
+            hold
+              save chosen, hint-p
+
+    # Otherwise select the first free register in pool order.
+    fork test, is-below(chosen, 0)
+      hold
+        walk pool
+          take cand
+
+          fork test, and(is-below(chosen, 0), not(blocked.has(cand)))
+            hold
+              save chosen, cand
+
+    fork test, is-minimum(chosen, 0)
+      hold
+        state.assignments.set cur.vreg-id
+          make reg-assignment.assigned-preg, bind preg, chosen
+        state.active.push(cur)
+
+        turn next
+
+    # Case 3: all legal registers occupied. If `cur` is a cheap
+    # rematerializable constant, never spill or evict another
+    # live variable!
+    flex rematted-cur, false
+
+    sift cur.remat-imm
+      case some
+        state.assignments.set cur.vreg-id
+          make reg-assignment.assigned-remat, bind imm, value
+
+        save rematted-cur, true
+      case none
+        save rematted-cur, false
+
+    fork test, rematted-cur
+      hold turn next
+
+    # Pick lowest spill-weight evictable active interval whose
+    # register is legal for `cur` (not clobbered across calls
+    # and not overlapping an inactive interval).
+    flex has-victim, false
+    flex victim-iv, cur
+    flex victim-preg, -1
+
+    walk state.active
+      take act
+
+      fork test, not(reg-class-equal(act.reg-class, cur.reg-class))
+        hold turn next
+
+      flex is-pinned, false
+
+      sift act.fixed-preg
+        case some
+          save is-pinned, true
+        case none
+          save is-pinned, false
+
+      fork test, is-pinned
+        hold turn next
+
+      firm act-p, assigned-preg-of(state.assignments, act.vreg-id)
+
+      fork test
+        or
+          is-below(act-p, 0)
+          preg-blocked-by-inactive-or-clobber(state, cur, act-p)
+        hold turn next
+
+      fork test, not(has-victim)
+        hold
+          save has-victim, true
+          save victim-iv, act
+          save victim-preg, act-p
+        miss
+          firm lower-weight, is-below(act.spill-weight, victim-iv.spill-weight)
+          firm tie-farther
+            and
+              is-equal(act.spill-weight, victim-iv.spill-weight)
+              is-above(act.finish, victim-iv.finish)
+
+          fork test, or(lower-weight, tie-farther)
+            hold
+              save victim-iv, act
+              save victim-preg, act-p
+
+    # Evict victim if strictly lower spill weight (or equal
+    # weight with farther end point); otherwise spill `cur`.
+    firm victim-lighter, is-below(victim-iv.spill-weight, cur.spill-weight)
+    firm victim-same-w, is-equal(victim-iv.spill-weight, cur.spill-weight)
+    firm victim-farther, is-above(victim-iv.finish, cur.finish)
+    firm should-evict
+      and
+        has-victim
+        or(victim-lighter, and(victim-same-w, victim-farther))
+
+    fork test, should-evict
+      hold
+        remove-from-active(state, victim-iv.vreg-id)
+        spill-or-remat-interval(state, victim-iv)
+        state.assignments.set cur.vreg-id
+          make reg-assignment.assigned-preg, bind preg, victim-preg
+        state.active.push(cur)
+      miss
+        spill-or-remat-interval(state, cur)
+
+  firm verified, verify-allocation(live.intervals, state.assignments)
+  firm callee-used, collect-used-callee-saved(state.assignments, live.intervals, target)
+  firm rewritten, rewrite-allocated-function(func, state.assignments, target)
+
+  back
+    make alloc-result
+      bind function, rewritten.function
+      bind assignments, state.assignments
+      bind used-callee-saved, callee-used
+      bind spill-slot-count, state.next-slot
+      bind spills-emitted, rewritten.spills-emitted
+      bind reloads-emitted, rewritten.reloads-emitted
+      bind remats-emitted, rewritten.remats-emitted
+      bind moves-coalesced, rewritten.moves-coalesced
+      bind conflicts, verified.conflicts
+      bind clobber-violations, verified.clobber-violations

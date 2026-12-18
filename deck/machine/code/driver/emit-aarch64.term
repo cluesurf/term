@@ -1,0 +1,2017 @@
+# Stage 5 AArch64 Machine Code & Assembly Emitter for
+# `@term/machine` (Apple Silicon Darwin & Linux AAPCS64).
+#
+# Lowers register-allocated `lir-function` and `lir-module`
+# representations into typed `list<a64-inst>` via
+# `isa/aarch64/form`, optimizes with `optimize-a64-peephole`,
+# prints GAS/Clang-compatible `.s` assembly via
+# `print-a64-function`, and encodes bit-exact 32-bit machine
+# words plus relocations via `encode-a64-function`.
+#
+# Emits standalone Darwin `_main` (`SYS_exit` via `x16 = 1`,
+# `svc #0x80`) and Linux `_start` (`SYS_exit_group` via
+# `x8 = 94`, `svc #0`) wrappers so emitted Mach-O and ELF64
+# binaries execute natively with zero external toolchain.
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find shift-right
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find bytes
+  find byte-at-or
+  find length, name bytes-length
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u32-le
+  find write-u8
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../lir/form
+  find abi-kind
+  find cond-code
+  find lir-block
+  find lir-function
+  find lir-inst
+  find lir-op
+  find operand
+  find reg-class
+  find target-spec
+  find vreg
+
+load ../isa/aarch64/form
+  find a64-cond
+  find a64-encoded-function
+  find a64-index-mode
+  find a64-inst
+  find a64-mem-width
+  find a64-reg
+  find a64-reloc
+  find a64-reloc-kind
+  find a64-shift
+  find reg-d
+  find reg-fp
+  find reg-lr
+  find reg-s
+  find reg-sp
+  find reg-w
+  find reg-x
+  find reg-xzr
+
+load ../isa/aarch64/encode
+  find encode-a64-function
+
+load ../isa/aarch64/peephole
+  find materialize-imm-number
+  find optimize-a64-peephole
+
+load ../isa/aarch64/print
+  find print-a64-function
+
+load ../isa/aarch64/select
+  find align-stack-16
+  find select-add-imm
+  find select-sub-imm
+
+load ../emit/slots
+  find build-slot-section
+  find slot-architecture
+  find slot-function-input
+
+# ---- public input & output forms ----
+
+# Register-allocated LIR function ready for ISA emission.
+form allocated-lir-function
+  link function, like lir-function
+  link used-callee-saved, like list, like number
+  link spill-slot-count, like number
+
+# Emitted AArch64 function code, relocations, and `.s` text.
+form emitted-a64-function
+  link name, like text
+  link symbol-name, like text
+  link instructions, like list, like a64-inst
+  link code, like bytes
+  link relocations, like list, like a64-reloc
+  link assembly, like text
+
+# Symbol table entry inside an emitted AArch64 `.text` image.
+form emitted-a64-symbol
+  link name, like text
+  link offset, like number
+  link size, like number
+  link is-external, like boolean
+
+# Relocation entry positioned relative to the module `.text` base.
+form emitted-a64-relocation
+  link offset, like number
+  link kind, like a64-reloc-kind
+  link symbol, like text
+  link addend, like number
+
+# Complete linked AArch64 `.text` image ready for Mach-O or ELF64
+# container wrapping.
+form emitted-a64-module
+  link text-bytes, like bytes
+  link entry-symbol, like text
+  link entry-offset, like number
+  link symbols, like list, like emitted-a64-symbol
+  link relocations, like list, like emitted-a64-relocation
+  link assembly, like text
+
+# Per-function physical stack layout for AArch64 frame setup and
+# teardown.
+form a64-frame-layout, mark hide
+  link needs-frame, like boolean
+  link spill-bytes, like number
+  link alloca-bytes, like number
+  link callee-gprs, like list, like number
+  link callee-fprs, like list, like number
+  link body-bytes, like number
+
+# ---- canonical symbol & label naming ----
+
+# Return the internal linker symbol name for a compiled Term
+# function.
+task a64-function-symbol
+  take function-name, like text
+  like text
+
+  back '__term_fn_{function-name}'
+
+task block-label-name, mark private
+  take function-name, like text
+  take block-id, like number
+  like text
+
+  back '.L_{function-name}_b{block-id}'
+
+# ---- register, condition, & operand helpers ----
+
+task vreg-preg-id, mark private
+  take reg, like vreg
+  like number
+
+  sift reg.fixed-preg
+    case some
+      link value
+      back value
+    case none
+      back 0
+
+task vreg-is-fpr, mark private
+  take reg, like vreg
+  like boolean
+
+  sift reg.reg-class
+    case fpr
+      back true
+    miss back false
+
+task a64-reg-for-vreg, mark private
+  take reg, like vreg
+  take force-64, like boolean
+  like a64-reg
+
+  firm preg, vreg-preg-id(reg)
+
+  fork test, vreg-is-fpr(reg)
+    hold
+      firm fp-index
+        fork test, is-minimum(preg, 32)
+          hold subtract(preg, 32)
+          miss preg
+      fork test, is-equal(reg.width, 32)
+        hold back reg-s(fp-index)
+        miss back reg-d(fp-index)
+
+  fork test, and(not(force-64), is-equal(reg.width, 32))
+    hold back reg-w(preg)
+
+  back reg-x(preg)
+
+task a64-gpr-at-width, mark private
+  take preg-id, like number
+  take width, like number
+  like a64-reg
+
+  fork test, is-equal(width, 32)
+    hold back reg-w(preg-id)
+
+  back reg-x(preg-id)
+
+task a64-mem-width-from-bits, mark private
+  take bits, like number
+  like a64-mem-width
+
+  fork test, is-maximum(bits, 8)
+    hold back make a64-mem-width.width-8
+  fork test, is-maximum(bits, 16)
+    hold back make a64-mem-width.width-16
+  fork test, is-maximum(bits, 32)
+    hold back make a64-mem-width.width-32
+
+  back make a64-mem-width.width-64
+
+task a64-mem-step-from-bits, mark private
+  take bits, like number
+  like number
+
+  fork test, is-maximum(bits, 8)
+    hold back 1
+  fork test, is-maximum(bits, 16)
+    hold back 2
+  fork test, is-maximum(bits, 32)
+    hold back 4
+
+  back 8
+
+task a64-cond-from-lir, mark private
+  take condition, like cond-code
+  like a64-cond
+
+  sift condition
+    case eq
+      back make a64-cond.eq
+    case ne
+      back make a64-cond.ne
+    case lt
+      back make a64-cond.lt
+    case le
+      back make a64-cond.le
+    case gt
+      back make a64-cond.gt
+    case ge
+      back make a64-cond.ge
+    case ult
+      back make a64-cond.cc
+    case ule
+      back make a64-cond.ls
+    case ugt
+      back make a64-cond.hi
+    case uge
+      back make a64-cond.cs
+    case overflow
+      back make a64-cond.vs
+    case carry
+      back make a64-cond.cs
+
+task first-imm-value, mark private
+  take operands, like list, like operand
+  like number
+
+  walk operands
+    take item
+
+    sift item
+      case imm
+        link value
+        back value
+      miss turn next
+
+  back 0
+
+task first-stack-slot-offset, mark private
+  take operands, like list, like operand
+  like number
+
+  walk operands
+    take item
+
+    sift item
+      case stack-slot
+        link offset
+        back offset
+      miss turn next
+
+  back 0
+
+task first-stack-slot-index, mark private
+  take operands, like list, like operand
+  like number
+
+  walk operands
+    take item
+
+    sift item
+      case stack-slot
+        link index
+        back index
+      miss turn next
+
+  back 0
+
+task first-mem-offset, mark private
+  take operands, like list, like operand
+  like number
+
+  walk operands
+    take item
+
+    sift item
+      case mem
+        link offset
+        back offset
+      miss turn next
+
+  back 0
+
+task first-sym-name, mark private
+  take operands, like list, like operand
+  like text
+
+  walk operands
+    take item
+
+    sift item
+      case sym
+        link name
+        back name
+      miss turn next
+
+  back ''
+
+task append-a64-insts, mark private
+  take destination, like list, like a64-inst
+  take extra, like list, like a64-inst
+  like list, like a64-inst
+
+  walk extra
+    take inst
+    destination.push(inst)
+
+  back destination
+
+# ---- memory access & frame layout helpers ----
+
+# Emit a load from `[base + offset]` at `bits` width into `target`,
+# legalizing arbitrary offsets via `x16`/`x17` when needed.
+task emit-a64-load-offset, mark private
+  take out, like list, like a64-inst
+  take target-reg, like a64-reg
+  take target-is-fp, like boolean
+  take base-reg, like a64-reg
+  take base-preg, like number
+  take offset, like number
+  take bits, like number
+  like list, like a64-inst
+
+  fork test, target-is-fp
+    hold
+      firm step, a64-mem-step-from-bits(bits)
+      firm aligned, is-equal(modulo(offset, step), 0)
+      firm max-uimm, multiply(4095, step)
+
+      fork test, and(is-minimum(offset, 0), aligned, is-maximum(offset, max-uimm))
+        hold
+          out.push
+            make a64-inst.ldr-fp
+              bind target, target-reg
+              bind base, base-reg
+              bind offset, offset
+          back out
+
+      firm scratch-id
+        fork test, is-equal(base-preg, 16)
+          hold 17
+          miss 16
+      firm scratch-reg, reg-x(scratch-id)
+      firm addr-insts, select-add-imm(scratch-reg, base-reg, offset)
+      save out, append-a64-insts(out, addr-insts)
+      out.push
+        make a64-inst.ldr-fp
+          bind target, target-reg
+          bind base, scratch-reg
+          bind offset, 0
+      back out
+
+  firm mem-w, a64-mem-width-from-bits(bits)
+  firm step, a64-mem-step-from-bits(bits)
+  firm max-uimm, multiply(4095, step)
+
+  fork test
+    and
+      is-minimum(offset, 0)
+      is-equal(modulo(offset, step), 0)
+      is-maximum(offset, max-uimm)
+    hold
+      out.push
+        make a64-inst.ldr-imm
+          bind target, target-reg
+          bind base, base-reg
+          bind offset, offset
+          bind width, mem-w
+      back out
+
+  fork test, and(is-minimum(offset, -256), is-maximum(offset, 255))
+    hold
+      out.push
+        make a64-inst.ldur
+          bind target, target-reg
+          bind base, base-reg
+          bind offset, offset
+          bind width, mem-w
+      back out
+
+  firm scratch-id
+    fork test, is-equal(base-preg, 16)
+      hold 17
+      miss 16
+  firm scratch-reg, reg-x(scratch-id)
+  firm addr-insts, select-add-imm(scratch-reg, base-reg, offset)
+  save out, append-a64-insts(out, addr-insts)
+  out.push
+    make a64-inst.ldr-imm
+      bind target, target-reg
+      bind base, scratch-reg
+      bind offset, 0
+      bind width, mem-w
+
+  back out
+
+# Emit a store of `source-reg` into `[base + offset]` at `bits`
+# width, legalizing arbitrary offsets via a free IP scratch reg.
+task emit-a64-store-offset, mark private
+  take out, like list, like a64-inst
+  take source-reg, like a64-reg
+  take source-preg, like number
+  take source-is-fp, like boolean
+  take base-reg, like a64-reg
+  take base-preg, like number
+  take offset, like number
+  take bits, like number
+  like list, like a64-inst
+
+  fork test, source-is-fp
+    hold
+      firm step, a64-mem-step-from-bits(bits)
+      firm aligned, is-equal(modulo(offset, step), 0)
+      firm max-uimm, multiply(4095, step)
+
+      fork test, and(is-minimum(offset, 0), aligned, is-maximum(offset, max-uimm))
+        hold
+          out.push
+            make a64-inst.str-fp
+              bind source, source-reg
+              bind base, base-reg
+              bind offset, offset
+          back out
+
+      firm scratch-id
+        fork test, is-equal(base-preg, 16)
+          hold 17
+          miss 16
+      firm scratch-reg, reg-x(scratch-id)
+      firm addr-insts, select-add-imm(scratch-reg, base-reg, offset)
+      save out, append-a64-insts(out, addr-insts)
+      out.push
+        make a64-inst.str-fp
+          bind source, source-reg
+          bind base, scratch-reg
+          bind offset, 0
+      back out
+
+  firm mem-w, a64-mem-width-from-bits(bits)
+  firm step, a64-mem-step-from-bits(bits)
+  firm max-uimm, multiply(4095, step)
+
+  fork test
+    and
+      is-minimum(offset, 0)
+      is-equal(modulo(offset, step), 0)
+      is-maximum(offset, max-uimm)
+    hold
+      out.push
+        make a64-inst.str-imm
+          bind source, source-reg
+          bind base, base-reg
+          bind offset, offset
+          bind width, mem-w
+      back out
+
+  fork test, and(is-minimum(offset, -256), is-maximum(offset, 255))
+    hold
+      out.push
+        make a64-inst.stur
+          bind source, source-reg
+          bind base, base-reg
+          bind offset, offset
+          bind width, mem-w
+      back out
+
+  flex scratch-id, 16
+
+  fork test, or(is-equal(base-preg, 16), is-equal(source-preg, 16))
+    hold
+      save scratch-id, 17
+
+  firm scratch-reg, reg-x(scratch-id)
+  firm addr-insts, select-add-imm(scratch-reg, base-reg, offset)
+  save out, append-a64-insts(out, addr-insts)
+  out.push
+    make a64-inst.str-imm
+      bind source, source-reg
+      bind base, scratch-reg
+      bind offset, 0
+      bind width, mem-w
+
+  back out
+
+# Scan a function's `lea` stack-slot operands to recover the exact
+# total local `alloca` byte size independent of ABI frame rewrites.
+task scan-alloca-bytes, mark private
+  take func, like lir-function
+  like number
+
+  flex max-end, 0
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      sift inst.op
+        case lea
+          walk inst.operands
+            take op
+
+            sift op
+              case stack-slot
+                link index
+                link offset
+                link width
+                fork test, is-below(index, 0)
+                  hold
+                    firm end-off, add(offset, width)
+                    fork test, is-above(end-off, max-end)
+                      hold
+                        save max-end, end-off
+              miss turn next
+        miss turn next
+
+  back align-stack-16(max-end)
+
+# Compute the exact disjoint AArch64 frame layout for `alloc-fn`.
+# Layout from `sp` upward (all offsets >= 0, `body-bytes` 16-byte
+# aligned):
+# - `[sp + 0 .. spill-bytes)`: regalloc spill slots (8 bytes each)
+# - `[sp + spill-bytes .. spill-bytes + alloca-bytes)`: local allocas
+# - `[sp + spill-bytes + alloca-bytes .. body-bytes)`: callee-saved regs
+# - `[sp + body-bytes .. body-bytes + 16)`: saved `(x29, x30)` pair
+task compute-a64-frame-layout, mark private
+  take alloc-fn, like allocated-lir-function
+  like a64-frame-layout
+
+  firm func, alloc-fn.function
+  firm spill-bytes, multiply(alloc-fn.spill-slot-count, 8)
+  firm alloca-bytes, scan-alloca-bytes(func)
+
+  flex callee-gprs, make list
+  flex callee-fprs, make list
+
+  walk alloc-fn.used-callee-saved
+    take preg-id
+
+    fork test, is-below(preg-id, 32)
+      hold
+        callee-gprs.push(preg-id)
+      miss
+        callee-fprs.push(subtract(preg-id, 32))
+
+  firm callee-count, add(callee-gprs.length, callee-fprs.length)
+  firm callee-bytes, multiply(callee-count, 8)
+  firm raw-body, add(add(spill-bytes, alloca-bytes), callee-bytes)
+  firm body-bytes, align-stack-16(raw-body)
+  firm needs-frame, or(not(func.is-leaf), is-above(body-bytes, 0))
+
+  back
+    make a64-frame-layout
+      bind needs-frame, needs-frame
+      bind spill-bytes, spill-bytes
+      bind alloca-bytes, alloca-bytes
+      bind callee-gprs, callee-gprs
+      bind callee-fprs, callee-fprs
+      bind body-bytes, body-bytes
+
+task emit-a64-prologue, mark private
+  take out, like list, like a64-inst
+  take layout, like a64-frame-layout
+  like list, like a64-inst
+
+  fork test, not(layout.needs-frame)
+    hold back out
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, -16
+      bind mode, make a64-index-mode.index-pre
+  out.push
+    make a64-inst.mov
+      bind destination, reg-fp()
+      bind source, reg-sp()
+
+  fork test, is-above(layout.body-bytes, 0)
+    hold
+      firm sub-insts, select-sub-imm(reg-sp(), reg-sp(), layout.body-bytes)
+      save out, append-a64-insts(out, sub-insts)
+
+  flex save-offset, add(layout.spill-bytes, layout.alloca-bytes)
+
+  walk layout.callee-gprs
+    take preg-id
+    save out
+      emit-a64-store-offset
+        bind out, out
+        bind source-reg, reg-x(preg-id)
+        bind source-preg, preg-id
+        bind source-is-fp, false
+        bind base-reg, reg-sp()
+        bind base-preg, 31
+        bind offset, save-offset
+        bind bits, 64
+    save save-offset, add(save-offset, 8)
+
+  walk layout.callee-fprs
+    take fp-idx
+    save out
+      emit-a64-store-offset
+        bind out, out
+        bind source-reg, reg-d(fp-idx)
+        bind source-preg, add(fp-idx, 32)
+        bind source-is-fp, true
+        bind base-reg, reg-sp()
+        bind base-preg, 31
+        bind offset, save-offset
+        bind bits, 64
+    save save-offset, add(save-offset, 8)
+
+  back out
+
+task emit-a64-epilogue, mark private
+  take out, like list, like a64-inst
+  take layout, like a64-frame-layout
+  like list, like a64-inst
+
+  fork test, not(layout.needs-frame)
+    hold back out
+
+  flex load-offset, add(layout.spill-bytes, layout.alloca-bytes)
+
+  walk layout.callee-gprs
+    take preg-id
+    save out
+      emit-a64-load-offset
+        bind out, out
+        bind target-reg, reg-x(preg-id)
+        bind target-is-fp, false
+        bind base-reg, reg-sp()
+        bind base-preg, 31
+        bind offset, load-offset
+        bind bits, 64
+    save load-offset, add(load-offset, 8)
+
+  walk layout.callee-fprs
+    take fp-idx
+    save out
+      emit-a64-load-offset
+        bind out, out
+        bind target-reg, reg-d(fp-idx)
+        bind target-is-fp, true
+        bind base-reg, reg-sp()
+        bind base-preg, 31
+        bind offset, load-offset
+        bind bits, 64
+    save load-offset, add(load-offset, 8)
+
+  fork test, is-above(layout.body-bytes, 0)
+    hold
+      firm add-insts, select-add-imm(reg-sp(), reg-sp(), layout.body-bytes)
+      save out, append-a64-insts(out, add-insts)
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-post
+
+  back out
+
+# ---- overflow lookahead & safe scratch selection ----
+
+# Check whether a flag-based `br-cond(overflow)` follows `index`
+# (allowing intervening `spill-store` instructions which preserve
+# NZCV flags). Returns the target block id or `-1` if none.
+task lookahead-overflow-trap-block, mark private
+  take insts, like list, like lir-inst
+  take start-index, like number
+  like number
+
+  flex scan, add(start-index, 1)
+  firm total, insts.length
+
+  flex keep-scanning, true
+
+  walk test
+    hook test, is-below(scan, total)
+    hook step
+      fork test, keep-scanning
+        hold
+          firm item, insts.get(scan)
+          sift item.op
+            case spill-store
+              save keep-scanning, true
+            case br-cond
+              sift item.cond
+                case some
+                  link value, name cond-val
+                  sift cond-val
+                    case overflow
+                      sift item.target-block
+                        case some
+                          link value, name target-id
+                          back target-id
+                        case none
+                          back -1
+                    miss back -1
+                case none
+                  back -1
+            miss back -1
+      save scan, add(scan, 1)
+
+  back -1
+
+# Choose a safe scratch GPR id distinct from `first`, `second`, and
+# `third`, returning `-1` if both `x16` and `x17` are occupied.
+task pick-free-ip-scratch, mark private
+  take first, like number
+  take second, like number
+  take third, like number
+  like number
+
+  fork test
+    and
+      is-unequal(first, 16)
+      is-unequal(second, 16)
+      is-unequal(third, 16)
+    hold back 16
+
+  fork test
+    and
+      is-unequal(first, 17)
+      is-unequal(second, 17)
+      is-unequal(third, 17)
+    hold back 17
+
+  back -1
+
+# ---- per-function LIR to AArch64 lowering ----
+
+# Lower one register-allocated `lir-function` into optimized
+# AArch64 instructions, machine code bytes, relocations, and `.s`.
+task emit-a64-function
+  take alloc-fn, like allocated-lir-function
+  take is-macos, like boolean
+  like emitted-a64-function
+
+  firm func, alloc-fn.function
+  firm layout, compute-a64-frame-layout(alloc-fn)
+  firm fn-symbol, a64-function-symbol(func.name)
+  firm block-count, func.blocks.length
+
+  flex out, like list, like a64-inst
+    make list
+  flex block-index, 0
+  flex check-label-counter, 0
+
+  walk test
+    hook test, is-below(block-index, block-count)
+    hook step
+      firm blk, func.blocks.get(block-index)
+      firm next-block-id
+        fork test, is-below(add(block-index, 1), block-count)
+          hold func.blocks.get(add(block-index, 1)).id
+          miss -1
+
+      out.push
+        make a64-inst.label
+          bind name, block-label-name(func.name, blk.id)
+
+      firm inst-count, blk.insts.length
+      flex inst-index, 0
+      flex mul-overflow-handled, false
+
+      walk test
+        hook test, is-below(inst-index, inst-count)
+        hook step
+          firm inst, blk.insts.get(inst-index)
+
+          sift inst.op
+            case frame-setup
+              save out, emit-a64-prologue(out, layout)
+
+            case frame-teardown
+              save out, emit-a64-epilogue(out, layout)
+
+            case nop
+              save mul-overflow-handled, mul-overflow-handled
+
+            case mov
+              fork test, and(is-above(inst.defs.length, 0), is-above(inst.uses.length, 0))
+                hold
+                  firm dst-v, inst.defs.get(0)
+                  firm src-v, inst.uses.get(0)
+                  firm dst-p, vreg-preg-id(dst-v)
+                  firm src-p, vreg-preg-id(src-v)
+                  fork test, is-unequal(dst-p, src-p)
+                    hold
+                      fork test, vreg-is-fpr(dst-v)
+                        hold
+                          out.push
+                            make a64-inst.fmov-reg
+                              bind destination, a64-reg-for-vreg(dst-v, true)
+                              bind source, a64-reg-for-vreg(src-v, true)
+                        miss
+                          out.push
+                            make a64-inst.mov
+                              bind destination, reg-x(dst-p)
+                              bind source, reg-x(src-p)
+
+            case copy-fixed
+              fork test, and(is-above(inst.defs.length, 0), is-above(inst.uses.length, 0))
+                hold
+                  firm dst-v, inst.defs.get(0)
+                  firm src-v, inst.uses.get(0)
+                  firm dst-p, vreg-preg-id(dst-v)
+                  firm src-p, vreg-preg-id(src-v)
+                  fork test, is-unequal(dst-p, src-p)
+                    hold
+                      fork test, vreg-is-fpr(dst-v)
+                        hold
+                          out.push
+                            make a64-inst.fmov-reg
+                              bind destination, a64-reg-for-vreg(dst-v, true)
+                              bind source, a64-reg-for-vreg(src-v, true)
+                        miss
+                          out.push
+                            make a64-inst.mov
+                              bind destination, reg-x(dst-p)
+                              bind source, reg-x(src-p)
+
+            case mov-imm
+              fork test, is-above(inst.defs.length, 0)
+                hold
+                  firm dst-v, inst.defs.get(0)
+                  firm dst-p, vreg-preg-id(dst-v)
+                  firm imm-val, first-imm-value(inst.operands)
+                  firm load-seq, materialize-imm-number(reg-x(dst-p), imm-val)
+                  save out, append-a64-insts(out, load-seq)
+
+            case spill-load
+              fork test, is-above(inst.defs.length, 0)
+                hold
+                  firm dst-v, inst.defs.get(0)
+                  firm dst-p, vreg-preg-id(dst-v)
+                  firm slot-idx, first-stack-slot-index(inst.operands)
+                  firm slot-off
+                    fork test, is-minimum(slot-idx, 0)
+                      hold multiply(slot-idx, 8)
+                      miss first-stack-slot-offset(inst.operands)
+                  save out
+                    emit-a64-load-offset
+                      bind out, out
+                      bind target-reg, a64-reg-for-vreg(dst-v, true)
+                      bind target-is-fp, vreg-is-fpr(dst-v)
+                      bind base-reg, reg-sp()
+                      bind base-preg, 31
+                      bind offset, slot-off
+                      bind bits, 64
+
+            case spill-store
+              fork test, is-above(inst.uses.length, 0)
+                hold
+                  firm src-v, inst.uses.get(0)
+                  firm src-p, vreg-preg-id(src-v)
+                  firm slot-idx, first-stack-slot-index(inst.operands)
+                  firm slot-off
+                    fork test, is-minimum(slot-idx, 0)
+                      hold multiply(slot-idx, 8)
+                      miss first-stack-slot-offset(inst.operands)
+                  save out
+                    emit-a64-store-offset
+                      bind out, out
+                      bind source-reg, a64-reg-for-vreg(src-v, true)
+                      bind source-preg, src-p
+                      bind source-is-fp, vreg-is-fpr(src-v)
+                      bind base-reg, reg-sp()
+                      bind base-preg, 31
+                      bind offset, slot-off
+                      bind bits, 64
+
+            case lea
+              fork test, is-above(inst.defs.length, 0)
+                hold
+                  firm dst-v, inst.defs.get(0)
+                  firm dst-reg, reg-x(vreg-preg-id(dst-v))
+                  firm sym-name, first-sym-name(inst.operands)
+                  fork test, is-unequal(sym-name, '')
+                    hold
+                      out.push
+                        make a64-inst.adrp
+                          bind destination, dst-reg
+                          bind symbol, sym-name
+                      out.push
+                        make a64-inst.add-imm-symbol
+                          bind destination, dst-reg
+                          bind source, dst-reg
+                          bind symbol, sym-name
+                    miss
+                      firm local-off, first-stack-slot-offset(inst.operands)
+                      firm sp-off, add(layout.spill-bytes, local-off)
+                      firm addr-seq, select-add-imm(dst-reg, reg-sp(), sp-off)
+                      save out, append-a64-insts(out, addr-seq)
+
+            case mem-load
+              fork test, and(is-above(inst.defs.length, 0), is-above(inst.uses.length, 0))
+                hold
+                  firm dst-v, inst.defs.get(0)
+                  firm base-v, inst.uses.get(0)
+                  firm base-p, vreg-preg-id(base-v)
+                  firm mem-off, first-mem-offset(inst.operands)
+                  firm mem-bits
+                    fork test, is-above(inst.width, 0)
+                      hold inst.width
+                      miss 64
+                  flex target-reg, reg-x(vreg-preg-id(dst-v))
+
+                  fork test, vreg-is-fpr(dst-v)
+                    hold
+                      save target-reg, a64-reg-for-vreg(dst-v, true)
+                    miss
+                      fork test, is-maximum(mem-bits, 32)
+                        hold
+                          save target-reg, reg-w(vreg-preg-id(dst-v))
+
+                  save out
+                    emit-a64-load-offset
+                      bind out, out
+                      bind target-reg, target-reg
+                      bind target-is-fp, vreg-is-fpr(dst-v)
+                      bind base-reg, reg-x(base-p)
+                      bind base-preg, base-p
+                      bind offset, mem-off
+                      bind bits, mem-bits
+
+            case mem-store
+              fork test, is-minimum(inst.uses.length, 2)
+                hold
+                  firm base-v, inst.uses.get(0)
+                  firm val-v, inst.uses.get(1)
+                  firm base-p, vreg-preg-id(base-v)
+                  firm val-p, vreg-preg-id(val-v)
+                  firm mem-off, first-mem-offset(inst.operands)
+                  firm mem-bits
+                    fork test, is-above(inst.width, 0)
+                      hold inst.width
+                      miss 64
+                  flex source-reg, reg-x(val-p)
+
+                  fork test, vreg-is-fpr(val-v)
+                    hold
+                      save source-reg, a64-reg-for-vreg(val-v, true)
+                    miss
+                      fork test, is-maximum(mem-bits, 32)
+                        hold
+                          save source-reg, reg-w(val-p)
+                  save out
+                    emit-a64-store-offset
+                      bind out, out
+                      bind source-reg, source-reg
+                      bind source-preg, val-p
+                      bind source-is-fp, vreg-is-fpr(val-v)
+                      bind base-reg, reg-x(base-p)
+                      bind base-preg, base-p
+                      bind offset, mem-off
+                      bind bits, mem-bits
+
+            case add
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              firm trap-target, lookahead-overflow-trap-block(blk.insts, inst-index)
+              fork test, is-minimum(trap-target, 0)
+                hold
+                  out.push
+                    make a64-inst.adds-reg
+                      bind destination, a64-gpr-at-width(dst-p, w)
+                      bind left, a64-gpr-at-width(left-p, w)
+                      bind right, a64-gpr-at-width(right-p, w)
+                      bind shift-kind, make a64-shift.shift-lsl
+                      bind shift-amount, 0
+                miss
+                  out.push
+                    make a64-inst.add-reg
+                      bind destination, a64-gpr-at-width(dst-p, w)
+                      bind left, a64-gpr-at-width(left-p, w)
+                      bind right, a64-gpr-at-width(right-p, w)
+                      bind shift-kind, make a64-shift.shift-lsl
+                      bind shift-amount, 0
+
+            case sub
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              firm trap-target, lookahead-overflow-trap-block(blk.insts, inst-index)
+              fork test, is-minimum(trap-target, 0)
+                hold
+                  out.push
+                    make a64-inst.subs-reg
+                      bind destination, a64-gpr-at-width(dst-p, w)
+                      bind left, a64-gpr-at-width(left-p, w)
+                      bind right, a64-gpr-at-width(right-p, w)
+                      bind shift-kind, make a64-shift.shift-lsl
+                      bind shift-amount, 0
+                miss
+                  out.push
+                    make a64-inst.sub-reg
+                      bind destination, a64-gpr-at-width(dst-p, w)
+                      bind left, a64-gpr-at-width(left-p, w)
+                      bind right, a64-gpr-at-width(right-p, w)
+                      bind shift-kind, make a64-shift.shift-lsl
+                      bind shift-amount, 0
+
+            case mul
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              firm dst-r, a64-gpr-at-width(dst-p, w)
+              firm left-r, a64-gpr-at-width(left-p, w)
+              firm right-r, a64-gpr-at-width(right-p, w)
+              firm trap-target, lookahead-overflow-trap-block(blk.insts, inst-index)
+
+              fork test, is-minimum(trap-target, 0)
+                hold
+                  # Preserve operands that alias `dst` so post-mul
+                  # `sdiv(dst, right) == left` checks signed overflow.
+                  flex saved-left-p, left-p
+                  flex saved-right-p, right-p
+                  flex pushed-x9, false
+                  flex used-scratch, -1
+
+                  fork test, or(is-equal(dst-p, left-p), is-equal(dst-p, right-p))
+                    hold
+                      firm free-s, pick-free-ip-scratch(dst-p, left-p, right-p)
+                      fork test, is-minimum(free-s, 0)
+                        hold
+                          save used-scratch, free-s
+                        miss
+                          save pushed-x9, true
+                          save used-scratch, 9
+                          out.push
+                            make a64-inst.str-pre
+                              bind source, reg-x(9)
+                              bind base, reg-sp()
+                              bind offset, -16
+                              bind width, make a64-mem-width.width-64
+
+                      fork test, is-equal(dst-p, left-p)
+                        hold
+                          out.push
+                            make a64-inst.mov
+                              bind destination, reg-x(used-scratch)
+                              bind source, reg-x(left-p)
+                          save saved-left-p, used-scratch
+                          fork test, is-equal(dst-p, right-p)
+                            hold
+                              save saved-right-p, used-scratch
+                        miss
+                          out.push
+                            make a64-inst.mov
+                              bind destination, reg-x(used-scratch)
+                              bind source, reg-x(right-p)
+                          save saved-right-p, used-scratch
+
+                  out.push
+                    make a64-inst.mul
+                      bind destination, dst-r
+                      bind left, left-r
+                      bind right, right-r
+
+                  flex check-p, pick-free-ip-scratch(dst-p, saved-left-p, saved-right-p)
+                  flex pushed-x10, false
+
+                  fork test, is-below(check-p, 0)
+                    hold
+                      save pushed-x10, true
+                      save check-p, 10
+                      out.push
+                        make a64-inst.str-pre
+                          bind source, reg-x(10)
+                          bind base, reg-sp()
+                          bind offset, -16
+                          bind width, make a64-mem-width.width-64
+
+                  firm ok-lbl, '.L_{func.name}_mul_ok_{check-label-counter}'
+                  save check-label-counter, add(check-label-counter, 1)
+                  firm trap-lbl, block-label-name(func.name, trap-target)
+
+                  out.push
+                    make a64-inst.cbz
+                      bind source, a64-gpr-at-width(saved-right-p, w)
+                      bind target, ok-lbl
+                  out.push
+                    make a64-inst.sdiv
+                      bind destination, a64-gpr-at-width(check-p, w)
+                      bind left, dst-r
+                      bind right, a64-gpr-at-width(saved-right-p, w)
+                  out.push
+                    make a64-inst.cmp-reg
+                      bind left, a64-gpr-at-width(check-p, w)
+                      bind right, a64-gpr-at-width(saved-left-p, w)
+                      bind shift-kind, make a64-shift.shift-lsl
+                      bind shift-amount, 0
+
+                  out.push
+                    make a64-inst.b-cond
+                      bind condition, make a64-cond.ne
+                      bind target, trap-lbl
+                  out.push
+                    make a64-inst.label
+                      bind name, ok-lbl
+
+                  fork test, pushed-x10
+                    hold
+                      out.push
+                        make a64-inst.ldr-post
+                          bind target, reg-x(10)
+                          bind base, reg-sp()
+                          bind offset, 16
+                          bind width, make a64-mem-width.width-64
+
+                  fork test, pushed-x9
+                    hold
+                      out.push
+                        make a64-inst.ldr-post
+                          bind target, reg-x(9)
+                          bind base, reg-sp()
+                          bind offset, 16
+                          bind width, make a64-mem-width.width-64
+
+                  save mul-overflow-handled, true
+                miss
+                  out.push
+                    make a64-inst.mul
+                      bind destination, dst-r
+                      bind left, left-r
+                      bind right, right-r
+
+            case div-signed
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.sdiv
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+
+            case div-unsigned
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.udiv
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+
+            case rem-signed
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              flex quot-p, dst-p
+              flex pushed-q, false
+
+              fork test, or(is-equal(dst-p, left-p), is-equal(dst-p, right-p))
+                hold
+                  firm free-q, pick-free-ip-scratch(dst-p, left-p, right-p)
+                  fork test, is-minimum(free-q, 0)
+                    hold
+                      save quot-p, free-q
+                    miss
+                      save pushed-q, true
+                      save quot-p, 9
+                      out.push
+                        make a64-inst.str-pre
+                          bind source, reg-x(9)
+                          bind base, reg-sp()
+                          bind offset, -16
+                          bind width, make a64-mem-width.width-64
+
+              out.push
+                make a64-inst.sdiv
+                  bind destination, a64-gpr-at-width(quot-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+              out.push
+                make a64-inst.msub
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(quot-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+                  bind accumulator, a64-gpr-at-width(left-p, w)
+
+              fork test, pushed-q
+                hold
+                  out.push
+                    make a64-inst.ldr-post
+                      bind target, reg-x(9)
+                      bind base, reg-sp()
+                      bind offset, 16
+                      bind width, make a64-mem-width.width-64
+
+            case rem-unsigned
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              flex quot-p, dst-p
+              flex pushed-q, false
+
+              fork test, or(is-equal(dst-p, left-p), is-equal(dst-p, right-p))
+                hold
+                  firm free-q, pick-free-ip-scratch(dst-p, left-p, right-p)
+                  fork test, is-minimum(free-q, 0)
+                    hold
+                      save quot-p, free-q
+                    miss
+                      save pushed-q, true
+                      save quot-p, 9
+                      out.push
+                        make a64-inst.str-pre
+                          bind source, reg-x(9)
+                          bind base, reg-sp()
+                          bind offset, -16
+                          bind width, make a64-mem-width.width-64
+
+              out.push
+                make a64-inst.udiv
+                  bind destination, a64-gpr-at-width(quot-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+              out.push
+                make a64-inst.msub
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(quot-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+                  bind accumulator, a64-gpr-at-width(left-p, w)
+
+              fork test, pushed-q
+                hold
+                  out.push
+                    make a64-inst.ldr-post
+                      bind target, reg-x(9)
+                      bind base, reg-sp()
+                      bind offset, 16
+                      bind width, make a64-mem-width.width-64
+
+            case neg
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm src-p, vreg-preg-id(inst.uses.get(0))
+              firm w, inst.width
+              firm zero-reg
+                fork test, is-equal(w, 32)
+                  hold make a64-reg.wzr
+                  miss reg-xzr()
+              out.push
+                make a64-inst.sub-reg
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, zero-reg
+                  bind right, a64-gpr-at-width(src-p, w)
+                  bind shift-kind, make a64-shift.shift-lsl
+                  bind shift-amount, 0
+
+            case bit-and
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.and-reg
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+                  bind shift-kind, make a64-shift.shift-lsl
+                  bind shift-amount, 0
+
+            case bit-or
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.orr-reg
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+                  bind shift-kind, make a64-shift.shift-lsl
+                  bind shift-amount, 0
+
+            case bit-xor
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.eor-reg
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+                  bind shift-kind, make a64-shift.shift-lsl
+                  bind shift-amount, 0
+
+            case bit-not
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm src-p, vreg-preg-id(inst.uses.get(0))
+              firm w, inst.width
+              out.push
+                make a64-inst.mvn
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind source, a64-gpr-at-width(src-p, w)
+
+            case shl
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.lslv
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+
+            case shr-logical
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.lsrv
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+
+            case shr-arith
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.asrv
+                  bind destination, a64-gpr-at-width(dst-p, w)
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+
+            case zero-extend
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm src-p, vreg-preg-id(inst.uses.get(0))
+              fork test, is-maximum(inst.width, 8)
+                hold
+                  out.push
+                    make a64-inst.uxtb
+                      bind destination, reg-w(dst-p)
+                      bind source, reg-w(src-p)
+                miss
+                  fork test, is-maximum(inst.width, 16)
+                    hold
+                      out.push
+                        make a64-inst.uxth
+                          bind destination, reg-w(dst-p)
+                          bind source, reg-w(src-p)
+                    miss
+                      fork test, is-equal(inst.width, 32)
+                        hold
+                          out.push
+                            make a64-inst.mov
+                              bind destination, reg-w(dst-p)
+                              bind source, reg-w(src-p)
+                        miss
+                          fork test, is-unequal(dst-p, src-p)
+                            hold
+                              out.push
+                                make a64-inst.mov
+                                  bind destination, reg-x(dst-p)
+                                  bind source, reg-x(src-p)
+
+            case sign-extend
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm src-p, vreg-preg-id(inst.uses.get(0))
+              fork test, is-maximum(inst.width, 8)
+                hold
+                  out.push
+                    make a64-inst.sxtb
+                      bind destination, reg-x(dst-p)
+                      bind source, reg-w(src-p)
+                miss
+                  fork test, is-maximum(inst.width, 16)
+                    hold
+                      out.push
+                        make a64-inst.sxth
+                          bind destination, reg-x(dst-p)
+                          bind source, reg-w(src-p)
+                    miss
+                      fork test, is-equal(inst.width, 32)
+                        hold
+                          out.push
+                            make a64-inst.sxtw
+                              bind destination, reg-x(dst-p)
+                              bind source, reg-w(src-p)
+                        miss
+                          fork test, is-unequal(dst-p, src-p)
+                            hold
+                              out.push
+                                make a64-inst.mov
+                                  bind destination, reg-x(dst-p)
+                                  bind source, reg-x(src-p)
+
+            case trunc
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              firm src-p, vreg-preg-id(inst.uses.get(0))
+              fork test, is-maximum(inst.width, 8)
+                hold
+                  out.push
+                    make a64-inst.uxtb
+                      bind destination, reg-w(dst-p)
+                      bind source, reg-w(src-p)
+                miss
+                  fork test, is-maximum(inst.width, 16)
+                    hold
+                      out.push
+                        make a64-inst.uxth
+                          bind destination, reg-w(dst-p)
+                          bind source, reg-w(src-p)
+                    miss
+                      fork test, is-equal(inst.width, 32)
+                        hold
+                          out.push
+                            make a64-inst.mov
+                              bind destination, reg-w(dst-p)
+                              bind source, reg-w(src-p)
+                        miss
+                          fork test, is-unequal(dst-p, src-p)
+                            hold
+                              out.push
+                                make a64-inst.mov
+                                  bind destination, reg-x(dst-p)
+                                  bind source, reg-x(src-p)
+
+            case cmp
+              firm left-p, vreg-preg-id(inst.uses.get(0))
+              firm right-p, vreg-preg-id(inst.uses.get(1))
+              firm w, inst.width
+              out.push
+                make a64-inst.cmp-reg
+                  bind left, a64-gpr-at-width(left-p, w)
+                  bind right, a64-gpr-at-width(right-p, w)
+                  bind shift-kind, make a64-shift.shift-lsl
+                  bind shift-amount, 0
+
+            case fcmp
+              firm left-r, a64-reg-for-vreg(inst.uses.get(0), true)
+              firm right-r, a64-reg-for-vreg(inst.uses.get(1), true)
+              out.push
+                make a64-inst.fcmp
+                  bind left, left-r
+                  bind right, right-r
+
+            case set-cond
+              firm dst-p, vreg-preg-id(inst.defs.get(0))
+              flex a64-cc, make a64-cond.eq
+              sift inst.cond
+                case some
+                  link value
+                  save a64-cc, a64-cond-from-lir(value)
+                case none
+                  save a64-cc, make a64-cond.eq
+              out.push
+                make a64-inst.cset
+                  bind destination, reg-x(dst-p)
+                  bind condition, a64-cc
+
+            case fadd
+              out.push
+                make a64-inst.fadd
+                  bind destination, a64-reg-for-vreg(inst.defs.get(0), true)
+                  bind left, a64-reg-for-vreg(inst.uses.get(0), true)
+                  bind right, a64-reg-for-vreg(inst.uses.get(1), true)
+
+            case fsub
+              out.push
+                make a64-inst.fsub
+                  bind destination, a64-reg-for-vreg(inst.defs.get(0), true)
+                  bind left, a64-reg-for-vreg(inst.uses.get(0), true)
+                  bind right, a64-reg-for-vreg(inst.uses.get(1), true)
+
+            case fmul
+              out.push
+                make a64-inst.fmul
+                  bind destination, a64-reg-for-vreg(inst.defs.get(0), true)
+                  bind left, a64-reg-for-vreg(inst.uses.get(0), true)
+                  bind right, a64-reg-for-vreg(inst.uses.get(1), true)
+
+            case fdiv
+              out.push
+                make a64-inst.fdiv
+                  bind destination, a64-reg-for-vreg(inst.defs.get(0), true)
+                  bind left, a64-reg-for-vreg(inst.uses.get(0), true)
+                  bind right, a64-reg-for-vreg(inst.uses.get(1), true)
+
+            case fneg
+              out.push
+                make a64-inst.fneg
+                  bind destination, a64-reg-for-vreg(inst.defs.get(0), true)
+                  bind source, a64-reg-for-vreg(inst.uses.get(0), true)
+
+            case itof
+              out.push
+                make a64-inst.scvtf
+                  bind destination, a64-reg-for-vreg(inst.defs.get(0), true)
+                  bind source, reg-x(vreg-preg-id(inst.uses.get(0)))
+
+            case ftoi
+              out.push
+                make a64-inst.fcvtzs
+                  bind destination, reg-x(vreg-preg-id(inst.defs.get(0)))
+                  bind source, a64-reg-for-vreg(inst.uses.get(0), true)
+
+            case call-direct
+              sift inst.callee
+                case some
+                  link value, name callee-name
+                  out.push
+                    make a64-inst.bl
+                      bind target, a64-function-symbol(callee-name)
+                case none
+                  out.push make a64-inst.nop
+
+            case call-indirect
+              fork test, is-above(inst.uses.length, 0)
+                hold
+                  firm fn-ptr-p, vreg-preg-id(inst.uses.get(0))
+                  out.push
+                    make a64-inst.blr
+                      bind target, reg-x(fn-ptr-p)
+
+            case ret
+              out.push
+                make a64-inst.ret
+                  bind target, reg-lr()
+
+            case jmp
+              sift inst.target-block
+                case some
+                  link value, name target-id
+                  fork test, is-unequal(target-id, next-block-id)
+                    hold
+                      out.push
+                        make a64-inst.b
+                          bind target, block-label-name(func.name, target-id)
+                case none
+                  out.push make a64-inst.nop
+
+            case br-cond
+              flex taken-id, -1
+              flex fall-id, -1
+
+              sift inst.target-block
+                case some
+                  link value
+                  save taken-id, value
+                case none
+                  save taken-id, -1
+
+              sift inst.fallthrough-block
+                case some
+                  link value
+                  save fall-id, value
+                case none
+                  save fall-id, -1
+
+              fork test, is-above(inst.uses.length, 0)
+                hold
+                  firm cond-p, vreg-preg-id(inst.uses.get(0))
+                  fork test, is-minimum(taken-id, 0)
+                    hold
+                      out.push
+                        make a64-inst.cbnz
+                          bind source, reg-x(cond-p)
+                          bind target, block-label-name(func.name, taken-id)
+                miss
+                  fork test, not(mul-overflow-handled)
+                    hold
+                      flex a64-cc, make a64-cond.ne
+                      sift inst.cond
+                        case some
+                          link value
+                          save a64-cc, a64-cond-from-lir(value)
+                        case none
+                          save a64-cc, make a64-cond.ne
+                      fork test, is-minimum(taken-id, 0)
+                        hold
+                          out.push
+                            make a64-inst.b-cond
+                              bind condition, a64-cc
+                              bind target, block-label-name(func.name, taken-id)
+                  save mul-overflow-handled, false
+
+              fork test, and(is-minimum(fall-id, 0), is-unequal(fall-id, next-block-id))
+                hold
+                  out.push
+                    make a64-inst.b
+                      bind target, block-label-name(func.name, fall-id)
+
+            case trap
+              out.push
+                make a64-inst.brk
+                  bind immediate, 1
+
+            miss
+              out.push make a64-inst.nop
+
+          save inst-index, add(inst-index, 1)
+
+      save block-index, add(block-index, 1)
+
+  firm optimized, optimize-a64-peephole(out)
+  firm encoded, encode-a64-function(optimized)
+  firm asm-text, print-a64-function(fn-symbol, optimized, is-macos)
+
+  back
+    make emitted-a64-function
+      bind name, func.name
+      bind symbol-name, fn-symbol
+      bind instructions, optimized
+      bind code, encoded.code
+      bind relocations, encoded.relocations
+      bind assembly, asm-text
+
+# ---- standalone entry wrapper & module linking ----
+
+# Build the macOS ARM64 `_main` or Linux AArch64 `_start` wrapper
+# calling `entry-fn-symbol` and terminating cleanly with the
+# returned exit code in `x0`.
+task emit-a64-entry-wrapper, mark private
+  take entry-fn-symbol, like text
+  take is-macos, like boolean
+  like emitted-a64-function
+
+  flex insts, like list, like a64-inst
+    make list
+
+  insts.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, -16
+      bind mode, make a64-index-mode.index-pre
+  insts.push
+    make a64-inst.mov
+      bind destination, reg-fp()
+      bind source, reg-sp()
+  insts.push
+    make a64-inst.bl
+      bind target, entry-fn-symbol
+
+  fork test, is-macos
+    hold
+      # Darwin ARM64 `SYS_exit` (`x16 = 1`, `svc #0x80`, exit code in `x0`).
+      insts.push
+        make a64-inst.movz
+          bind destination, reg-x(16)
+          bind immediate, 1
+          bind shift, 0
+      insts.push
+        make a64-inst.svc
+          bind immediate, 128
+    miss
+      # Linux AArch64 `SYS_exit_group` (`x8 = 94`, `svc #0`, exit code in `x0`).
+      insts.push
+        make a64-inst.movz
+          bind destination, reg-x(8)
+          bind immediate, 94
+          bind shift, 0
+      insts.push
+        make a64-inst.svc
+          bind immediate, 0
+
+  firm encoded, encode-a64-function(insts)
+  firm wrapper-sym
+    fork test, is-macos
+      hold '_main'
+      miss '_start'
+  firm asm-label
+    fork test, is-macos
+      hold 'main'
+      miss '_start'
+  firm asm-text, print-a64-function(asm-label, insts, is-macos)
+
+  back
+    make emitted-a64-function
+      bind name, wrapper-sym
+      bind symbol-name, wrapper-sym
+      bind instructions, insts
+      bind code, encoded.code
+      bind relocations, encoded.relocations
+      bind assembly, asm-text
+
+# Read a 32-bit little-endian unsigned word from `buffer`.
+task a64-read-u32-le, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(buffer, offset, 0)
+  firm b1, byte-at-or(buffer, add(offset, 1), 0)
+  firm b2, byte-at-or(buffer, add(offset, 2), 0)
+  firm b3, byte-at-or(buffer, add(offset, 3), 0)
+
+  flex total, b0
+  save total, bitwise-or(total, shift-left(b1, 8))
+  save total, bitwise-or(total, shift-left(b2, 16))
+  save total, bitwise-or(total, shift-left(b3, 24))
+
+  back bitwise-and(total, 4294967295)
+
+# Patch all intra-section AArch64 `b26` relocations directly into
+# `text-bytes` using signed arithmetic `shift-right(delta, 2)` and
+# u32-masked byte extraction (exact on both 53-bit JS and 64-bit
+# Rust hosts for both forward and backward calls).
+task patch-a64-internal-b26, mark private
+  take text-bytes, like bytes
+  take symbols, like list, like emitted-a64-symbol
+  take relocations, like list, like emitted-a64-relocation
+  like bytes
+
+  flex sym-offsets, make hash
+
+  walk symbols
+    take sym
+    sym-offsets.set(sym.name, sym.offset)
+
+  flex patches, make hash
+
+  walk relocations
+    take rel
+
+    sift rel.kind
+      case b26
+        fork test, sym-offsets.has(rel.symbol)
+          hold
+            firm target-off, get-or(sym-offsets, rel.symbol, 0)
+            firm delta, subtract(add(target-off, rel.addend), rel.offset)
+            firm delta-words, shift-right(delta, 2)
+            firm imm26, bitwise-and(delta-words, 67108863)
+            firm existing, a64-read-u32-le(text-bytes, rel.offset)
+            firm cleared, bitwise-and(existing, 4227858432)
+            firm patched, bitwise-and(bitwise-or(cleared, imm26), 4294967295)
+            patches.set(rel.offset, bitwise-and(patched, 255))
+            patches.set(add(rel.offset, 1), bitwise-and(unsigned-shift-right(patched, 8), 255))
+            patches.set(add(rel.offset, 2), bitwise-and(unsigned-shift-right(patched, 16), 255))
+            patches.set(add(rel.offset, 3), bitwise-and(unsigned-shift-right(patched, 24), 255))
+      miss turn next
+
+  firm total, bytes-length(text-bytes)
+  firm sink, make-byte-sink()
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook step
+      fork test, patches.has(idx)
+        hold
+          write-u8(sink, get-or(patches, idx, 0))
+        miss
+          write-u8(sink, byte-at-or(text-bytes, idx, 0))
+      save idx, add(idx, 1)
+
+  back finish-bytes(sink)
+
+# Return only relocations not already resolved against intra-
+# section `.text` symbols.
+task filter-unresolved-a64-relocs, mark private
+  take symbols, like list, like emitted-a64-symbol
+  take relocations, like list, like emitted-a64-relocation
+  like list, like emitted-a64-relocation
+
+  flex sym-names, make hash
+
+  walk symbols
+    take sym
+    sym-names.set(sym.name, true)
+
+  flex remaining, make list
+
+  walk relocations
+    take rel
+    flex resolved-internally, false
+
+    sift rel.kind
+      case b26
+        save resolved-internally, sym-names.has(rel.symbol)
+      miss save resolved-internally, false
+
+    fork test, not(resolved-internally)
+      hold
+        remaining.push(rel)
+
+  back remaining
+
+# Emit an entire AArch64 module (entry wrapper + all compiled
+# functions) with optional fixed-capacity trap-padded hot-patch
+# slots (`brk #0`), combined `.text` bytes, symbol table, adjusted
+# relocations, and combined `.s` assembly.
+task emit-a64-module
+  take functions, like list, like allocated-lir-function
+  take entry-name, like text
+  take is-macos, like boolean
+  take hot-patch-slots, like boolean
+  take emit-asm, like boolean
+  like emitted-a64-module
+
+  firm entry-fn-sym, a64-function-symbol(entry-name)
+  firm wrapper, emit-a64-entry-wrapper(entry-fn-sym, is-macos)
+
+  flex all-emitted, like list, like emitted-a64-function
+    make list
+  all-emitted.push(wrapper)
+
+  walk functions
+    take alloc-fn
+    all-emitted.push(emit-a64-function(alloc-fn, is-macos))
+
+  flex symbols, like list, like emitted-a64-symbol
+    make list
+  flex relocations, like list, like emitted-a64-relocation
+    make list
+  flex text-bytes, finish-bytes(make-byte-sink())
+
+  fork test, hot-patch-slots
+    hold
+      flex slot-inputs, like list, like slot-function-input
+        make list
+
+      walk all-emitted
+        take emitted
+        slot-inputs.push
+          make slot-function-input
+            bind name, emitted.symbol-name
+            bind code, emitted.code
+            bind minimum-capacity, 64
+
+      firm slot-arch, make slot-architecture.aarch64
+      firm section
+        build-slot-section
+          bind functions, slot-inputs
+          bind base-file-offset, 0
+          bind base-virtual-address, 0
+          bind alignment, 64
+          bind architecture, slot-arch
+
+      save text-bytes, section.section-bytes
+
+      flex idx, 0
+      firm count, all-emitted.length
+
+      walk test
+        hook test, is-below(idx, count)
+        hook step
+          firm emitted, all-emitted.get(idx)
+          firm slot, section.table.entries.get(idx)
+          firm is-ext, is-equal(idx, 0)
+          symbols.push
+            make emitted-a64-symbol
+              bind name, emitted.symbol-name
+              bind offset, slot.file-offset
+              bind size, slot.used-size
+              bind is-external, is-ext
+
+          walk emitted.relocations
+            take rel
+            relocations.push
+              make emitted-a64-relocation
+                bind offset, add(slot.file-offset, rel.offset)
+                bind kind, rel.kind
+                bind symbol, rel.symbol
+                bind addend, rel.addend
+
+          save idx, add(idx, 1)
+    miss
+      firm sink, make-byte-sink()
+      flex cursor, 0
+      flex idx, 0
+      firm count, all-emitted.length
+
+      walk test
+        hook test, is-below(idx, count)
+        hook step
+          firm emitted, all-emitted.get(idx)
+          firm code-len, bytes-length(emitted.code)
+          firm is-ext, is-equal(idx, 0)
+          symbols.push
+            make emitted-a64-symbol
+              bind name, emitted.symbol-name
+              bind offset, cursor
+              bind size, code-len
+              bind is-external, is-ext
+
+          walk emitted.relocations
+            take rel
+            relocations.push
+              make emitted-a64-relocation
+                bind offset, add(cursor, rel.offset)
+                bind kind, rel.kind
+                bind symbol, rel.symbol
+                bind addend, rel.addend
+
+          write-bytes(sink, emitted.code)
+          save cursor, add(cursor, code-len)
+
+          # Maintain 16-byte function alignment with AArch64 NOPs.
+          firm rem, modulo(cursor, 16)
+          fork test, is-above(rem, 0)
+            hold
+              firm pad-words, divide(subtract(16, rem), 4)
+              flex p, 0
+              walk test
+                hook test, is-below(p, pad-words)
+                hook step
+                  write-u32-le(sink, 3573751839)
+                  save cursor, add(cursor, 4)
+                  save p, add(p, 1)
+
+          save idx, add(idx, 1)
+
+      save text-bytes, finish-bytes(sink)
+
+  save text-bytes, patch-a64-internal-b26(text-bytes, symbols, relocations)
+  firm remaining-relocations, filter-unresolved-a64-relocs(symbols, relocations)
+
+  flex assembly-text, ''
+
+  fork test, emit-asm
+    hold
+      firm asm-sink, make-text-sink()
+      flex idx, 0
+      firm count, all-emitted.length
+
+      walk test
+        hook test, is-below(idx, count)
+        hook step
+          fork test, is-above(idx, 0)
+            hold
+              write-line(asm-sink)
+          write-text(asm-sink, all-emitted.get(idx).assembly)
+          save idx, add(idx, 1)
+
+      save assembly-text, finish-text(asm-sink)
+
+  back
+    make emitted-a64-module
+      bind text-bytes, text-bytes
+      bind entry-symbol, wrapper.symbol-name
+      bind entry-offset, 0
+      bind symbols, symbols
+      bind relocations, remaining-relocations
+      bind assembly, assembly-text

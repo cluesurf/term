@@ -1,0 +1,909 @@
+# Pure-Term NVIDIA PTX 8.0 (`sm_80`, 64-bit) compute kernel emitter.
+#
+# Lowers the shared `gpu-kernel` IR directly into valid, strictly
+# register-typed NVIDIA PTX 8.0 virtual assembly via `@term/base/lace/sink`
+# with exact `.reg` counts, IEEE-754 hex float immediates (`0fXXXXXXXX`),
+# global vector loads/stores (`ld.global.v4.f32` / `st.global.v4.f32`),
+# `mad.lo.u32` thread indexing, `fma.rn.f32`, `bar.sync 0;`, and `ret;`.
+
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find pop-indent
+  find push-indent
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find list
+
+load ../gpu/kernel
+  find float-to-f32-bits
+  find format-hex-u32-upper
+  find gpu-binary-op
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-compile-error
+  find gpu-expr
+  find gpu-expr-type
+  find gpu-kernel
+  find gpu-stmt
+  find gpu-ternary-op
+  find gpu-type
+  find gpu-type-byte-stride
+  find gpu-type-is-float
+  find gpu-type-is-signed
+  find gpu-unary-op
+  find validate-gpu-kernel
+
+# Evaluated PTX value residing in one scalar virtual register or four `.f32` lanes.
+form ptx-value, mark hide
+  case scalar
+    link reg, like text
+    link scalar-type, like gpu-type
+  case vec4
+    link rx, like text
+    link ry, like text
+    link rz, like text
+    link rw, like text
+
+# Mutable PTX register-allocator and body-streaming state.
+form ptx-state, mark shared
+  mark hide
+  link body, like text-sink
+  link next-pred, like number
+  link next-u32, like number
+  link next-s32, like number
+  link next-u64, like number
+  link next-f32, like number
+  link next-label, like number
+  link buffer-regs
+    like hash
+      like text
+      like text
+  link locals
+    like hash
+      like text
+      like ptx-value
+
+# ---- Virtual Register & Label Allocation ----
+
+task alloc-pred, mark private
+  take state, like ptx-state
+  like text
+
+  firm idx, state.next-pred
+  save state.next-pred, add(idx, 1)
+
+  back '%p{idx}'
+
+task alloc-u32, mark private
+  take state, like ptx-state
+  like text
+
+  firm idx, state.next-u32
+  save state.next-u32, add(idx, 1)
+
+  back '%r{idx}'
+
+task alloc-s32, mark private
+  take state, like ptx-state
+  like text
+
+  firm idx, state.next-s32
+  save state.next-s32, add(idx, 1)
+
+  back '%rs{idx}'
+
+task alloc-u64, mark private
+  take state, like ptx-state
+  like text
+
+  firm idx, state.next-u64
+  save state.next-u64, add(idx, 1)
+
+  back '%rd{idx}'
+
+task alloc-f32, mark private
+  take state, like ptx-state
+  like text
+
+  firm idx, state.next-f32
+  save state.next-f32, add(idx, 1)
+
+  back '%f{idx}'
+
+task alloc-for-type, mark private
+  take state, like ptx-state
+  take value-type, like gpu-type
+  like ptx-value
+
+  sift value-type
+    case f32
+      back make-scalar(alloc-f32(state), value-type)
+    case i32
+      back make-scalar(alloc-s32(state), value-type)
+    case u32
+      back make-scalar(alloc-u32(state), value-type)
+    case bool
+      back make-scalar(alloc-pred(state), value-type)
+    case vec4f
+      back
+        make ptx-value.vec4
+          bind rx, alloc-f32(state)
+          bind ry, alloc-f32(state)
+          bind rz, alloc-f32(state)
+          bind rw, alloc-f32(state)
+
+task alloc-label, mark private
+  take state, like ptx-state
+  take prefix, like text
+  like text
+
+  firm idx, state.next-label
+  save state.next-label, add(idx, 1)
+
+  back '$L_{prefix}_{idx}'
+
+# Emit one indented PTX instruction line into `state.body`.
+task emit-inst, mark private
+  take state, like ptx-state
+  take line, like text
+  like number
+
+  write-line(state.body)
+  write-text(state.body, line)
+
+  back 0
+
+# Emit a PTX label at column 0 inside the entry block.
+task emit-label, mark private
+  take state, like ptx-state
+  take label, like text
+  like number
+
+  pop-indent(state.body)
+  write-line(state.body)
+  write-text(state.body, '{label}:')
+  push-indent(state.body)
+
+  back 0
+
+# Extract the scalar register string from `value`.
+task scalar-reg, mark private
+  take value, like ptx-value
+  like text
+
+  sift value
+    case scalar
+      back reg
+    case vec4
+      halt gpu-compile-error
+        bind detail, 'expected scalar PTX register, found vec4f value'
+
+# Construct a scalar `ptx-value` binding one virtual register to `scalar-type`.
+task make-scalar, mark private
+  take reg, like text
+  take scalar-type, like gpu-type
+  like ptx-value
+
+  back
+    make ptx-value.scalar
+      bind reg, reg
+      bind scalar-type, scalar-type
+
+# Extract lane `0..3` from a `vec4` PTX value (halts on scalar or out-of-range lane).
+task vec4-lane-reg, mark private
+  take value, like ptx-value
+  take lane, like number
+  like text
+
+  sift value
+    case vec4
+      fork test, is-equal(lane, 0)
+        hold back rx
+      fork test, is-equal(lane, 1)
+        hold back ry
+      fork test, is-equal(lane, 2)
+        hold back rz
+      fork test, is-equal(lane, 3)
+        hold back rw
+
+      halt gpu-compile-error
+        bind detail, 'vector lane index out of range 0..3 in PTX: {lane}'
+    case scalar
+      halt gpu-compile-error
+        bind detail, 'expected vec4f PTX value, found scalar register'
+
+# Format a Term float as a PTX single-precision hex literal (`0fXXXXXXXX`).
+task ptx-f32-hex, mark private
+  take value, like float
+  like text
+
+  firm bits, float-to-f32-bits(value)
+  firm hex, format-hex-u32-upper(bits)
+
+  back '0f{hex}'
+
+# Return the PTX type suffix for scalar `value-type`.
+task ptx-scalar-suffix, mark private
+  take value-type, like gpu-type
+  like text
+
+  sift value-type
+    case f32
+      back 'f32'
+    case i32
+      back 's32'
+    case u32
+      back 'u32'
+    case bool
+      back 'pred'
+    case vec4f
+      back 'f32'
+
+# Emit a register-to-register move from `src` into `dst` (supports `vec4f`).
+task emit-copy, mark private
+  take state, like ptx-state
+  take dst, like ptx-value
+  take src, like ptx-value
+  like number
+
+  sift dst
+    case scalar
+      firm dst-reg, reg
+      firm src-reg, scalar-reg(src)
+      firm suffix, ptx-scalar-suffix(scalar-type)
+      emit-inst(state, 'mov.{suffix} {dst-reg}, {src-reg};')
+    case vec4
+      emit-inst(state, 'mov.f32 {rx}, {vec4-lane-reg(src, 0)};')
+      emit-inst(state, 'mov.f32 {ry}, {vec4-lane-reg(src, 1)};')
+      emit-inst(state, 'mov.f32 {rz}, {vec4-lane-reg(src, 2)};')
+      emit-inst(state, 'mov.f32 {rw}, {vec4-lane-reg(src, 3)};')
+
+  back 0
+
+# ---- PTX Math & Expression Emission ----
+
+# Compute `(ctaid * ntid) + tid` for global invocation axis `axis` (`x`/`y`/`z`).
+task emit-global-id-axis, mark private
+  take state, like ptx-state
+  take axis, like text
+  like ptx-value
+
+  firm r-cta, alloc-u32(state)
+  firm r-ntid, alloc-u32(state)
+  firm r-tid, alloc-u32(state)
+  firm r-gid, alloc-u32(state)
+
+  emit-inst(state, 'mov.u32 {r-cta}, %ctaid.{axis};')
+  emit-inst(state, 'mov.u32 {r-ntid}, %ntid.{axis};')
+  emit-inst(state, 'mov.u32 {r-tid}, %tid.{axis};')
+  emit-inst(state, 'mad.lo.u32 {r-gid}, {r-cta}, {r-ntid}, {r-tid};')
+
+  back make-scalar(r-gid, make gpu-type.u32)
+
+# Compute byte address `base + (u64)index * stride` for a storage buffer.
+task emit-buffer-address, mark private
+  take state, like ptx-state
+  take buffer-name, like text
+  take index-expr, like gpu-expr
+  take element-type, like gpu-type
+  like text
+
+  fork test, not(state.buffer-regs.has(buffer-name))
+    hold
+      halt gpu-compile-error
+        bind detail, 'unknown storage buffer in PTX backend: {buffer-name}'
+
+  firm base-reg, state.buffer-regs.get-or(buffer-name, '')
+  firm idx-val, emit-ptx-expr(state, index-expr)
+  firm idx-reg, scalar-reg(idx-val)
+  firm stride, gpu-type-byte-stride(element-type)
+  firm rd-off, alloc-u64(state)
+  firm rd-addr, alloc-u64(state)
+
+  emit-inst(state, 'mul.wide.u32 {rd-off}, {idx-reg}, {stride};')
+  emit-inst(state, 'add.u64 {rd-addr}, {base-reg}, {rd-off};')
+
+  back rd-addr
+
+# Emit a scalar `f32` unary math instruction (used for both `f32` and `vec4f` lanes).
+task emit-f32-unary-op, mark private
+  take state, like ptx-state
+  take op, like gpu-unary-op
+  take src-reg, like text
+  like text
+
+  firm dst, alloc-f32(state)
+
+  sift op
+    case neg
+      emit-inst(state, 'neg.f32 {dst}, {src-reg};')
+    case abs
+      emit-inst(state, 'abs.f32 {dst}, {src-reg};')
+    case sin
+      emit-inst(state, 'sin.approx.f32 {dst}, {src-reg};')
+    case cos
+      emit-inst(state, 'cos.approx.f32 {dst}, {src-reg};')
+    case sqrt
+      emit-inst(state, 'sqrt.rn.f32 {dst}, {src-reg};')
+    case floor
+      emit-inst(state, 'cvt.rmi.f32.f32 {dst}, {src-reg};')
+    case exp
+      # PTX computes base-2 exponential (`ex2.approx.f32`); multiply by log2(e) = 0x3FB8AA3B.
+      firm scaled, alloc-f32(state)
+      emit-inst(state, 'mul.f32 {scaled}, {src-reg}, 0f3FB8AA3B;')
+      emit-inst(state, 'ex2.approx.f32 {dst}, {scaled};')
+    miss
+      halt gpu-compile-error
+        bind detail, 'unsupported f32 unary op in PTX backend'
+
+  back dst
+
+# Emit a scalar `f32` binary arithmetic/min/max instruction.
+task emit-f32-binary-op, mark private
+  take state, like ptx-state
+  take op, like gpu-binary-op
+  take lhs, like text
+  take rhs, like text
+  like text
+
+  firm dst, alloc-f32(state)
+
+  sift op
+    case add
+      emit-inst(state, 'add.f32 {dst}, {lhs}, {rhs};')
+    case sub
+      emit-inst(state, 'sub.f32 {dst}, {lhs}, {rhs};')
+    case mul
+      emit-inst(state, 'mul.f32 {dst}, {lhs}, {rhs};')
+    case div
+      emit-inst(state, 'div.rn.f32 {dst}, {lhs}, {rhs};')
+    case min
+      emit-inst(state, 'min.f32 {dst}, {lhs}, {rhs};')
+    case max
+      emit-inst(state, 'max.f32 {dst}, {lhs}, {rhs};')
+    miss
+      halt gpu-compile-error
+        bind detail, 'unsupported f32 binary op in PTX backend'
+
+  back dst
+
+# Emit a scalar `f32` ternary op (`fma`, `clamp`, `select`).
+task emit-f32-ternary-op, mark private
+  take state, like ptx-state
+  take op, like gpu-ternary-op
+  take a, like text
+  take b, like text
+  take c, like text
+  like text
+
+  firm dst, alloc-f32(state)
+
+  sift op
+    case fma
+      emit-inst(state, 'fma.rn.f32 {dst}, {a}, {b}, {c};')
+    case clamp
+      firm tmp, alloc-f32(state)
+      emit-inst(state, 'max.f32 {tmp}, {a}, {b};')
+      emit-inst(state, 'min.f32 {dst}, {tmp}, {c};')
+    case select
+      emit-inst(state, 'selp.f32 {dst}, {b}, {c}, {a};')
+
+  back dst
+
+# Emit PTX instructions for `expression` and return its register descriptor.
+task emit-ptx-expr, mark private
+  take state, like ptx-state
+  take expression, like gpu-expr
+  like ptx-value
+
+  sift expression
+    case f32-lit
+      firm dst, alloc-f32(state)
+      emit-inst(state, 'mov.f32 {dst}, {ptx-f32-hex(value)};')
+      back make-scalar(dst, make gpu-type.f32)
+    case i32-lit
+      firm dst, alloc-s32(state)
+      emit-inst(state, 'mov.s32 {dst}, {value};')
+      back make-scalar(dst, make gpu-type.i32)
+    case u32-lit
+      firm dst, alloc-u32(state)
+      firm masked, bitwise-and(value, 4294967295)
+      emit-inst(state, 'mov.u32 {dst}, {masked};')
+      back make-scalar(dst, make gpu-type.u32)
+    case bool-lit
+      firm dst, alloc-pred(state)
+
+      fork test, value
+        hold emit-inst(state, 'setp.eq.u32 {dst}, 1, 1;')
+        miss emit-inst(state, 'setp.eq.u32 {dst}, 0, 1;')
+
+      back make-scalar(dst, make gpu-type.bool)
+    case vec4f-lit
+      firm vx, scalar-reg(emit-ptx-expr(state, x))
+      firm vy, scalar-reg(emit-ptx-expr(state, y))
+      firm vz, scalar-reg(emit-ptx-expr(state, z))
+      firm vw, scalar-reg(emit-ptx-expr(state, w))
+
+      back
+        make ptx-value.vec4
+          bind rx, vx
+          bind ry, vy
+          bind rz, vz
+          bind rw, vw
+    case vec-lane
+      firm vec-val, emit-ptx-expr(state, vector)
+      back make-scalar(vec4-lane-reg(vec-val, lane), make gpu-type.f32)
+    case local-ref
+      fork test, not(state.locals.has(name))
+        hold
+          halt gpu-compile-error
+            bind detail, 'undefined local in PTX backend: {name}'
+
+      back state.locals.get-or(name, make-scalar('', value-type))
+    case builtin
+      sift kind
+        case global-id-x
+          back emit-global-id-axis(state, 'x')
+        case global-id-y
+          back emit-global-id-axis(state, 'y')
+        case global-id-z
+          back emit-global-id-axis(state, 'z')
+        case local-id-x
+          firm dst, alloc-u32(state)
+          emit-inst(state, 'mov.u32 {dst}, %tid.x;')
+          back make-scalar(dst, make gpu-type.u32)
+        case local-id-y
+          firm dst, alloc-u32(state)
+          emit-inst(state, 'mov.u32 {dst}, %tid.y;')
+          back make-scalar(dst, make gpu-type.u32)
+        case local-id-z
+          firm dst, alloc-u32(state)
+          emit-inst(state, 'mov.u32 {dst}, %tid.z;')
+          back make-scalar(dst, make gpu-type.u32)
+        case workgroup-id-x
+          firm dst, alloc-u32(state)
+          emit-inst(state, 'mov.u32 {dst}, %ctaid.x;')
+          back make-scalar(dst, make gpu-type.u32)
+        case workgroup-id-y
+          firm dst, alloc-u32(state)
+          emit-inst(state, 'mov.u32 {dst}, %ctaid.y;')
+          back make-scalar(dst, make gpu-type.u32)
+        case workgroup-id-z
+          firm dst, alloc-u32(state)
+          emit-inst(state, 'mov.u32 {dst}, %ctaid.z;')
+          back make-scalar(dst, make gpu-type.u32)
+    case buffer-load
+      firm addr, emit-buffer-address(state, buffer, index, element-type)
+
+      sift element-type
+        case vec4f
+          firm r0, alloc-f32(state)
+          firm r1, alloc-f32(state)
+          firm r2, alloc-f32(state)
+          firm r3, alloc-f32(state)
+          emit-inst(state, 'ld.global.v4.f32 \{{r0}, {r1}, {r2}, {r3}\}, [{addr}];')
+
+          back
+            make ptx-value.vec4
+              bind rx, r0
+              bind ry, r1
+              bind rz, r2
+              bind rw, r3
+        miss
+          firm dst-val, alloc-for-type(state, element-type)
+          firm dst-reg, scalar-reg(dst-val)
+          firm suffix, ptx-scalar-suffix(element-type)
+          emit-inst(state, 'ld.global.{suffix} {dst-reg}, [{addr}];')
+
+          back dst-val
+    case unary
+      firm src-val, emit-ptx-expr(state, operand)
+
+      sift src-val
+        case vec4
+          back
+            make ptx-value.vec4
+              bind rx, emit-f32-unary-op(state, op, rx)
+              bind ry, emit-f32-unary-op(state, op, ry)
+              bind rz, emit-f32-unary-op(state, op, rz)
+              bind rw, emit-f32-unary-op(state, op, rw)
+        case scalar
+          firm src-reg, reg
+
+          sift op
+            case u32-to-f32
+              firm dst, alloc-f32(state)
+              emit-inst(state, 'cvt.rn.f32.u32 {dst}, {src-reg};')
+              back make-scalar(dst, make gpu-type.f32)
+            case i32-to-f32
+              firm dst, alloc-f32(state)
+              emit-inst(state, 'cvt.rn.f32.s32 {dst}, {src-reg};')
+              back make-scalar(dst, make gpu-type.f32)
+            case f32-to-u32
+              firm dst, alloc-u32(state)
+              emit-inst(state, 'cvt.rzi.u32.f32 {dst}, {src-reg};')
+              back make-scalar(dst, make gpu-type.u32)
+            case f32-to-i32
+              firm dst, alloc-s32(state)
+              emit-inst(state, 'cvt.rzi.s32.f32 {dst}, {src-reg};')
+              back make-scalar(dst, make gpu-type.i32)
+            case u32-to-i32
+              firm dst, alloc-s32(state)
+              emit-inst(state, 'mov.b32 {dst}, {src-reg};')
+              back make-scalar(dst, make gpu-type.i32)
+            case i32-to-u32
+              firm dst, alloc-u32(state)
+              emit-inst(state, 'mov.b32 {dst}, {src-reg};')
+              back make-scalar(dst, make gpu-type.u32)
+            case not-bool
+              firm dst, alloc-pred(state)
+              emit-inst(state, 'not.pred {dst}, {src-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            miss
+              fork test, gpu-type-is-float(value-type)
+                hold
+                  firm dst, emit-f32-unary-op(state, op, src-reg)
+                  back make-scalar(dst, make gpu-type.f32)
+
+              firm dst-s, alloc-s32(state)
+
+              sift op
+                case neg
+                  emit-inst(state, 'neg.s32 {dst-s}, {src-reg};')
+                case abs
+                  emit-inst(state, 'abs.s32 {dst-s}, {src-reg};')
+                miss
+                  halt gpu-compile-error
+                    bind detail, 'unsupported integer unary op in PTX backend'
+
+              back make-scalar(dst-s, value-type)
+    case binary
+      firm lhs-val, emit-ptx-expr(state, left)
+      firm rhs-val, emit-ptx-expr(state, right)
+      firm operand-ty, gpu-expr-type(left)
+
+      sift lhs-val
+        case vec4
+          back
+            make ptx-value.vec4
+              bind rx, emit-f32-binary-op(state, op, rx, vec4-lane-reg(rhs-val, 0))
+              bind ry, emit-f32-binary-op(state, op, ry, vec4-lane-reg(rhs-val, 1))
+              bind rz, emit-f32-binary-op(state, op, rz, vec4-lane-reg(rhs-val, 2))
+              bind rw, emit-f32-binary-op(state, op, rw, vec4-lane-reg(rhs-val, 3))
+        case scalar
+          firm lhs-reg, reg
+          firm rhs-reg, scalar-reg(rhs-val)
+          firm is-flt, gpu-type-is-float(operand-ty)
+          firm is-sgn, gpu-type-is-signed(operand-ty)
+
+          # Comparison and logical operators return a `.pred` register.
+          sift op
+            case eq
+              firm dst, alloc-pred(state)
+              firm suf, ptx-scalar-suffix(operand-ty)
+              emit-inst(state, 'setp.eq.{suf} {dst}, {lhs-reg}, {rhs-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            case ne
+              firm dst, alloc-pred(state)
+              fork test, is-flt
+                hold emit-inst(state, 'setp.neu.f32 {dst}, {lhs-reg}, {rhs-reg};')
+                miss
+                  firm suf, ptx-scalar-suffix(operand-ty)
+                  emit-inst(state, 'setp.ne.{suf} {dst}, {lhs-reg}, {rhs-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            case lt
+              firm dst, alloc-pred(state)
+              firm suf, ptx-scalar-suffix(operand-ty)
+              emit-inst(state, 'setp.lt.{suf} {dst}, {lhs-reg}, {rhs-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            case le
+              firm dst, alloc-pred(state)
+              firm suf, ptx-scalar-suffix(operand-ty)
+              emit-inst(state, 'setp.le.{suf} {dst}, {lhs-reg}, {rhs-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            case gt
+              firm dst, alloc-pred(state)
+              firm suf, ptx-scalar-suffix(operand-ty)
+              emit-inst(state, 'setp.gt.{suf} {dst}, {lhs-reg}, {rhs-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            case ge
+              firm dst, alloc-pred(state)
+              firm suf, ptx-scalar-suffix(operand-ty)
+              emit-inst(state, 'setp.ge.{suf} {dst}, {lhs-reg}, {rhs-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            case logic-and
+              firm dst, alloc-pred(state)
+              emit-inst(state, 'and.pred {dst}, {lhs-reg}, {rhs-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            case logic-or
+              firm dst, alloc-pred(state)
+              emit-inst(state, 'or.pred {dst}, {lhs-reg}, {rhs-reg};')
+              back make-scalar(dst, make gpu-type.bool)
+            miss
+              fork test, is-flt
+                hold
+                  firm dst, emit-f32-binary-op(state, op, lhs-reg, rhs-reg)
+                  back make-scalar(dst, make gpu-type.f32)
+
+              firm dst-val, alloc-for-type(state, value-type)
+              firm dst-reg, scalar-reg(dst-val)
+              firm suf, ptx-scalar-suffix(value-type)
+
+              sift op
+                case add
+                  emit-inst(state, 'add.{suf} {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case sub
+                  emit-inst(state, 'sub.{suf} {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case mul
+                  emit-inst(state, 'mul.lo.{suf} {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case div
+                  emit-inst(state, 'div.{suf} {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case rem
+                  emit-inst(state, 'rem.{suf} {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case min
+                  emit-inst(state, 'min.{suf} {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case max
+                  emit-inst(state, 'max.{suf} {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case bit-and
+                  emit-inst(state, 'and.b32 {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case bit-or
+                  emit-inst(state, 'or.b32 {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case shl
+                  emit-inst(state, 'shl.b32 {dst-reg}, {lhs-reg}, {rhs-reg};')
+                case shr
+                  fork test, is-sgn
+                    hold emit-inst(state, 'shr.s32 {dst-reg}, {lhs-reg}, {rhs-reg};')
+                    miss emit-inst(state, 'shr.u32 {dst-reg}, {lhs-reg}, {rhs-reg};')
+                miss
+                  halt gpu-compile-error
+                    bind detail, 'unsupported integer binary op in PTX backend'
+
+              back dst-val
+    case ternary
+      firm a-val, emit-ptx-expr(state, first)
+      firm b-val, emit-ptx-expr(state, second)
+      firm c-val, emit-ptx-expr(state, third)
+
+      fork test, gpu-type-is-float(value-type)
+        hold
+          sift value-type
+            case vec4f
+              sift op
+                case select
+                  firm cond-reg, scalar-reg(a-val)
+
+                  back
+                    make ptx-value.vec4
+                      bind rx, emit-f32-ternary-op(state, op, cond-reg, vec4-lane-reg(b-val, 0), vec4-lane-reg(c-val, 0))
+                      bind ry, emit-f32-ternary-op(state, op, cond-reg, vec4-lane-reg(b-val, 1), vec4-lane-reg(c-val, 1))
+                      bind rz, emit-f32-ternary-op(state, op, cond-reg, vec4-lane-reg(b-val, 2), vec4-lane-reg(c-val, 2))
+                      bind rw, emit-f32-ternary-op(state, op, cond-reg, vec4-lane-reg(b-val, 3), vec4-lane-reg(c-val, 3))
+                miss
+                  back
+                    make ptx-value.vec4
+                      bind rx, emit-f32-ternary-op(state, op, vec4-lane-reg(a-val, 0), vec4-lane-reg(b-val, 0), vec4-lane-reg(c-val, 0))
+                      bind ry, emit-f32-ternary-op(state, op, vec4-lane-reg(a-val, 1), vec4-lane-reg(b-val, 1), vec4-lane-reg(c-val, 1))
+                      bind rz, emit-f32-ternary-op(state, op, vec4-lane-reg(a-val, 2), vec4-lane-reg(b-val, 2), vec4-lane-reg(c-val, 2))
+                      bind rw, emit-f32-ternary-op(state, op, vec4-lane-reg(a-val, 3), vec4-lane-reg(b-val, 3), vec4-lane-reg(c-val, 3))
+            miss
+              firm dst, emit-f32-ternary-op(state, op, scalar-reg(a-val), scalar-reg(b-val), scalar-reg(c-val))
+              back make-scalar(dst, make gpu-type.f32)
+
+      firm dst-val, alloc-for-type(state, value-type)
+      firm dst-reg, scalar-reg(dst-val)
+      firm suf, ptx-scalar-suffix(value-type)
+      firm a-reg, scalar-reg(a-val)
+      firm b-reg, scalar-reg(b-val)
+      firm c-reg, scalar-reg(c-val)
+
+      sift op
+        case clamp
+          firm tmp-val, alloc-for-type(state, value-type)
+          firm tmp-reg, scalar-reg(tmp-val)
+          emit-inst(state, 'max.{suf} {tmp-reg}, {a-reg}, {b-reg};')
+          emit-inst(state, 'min.{suf} {dst-reg}, {tmp-reg}, {c-reg};')
+        case select
+          emit-inst(state, 'selp.{suf} {dst-reg}, {b-reg}, {c-reg}, {a-reg};')
+        case fma
+          emit-inst(state, 'mad.lo.{suf} {dst-reg}, {a-reg}, {b-reg}, {c-reg};')
+
+      back dst-val
+
+# ---- PTX Statement Emission ----
+
+task emit-ptx-stmts, mark private
+  take state, like ptx-state
+  take statements, like list, like gpu-stmt
+  like number
+
+  walk statements
+    take statement
+
+    sift statement
+      case let-local
+        firm evaluated, emit-ptx-expr(state, value)
+        state.locals.set(name, evaluated)
+      case var-local
+        firm initial, emit-ptx-expr(state, value)
+        firm slot, alloc-for-type(state, value-type)
+        emit-copy(state, slot, initial)
+        state.locals.set(name, slot)
+      case assign-local
+        fork test, not(state.locals.has(name))
+          hold
+            halt gpu-compile-error
+              bind detail, 'assign to undefined local in PTX backend: {name}'
+
+        firm target-slot, state.locals.get-or(name, make-scalar('', make gpu-type.f32))
+        firm rhs-val, emit-ptx-expr(state, value)
+        emit-copy(state, target-slot, rhs-val)
+      case buffer-store
+        firm addr, emit-buffer-address(state, buffer, index, element-type)
+        firm store-val, emit-ptx-expr(state, value)
+
+        sift store-val
+          case vec4
+            emit-inst(state, 'st.global.v4.f32 [{addr}], \{{rx}, {ry}, {rz}, {rw}\};')
+          case scalar
+            firm suf, ptx-scalar-suffix(element-type)
+            emit-inst(state, 'st.global.{suf} [{addr}], {reg};')
+      case if-stmt
+        firm cond-reg, scalar-reg(emit-ptx-expr(state, condition))
+        firm has-else, is-above(else-body.length, 0)
+        firm end-label, alloc-label(state, 'endif')
+
+        fork test, has-else
+          hold
+            firm else-label, alloc-label(state, 'else')
+            emit-inst(state, '@!{cond-reg} bra {else-label};')
+            emit-ptx-stmts(state, then-body)
+            emit-inst(state, 'bra {end-label};')
+            emit-label(state, else-label)
+            emit-ptx-stmts(state, else-body)
+            emit-label(state, end-label)
+          miss
+            emit-inst(state, '@!{cond-reg} bra {end-label};')
+            emit-ptx-stmts(state, then-body)
+            emit-label(state, end-label)
+      case for-range
+        firm start-reg, scalar-reg(emit-ptx-expr(state, start))
+        firm end-reg, scalar-reg(emit-ptx-expr(state, end))
+        firm idx-reg, alloc-u32(state)
+        emit-inst(state, 'mov.u32 {idx-reg}, {start-reg};')
+
+        state.locals.set(index-name, make-scalar(idx-reg, make gpu-type.u32))
+
+        firm loop-label, alloc-label(state, 'loop')
+        firm done-label, alloc-label(state, 'done')
+
+        emit-label(state, loop-label)
+        firm cond-reg, alloc-pred(state)
+        emit-inst(state, 'setp.lt.u32 {cond-reg}, {idx-reg}, {end-reg};')
+        emit-inst(state, '@!{cond-reg} bra {done-label};')
+        emit-ptx-stmts(state, body)
+        emit-inst(state, 'add.u32 {idx-reg}, {idx-reg}, 1;')
+        emit-inst(state, 'bra {loop-label};')
+        emit-label(state, done-label)
+      case barrier
+        emit-inst(state, 'bar.sync 0;')
+      case return-stmt
+        emit-inst(state, 'ret;')
+
+  back 0
+
+# ---- Public NVIDIA PTX 8.0 Entry Point ----
+
+# Compile `kernel` to complete NVIDIA PTX 8.0 (`sm_80`, 64-bit) assembly.
+task emit-ptx
+  take kernel, like gpu-kernel
+  like text
+
+  validate-gpu-kernel(kernel)
+
+  firm body-sink, make-text-sink()
+  push-indent(body-sink)
+
+  flex state
+    make ptx-state
+      bind body, body-sink
+      bind next-pred, 0
+      bind next-u32, 0
+      bind next-s32, 0
+      bind next-u64, 0
+      bind next-f32, 0
+      bind next-label, 0
+      bind buffer-regs, make hash
+      bind locals, make hash
+
+  # Load 64-bit device pointers for every bound storage buffer.
+  walk kernel.buffers
+    take buf
+
+    firm base-reg, alloc-u64(state)
+    emit-inst(state, 'ld.param.u64 {base-reg}, [param_{buf.name}];')
+    state.buffer-regs.set(buf.name, base-reg)
+
+  emit-ptx-stmts(state, kernel.body)
+  emit-inst(state, 'ret;')
+
+  # Assemble header, `.visible .entry` signature, exact `.reg` counts, and body.
+  firm out, make-text-sink()
+  write-text(out, '.version 8.0')
+  write-line(out)
+  write-text(out, '.target sm_80')
+  write-line(out)
+  write-text(out, '.address_size 64')
+  write-line(out)
+  write-line(out)
+  write-text(out, '// workgroup_size({kernel.workgroup-x}, {kernel.workgroup-y}, {kernel.workgroup-z})')
+  write-line(out)
+  write-text(out, '.visible .entry {kernel.name}(')
+
+  fork test, is-above(kernel.buffers.length, 0)
+    hold
+      push-indent(out)
+      flex buf-index, 0
+
+      walk kernel.buffers
+        take buf
+
+        write-line(out)
+        write-text(out, '.param .u64 param_{buf.name}')
+
+        fork test, is-below(add(buf-index, 1), kernel.buffers.length)
+          hold write-text(out, ',')
+
+        save buf-index, add(buf-index, 1)
+
+      pop-indent(out)
+      write-line(out)
+
+  write-text(out, ')')
+  write-line(out)
+  write-text(out, '\{')
+  push-indent(out)
+
+  fork test, is-above(state.next-pred, 0)
+    hold
+      write-line(out)
+      write-text(out, '.reg .pred %p<{state.next-pred}>;')
+
+  fork test, is-above(state.next-u32, 0)
+    hold
+      write-line(out)
+      write-text(out, '.reg .u32 %r<{state.next-u32}>;')
+
+  fork test, is-above(state.next-s32, 0)
+    hold
+      write-line(out)
+      write-text(out, '.reg .s32 %rs<{state.next-s32}>;')
+
+  fork test, is-above(state.next-u64, 0)
+    hold
+      write-line(out)
+      write-text(out, '.reg .u64 %rd<{state.next-u64}>;')
+
+  fork test, is-above(state.next-f32, 0)
+    hold
+      write-line(out)
+      write-text(out, '.reg .f32 %f<{state.next-f32}>;')
+
+  write-text(out, finish-text(body-sink))
+  pop-indent(out)
+  write-line(out)
+  write-text(out, '\}')
+  write-line(out)
+
+  back finish-text(out)
