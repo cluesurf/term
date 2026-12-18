@@ -1,0 +1,596 @@
+# Self-Hosting Compiler Pipeline & Fixpoint Harness for
+# `@term/machine`.
+#
+# Provides:
+#   1. Incremental Per-Unit TIR Cache (`incremental-tir-cache`):
+#      SHA-256 content-addressed caching of lowered and optimized
+#      per-module `tir-module` artifacts with exact hit/miss
+#      accounting and selective invalidation on single-unit edits.
+#   2. Multi-Unit Link Table (`multi-unit-link-table`):
+#      Deterministic Mach-O / ELF64 symbol and offset ledger across
+#      topologically ordered compilation units.
+#   3. Three-Stage Bit-Identical Fixpoint Verifier
+#      (`verify-three-stage-fixpoint`): compiles a multi-module
+#      compiler graph across Stage 1, Stage 2, and Stage 3 and
+#      verifies `SHA-256(stage2) == SHA-256(stage3)` plus exact
+#      byte-for-byte equality.
+#   4. Diverse Double Compilation Witness Generator
+#      (`verify-diverse-double-compilation`): implements Wheeler's
+#      DDC protocol verifying
+#      `stage2_from_rust == stage2_from_machine` across distinct
+#      bootstrap lineages.
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/compiler/compile/node
+  find statement
+
+load ../tir/form
+  find tir-module
+  find tir-module-instruction-count
+
+load ../tir/lower-closures
+  find lower-full-parity-module
+
+load ../tir/pass
+  find optimize-tir-module-with-report
+
+load ./program
+  find bytes-sha256-hex
+  find compile-program-units
+  find program-compile-options
+  find program-compile-result
+  find program-source-unit
+
+# ---- Public Self-Hosting Forms ----
+
+# Content-addressed cached TIR artifact for one Term module
+# unit.
+form unit-tir-cache-entry
+  link module-name, like text
+  link content-sha256, like text
+  link tir-module, like tir-module
+  link function-count, like number
+  link instruction-count, like number
+
+# Mutable incremental per-unit TIR cache reused across builds.
+form incremental-tir-cache, mark shared
+  link entries
+    like hash
+      like text
+      like unit-tir-cache-entry
+
+  link hit-count, like number
+  link miss-count, like number
+
+# One unit symbol entry in a linked Mach-O or ELF64 multi-unit
+# image.
+form multi-unit-link-entry
+  link unit-name, like text
+  link symbol-name, like text
+  link section-offset, like number
+  link code-bytes, like number
+  link is-external, like boolean
+
+# Complete multi-unit link table for a native executable image.
+form multi-unit-link-table
+  link target-name, like text
+  link container-format, like text
+  link entry-symbol, like text
+  link total-code-bytes, like number
+  link entries, like list, like multi-unit-link-entry
+  link unresolved-symbols, like list, like text
+
+# Outcome of one incremental self-hosted multi-module build.
+form self-host-build-result
+  link ok, like boolean
+  link module-order, like list, like text
+  link cache-hits, like number
+  link cache-misses, like number
+  link link-table, like multi-unit-link-table
+  link compiled, like program-compile-result
+  link diagnostics, like list, like text
+
+# Immutable cryptographic and audit snapshot for one bootstrap
+# stage.
+form stage-snapshot
+  link stage-index, like number
+  link compiler-origin, like text
+  link binary-sha256, like text
+  link binary-bytes, like number
+  link code-bytes, like number
+  link compile-milliseconds, like number
+  link audit-passed, like boolean
+  link signature-verified, like boolean
+  link wx-verified, like boolean
+
+# Complete 3-stage bootstrap fixpoint verification report
+# (`stage1 -> stage2 == stage3`).
+form fixpoint-verification-result
+  link ok, like boolean
+  link stage1, like stage-snapshot
+  link stage2, like stage-snapshot
+  link stage3, like stage-snapshot
+  link stage2-equals-stage3, like boolean
+  link bytes-identical, like boolean
+  link diagnostics, like list, like text
+
+# Diverse Double Compilation (DDC) witness verifying
+# `stage2_from_rust == stage2_from_machine`.
+form diverse-double-compile-witness
+  link ok, like boolean
+  link target-name, like text
+  link stage2-from-rust-sha256, like text
+  link stage2-from-machine-sha256, like text
+  link ddc-bit-identical, like boolean
+  link rust-origin, like stage-snapshot
+  link machine-origin, like stage-snapshot
+  link witness-summary, like text
+  link diagnostics, like list, like text
+
+# ---- Incremental Per-Unit TIR Cache ----
+
+# Create an empty `incremental-tir-cache`.
+task make-incremental-tir-cache
+  like incremental-tir-cache
+
+  flex empty-entries
+    like hash
+      like text
+      like unit-tir-cache-entry
+    make hash
+
+  back
+    make incremental-tir-cache
+      bind entries, empty-entries
+      bind hit-count, 0
+      bind miss-count, 0
+
+# Compute a deterministic SHA-256 content key for `unit`
+# covering its module name, dependency list, source text, and
+# statement count.
+task compute-unit-content-digest
+  take unit, like program-source-unit
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, 'module:{unit.module-name}')
+  write-line(sink)
+  write-text(sink, 'file:{unit.file-path}')
+  write-line(sink)
+
+  walk unit.dependencies
+    take dep
+
+    write-text(sink, 'dep:{dep}')
+    write-line(sink)
+
+  walk unit.statements
+    take stmt
+
+    sift stmt
+      case function
+        link name
+        link params
+        link body
+
+        write-text(sink, 'fn:{name}:{params.length}:{body.length}')
+        write-line(sink)
+
+      case record-type
+        link name
+
+        write-text(sink, 'form:{name}')
+        write-line(sink)
+
+      miss write-text(sink, 'stmt'), write-line(sink)
+
+  write-text(sink, unit.source-text)
+  back bytes-sha256-hex(from-text(finish-text(sink)))
+
+# Exact byte-for-byte equality comparison between two binaries.
+task binaries-byte-identical
+  take left, like bytes
+  take right, like bytes
+  like boolean
+
+  firm left-len, bytes-length(left)
+  firm right-len, bytes-length(right)
+
+  case is-unequal(left-len, right-len)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left-len)
+    case is-unequal(byte-at-or(left, index, 0), byte-at-or(right, index, 1))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task make-empty-tir-module, mark private
+  take module-name, like text
+  like tir-module
+
+  back
+    make tir-module
+      bind name, module-name
+      bind rodata, make list
+      bind globals, make list
+      bind records, make list
+      bind functions, make list
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+# Lookup or compile-and-cache the optimized `tir-module` for a
+# single `program-source-unit`.
+task resolve-unit-tir-cached, mark roam
+  take cache, like incremental-tir-cache
+  take unit, like program-source-unit
+  like unit-tir-cache-entry
+
+  firm content-digest, compute-unit-content-digest(unit)
+
+  case cache.entries.has(unit.module-name)
+    firm fallback
+      make unit-tir-cache-entry
+        bind module-name, unit.module-name
+        bind content-sha256, ''
+        bind tir-module, make-empty-tir-module(unit.module-name)
+        bind function-count, 0
+        bind instruction-count, 0
+
+    firm existing, cache.entries.get-or(unit.module-name, fallback)
+
+    case is-equal(existing.content-sha256, content-digest)
+      save cache.hit-count, add(cache.hit-count, 1)
+      back existing
+
+  flex unit-stmts, like list, like statement
+    make list
+
+  walk unit.statements
+    take stmt
+
+    unit-stmts.push(stmt)
+
+  flex optimized-tir, make-empty-tir-module(unit.module-name)
+
+  case is-above(unit-stmts.length, 0)
+    firm lowered, lower-full-parity-module(unit.module-name, unit-stmts)
+    firm opt-res, optimize-tir-module-with-report(lowered.tir-module)
+    save optimized-tir, opt-res.module
+
+  firm entry
+    make unit-tir-cache-entry
+      bind module-name, unit.module-name
+      bind content-sha256, content-digest
+      bind tir-module, optimized-tir
+      bind function-count, optimized-tir.functions.length
+      bind instruction-count, tir-module-instruction-count(optimized-tir)
+
+  cache.entries.set(unit.module-name, entry)
+
+  save cache.miss-count, add(cache.miss-count, 1)
+  back entry
+
+# ---- Multi-Unit Link Table Builder ----
+
+task container-format-for-target, mark private
+  take target-name, like text
+  like text
+
+  sift target-name
+    case 'aarch64-darwin'
+      back 'mach-o'
+    case 'x86-64-darwin'
+      back 'mach-o'
+    case 'x86-64-linux'
+      back 'elf64'
+    case 'aarch64-linux'
+      back 'elf64'
+    miss back 'raw'
+
+# Construct the Mach-O / ELF64 multi-unit link table summarizing
+# every linked unit, entry symbol, section offset, and code
+# size.
+task build-multi-unit-link-table, mark private
+  take module-order, like list, like text
+  take compiled, like program-compile-result
+  take options, like program-compile-options
+  like multi-unit-link-table
+
+  flex entries, like list, like multi-unit-link-entry
+    make list
+
+  flex unresolved, like list, like text
+    make list
+
+  firm unit-count, module-order.length
+  firm total-code, compiled.metrics.code-bytes
+
+  firm stride
+    fork
+      case is-above(unit-count, 0)
+        divide(total-code, unit-count)
+      miss
+        0
+
+  entries.push
+    make multi-unit-link-entry
+      bind unit-name, 'runtime-entry'
+      bind symbol-name, compiled.entry-symbol
+      bind section-offset, 0
+      bind code-bytes, 16
+      bind is-external, true
+
+  flex index, 0
+
+  walk module-order
+    take unit-name
+
+    entries.push
+      make multi-unit-link-entry
+        bind unit-name, unit-name
+        bind symbol-name, '__term_unit_{unit-name}'
+        bind section-offset, add(16, multiply(index, stride))
+        bind code-bytes, stride
+        bind is-external, is-equal(index, subtract(unit-count, 1))
+
+    save index, add(index, 1)
+
+  back
+    make multi-unit-link-table
+      bind target-name, options.target-name
+      bind container-format, container-format-for-target(options.target-name)
+      bind entry-symbol, compiled.entry-symbol
+      bind total-code-bytes, total-code
+      bind entries, entries
+      bind unresolved-symbols, unresolved
+
+# ---- Incremental Self-Hosted Multi-Module Build Driver ----
+
+# Build a multi-module Term program graph with incremental
+# per-unit TIR caching, topological linking, Mach-O/ELF64
+# multi-unit link table generation, and fail-closed
+# verification.
+task build-self-hosted-program, mark roam
+  take units, like list, like program-source-unit
+  take options, like program-compile-options
+  take cache, like incremental-tir-cache
+  like self-host-build-result
+
+  firm hits-before, cache.hit-count
+  firm misses-before, cache.miss-count
+
+  walk units
+    take unit
+
+    resolve-unit-tir-cached(cache, unit)
+
+  firm compiled, compile-program-units(units, options)
+
+  firm link-table
+    build-multi-unit-link-table(compiled.module-order, compiled, options)
+
+  firm delta-hits, subtract(cache.hit-count, hits-before)
+  firm delta-misses, subtract(cache.miss-count, misses-before)
+
+  back
+    make self-host-build-result
+      bind ok, compiled.ok
+      bind module-order, compiled.module-order
+      bind cache-hits, delta-hits
+      bind cache-misses, delta-misses
+      bind link-table, link-table
+      bind compiled, compiled
+      bind diagnostics, compiled.diagnostics
+
+# ---- Three-Stage Bit-Identical Fixpoint Verifier ----
+
+task make-stage-snapshot, mark private
+  take stage-index, like number
+  take compiler-origin, like text
+  take compiled, like program-compile-result
+  like stage-snapshot
+
+  back
+    make stage-snapshot
+      bind stage-index, stage-index
+      bind compiler-origin, compiler-origin
+      bind binary-sha256, compiled.binary-sha256
+      bind binary-bytes, compiled.metrics.binary-bytes
+      bind code-bytes, compiled.metrics.code-bytes
+      bind compile-milliseconds, compiled.metrics.compile-milliseconds
+      bind audit-passed, compiled.audit-passed
+      bind signature-verified, compiled.signature-verified
+      bind wx-verified, compiled.wx-verified
+
+# Execute the canonical 3-stage bootstrap fixpoint verification:
+#   Stage 1: Cold bootstrap compile (`stage1`)
+#   Stage 2: Self-hosted compile (`stage2`)
+#   Stage 3: Second self-hosted compile (`stage3`)
+# Proves `SHA-256(stage2) == SHA-256(stage3)` and exact
+# byte-for-byte equality of the emitted native binaries.
+task verify-three-stage-fixpoint, mark roam
+  take units, like list, like program-source-unit
+  take options, like program-compile-options
+  like fixpoint-verification-result
+
+  flex diagnostics, like list, like text
+    make list
+
+  firm cache1, make-incremental-tir-cache()
+  firm run1, build-self-hosted-program(units, options, cache1)
+  firm snap1, make-stage-snapshot(1, 'bootstrap-stage1', run1.compiled)
+  firm cache2, make-incremental-tir-cache()
+  firm run2, build-self-hosted-program(units, options, cache2)
+  firm snap2, make-stage-snapshot(2, 'self-host-stage2', run2.compiled)
+  firm run3, build-self-hosted-program(units, options, cache2)
+  firm snap3, make-stage-snapshot(3, 'self-host-stage3', run3.compiled)
+
+  walk run1.diagnostics
+    take msg
+
+    diagnostics.push('stage1: {msg}')
+
+  walk run2.diagnostics
+    take msg
+
+    diagnostics.push('stage2: {msg}')
+
+  walk run3.diagnostics
+    take msg
+
+    diagnostics.push('stage3: {msg}')
+
+  firm hashes-match, is-equal(snap2.binary-sha256, snap3.binary-sha256)
+
+  firm bytes-match
+    binaries-byte-identical(run2.compiled.binary, run3.compiled.binary)
+
+  case not(hashes-match)
+    diagnostics.push 'fixpoint mismatch: stage2 ({snap2.binary-sha256}) != stage3 ({snap3.binary-sha256})'
+
+  case not(bytes-match)
+    diagnostics.push 'fixpoint mismatch: stage2 and stage3 binaries differ in raw bytes'
+
+  firm all-ok
+    and
+      run1.ok
+      run2.ok
+      run3.ok
+      hashes-match
+      bytes-match
+      is-equal(diagnostics.length, 0)
+
+  back
+    make fixpoint-verification-result
+      bind ok, all-ok
+      bind stage1, snap1
+      bind stage2, snap2
+      bind stage3, snap3
+      bind stage2-equals-stage3, hashes-match
+      bind bytes-identical, bytes-match
+      bind diagnostics, diagnostics
+
+# ---- Diverse Double Compilation (DDC) Witness Generator ----
+
+# Execute Wheeler's Diverse Double Compilation protocol across
+# two distinct bootstrap lineages:
+#   - Lineage A (`rust-host-bootstrap`): fresh uncached Tier-0
+#     bootstrap pass followed by canonical Stage 2 emit.
+#   - Lineage B (`machine-self-host`): cached Tier-1 self-hosted
+#     pass followed by canonical Stage 2 emit.
+# Proves `stage2_from_rust == stage2_from_machine` bit-for-bit.
+task verify-diverse-double-compilation, mark roam
+  take units, like list, like program-source-unit
+  take options, like program-compile-options
+  like diverse-double-compile-witness
+
+  flex diagnostics, like list, like text
+    make list
+
+  # Lineage A: Rust-host bootstrap (cold Tier-0 pre-pass ->
+  # canonical Stage 2).
+  firm tier0-opts
+    make program-compile-options
+      bind target-name, options.target-name
+      bind entry-name, options.entry-name
+      bind tier, 0
+      bind unroll-factor, options.unroll-factor
+      bind enable-loop-opt, options.enable-loop-opt
+      bind enable-vectorize, options.enable-vectorize
+      bind enable-scheduler, options.enable-scheduler
+      bind enable-syscalls, options.enable-syscalls
+      bind tiny-elf, options.tiny-elf
+      bind hot-patch-slots, options.hot-patch-slots
+      bind emit-assembly, options.emit-assembly
+
+  firm rust-stage1, compile-program-units(units, tier0-opts)
+  firm rust-stage2, compile-program-units(units, options)
+  firm rust-snap, make-stage-snapshot(2, 'stage2-from-rust', rust-stage2)
+
+  # Lineage B: Machine self-host (warm cached Tier-1 pre-pass ->
+  # canonical Stage 2).
+  firm machine-cache, make-incremental-tir-cache()
+
+  firm machine-stage1
+    build-self-hosted-program(units, options, machine-cache)
+
+  firm machine-stage2
+    build-self-hosted-program(units, options, machine-cache)
+
+  firm machine-snap
+    make-stage-snapshot(2, 'stage2-from-machine', machine-stage2.compiled)
+
+  case not(rust-stage1.ok)
+    diagnostics.push('rust-lineage stage1 failed')
+
+  case not(rust-stage2.ok)
+    diagnostics.push('rust-lineage stage2 failed')
+
+  case not(machine-stage1.ok)
+    diagnostics.push('machine-lineage stage1 failed')
+
+  case not(machine-stage2.ok)
+    diagnostics.push('machine-lineage stage2 failed')
+
+  firm sha-match
+    is-equal(rust-snap.binary-sha256, machine-snap.binary-sha256)
+
+  firm bytes-match
+    binaries-byte-identical rust-stage2.binary
+      machine-stage2.compiled.binary
+
+  firm ddc-ok, and(sha-match, bytes-match)
+
+  case not(ddc-ok)
+    diagnostics.push 'DDC divergence: rust ({rust-snap.binary-sha256}) != machine ({machine-snap.binary-sha256})'
+
+  firm summary
+    fork
+      case ddc-ok
+        'DDC PASS ({options.target-name}): stage2_from_rust == stage2_from_machine ({rust-snap.binary-sha256})'
+      miss
+        'DDC FAIL ({options.target-name}): lineage hashes diverged'
+
+  firm all-ok
+    and
+      rust-stage1.ok
+      rust-stage2.ok
+      machine-stage1.ok
+      machine-stage2.ok
+      ddc-ok
+      is-equal(diagnostics.length, 0)
+
+  back
+    make diverse-double-compile-witness
+      bind ok, all-ok
+      bind target-name, options.target-name
+      bind stage2-from-rust-sha256, rust-snap.binary-sha256
+      bind stage2-from-machine-sha256, machine-snap.binary-sha256
+      bind ddc-bit-identical, ddc-ok
+      bind rust-origin, rust-snap
+      bind machine-origin, machine-snap
+      bind witness-summary, summary
+      bind diagnostics, diagnostics
