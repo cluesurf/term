@@ -1,0 +1,2103 @@
+# Comprehensive verification suite for Stage 3 (LIR, Multi-Width
+# Legalizer, Multi-ABI Frame Lowering) and Stage 4 (Liveness,
+# Tier 0 LSRA, Tier 1 Coalescing/Splitting/Remat, and Tier C
+# Whole-Program Retro Zero-Page Allocation).
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/maybe
+  find maybe
+
+load ../../code/lir/form
+  find reg-class
+  find target-tier
+  find endianness
+  find abi-kind
+  find reloc-kind
+  find cond-code
+  find trap-kind
+  find vreg
+  find operand
+  find lir-op
+  find target-spec
+  find lir-inst
+  find lir-block
+  find lir-param
+  find lir-function
+  find lir-module
+  find make-vreg
+  find make-vreg-fixed
+  find make-vreg-remat
+  find make-inst
+  find target-aarch64-darwin
+  find target-aarch64-linux
+  find target-x86-64-linux
+  find target-x86-64-darwin
+  find target-x86-64-windows
+  find target-riscv64
+  find target-wasm32
+  find target-x86-32
+  find target-armv7
+  find target-riscv32
+  find target-m68k
+  find target-avr
+  find target-z80
+  find target-6502
+  find target-by-name
+
+load ../../code/lir/legalize
+  find legalize-function
+  find legalize-module
+  find limb-count-for
+  find soft-float-callee
+
+load ../../code/lir/abi
+  find param-location
+  find return-location
+  find frame-plan
+  find align-up
+  find map-abi-params
+  find map-abi-return
+  find plan-function-frame
+  find lower-abi-prologue-epilogue
+
+load ../../code/regalloc/liveness
+  find live-interval
+  find block-liveness
+  find liveness-result
+  find compute-liveness
+  find intervals-overlap
+
+load ../../code/regalloc/linear-scan
+  find reg-assignment
+  find alloc-result
+  find assigned-preg-of
+  find allocate-linear-scan
+
+load ../../code/regalloc/coalesce
+  find tier1-alloc-result
+  find zp-function-allocation
+  find zp-program-result
+  find allocate-coalescing
+  find allocate-zero-page-program
+
+# Helper: build a binary instruction `dst = op(left, right)`.
+task make-bin-inst
+  take id, like number
+  take op, like lir-op
+  take dst, like vreg
+  take left, like vreg
+  take right, like vreg
+  take width, like number
+  like lir-inst
+
+  flex defs, make list
+  defs.push(dst)
+
+  flex uses, make list
+
+  uses.push(left)
+  uses.push(right)
+
+  flex ops, make list
+
+  ops.push make operand.reg, bind value, dst
+  ops.push make operand.reg, bind value, left
+  ops.push make operand.reg, bind value, right
+
+  back
+    make-inst
+      bind id, id
+      bind op, op
+      bind defs, defs
+      bind uses, uses
+      bind operands, ops
+      bind width, width
+
+# Helper: build a unary `mov` / `fneg` / `itof` instruction.
+task make-unary-inst
+  take id, like number
+  take op, like lir-op
+  take dst, like vreg
+  take src, like vreg
+  take width, like number
+  like lir-inst
+
+  flex defs, make list
+  defs.push(dst)
+
+  flex uses, make list
+  uses.push(src)
+
+  flex ops, make list
+
+  ops.push make operand.reg, bind value, dst
+  ops.push make operand.reg, bind value, src
+
+  back
+    make-inst
+      bind id, id
+      bind op, op
+      bind defs, defs
+      bind uses, uses
+      bind operands, ops
+      bind width, width
+
+# Helper: build a `mov-imm` instruction loading `imm-val`.
+task make-imm-inst
+  take id, like number
+  take dst, like vreg
+  take imm-val, like number
+  take width, like number
+  like lir-inst
+
+  flex defs, make list
+  defs.push(dst)
+
+  flex ops, make list
+
+  ops.push make operand.reg, bind value, dst
+  ops.push
+    make operand.imm
+      bind value, imm-val
+      bind width, width
+
+  back
+    make-inst
+      bind id, id
+      bind op, make lir-op.mov-imm
+      bind defs, defs
+      bind uses, make list
+      bind operands, ops
+      bind width, width
+
+# Helper: build a `call-direct` instruction invoking `callee`.
+task make-call-inst
+  take id, like number
+  take callee, like text
+  take defs, like list, like vreg
+  take uses, like list, like vreg
+  take width, like number
+  like lir-inst
+
+  firm no-cond, like maybe, like cond-code
+    make none
+  firm no-block, like maybe, like number
+    make none
+  firm no-trap, like maybe, like trap-kind
+    make none
+  flex ops, make list
+
+  ops.push
+    make operand.sym
+      bind name, callee
+      bind reloc, make reloc-kind.pcrel32
+      bind addend, 0
+
+  back
+    make lir-inst
+      bind id, id
+      bind op, make lir-op.call-direct
+      bind defs, defs
+      bind uses, uses
+      bind operands, ops
+      bind width, width
+      bind cond, no-cond
+      bind target-block, no-block
+      bind fallthrough-block, no-block
+      bind callee, make some, bind value, callee
+      bind trap, no-trap
+      bind clobbers, make list
+      bind is-copy, false
+
+# Helper: build a `ret` instruction returning `val`.
+task make-ret-inst
+  take id, like number
+  take val, like vreg
+  like lir-inst
+
+  flex uses, make list
+  uses.push(val)
+
+  flex ops, make list
+
+  ops.push make operand.reg, bind value, val
+
+  back
+    make-inst
+      bind id, id
+      bind op, make lir-op.ret
+      bind defs, make list
+      bind uses, uses
+      bind operands, ops
+      bind width, val.width
+
+# Helper: check whether `needle` appears in a number list.
+task list-contains-num
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, needle)
+      hold back true
+
+  back false
+
+# Helper: find a `live-interval` by `vreg-id`.
+task find-interval
+  take intervals, like list, like live-interval
+  take vid, like number
+  like maybe, like live-interval
+
+  walk intervals
+    take iv
+
+    fork test, is-equal(iv.vreg-id, vid)
+      hold back make some, bind value, iv
+
+  back make none
+
+# Helper: count instructions matching opcode tag across a
+# function.
+task count-op-name
+  take func, like lir-function
+  take target-op, like lir-op
+  like number
+
+  flex total, 0
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      fork test, is-equal(op-tag(inst.op), op-tag(target-op))
+        hold
+          save total, add(total, 1)
+
+  back total
+
+task op-tag
+  take op, like lir-op
+  like number
+
+  sift op
+    case add
+      back 1
+    case adc
+      back 2
+    case sub
+      back 3
+    case sbc
+      back 4
+    case mul-lo
+      back 5
+    case mul-hi
+      back 6
+    case call-direct
+      back 7
+    case trap
+      back 8
+    case br-cond
+      back 9
+    case fadd
+      back 10
+    case fmul
+      back 11
+    case fdiv
+      back 12
+    case itof
+      back 13
+    case mov-imm
+      back 14
+    case mem-load
+      back 15
+    case bit-xor
+      back 16
+    miss back 0
+
+# Helper: build a 24-simultaneous-live-variable function. When
+# `include-remat-and-moves` is true, 6 of the 24 live values are
+# single-def `mov-imm` constants and 4 non-interfering `mov`
+# copies are included to exercise Tier 1 remat & coalescing.
+task build-high-pressure-24-function
+  take include-remat-and-moves, like boolean
+  like lir-function
+
+  firm gpr, make reg-class.gpr
+  firm op-add, make lir-op.add
+  firm op-mov, make lir-op.mov
+  firm p0, make-vreg(0, gpr, 64)
+  firm p1, make-vreg(1, gpr, 64)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, p0
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, p1
+      bind width, 64
+      bind is-float, false
+
+  flex insts, make list
+  flex next-id, 0
+  flex live-regs, make list
+
+  # Create 24 distinct live virtual registers (`v2..v25`).
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, 24)
+    hook hold
+      firm vid, add(i, 2)
+      firm v, make-vreg(vid, gpr, 64)
+
+      live-regs.push(v)
+
+      fork test, and(include-remat-and-moves, is-minimum(i, 18))
+        hold
+          insts.push(make-imm-inst(next-id, v, multiply(add(i, 1), 17), 64))
+
+          save next-id, add(next-id, 1)
+        miss
+          insts.push
+            make-bin-inst
+              bind id, next-id
+              bind op, op-add
+              bind dst, v
+              bind left, p0
+              bind right, p1
+              bind width, 64
+
+          save next-id, add(next-id, 1)
+
+      save i, add(i, 1)
+
+  # Accumulate all 24 live variables so every single one of
+  # `v2..v25` is simultaneously live at the midpoint.
+  flex acc, make-vreg(30, gpr, 64)
+
+  insts.push
+    make-bin-inst
+      bind id, next-id
+      bind op, op-add
+      bind dst, acc
+      bind left, live-regs.get(0)
+      bind right, live-regs.get(1)
+      bind width, 64
+
+  save next-id, add(next-id, 1)
+  flex k, 2
+
+  walk test
+    hook test, is-below(k, 24)
+    hook hold
+      firm next-acc, make-vreg(add(30, k), gpr, 64)
+
+      insts.push
+        make-bin-inst
+          bind id, next-id
+          bind op, op-add
+          bind dst, next-acc
+          bind left, acc
+          bind right, live-regs.get(k)
+          bind width, 64
+
+      save next-id, add(next-id, 1)
+      save acc, next-acc
+      save k, add(k, 1)
+
+  # Optional non-interfering move chain at exit for coalescing.
+  fork test, include-remat-and-moves
+    hold
+      flex chain-idx, 0
+
+      walk test
+        hook test, is-below(chain-idx, 4)
+        hook hold
+          firm copy-dst, make-vreg(add(60, chain-idx), gpr, 64)
+
+          insts.push
+            make-unary-inst
+              bind id, next-id
+              bind op, op-mov
+              bind dst, copy-dst
+              bind src, acc
+              bind width, 64
+
+          save next-id, add(next-id, 1)
+          save acc, copy-dst
+          save chain-idx, add(chain-idx, 1)
+
+  insts.push(make-ret-inst(next-id, acc))
+
+  save next-id, add(next-id, 1)
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  back
+    make lir-function
+      bind name, 'high_pressure_24'
+      bind params, params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 70
+      bind next-inst-id, next-id
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+# Helper: build a small 6502 function with `live-count`
+# simultaneously live 8-bit virtual registers and optional
+# calls.
+task make-retro-6502-function
+  take name, like text
+  take live-count, like number
+  take callees, like list, like text
+  like lir-function
+
+  firm zp, make reg-class.zp
+  firm op-add, make lir-op.add
+  firm p0, make-vreg(0, zp, 8)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, p0
+      bind width, 8
+      bind is-float, false
+
+  flex insts, make list
+  flex next-id, 0
+  flex regs, make list
+
+  regs.push(p0)
+
+  # Define `live-count - 1` additional simultaneously live 8-bit
+  # vregs.
+  flex i, 1
+
+  walk test
+    hook test, is-below(i, live-count)
+    hook hold
+      firm r, make-vreg(i, zp, 8)
+
+      regs.push(r)
+      insts.push
+        make-bin-inst
+          bind id, next-id
+          bind op, op-add
+          bind dst, r
+          bind left, p0
+          bind right, p0
+          bind width, 8
+
+      save next-id, add(next-id, 1)
+      save i, add(i, 1)
+
+  # Emit calls to each callee while all `regs` remain live.
+  walk callees
+    take callee-name
+    insts.push
+      make-call-inst
+        bind id, next-id
+        bind callee, callee-name
+        bind defs, make list
+        bind uses, make list
+        bind width, 8
+
+    save next-id, add(next-id, 1)
+
+  # Read every register after calls so all `live-count` bytes
+  # must stay live simultaneously inside this function's ZP
+  # window.
+  flex sum-reg, regs.get(0)
+  flex j, 1
+
+  walk test
+    hook test, is-below(j, live-count)
+    hook hold
+      firm prev-r, regs.get(j)
+
+      insts.push
+        make-bin-inst
+          bind id, next-id
+          bind op, op-add
+          bind dst, sum-reg
+          bind left, sum-reg
+          bind right, prev-r
+          bind width, 8
+
+      save next-id, add(next-id, 1)
+      save j, add(j, 1)
+
+  insts.push(make-ret-inst(next-id, sum-reg))
+
+  save next-id, add(next-id, 1)
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  back
+    make lir-function
+      bind name, name
+      bind params, params
+      bind return-width, 8
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, add(live-count, 4)
+      bind next-inst-id, next-id
+      bind is-leaf, is-equal(callees.length, 0)
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+test 'target matrix covers all 14 architectures across tiers A, B, and C'
+  firm names
+    make list
+      'aarch64-darwin'
+      'aarch64-linux'
+      'x86-64-linux'
+      'x86-64-darwin'
+      'x86-64-windows'
+      'riscv64'
+      'wasm32'
+      'x86-32'
+      'armv7'
+      'riscv32'
+      'm68k'
+      'avr'
+      'z80'
+      '6502'
+  flex resolved-count, 0
+
+  walk names
+    take target-name
+
+    sift target-by-name(target-name)
+      case some
+        save resolved-count, add(resolved-count, 1)
+      case none
+        save resolved-count, resolved-count
+
+  firm arm64, target-aarch64-darwin()
+  firm win64, target-x86-64-windows()
+  firm rv32, target-riscv32()
+  firm m68, target-m68k()
+  firm cpu6502, target-6502()
+  flex m68-is-big, false
+
+  sift m68.endian
+    case big
+      save m68-is-big, true
+    case little
+      save m68-is-big, false
+
+  want, is-equal(resolved-count, 14)
+  want, is-equal(arm64.word-width, 64)
+  want, is-equal(arm64.stack-alignment, 16)
+  want, is-equal(arm64.red-zone, 128)
+  want, is-equal(win64.shadow-space, 32)
+  want, is-equal(win64.red-zone, 0)
+  want, is-equal(rv32.word-width, 32)
+  want, not(rv32.has-fpu)
+  want, m68-is-big
+  want, is-equal(cpu6502.word-width, 8)
+  want, cpu6502.uses-zero-page
+  want, is-equal(cpu6502.zero-page-start, 16)
+
+test 'backwards dataflow liveness computes loop sets, weights, and call clobbers'
+  firm target, target-x86-64-linux()
+  firm gpr, make reg-class.gpr
+  firm op-add, make lir-op.add
+  firm v-cold, make-vreg(0, gpr, 64)
+  firm v-hot, make-vreg(1, gpr, 64)
+  firm v-step, make-vreg(2, gpr, 64)
+  firm v-out, make-vreg(3, gpr, 64)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, v-cold
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, v-step
+      bind width, 64
+      bind is-float, false
+
+  # Block 0 (entry, depth 0): initialize v-hot, jump to block 1.
+  flex b0-insts, make list
+
+  b0-insts.push(make-bin-inst(0, op-add, v-hot, v-cold, v-step, 64))
+
+  flex b0-succs, make list
+  b0-succs.push(1)
+
+  # Block 1 (loop body, depth 2): repeatedly update v-hot, call
+  # helper.
+  flex b1-insts, make list
+
+  b1-insts.push(make-bin-inst(1, op-add, v-hot, v-hot, v-step, 64))
+  b1-insts.push
+    make-call-inst
+      bind id, 2
+      bind callee, 'helper_fn'
+      bind defs, make list
+      bind uses, make list
+      bind width, 64
+  b1-insts.push(make-bin-inst(3, op-add, v-hot, v-hot, v-step, 64))
+
+  flex b1-preds, make list
+
+  b1-preds.push(0)
+  b1-preds.push(1)
+
+  flex b1-succs, make list
+
+  b1-succs.push(1)
+  b1-succs.push(2)
+
+  # Block 2 (exit, depth 0): use both v-hot and v-cold.
+  flex b2-insts, make list
+
+  b2-insts.push(make-bin-inst(4, op-add, v-out, v-hot, v-cold, 64))
+  b2-insts.push(make-ret-inst(5, v-out))
+
+  flex b2-preds, make list
+  b2-preds.push(1)
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, b0-insts
+      bind predecessors, make list
+      bind successors, b0-succs
+      bind loop-depth, 0
+      bind is-cold, false
+  blocks.push
+    make lir-block
+      bind id, 1
+      bind label, 'loop'
+      bind insts, b1-insts
+      bind predecessors, b1-preds
+      bind successors, b1-succs
+      bind loop-depth, 2
+      bind is-cold, false
+  blocks.push
+    make lir-block
+      bind id, 2
+      bind label, 'exit'
+      bind insts, b2-insts
+      bind predecessors, b2-preds
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'loop_liveness'
+      bind params, params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, false
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm live, compute-liveness(func, target)
+  firm b1-live, live.blocks.get(1)
+  flex hot-weight, 0
+  flex cold-weight, 0
+  flex cold-crosses, false
+  flex cold-clobber-count, 0
+
+  sift find-interval(live.intervals, 1)
+    case some
+      save hot-weight, value.spill-weight
+    case none
+      save hot-weight, 0
+
+  sift find-interval(live.intervals, 0)
+    case some
+      save cold-weight, value.spill-weight
+      save cold-crosses, value.crosses-call
+      save cold-clobber-count, value.clobbered-pregs.length
+    case none
+      save cold-weight, 0
+
+  want, list-contains-num(b1-live.live-in, 0)
+  want, list-contains-num(b1-live.live-in, 1)
+  want, list-contains-num(b1-live.live-out, 0)
+  want, is-above(hot-weight, cold-weight)
+  want, cold-crosses
+  want, is-above(cold-clobber-count, 0)
+
+test 'tier 0 linear-scan allocates 24 simultaneous live variables with 0 conflicts'
+  firm target, target-x86-64-linux()
+  firm func, build-high-pressure-24-function(false)
+  firm res, allocate-linear-scan(func, target)
+  flex reg-count, 0
+  flex spill-count, 0
+  flex all-slots-valid, true
+  flex vid, 2
+
+  walk test
+    hook test, is-below(vid, 26)
+    hook hold
+      firm fallback, make reg-assignment.assigned-slot, bind slot, -1
+      firm entry, get-or(res.assignments, vid, fallback)
+
+      sift entry
+        case assigned-preg
+          save reg-count, add(reg-count, 1)
+        case assigned-slot
+          save spill-count, add(spill-count, 1)
+
+          fork test, is-below(slot, 0)
+            hold
+              save all-slots-valid, false
+        case assigned-remat
+          save spill-count, spill-count
+
+      save vid, add(vid, 1)
+
+  want, is-equal(res.conflicts, 0)
+  want, is-equal(res.clobber-violations, 0)
+  want, is-above(reg-count, 0)
+  want, is-minimum(spill-count, 14)
+  want, is-minimum(res.spill-slot-count, 14)
+  want, is-above(res.spills-emitted, 0)
+  want, is-above(res.reloads-emitted, 0)
+  want, all-slots-valid
+
+test 'tier 0 linear-scan preserves caller-saved registers across calls'
+  firm target, target-x86-64-linux()
+  firm gpr, make reg-class.gpr
+  firm op-add, make lir-op.add
+  firm p0, make-vreg(0, gpr, 64)
+  firm p1, make-vreg(1, gpr, 64)
+  firm v-a, make-vreg(2, gpr, 64)
+  firm v-b, make-vreg(3, gpr, 64)
+  firm v-c, make-vreg(4, gpr, 64)
+  firm v-d, make-vreg(5, gpr, 64)
+  firm v-pre, make-vreg(6, gpr, 64)
+  firm v-out, make-vreg(7, gpr, 64)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, p0
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, p1
+      bind width, 64
+      bind is-float, false
+
+  flex insts, make list
+
+  insts.push(make-bin-inst(0, op-add, v-a, p0, p1, 64))
+  insts.push(make-bin-inst(1, op-add, v-b, v-a, p0, 64))
+  insts.push(make-bin-inst(2, op-add, v-c, v-b, p1, 64))
+  insts.push(make-bin-inst(3, op-add, v-d, v-c, p0, 64))
+  insts.push(make-bin-inst(4, op-add, v-pre, v-a, v-b, 64))
+
+  flex call-uses, make list
+
+  call-uses.push(v-pre)
+  insts.push
+    make-call-inst
+      bind id, 5
+      bind callee, 'external_work'
+      bind defs, make list
+      bind uses, call-uses
+      bind width, 64
+
+  # Read v-a, v-b, v-c, v-d AFTER the call so all 4 cross the
+  # call.
+  firm s1, make-vreg(8, gpr, 64)
+  firm s2, make-vreg(9, gpr, 64)
+
+  insts.push(make-bin-inst(6, op-add, s1, v-a, v-b, 64))
+  insts.push(make-bin-inst(7, op-add, s2, v-c, v-d, 64))
+  insts.push(make-bin-inst(8, op-add, v-out, s1, s2, 64))
+  insts.push(make-ret-inst(9, v-out))
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'call_preservation'
+      bind params, params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 12
+      bind next-inst-id, 12
+      bind is-leaf, false
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm res, allocate-linear-scan(func, target)
+
+  # Check none of `v-a..v-d` (ids 2..5) got a caller-saved
+  # register.
+  flex caller-clobber-hit, false
+  flex vid, 2
+
+  walk test
+    hook test, is-below(vid, 6)
+    hook hold
+      firm p, assigned-preg-of(res.assignments, vid)
+
+      fork test
+        and
+          is-minimum(p, 0)
+          list-contains-num(target.caller-saved-gprs, p)
+        hold
+          save caller-clobber-hit, true
+
+      save vid, add(vid, 1)
+
+  want, is-equal(res.conflicts, 0)
+  want, is-equal(res.clobber-violations, 0)
+  want, not(caller-clobber-hit)
+  want, is-equal(res.used-callee-saved.length, 3)
+
+test 'tier 0 linear-scan fills lifetime holes across inactive intervals'
+  firm target, target-x86-64-linux()
+  firm gpr, make reg-class.gpr
+  firm op-add, make lir-op.add
+  firm p0, make-vreg(0, gpr, 64)
+  firm p1, make-vreg(1, gpr, 64)
+  firm v-hole, make-vreg(2, gpr, 64)
+  firm v-in-1, make-vreg(3, gpr, 64)
+  firm v-in-2, make-vreg(4, gpr, 64)
+  firm v-out, make-vreg(5, gpr, 64)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, p0
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, p1
+      bind width, 64
+      bind is-float, false
+
+  # Block 0 defines `v-hole`, branches to block 1 (doesn't need
+  # v-hole) or block 2 (reads v-hole). In linear order [B0, B1,
+  # B2], `v-hole` is live in B0 and B2 with a true lifetime hole
+  # across B1!
+  flex b0-insts, make list
+
+  b0-insts.push(make-bin-inst(0, op-add, v-hole, p0, p1, 64))
+
+  flex b1-insts, make list
+
+  b1-insts.push(make-bin-inst(1, op-add, v-in-1, p0, p1, 64))
+  b1-insts.push(make-bin-inst(2, op-add, v-in-2, v-in-1, p0, 64))
+  b1-insts.push(make-ret-inst(3, v-in-2))
+
+  flex b2-insts, make list
+
+  b2-insts.push(make-bin-inst(4, op-add, v-out, v-hole, p1, 64))
+  b2-insts.push(make-ret-inst(5, v-out))
+
+  flex b0-succs, make list
+
+  b0-succs.push(1)
+  b0-succs.push(2)
+
+  flex pred0, make list
+  pred0.push(0)
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, b0-insts
+      bind predecessors, make list
+      bind successors, b0-succs
+      bind loop-depth, 0
+      bind is-cold, false
+  blocks.push
+    make lir-block
+      bind id, 1
+      bind label, 'left_exit'
+      bind insts, b1-insts
+      bind predecessors, pred0
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+  blocks.push
+    make lir-block
+      bind id, 2
+      bind label, 'right_exit'
+      bind insts, b2-insts
+      bind predecessors, pred0
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'hole_fill'
+      bind params, params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm live, compute-liveness(func, target)
+  flex hole-range-count, 0
+
+  sift find-interval(live.intervals, 2)
+    case some
+      save hole-range-count, value.ranges.length
+    case none
+      save hole-range-count, 0
+
+  firm res, allocate-linear-scan(func, target)
+
+  want, is-minimum(hole-range-count, 2)
+  want, is-equal(res.conflicts, 0)
+  want, is-equal(res.spill-slot-count, 0)
+
+test 'tier 1 coalescing handles 24 live vars with rematerialization and move reduction'
+  firm target, target-x86-64-linux()
+  firm func, build-high-pressure-24-function(true)
+  firm res, allocate-coalescing(func, target)
+
+  want, is-equal(res.alloc.conflicts, 0)
+  want, is-equal(res.alloc.clobber-violations, 0)
+  want, is-minimum(res.alloc.remats-emitted, 6)
+  want, is-above(res.coalesced-pairs, 0)
+  want, is-above(res.alloc.moves-coalesced, 0)
+
+  # Because 6 constants rematerialize cleanly, fewer than 14
+  # stack spill slots are needed for the 24 simultaneously live
+  # vars!
+  want, is-below(res.alloc.spill-slot-count, 14)
+
+test 'tier 1 hot-loop splitting splits cold passengers around high-pressure loops'
+  firm target, target-x86-64-linux()
+  firm gpr, make reg-class.gpr
+  firm op-add, make lir-op.add
+  firm p0, make-vreg(0, gpr, 64)
+  firm p1, make-vreg(1, gpr, 64)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, p0
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, p1
+      bind width, 64
+      bind is-float, false
+
+  # Block 0 (entry): define 6 cold passengers (`v2..v7`) and 10
+  # hot loop accumulators (`v8..v17`) -> 16 live into loop > 10
+  # GPRs!
+  flex b0-insts, make list
+  flex next-id, 0
+  flex idx, 2
+
+  walk test
+    hook test, is-below(idx, 18)
+    hook hold
+      firm v, make-vreg(idx, gpr, 64)
+
+      b0-insts.push(make-bin-inst(next-id, op-add, v, p0, p1, 64))
+
+      save next-id, add(next-id, 1)
+      save idx, add(idx, 1)
+
+  # Block 1 (hot loop, depth 2): ONLY touches `v8..v17`, NEVER
+  # `v2..v7`.
+  flex b1-insts, make list
+  flex h, 8
+
+  walk test
+    hook test, is-below(h, 18)
+    hook hold
+      firm hv, make-vreg(h, gpr, 64)
+
+      b1-insts.push(make-bin-inst(next-id, op-add, hv, hv, p0, 64))
+
+      save next-id, add(next-id, 1)
+      save h, add(h, 1)
+
+  # Block 2 (single-predecessor loop exit): consumes cold
+  # `v2..v7` plus hot `v8`.
+  flex b2-insts, make list
+  flex acc, make-vreg(8, gpr, 64)
+  flex c, 2
+
+  walk test
+    hook test, is-below(c, 8)
+    hook hold
+      firm cv, make-vreg(c, gpr, 64)
+      firm out-v, make-vreg(add(20, c), gpr, 64)
+
+      b2-insts.push(make-bin-inst(next-id, op-add, out-v, acc, cv, 64))
+
+      save next-id, add(next-id, 1)
+      save acc, out-v
+      save c, add(c, 1)
+
+  b2-insts.push(make-ret-inst(next-id, acc))
+
+  save next-id, add(next-id, 1)
+  flex b0-succs, make list
+
+  b0-succs.push(1)
+
+  flex b1-preds, make list
+
+  b1-preds.push(0)
+  b1-preds.push(1)
+
+  flex b1-succs, make list
+
+  b1-succs.push(1)
+  b1-succs.push(2)
+
+  flex b2-preds, make list
+  b2-preds.push(1)
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, b0-insts
+      bind predecessors, make list
+      bind successors, b0-succs
+      bind loop-depth, 0
+      bind is-cold, false
+  blocks.push
+    make lir-block
+      bind id, 1
+      bind label, 'hot_loop'
+      bind insts, b1-insts
+      bind predecessors, b1-preds
+      bind successors, b1-succs
+      bind loop-depth, 2
+      bind is-cold, false
+  blocks.push
+    make lir-block
+      bind id, 2
+      bind label, 'exit'
+      bind insts, b2-insts
+      bind predecessors, b2-preds
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'hot_loop_split'
+      bind params, params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 40
+      bind next-inst-id, next-id
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm res, allocate-coalescing(func, target)
+
+  want, is-minimum(res.splits-inserted, 6)
+  want, is-equal(res.alloc.conflicts, 0)
+  want, is-equal(res.alloc.clobber-violations, 0)
+
+test 'legalizer expands 64-bit ops to 32-bit carry pairs and honors endianness'
+  firm gpr, make reg-class.gpr
+  firm op-add, make lir-op.add
+  firm op-sub, make lir-op.sub
+  firm op-mul, make lir-op.mul
+  firm op-xor, make lir-op.bit-xor
+  firm op-adc, make lir-op.adc
+  firm op-sbc, make lir-op.sbc
+  firm op-mul-lo, make lir-op.mul-lo
+  firm op-mul-hi, make lir-op.mul-hi
+  firm base-ptr, make-vreg(0, gpr, 32)
+  firm a, make-vreg(1, gpr, 64)
+  firm b, make-vreg(2, gpr, 64)
+  firm s-add, make-vreg(3, gpr, 64)
+  firm s-sub, make-vreg(4, gpr, 64)
+  firm s-mul, make-vreg(5, gpr, 64)
+  firm s-xor, make-vreg(6, gpr, 64)
+  firm s-load, make-vreg(7, gpr, 64)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, base-ptr
+      bind width, 32
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, a
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, b
+      bind width, 64
+      bind is-float, false
+
+  firm no-idx, like maybe, like vreg
+    make none
+  flex load-defs, make list
+
+  load-defs.push(s-load)
+
+  flex load-uses, make list
+  load-uses.push(base-ptr)
+
+  flex load-ops, make list
+
+  load-ops.push make operand.reg, bind value, s-load
+  load-ops.push
+    make operand.mem
+      bind base-reg, base-ptr
+      bind index-reg, no-idx
+      bind scale, 1
+      bind offset, 0
+      bind width, 64
+
+  flex insts, make list
+
+  insts.push(make-bin-inst(0, op-add, s-add, a, b, 64))
+  insts.push(make-bin-inst(1, op-sub, s-sub, s-add, b, 64))
+  insts.push(make-bin-inst(2, op-mul, s-mul, s-sub, a, 64))
+  insts.push(make-bin-inst(3, op-xor, s-xor, s-mul, b, 64))
+  insts.push
+    make-inst
+      bind id, 4
+      bind op, make lir-op.mem-load
+      bind defs, load-defs
+      bind uses, load-uses
+      bind operands, load-ops
+      bind width, 64
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'wide_64_ops'
+      bind params, params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm rv32-res, legalize-function(func, target-riscv32())
+  firm m68k-res, legalize-function(func, target-m68k())
+
+  # Verify ZERO instructions wider than 32 bits remain on
+  # riscv32.
+  flex max-width-rv32, 0
+  flex rv32-first-load-off, -1
+
+  walk rv32-res.function.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      fork test, is-above(inst.width, max-width-rv32)
+        hold
+          save max-width-rv32, inst.width
+
+      sift inst.op
+        case mem-load
+          fork test, is-below(rv32-first-load-off, 0)
+            hold
+              walk inst.operands
+                take op-item
+
+                sift op-item
+                  case mem
+                    save rv32-first-load-off, offset
+                  miss save rv32-first-load-off, rv32-first-load-off
+
+        miss save max-width-rv32, max-width-rv32
+
+  # On big-endian m68k, low limb (idx 0) loads from offset +4!
+  flex m68k-first-load-off, -1
+
+  walk m68k-res.function.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      sift inst.op
+        case mem-load
+          fork test, is-below(m68k-first-load-off, 0)
+            hold
+              walk inst.operands
+                take op-item
+
+                sift op-item
+                  case mem
+                    save m68k-first-load-off, offset
+                  miss save m68k-first-load-off, m68k-first-load-off
+
+        miss save m68k-first-load-off, m68k-first-load-off
+
+  want, is-equal(limb-count-for(64, 32), 2)
+  want, is-equal(rv32-res.limb-splits, 5)
+  want, is-maximum(max-width-rv32, 32)
+  want, is-above(count-op-name(rv32-res.function, op-adc), 0)
+  want, is-above(count-op-name(rv32-res.function, op-sbc), 0)
+  want, is-above(count-op-name(rv32-res.function, op-mul-lo), 0)
+  want, is-above(count-op-name(rv32-res.function, op-mul-hi), 0)
+  want, is-equal(rv32-first-load-off, 0)
+  want, is-equal(m68k-first-load-off, 4)
+
+test 'legalizer splits 16-bit arithmetic and constants into 8-bit limbs on 6502'
+  firm zp, make reg-class.zp
+  firm op-add, make lir-op.add
+  firm op-sub, make lir-op.sub
+  firm op-adc, make lir-op.adc
+  firm op-sbc, make lir-op.sbc
+  firm a, make-vreg(0, zp, 16)
+  firm b, make-vreg(1, zp, 16)
+  firm c-imm, make-vreg(2, zp, 16)
+  firm s-add, make-vreg(3, zp, 16)
+  firm s-sub, make-vreg(4, zp, 16)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, a
+      bind width, 16
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, b
+      bind width, 16
+      bind is-float, false
+
+  # 0x1234 = 4660 -> lo byte = 0x34 (52), hi byte = 0x12 (18).
+  flex insts, make list
+
+  insts.push(make-imm-inst(0, c-imm, 4660, 16))
+  insts.push(make-bin-inst(1, op-add, s-add, a, c-imm, 16))
+  insts.push(make-bin-inst(2, op-sub, s-sub, s-add, b, 16))
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'retro_16_to_8'
+      bind params, params
+      bind return-width, 16
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm res, legalize-function(func, target-6502())
+  flex max-width, 0
+  flex imm-values, make list
+
+  walk res.function.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      fork test, is-above(inst.width, max-width)
+        hold
+          save max-width, inst.width
+
+      sift inst.op
+        case mov-imm
+          walk inst.operands
+            take op-item
+
+            sift op-item
+              case imm
+                imm-values.push(value)
+              miss save max-width, max-width
+
+        miss save max-width, max-width
+
+  want, is-equal(limb-count-for(16, 8), 2)
+  want, is-equal(res.limb-splits, 3)
+  want, is-maximum(max-width, 8)
+  want, is-equal(count-op-name(res.function, op-adc), 1)
+  want, is-equal(count-op-name(res.function, op-sbc), 1)
+  want, is-equal(imm-values.length, 2)
+  want, is-equal(imm-values.get(0), 52)
+  want, is-equal(imm-values.get(1), 18)
+
+test 'legalizer lowers float ops to soft-float calls on FPU-less targets only'
+  firm fpr, make reg-class.fpr
+  firm gpr, make reg-class.gpr
+  firm op-fadd, make lir-op.fadd
+  firm op-fmul, make lir-op.fmul
+  firm op-fdiv, make lir-op.fdiv
+  firm op-itof, make lir-op.itof
+  firm op-call, make lir-op.call-direct
+  firm x, make-vreg(0, fpr, 32)
+  firm y, make-vreg(1, fpr, 32)
+  firm i-in, make-vreg(2, gpr, 32)
+  firm t1, make-vreg(3, fpr, 32)
+  firm t2, make-vreg(4, fpr, 32)
+  firm t3, make-vreg(5, fpr, 32)
+  firm t4, make-vreg(6, fpr, 32)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, x
+      bind width, 32
+      bind is-float, true
+  params.push
+    make lir-param
+      bind vreg, y
+      bind width, 32
+      bind is-float, true
+  params.push
+    make lir-param
+      bind vreg, i-in
+      bind width, 32
+      bind is-float, false
+
+  flex insts, make list
+
+  insts.push(make-bin-inst(0, op-fadd, t1, x, y, 32))
+  insts.push(make-bin-inst(1, op-fmul, t2, t1, y, 32))
+  insts.push(make-bin-inst(2, op-fdiv, t3, t2, x, 32))
+  insts.push(make-unary-inst(3, op-itof, t4, i-in, 32))
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'float_kernel'
+      bind params, params
+      bind return-width, 32
+      bind return-is-float, true
+      bind blocks, blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm soft-res, legalize-function(func, target-riscv32())
+  firm hard-res, legalize-function(func, target-aarch64-darwin())
+  flex saw-fadd-helper, false
+  flex saw-fmul-helper, false
+
+  walk soft-res.function.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      sift inst.callee
+        case some
+          fork test, is-equal(value, '__term_fadd')
+            hold
+              save saw-fadd-helper, true
+
+          fork test, is-equal(value, '__term_fmul')
+            hold
+              save saw-fmul-helper, true
+
+        case none
+          save saw-fadd-helper, saw-fadd-helper
+
+  want, is-equal(soft-res.soft-float-calls, 4)
+  want, is-equal(count-op-name(soft-res.function, op-call), 4)
+  want, is-equal(count-op-name(soft-res.function, op-fadd), 0)
+  want, not(soft-res.function.is-leaf)
+  want, saw-fadd-helper
+  want, saw-fmul-helper
+  want, is-equal(hard-res.soft-float-calls, 0)
+  want, is-equal(count-op-name(hard-res.function, op-fadd), 1)
+  want, is-equal(count-op-name(hard-res.function, op-fmul), 1)
+  want, is-equal(soft-float-callee(op-fadd, 64), '__term_dadd')
+
+test 'legalizer outlines checked overflow and bounds checks to cold trap blocks'
+  firm gpr, make reg-class.gpr
+  firm op-add-checked, make lir-op.add-checked
+  firm op-bounds, make lir-op.bounds-check
+  firm op-trap, make lir-op.trap
+  firm op-br, make lir-op.br-cond
+  firm a, make-vreg(0, gpr, 64)
+  firm b, make-vreg(1, gpr, 64)
+  firm idx, make-vreg(2, gpr, 64)
+  firm len, make-vreg(3, gpr, 64)
+  firm sum, make-vreg(4, gpr, 64)
+  firm dummy, make-vreg(5, gpr, 64)
+  flex insts, make list
+
+  insts.push(make-bin-inst(0, op-add-checked, sum, a, b, 64))
+  insts.push(make-bin-inst(1, op-bounds, dummy, idx, len, 64))
+  insts.push(make-ret-inst(2, sum))
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'hot_body'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 1
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'checked_loop'
+      bind params, make list
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm res, legalize-function(func, target-aarch64-darwin())
+  flex cold-count, 0
+  flex cold-depth-zero, true
+
+  walk res.function.blocks
+    take blk
+
+    fork test, blk.is-cold
+      hold
+        save cold-count, add(cold-count, 1)
+
+        fork test, is-unequal(blk.loop-depth, 0)
+          hold
+            save cold-depth-zero, false
+
+  want, is-equal(res.outlined-traps, 2)
+  want, is-equal(cold-count, 2)
+  want, cold-depth-zero
+  want, is-equal(count-op-name(res.function, op-trap), 2)
+  want, is-equal(count-op-name(res.function, op-br), 2)
+
+test 'abi frame layout handles ARM64, SysV AMD64, Win64 shadow/positional args, and RISC-V'
+  firm gpr, make reg-class.gpr
+  firm fpr, make reg-class.fpr
+  firm empty-nums, make list
+
+  # Params: (f64, i64, f64, i64, i64) to test Win64 positional
+  # slots vs SysV/ARM64/RISC-V independent GPR/FPR queues!
+  flex mixed-params, make list
+
+  mixed-params.push
+    make lir-param
+      bind vreg, make-vreg(0, fpr, 64)
+      bind width, 64
+      bind is-float, true
+  mixed-params.push
+    make lir-param
+      bind vreg, make-vreg(1, gpr, 64)
+      bind width, 64
+      bind is-float, false
+  mixed-params.push
+    make lir-param
+      bind vreg, make-vreg(2, fpr, 64)
+      bind width, 64
+      bind is-float, true
+  mixed-params.push
+    make lir-param
+      bind vreg, make-vreg(3, gpr, 64)
+      bind width, 64
+      bind is-float, false
+  mixed-params.push
+    make lir-param
+      bind vreg, make-vreg(4, gpr, 64)
+      bind width, 64
+      bind is-float, false
+
+  # Non-leaf function (contains a call).
+  flex non-leaf-insts, make list
+
+  non-leaf-insts.push
+    make-call-inst
+      bind id, 0
+      bind callee, 'callee'
+      bind defs, make list
+      bind uses, make list
+      bind width, 64
+  non-leaf-insts.push(make-ret-inst(1, make-vreg(1, gpr, 64)))
+
+  flex non-leaf-blocks, make list
+
+  non-leaf-blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, non-leaf-insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm non-leaf-fn
+    make lir-function
+      bind name, 'mixed_non_leaf'
+      bind params, mixed-params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, non-leaf-blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, false
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  # Small leaf function (no calls, small spills -> red-zone on
+  # Darwin/SysV).
+  flex leaf-insts, make list
+
+  leaf-insts.push(make-ret-inst(0, make-vreg(1, gpr, 64)))
+
+  flex leaf-blocks, make list
+
+  leaf-blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, leaf-insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm leaf-fn
+    make lir-function
+      bind name, 'small_leaf'
+      bind params, mixed-params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, leaf-blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  # 1. Apple ARM64 (aarch64-darwin)
+  firm arm64, target-aarch64-darwin()
+  firm arm-used, make list, 0, 19, 20
+  firm arm-plan, plan-function-frame(non-leaf-fn, arm64, arm-used, 3, 0, 0)
+  firm arm-leaf, plan-function-frame(leaf-fn, arm64, empty-nums, 4, 0, 0)
+
+  # 2. SysV AMD64 (x86-64-linux)
+  firm sysv, target-x86-64-linux()
+  firm sysv-used, make list, 0, 3, 12
+  firm sysv-plan, plan-function-frame(non-leaf-fn, sysv, sysv-used, 3, 0, 0)
+  firm sysv-leaf, plan-function-frame(leaf-fn, sysv, empty-nums, 4, 0, 0)
+
+  # 3. Win64 (x86-64-windows)
+  firm win64, target-x86-64-windows()
+  firm win-used, make list, 0, 3, 6
+  firm win-plan, plan-function-frame(non-leaf-fn, win64, win-used, 3, 0, 0)
+
+  # Verify Win64 positional slots: param 0 (f64) -> xmm0 (16),
+  # param 1 (i64) -> rdx (2, NOT rcx!), param 2 (f64) -> xmm2
+  # (18), param 3 (i64) -> r9 (9), param 4 (i64) -> stack offset
+  # 32 (past shadow space).
+  flex win-p1-reg, -1
+  flex win-p4-off, -1
+
+  sift win-plan.param-locations.get(1)
+    case in-reg
+      save win-p1-reg, preg
+    miss save win-p1-reg, -1
+
+  sift win-plan.param-locations.get(4)
+    case on-stack
+      save win-p4-off, offset
+    miss save win-p4-off, -1
+
+  # Verify SysV independent queues: param 1 (first GPR) -> rdi
+  # (7).
+  flex sysv-p1-reg, -1
+
+  sift sysv-plan.param-locations.get(1)
+    case in-reg
+      save sysv-p1-reg, preg
+    miss save sysv-p1-reg, -1
+
+  # 4. RISC-V LP64D (riscv64)
+  firm rv64, target-riscv64()
+  firm rv-used, make list, 10, 9, 18
+  firm rv-plan, plan-function-frame(non-leaf-fn, rv64, rv-used, 3, 0, 0)
+
+  # Verify x86-64 entry SP alignment invariant:
+  # `(8 call-ret + saved-bytes + sp-adjust) % 16 == 0`.
+  firm sysv-total-sp, add(8, add(sysv-plan.callee-saved-bytes, sysv-plan.sp-adjust))
+  firm win-total-sp, add(8, add(win-plan.callee-saved-bytes, win-plan.sp-adjust))
+
+  # Verify prologue/epilogue lowering attaches frame markers.
+  firm lowered-arm, lower-abi-prologue-epilogue(non-leaf-fn, arm64, arm-plan)
+
+  want, is-equal(modulo(arm-plan.frame-size, 16), 0)
+  want, is-equal(arm-plan.callee-saved-used.length, 2)
+  want, arm-plan.uses-frame-pointer
+  want, arm-leaf.uses-red-zone
+  want, not(arm-leaf.uses-frame-pointer)
+  want, is-equal(arm-leaf.frame-size, 0)
+  want, is-equal(modulo(sysv-plan.frame-size, 16), 0)
+  want, is-equal(modulo(sysv-total-sp, 16), 0)
+  want, is-equal(sysv-p1-reg, 7)
+  want, sysv-leaf.uses-red-zone
+  want, is-equal(win-plan.shadow-space-bytes, 32)
+  want, is-equal(modulo(win-plan.frame-size, 16), 0)
+  want, is-equal(modulo(win-total-sp, 16), 0)
+  want, is-equal(win-p1-reg, 2)
+  want, is-equal(win-p4-off, 32)
+  want, not(win-plan.uses-red-zone)
+  want, is-equal(modulo(rv-plan.frame-size, 16), 0)
+  want, is-equal(rv-plan.callee-saved-used.length, 2)
+  want, list-contains-num(rv-plan.prologue-saves, 1)
+  firm arm-entry-len, lowered-arm.blocks.get(0).insts.length
+  firm orig-entry-len, non-leaf-fn.blocks.get(0).insts.length
+
+  want, is-above(arm-entry-len, orig-entry-len)
+
+test 'tier C 6502 static zero-page allocator proves non-overlapping caller/callee frames and 0 stack pushes'
+  firm target, target-6502()
+  firm no-callees, make list
+
+  # Call graph:
+  #   main (3B) -> compute (4B) -> leaf_a (3B), leaf_b (2B)
+  #   main (3B) -> render  (2B) -> leaf_b (2B)
+  firm fn-leaf-a, make-retro-6502-function('leaf_a', 3, no-callees)
+  firm fn-leaf-b, make-retro-6502-function('leaf_b', 2, no-callees)
+  flex compute-callees, make list
+
+  compute-callees.push('leaf_a')
+  compute-callees.push('leaf_b')
+
+  firm fn-compute, make-retro-6502-function('compute', 4, compute-callees)
+  flex render-callees, make list
+
+  render-callees.push('leaf_b')
+
+  firm fn-render, make-retro-6502-function('render', 2, render-callees)
+  flex main-callees, make list
+
+  main-callees.push('compute')
+  main-callees.push('render')
+
+  firm fn-main, make-retro-6502-function('main', 3, main-callees)
+  flex funcs, make list
+
+  funcs.push(fn-main)
+  funcs.push(fn-compute)
+  funcs.push(fn-render)
+  funcs.push(fn-leaf-a)
+  funcs.push(fn-leaf-b)
+
+  firm module
+    make lir-module
+      bind target, target
+      bind functions, funcs
+      bind globals, make list
+  firm res, allocate-zero-page-program(module)
+  firm empty-zp
+    make zp-function-allocation
+      bind function-name, ''
+      bind base-address, 0
+      bind byte-size, 0
+      bind call-depth, 0
+      bind is-recursive, false
+      bind vreg-addresses, make hash
+      bind stack-push-pop-count, 0
+  firm a-leaf-a, get-or(res.allocation-by-name, 'leaf_a', empty-zp)
+  firm a-leaf-b, get-or(res.allocation-by-name, 'leaf_b', empty-zp)
+  firm a-compute, get-or(res.allocation-by-name, 'compute', empty-zp)
+  firm a-render, get-or(res.allocation-by-name, 'render', empty-zp)
+  firm a-main, get-or(res.allocation-by-name, 'main', empty-zp)
+
+  # Sibling leaves share base `$10` (16), callers sit strictly
+  # above all callees, total ZP = 3 + 4 + 3 = 10 < naive 14!
+  want, not(res.has-overlap-conflict)
+  want, res.within-budget
+  want, is-equal(res.total-stack-pushes, 0)
+  want, is-equal(a-leaf-a.base-address, 16)
+  want, is-equal(a-leaf-b.base-address, 16)
+  want, is-equal(a-leaf-a.call-depth, 0)
+  want, is-equal(a-compute.call-depth, 1)
+  want, is-equal(a-main.call-depth, 2)
+  firm leaf-a-end, add(a-leaf-a.base-address, a-leaf-a.byte-size)
+
+  want, is-minimum(a-compute.base-address, leaf-a-end)
+  want, is-minimum(a-render.base-address, add(a-leaf-b.base-address, a-leaf-b.byte-size))
+  want, is-minimum(a-main.base-address, add(a-compute.base-address, a-compute.byte-size))
+  want, is-minimum(a-main.base-address, add(a-render.base-address, a-render.byte-size))
+  want, is-equal(res.total-zero-page-bytes, 10)
+
+test 'tier C zero-page allocator detects mutual recursion safely'
+  firm target, target-6502()
+  firm no-callees, make list
+  flex ping-callees, make list
+
+  ping-callees.push('pong')
+
+  firm fn-ping, make-retro-6502-function('ping', 2, ping-callees)
+  flex pong-callees, make list
+
+  pong-callees.push('ping')
+
+  firm fn-pong, make-retro-6502-function('pong', 2, pong-callees)
+  firm fn-leaf, make-retro-6502-function('leaf', 2, no-callees)
+  flex funcs, make list
+
+  funcs.push(fn-ping)
+  funcs.push(fn-pong)
+  funcs.push(fn-leaf)
+
+  firm module
+    make lir-module
+      bind target, target
+      bind functions, funcs
+      bind globals, make list
+  firm res, allocate-zero-page-program(module)
+  firm empty-zp
+    make zp-function-allocation
+      bind function-name, ''
+      bind base-address, 0
+      bind byte-size, 0
+      bind call-depth, 0
+      bind is-recursive, false
+      bind vreg-addresses, make hash
+      bind stack-push-pop-count, 0
+  firm a-ping, get-or(res.allocation-by-name, 'ping', empty-zp)
+  firm a-pong, get-or(res.allocation-by-name, 'pong', empty-zp)
+  firm a-leaf, get-or(res.allocation-by-name, 'leaf', empty-zp)
+
+  want, a-ping.is-recursive
+  want, a-pong.is-recursive
+  want, not(a-leaf.is-recursive)
+  want, is-above(a-ping.stack-push-pop-count, 0)
+  want, is-equal(a-leaf.stack-push-pop-count, 0)
+
+test 'fixed-register ABI and ISA pins are strictly honored under high pressure'
+  firm target, target-x86-64-linux()
+  firm gpr, make reg-class.gpr
+  firm op-add, make lir-op.add
+  firm op-shl, make lir-op.shl
+  firm op-mov, make lir-op.mov
+  firm p0, make-vreg-fixed(0, gpr, 64, 7)
+  firm p1, make-vreg-fixed(1, gpr, 64, 6)
+  firm shift-amt, make-vreg-fixed(2, gpr, 64, 1)
+  firm ret-reg, make-vreg-fixed(20, gpr, 64, 0)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, p0
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, p1
+      bind width, 64
+      bind is-float, false
+
+  flex insts, make list
+  flex next-id, 0
+  flex temps, make list
+
+  insts.push(make-bin-inst(next-id, op-add, shift-amt, p0, p1, 64))
+
+  save next-id, add(next-id, 1)
+
+  # Create 14 competing simultaneously live unpinned temps
+  # (`v3..v16`).
+  flex t-idx, 3
+
+  walk test
+    hook test, is-below(t-idx, 17)
+    hook hold
+      firm tv, make-vreg(t-idx, gpr, 64)
+
+      temps.push(tv)
+      insts.push(make-bin-inst(next-id, op-add, tv, p0, p1, 64))
+
+      save next-id, add(next-id, 1)
+      save t-idx, add(t-idx, 1)
+
+  # Use fixed `shift-amt` (rcx = 1) and all 14 temps, returning
+  # in rax (0).
+  flex acc, make-vreg(18, gpr, 64)
+
+  insts.push(make-bin-inst(next-id, op-shl, acc, temps.get(0), shift-amt, 64))
+
+  save next-id, add(next-id, 1)
+  flex k, 1
+
+  walk test
+    hook test, is-below(k, temps.length)
+    hook hold
+      firm next-acc, make-vreg(add(30, k), gpr, 64)
+
+      insts.push(make-bin-inst(next-id, op-add, next-acc, acc, temps.get(k), 64))
+
+      save next-id, add(next-id, 1)
+      save acc, next-acc
+      save k, add(k, 1)
+
+  insts.push(make-unary-inst(next-id, op-mov, ret-reg, acc, 64))
+
+  save next-id, add(next-id, 1)
+
+  insts.push(make-ret-inst(next-id, ret-reg))
+
+  save next-id, add(next-id, 1)
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'fixed_pins_pressure'
+      bind params, params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, 60
+      bind next-inst-id, next-id
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+  firm lsra, allocate-linear-scan(func, target)
+  firm irc, allocate-coalescing(func, target)
+
+  want, is-equal(lsra.conflicts, 0)
+  want, is-equal(lsra.clobber-violations, 0)
+  want, is-equal(assigned-preg-of(lsra.assignments, 0), 7)
+  want, is-equal(assigned-preg-of(lsra.assignments, 1), 6)
+  want, is-equal(assigned-preg-of(lsra.assignments, 2), 1)
+  want, is-equal(assigned-preg-of(lsra.assignments, 20), 0)
+  want, is-equal(irc.alloc.conflicts, 0)
+  want, is-equal(irc.alloc.clobber-violations, 0)
+  want, is-equal(assigned-preg-of(irc.alloc.assignments, 2), 1)
+  want, is-equal(assigned-preg-of(irc.alloc.assignments, 20), 0)
+
+test 'end-to-end stage 3 legalize + abi + stage 4 tier 1 coalescing on riscv32'
+  firm target, target-riscv32()
+  firm gpr, make reg-class.gpr
+  firm fpr, make reg-class.fpr
+  firm op-add-checked, make lir-op.add-checked
+  firm op-fadd, make lir-op.fadd
+  firm a64, make-vreg(0, gpr, 64)
+  firm b64, make-vreg(1, gpr, 64)
+  firm fx, make-vreg(2, fpr, 32)
+  firm fy, make-vreg(3, fpr, 32)
+  firm sum64, make-vreg(4, gpr, 64)
+  firm fsum, make-vreg(5, fpr, 32)
+  flex params, make list
+
+  params.push
+    make lir-param
+      bind vreg, a64
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, b64
+      bind width, 64
+      bind is-float, false
+  params.push
+    make lir-param
+      bind vreg, fx
+      bind width, 32
+      bind is-float, true
+  params.push
+    make lir-param
+      bind vreg, fy
+      bind width, 32
+      bind is-float, true
+
+  flex insts, make list
+
+  insts.push(make-bin-inst(0, op-add-checked, sum64, a64, b64, 64))
+  insts.push(make-bin-inst(1, op-fadd, fsum, fx, fy, 32))
+  insts.push(make-ret-inst(2, fsum))
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm func
+    make lir-function
+      bind name, 'e2e_riscv32'
+      bind params, params
+      bind return-width, 32
+      bind return-is-float, true
+      bind blocks, blocks
+      bind next-vreg-id, 10
+      bind next-inst-id, 10
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  # Stage 3a: Legalize 64->32 pairs, soft-float, and overflow
+  # trap.
+  firm leg, legalize-function(func, target)
+
+  # Stage 4: Tier 1 Coalescing register allocation on legalized
+  # LIR.
+  firm allocated, allocate-coalescing(leg.function, target)
+
+  # Stage 3b: Plan final aligned stack frame with actual
+  # callee-saved & spills.
+  firm plan
+    plan-function-frame
+      bind func, allocated.alloc.function
+      bind target, target
+      bind used-regs, allocated.alloc.used-callee-saved
+      bind spill-slots, allocated.alloc.spill-slot-count
+      bind outgoing-arg-slots, 0
+      bind zero-page-base, 0
+  firm lowered, lower-abi-prologue-epilogue(allocated.alloc.function, target, plan)
+
+  want, is-equal(leg.limb-splits, 1)
+  want, is-equal(leg.soft-float-calls, 1)
+  want, is-equal(leg.outlined-traps, 1)
+  want, is-equal(allocated.alloc.conflicts, 0)
+  want, is-equal(allocated.alloc.clobber-violations, 0)
+  want, not(plan.is-leaf)
+  want, is-equal(modulo(plan.frame-size, 16), 0)
+  want, is-above(lowered.blocks.length, 1)

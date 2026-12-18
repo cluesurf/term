@@ -1,0 +1,1857 @@
+# Deterministic Reference TIR Interpreter for `@term/machine`.
+#
+# Executes any `tir-module` over byte-addressed linear memory
+# with `.rodata` placement, checked overflow and
+# division-by-zero traps, bounds-check enforcement, stack/arena
+# allocation accounting, call depth tracking, and step budgets.
+# Serves as the ground-truth oracle for verifying every SSA
+# optimization pass and native backend.
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-not
+  find bitwise-or
+  find shift-left
+  find shift-right
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find from-byte-list
+  find to-text
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./form
+  find tir-align-up
+  find tir-block
+  find tir-block-param
+  find tir-find-block
+  find tir-find-function
+  find tir-function
+  find tir-instruction
+  find tir-larger-number
+  find tir-module
+  find tir-op
+  find tir-rodata-blob
+  find tir-switch-arm
+  find tir-terminator
+  find tir-type
+  find tir-type-byte-size
+  find tir-type-is-signed
+  find tir-type-maximum-int
+  find tir-type-minimum-int
+
+# ---- runtime values and evaluation outcome ----
+
+form tir-runtime-value
+  mark tag, name kind
+  case val-int
+    link value, like number
+  case val-float
+    link value, like float
+  case val-bool
+    link value, like boolean
+  case val-ptr
+    link address, like number
+  case val-span
+    link pointer, like number
+    link length, like number
+  case val-simd-f32x4
+    link lane-0, like float
+    link lane-1, like float
+    link lane-2, like float
+    link lane-3, like float
+  case val-simd-u8x16
+    link lanes, like list, like number
+  case val-void
+
+form tir-eval-result
+  link ok, like boolean
+  link value, like tir-runtime-value
+  link trapped, like boolean
+  link trap-code, like text
+  link trap-message, like text
+  link instructions-executed, like number
+  link allocations-count, like number
+  link allocated-bytes, like number
+  link max-call-depth, like number
+  link call-count, like number
+  link memory-octets, like list, like number
+
+form eval-frame
+  mark hide
+  mark shared
+  link registers
+    like hash
+      like number
+      like tir-runtime-value
+
+form eval-machine
+  mark hide
+  mark shared
+  link module, like tir-module
+  link memory, like list, like number
+  link float-memory
+    like hash
+      like number
+      like float
+  link simd-memory
+    like hash
+      like number
+      like tir-runtime-value
+  link rodata-addresses
+    like hash
+      like number
+      like number
+  link trapped, like boolean
+  link trap-code, like text
+  link trap-message, like text
+  link instructions-executed, like number
+  link allocations-count, like number
+  link allocated-bytes, like number
+  link current-call-depth, like number
+  link max-call-depth, like number
+  link call-count, like number
+  link step-limit, like number
+  link depth-limit, like number
+
+# ---- runtime value helpers ----
+
+task runtime-as-int, mark private
+  take given, like tir-runtime-value
+  like number
+
+  sift given
+    case val-int
+      link value
+      back value
+    case val-bool
+      link value
+
+      fork test, value
+        hold back 1
+        miss back 0
+    case val-ptr
+      link address
+      back address
+    case val-float
+      link value
+      back to-number(value)
+    miss back 0
+
+task runtime-as-float, mark private
+  take given, like tir-runtime-value
+  like float
+
+  sift given
+    case val-float
+      link value
+      back value
+    case val-int
+      link value
+      back to-decimal(value)
+    miss back 0.0
+
+task runtime-as-bool, mark private
+  take given, like tir-runtime-value
+  like boolean
+
+  sift given
+    case val-bool
+      link value
+      back value
+    case val-int
+      link value
+      back is-unequal(value, 0)
+    case val-ptr
+      link address
+      back is-unequal(address, 0)
+    miss back false
+
+task runtime-as-ptr, mark private
+  take given, like tir-runtime-value
+  like number
+
+  sift given
+    case val-ptr
+      link address
+      back address
+    case val-int
+      link value
+      back value
+    miss back 0
+
+# Structural equality over two `tir-runtime-value` results.
+task tir-runtime-value-equal
+  take left, like tir-runtime-value
+  take right, like tir-runtime-value
+  like boolean
+
+  sift left
+    case val-int
+      link value, name lv
+
+      sift right
+        case val-int
+          link value, name rv
+          back is-equal(lv, rv)
+        miss back false
+
+    case val-float
+      link value, name lv
+
+      sift right
+        case val-float
+          link value, name rv
+          back is-equal(lv, rv)
+        miss back false
+
+    case val-bool
+      link value, name lv
+
+      sift right
+        case val-bool
+          link value, name rv
+          back is-equal(lv, rv)
+        miss back false
+
+    case val-ptr
+      link address, name la
+
+      sift right
+        case val-ptr
+          link address, name ra
+          back is-equal(la, ra)
+        miss back false
+
+    case val-span
+      link pointer, name lp
+      link length, name ll
+
+      sift right
+        case val-span
+          link pointer, name rp
+          link length, name rl
+          back and(is-equal(lp, rp), is-equal(ll, rl))
+        miss back false
+
+    case val-simd-f32x4
+      link lane-0, name l0
+      link lane-1, name l1
+      link lane-2, name l2
+      link lane-3, name l3
+
+      sift right
+        case val-simd-f32x4
+          link lane-0, name r0
+          link lane-1, name r1
+          link lane-2, name r2
+          link lane-3, name r3
+          back
+            and
+              is-equal(l0, r0)
+              is-equal(l1, r1)
+              is-equal(l2, r2)
+              is-equal(l3, r3)
+
+        miss back false
+
+    case val-simd-u8x16
+      link lanes, name left-lanes
+
+      sift right
+        case val-simd-u8x16
+          link lanes, name right-lanes
+
+          fork test, is-unequal(left-lanes.length, right-lanes.length)
+            hold back false
+
+          flex idx, 0
+
+          walk test
+            hook test, is-below(idx, left-lanes.length)
+            hook step
+              fork test, is-unequal(left-lanes.get(idx), right-lanes.get(idx))
+                hold back false
+              save idx, add(idx, 1)
+
+          back true
+
+        miss back false
+
+    case val-void
+      sift right
+        case val-void
+          back true
+        miss back false
+
+# Read a UTF-8 string referenced by a `val-span` from
+# `result.memory-octets`.
+task eval-read-span-text
+  take result, like tir-eval-result
+  like text
+
+  sift result.value
+    case val-span
+      link pointer
+      link length
+
+      fork test, or(is-below(pointer, 0), is-below(length, 0))
+        hold back ''
+      fork test, is-above(add(pointer, length), result.memory-octets.length)
+        hold back ''
+
+      flex slice, make list
+      flex idx, 0
+
+      walk test
+        hook test, is-below(idx, length)
+        hook step
+          slice.push(result.memory-octets.get(add(pointer, idx)))
+          save idx, add(idx, 1)
+
+      back to-text(from-byte-list(slice))
+
+    miss back ''
+
+# ---- trap & linear memory operations ----
+
+task raise-trap, mark private
+  take machine, like eval-machine
+  take code, like text
+  take message, like text
+  like void
+
+  fork test, not(machine.trapped)
+    hold
+      save machine.trapped, true
+      save machine.trap-code, code
+      save machine.trap-message, message
+
+task allocate-linear-bytes, mark private
+  take machine, like eval-machine
+  take byte-size, like number
+  take alignment, like number
+  like number
+
+  firm safe-align, tir-larger-number(alignment, 1)
+  firm safe-size, tir-larger-number(byte-size, 1)
+  firm aligned-addr, tir-align-up(machine.memory.length, safe-align)
+  firm pad-needed, subtract(aligned-addr, machine.memory.length)
+  flex pad-step, 0
+
+  walk test
+    hook test, is-below(pad-step, pad-needed)
+    hook step
+      machine.memory.push(0)
+      save pad-step, add(pad-step, 1)
+
+  flex written, 0
+
+  walk test
+    hook test, is-below(written, safe-size)
+    hook step
+      machine.memory.push(0)
+      save written, add(written, 1)
+
+  save machine.allocations-count, add(machine.allocations-count, 1)
+  save machine.allocated-bytes, add(machine.allocated-bytes, safe-size)
+
+  back aligned-addr
+
+task check-memory-range, mark private
+  take machine, like eval-machine
+  take address, like number
+  take byte-count, like number
+  like boolean
+
+  fork test
+    or
+      is-maximum(address, 0)
+      is-below(byte-count, 0)
+      is-above(add(address, byte-count), machine.memory.length)
+    hold
+      raise-trap(machine, 'memory-fault', 'memory access out of bounds at {address}')
+      back false
+
+  back true
+
+task store-integer-le, mark private
+  take machine, like eval-machine
+  take address, like number
+  take value, like number
+  take byte-width, like number
+  like void
+
+  fork test, not(check-memory-range(machine, address, byte-width))
+    hold back
+
+  flex remaining, value
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, byte-width)
+    hook step
+      firm octet, bitwise-and(remaining, 255)
+      machine.memory.set(add(address, idx), octet)
+      save remaining, shift-right(remaining, 8)
+      save idx, add(idx, 1)
+
+task load-integer-le, mark private
+  take machine, like eval-machine
+  take address, like number
+  take byte-width, like number
+  take is-signed, like boolean
+  like number
+
+  fork test, not(check-memory-range(machine, address, byte-width))
+    hold back 0
+
+  flex acc, 0
+  flex idx, 0
+  flex multiplier, 1
+
+  # Use 7-byte + sign-aware handling so JS 53-bit signed
+  # integers round-trip cleanly.
+  fork test, is-equal(byte-width, 8)
+    hold
+      flex low-val, 0
+      flex low-idx, 0
+
+      walk test
+        hook test, is-below(low-idx, 4)
+        hook step
+          firm octet, machine.memory.get(add(address, low-idx))
+          save low-val, bitwise-or(low-val, shift-left(octet, multiply(low-idx, 8)))
+          save low-idx, add(low-idx, 1)
+
+      flex high-val, 0
+      flex high-idx, 0
+
+      walk test
+        hook test, is-below(high-idx, 4)
+        hook step
+          firm octet, machine.memory.get(add(address, add(4, high-idx)))
+          save high-val, bitwise-or(high-val, shift-left(octet, multiply(high-idx, 8)))
+          save high-idx, add(high-idx, 1)
+
+      firm top-octet, machine.memory.get(add(address, 7))
+
+      fork test, and(is-signed, is-minimum(top-octet, 128))
+        hold
+          # Sign-extend 32-bit high word (two's complement).
+          firm signed-high, subtract(high-val, 4294967296)
+          back add(multiply(signed-high, 4294967296), low-val)
+
+      back add(multiply(high-val, 4294967296), low-val)
+
+  walk test
+    hook test, is-below(idx, byte-width)
+    hook step
+      firm octet, machine.memory.get(add(address, idx))
+      save acc, add(acc, multiply(octet, multiplier))
+      save multiplier, multiply(multiplier, 256)
+      save idx, add(idx, 1)
+
+  fork test, is-signed
+    hold
+      firm sign-limit, divide(multiplier, 2)
+
+      fork test, is-minimum(acc, sign-limit)
+        hold back subtract(acc, multiplier)
+
+  back acc
+
+task store-runtime-value
+  mark private
+  mark roam
+  take machine, like eval-machine
+  take address, like number
+  take value, like tir-runtime-value
+  take value-type, like tir-type
+  like void
+
+  sift value-type
+    case void
+      back
+
+    case bool
+      flex bit-val, 0
+
+      fork test, runtime-as-bool(value)
+        hold
+          save bit-val, 1
+
+      store-integer-le(machine, address, bit-val, 1)
+
+    case f32
+      fork test, check-memory-range(machine, address, 4)
+        hold
+          machine.float-memory.set(address, runtime-as-float(value))
+    case f64
+      fork test, check-memory-range(machine, address, 8)
+        hold
+          machine.float-memory.set(address, runtime-as-float(value))
+    case simd-f32x4
+      fork test, check-memory-range(machine, address, 16)
+        hold
+          machine.simd-memory.set(address, value)
+    case simd-u8x16
+      fork test, check-memory-range(machine, address, 16)
+        hold
+          machine.simd-memory.set(address, value)
+
+    case span
+      sift value
+        case val-span
+          link pointer
+          link length
+          store-integer-le(machine, address, pointer, 8)
+          store-integer-le(machine, add(address, 8), length, 8)
+        miss
+          store-integer-le(machine, address, 0, 8)
+          store-integer-le(machine, add(address, 8), 0, 8)
+
+    case ptr
+      store-integer-le(machine, address, runtime-as-ptr(value), 8)
+    miss
+      firm width, tir-type-byte-size(value-type)
+
+      store-integer-le(machine, address, runtime-as-int(value), width)
+
+task load-runtime-value
+  mark private
+  mark roam
+  take machine, like eval-machine
+  take address, like number
+  take value-type, like tir-type
+  like tir-runtime-value
+
+  sift value-type
+    case void
+      back make tir-runtime-value.val-void
+    case bool
+      firm raw, load-integer-le(machine, address, 1, false)
+      back make tir-runtime-value.val-bool, bind value, is-unequal(raw, 0)
+
+    case f32
+      fork test, not(check-memory-range(machine, address, 4))
+        hold
+          back make tir-runtime-value.val-float, bind value, 0.0
+
+      back
+        make tir-runtime-value.val-float
+          bind value, machine.float-memory.get-or(address, 0.0)
+
+    case f64
+      fork test, not(check-memory-range(machine, address, 8))
+        hold
+          back make tir-runtime-value.val-float, bind value, 0.0
+
+      back
+        make tir-runtime-value.val-float
+          bind value, machine.float-memory.get-or(address, 0.0)
+
+    case simd-f32x4
+      fork test, not(check-memory-range(machine, address, 16))
+        hold
+          back
+            make tir-runtime-value.val-simd-f32x4
+              bind lane-0, 0.0
+              bind lane-1, 0.0
+              bind lane-2, 0.0
+              bind lane-3, 0.0
+
+      back
+        machine.simd-memory.get-or address
+          make tir-runtime-value.val-simd-f32x4
+            bind lane-0, 0.0
+            bind lane-1, 0.0
+            bind lane-2, 0.0
+            bind lane-3, 0.0
+
+    case simd-u8x16
+      fork test, not(check-memory-range(machine, address, 16))
+        hold
+          flex zeros, make list
+          back make tir-runtime-value.val-simd-u8x16, bind lanes, zeros
+
+      flex empty-lanes, make list
+      firm default-u8, make tir-runtime-value.val-simd-u8x16, bind lanes, empty-lanes
+
+      back machine.simd-memory.get-or(address, default-u8)
+
+    case span
+      firm ptr-addr, load-integer-le(machine, address, 8, false)
+      firm span-len, load-integer-le(machine, add(address, 8), 8, true)
+
+      back
+        make tir-runtime-value.val-span
+          bind pointer, ptr-addr
+          bind length, span-len
+
+    case ptr
+      firm raw-addr, load-integer-le(machine, address, 8, false)
+      back make tir-runtime-value.val-ptr, bind address, raw-addr
+    miss
+      firm width, tir-type-byte-size(value-type)
+      firm signed, tir-type-is-signed(value-type)
+      firm raw-num, load-integer-le(machine, address, width, signed)
+
+      back make tir-runtime-value.val-int, bind value, raw-num
+
+# ---- checked arithmetic helpers ----
+
+task check-int-range, mark private
+  take machine, like eval-machine
+  take result-float, like float
+  take result-type, like tir-type
+  like number
+
+  firm min-f, to-decimal(tir-type-minimum-int(result-type))
+  firm max-f, to-decimal(tir-type-maximum-int(result-type))
+
+  fork test
+    or
+      is-below(result-float, min-f)
+      is-above(result-float, max-f)
+    hold
+      raise-trap(machine, 'integer-overflow', 'integer arithmetic overflow')
+      back 0
+
+  back to-number(result-float)
+
+task mask-to-width, mark private
+  take raw, like number
+  take target-type, like tir-type
+  like number
+
+  sift target-type
+    case u8
+      back bitwise-and(raw, 255)
+    case i8
+      firm masked, bitwise-and(raw, 255)
+
+      fork test, is-minimum(masked, 128)
+        hold back subtract(masked, 256)
+
+      back masked
+    case u16
+      back bitwise-and(raw, 65535)
+    case i16
+      firm masked, bitwise-and(raw, 65535)
+
+      fork test, is-minimum(masked, 32768)
+        hold back subtract(masked, 65536)
+
+      back masked
+    case u32
+      back bitwise-and(raw, 4294967295)
+    case i32
+      firm masked, bitwise-and(raw, 4294967295)
+
+      fork test, is-minimum(masked, 2147483648)
+        hold back subtract(masked, 4294967296)
+
+      back masked
+    miss back raw
+
+# ---- instruction evaluation ----
+
+task read-reg, mark private
+  take frame, like eval-frame
+  take id, like number
+  like tir-runtime-value
+
+  back frame.registers.get-or(id, make tir-runtime-value.val-void)
+
+task eval-instruction
+  mark private
+  mark roam
+  take machine, like eval-machine
+  take frame, like eval-frame
+  take instruction, like tir-instruction
+  like void
+
+  save machine.instructions-executed, add(machine.instructions-executed, 1)
+
+  fork test, is-above(machine.instructions-executed, machine.step-limit)
+    hold
+      raise-trap(machine, 'step-limit', 'interpreter step limit exceeded')
+      back
+
+  firm registers, frame.registers
+  firm res-id, instruction.result
+  firm res-type, instruction.result-type
+
+  sift instruction.op
+    case const-int
+      link value
+      registers.set res-id, make tir-runtime-value.val-int, bind value, value
+    case const-float
+      link value
+      registers.set res-id, make tir-runtime-value.val-float, bind value, value
+    case const-bool
+      link value
+      registers.set res-id, make tir-runtime-value.val-bool, bind value, value
+    case const-rodata
+      link blob-index
+      firm addr, machine.rodata-addresses.get-or(blob-index, 0)
+
+      registers.set res-id, make tir-runtime-value.val-ptr, bind address, addr
+    case const-null
+      registers.set res-id, make tir-runtime-value.val-ptr, bind address, 0
+
+    case add-checked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+      firm checked
+        check-int-range(machine, add(to-decimal(lv), to-decimal(rv)), res-type)
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, checked
+
+    case sub-checked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+      firm checked
+        check-int-range(machine, subtract(to-decimal(lv), to-decimal(rv)), res-type)
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, checked
+
+    case mul-checked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+      firm checked
+        check-int-range(machine, multiply(to-decimal(lv), to-decimal(rv)), res-type)
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, checked
+
+    case div-checked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      fork test, is-equal(rv, 0)
+        hold
+          raise-trap(machine, 'divide-by-zero', 'integer division by zero')
+          back
+
+      fork test
+        and
+          is-equal(lv, tir-type-minimum-int(res-type))
+          is-equal(rv, subtract(0, 1))
+        hold
+          raise-trap machine, 'integer-overflow', 'signed minimum integer divided by -1'
+          back
+
+      firm quotient, to-number(divide(to-decimal(lv), to-decimal(rv)))
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, quotient
+
+    case rem-checked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      fork test, is-equal(rv, 0)
+        hold
+          raise-trap(machine, 'divide-by-zero', 'integer remainder by zero')
+          back
+
+      firm quotient, to-number(divide(to-decimal(lv), to-decimal(rv)))
+      firm rem-val, subtract(lv, multiply(quotient, rv))
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, rem-val
+
+    case neg-checked
+      link operand
+      firm ov, runtime-as-int(read-reg(frame, operand))
+      firm checked, check-int-range(machine, subtract(0.0, to-decimal(ov)), res-type)
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, checked
+
+    case add-unchecked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, mask-to-width(add(lv, rv), res-type)
+
+    case sub-unchecked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int
+          bind value, mask-to-width(subtract(lv, rv), res-type)
+
+    case mul-unchecked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int
+          bind value, mask-to-width(multiply(lv, rv), res-type)
+
+    case div-unchecked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      fork test, is-equal(rv, 0)
+        hold
+          raise-trap(machine, 'divide-by-zero', 'unchecked division by zero')
+          back
+
+      firm quotient, to-number(divide(to-decimal(lv), to-decimal(rv)))
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, quotient
+
+    case rem-unchecked
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      fork test, is-equal(rv, 0)
+        hold
+          raise-trap(machine, 'divide-by-zero', 'unchecked remainder by zero')
+          back
+
+      firm quotient, to-number(divide(to-decimal(lv), to-decimal(rv)))
+      firm rem-val, subtract(lv, multiply(quotient, rv))
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, rem-val
+
+    case neg-unchecked
+      link operand
+      firm ov, runtime-as-int(read-reg(frame, operand))
+
+      registers.set res-id
+        make tir-runtime-value.val-int
+          bind value, mask-to-width(subtract(0, ov), res-type)
+
+    case fadd
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id, make tir-runtime-value.val-float, bind value, add(lv, rv)
+
+    case fsub
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-float, bind value, subtract(lv, rv)
+
+    case fmul
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-float, bind value, multiply(lv, rv)
+
+    case fdiv
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id, make tir-runtime-value.val-float, bind value, divide(lv, rv)
+
+    case fneg
+      link operand
+      firm ov, runtime-as-float(read-reg(frame, operand))
+
+      registers.set res-id
+        make tir-runtime-value.val-float, bind value, subtract(0.0, ov)
+
+    case bit-and
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, bitwise-and(lv, rv)
+
+    case bit-or
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, bitwise-or(lv, rv)
+
+    case bit-xor
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, bitwise-exclusive-or(lv, rv)
+
+    case bit-not
+      link operand
+      firm ov, runtime-as-int(read-reg(frame, operand))
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, bitwise-not(ov)
+
+    case shl
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, shift-left(lv, rv)
+
+    case shr-signed
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, shift-right(lv, rv)
+
+    case shr-unsigned
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, unsigned-shift-right(lv, rv)
+
+    case bool-not
+      link operand
+      firm ov, runtime-as-bool(read-reg(frame, operand))
+
+      registers.set res-id, make tir-runtime-value.val-bool, bind value, not(ov)
+
+    case bool-and
+      link left
+      link right
+      firm lv, runtime-as-bool(read-reg(frame, left))
+      firm rv, runtime-as-bool(read-reg(frame, right))
+
+      registers.set res-id, make tir-runtime-value.val-bool, bind value, and(lv, rv)
+
+    case bool-or
+      link left
+      link right
+      firm lv, runtime-as-bool(read-reg(frame, left))
+      firm rv, runtime-as-bool(read-reg(frame, right))
+
+      registers.set res-id, make tir-runtime-value.val-bool, bind value, or(lv, rv)
+
+    case cmp-eq
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-equal(lv, rv)
+
+    case cmp-ne
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-unequal(lv, rv)
+
+    case cmp-lt
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-below(lv, rv)
+
+    case cmp-le
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-maximum(lv, rv)
+
+    case cmp-gt
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-above(lv, rv)
+
+    case cmp-ge
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-minimum(lv, rv)
+
+    case cmp-ult
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-below(lv, rv)
+
+    case cmp-ule
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-maximum(lv, rv)
+
+    case cmp-ugt
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-above(lv, rv)
+
+    case cmp-uge
+      link left
+      link right
+      firm lv, runtime-as-int(read-reg(frame, left))
+      firm rv, runtime-as-int(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-minimum(lv, rv)
+
+    case fcmp-eq
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-equal(lv, rv)
+
+    case fcmp-ne
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-unequal(lv, rv)
+
+    case fcmp-lt
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-below(lv, rv)
+
+    case fcmp-le
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-maximum(lv, rv)
+
+    case fcmp-gt
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-above(lv, rv)
+
+    case fcmp-ge
+      link left
+      link right
+      firm lv, runtime-as-float(read-reg(frame, left))
+      firm rv, runtime-as-float(read-reg(frame, right))
+
+      registers.set res-id
+        make tir-runtime-value.val-bool, bind value, is-minimum(lv, rv)
+
+    case sext
+      link operand
+      link target-type
+      firm ov, runtime-as-int(read-reg(frame, operand))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, mask-to-width(ov, target-type)
+
+    case zext
+      link operand
+      link target-type
+      firm ov, runtime-as-int(read-reg(frame, operand))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, mask-to-width(ov, target-type)
+
+    case trunc
+      link operand
+      link target-type
+      firm ov, runtime-as-int(read-reg(frame, operand))
+
+      registers.set res-id
+        make tir-runtime-value.val-int, bind value, mask-to-width(ov, target-type)
+
+    case int-to-float
+      link operand
+      firm ov, runtime-as-int(read-reg(frame, operand))
+
+      registers.set res-id, make tir-runtime-value.val-float, bind value, to-decimal(ov)
+    case float-to-int
+      link operand
+      firm ov, runtime-as-float(read-reg(frame, operand))
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, to-number(ov)
+    case bitcast
+      link operand
+      registers.set(res-id, read-reg(frame, operand))
+    case ptr-to-int
+      link operand
+      firm addr, runtime-as-ptr(read-reg(frame, operand))
+
+      registers.set res-id, make tir-runtime-value.val-int, bind value, addr
+    case int-to-ptr
+      link operand
+      firm addr, runtime-as-int(read-reg(frame, operand))
+
+      registers.set res-id, make tir-runtime-value.val-ptr, bind address, addr
+    case alloca
+      link byte-size
+      link alignment
+      firm addr, allocate-linear-bytes(machine, byte-size, alignment)
+
+      registers.set res-id, make tir-runtime-value.val-ptr, bind address, addr
+    case arena-alloc
+      link byte-size
+      link alignment
+      firm addr, allocate-linear-bytes(machine, byte-size, alignment)
+
+      registers.set res-id, make tir-runtime-value.val-ptr, bind address, addr
+
+    case gep
+      link base
+      link index
+      link stride
+      link field-offset
+      firm base-addr, runtime-as-ptr(read-reg(frame, base))
+      flex offset, field-offset
+
+      fork test, is-minimum(index, 0)
+        hold
+          firm idx-val, runtime-as-int(read-reg(frame, index))
+          save offset, add(offset, multiply(idx-val, stride))
+
+      registers.set res-id
+        make tir-runtime-value.val-ptr, bind address, add(base-addr, offset)
+
+    case bounds-check
+      link index
+      link length
+      firm idx-val, runtime-as-int(read-reg(frame, index))
+      firm len-val, runtime-as-int(read-reg(frame, length))
+
+      fork test
+        or
+          is-below(idx-val, 0)
+          is-minimum(idx-val, len-val)
+        hold
+          raise-trap machine
+            'index-out-of-bounds'
+            'index {idx-val} out of bounds for length {len-val}'
+
+    case load
+      link address
+      link value-type
+      firm addr, runtime-as-ptr(read-reg(frame, address))
+      firm loaded, load-runtime-value(machine, addr, value-type)
+
+      registers.set(res-id, loaded)
+
+    case store
+      link address
+      link value
+      link value-type
+      firm addr, runtime-as-ptr(read-reg(frame, address))
+      firm val, read-reg(frame, value)
+
+      store-runtime-value(machine, addr, val, value-type)
+
+    case span-make
+      link pointer
+      link length
+      firm ptr-addr, runtime-as-ptr(read-reg(frame, pointer))
+      firm len-val, runtime-as-int(read-reg(frame, length))
+
+      registers.set res-id
+        make tir-runtime-value.val-span
+          bind pointer, ptr-addr
+          bind length, len-val
+
+    case span-ptr
+      link span-value
+
+      sift read-reg(frame, span-value)
+        case val-span
+          link pointer
+          registers.set res-id, make tir-runtime-value.val-ptr, bind address, pointer
+        miss
+          registers.set res-id, make tir-runtime-value.val-ptr, bind address, 0
+
+    case span-len
+      link span-value
+
+      sift read-reg(frame, span-value)
+        case val-span
+          link length
+          registers.set res-id, make tir-runtime-value.val-int, bind value, length
+        miss
+          registers.set res-id, make tir-runtime-value.val-int, bind value, 0
+
+    case copy
+      link source
+      registers.set(res-id, read-reg(frame, source))
+
+    case call
+      link callee
+      link arguments
+      flex eval-args, make list
+      walk arguments
+        take arg-id
+        eval-args.push(read-reg(frame, arg-id))
+
+      firm called, execute-function(machine, callee, eval-args)
+
+      fork test, is-minimum(res-id, 0)
+        hold
+          registers.set(res-id, called)
+
+    case tail-call
+      link callee
+      link arguments
+      flex eval-args, make list
+      walk arguments
+        take arg-id
+        eval-args.push(read-reg(frame, arg-id))
+
+      firm called, execute-function(machine, callee, eval-args)
+
+      fork test, is-minimum(res-id, 0)
+        hold
+          registers.set(res-id, called)
+
+    case call-indirect
+      raise-trap machine
+        'unsupported-indirect-call'
+        'indirect call target table not bound in reference interpreter'
+
+    case simd-splat-f32x4
+      link scalar
+      firm s-val, runtime-as-float(read-reg(frame, scalar))
+
+      registers.set res-id
+        make tir-runtime-value.val-simd-f32x4
+          bind lane-0, s-val
+          bind lane-1, s-val
+          bind lane-2, s-val
+          bind lane-3, s-val
+
+    case simd-add-f32x4
+      link left
+      link right
+
+      sift read-reg(frame, left)
+        case val-simd-f32x4
+          link lane-0, name a0
+          link lane-1, name a1
+          link lane-2, name a2
+          link lane-3, name a3
+
+          sift read-reg(frame, right)
+            case val-simd-f32x4
+              link lane-0, name b0
+              link lane-1, name b1
+              link lane-2, name b2
+              link lane-3, name b3
+              registers.set res-id
+                make tir-runtime-value.val-simd-f32x4
+                  bind lane-0, add(a0, b0)
+                  bind lane-1, add(a1, b1)
+                  bind lane-2, add(a2, b2)
+                  bind lane-3, add(a3, b3)
+
+            miss raise-trap(machine, 'type-fault', 'expected simd-f32x4 right operand')
+
+        miss raise-trap(machine, 'type-fault', 'expected simd-f32x4 left operand')
+
+    case simd-sub-f32x4
+      link left
+      link right
+
+      sift read-reg(frame, left)
+        case val-simd-f32x4
+          link lane-0, name a0
+          link lane-1, name a1
+          link lane-2, name a2
+          link lane-3, name a3
+
+          sift read-reg(frame, right)
+            case val-simd-f32x4
+              link lane-0, name b0
+              link lane-1, name b1
+              link lane-2, name b2
+              link lane-3, name b3
+              registers.set res-id
+                make tir-runtime-value.val-simd-f32x4
+                  bind lane-0, subtract(a0, b0)
+                  bind lane-1, subtract(a1, b1)
+                  bind lane-2, subtract(a2, b2)
+                  bind lane-3, subtract(a3, b3)
+
+            miss raise-trap(machine, 'type-fault', 'expected simd-f32x4 right operand')
+
+        miss raise-trap(machine, 'type-fault', 'expected simd-f32x4 left operand')
+
+    case simd-mul-f32x4
+      link left
+      link right
+
+      sift read-reg(frame, left)
+        case val-simd-f32x4
+          link lane-0, name a0
+          link lane-1, name a1
+          link lane-2, name a2
+          link lane-3, name a3
+
+          sift read-reg(frame, right)
+            case val-simd-f32x4
+              link lane-0, name b0
+              link lane-1, name b1
+              link lane-2, name b2
+              link lane-3, name b3
+              registers.set res-id
+                make tir-runtime-value.val-simd-f32x4
+                  bind lane-0, multiply(a0, b0)
+                  bind lane-1, multiply(a1, b1)
+                  bind lane-2, multiply(a2, b2)
+                  bind lane-3, multiply(a3, b3)
+
+            miss raise-trap(machine, 'type-fault', 'expected simd-f32x4 right operand')
+
+        miss raise-trap(machine, 'type-fault', 'expected simd-f32x4 left operand')
+
+    case simd-fma-f32x4
+      link first
+      link second
+      link third
+
+      sift read-reg(frame, first)
+        case val-simd-f32x4
+          link lane-0, name a0
+          link lane-1, name a1
+          link lane-2, name a2
+          link lane-3, name a3
+
+          sift read-reg(frame, second)
+            case val-simd-f32x4
+              link lane-0, name b0
+              link lane-1, name b1
+              link lane-2, name b2
+              link lane-3, name b3
+
+              sift read-reg(frame, third)
+                case val-simd-f32x4
+                  link lane-0, name c0
+                  link lane-1, name c1
+                  link lane-2, name c2
+                  link lane-3, name c3
+                  registers.set res-id
+                    make tir-runtime-value.val-simd-f32x4
+                      bind lane-0, add(multiply(a0, b0), c0)
+                      bind lane-1, add(multiply(a1, b1), c1)
+                      bind lane-2, add(multiply(a2, b2), c2)
+                      bind lane-3, add(multiply(a3, b3), c3)
+
+                miss
+                  raise-trap(machine, 'type-fault', 'expected simd-f32x4 third operand')
+
+            miss raise-trap(machine, 'type-fault', 'expected simd-f32x4 second operand')
+
+        miss raise-trap(machine, 'type-fault', 'expected simd-f32x4 first operand')
+
+    case simd-load-f32x4
+      link address
+      firm addr, runtime-as-ptr(read-reg(frame, address))
+      firm loaded, load-runtime-value(machine, addr, make tir-type.simd-f32x4)
+
+      registers.set(res-id, loaded)
+
+    case simd-store-f32x4
+      link address
+      link value
+      firm addr, runtime-as-ptr(read-reg(frame, address))
+      firm val, read-reg(frame, value)
+
+      store-runtime-value(machine, addr, val, make tir-type.simd-f32x4)
+
+    case simd-add-u8x16
+      link left
+      link right
+
+      sift read-reg(frame, left)
+        case val-simd-u8x16
+          link lanes, name left-lanes
+
+          sift read-reg(frame, right)
+            case val-simd-u8x16
+              link lanes, name right-lanes
+              flex out-lanes, make list
+              flex idx, 0
+
+              walk test
+                hook test
+                  and
+                    is-below(idx, left-lanes.length)
+                    is-below(idx, right-lanes.length)
+                hook step
+                  out-lanes.push
+                    bitwise-and(add(left-lanes.get(idx), right-lanes.get(idx)), 255)
+                  save idx, add(idx, 1)
+
+              registers.set res-id
+                make tir-runtime-value.val-simd-u8x16, bind lanes, out-lanes
+
+            miss raise-trap(machine, 'type-fault', 'expected simd-u8x16 right operand')
+
+        miss raise-trap(machine, 'type-fault', 'expected simd-u8x16 left operand')
+
+    case simd-xor-u8x16
+      link left
+      link right
+
+      sift read-reg(frame, left)
+        case val-simd-u8x16
+          link lanes, name left-lanes
+
+          sift read-reg(frame, right)
+            case val-simd-u8x16
+              link lanes, name right-lanes
+              flex out-lanes, make list
+              flex idx, 0
+
+              walk test
+                hook test
+                  and
+                    is-below(idx, left-lanes.length)
+                    is-below(idx, right-lanes.length)
+                hook step
+                  out-lanes.push
+                    bitwise-and(bitwise-exclusive-or(left-lanes.get(idx), right-lanes.get(idx)), 255)
+                  save idx, add(idx, 1)
+
+              registers.set res-id
+                make tir-runtime-value.val-simd-u8x16, bind lanes, out-lanes
+
+            miss raise-trap(machine, 'type-fault', 'expected simd-u8x16 right operand')
+
+        miss raise-trap(machine, 'type-fault', 'expected simd-u8x16 left operand')
+
+    case syscall
+      link syscall-number
+      raise-trap machine
+        'syscall-unimplemented'
+        'syscall {syscall-number} is not emulated in pure TIR interpreter'
+    case trap
+      link code
+      link message
+      raise-trap(machine, code, message)
+
+# ---- block & function execution ----
+
+task apply-block-arguments, mark private
+  take frame, like eval-frame
+  take target-block, like tir-block
+  take argument-ids, like list, like number
+  like void
+
+  # Snapshot all argument values BEFORE binding parameters so
+  # parallel phi updates (including self-loop back-edges) never
+  # clobber!
+  flex snapshot, make list
+  walk argument-ids
+    take arg-id
+    snapshot.push(read-reg(frame, arg-id))
+
+  flex bound, target-block.parameters.length
+
+  fork test, is-below(snapshot.length, bound)
+    hold
+      save bound, snapshot.length
+
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, bound)
+    hook step
+      firm param, target-block.parameters.get(idx)
+      frame.registers.set(param.value-id, snapshot.get(idx))
+      save idx, add(idx, 1)
+
+task execute-function
+  mark private
+  mark roam
+  take machine, like eval-machine
+  take function-name, like text
+  take call-arguments, like list, like tir-runtime-value
+  like tir-runtime-value
+
+  fork test, machine.trapped
+    hold back make tir-runtime-value.val-void
+
+  save machine.current-call-depth, add(machine.current-call-depth, 1)
+  save machine.max-call-depth
+    tir-larger-number(machine.max-call-depth, machine.current-call-depth)
+
+  fork test, is-above(machine.current-call-depth, machine.depth-limit)
+    hold
+      raise-trap machine
+        'stack-overflow'
+        'call depth exceeded limit in {function-name}'
+
+      save machine.current-call-depth, subtract(machine.current-call-depth, 1)
+      back make tir-runtime-value.val-void
+
+  fork test, is-above(machine.current-call-depth, 1)
+    hold
+      save machine.call-count, add(machine.call-count, 1)
+
+  firm maybe-fn, tir-find-function(machine.module, function-name)
+
+  sift maybe-fn
+    case none
+      raise-trap machine
+        'unknown-function'
+        'function {function-name} not found in module'
+
+      save machine.current-call-depth, subtract(machine.current-call-depth, 1)
+      back make tir-runtime-value.val-void
+
+    case some
+      link value, name target-fn
+
+      fork test, is-equal(target-fn.blocks.length, 0)
+        hold
+          raise-trap machine
+            'empty-function'
+            'function {function-name} has no basic blocks'
+
+          save machine.current-call-depth, subtract(machine.current-call-depth, 1)
+          back make tir-runtime-value.val-void
+
+      firm frame, make eval-frame, bind registers, make hash
+      flex param-idx, 0
+
+      walk test
+        hook test
+          and
+            is-below(param-idx, target-fn.parameters.length)
+            is-below(param-idx, call-arguments.length)
+        hook step
+          firm param, target-fn.parameters.get(param-idx)
+          frame.registers.set(param.value-id, call-arguments.get(param-idx))
+          save param-idx, add(param-idx, 1)
+
+      flex current-block-id, target-fn.blocks.get(0).id
+      flex result-value, make tir-runtime-value.val-void
+      flex finished, false
+
+      walk test
+        hook test, and(not(finished), not(machine.trapped))
+        hook step
+          firm maybe-block, tir-find-block(target-fn, current-block-id)
+          sift maybe-block
+            case none
+              raise-trap machine
+                'invalid-block'
+                'block {current-block-id} not found in {function-name}'
+
+              save finished, true
+
+            case some
+              link value, name block
+
+              walk block.instructions
+                take instruction
+
+                fork test, machine.trapped
+                  hold back make tir-runtime-value.val-void
+
+                eval-instruction(machine, frame, instruction)
+
+              fork test, machine.trapped
+                hold
+                  save finished, true
+                miss
+                  sift block.terminator
+                    case ret
+                      link has-value
+                      link value, name ret-id
+
+                      fork test, has-value
+                        hold
+                          save result-value, read-reg(frame, ret-id)
+                        miss
+                          save result-value, make tir-runtime-value.val-void
+
+                      save finished, true
+
+                    case jump
+                      link target
+                      link arguments
+                      firm maybe-next, tir-find-block(target-fn, target)
+
+                      sift maybe-next
+                        case some
+                          link value, name next-block
+                          apply-block-arguments(frame, next-block, arguments)
+
+                          save current-block-id, target
+                        case none
+                          raise-trap machine
+                            'invalid-jump'
+                            'jump target {target} missing'
+
+                          save finished, true
+
+                    case branch
+                      link condition
+                      link then-target
+                      link then-arguments
+                      link else-target
+                      link else-arguments
+                      firm cond-bool, runtime-as-bool(read-reg(frame, condition))
+                      flex chosen-target, else-target
+                      flex chosen-args, else-arguments
+
+                      fork test, cond-bool
+                        hold
+                          save chosen-target, then-target
+                          save chosen-args, then-arguments
+
+                      firm maybe-next, tir-find-block(target-fn, chosen-target)
+
+                      sift maybe-next
+                        case some
+                          link value, name next-block
+                          apply-block-arguments(frame, next-block, chosen-args)
+
+                          save current-block-id, chosen-target
+                        case none
+                          raise-trap machine
+                            'invalid-branch'
+                            'branch target {chosen-target} missing'
+
+                          save finished, true
+
+                    case switch
+                      link discriminant
+                      link arms
+                      link default-target
+                      link default-arguments
+                      firm disc-val, runtime-as-int(read-reg(frame, discriminant))
+                      flex chosen-target, default-target
+                      flex chosen-args, default-arguments
+
+                      walk arms
+                        take arm
+
+                        fork test, is-equal(arm.case-value, disc-val)
+                          hold
+                            save chosen-target, arm.target-block
+                            save chosen-args, arm.target-arguments
+
+                      firm maybe-next, tir-find-block(target-fn, chosen-target)
+
+                      sift maybe-next
+                        case some
+                          link value, name next-block
+                          apply-block-arguments(frame, next-block, chosen-args)
+
+                          save current-block-id, chosen-target
+                        case none
+                          raise-trap machine
+                            'invalid-switch'
+                            'switch target {chosen-target} missing'
+
+                          save finished, true
+
+                    case unreachable
+                      raise-trap machine
+                        'unreachable'
+                        'reached unreachable terminator in {function-name}'
+
+                      save finished, true
+
+      save machine.current-call-depth, subtract(machine.current-call-depth, 1)
+      back result-value
+
+# ---- public interpreter entry points ----
+
+task build-eval-machine, mark private
+  take module, like tir-module
+  take step-limit, like number
+  take depth-limit, like number
+  like eval-machine
+
+  flex memory, make list
+  flex pad, 0
+
+  # Reserve 16-byte null guard page at addresses 0..15.
+  walk test
+    hook test, is-below(pad, 16)
+    hook step
+      memory.push(0)
+      save pad, add(pad, 1)
+
+  flex rodata-addresses
+    like hash
+      like number
+      like number
+    make hash
+
+  # Lay out every `.rodata` blob deterministically in linear
+  # memory.
+  walk module.rodata
+    take blob
+    firm safe-align, tir-larger-number(blob.alignment, 1)
+    firm base-addr, tir-align-up(memory.length, safe-align)
+    firm pad-needed, subtract(base-addr, memory.length)
+    flex pad-step, 0
+
+    walk test
+      hook test, is-below(pad-step, pad-needed)
+      hook step
+        memory.push(0)
+        save pad-step, add(pad-step, 1)
+
+    rodata-addresses.set(blob.id, base-addr)
+
+    walk blob.octets
+      take octet
+      memory.push(bitwise-and(octet, 255))
+
+    # Append trailing NUL byte so C-style string readers stay
+    # safe.
+    memory.push(0)
+
+  back
+    make eval-machine
+      bind module, module
+      bind memory, memory
+      bind float-memory, make hash
+      bind simd-memory, make hash
+      bind rodata-addresses, rodata-addresses
+      bind trapped, false
+      bind trap-code, ''
+      bind trap-message, ''
+      bind instructions-executed, 0
+      bind allocations-count, 0
+      bind allocated-bytes, 0
+      bind current-call-depth, 0
+      bind max-call-depth, 0
+      bind call-count, 0
+      bind step-limit, step-limit
+      bind depth-limit, depth-limit
+
+# Execute `entry-function` in `module` with explicit step and
+# depth budgets.
+task eval-tir-module-with-limits, mark roam
+  take module, like tir-module
+  take entry-function, like text
+  take call-arguments, like list, like tir-runtime-value
+  take step-limit, like number
+  take depth-limit, like number
+  like tir-eval-result
+
+  firm machine, build-eval-machine(module, step-limit, depth-limit)
+  firm final-value, execute-function(machine, entry-function, call-arguments)
+
+  back
+    make tir-eval-result
+      bind ok, not(machine.trapped)
+      bind value, final-value
+      bind trapped, machine.trapped
+      bind trap-code, machine.trap-code
+      bind trap-message, machine.trap-message
+      bind instructions-executed, machine.instructions-executed
+      bind allocations-count, machine.allocations-count
+      bind allocated-bytes, machine.allocated-bytes
+      bind max-call-depth, machine.max-call-depth
+      bind call-count, machine.call-count
+      bind memory-octets, machine.memory
+
+# Execute `entry-function` in `module` with default budgets
+# (200k steps, depth 256).
+task eval-tir-module, mark roam
+  take module, like tir-module
+  take entry-function, like text
+  take call-arguments, like list, like tir-runtime-value
+  like tir-eval-result
+
+  back eval-tir-module-with-limits(module, entry-function, call-arguments, 200000, 256)
