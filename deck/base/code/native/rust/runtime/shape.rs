@@ -6,7 +6,7 @@
 mod shape {
     use std::any::Any;
     use std::cell::RefCell;
-    use crate::TermMap;
+    use crate::{TermHash, TermMap};
     use std::rc::Rc;
 
     fn inner(value: &dyn Any) -> &dyn Any {
@@ -92,5 +92,79 @@ mod shape {
         } else {
             "object".to_string()
         }
+    }
+
+    pub fn hash_lookup<K, V, R>(
+        map: Rc<RefCell<TermMap<K, V>>>,
+        key: K,
+        on_found: Rc<dyn Fn(V) -> R>,
+        missing: R,
+    ) -> R
+    where
+        K: TermHash + Clone,
+        V: Clone,
+    {
+        let found = map.borrow().get(&key).cloned();
+        match found {
+            Some(value) => on_found(value),
+            None => missing,
+        }
+    }
+
+    pub fn hash_lookup_or<K, V>(
+        map: Rc<RefCell<TermMap<K, V>>>,
+        key: K,
+        fallback: V,
+    ) -> V
+    where
+        K: TermHash + Clone,
+        V: Clone,
+    {
+        match map.borrow().get(&key) {
+            Some(value) => value.clone(),
+            None => fallback,
+        }
+    }
+
+    pub fn hash_clear<K, V>(
+        map: Rc<RefCell<TermMap<K, V>>>,
+    ) -> Rc<RefCell<TermMap<K, V>>>
+    where
+        K: TermHash + Clone,
+    {
+        map.borrow_mut().clear();
+        map
+    }
+
+    pub fn hash_map_values<K, V, W>(
+        source: Rc<RefCell<TermMap<K, V>>>,
+        target: Rc<RefCell<TermMap<K, W>>>,
+        transform: Rc<dyn Fn(V) -> W>,
+    ) -> Rc<RefCell<TermMap<K, W>>>
+    where
+        K: TermHash + Clone,
+        V: Clone,
+    {
+        for (entry_key, entry_value) in source.borrow().iter() {
+            let mapped = transform(entry_value.clone());
+            target.borrow_mut().insert(entry_key.clone(), mapped);
+        }
+        target
+    }
+
+    pub fn hash_fold_entries<K, V, S>(
+        map: Rc<RefCell<TermMap<K, V>>>,
+        initial: S,
+        combine: Rc<dyn Fn(S, K, V) -> S>,
+    ) -> S
+    where
+        K: TermHash + Clone,
+        V: Clone,
+    {
+        let mut state = initial;
+        for (entry_key, entry_value) in map.borrow().iter() {
+            state = combine(state, entry_key.clone(), entry_value.clone());
+        }
+        state
     }
 }
