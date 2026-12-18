@@ -268,5 +268,58 @@ const octets = (() => {
 
     builderFinish: (handle: SeedByteBuilder): Uint8Array =>
       handle.buffer.slice(0, handle.length),
+
+    tryDecodeTextBox: (value: Uint8Array): string | null =>
+      tryDecodeUtf8(value),
+
+    tryFromHexBox: (text: string): Uint8Array | null => tryFromHex(text),
+
+    tryFromBase64Box: (text: string): Uint8Array | null =>
+      tryFromBase64(text),
+
+    tryIsPresent: (value: unknown): boolean =>
+      value !== null && value !== undefined,
+
+    tryAsText: (value: unknown): string => String(value),
+
+    tryAsBytes: (value: unknown): Uint8Array =>
+      value instanceof Uint8Array ? value : new Uint8Array(0),
+
+    allocate: (count: number): Uint8Array =>
+      new Uint8Array(Math.max(0, Math.trunc(count))),
+
+    byteAt: (value: Uint8Array, index: number): number => {
+      const at = Math.trunc(index)
+      return at >= 0 && at < value.length ? value[at]! : -1
+    },
+
+    toByteList: (value: Uint8Array): number[] => Array.from(value),
+
+    fromByteList: (values: number[]): Uint8Array =>
+      Uint8Array.from(values, (item) => item & 255),
+
+    utf8ByteLength: (value: string): number => {
+      const units = value.length
+      let bytes = 0
+      for (let index = 0; index < units; index++) {
+        const code = value.charCodeAt(index)
+        if (code < 0x80) {
+          bytes += 1
+        } else if (code < 0x800) {
+          bytes += 2
+        } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < units) {
+          const next = value.charCodeAt(index + 1)
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            bytes += 4
+            index++
+          } else {
+            bytes += 3
+          }
+        } else {
+          bytes += 3
+        }
+      }
+      return bytes
+    },
   }
 })()

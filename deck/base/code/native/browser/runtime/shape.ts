@@ -26,4 +26,48 @@ const shape = {
               : 'object',
   isPresent: (value: unknown): boolean =>
     value !== null && value !== undefined,
+  hashLookup: <K, V, R>(
+    map: Map<K, V>,
+    key: K,
+    onFound: (value: V) => R,
+    missing: R,
+  ): R => {
+    const found = map.get(key)
+    if (found !== undefined || map.has(key)) {
+      return onFound(found as V)
+    }
+    return missing
+  },
+  hashLookupOr: <K, V>(map: Map<K, V>, key: K, fallback: V): V => {
+    const found = map.get(key)
+    if (found !== undefined || map.has(key)) {
+      return found as V
+    }
+    return fallback
+  },
+  hashClear: <K, V>(map: Map<K, V>): Map<K, V> => {
+    map.clear()
+    return map
+  },
+  hashMapValues: <K, V, W>(
+    source: Map<K, V>,
+    target: Map<K, W>,
+    transform: (value: V) => W,
+  ): Map<K, W> => {
+    for (const [entryKey, entryValue] of source) {
+      target.set(entryKey, transform(entryValue))
+    }
+    return target
+  },
+  hashFoldEntries: <K, V, S>(
+    map: Map<K, V>,
+    initial: S,
+    combine: (state: S, key: K, value: V) => S,
+  ): S => {
+    let state = initial
+    for (const [entryKey, entryValue] of map) {
+      state = combine(state, entryKey, entryValue)
+    }
+    return state
+  },
 }
