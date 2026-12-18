@@ -1,0 +1,969 @@
+# Direct native machine-code and assembly emission
+# (`--emit machine` and `--emit asm`) via `@term/machine`.
+#
+# Compiles a Term `.term` source file through the canonical
+# compiler frontend (`compile-text`) into backend-neutral
+# `list<statement>`, lowers it through
+# `@term/machine/driver/compile`, and emits either `.s` assembly
+# text or a verified standalone native executable (signed Apple
+# Silicon / x86-64 Mach-O, strict W^X ELF64, or PE32+) with zero
+# external compiler, assembler, linker, or codesign tools.
+
+load @term/base/bytes
+  find bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/environment
+  find has-variable
+  find remove-variable
+  find set-variable
+  find variable
+
+load @term/base/file
+  find write-bytes
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+  find rename-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/permission
+  find write, name write-permission
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/machine
+  find read-architecture
+  find read-platform
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/path
+  find directory
+  find file-name
+  find join, name path-join
+  find resolve-path
+
+load @term/base/process/current
+  find exit, name exit-process
+  find read, name read-process
+
+load @term/base/text
+  find ends-with
+  find rune-count
+  find substring
+  find to-upper-case
+
+load @term/base/time
+  find now-instant
+
+load @term/compiler/compile/node
+  find statement
+
+load @term/compiler/compile/program/entry
+  find compile-result
+  find compile-text
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+
+load @term/machine/driver/compile
+  find compile-statements-to-machine
+  find machine-compile-options
+  find machine-compile-result
+
+load @term/command/work/boot/entry-finding
+  find find-project-root
+
+load @term/command/work/build/deck-finding
+  find enrich-standalone-diagnostic
+  find make-deck-finder
+  find standalone-root-for
+
+load @term/command/work/build/project/compiling
+  find build-request
+
+load @term/command/work/build/project/resolving
+  find make-project-resolver
+
+load @term/command/work/build/role-reading
+  find make-role-reader
+
+load @term/command/work/cache/compile-store
+  find process-cache
+
+load @term/command/work/cache/node-compile-cache
+  find compile-cache-clean
+  find compile-cache-state
+
+load @term/command/work/item/event
+  find event
+  find item-field
+
+load @term/command/work/native/building
+  find run-built
+  find write-text-if-changed
+
+load @term/command/work/need/running-install
+  find find-install-root
+
+load @term/command/work/output/diagnostic-report
+  find problem-entry
+  find render-diagnostic
+  find report-problems
+
+load @term/command/work/output/printer
+  find close-typed-run
+  find count
+  find field
+  find item-input
+  find location
+  find make-typed-item
+  find no-item-fields
+  find no-tallies
+  find print-data
+  find report-typed
+  find run-closing
+  find show-path
+
+# ---- public request and outcome forms ----
+
+# Input for compiling a `.term` source file directly via
+# `@term/machine` into native executable bytes or `.s` assembly.
+form machine-emit-request
+  link root, like text
+  link file, like text
+  link mode, like text
+    fall 'machine'
+  link target-name, like text
+    fall ''
+  link entry-name, like text
+    fall ''
+  link output-path, like text
+    fall ''
+  link tier, like number
+    fall 0
+  link hot-patch-slots, like boolean
+    fall false
+  link tiny-elf, like boolean
+    fall false
+
+# Complete compilation and audit outcome for `--emit machine` /
+# `--emit asm`.
+form machine-emit-outcome
+  link ok, like boolean
+  link mode, like text
+  link target-name, like text
+  link entry-symbol, like text
+  link output-path, like text
+  link binary, like bytes
+  link assembly, like text
+  link code-size, like number
+  link binary-size, like number
+  link proof-elided-checks, like number
+  link audit-passed, like boolean
+  link errors, like list, like text
+  link problems, like list, like problem-entry
+  link warnings, like list, like problem-entry
+
+# CLI dispatch input forwarded from `call-emit`.
+form machine-cli-ask
+  link root, like text
+  link file, like maybe, like text
+  link mode, like text
+  link machine-target, like text
+    fall ''
+  link out, like maybe, like text
+  link units, like boolean
+  link build, like boolean
+  link run, like boolean
+  link main, like maybe, like text
+  link profile, like text
+    fall ''
+
+# ---- target selection and validation ----
+
+# Whether an `--emit` mode is handled by the direct machine
+# backend.
+task is-machine-emit-mode
+  take mode, like text
+  like boolean
+
+  back
+    or
+      is-equal(mode, 'machine')
+      is-equal(mode, 'asm')
+
+# Canonical native executable targets wired in `@term/machine`.
+task list-supported-machine-targets
+  like list, like text
+
+  flex targets, like list, like text
+    make list
+
+  targets.push('aarch64-darwin')
+  targets.push('aarch64-linux')
+  targets.push('x86-64-linux')
+  targets.push('x86-64-darwin')
+  targets.push('x86-64-windows')
+
+  back targets
+
+# Whether `target-name` is one of the executable targets
+# supported by `@term/machine/driver/compile`.
+task is-supported-machine-target
+  take target-name, like text
+  like boolean
+
+  walk list-supported-machine-targets()
+    take candidate
+
+    fork test, is-equal(candidate, target-name)
+      hold back true
+
+  back false
+
+# Map a `(platform, architecture)` pair
+# (`darwin`/`linux`/`win32`, `arm64`/`x64`) to its canonical
+# `@term/machine` target triple.
+task resolve-machine-target-for-host
+  take platform, like text
+  take architecture, like text
+  like text
+
+  fork test, is-equal(platform, 'darwin')
+    hold
+      fork test, is-equal(architecture, 'arm64')
+        hold back 'aarch64-darwin'
+
+      back 'x86-64-darwin'
+
+  fork test, is-equal(platform, 'linux')
+    hold
+      fork test, is-equal(architecture, 'arm64')
+        hold back 'aarch64-linux'
+
+      back 'x86-64-linux'
+
+  fork test, is-equal(platform, 'win32')
+    hold back 'x86-64-windows'
+
+  back 'x86-64-linux'
+
+# Select the canonical `@term/machine` target triple for the
+# current host machine.
+task default-host-machine-target
+  like text
+
+  back resolve-machine-target-for-host(read-platform(), read-architecture())
+
+# Resolve an optional `--target` flag, defaulting to the current
+# host triple when omitted or empty.
+task resolve-machine-target
+  take requested, like text
+  like text
+
+  fork test, is-equal(requested, '')
+    hold back default-host-machine-target()
+
+  back requested
+
+# Select the entry function name for a compiled Term program:
+# explicit `--main` takes precedence, otherwise `main`, else
+# `run`, else `boot`.
+task resolve-machine-entry
+  take program, like list, like statement
+  take requested, like text
+  like text
+
+  fork test, is-unequal(requested, '')
+    hold back requested
+
+  flex has-main, false
+  flex has-run, false
+  flex has-boot, false
+
+  walk program
+    take node, like statement
+
+    sift node
+      case function
+        link name
+
+        fork test, is-equal(name, 'main')
+          hold
+            save has-main, true
+
+        fork test, is-equal(name, 'run')
+          hold
+            save has-run, true
+
+        fork test, is-equal(name, 'boot')
+          hold
+            save has-boot, true
+
+      miss turn next
+
+  fork test, has-main
+    hold back 'main'
+  fork test, has-run
+    hold back 'run'
+  fork test, has-boot
+    hold back 'boot'
+
+  back 'main'
+
+# ---- internal helpers ----
+
+task maybe-text-value, mark private
+  take value, like maybe, like text
+  like text
+
+  sift value
+    case some
+      link content
+      back content
+    case none
+      back ''
+
+task has-maybe-text, mark private
+  take value, like maybe, like text
+  like boolean
+
+  back is-unequal(maybe-text-value(value), '')
+
+task file-stem-of, mark private
+  take file-path, like text
+  like text
+
+  firm name, file-name(file-path)
+
+  fork test
+    and
+      or(ends-with(name, '.term'), ends-with(name, '.tree'))
+      is-above(rune-count(name), 5)
+    hold back substring(name, 0, subtract(rune-count(name), 5))
+
+  back name
+
+task ended-text, mark private
+  take content, like text
+  like text
+
+  fork test, ends-with(content, '\n')
+    hold back content
+
+  back '{content}\n'
+
+task capitalized-text, mark private
+  take value, like text
+  like text
+
+  fork test, is-equal(rune-count(value), 0)
+    hold back value
+
+  back '{to-upper-case(substring(value, 0, 1))}{substring(value, 1, rune-count(value))}'
+
+task empty-problems, mark private
+  like list, like problem-entry
+
+  back make list
+
+task empty-errors, mark private
+  like list, like text
+
+  back make list
+
+task make-failed-outcome, mark private
+  take mode, like text
+  take target-name, like text
+  take errors, like list, like text
+  take problems, like list, like problem-entry
+  take warnings, like list, like problem-entry
+  like machine-emit-outcome
+
+  back
+    make machine-emit-outcome
+      bind ok, false
+      bind mode, mode
+      bind target-name, target-name
+      bind entry-symbol, ''
+      bind output-path, ''
+      bind binary, bytes-from-text('')
+      bind assembly, ''
+      bind code-size, 0
+      bind binary-size, 0
+      bind proof-elided-checks, 0
+      bind audit-passed, false
+      bind errors, errors
+      bind problems, problems
+      bind warnings, warnings
+
+task make-single-error-outcome, mark private
+  take mode, like text
+  take target-name, like text
+  take message, like text
+  like machine-emit-outcome
+
+  flex errors, like list, like text
+    make list
+
+  errors.push(message)
+
+  back
+    make-failed-outcome
+      bind mode, mode
+      bind target-name, target-name
+      bind errors, errors
+      bind problems, empty-problems()
+      bind warnings, empty-problems()
+
+task diagnostic-source-text, mark private
+  take item, like diagnostic
+  take file-path, like text
+  take source-text, like text
+  like dynamic
+
+  fork test, is-equal(item.file, file-path)
+    hold back source-text
+
+  back void
+
+task collect-entry-warnings, mark private
+  take found, like list, like diagnostic
+  take file-path, like text
+  take source-text, like text
+  like list, like problem-entry
+
+  flex kept, like list, like problem-entry
+    make list
+
+  walk found
+    take warning, like diagnostic
+
+    fork test, is-equal(warning.file, file-path)
+      hold
+        kept.push
+          make problem-entry
+            bind diagnostic, warning
+            bind text, make some, source-text
+
+  back kept
+
+task compile-frontend-entry
+  mark private
+  mark roam
+  take root, like text
+  take file-path, like text
+  take source-text, like text
+  like compile-result
+
+  firm finder, make-deck-finder()
+  firm resolver-root, standalone-root-for(finder, root, file-path)
+  firm install-root, find-project-root(path-join(find-install-root(), 'host'))
+  firm reader, make-role-reader(resolver-root)
+  firm host-cache, process-cache(root)
+  firm request
+    build-request
+      bind file, file-path
+      bind text, source-text
+      bind resolver, make-project-resolver(resolver-root, 'node', install-root)
+      bind reader, reader
+      bind env, 'node'
+      bind finder, finder
+      bind cache, compile-cache-state(host-cache)
+      bind clean, compile-cache-clean(host-cache)
+      bind memo, make none
+  firm had-emit-flag, has-variable('TERM_EMIT_BUILD')
+  flex previous-emit-flag, ''
+
+  fork test, had-emit-flag
+    hold
+      save previous-emit-flag, variable('TERM_EMIT_BUILD')
+
+  set-variable('TERM_EMIT_BUILD', '1')
+
+  firm compiled, compile-text(request)
+
+  fork test, had-emit-flag
+    hold
+      set-variable('TERM_EMIT_BUILD', previous-emit-flag)
+    miss
+      remove-variable('TERM_EMIT_BUILD')
+
+  back compiled
+
+task resolve-output-path, mark private
+  take request, like machine-emit-request
+  take file-path, like text
+  take target-name, like text
+  like text
+
+  fork test, is-unequal(request.output-path, '')
+    hold back resolve-path(request.root, request.output-path)
+  fork test, is-equal(request.mode, 'asm')
+    hold back ''
+
+  firm stem, file-stem-of(file-path)
+  flex executable-name, stem
+
+  fork test, is-equal(target-name, 'x86-64-windows')
+    hold
+      save executable-name, '{stem}.exe'
+
+  back
+    resolve-path(request.root, path-join(path-join('host', 'machine'), executable-name))
+
+# ---- core compilation and file writing ----
+
+# Compile a `.term` source file through the Term frontend and
+# `@term/machine` backend without writing any files to disk.
+task compile-term-file-to-machine, mark roam
+  take request, like machine-emit-request
+  like machine-emit-outcome
+
+  firm resolved-target, resolve-machine-target(request.target-name)
+
+  fork test, not(is-supported-machine-target(resolved-target))
+    hold
+      firm supported, join(list-supported-machine-targets(), ', ')
+
+      back
+        make-single-error-outcome
+          bind mode, request.mode
+          bind target-name, resolved-target
+          bind message
+            'unsupported machine target "{resolved-target}" (supported: {supported})'
+
+  firm file-path, resolve-path(request.root, request.file)
+
+  fork test, not(path-exists(file-path))
+    hold
+      back
+        make-single-error-outcome
+          bind mode, request.mode
+          bind target-name, resolved-target
+          bind message, 'no such file: {request.file}'
+
+  firm source-text, read-whole(file-path)
+  firm compiled
+    compile-frontend-entry
+      bind root, request.root
+      bind file-path, file-path
+      bind source-text, source-text
+
+  fork test, not(compiled.ok)
+    hold
+      firm finder, make-deck-finder()
+      flex errors, like list, like text
+        make list
+      flex problems, like list, like problem-entry
+        make list
+
+      walk compiled.diagnostics
+        take item, like diagnostic
+        firm enriched, enrich-standalone-diagnostic(item, finder)
+        firm source-slice
+          diagnostic-source-text
+            bind item, enriched
+            bind file-path, file-path
+            bind source-text, source-text
+
+        errors.push(render-diagnostic(enriched, source-slice))
+
+        fork test, is-equal(enriched.file, file-path)
+          hold
+            problems.push
+              make problem-entry
+                bind diagnostic, enriched
+                bind text, make some, source-text
+          miss
+            problems.push make problem-entry, bind diagnostic, enriched
+
+      back
+        make-failed-outcome
+          bind mode, request.mode
+          bind target-name, resolved-target
+          bind errors, errors
+          bind problems, problems
+          bind warnings, empty-problems()
+
+  firm program, compiled.program
+
+  fork test, is-equal(program.length, 0)
+    hold
+      firm message, '{request.file} has no executable program for {request.mode}'
+
+      back
+        make-single-error-outcome
+          bind mode, request.mode
+          bind target-name, resolved-target
+          bind message, message
+
+  firm warnings
+    collect-entry-warnings
+      bind found, compiled.warnings
+      bind file-path, file-path
+      bind source-text, source-text
+  firm entry-name, resolve-machine-entry(program, request.entry-name)
+  firm options
+    make machine-compile-options
+      bind target-name, resolved-target
+      bind tier, request.tier
+      bind entry-name, entry-name
+      bind emit-asm, true
+      bind hot-patch-slots, request.hot-patch-slots
+      bind tiny-elf, request.tiny-elf
+  firm result, compile-statements-to-machine(program, options)
+
+  fork test, not(result.ok)
+    hold
+      back
+        make-failed-outcome
+          bind mode, request.mode
+          bind target-name, resolved-target
+          bind errors, result.diagnostics
+          bind problems, empty-problems()
+          bind warnings, warnings
+
+  firm output-path
+    resolve-output-path
+      bind request, request
+      bind file-path, file-path
+      bind target-name, resolved-target
+
+  back
+    make machine-emit-outcome
+      bind ok, true
+      bind mode, request.mode
+      bind target-name, resolved-target
+      bind entry-symbol, result.entry-symbol
+      bind output-path, output-path
+      bind binary, result.binary
+      bind assembly, result.assembly
+      bind code-size, result.code-size
+      bind binary-size, result.binary-size
+      bind proof-elided-checks, result.proof-elided-checks
+      bind audit-passed, result.audit-passed
+      bind errors, empty-errors()
+      bind problems, empty-problems()
+      bind warnings, warnings
+
+task remove-path-quietly, mark private
+  take target-path, like text
+  like void
+
+  fork
+    mark unsafe
+    remove-all(target-path)
+
+  halt take
+    take problem
+    back
+
+# Write a compiled machine executable or `.s` assembly file to
+# disk. Executable binaries are written via sibling temp +
+# rename so macOS always gets a fresh inode for its kernel
+# code-signature cache, and marked executable (`0o755`) on POSIX
+# targets without calling `codesign`, `ld`, `clang`, or `rustc`.
+task write-machine-output, mark async
+  take outcome, like machine-emit-outcome
+  like text
+
+  fork test, is-equal(outcome.output-path, '')
+    hold back ''
+
+  firm destination, outcome.output-path
+
+  make-folder(directory(destination))
+
+  fork test, is-equal(outcome.mode, 'asm')
+    hold
+      write-text-if-changed(destination, ended-text(outcome.assembly))
+      back destination
+
+  firm temporary-path, '{destination}.tmp.{read-process().id}'
+  firm is-windows-target, is-equal(outcome.target-name, 'x86-64-windows')
+  firm needs-executable-mode
+    and
+      not(is-windows-target)
+      is-unequal(read-platform(), 'win32')
+
+  write-bytes(temporary-path, outcome.binary, wait true)
+
+  fork test, needs-executable-mode
+    hold
+      write-permission(temporary-path, 493, wait true)
+
+  fork test, not(rename-path(temporary-path, destination))
+    hold
+      write-bytes(destination, outcome.binary, wait true)
+
+      fork test, needs-executable-mode
+        hold
+          write-permission(destination, 493, wait true)
+
+      remove-path-quietly(temporary-path)
+
+  back destination
+
+# Compile a `.term` file and write its machine binary or `.s`
+# assembly output when an output path is set.
+task emit-machine
+  mark async
+  mark roam
+  take request, like machine-emit-request
+  like machine-emit-outcome
+
+  firm outcome, compile-term-file-to-machine(request)
+
+  fork test, not(outcome.ok)
+    hold back outcome
+
+  fork test, is-unequal(outcome.output-path, '')
+    hold
+      write-machine-output bind outcome, outcome
+
+  back outcome
+
+# ---- CLI dispatch (`term build --emit machine|asm`) ----
+
+task make-cli-item, mark private
+  take glyph, like text
+  take kind, like text
+  take verb, like text
+  take subject, like text
+  take fields, like list, like item-field
+  take facts, like list, like text
+  like event
+
+  back
+    make-typed-item
+      make item-input
+        bind glyph, glyph
+        bind kind, kind
+        bind verb, verb
+        bind subject, subject
+        bind fields, fields
+        bind facts, facts
+
+task empty-facts, mark private
+  like list, like text
+
+  back make list
+
+task fail-machine-usage
+  mark private
+  mark roam
+  take subject, like text
+  take next-step, like text
+  like void
+
+  report-typed
+    make-cli-item
+      bind glyph, 'failed'
+      bind kind, 'problem'
+      bind verb, ''
+      bind subject, subject
+      bind fields, no-item-fields()
+      bind facts, empty-facts()
+
+  firm code
+    close-typed-run
+      make run-closing
+        bind verdict, 'Nothing emitted'
+        bind next, next-step
+        bind failure, 'usage'
+        bind counts, no-tallies()
+
+  exit-process(code)
+
+# Execute `term build --emit machine|asm` on one `.term` file.
+task call-emit-machine
+  mark async
+  mark roam
+  take ask, like machine-cli-ask
+  like void
+
+  firm mode, ask.mode
+
+  fork test, not(has-maybe-text(ask.file))
+    hold
+      fail-machine-usage
+        bind subject, 'There is no file to emit'
+        bind next-step
+          'term build --emit {mode} <file.term> [--target <triple>] [--output <path>]'
+
+  fork test, ask.units
+    hold
+      fail-machine-usage
+        bind subject
+          '--units is for rust, swift and kotlin: {mode} compiles directly from Term'
+        bind next-step, 'term build --emit {mode} <file.term> [--output <path>]'
+
+  fork test, and(is-equal(mode, 'asm'), ask.run)
+    hold
+      fail-machine-usage
+        bind subject, '--run requires --emit machine (not --emit asm)'
+        bind next-step, 'term build --emit machine <file.term> --run'
+
+  firm started, now-instant().to-epoch-milliseconds()
+  flex tier, 0
+
+  fork test, is-equal(ask.profile, 'release')
+    hold
+      save tier, 1
+
+  firm request
+    make machine-emit-request
+      bind root, ask.root
+      bind file, maybe-text-value(ask.file)
+      bind mode, mode
+      bind target-name, ask.machine-target
+      bind entry-name, maybe-text-value(ask.main)
+      bind output-path, maybe-text-value(ask.out)
+      bind tier, tier
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+  firm outcome, compile-term-file-to-machine(request)
+
+  fork test, not(outcome.ok)
+    hold
+      fork test, is-above(outcome.problems.length, 0)
+        hold
+          report-problems(outcome.problems, ask.root)
+        miss
+          walk outcome.errors
+            take error-text, like text
+            report-typed
+              make-cli-item
+                bind glyph, 'failed'
+                bind kind, 'problem'
+                bind verb, 'check'
+                bind subject, capitalized-text(error-text)
+                bind fields, no-item-fields()
+                bind facts, empty-facts()
+
+      flex counts, make list
+
+      counts.push(count(outcome.errors.length, 'errors', 'error'))
+
+      firm exit-code
+        close-typed-run
+          make run-closing
+            bind verdict, 'Refused, nothing written'
+            bind counts, counts
+
+      exit-process(exit-code)
+
+  fork test, is-above(outcome.warnings.length, 0)
+    hold
+      report-problems(outcome.warnings, ask.root)
+
+  fork test, is-equal(mode, 'asm')
+    hold
+      firm assembly-text, ended-text(outcome.assembly)
+
+      fork test, has-maybe-text(ask.out)
+        hold
+          write-machine-output bind outcome, outcome
+
+          flex fields, like list, like item-field
+            make list
+
+          fields.push(location(show-path(outcome.output-path, ask.root)))
+          fields.push(field('target', outcome.target-name))
+
+          firm item
+            make-cli-item
+              bind glyph, 'done'
+              bind kind, 'step'
+              bind verb, 'emit'
+              bind subject, 'asm'
+              bind fields, fields
+              bind facts, empty-facts()
+          save item.duration, subtract(now-instant().to-epoch-milliseconds(), started)
+          save item.bytes, bytes-length(bytes-from-text(assembly-text))
+
+          report-typed(item)
+        miss
+          print-data(assembly-text)
+
+          flex facts, like list, like text
+            make list
+
+          facts.push('stdout')
+          facts.push(outcome.target-name)
+
+          firm item
+            make-cli-item
+              bind glyph, 'done'
+              bind kind, 'step'
+              bind verb, 'emit'
+              bind subject, 'asm'
+              bind fields, no-item-fields()
+              bind facts, facts
+          save item.duration, subtract(now-instant().to-epoch-milliseconds(), started)
+          save item.bytes, bytes-length(bytes-from-text(assembly-text))
+
+          report-typed(item)
+
+      close-typed-run
+        make run-closing
+          bind verdict, 'Emitted asm'
+          bind counts, no-tallies()
+
+      back
+
+  write-machine-output bind outcome, outcome
+
+  flex fields, like list, like item-field
+    make list
+
+  fields.push(location(show-path(outcome.output-path, ask.root)))
+  fields.push(field('target', outcome.target-name))
+
+  firm item
+    make-cli-item
+      bind glyph, 'done'
+      bind kind, 'step'
+      bind verb, 'build'
+      bind subject, 'machine'
+      bind fields, fields
+      bind facts, empty-facts()
+
+  save item.duration, subtract(now-instant().to-epoch-milliseconds(), started)
+  save item.bytes, outcome.binary-size
+
+  report-typed(item)
+
+  fork test, not(ask.run)
+    hold
+      close-typed-run
+        make run-closing
+          bind verdict, 'Built machine'
+          bind next, outcome.output-path
+          bind counts, no-tallies()
+
+      back
+
+  close-typed-run
+    make run-closing
+      bind verdict, 'Built machine, running'
+      bind counts, no-tallies()
+
+  flex run-command, like list, like text
+    make list
+
+  run-command.push(outcome.output-path)
+  exit-process(run-built(run-command))

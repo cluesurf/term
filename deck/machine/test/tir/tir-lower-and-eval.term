@@ -1,0 +1,2271 @@
+# Comprehensive test suite for Stage 1 (Region-SSA TIR, AST
+# lowering, SSA optimization passes, proof-guided elision + Walk
+# bounds domain, deterministic reference TIR interpreter) and
+# Stage 2 (ABI layout across
+# LP64/LLP64/ILP32/Wasm32/Retro-16/Retro-8, 16-byte SIMD
+# alignment, niche packing, AoS-to-SoA planning, and zero-GC
+# escape classification with `alloc 0` enforcement).
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/compile/node
+  find assign-op
+  find binary-op
+  find boolean-type
+  find expression
+  find field-value
+  find float-type
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find match-case
+  find number-type
+  find statement
+  find statement-branch
+  find string-type
+  find type
+  find unary-op
+  find variant-field
+  find width-number-type
+
+load ../../code/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-find-function
+  find tir-function
+  find tir-function-count-allocas
+  find tir-function-count-bounds-checks
+  find tir-function-count-checked-arith
+  find tir-function-has-call
+  find tir-function-instruction-count
+  find tir-instruction
+  find tir-module
+  find tir-module-instruction-count
+  find tir-op
+  find tir-proof-fact
+  find tir-ptr-type
+  find tir-terminator
+  find tir-type
+  find tir-typed-ptr
+
+load ../../code/tir/lower
+  find empty-elision-hints
+  find lower-program
+
+load ../../code/tir/eval
+  find eval-read-span-text
+  find eval-tir-module
+  find eval-tir-module-with-limits
+  find tir-eval-result
+  find tir-runtime-value
+  find tir-runtime-value-equal
+
+load ../../code/tir/pass
+  find optimize-tir-module
+  find optimize-tir-module-with-report
+  find tir-optimize-result
+
+load ../../code/memory/layout
+  find classify-function-memory
+  find compute-array-abi-layout
+  find compute-struct-abi-layout
+  find compute-union-abi-layout
+  find field-access-spec
+  find machine-abi-model
+  find machine-field-spec
+  find machine-layout-type
+  find machine-struct-spec
+  find machine-union-spec
+  find machine-union-variant-spec
+  find memory-storage-class
+  find plan-machine-aos-to-soa
+  find struct-access-spec
+
+# ---- AST builder helpers ----
+
+task make-span-at
+  take line, like number
+  like span
+
+  firm pos
+    make position
+      bind line, line
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'tir-test.term'
+      bind start, pos
+      bind end, pos
+
+task span-1
+  like span
+
+  back make-span-at(1)
+
+task int-expr
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, span-1()
+
+task typed-int-expr
+  take value, like number
+  take word, like text
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, span-1()
+      bind type, make some, width-number-type(word)
+
+task float-expr
+  take value, like float
+  like expression
+
+  back
+    make expression.float
+      bind value, value
+      bind span, span-1()
+      bind type, make some, float-type()
+
+task bool-expr
+  take value, like boolean
+  like expression
+
+  back
+    make expression.boolean
+      bind value, value
+      bind span, span-1()
+      bind type, make some, boolean-type()
+
+task str-expr
+  take value, like text
+  like expression
+
+  back
+    make expression.string
+      bind value, value
+      bind span, span-1()
+      bind type, make some, string-type()
+
+task var-expr
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, span-1()
+
+task bin-expr
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, span-1()
+
+task plus-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.plus
+  back bin-expr(op, left, right)
+
+task minus-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.minus
+  back bin-expr(op, left, right)
+
+task times-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.times
+  back bin-expr(op, left, right)
+
+task divide-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.divide
+  back bin-expr(op, left, right)
+
+task rem-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.remainder
+  back bin-expr(op, left, right)
+
+task eq-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.equal
+  back bin-expr(op, left, right)
+
+task ne-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.unequal
+  back bin-expr(op, left, right)
+
+task lt-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.below
+  back bin-expr(op, left, right)
+
+task gt-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.above
+  back bin-expr(op, left, right)
+
+task le-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.at-most
+  back bin-expr(op, left, right)
+
+task and-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.both
+  back bin-expr(op, left, right)
+
+task or-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.either
+  back bin-expr(op, left, right)
+
+task call-expr
+  take callee-name, like text
+  take args, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, var-expr(callee-name)
+      bind args, args
+      bind span, span-1()
+
+task array-expr
+  take items, like list, like expression
+  like expression
+
+  back
+    make expression.array
+      bind items, items
+      bind span, span-1()
+
+task field-get-expr
+  take target, like expression
+  take field-name, like text
+  like expression
+
+  firm no-idx, like maybe, like expression
+    make none
+
+  back
+    make expression.member
+      bind target, target
+      bind name, field-name
+      bind index, no-idx
+      bind span, span-1()
+
+task index-get-expr
+  take target, like expression
+  take idx-expr, like expression
+  like expression
+
+  back
+    make expression.member
+      bind target, target
+      bind name, ''
+      bind index, make some, idx-expr
+      bind span, span-1()
+
+task let-stmt
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, mutable
+      bind span, span-1()
+
+task assign-var-stmt
+  take name, like text
+  take op, like assign-op
+  take value, like expression
+  like statement
+
+  back
+    make statement.assign
+      bind target, var-expr(name)
+      bind op, op
+      bind value, value
+      bind span, span-1()
+
+task return-stmt
+  take value, like expression
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, span-1()
+
+task if-else-stmt
+  take cond, like expression
+  take then-body, like list, like statement
+  take else-body, like list, like statement
+  like statement
+
+  flex branches, make list
+
+  branches.push
+    make statement-branch
+      bind cond, cond
+      bind body, then-body
+
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, make some, else-body
+      bind span, span-1()
+
+task param-i64
+  take name, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, number-type()
+
+task param-width
+  take name, like text
+  take word, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, width-number-type(word)
+      bind width, word
+
+task param-named
+  take name, like text
+  take type-name, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, make type.named, bind name, type-name
+
+task fn-stmt
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  take result-type, like type
+  like statement
+
+  flex no-generics, make list
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind result, make some, result-type
+      bind generics, no-generics
+      bind span, span-1()
+
+task fn-stmt-with-width
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  take word, like text
+  like statement
+
+  flex no-generics, make list
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind result, make some, width-number-type(word)
+      bind result-width, word
+      bind generics, no-generics
+      bind span, span-1()
+
+task int-val
+  take value, like number
+  like tir-runtime-value
+
+  back make tir-runtime-value.val-int, bind value, value
+
+task eval-int-of
+  take result, like tir-eval-result
+  like number
+
+  sift result.value
+    case val-int
+      link value
+      back value
+    miss back subtract(0, 999999)
+
+task eval-bool-of
+  take result, like tir-eval-result
+  like boolean
+
+  sift result.value
+    case val-bool
+      link value
+      back value
+    miss back false
+
+task eval-float-of
+  take result, like tir-eval-result
+  like float
+
+  sift result.value
+    case val-float
+      link value
+      back value
+    miss back 0.0
+
+task unwrap-fn
+  take module, like tir-module
+  take name, like text
+  like tir-function
+
+  firm found, tir-find-function(module, name)
+
+  sift found
+    case some
+      link value
+      back value
+
+    case none
+      flex empty-params, make list
+      flex empty-blocks, make list
+      flex empty-facts, make list
+
+      back
+        make tir-function
+          bind name, '<missing>'
+          bind parameters, empty-params
+          bind return-type, make tir-type.void
+          bind blocks, empty-blocks
+          bind next-value-id, 0
+          bind alloc-zero, true
+          bind leaf, true
+          bind calling-convention, make tir-calling-convention.term-fast
+          bind proof-facts, empty-facts
+          bind is-exported, false
+
+# ---- 1. Arithmetic, float, bitwise, and short-circuit boolean tests ----
+
+test 'lowers and evaluates integer, float, and short-circuit boolean expressions'
+  flex arith-params, make list
+
+  arith-params.push(param-i64('a'))
+  arith-params.push(param-i64('b'))
+
+  flex arith-body, make list
+
+  arith-body.push
+    return-stmt(plus-expr(times-expr(var-expr('a'), var-expr('b')), rem-expr(var-expr('a'), var-expr('b'))))
+
+  flex sc-params, make list
+  flex sc-body, make list
+
+  # `false && (1 / 0 == 0)` must short-circuit and NEVER trap on
+  # divide-by-zero!
+  sc-body.push
+    return-stmt(and-expr(bool-expr(false), eq-expr(divide-expr(int-expr(1), int-expr(0)), int-expr(0))))
+
+  flex float-params, make list
+  flex float-body, make list
+
+  float-body.push
+    return-stmt(plus-expr(times-expr(float-expr(2.5), float-expr(4.0)), float-expr(1.5)))
+
+  flex prog, make list
+
+  prog.push(fn-stmt('arith', arith-params, arith-body, number-type()))
+  prog.push(fn-stmt('short-circuit', sc-params, sc-body, boolean-type()))
+  prog.push(fn-stmt('float-calc', float-params, float-body, float-type()))
+
+  firm raw-mod, lower-program('arith-suite', prog)
+  firm opt-mod, optimize-tir-module(raw-mod)
+  flex arith-args, make list
+
+  arith-args.push(int-val(17))
+  arith-args.push(int-val(5))
+
+  firm raw-arith, eval-tir-module(raw-mod, 'arith', arith-args)
+  firm opt-arith, eval-tir-module(opt-mod, 'arith', arith-args)
+
+  want, raw-arith.ok
+  want, opt-arith.ok
+  want, is-equal(eval-int-of(raw-arith), 87)
+  want, tir-runtime-value-equal(raw-arith.value, opt-arith.value)
+
+  flex no-args, make list
+  firm raw-sc, eval-tir-module(raw-mod, 'short-circuit', no-args)
+  firm opt-sc, eval-tir-module(opt-mod, 'short-circuit', no-args)
+
+  want, raw-sc.ok
+  want, opt-sc.ok
+  want, not(eval-bool-of(raw-sc))
+  want, tir-runtime-value-equal(raw-sc.value, opt-sc.value)
+
+  firm raw-fl, eval-tir-module(raw-mod, 'float-calc', no-args)
+  firm opt-fl, eval-tir-module(opt-mod, 'float-calc', no-args)
+
+  want, raw-fl.ok
+  want, opt-fl.ok
+  want, is-equal(eval-float-of(raw-fl), 11.5)
+  want, tir-runtime-value-equal(raw-fl.value, opt-fl.value)
+
+# ---- 2. Recursive factorial and Fibonacci ----
+
+test 'lowers and evaluates recursive factorial and Fibonacci identically before and after optimization'
+  # factorial(n): if n <= 1 { return 1 } else { return n *
+  # factorial(n - 1) }
+  flex fact-params, make list
+  fact-params.push(param-i64('n'))
+
+  flex fact-then, make list
+  fact-then.push(return-stmt(int-expr(1)))
+
+  flex fact-rec-args, make list
+
+  fact-rec-args.push(minus-expr(var-expr('n'), int-expr(1)))
+
+  flex fact-else, make list
+
+  fact-else.push
+    return-stmt(times-expr(var-expr('n'), call-expr('factorial', fact-rec-args)))
+
+  flex fact-body, make list
+
+  fact-body.push if-else-stmt(le-expr(var-expr('n'), int-expr(1)), fact-then, fact-else)
+
+  # fib(n): if n <= 1 { return n } else { return fib(n - 1) +
+  # fib(n - 2) }
+  flex fib-params, make list
+  fib-params.push(param-i64('n'))
+
+  flex fib-then, make list
+
+  fib-then.push(return-stmt(var-expr('n')))
+
+  flex fib-a1, make list
+
+  fib-a1.push(minus-expr(var-expr('n'), int-expr(1)))
+
+  flex fib-a2, make list
+
+  fib-a2.push(minus-expr(var-expr('n'), int-expr(2)))
+
+  flex fib-else, make list
+
+  fib-else.push
+    return-stmt(plus-expr(call-expr('fib', fib-a1), call-expr('fib', fib-a2)))
+
+  flex fib-body, make list
+
+  fib-body.push(if-else-stmt(le-expr(var-expr('n'), int-expr(1)), fib-then, fib-else))
+
+  flex prog, make list
+
+  prog.push(fn-stmt('factorial', fact-params, fact-body, number-type()))
+  prog.push(fn-stmt('fib', fib-params, fib-body, number-type()))
+
+  firm raw-mod, lower-program('rec-suite', prog)
+  firm opt-mod, optimize-tir-module(raw-mod)
+  flex arg-6, make list
+
+  arg-6.push(int-val(6))
+
+  flex arg-10, make list
+  arg-10.push(int-val(10))
+
+  firm raw-f6, eval-tir-module(raw-mod, 'factorial', arg-6)
+  firm opt-f6, eval-tir-module(opt-mod, 'factorial', arg-6)
+  firm raw-f10, eval-tir-module(raw-mod, 'factorial', arg-10)
+  firm raw-fib10, eval-tir-module(raw-mod, 'fib', arg-10)
+  firm opt-fib10, eval-tir-module(opt-mod, 'fib', arg-10)
+
+  want, raw-f6.ok
+  want, is-equal(eval-int-of(raw-f6), 720)
+  want, tir-runtime-value-equal(raw-f6.value, opt-f6.value)
+  want, is-equal(eval-int-of(raw-f10), 3628800)
+  want, is-equal(eval-int-of(raw-fib10), 55)
+  want, tir-runtime-value-equal(raw-fib10.value, opt-fib10.value)
+  want, is-above(raw-f6.max-call-depth, 5)
+
+# ---- 3. While loop, for-each array sum, and proof-guided bounds elision ----
+
+test 'lowers while and for-each loops and elides proven-safe bounds and increment checks'
+  # sum-to(n): mut total = 0; mut i = 1; while i <= n { total +=
+  # i; i += 1 }; return total
+  flex sum-params, make list
+  sum-params.push(param-i64('n'))
+
+  flex sum-loop-body, make list
+  firm add-op, make assign-op.add
+
+  sum-loop-body.push(assign-var-stmt('total', add-op, var-expr('i')))
+  sum-loop-body.push(assign-var-stmt('i', add-op, int-expr(1)))
+
+  flex sum-body, make list
+
+  sum-body.push(let-stmt('total', int-expr(0), true))
+  sum-body.push(let-stmt('i', int-expr(1), true))
+  sum-body.push
+    make statement.while
+      bind cond, le-expr(var-expr('i'), var-expr('n'))
+      bind body, sum-loop-body
+      bind span, span-1()
+  sum-body.push(return-stmt(var-expr('total')))
+
+  # sum-foreach(): let xs = [10, 20, 30, 40]; mut acc = 0; for x
+  # in xs { acc += x }; return acc
+  flex arr-items, make list
+
+  arr-items.push(int-expr(10))
+  arr-items.push(int-expr(20))
+  arr-items.push(int-expr(30))
+  arr-items.push(int-expr(40))
+
+  flex fe-loop-body, make list
+
+  fe-loop-body.push(assign-var-stmt('acc', add-op, var-expr('x')))
+
+  flex fe-params, make list
+  flex fe-body, make list
+
+  fe-body.push(let-stmt('xs', array-expr(arr-items), false))
+  fe-body.push(let-stmt('acc', int-expr(0), true))
+  fe-body.push
+    make statement.for-each
+      bind item, 'x'
+      bind iterable, var-expr('xs')
+      bind body, fe-loop-body
+      bind span, span-1()
+  fe-body.push(return-stmt(var-expr('acc')))
+
+  # sum-while-indexed(): let xs = [5, 15, 40]; mut i = 0; mut
+  # acc = 0; while i < xs.length { acc += xs[i]; i += 1 };
+  # return acc
+  flex idx-items, make list
+
+  idx-items.push(int-expr(5))
+  idx-items.push(int-expr(15))
+  idx-items.push(int-expr(40))
+
+  flex wi-loop-body, make list
+
+  wi-loop-body.push
+    assign-var-stmt('acc', add-op, index-get-expr(var-expr('xs'), var-expr('i')))
+  wi-loop-body.push(assign-var-stmt('i', add-op, int-expr(1)))
+
+  flex wi-params, make list
+  flex wi-body, make list
+
+  wi-body.push(let-stmt('xs', array-expr(idx-items), false))
+  wi-body.push(let-stmt('i', int-expr(0), true))
+  wi-body.push(let-stmt('acc', int-expr(0), true))
+  wi-body.push
+    make statement.while
+      bind cond, lt-expr(var-expr('i'), field-get-expr(var-expr('xs'), 'length'))
+      bind body, wi-loop-body
+      bind span, span-1()
+  wi-body.push(return-stmt(var-expr('acc')))
+
+  flex prog, make list
+
+  prog.push(fn-stmt('sum-to', sum-params, sum-body, number-type()))
+  prog.push(fn-stmt('sum-foreach', fe-params, fe-body, number-type()))
+  prog.push(fn-stmt('sum-while-indexed', wi-params, wi-body, number-type()))
+
+  firm raw-mod, lower-program('loop-suite', prog)
+  firm opt-res, optimize-tir-module-with-report(raw-mod)
+  firm opt-mod, opt-res.module
+  flex arg-100, make list
+
+  arg-100.push(int-val(100))
+
+  firm raw-s100, eval-tir-module(raw-mod, 'sum-to', arg-100)
+  firm opt-s100, eval-tir-module(opt-mod, 'sum-to', arg-100)
+
+  want, raw-s100.ok
+  want, is-equal(eval-int-of(raw-s100), 5050)
+  want, tir-runtime-value-equal(raw-s100.value, opt-s100.value)
+
+  flex no-args, make list
+  firm raw-fe, eval-tir-module(raw-mod, 'sum-foreach', no-args)
+  firm opt-fe, eval-tir-module(opt-mod, 'sum-foreach', no-args)
+
+  want, raw-fe.ok
+  want, opt-fe.ok
+  want, is-equal(eval-int-of(raw-fe), 100)
+  want, tir-runtime-value-equal(raw-fe.value, opt-fe.value)
+
+  firm raw-wi, eval-tir-module(raw-mod, 'sum-while-indexed', no-args)
+  firm opt-wi, eval-tir-module(opt-mod, 'sum-while-indexed', no-args)
+
+  want, raw-wi.ok
+  want, opt-wi.ok
+  want, is-equal(eval-int-of(raw-wi), 60)
+  want, tir-runtime-value-equal(raw-wi.value, opt-wi.value)
+
+  # Proof-guided elision must eliminate bounds checks on both
+  # for-each and guarded while loops!
+  firm raw-fe-fn, unwrap-fn(raw-mod, 'sum-foreach')
+  firm opt-fe-fn, unwrap-fn(opt-mod, 'sum-foreach')
+  firm raw-wi-fn, unwrap-fn(raw-mod, 'sum-while-indexed')
+  firm opt-wi-fn, unwrap-fn(opt-mod, 'sum-while-indexed')
+
+  want, is-equal(tir-function-count-bounds-checks(raw-fe-fn), 1)
+  want, is-equal(tir-function-count-bounds-checks(opt-fe-fn), 0)
+  want, is-equal(tir-function-count-bounds-checks(raw-wi-fn), 1)
+  want, is-equal(tir-function-count-bounds-checks(opt-wi-fn), 0)
+  want, is-minimum(opt-res.report.bounds-checks-elided, 2)
+  want, is-minimum(opt-res.report.overflow-checks-elided, 1)
+
+# ---- 4. Relational Walk domain dual-counter bounds & overflow elision ----
+
+test 'relational Walk domain proves off + rem == len and elides bounds and step overflow checks'
+  # Build Region-SSA loop directly:
+  #   entry: buf = alloca(3 * 8), store [11, 22, 33], sp = span(buf, 3), len = span-len(sp)
+  #          jump header(off=0, rem=len, acc=0)
+  #   header(off, rem, acc): cond = rem > 0; branch cond -> body else exit
+  #   body: bounds-check(off, len); elem = load(gep(buf, off)); acc2 = add-checked(acc, elem)
+  #         off2 = add-checked(off, 1); rem2 = sub-checked(rem, 1); jump header(off2, rem2, acc2)
+  #   exit: ret acc
+  flex entry-insts, make list
+
+  entry-insts.push
+    make tir-instruction
+      bind result, 0
+      bind result-type, tir-typed-ptr(make tir-type.i64)
+      bind op
+        make tir-op.alloca
+          bind allocated-type
+            make tir-type.array
+              bind element, make tir-type.i64
+              bind count, 3
+          bind count, 3
+          bind byte-size, 24
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'buf'
+  entry-insts.push
+    make tir-instruction
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'zero'
+  entry-insts.push
+    make tir-instruction
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'one'
+  entry-insts.push
+    make tir-instruction
+      bind result, 3
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 2
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'two'
+  entry-insts.push
+    make tir-instruction
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 3
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'three'
+  entry-insts.push
+    make tir-instruction
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 11
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'v0'
+  entry-insts.push
+    make tir-instruction
+      bind result, 6
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 22
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'v1'
+  entry-insts.push
+    make tir-instruction
+      bind result, 7
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 33
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'v2'
+
+  # Store [11, 22, 33] at offsets 0, 8, 16.
+  entry-insts.push
+    make tir-instruction
+      bind result, 8
+      bind result-type, tir-typed-ptr(make tir-type.i64)
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 1
+          bind stride, 8
+          bind field-offset, 0
+          bind field-name, ''
+      bind proof-proven-safe, true
+      bind source-label, 'p0'
+  entry-insts.push
+    make tir-instruction
+      bind result, subtract(0, 1)
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 8
+          bind value, 5
+          bind value-type, make tir-type.i64
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 's0'
+  entry-insts.push
+    make tir-instruction
+      bind result, 9
+      bind result-type, tir-typed-ptr(make tir-type.i64)
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 2
+          bind stride, 8
+          bind field-offset, 0
+          bind field-name, ''
+      bind proof-proven-safe, true
+      bind source-label, 'p1'
+  entry-insts.push
+    make tir-instruction
+      bind result, subtract(0, 1)
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 9
+          bind value, 6
+          bind value-type, make tir-type.i64
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 's1'
+  entry-insts.push
+    make tir-instruction
+      bind result, 10
+      bind result-type, tir-typed-ptr(make tir-type.i64)
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 3
+          bind stride, 8
+          bind field-offset, 0
+          bind field-name, ''
+      bind proof-proven-safe, true
+      bind source-label, 'p2'
+  entry-insts.push
+    make tir-instruction
+      bind result, subtract(0, 1)
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 10
+          bind value, 7
+          bind value-type, make tir-type.i64
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 's2'
+  entry-insts.push
+    make tir-instruction
+      bind result, 11
+      bind result-type, make tir-type.span, bind element, make tir-type.i64
+      bind op
+        make tir-op.span-make
+          bind pointer, 0
+          bind length, 4
+      bind proof-proven-safe, true
+      bind source-label, 'sp'
+  entry-insts.push
+    make tir-instruction
+      bind result, 12
+      bind result-type, make tir-type.i64
+      bind op, make tir-op.span-len, bind span-value, 11
+      bind proof-proven-safe, true
+      bind source-label, 'len'
+
+  flex entry-jump-args, make list
+
+  entry-jump-args.push(1)
+  entry-jump-args.push(12)
+  entry-jump-args.push(1)
+
+  flex empty-params, make list
+  flex empty-args, make list
+  firm blk-entry
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, empty-params
+      bind instructions, entry-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, entry-jump-args
+
+  # Header block (id=1): params (off=20, rem=21, acc=22)
+  flex header-params, make list
+
+  header-params.push
+    make tir-block-param
+      bind value-id, 20
+      bind param-type, make tir-type.i64
+      bind name, 'off'
+  header-params.push
+    make tir-block-param
+      bind value-id, 21
+      bind param-type, make tir-type.i64
+      bind name, 'rem'
+  header-params.push
+    make tir-block-param
+      bind value-id, 22
+      bind param-type, make tir-type.i64
+      bind name, 'acc'
+
+  flex header-insts, make list
+
+  header-insts.push
+    make tir-instruction
+      bind result, 23
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-gt
+          bind left, 21
+          bind right, 1
+      bind proof-proven-safe, true
+      bind source-label, 'rem-gt-zero'
+
+  firm blk-header
+    make tir-block
+      bind id, 1
+      bind label, 'walk-header'
+      bind parameters, header-params
+      bind instructions, header-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 23
+          bind then-target, 2
+          bind then-arguments, empty-args
+          bind else-target, 3
+          bind else-arguments, empty-args
+
+  # Body block (id=2): bounds-check(off=20, len=12), load, add,
+  # off+1, rem-1
+  flex body-insts, make list
+
+  body-insts.push
+    make tir-instruction
+      bind result, subtract(0, 1)
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.bounds-check
+          bind index, 20
+          bind length, 12
+      bind proof-proven-safe, false
+      bind source-label, 'walk-bounds'
+  body-insts.push
+    make tir-instruction
+      bind result, 24
+      bind result-type, tir-typed-ptr(make tir-type.i64)
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 20
+          bind stride, 8
+          bind field-offset, 0
+          bind field-name, ''
+      bind proof-proven-safe, true
+      bind source-label, 'elem-ptr'
+  body-insts.push
+    make tir-instruction
+      bind result, 25
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.load
+          bind address, 24
+          bind value-type, make tir-type.i64
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'elem'
+  body-insts.push
+    make tir-instruction
+      bind result, 26
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-checked
+          bind left, 22
+          bind right, 25
+      bind proof-proven-safe, false
+      bind source-label, 'acc-next'
+  body-insts.push
+    make tir-instruction
+      bind result, 27
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-checked
+          bind left, 20
+          bind right, 2
+      bind proof-proven-safe, false
+      bind source-label, 'off-next'
+  body-insts.push
+    make tir-instruction
+      bind result, 28
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.sub-checked
+          bind left, 21
+          bind right, 2
+      bind proof-proven-safe, false
+      bind source-label, 'rem-next'
+
+  flex back-args, make list
+
+  back-args.push(27)
+  back-args.push(28)
+  back-args.push(26)
+
+  firm blk-body
+    make tir-block
+      bind id, 2
+      bind label, 'walk-body'
+      bind parameters, empty-params
+      bind instructions, body-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, back-args
+  flex exit-insts, make list
+  firm blk-exit
+    make tir-block
+      bind id, 3
+      bind label, 'walk-exit'
+      bind parameters, empty-params
+      bind instructions, exit-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 22
+  flex walk-blocks, make list
+
+  walk-blocks.push(blk-entry)
+  walk-blocks.push(blk-header)
+  walk-blocks.push(blk-body)
+  walk-blocks.push(blk-exit)
+
+  flex no-facts, make list
+  firm walk-fn
+    make tir-function
+      bind name, 'walk-sum'
+      bind parameters, empty-params
+      bind return-type, make tir-type.i64
+      bind blocks, walk-blocks
+      bind next-value-id, 30
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, no-facts
+      bind is-exported, true
+  flex fns, make list
+
+  fns.push(walk-fn)
+
+  flex empty-rodata, make list
+  flex empty-globals, make list
+  flex empty-records, make list
+  flex empty-gaps, make list
+  firm raw-mod
+    make tir-module
+      bind name, 'walk-domain-suite'
+      bind rodata, empty-rodata
+      bind globals, empty-globals
+      bind records, empty-records
+      bind functions, fns
+      bind fragment-gaps, empty-gaps
+      bind elided-checks, 0
+  firm opt-res, optimize-tir-module-with-report(raw-mod)
+  firm opt-mod, opt-res.module
+  flex no-args, make list
+  firm raw-eval, eval-tir-module(raw-mod, 'walk-sum', no-args)
+  firm opt-eval, eval-tir-module(opt-mod, 'walk-sum', no-args)
+
+  want, raw-eval.ok
+  want, opt-eval.ok
+  want, is-equal(eval-int-of(raw-eval), 66)
+  want, tir-runtime-value-equal(raw-eval.value, opt-eval.value)
+  want, is-equal(tir-function-count-bounds-checks(unwrap-fn(raw-mod, 'walk-sum')), 1)
+  want, is-equal(tir-function-count-bounds-checks(unwrap-fn(opt-mod, 'walk-sum')), 0)
+  want, is-minimum(opt-res.report.bounds-checks-elided, 1)
+  want, is-minimum(opt-res.report.overflow-checks-elided, 2)
+
+# ---- 5. Structs, tagged unions, string .rodata, and fragment gaps ----
+
+test 'lowers structs, tagged union match, deduplicated string .rodata, and fragment gaps'
+  # Record: point { x: i64, y: i64 }
+  flex pt-fields, make list
+
+  pt-fields.push
+    make form-field
+      bind name, 'x'
+      bind type, number-type()
+  pt-fields.push
+    make form-field
+      bind name, 'y'
+      bind type, number-type()
+
+  flex no-vars, make list
+  flex no-tparams, make list
+  firm pt-decl
+    make statement.record-type
+      bind name, 'point'
+      bind params, no-tparams
+      bind fields, pt-fields
+      bind variants, no-vars
+      bind span, span-1()
+
+  # Tagged union: shape { circle(radius: i64), rect(width: i64,
+  # height: i64) }
+  flex circle-fields, make list
+
+  circle-fields.push
+    make variant-field
+      bind name, 'radius'
+      bind type, number-type()
+
+  flex rect-fields, make list
+
+  rect-fields.push
+    make variant-field
+      bind name, 'width'
+      bind type, number-type()
+  rect-fields.push
+    make variant-field
+      bind name, 'height'
+      bind type, number-type()
+
+  flex shape-variants, make list
+
+  shape-variants.push
+    make form-variant
+      bind name, 'circle'
+      bind fields, circle-fields
+  shape-variants.push
+    make form-variant
+      bind name, 'rect'
+      bind fields, rect-fields
+
+  flex no-plain-fields, make list
+  firm shape-decl
+    make statement.record-type
+      bind name, 'shape'
+      bind params, no-tparams
+      bind fields, no-plain-fields
+      bind variants, shape-variants
+      bind span, span-1()
+
+  # Function: area(choice): builds circle(7) if choice == 0 else
+  # rect(4, 9), matches it!
+  flex circle-vals, make list
+
+  circle-vals.push
+    make field-value
+      bind name, 'radius'
+      bind value, int-expr(7)
+
+  flex rect-vals, make list
+
+  rect-vals.push
+    make field-value
+      bind name, 'width'
+      bind value, int-expr(4)
+  rect-vals.push
+    make field-value
+      bind name, 'height'
+      bind value, int-expr(9)
+
+  flex circle-arm-binds, make list
+  circle-arm-binds.push('r')
+
+  flex circle-arm-fields, make list
+  circle-arm-fields.push('radius')
+
+  flex circle-arm-body, make list
+
+  circle-arm-body.push(return-stmt(times-expr(var-expr('r'), var-expr('r'))))
+
+  flex rect-arm-binds, make list
+
+  rect-arm-binds.push('w')
+  rect-arm-binds.push('h')
+
+  flex rect-arm-fields, make list
+
+  rect-arm-fields.push('width')
+  rect-arm-fields.push('height')
+
+  flex rect-arm-body, make list
+
+  rect-arm-body.push(return-stmt(times-expr(var-expr('w'), var-expr('h'))))
+
+  flex match-cases, make list
+
+  match-cases.push
+    make match-case
+      bind label, 'circle'
+      bind body, circle-arm-body
+      bind binds, circle-arm-binds
+      bind bind-fields, circle-arm-fields
+  match-cases.push
+    make match-case
+      bind label, 'rect'
+      bind body, rect-arm-body
+      bind binds, rect-arm-binds
+      bind bind-fields, rect-arm-fields
+
+  flex area-params, make list
+  area-params.push(param-i64('choice'))
+
+  firm set-op, make assign-op.set
+  firm circle-expr
+    make expression.record
+      bind name, 'circle'
+      bind fields, circle-vals
+      bind span, span-1()
+  firm rect-expr
+    make expression.record
+      bind name, 'rect'
+      bind fields, rect-vals
+      bind span, span-1()
+  flex then-circle, make list
+
+  then-circle.push(assign-var-stmt('s', set-op, circle-expr))
+
+  flex else-rect, make list
+
+  else-rect.push(assign-var-stmt('s', set-op, rect-expr))
+
+  flex area-body, make list
+
+  area-body.push(let-stmt('s', circle-expr, true))
+  area-body.push
+    if-else-stmt(eq-expr(var-expr('choice'), int-expr(0)), then-circle, else-rect)
+  area-body.push
+    make statement.match
+      bind subject, var-expr('s')
+      bind cases, match-cases
+      bind span, span-1()
+
+  # String .rodata functions (same string literal must
+  # deduplicate!)
+  flex no-params, make list
+  flex greet-1-body, make list
+
+  greet-1-body.push(return-stmt(str-expr('hello machine')))
+
+  flex greet-2-body, make list
+
+  greet-2-body.push(let-stmt('dup', str-expr('hello machine'), false))
+  greet-2-body.push(return-stmt(str-expr('term')))
+
+  # Function with unsupported `await` to verify explicit
+  # `fragment-gap` reporting.
+  flex gap-body, make list
+
+  gap-body.push
+    return-stmt
+      make expression.await
+        bind expr, int-expr(1)
+        bind span, make-span-at(42)
+
+  flex prog, make list
+
+  prog.push(pt-decl)
+  prog.push(shape-decl)
+  prog.push(fn-stmt('area', area-params, area-body, number-type()))
+  prog.push(fn-stmt('greet-one', no-params, greet-1-body, string-type()))
+  prog.push(fn-stmt('greet-two', no-params, greet-2-body, string-type()))
+  prog.push(fn-stmt('unsupported-await', no-params, gap-body, number-type()))
+
+  firm raw-mod, lower-program('agg-rodata-suite', prog)
+  firm opt-mod, optimize-tir-module(raw-mod)
+
+  # .rodata deduplication: 'hello machine' + 'term' = 2 blobs!
+  want, is-equal(raw-mod.rodata.length, 2)
+  want, is-equal(raw-mod.rodata.get(0).octets.length, 13)
+  want, is-equal(raw-mod.rodata.get(1).octets.length, 4)
+
+  # Explicit fragment-gap diagnostic recorded (zero silent
+  # fallback).
+  want, is-equal(raw-mod.fragment-gaps.length, 1)
+  want, is-equal(raw-mod.fragment-gaps.get(0).construct, 'await')
+  want, is-equal(raw-mod.fragment-gaps.get(0).line, 42)
+
+  flex no-args, make list
+  firm greet-res, eval-tir-module(raw-mod, 'greet-one', no-args)
+
+  want, greet-res.ok
+  want, is-equal(eval-read-span-text(greet-res), 'hello machine')
+
+  flex arg-0, make list
+  arg-0.push(int-val(0))
+
+  flex arg-1, make list
+  arg-1.push(int-val(1))
+
+  firm raw-c, eval-tir-module(raw-mod, 'area', arg-0)
+  firm opt-c, eval-tir-module(opt-mod, 'area', arg-0)
+  firm raw-r, eval-tir-module(raw-mod, 'area', arg-1)
+  firm opt-r, eval-tir-module(opt-mod, 'area', arg-1)
+
+  want, raw-c.ok
+  want, is-equal(eval-int-of(raw-c), 49)
+  want, tir-runtime-value-equal(raw-c.value, opt-c.value)
+  want, raw-r.ok
+  want, is-equal(eval-int-of(raw-r), 36)
+  want, tir-runtime-value-equal(raw-r.value, opt-r.value)
+
+# ---- 6. Checked overflow, division-by-zero, and out-of-bounds traps ----
+
+test 'enforces checked overflow, divide-by-zero, and out-of-bounds traps identically after optimization'
+  flex ovf-params, make list
+
+  ovf-params.push(param-width('a', 'i8'))
+  ovf-params.push(param-width('b', 'i8'))
+
+  flex ovf-body, make list
+
+  ovf-body.push(return-stmt(plus-expr(var-expr('a'), var-expr('b'))))
+
+  # Constant overflow 120 + 20 in i8 MUST NOT be wrongly folded
+  # away by SCCP!
+  flex no-params, make list
+  flex const-ovf-body, make list
+
+  const-ovf-body.push
+    return-stmt(plus-expr(typed-int-expr(120, 'i8'), typed-int-expr(20, 'i8')))
+
+  # Division by zero and guarded division.
+  flex div-params, make list
+
+  div-params.push(param-i64('n'))
+  div-params.push(param-i64('d'))
+
+  flex div-body, make list
+
+  div-body.push(return-stmt(divide-expr(var-expr('n'), var-expr('d'))))
+
+  flex safe-div-then, make list
+
+  safe-div-then.push(return-stmt(divide-expr(var-expr('n'), var-expr('d'))))
+
+  flex safe-div-else, make list
+
+  safe-div-else.push(return-stmt(int-expr(0)))
+
+  flex safe-div-body, make list
+
+  # `d > 0` proves both `d != 0` AND `d != -1`, so signed
+  # `div-checked` is provably safe!
+  safe-div-body.push
+    if-else-stmt(gt-expr(var-expr('d'), int-expr(0)), safe-div-then, safe-div-else)
+
+  flex safe-rem-then, make list
+
+  safe-rem-then.push(return-stmt(rem-expr(var-expr('n'), var-expr('d'))))
+
+  flex safe-rem-body, make list
+
+  # `d != 0` proves `rem-checked` is provably safe!
+  safe-rem-body.push
+    if-else-stmt(ne-expr(var-expr('d'), int-expr(0)), safe-rem-then, safe-div-else)
+
+  # Out-of-bounds array index: [1, 2, 3][5]
+  flex items, make list
+
+  items.push(int-expr(1))
+  items.push(int-expr(2))
+  items.push(int-expr(3))
+
+  flex oob-body, make list
+
+  oob-body.push(let-stmt('arr', array-expr(items), false))
+  oob-body.push(return-stmt(index-get-expr(var-expr('arr'), int-expr(5))))
+
+  flex prog, make list
+
+  prog.push(fn-stmt-with-width('add-i8', ovf-params, ovf-body, 'i8'))
+  prog.push(fn-stmt-with-width('const-ovf-i8', no-params, const-ovf-body, 'i8'))
+  prog.push(fn-stmt('unsafe-div', div-params, div-body, number-type()))
+  prog.push(fn-stmt('guarded-div', div-params, safe-div-body, number-type()))
+  prog.push(fn-stmt('guarded-rem', div-params, safe-rem-body, number-type()))
+  prog.push(fn-stmt('oob-read', no-params, oob-body, number-type()))
+
+  firm raw-mod, lower-program('trap-suite', prog)
+  firm opt-res, optimize-tir-module-with-report(raw-mod)
+  firm opt-mod, opt-res.module
+  flex ovf-args, make list
+
+  ovf-args.push(int-val(120))
+  ovf-args.push(int-val(20))
+
+  firm raw-ovf, eval-tir-module(raw-mod, 'add-i8', ovf-args)
+  firm opt-ovf, eval-tir-module(opt-mod, 'add-i8', ovf-args)
+
+  want, raw-ovf.trapped
+  want, is-equal(raw-ovf.trap-code, 'integer-overflow')
+  want, opt-ovf.trapped
+  want, is-equal(opt-ovf.trap-code, 'integer-overflow')
+
+  flex no-args, make list
+  firm raw-covf, eval-tir-module(raw-mod, 'const-ovf-i8', no-args)
+  firm opt-covf, eval-tir-module(opt-mod, 'const-ovf-i8', no-args)
+
+  want, raw-covf.trapped
+  want, is-equal(raw-covf.trap-code, 'integer-overflow')
+  want, opt-covf.trapped
+  want, is-equal(opt-covf.trap-code, 'integer-overflow')
+
+  flex div-zero-args, make list
+
+  div-zero-args.push(int-val(42))
+  div-zero-args.push(int-val(0))
+
+  firm raw-dz, eval-tir-module(raw-mod, 'unsafe-div', div-zero-args)
+  firm opt-dz, eval-tir-module(opt-mod, 'unsafe-div', div-zero-args)
+
+  want, raw-dz.trapped
+  want, is-equal(raw-dz.trap-code, 'divide-by-zero')
+  want, opt-dz.trapped
+  want, is-equal(opt-dz.trap-code, 'divide-by-zero')
+
+  # Guarded division (`d > 0`) and guarded remainder (`d != 0`)
+  # elide checks while unsafe-div keeps `div-checked`!
+  want, is-minimum(opt-res.report.div-checks-elided, 2)
+  want, is-equal(tir-function-count-checked-arith(unwrap-fn(opt-mod, 'unsafe-div')), 1)
+  want, is-equal(tir-function-count-checked-arith(unwrap-fn(opt-mod, 'guarded-div')), 0)
+  want, is-equal(tir-function-count-checked-arith(unwrap-fn(opt-mod, 'guarded-rem')), 0)
+
+  firm raw-oob, eval-tir-module(raw-mod, 'oob-read', no-args)
+  firm opt-oob, eval-tir-module(opt-mod, 'oob-read', no-args)
+
+  want, raw-oob.trapped
+  want, is-equal(raw-oob.trap-code, 'index-out-of-bounds')
+  want, opt-oob.trapped
+  want, is-equal(opt-oob.trap-code, 'index-out-of-bounds')
+
+# ---- 7. SCCP, GVN/CSE, DCE, TCO, and SROA verification + op-count drop ----
+
+test 'SCCP, GVN, DCE, TCO, and SROA reduce op counts, eliminate recursion and allocas, and preserve exact semantics'
+  # 7A: SCCP + dead branch pruning + DCE
+  flex sccp-params, make list
+  sccp-params.push(param-i64('x'))
+
+  flex dead-then, make list
+
+  dead-then.push(return-stmt(int-expr(999)))
+
+  flex live-else, make list
+
+  live-else.push(let-stmt('unused', times-expr(int-expr(11), int-expr(13)), false))
+  live-else.push
+    return-stmt(plus-expr(var-expr('x'), plus-expr(times-expr(int-expr(6), int-expr(7)), minus-expr(int-expr(10), int-expr(2)))))
+
+  flex sccp-body, make list
+
+  sccp-body.push(if-else-stmt(lt-expr(int-expr(2), int-expr(1)), dead-then, live-else))
+
+  # 7B: GVN / commutative CSE: (a * b) + (b * a)
+  flex gvn-params, make list
+
+  gvn-params.push(param-i64('a'))
+  gvn-params.push(param-i64('b'))
+
+  flex gvn-body, make list
+
+  gvn-body.push(let-stmt('p1', times-expr(var-expr('a'), var-expr('b')), false))
+  gvn-body.push(let-stmt('p2', times-expr(var-expr('b'), var-expr('a')), false))
+  gvn-body.push(return-stmt(plus-expr(var-expr('p1'), var-expr('p2'))))
+
+  # 7C: Tail-recursive sum-tail(n, acc) and fib-tail(n, a, b)
+  flex st-params, make list
+
+  st-params.push(param-i64('n'))
+  st-params.push(param-i64('acc'))
+
+  flex st-then, make list
+
+  st-then.push(return-stmt(var-expr('acc')))
+
+  flex st-rec-args, make list
+
+  st-rec-args.push(minus-expr(var-expr('n'), int-expr(1)))
+  st-rec-args.push(plus-expr(var-expr('acc'), var-expr('n')))
+
+  flex st-else, make list
+
+  st-else.push(return-stmt(call-expr('sum-tail', st-rec-args)))
+
+  flex st-body, make list
+
+  st-body.push(if-else-stmt(le-expr(var-expr('n'), int-expr(0)), st-then, st-else))
+
+  flex ft-params, make list
+
+  ft-params.push(param-i64('n'))
+  ft-params.push(param-i64('a'))
+  ft-params.push(param-i64('b'))
+
+  flex ft-then, make list
+  ft-then.push(return-stmt(var-expr('a')))
+
+  flex ft-rec-args, make list
+
+  ft-rec-args.push(minus-expr(var-expr('n'), int-expr(1)))
+  ft-rec-args.push(var-expr('b'))
+  ft-rec-args.push(plus-expr(var-expr('a'), var-expr('b')))
+
+  flex ft-else, make list
+
+  ft-else.push(return-stmt(call-expr('fib-tail', ft-rec-args)))
+
+  flex ft-body, make list
+
+  ft-body.push(if-else-stmt(le-expr(var-expr('n'), int-expr(0)), ft-then, ft-else))
+
+  # 7D: SROA on non-escaping stack struct `vec2 { x, y }`
+  flex vec2-fields, make list
+
+  vec2-fields.push
+    make form-field
+      bind name, 'x'
+      bind type, number-type()
+  vec2-fields.push
+    make form-field
+      bind name, 'y'
+      bind type, number-type()
+
+  flex no-vars, make list
+  flex no-tparams, make list
+  firm vec2-decl
+    make statement.record-type
+      bind name, 'vec2'
+      bind params, no-tparams
+      bind fields, vec2-fields
+      bind variants, no-vars
+      bind span, span-1()
+  flex sroa-params, make list
+
+  sroa-params.push(param-i64('a'))
+  sroa-params.push(param-i64('b'))
+
+  flex pt-vals, make list
+
+  pt-vals.push
+    make field-value
+      bind name, 'x'
+      bind value, var-expr('a')
+  pt-vals.push
+    make field-value
+      bind name, 'y'
+      bind value, var-expr('b')
+
+  firm vec2-expr
+    make expression.record
+      bind name, 'vec2'
+      bind fields, pt-vals
+      bind span, span-1()
+  flex sroa-body, make list
+
+  sroa-body.push(let-stmt('p', vec2-expr, false))
+  sroa-body.push
+    return-stmt(plus-expr(field-get-expr(var-expr('p'), 'x'), field-get-expr(var-expr('p'), 'y')))
+
+  flex prog, make list
+
+  prog.push(vec2-decl)
+  prog.push(fn-stmt('sccp-fn', sccp-params, sccp-body, number-type()))
+  prog.push(fn-stmt('gvn-fn', gvn-params, gvn-body, number-type()))
+  prog.push(fn-stmt('sum-tail', st-params, st-body, number-type()))
+  prog.push(fn-stmt('fib-tail', ft-params, ft-body, number-type()))
+  prog.push(fn-stmt('sroa-sum', sroa-params, sroa-body, number-type()))
+
+  firm raw-mod, lower-program('opt-suite', prog)
+  firm opt-res, optimize-tir-module-with-report(raw-mod)
+  firm opt-mod, opt-res.module
+
+  # Overall instruction count drops significantly!
+  want
+    is-below tir-module-instruction-count(opt-mod)
+      tir-module-instruction-count(raw-mod)
+  want, is-above(opt-res.report.constants-folded, 0)
+  want, is-minimum(opt-res.report.branches-pruned, 1)
+  want, is-minimum(opt-res.report.dce-removed-blocks, 1)
+  want, is-minimum(opt-res.report.dce-removed-instructions, 1)
+  want, is-minimum(opt-res.report.cse-eliminated, 1)
+  want, is-minimum(opt-res.report.tail-calls-eliminated, 2)
+  want, is-minimum(opt-res.report.sroa-promoted-structs, 1)
+  want, is-minimum(opt-res.report.sroa-promoted-fields, 2)
+
+  # Semantic equivalence for SCCP, GVN, and SROA.
+  flex arg-8, make list
+  arg-8.push(int-val(8))
+
+  firm raw-sccp, eval-tir-module(raw-mod, 'sccp-fn', arg-8)
+  firm opt-sccp, eval-tir-module(opt-mod, 'sccp-fn', arg-8)
+
+  want, is-equal(eval-int-of(raw-sccp), 58)
+  want, tir-runtime-value-equal(raw-sccp.value, opt-sccp.value)
+
+  flex arg-6-7, make list
+
+  arg-6-7.push(int-val(6))
+  arg-6-7.push(int-val(7))
+
+  firm raw-gvn, eval-tir-module(raw-mod, 'gvn-fn', arg-6-7)
+  firm opt-gvn, eval-tir-module(opt-mod, 'gvn-fn', arg-6-7)
+
+  want, is-equal(eval-int-of(raw-gvn), 84)
+  want, tir-runtime-value-equal(raw-gvn.value, opt-gvn.value)
+  want
+    is-below tir-function-instruction-count(unwrap-fn(opt-mod, 'gvn-fn'))
+      tir-function-instruction-count(unwrap-fn(raw-mod, 'gvn-fn'))
+
+  # TCO proof: sum-tail and fib-tail become zero-call leaf
+  # loops!
+  firm raw-st-fn, unwrap-fn(raw-mod, 'sum-tail')
+  firm opt-st-fn, unwrap-fn(opt-mod, 'sum-tail')
+  firm opt-ft-fn, unwrap-fn(opt-mod, 'fib-tail')
+
+  want, tir-function-has-call(raw-st-fn)
+  want, not(raw-st-fn.leaf)
+  want, not(tir-function-has-call(opt-st-fn))
+  want, opt-st-fn.leaf
+  want, not(tir-function-has-call(opt-ft-fn))
+  want, opt-ft-fn.leaf
+
+  flex st-10, make list
+
+  st-10.push(int-val(10))
+  st-10.push(int-val(0))
+
+  firm raw-st10, eval-tir-module(raw-mod, 'sum-tail', st-10)
+  firm opt-st10, eval-tir-module(opt-mod, 'sum-tail', st-10)
+
+  want, is-equal(eval-int-of(raw-st10), 55)
+  want, tir-runtime-value-equal(raw-st10.value, opt-st10.value)
+  want, is-equal(opt-st10.max-call-depth, 1)
+  want, is-equal(opt-st10.call-count, 0)
+
+  flex ft-10, make list
+
+  ft-10.push(int-val(10))
+  ft-10.push(int-val(0))
+  ft-10.push(int-val(1))
+
+  firm raw-ft10, eval-tir-module(raw-mod, 'fib-tail', ft-10)
+  firm opt-ft10, eval-tir-module(opt-mod, 'fib-tail', ft-10)
+
+  want, is-equal(eval-int-of(raw-ft10), 55)
+  want, tir-runtime-value-equal(raw-ft10.value, opt-ft10.value)
+  want, is-equal(opt-ft10.max-call-depth, 1)
+
+  # Deep tail recursion (n=500): raw overflows depth limit 256,
+  # TCO finishes in depth 1!
+  flex st-500, make list
+
+  st-500.push(int-val(500))
+  st-500.push(int-val(0))
+
+  firm raw-st500, eval-tir-module-with-limits(raw-mod, 'sum-tail', st-500, 200000, 256)
+  firm opt-st500, eval-tir-module-with-limits(opt-mod, 'sum-tail', st-500, 200000, 256)
+
+  want, raw-st500.trapped
+  want, is-equal(raw-st500.trap-code, 'stack-overflow')
+  want, opt-st500.ok
+  want, is-equal(eval-int-of(opt-st500), 125250)
+  want, is-equal(opt-st500.max-call-depth, 1)
+
+  # SROA proof: zero allocas remain and interpreter records 0
+  # allocations!
+  firm raw-sroa-fn, unwrap-fn(raw-mod, 'sroa-sum')
+  firm opt-sroa-fn, unwrap-fn(opt-mod, 'sroa-sum')
+
+  want, is-equal(tir-function-count-allocas(raw-sroa-fn), 1)
+  want, is-equal(tir-function-count-allocas(opt-sroa-fn), 0)
+
+  flex arg-17-25, make list
+
+  arg-17-25.push(int-val(17))
+  arg-17-25.push(int-val(25))
+
+  firm raw-sroa, eval-tir-module(raw-mod, 'sroa-sum', arg-17-25)
+  firm opt-sroa, eval-tir-module(opt-mod, 'sroa-sum', arg-17-25)
+
+  want, is-equal(eval-int-of(raw-sroa), 42)
+  want, tir-runtime-value-equal(raw-sroa.value, opt-sroa.value)
+  want, is-equal(raw-sroa.allocations-count, 1)
+  want, is-equal(opt-sroa.allocations-count, 0)
+
+# ---- 8. Stage 2 ABI layout across LP64, LLP64, ILP32, Wasm32, Retro-16, Retro-8 ----
+
+test 'computes exact ABI struct offsets, padding, alignment, and field reordering across 6 hardware models'
+  # Struct: { a: u8, b: i64, c: u8, d: c-long, p: ptr }
+  flex fields, make list
+
+  fields.push
+    make machine-field-spec
+      bind name, 'a'
+      bind field-type, make machine-layout-type.u8
+  fields.push
+    make machine-field-spec
+      bind name, 'b'
+      bind field-type, make machine-layout-type.i64
+  fields.push
+    make machine-field-spec
+      bind name, 'c'
+      bind field-type, make machine-layout-type.u8
+  fields.push
+    make machine-field-spec
+      bind name, 'd'
+      bind field-type, make machine-layout-type.c-long
+  fields.push
+    make machine-field-spec
+      bind name, 'p'
+      bind field-type, make machine-layout-type.ptr
+
+  firm repr-c-spec
+    make machine-struct-spec
+      bind name, 'mixed'
+      bind fields, fields
+      bind packed, false
+      bind repr-c, true
+      bind minimum-alignment, 1
+  firm lp64, compute-struct-abi-layout(repr-c-spec, make machine-abi-model.lp64)
+  firm llp64, compute-struct-abi-layout(repr-c-spec, make machine-abi-model.llp64)
+  firm ilp32, compute-struct-abi-layout(repr-c-spec, make machine-abi-model.ilp32)
+  firm wasm32, compute-struct-abi-layout(repr-c-spec, make machine-abi-model.wasm32)
+  firm retro16, compute-struct-abi-layout(repr-c-spec, make machine-abi-model.retro-16)
+  firm retro8, compute-struct-abi-layout(repr-c-spec, make machine-abi-model.retro-8)
+
+  # LP64: u8@0, i64@8, u8@16, c-long(8B)@24, ptr(8B)@32 -> total
+  # 40, align 8
+  want, is-equal(lp64.alignment, 8)
+  want, is-equal(lp64.total-size, 40)
+  want, is-equal(lp64.fields.get(1).byte-offset, 8)
+  want, is-equal(lp64.fields.get(3).byte-offset, 24)
+  want, is-equal(lp64.fields.get(4).byte-offset, 32)
+
+  # LLP64 (Windows 64): u8@0, i64@8, u8@16, c-long(4B)@20,
+  # ptr(8B)@24 -> total 32, align 8
+  want, is-equal(llp64.alignment, 8)
+  want, is-equal(llp64.total-size, 32)
+  want, is-equal(llp64.fields.get(3).byte-offset, 20)
+  want, is-equal(llp64.fields.get(4).byte-offset, 24)
+
+  # ILP32: i64 align=4 -> u8@0, i64@4, u8@12, c-long(4B)@16,
+  # ptr(4B)@20 -> total 24, align 4
+  want, is-equal(ilp32.alignment, 4)
+  want, is-equal(ilp32.total-size, 24)
+  want, is-equal(ilp32.fields.get(1).byte-offset, 4)
+  want, is-equal(ilp32.fields.get(4).byte-offset, 20)
+
+  # Wasm32: i64 align=8, ptr=4 -> u8@0, i64@8, u8@16,
+  # c-long(4B)@20, ptr(4B)@24 -> total 32, align 8
+  want, is-equal(wasm32.alignment, 8)
+  want, is-equal(wasm32.total-size, 32)
+  want, is-equal(wasm32.fields.get(1).byte-offset, 8)
+  want, is-equal(wasm32.fields.get(4).byte-offset, 24)
+
+  # Retro-16: ptr=2, max align=2 -> u8@0, i64@2, u8@10,
+  # c-long@12, ptr(2B)@16 -> total 18, align 2
+  want, is-equal(retro16.alignment, 2)
+  want, is-equal(retro16.total-size, 18)
+  want, is-equal(retro16.fields.get(1).byte-offset, 2)
+  want, is-equal(retro16.fields.get(4).byte-offset, 16)
+
+  # Retro-8: ptr=2, max align=1 -> zero padding! 1+8+1+4+2 = 16,
+  # align 1
+  want, is-equal(retro8.alignment, 1)
+  want, is-equal(retro8.total-size, 16)
+  want, is-equal(retro8.internal-padding, 0)
+  want, is-equal(retro8.trailing-padding, 0)
+
+  # Non-repr(C) optimal field reordering compacts { u8, i64, u8,
+  # i32 } from 24B -> 16B on LP64!
+  flex pad-fields, make list
+
+  pad-fields.push
+    make machine-field-spec
+      bind name, 'f0'
+      bind field-type, make machine-layout-type.u8
+  pad-fields.push
+    make machine-field-spec
+      bind name, 'f1'
+      bind field-type, make machine-layout-type.i64
+  pad-fields.push
+    make machine-field-spec
+      bind name, 'f2'
+      bind field-type, make machine-layout-type.u8
+  pad-fields.push
+    make machine-field-spec
+      bind name, 'f3'
+      bind field-type, make machine-layout-type.i32
+
+  firm c-order
+    compute-struct-abi-layout
+      make machine-struct-spec
+        bind name, 'padded'
+        bind fields, pad-fields
+        bind packed, false
+        bind repr-c, true
+        bind minimum-alignment, 1
+      make machine-abi-model.lp64
+  firm opt-order
+    compute-struct-abi-layout
+      make machine-struct-spec
+        bind name, 'padded'
+        bind fields, pad-fields
+        bind packed, false
+        bind repr-c, false
+        bind minimum-alignment, 1
+      make machine-abi-model.lp64
+
+  want, is-equal(c-order.total-size, 24)
+  want, is-equal(opt-order.total-size, 16)
+  want, opt-order.reordered
+
+# ---- 9. Stage 2 16-byte SIMD alignment, array strides, and niche packing ----
+
+test 'computes 16-byte SIMD alignment, array strides, and niche-packed unions'
+  flex simd-fields, make list
+
+  simd-fields.push
+    make machine-field-spec
+      bind name, 'tag'
+      bind field-type, make machine-layout-type.u8
+  simd-fields.push
+    make machine-field-spec
+      bind name, 'lanes'
+      bind field-type, make machine-layout-type.simd-f32x4
+
+  firm simd-spec
+    make machine-struct-spec
+      bind name, 'simd-holder'
+      bind fields, simd-fields
+      bind packed, false
+      bind repr-c, true
+      bind minimum-alignment, 1
+  firm simd-lp64, compute-struct-abi-layout(simd-spec, make machine-abi-model.lp64)
+  firm simd-ilp32, compute-struct-abi-layout(simd-spec, make machine-abi-model.ilp32)
+  firm simd-retro8, compute-struct-abi-layout(simd-spec, make machine-abi-model.retro-8)
+
+  want, is-equal(simd-lp64.alignment, 16)
+  want, is-equal(simd-lp64.fields.get(1).byte-offset, 16)
+  want, is-equal(simd-lp64.fields.get(1).padding-before, 15)
+  want, is-equal(simd-lp64.total-size, 32)
+  want, is-equal(simd-ilp32.alignment, 16)
+  want, is-equal(simd-ilp32.total-size, 32)
+  want, is-equal(simd-retro8.alignment, 1)
+  want, is-equal(simd-retro8.total-size, 17)
+
+  firm simd-elem, make machine-layout-type.simd-f32x4
+  firm lp64-model, make machine-abi-model.lp64
+  firm arr-simd, compute-array-abi-layout(simd-elem, 8, lp64-model)
+
+  want, is-equal(arr-simd.stride, 16)
+  want, is-equal(arr-simd.total-size, 128)
+  want, is-equal(arr-simd.alignment, 16)
+
+  # Niche packing: Option<NonNullPtr> packs into 8 bytes on LP64
+  # (saving 8 bytes)!
+  flex opt-ptr-variants, make list
+
+  opt-ptr-variants.push
+    make machine-union-variant-spec
+      bind name, 'some'
+      bind payload-type, make machine-layout-type.non-null-ptr
+  opt-ptr-variants.push
+    make machine-union-variant-spec
+      bind name, 'none'
+      bind payload-type, make machine-layout-type.void
+
+  firm niche-ptr
+    compute-union-abi-layout
+      make machine-union-spec
+        bind name, 'maybe-ptr'
+        bind variants, opt-ptr-variants
+        bind allow-niche, true
+      make machine-abi-model.lp64
+  firm raw-ptr
+    compute-union-abi-layout
+      make machine-union-spec
+        bind name, 'maybe-ptr'
+        bind variants, opt-ptr-variants
+        bind allow-niche, false
+      make machine-abi-model.lp64
+
+  want, niche-ptr.niche-applied
+  want, is-equal(niche-ptr.tag-bytes, 0)
+  want, is-equal(niche-ptr.total-size, 8)
+  want, is-equal(niche-ptr.bytes-saved, 8)
+  want, not(raw-ptr.niche-applied)
+  want, is-equal(raw-ptr.total-size, 16)
+
+  # Niche packing: Option<bool> packs into 1 byte!
+  flex opt-bool-variants, make list
+
+  opt-bool-variants.push
+    make machine-union-variant-spec
+      bind name, 'some'
+      bind payload-type, make machine-layout-type.bool
+  opt-bool-variants.push
+    make machine-union-variant-spec
+      bind name, 'none'
+      bind payload-type, make machine-layout-type.void
+
+  firm niche-bool
+    compute-union-abi-layout
+      make machine-union-spec
+        bind name, 'maybe-bool'
+        bind variants, opt-bool-variants
+        bind allow-niche, true
+      make machine-abi-model.lp64
+
+  want, niche-bool.niche-applied
+  want, is-equal(niche-bool.total-size, 1)
+  want, is-equal(niche-bool.bytes-saved, 1)
+
+# ---- 10. Stage 2 AoS-to-SoA split planner and Zero-GC escape/alloc-0 classifier ----
+
+test 'plans AoS-to-SoA column splits and classifies register/stack/arena/owned-heap/perceus-rc under alloc 0'
+  # Encapsulated particle struct: x, y, z (f32 hot) + label (ptr
+  # cold) + flags (u64 cold)
+  flex particle-fields, make list
+
+  particle-fields.push
+    make field-access-spec
+      bind field-name, 'x'
+      bind field-type, make machine-layout-type.f32
+      bind hot-read-count, 1000
+      bind cold-read-count, 0
+      bind is-numeric, true
+  particle-fields.push
+    make field-access-spec
+      bind field-name, 'y'
+      bind field-type, make machine-layout-type.f32
+      bind hot-read-count, 1000
+      bind cold-read-count, 0
+      bind is-numeric, true
+  particle-fields.push
+    make field-access-spec
+      bind field-name, 'z'
+      bind field-type, make machine-layout-type.f32
+      bind hot-read-count, 1000
+      bind cold-read-count, 0
+      bind is-numeric, true
+  particle-fields.push
+    make field-access-spec
+      bind field-name, 'label'
+      bind field-type, make machine-layout-type.ptr
+      bind hot-read-count, 0
+      bind cold-read-count, 50
+      bind is-numeric, false
+  particle-fields.push
+    make field-access-spec
+      bind field-name, 'flags'
+      bind field-type, make machine-layout-type.u64
+      bind hot-read-count, 1
+      bind cold-read-count, 200
+      bind is-numeric, true
+
+  firm soa-ok
+    plan-machine-aos-to-soa
+      make struct-access-spec
+        bind struct-name, 'particle'
+        bind model, make machine-abi-model.lp64
+        bind is-encapsulated, true
+        bind crosses-ffi, false
+        bind element-count, 4096
+        bind fields, particle-fields
+
+  want, soa-ok.eligible
+  want, is-equal(soa-ok.aos-stride-bytes, 32)
+  want, is-equal(soa-ok.soa-hot-stride-bytes, 12)
+  want, is-above(soa-ok.cache-line-density-gain-percent, 100)
+  want, is-equal(soa-ok.vectorization-width, 4)
+  want, is-equal(soa-ok.hot-columns.length, 3)
+  want, is-equal(soa-ok.cold-columns.length, 2)
+  want, is-equal(soa-ok.hot-columns.get(0).column-alignment, 16)
+
+  firm soa-ffi-refused
+    plan-machine-aos-to-soa
+      make struct-access-spec
+        bind struct-name, 'particle'
+        bind model, make machine-abi-model.lp64
+        bind is-encapsulated, true
+        bind crosses-ffi, true
+        bind element-count, 4096
+        bind fields, particle-fields
+
+  want, not(soa-ffi-refused.eligible)
+  want, is-equal(soa-ffi-refused.refusal-reason, 'crosses-ffi-boundary')
+
+  # Escape & ownership classifier:
+  #
+  # 1. Stack + arena + register function satisfies `alloc 0`.
+  flex clean-insts, make list
+
+  clean-insts.push
+    make tir-instruction
+      bind result, 0
+      bind result-type, tir-ptr-type()
+      bind op
+        make tir-op.alloca
+          bind allocated-type, make tir-type.i64
+          bind count, 1
+          bind byte-size, 8
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'local-slot'
+  clean-insts.push
+    make tir-instruction
+      bind result, 1
+      bind result-type, tir-ptr-type()
+      bind op
+        make tir-op.arena-alloc
+          bind arena-id, 0
+          bind byte-size, 64
+          bind alignment, 16
+      bind proof-proven-safe, true
+      bind source-label, 'scratch-arena'
+  clean-insts.push
+    make tir-instruction
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 99
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'scalar'
+
+  flex empty-params, make list
+  flex empty-facts, make list
+  flex clean-blocks, make list
+
+  clean-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, empty-params
+      bind instructions, clean-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 2
+
+  firm clean-fn
+    make tir-function
+      bind name, 'zero-alloc-kernel'
+      bind parameters, empty-params
+      bind return-type, make tir-type.i64
+      bind blocks, clean-blocks
+      bind next-value-id, 3
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, empty-facts
+      bind is-exported, true
+  firm clean-plan, classify-function-memory(clean-fn)
+
+  want, clean-plan.alloc-zero-satisfied
+  want, is-equal(clean-plan.violations.length, 0)
+  want, is-equal(clean-plan.stack-count, 1)
+  want, is-equal(clean-plan.arena-count, 1)
+  want, is-equal(clean-plan.register-count, 1)
+  want, is-equal(clean-plan.owned-heap-count, 0)
+  want, is-equal(clean-plan.perceus-rc-count, 0)
+
+  # 2. Escaping allocations under `alloc-zero = true`:
+  #    - `owned-buf` returned once -> `owned-heap`
+  #    - `shared-buf` stored into another object + passed to call -> `perceus-rc`
+  #    Both trigger `alloc-zero-violation`!
+  flex esc-insts, make list
+
+  esc-insts.push
+    make tir-instruction
+      bind result, 0
+      bind result-type, tir-ptr-type()
+      bind op
+        make tir-op.alloca
+          bind allocated-type, make tir-type.i64
+          bind count, 1
+          bind byte-size, 16
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'owned-buf'
+  esc-insts.push
+    make tir-instruction
+      bind result, 1
+      bind result-type, tir-ptr-type()
+      bind op
+        make tir-op.alloca
+          bind allocated-type, make tir-type.i64
+          bind count, 1
+          bind byte-size, 32
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'shared-buf'
+  esc-insts.push
+    make tir-instruction
+      bind result, subtract(0, 1)
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 0
+          bind value, 1
+          bind value-type, tir-ptr-type()
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'alias-store'
+
+  flex sink-args, make list
+
+  sink-args.push(1)
+  esc-insts.push
+    make tir-instruction
+      bind result, 2
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.call
+          bind callee, 'external-sink'
+          bind arguments, sink-args
+      bind proof-proven-safe, false
+      bind source-label, 'sink-call'
+
+  flex esc-blocks, make list
+
+  esc-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, empty-params
+      bind instructions, esc-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 0
+
+  firm esc-fn
+    make tir-function
+      bind name, 'escaping-kernel'
+      bind parameters, empty-params
+      bind return-type, tir-ptr-type()
+      bind blocks, esc-blocks
+      bind next-value-id, 3
+      bind alloc-zero, true
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, empty-facts
+      bind is-exported, true
+  firm esc-plan, classify-function-memory(esc-fn)
+
+  want, not(esc-plan.alloc-zero-satisfied)
+  want, is-equal(esc-plan.owned-heap-count, 1)
+  want, is-equal(esc-plan.perceus-rc-count, 1)
+  want, is-equal(esc-plan.violations.length, 2)

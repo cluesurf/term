@@ -1,0 +1,445 @@
+# Pure-Term WebGPU WGSL compute shader emitter.
+#
+# Lowers the shared `gpu-kernel` IR directly into valid WebGPU WGSL
+# source text via `@term/base/lace/sink` with zero intermediate string
+# concatenation loops.
+
+mark stable
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find pop-indent
+  find push-indent
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/text/number
+  find plain-decimal
+
+load ../gpu/kernel
+  find gpu-access
+  find gpu-binary-op
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-compile-error
+  find gpu-expr
+  find gpu-kernel
+  find gpu-stmt
+  find gpu-ternary-op
+  find gpu-type
+  find gpu-unary-op
+  find kernel-uses-global-id
+  find kernel-uses-local-id
+  find kernel-uses-workgroup-id
+  find validate-gpu-kernel
+
+# Map `gpu-type` to its canonical WGSL type spelling.
+task wgsl-type-name, mark private
+  take value-type, like gpu-type
+  like text
+
+  sift value-type
+    case f32
+      back 'f32'
+    case i32
+      back 'i32'
+    case u32
+      back 'u32'
+    case vec4f
+      back 'vec4<f32>'
+    case bool
+      back 'bool'
+
+# Map `gpu-access` to its WGSL storage access qualifier.
+task wgsl-access-name, mark private
+  take access, like gpu-access
+  like text
+
+  sift access
+    case read-only
+      back 'read'
+    case read-write
+      back 'read_write'
+
+# Map vector lane index `0..3` to its WGSL swizzle suffix.
+task wgsl-lane-name, mark private
+  take lane, like number
+  like text
+
+  fork test, is-equal(lane, 0)
+    hold back 'x'
+  fork test, is-equal(lane, 1)
+    hold back 'y'
+  fork test, is-equal(lane, 2)
+    hold back 'z'
+  fork test, is-equal(lane, 3)
+    hold back 'w'
+
+  halt gpu-compile-error
+    bind detail, 'vector lane index out of range 0..3: {lane}'
+
+# Map a `gpu-builtin` to its WGSL parameter component expression.
+task wgsl-builtin-expr, mark private
+  take kind, like gpu-builtin
+  like text
+
+  sift kind
+    case global-id-x
+      back 'gid.x'
+    case global-id-y
+      back 'gid.y'
+    case global-id-z
+      back 'gid.z'
+    case local-id-x
+      back 'lid.x'
+    case local-id-y
+      back 'lid.y'
+    case local-id-z
+      back 'lid.z'
+    case workgroup-id-x
+      back 'wid.x'
+    case workgroup-id-y
+      back 'wid.y'
+    case workgroup-id-z
+      back 'wid.z'
+
+# Map binary infix operators to WGSL tokens (empty string for call-form ops).
+task wgsl-binary-symbol, mark private
+  take op, like gpu-binary-op
+  like text
+
+  sift op
+    case add
+      back '+'
+    case sub
+      back '-'
+    case mul
+      back '*'
+    case div
+      back '/'
+    case rem
+      back '%'
+    case eq
+      back '=='
+    case ne
+      back '!='
+    case lt
+      back '<'
+    case le
+      back '<='
+    case gt
+      back '>'
+    case ge
+      back '>='
+    case bit-and
+      back '&'
+    case bit-or
+      back '|'
+    case shl
+      back '<<'
+    case shr
+      back '>>'
+    case logic-and
+      back '&&'
+    case logic-or
+      back '||'
+    miss
+      back ''
+
+# Stream a `gpu-expr` directly into `sink` as valid WGSL syntax.
+task write-wgsl-expr, mark private
+  take sink, like text-sink
+  take expression, like gpu-expr
+  like text-sink
+
+  sift expression
+    case f32-lit
+      write-text(sink, plain-decimal('{value}'))
+    case i32-lit
+      write-text(sink, '{value}i')
+    case u32-lit
+      write-text(sink, '{value}u')
+    case bool-lit
+      fork test, value
+        hold write-text(sink, 'true')
+        miss write-text(sink, 'false')
+    case vec4f-lit
+      write-text(sink, 'vec4<f32>(')
+      write-wgsl-expr(sink, x)
+      write-text(sink, ', ')
+      write-wgsl-expr(sink, y)
+      write-text(sink, ', ')
+      write-wgsl-expr(sink, z)
+      write-text(sink, ', ')
+      write-wgsl-expr(sink, w)
+      write-text(sink, ')')
+    case vec-lane
+      write-text(sink, '(')
+      write-wgsl-expr(sink, vector)
+      write-text(sink, ').{wgsl-lane-name(lane)}')
+    case local-ref
+      write-text(sink, name)
+    case builtin
+      write-text(sink, wgsl-builtin-expr(kind))
+    case buffer-load
+      write-text(sink, '{buffer}[')
+      write-wgsl-expr(sink, index)
+      write-text(sink, ']')
+    case unary
+      sift op
+        case neg
+          write-text(sink, '(-(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, '))')
+        case not-bool
+          write-text(sink, '(!(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, '))')
+        case sin
+          write-text(sink, 'sin(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case cos
+          write-text(sink, 'cos(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case sqrt
+          write-text(sink, 'sqrt(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case exp
+          write-text(sink, 'exp(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case floor
+          write-text(sink, 'floor(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case abs
+          write-text(sink, 'abs(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case u32-to-f32
+          write-text(sink, 'f32(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case i32-to-f32
+          write-text(sink, 'f32(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case f32-to-u32
+          write-text(sink, 'u32(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case f32-to-i32
+          write-text(sink, 'i32(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case u32-to-i32
+          write-text(sink, 'i32(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+        case i32-to-u32
+          write-text(sink, 'u32(')
+          write-wgsl-expr(sink, operand)
+          write-text(sink, ')')
+    case binary
+      firm symbol, wgsl-binary-symbol(op)
+
+      fork test, is-unequal(symbol, '')
+        hold
+          write-text(sink, '(')
+          write-wgsl-expr(sink, left)
+          write-text(sink, ' {symbol} ')
+          write-wgsl-expr(sink, right)
+          write-text(sink, ')')
+        miss
+          sift op
+            case min
+              write-text(sink, 'min(')
+              write-wgsl-expr(sink, left)
+              write-text(sink, ', ')
+              write-wgsl-expr(sink, right)
+              write-text(sink, ')')
+            case max
+              write-text(sink, 'max(')
+              write-wgsl-expr(sink, left)
+              write-text(sink, ', ')
+              write-wgsl-expr(sink, right)
+              write-text(sink, ')')
+            miss
+              halt gpu-compile-error
+                bind detail, 'unsupported binary op in WGSL emitter'
+    case ternary
+      sift op
+        case fma
+          write-text(sink, 'fma(')
+          write-wgsl-expr(sink, first)
+          write-text(sink, ', ')
+          write-wgsl-expr(sink, second)
+          write-text(sink, ', ')
+          write-wgsl-expr(sink, third)
+          write-text(sink, ')')
+        case clamp
+          write-text(sink, 'clamp(')
+          write-wgsl-expr(sink, first)
+          write-text(sink, ', ')
+          write-wgsl-expr(sink, second)
+          write-text(sink, ', ')
+          write-wgsl-expr(sink, third)
+          write-text(sink, ')')
+        case select
+          # WGSL `select(falseValue, trueValue, cond)` places false first.
+          write-text(sink, 'select(')
+          write-wgsl-expr(sink, third)
+          write-text(sink, ', ')
+          write-wgsl-expr(sink, second)
+          write-text(sink, ', ')
+          write-wgsl-expr(sink, first)
+          write-text(sink, ')')
+
+  back sink
+
+# Stream a block of statements into `sink` at the active indentation level.
+task write-wgsl-stmts, mark private
+  take sink, like text-sink
+  take statements, like list, like gpu-stmt
+  like text-sink
+
+  walk statements
+    take statement
+
+    sift statement
+      case let-local
+        write-line(sink)
+        write-text(sink, 'let {name}: {wgsl-type-name(value-type)} = ')
+        write-wgsl-expr(sink, value)
+        write-text(sink, ';')
+      case var-local
+        write-line(sink)
+        write-text(sink, 'var {name}: {wgsl-type-name(value-type)} = ')
+        write-wgsl-expr(sink, value)
+        write-text(sink, ';')
+      case assign-local
+        write-line(sink)
+        write-text(sink, '{name} = ')
+        write-wgsl-expr(sink, value)
+        write-text(sink, ';')
+      case buffer-store
+        write-line(sink)
+        write-text(sink, '{buffer}[')
+        write-wgsl-expr(sink, index)
+        write-text(sink, '] = ')
+        write-wgsl-expr(sink, value)
+        write-text(sink, ';')
+      case if-stmt
+        write-line(sink)
+        write-text(sink, 'if (')
+        write-wgsl-expr(sink, condition)
+        write-text(sink, ') \{')
+        push-indent(sink)
+        write-wgsl-stmts(sink, then-body)
+        pop-indent(sink)
+
+        fork test, is-above(else-body.length, 0)
+          hold
+            write-line(sink)
+            write-text(sink, '\} else \{')
+            push-indent(sink)
+            write-wgsl-stmts(sink, else-body)
+            pop-indent(sink)
+
+        write-line(sink)
+        write-text(sink, '\}')
+      case for-range
+        write-line(sink)
+        write-text(sink, 'for (var {index-name}: u32 = ')
+        write-wgsl-expr(sink, start)
+        write-text(sink, '; {index-name} < ')
+        write-wgsl-expr(sink, end)
+        write-text(sink, '; {index-name} = {index-name} + 1u) \{')
+        push-indent(sink)
+        write-wgsl-stmts(sink, body)
+        pop-indent(sink)
+        write-line(sink)
+        write-text(sink, '\}')
+      case barrier
+        write-line(sink)
+        write-text(sink, 'workgroupBarrier();')
+      case return-stmt
+        write-line(sink)
+        write-text(sink, 'return;')
+
+  back sink
+
+# Compile `kernel` to complete WebGPU WGSL compute shader source text.
+task emit-wgsl
+  take kernel, like gpu-kernel
+  like text
+
+  validate-gpu-kernel(kernel)
+
+  firm sink, make-text-sink()
+  flex first-binding, true
+
+  walk kernel.buffers
+    take buf
+
+    fork test, not(first-binding)
+      hold write-line(sink)
+
+    save first-binding, false
+    firm access-name, wgsl-access-name(buf.access)
+    firm elem-type, wgsl-type-name(buf.element-type)
+    write-text(sink, '@group(0) @binding({buf.binding}) var<storage, {access-name}> {buf.name}: array<{elem-type}>;')
+
+  fork test, is-above(kernel.buffers.length, 0)
+    hold
+      write-line(sink)
+      write-line(sink)
+
+  write-text(sink, '@compute @workgroup_size({kernel.workgroup-x}, {kernel.workgroup-y}, {kernel.workgroup-z})')
+  write-line(sink)
+  write-text(sink, 'fn {kernel.name}(')
+
+  firm uses-gid, kernel-uses-global-id(kernel)
+  firm uses-lid, kernel-uses-local-id(kernel)
+  firm uses-wid, kernel-uses-workgroup-id(kernel)
+  firm has-builtins, or(uses-gid, uses-lid, uses-wid)
+
+  fork test, has-builtins
+    hold
+      push-indent(sink)
+
+      fork test, uses-gid
+        hold
+          write-line(sink)
+          write-text(sink, '@builtin(global_invocation_id) gid: vec3<u32>,')
+
+      fork test, uses-lid
+        hold
+          write-line(sink)
+          write-text(sink, '@builtin(local_invocation_id) lid: vec3<u32>,')
+
+      fork test, uses-wid
+        hold
+          write-line(sink)
+          write-text(sink, '@builtin(workgroup_id) wid: vec3<u32>,')
+
+      pop-indent(sink)
+      write-line(sink)
+
+  write-text(sink, ') \{')
+  push-indent(sink)
+  write-wgsl-stmts(sink, kernel.body)
+  pop-indent(sink)
+  write-line(sink)
+  write-text(sink, '\}')
+  write-line(sink)
+
+  back finish-text(sink)

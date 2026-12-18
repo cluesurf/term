@@ -1,0 +1,1591 @@
+# Human-readable Apple Silicon / GAS `.s` assembly printer for
+# AArch64 instructions, built on `@term/base/lace/sink` so
+# `--emit asm` produces clean, directly assemblable output.
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find list
+
+load ./encode
+  find decode-bitmask-hex
+
+load ./form
+  find a64-cond
+  find a64-extend
+  find a64-index-mode
+  find a64-inst
+  find a64-mem-width
+  find a64-reg
+  find a64-shift
+  find a64-vec-lane
+  find cond-name
+  find mem-width-size
+  find reg-code
+  find reg-is-64
+  find reg-is-zero
+  find shift-name
+  find vec-lane-suffix
+
+# ---- Operand formatting helpers ----
+
+# Format an architectural register name (`x0`, `sp`, `wzr`,
+# `d0`, `v3`, ...).
+task format-a64-reg
+  take register, like a64-reg
+  like text
+
+  sift register
+    case x
+      link index
+      back 'x{index}'
+    case w
+      link index
+      back 'w{index}'
+    case sp
+      back 'sp'
+    case wsp
+      back 'wsp'
+    case xzr
+      back 'xzr'
+    case wzr
+      back 'wzr'
+    case d
+      link index
+      back 'd{index}'
+    case s
+      link index
+      back 's{index}'
+    case q
+      link index
+      back 'q{index}'
+    case v
+      link index
+      back 'v{index}'
+
+# Format a general-purpose register forced to its 32-bit `w`
+# spelling (required by UAL for
+# `ldrb`/`ldrh`/`sxtw`/`uxtb`/`dup .4s`).
+task format-w-reg, mark private
+  take register, like a64-reg
+  like text
+
+  fork test, reg-is-zero(register)
+    hold back 'wzr'
+
+  firm code, reg-code(register)
+  back 'w{code}'
+
+# Format a general-purpose register forced to its 64-bit `x`
+# spelling.
+task format-x-reg, mark private
+  take register, like a64-reg
+  like text
+
+  fork test, reg-is-zero(register)
+    hold back 'xzr'
+
+  firm code, reg-code(register)
+  back 'x{code}'
+
+# Format a vector operand with arrangement suffix (`v0.4s`,
+# `v1.2d`, `v2.16b`).
+task format-vec-reg, mark private
+  take register, like a64-reg
+  take lane, like a64-vec-lane
+  like text
+
+  firm code, reg-code(register)
+  firm suffix, vec-lane-suffix(lane)
+
+  back 'v{code}.{suffix}'
+
+# Format a scalar lane element name (`s`, `d`, or `b`) for `dup`
+# from element.
+task vec-scalar-lane, mark private
+  take lane, like a64-vec-lane
+  like text
+
+  sift lane
+    case lane-4s
+      back 's'
+    case lane-2d
+      back 'd'
+    case lane-16b
+      back 'b'
+
+# Format a memory transfer operand matching the transfer width.
+task format-mem-reg, mark private
+  take register, like a64-reg
+  take width, like a64-mem-width
+  like text
+
+  sift width
+    case width-8
+      back format-w-reg(register)
+    case width-16
+      back format-w-reg(register)
+    case width-32
+      back format-w-reg(register)
+    case width-64
+      back format-a64-reg(register)
+
+# Format a load or store mnemonic for `width`.
+task ldst-mnemonic, mark private
+  take is-load, like boolean
+  take is-unscaled, like boolean
+  take width, like a64-mem-width
+  like text
+
+  flex stem, 'str'
+
+  fork test, and(is-unscaled, is-load)
+    hold
+      save stem, 'ldur'
+    hook test, is-unscaled
+    hold
+      save stem, 'stur'
+    hook test, is-load
+    hold
+      save stem, 'ldr'
+
+  sift width
+    case width-8
+      back '{stem}b'
+    case width-16
+      back '{stem}h'
+    case width-32
+      back stem
+    case width-64
+      back stem
+
+# Format a PC-relative numeric offset (`.+8`, `.-4`, or `.`).
+task format-pc-offset, mark private
+  take offset, like number
+  like text
+
+  fork test, is-equal(offset, 0)
+    hold back '.'
+    hook test, is-above(offset, 0)
+    hold back '.+{offset}'
+    miss back '.{offset}'
+
+# Format `[base]` or `[base, #offset]`.
+task format-base-offset, mark private
+  take base, like a64-reg
+  take offset, like number
+  like text
+
+  firm base-text, format-a64-reg(base)
+
+  fork test, is-equal(offset, 0)
+    hold back '[{base-text}]'
+
+  back '[{base-text}, #{offset}]'
+
+# Format optional `, <shift> #<amount>` suffix when
+# `shift-amount > 0`.
+task format-shift-suffix, mark private
+  take shift-kind, like a64-shift
+  take shift-amount, like number
+  like text
+
+  fork test, is-equal(shift-amount, 0)
+    hold back ''
+
+  firm op, shift-name(shift-kind)
+  back ', {op} #{shift-amount}'
+
+# Format optional `, lsl #12` suffix for add/sub/cmp immediate.
+task format-shift-12, mark private
+  take shift-12, like boolean
+  like text
+
+  fork test, shift-12
+    hold back ', lsl #12'
+
+  back ''
+
+# Format optional `, lsl #<shift>` suffix for move-wide
+# instructions.
+task format-move-shift, mark private
+  take shift, like number
+  like text
+
+  fork test, is-equal(shift, 0)
+    hold back ''
+
+  back ', lsl #{shift}'
+
+# Format register-offset addressing operand.
+task format-reg-address, mark private
+  take base, like a64-reg
+  take index, like a64-reg
+  take extend, like a64-extend
+  take scaled, like boolean
+  take width, like a64-mem-width
+  like text
+
+  firm base-text, format-a64-reg(base)
+  firm scale-bits, mem-width-size(width)
+
+  sift extend
+    case extend-lsl
+      firm index-text, format-x-reg(index)
+
+      fork test, scaled
+        hold
+          back '[{base-text}, {index-text}, lsl #{scale-bits}]'
+
+      back '[{base-text}, {index-text}]'
+
+    case extend-sxtw
+      firm index-text, format-w-reg(index)
+
+      fork test, scaled
+        hold
+          back '[{base-text}, {index-text}, sxtw #{scale-bits}]'
+
+      back '[{base-text}, {index-text}, sxtw]'
+
+# Format load/store pair addressing operand.
+task format-pair-address, mark private
+  take base, like a64-reg
+  take offset, like number
+  take mode, like a64-index-mode
+  like text
+
+  firm base-text, format-a64-reg(base)
+
+  sift mode
+    case index-offset
+      back format-base-offset(base, offset)
+    case index-pre
+      back '[{base-text}, #{offset}]!'
+    case index-post
+      back '[{base-text}], #{offset}'
+
+# ---- Streaming sink instruction writer ----
+
+# Write one AArch64 instruction into `sink` using Apple
+# (`is-macos=true`) or standard GAS/ELF (`is-macos=false`)
+# relocation syntax.
+task write-a64-instruction
+  take sink, like text-sink
+  take instruction, like a64-inst
+  take is-macos, like boolean
+  like text-sink
+
+  sift instruction
+    case label
+      link name
+      back write-text(sink, '{name}:')
+
+    case add-imm
+      link destination
+      link source
+      link immediate
+      link shift-12
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+      firm suf, format-shift-12(shift-12)
+
+      back write-text(sink, 'add {dst}, {src}, #{immediate}{suf}')
+
+    case adds-imm
+      link destination
+      link source
+      link immediate
+      link shift-12
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+      firm suf, format-shift-12(shift-12)
+
+      back write-text(sink, 'adds {dst}, {src}, #{immediate}{suf}')
+
+    case sub-imm
+      link destination
+      link source
+      link immediate
+      link shift-12
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+      firm suf, format-shift-12(shift-12)
+
+      back write-text(sink, 'sub {dst}, {src}, #{immediate}{suf}')
+
+    case subs-imm
+      link destination
+      link source
+      link immediate
+      link shift-12
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+      firm suf, format-shift-12(shift-12)
+
+      back write-text(sink, 'subs {dst}, {src}, #{immediate}{suf}')
+
+    case cmp-imm
+      link source
+      link immediate
+      link shift-12
+      firm src, format-a64-reg(source)
+      firm suf, format-shift-12(shift-12)
+
+      back write-text(sink, 'cmp {src}, #{immediate}{suf}')
+
+    case cmn-imm
+      link source
+      link immediate
+      link shift-12
+      firm src, format-a64-reg(source)
+      firm suf, format-shift-12(shift-12)
+
+      back write-text(sink, 'cmn {src}, #{immediate}{suf}')
+
+    case movz
+      link destination
+      link immediate
+      link shift
+      firm dst, format-a64-reg(destination)
+      firm suf, format-move-shift(shift)
+
+      back write-text(sink, 'movz {dst}, #{immediate}{suf}')
+
+    case movk
+      link destination
+      link immediate
+      link shift
+      firm dst, format-a64-reg(destination)
+      firm suf, format-move-shift(shift)
+
+      back write-text(sink, 'movk {dst}, #{immediate}{suf}')
+
+    case movn
+      link destination
+      link immediate
+      link shift
+      firm dst, format-a64-reg(destination)
+      firm suf, format-move-shift(shift)
+
+      back write-text(sink, 'movn {dst}, #{immediate}{suf}')
+
+    case adr
+      link destination
+      link target
+      firm dst, format-a64-reg(destination)
+
+      back write-text(sink, 'adr {dst}, {target}')
+
+    case adr-imm
+      link destination
+      link offset
+      firm dst, format-a64-reg(destination)
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'adr {dst}, {off}')
+
+    case adrp
+      link destination
+      link symbol
+      firm dst, format-a64-reg(destination)
+
+      fork test, is-macos
+        hold back write-text(sink, 'adrp {dst}, {symbol}@PAGE')
+        miss back write-text(sink, 'adrp {dst}, {symbol}')
+
+    case adrp-imm
+      link destination
+      link page-offset
+      firm dst, format-a64-reg(destination)
+      firm byte-delta, multiply(page-offset, 4096)
+      firm off, format-pc-offset(byte-delta)
+
+      back write-text(sink, 'adrp {dst}, {off}')
+
+    case add-imm-symbol
+      link destination
+      link source
+      link symbol
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      fork test, is-macos
+        hold
+          back write-text(sink, 'add {dst}, {src}, {symbol}@PAGEOFF')
+        miss
+          back write-text(sink, 'add {dst}, {src}, :lo12:{symbol}')
+
+    case ldr-symbol-pageoff
+      link target
+      link base
+      link symbol
+      firm dst, format-a64-reg(target)
+      firm src, format-a64-reg(base)
+
+      fork test, is-macos
+        hold
+          back write-text(sink, 'ldr {dst}, [{src}, {symbol}@PAGEOFF]')
+        miss
+          back write-text(sink, 'ldr {dst}, [{src}, :lo12:{symbol}]')
+
+    case and-imm
+      link destination
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+      firm mask
+        decode-bitmask-hex
+          bind is-64, reg-is-64(destination)
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+      back write-text(sink, 'and {dst}, {src}, #{mask}')
+
+    case orr-imm
+      link destination
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+      firm mask
+        decode-bitmask-hex
+          bind is-64, reg-is-64(destination)
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+      back write-text(sink, 'orr {dst}, {src}, #{mask}')
+
+    case eor-imm
+      link destination
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+      firm mask
+        decode-bitmask-hex
+          bind is-64, reg-is-64(destination)
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+      back write-text(sink, 'eor {dst}, {src}, #{mask}')
+
+    case ands-imm
+      link destination
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+      firm mask
+        decode-bitmask-hex
+          bind is-64, reg-is-64(destination)
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+      back write-text(sink, 'ands {dst}, {src}, #{mask}')
+
+    case tst-imm
+      link source
+      link n-bit
+      link rotate
+      link size-bits
+      firm src, format-a64-reg(source)
+      firm mask
+        decode-bitmask-hex
+          bind is-64, reg-is-64(source)
+          bind n-bit, n-bit
+          bind rotate, rotate
+          bind size-bits, size-bits
+
+      back write-text(sink, 'tst {src}, #{mask}')
+
+    case lsl-imm
+      link destination
+      link source
+      link amount
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'lsl {dst}, {src}, #{amount}')
+
+    case lsr-imm
+      link destination
+      link source
+      link amount
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'lsr {dst}, {src}, #{amount}')
+
+    case asr-imm
+      link destination
+      link source
+      link amount
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'asr {dst}, {src}, #{amount}')
+
+    case ubfm
+      link destination
+      link source
+      link rotate
+      link size-bits
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'ubfm {dst}, {src}, #{rotate}, #{size-bits}')
+
+    case sbfm
+      link destination
+      link source
+      link rotate
+      link size-bits
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'sbfm {dst}, {src}, #{rotate}, #{size-bits}')
+
+    case sxtw
+      link destination
+      link source
+      firm dst, format-x-reg(destination)
+      firm src, format-w-reg(source)
+
+      back write-text(sink, 'sxtw {dst}, {src}')
+
+    case sxtb
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-w-reg(source)
+
+      back write-text(sink, 'sxtb {dst}, {src}')
+
+    case sxth
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-w-reg(source)
+
+      back write-text(sink, 'sxth {dst}, {src}')
+
+    case uxtb
+      link destination
+      link source
+      firm dst, format-w-reg(destination)
+      firm src, format-w-reg(source)
+
+      back write-text(sink, 'uxtb {dst}, {src}')
+
+    case uxth
+      link destination
+      link source
+      firm dst, format-w-reg(destination)
+      firm src, format-w-reg(source)
+
+      back write-text(sink, 'uxth {dst}, {src}')
+
+    case add-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'add {dst}, {lhs}, {rhs}{suf}')
+
+    case adds-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'adds {dst}, {lhs}, {rhs}{suf}')
+
+    case sub-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'sub {dst}, {lhs}, {rhs}{suf}')
+
+    case subs-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'subs {dst}, {lhs}, {rhs}{suf}')
+
+    case and-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'and {dst}, {lhs}, {rhs}{suf}')
+
+    case orr-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'orr {dst}, {lhs}, {rhs}{suf}')
+
+    case eor-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'eor {dst}, {lhs}, {rhs}{suf}')
+
+    case orn-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'orn {dst}, {lhs}, {rhs}{suf}')
+
+    case bic-reg
+      link destination
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'bic {dst}, {lhs}, {rhs}{suf}')
+
+    case mvn
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'mvn {dst}, {src}')
+
+    case mov
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'mov {dst}, {src}')
+
+    case lslv
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'lsl {dst}, {lhs}, {rhs}')
+
+    case lsrv
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'lsr {dst}, {lhs}, {rhs}')
+
+    case asrv
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'asr {dst}, {lhs}, {rhs}')
+
+    case mul
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'mul {dst}, {lhs}, {rhs}')
+
+    case madd
+      link destination
+      link left
+      link right
+      link accumulator
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm acc, format-a64-reg(accumulator)
+
+      back write-text(sink, 'madd {dst}, {lhs}, {rhs}, {acc}')
+
+    case msub
+      link destination
+      link left
+      link right
+      link accumulator
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm acc, format-a64-reg(accumulator)
+
+      back write-text(sink, 'msub {dst}, {lhs}, {rhs}, {acc}')
+
+    case sdiv
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'sdiv {dst}, {lhs}, {rhs}')
+
+    case udiv
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'udiv {dst}, {lhs}, {rhs}')
+
+    case cmp-reg
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'cmp {lhs}, {rhs}{suf}')
+
+    case cmn-reg
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'cmn {lhs}, {rhs}{suf}')
+
+    case tst-reg
+      link left
+      link right
+      link shift-kind
+      link shift-amount
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm suf, format-shift-suffix(shift-kind, shift-amount)
+
+      back write-text(sink, 'tst {lhs}, {rhs}{suf}')
+
+    case csel
+      link destination
+      link left
+      link right
+      link condition
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm cond, cond-name(condition)
+
+      back write-text(sink, 'csel {dst}, {lhs}, {rhs}, {cond}')
+
+    case csinc
+      link destination
+      link left
+      link right
+      link condition
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm cond, cond-name(condition)
+
+      back write-text(sink, 'csinc {dst}, {lhs}, {rhs}, {cond}')
+
+    case cset
+      link destination
+      link condition
+      firm dst, format-a64-reg(destination)
+      firm cond, cond-name(condition)
+
+      back write-text(sink, 'cset {dst}, {cond}')
+
+    case clz
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'clz {dst}, {src}')
+
+    case rbit
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'rbit {dst}, {src}')
+
+    case ldr-imm
+      link target
+      link base
+      link offset
+      link width
+      firm op, ldst-mnemonic(true, false, width)
+      firm dst, format-mem-reg(target, width)
+      firm addr, format-base-offset(base, offset)
+
+      back write-text(sink, '{op} {dst}, {addr}')
+
+    case str-imm
+      link source
+      link base
+      link offset
+      link width
+      firm op, ldst-mnemonic(false, false, width)
+      firm src, format-mem-reg(source, width)
+      firm addr, format-base-offset(base, offset)
+
+      back write-text(sink, '{op} {src}, {addr}')
+
+    case ldur
+      link target
+      link base
+      link offset
+      link width
+      firm op, ldst-mnemonic(true, true, width)
+      firm dst, format-mem-reg(target, width)
+      firm addr, format-base-offset(base, offset)
+
+      back write-text(sink, '{op} {dst}, {addr}')
+
+    case stur
+      link source
+      link base
+      link offset
+      link width
+      firm op, ldst-mnemonic(false, true, width)
+      firm src, format-mem-reg(source, width)
+      firm addr, format-base-offset(base, offset)
+
+      back write-text(sink, '{op} {src}, {addr}')
+
+    case ldr-pre
+      link target
+      link base
+      link offset
+      link width
+      firm op, ldst-mnemonic(true, false, width)
+      firm dst, format-mem-reg(target, width)
+      firm base-text, format-a64-reg(base)
+
+      back write-text(sink, '{op} {dst}, [{base-text}, #{offset}]!')
+
+    case ldr-post
+      link target
+      link base
+      link offset
+      link width
+      firm op, ldst-mnemonic(true, false, width)
+      firm dst, format-mem-reg(target, width)
+      firm base-text, format-a64-reg(base)
+
+      back write-text(sink, '{op} {dst}, [{base-text}], #{offset}')
+
+    case str-pre
+      link source
+      link base
+      link offset
+      link width
+      firm op, ldst-mnemonic(false, false, width)
+      firm src, format-mem-reg(source, width)
+      firm base-text, format-a64-reg(base)
+
+      back write-text(sink, '{op} {src}, [{base-text}, #{offset}]!')
+
+    case str-post
+      link source
+      link base
+      link offset
+      link width
+      firm op, ldst-mnemonic(false, false, width)
+      firm src, format-mem-reg(source, width)
+      firm base-text, format-a64-reg(base)
+
+      back write-text(sink, '{op} {src}, [{base-text}], #{offset}')
+
+    case ldr-reg
+      link target
+      link base
+      link index
+      link extend
+      link scaled
+      link width
+      firm op, ldst-mnemonic(true, false, width)
+      firm dst, format-mem-reg(target, width)
+      firm addr
+        format-reg-address
+          bind base, base
+          bind index, index
+          bind extend, extend
+          bind scaled, scaled
+          bind width, width
+
+      back write-text(sink, '{op} {dst}, {addr}')
+
+    case str-reg
+      link source
+      link base
+      link index
+      link extend
+      link scaled
+      link width
+      firm op, ldst-mnemonic(false, false, width)
+      firm src, format-mem-reg(source, width)
+      firm addr
+        format-reg-address
+          bind base, base
+          bind index, index
+          bind extend, extend
+          bind scaled, scaled
+          bind width, width
+
+      back write-text(sink, '{op} {src}, {addr}')
+
+    case ldp
+      link first
+      link second
+      link base
+      link offset
+      link mode
+      firm r1, format-a64-reg(first)
+      firm r2, format-a64-reg(second)
+      firm addr, format-pair-address(base, offset, mode)
+
+      back write-text(sink, 'ldp {r1}, {r2}, {addr}')
+
+    case stp
+      link first
+      link second
+      link base
+      link offset
+      link mode
+      firm r1, format-a64-reg(first)
+      firm r2, format-a64-reg(second)
+      firm addr, format-pair-address(base, offset, mode)
+
+      back write-text(sink, 'stp {r1}, {r2}, {addr}')
+
+    case ldr-literal
+      link target
+      link label
+      firm dst, format-a64-reg(target)
+
+      back write-text(sink, 'ldr {dst}, {label}')
+
+    case ldr-literal-imm
+      link target
+      link offset
+      firm dst, format-a64-reg(target)
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'ldr {dst}, {off}')
+
+    case b
+      link target
+      back write-text(sink, 'b {target}')
+    case b-imm
+      link offset
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'b {off}')
+    case bl
+      link target
+      back write-text(sink, 'bl {target}')
+    case bl-imm
+      link offset
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'bl {off}')
+    case br
+      link target
+      firm dst, format-a64-reg(target)
+
+      back write-text(sink, 'br {dst}')
+    case blr
+      link target
+      firm dst, format-a64-reg(target)
+
+      back write-text(sink, 'blr {dst}')
+
+    case ret
+      link target
+
+      fork test, is-equal(reg-code(target), 30)
+        hold back write-text(sink, 'ret')
+
+      firm dst, format-a64-reg(target)
+      back write-text(sink, 'ret {dst}')
+
+    case b-cond
+      link condition
+      link target
+      firm cond, cond-name(condition)
+
+      back write-text(sink, 'b.{cond} {target}')
+
+    case b-cond-imm
+      link condition
+      link offset
+      firm cond, cond-name(condition)
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'b.{cond} {off}')
+
+    case cbz
+      link source
+      link target
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'cbz {src}, {target}')
+
+    case cbz-imm
+      link source
+      link offset
+      firm src, format-a64-reg(source)
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'cbz {src}, {off}')
+
+    case cbnz
+      link source
+      link target
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'cbnz {src}, {target}')
+
+    case cbnz-imm
+      link source
+      link offset
+      firm src, format-a64-reg(source)
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'cbnz {src}, {off}')
+
+    case tbz
+      link source
+      link bit
+      link target
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'tbz {src}, #{bit}, {target}')
+
+    case tbz-imm
+      link source
+      link bit
+      link offset
+      firm src, format-a64-reg(source)
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'tbz {src}, #{bit}, {off}')
+
+    case tbnz
+      link source
+      link bit
+      link target
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'tbnz {src}, #{bit}, {target}')
+
+    case tbnz-imm
+      link source
+      link bit
+      link offset
+      firm src, format-a64-reg(source)
+      firm off, format-pc-offset(offset)
+
+      back write-text(sink, 'tbnz {src}, #{bit}, {off}')
+
+    case svc
+      link immediate
+      back write-text(sink, 'svc #{immediate}')
+    case brk
+      link immediate
+      back write-text(sink, 'brk #{immediate}')
+    case nop
+      back write-text(sink, 'nop')
+
+    case fadd
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'fadd {dst}, {lhs}, {rhs}')
+
+    case fsub
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'fsub {dst}, {lhs}, {rhs}')
+
+    case fmul
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'fmul {dst}, {lhs}, {rhs}')
+
+    case fdiv
+      link destination
+      link left
+      link right
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'fdiv {dst}, {lhs}, {rhs}')
+
+    case fsqrt
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fsqrt {dst}, {src}')
+
+    case fmadd
+      link destination
+      link left
+      link right
+      link accumulator
+      firm dst, format-a64-reg(destination)
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+      firm acc, format-a64-reg(accumulator)
+
+      back write-text(sink, 'fmadd {dst}, {lhs}, {rhs}, {acc}')
+
+    case fneg
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fneg {dst}, {src}')
+
+    case fabs
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fabs {dst}, {src}')
+
+    case fmov-reg
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fmov {dst}, {src}')
+
+    case fmov-gp-to-fp
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fmov {dst}, {src}')
+
+    case fmov-fp-to-gp
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fmov {dst}, {src}')
+
+    case fcmp
+      link left
+      link right
+      firm lhs, format-a64-reg(left)
+      firm rhs, format-a64-reg(right)
+
+      back write-text(sink, 'fcmp {lhs}, {rhs}')
+
+    case fcmp-zero
+      link source
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fcmp {src}, #0.0')
+
+    case fcvt
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fcvt {dst}, {src}')
+
+    case scvtf
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'scvtf {dst}, {src}')
+
+    case fcvtzs
+      link destination
+      link source
+      firm dst, format-a64-reg(destination)
+      firm src, format-a64-reg(source)
+
+      back write-text(sink, 'fcvtzs {dst}, {src}')
+
+    case ldr-fp
+      link target
+      link base
+      link offset
+      firm dst, format-a64-reg(target)
+      firm addr, format-base-offset(base, offset)
+
+      back write-text(sink, 'ldr {dst}, {addr}')
+
+    case str-fp
+      link source
+      link base
+      link offset
+      firm src, format-a64-reg(source)
+      firm addr, format-base-offset(base, offset)
+
+      back write-text(sink, 'str {src}, {addr}')
+
+    case vfadd
+      link destination
+      link left
+      link right
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm lhs, format-vec-reg(left, lane)
+      firm rhs, format-vec-reg(right, lane)
+
+      back write-text(sink, 'fadd {dst}, {lhs}, {rhs}')
+
+    case vfsub
+      link destination
+      link left
+      link right
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm lhs, format-vec-reg(left, lane)
+      firm rhs, format-vec-reg(right, lane)
+
+      back write-text(sink, 'fsub {dst}, {lhs}, {rhs}')
+
+    case vfmul
+      link destination
+      link left
+      link right
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm lhs, format-vec-reg(left, lane)
+      firm rhs, format-vec-reg(right, lane)
+
+      back write-text(sink, 'fmul {dst}, {lhs}, {rhs}')
+
+    case vfdiv
+      link destination
+      link left
+      link right
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm lhs, format-vec-reg(left, lane)
+      firm rhs, format-vec-reg(right, lane)
+
+      back write-text(sink, 'fdiv {dst}, {lhs}, {rhs}')
+
+    case vfsqrt
+      link destination
+      link source
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm src, format-vec-reg(source, lane)
+
+      back write-text(sink, 'fsqrt {dst}, {src}')
+
+    case vfmla
+      link destination
+      link left
+      link right
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm lhs, format-vec-reg(left, lane)
+      firm rhs, format-vec-reg(right, lane)
+
+      back write-text(sink, 'fmla {dst}, {lhs}, {rhs}')
+
+    case vfmax
+      link destination
+      link left
+      link right
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm lhs, format-vec-reg(left, lane)
+      firm rhs, format-vec-reg(right, lane)
+
+      back write-text(sink, 'fmax {dst}, {lhs}, {rhs}')
+
+    case vfmin
+      link destination
+      link left
+      link right
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm lhs, format-vec-reg(left, lane)
+      firm rhs, format-vec-reg(right, lane)
+
+      back write-text(sink, 'fmin {dst}, {lhs}, {rhs}')
+
+    case vadd
+      link destination
+      link left
+      link right
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm lhs, format-vec-reg(left, lane)
+      firm rhs, format-vec-reg(right, lane)
+
+      back write-text(sink, 'add {dst}, {lhs}, {rhs}')
+
+    case vand
+      link destination
+      link left
+      link right
+      firm dst, format-vec-reg(destination, make lane-16b)
+      firm lhs, format-vec-reg(left, make lane-16b)
+      firm rhs, format-vec-reg(right, make lane-16b)
+
+      back write-text(sink, 'and {dst}, {lhs}, {rhs}')
+
+    case vorr
+      link destination
+      link left
+      link right
+      firm dst, format-vec-reg(destination, make lane-16b)
+      firm lhs, format-vec-reg(left, make lane-16b)
+      firm rhs, format-vec-reg(right, make lane-16b)
+
+      back write-text(sink, 'orr {dst}, {lhs}, {rhs}')
+
+    case veor
+      link destination
+      link left
+      link right
+      firm dst, format-vec-reg(destination, make lane-16b)
+      firm lhs, format-vec-reg(left, make lane-16b)
+      firm rhs, format-vec-reg(right, make lane-16b)
+
+      back write-text(sink, 'eor {dst}, {lhs}, {rhs}')
+
+    case vdup-gp
+      link destination
+      link source
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm src
+        sift lane
+          case lane-2d
+            format-x-reg(source)
+          case lane-4s
+            format-w-reg(source)
+          case lane-16b
+            format-w-reg(source)
+
+      back write-text(sink, 'dup {dst}, {src}')
+
+    case vdup-lane
+      link destination
+      link source
+      link lane
+      link element
+      firm dst, format-vec-reg(destination, lane)
+      firm src-code, reg-code(source)
+      firm scalar, vec-scalar-lane(lane)
+
+      back write-text(sink, 'dup {dst}, v{src-code}.{scalar}[{element}]')
+
+    case vfcvtzs
+      link destination
+      link source
+      link lane
+      firm dst, format-vec-reg(destination, lane)
+      firm src, format-vec-reg(source, lane)
+
+      back write-text(sink, 'fcvtzs {dst}, {src}')
+
+# ---- Public single-instruction & full-function printers ----
+
+# Print one AArch64 instruction using Apple Silicon / UAL
+# syntax.
+task print-a64-instruction
+  take instruction, like a64-inst
+  like text
+
+  firm sink, make-text-sink()
+
+  write-a64-instruction
+    bind sink, sink
+    bind instruction, instruction
+    bind is-macos, true
+
+  back finish-text(sink)
+
+# Print one AArch64 instruction for either macOS
+# (`is-macos=true`) or Linux/ELF GAS (`is-macos=false`).
+task print-a64-instruction-for
+  take instruction, like a64-inst
+  take is-macos, like boolean
+  like text
+
+  firm sink, make-text-sink()
+
+  write-a64-instruction
+    bind sink, sink
+    bind instruction, instruction
+    bind is-macos, is-macos
+
+  back finish-text(sink)
+
+# Print a complete assemblable `.s` function with directives,
+# symbol header, unindented labels, and two-space indented
+# instructions.
+task print-a64-function
+  take symbol-name, like text
+  take instructions, like list, like a64-inst
+  take is-macos, like boolean
+  like text
+
+  firm sink, make-text-sink()
+  firm exported-name
+    fork test, is-macos
+      hold
+        '_{symbol-name}'
+      miss
+        symbol-name
+
+  write-text(sink, '.text')
+  write-line(sink)
+  write-text(sink, '.p2align 2')
+  write-line(sink)
+  write-text(sink, '.globl {exported-name}')
+  write-line(sink)
+  write-text(sink, '{exported-name}:')
+  write-line(sink)
+
+  walk instructions
+    take instruction
+
+    sift instruction
+      case label
+        write-a64-instruction
+          bind sink, sink
+          bind instruction, instruction
+          bind is-macos, is-macos
+        write-line(sink)
+
+      miss
+        write-text(sink, '  ')
+        write-a64-instruction
+          bind sink, sink
+          bind instruction, instruction
+          bind is-macos, is-macos
+        write-line(sink)
+
+  back finish-text(sink)

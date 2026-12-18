@@ -1,0 +1,512 @@
+# Pure-Term Intel HEX (IHEX32 `.hex`) serializer and verifier
+# built on `@term/base/lace/sink`. Supports record types `00`
+# (Data), `01` (End-Of-File), `04` (Extended Linear Address),
+# and `05` (Start Linear Address) with exact two's-complement
+# checksums so AVR, MSP430, Z80, and 6502 binaries flash
+# directly onto hardware programmers.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+
+load @term/base/exception
+  find defect
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find rune-code-at
+  find rune-count
+  find split
+  find starts-with
+
+# Structured error raised on invalid Intel HEX encoding inputs.
+mold intel-hex-error, like defect
+  bind note, 'invalid Intel HEX configuration or address'
+  bind mark, 400
+  link detail, like text
+
+# One contiguous loadable byte segment placed at `address`.
+form hex-segment
+  link address, like number
+  link data, like bytes
+
+# Result of validating an Intel HEX text stream line by line.
+form intel-hex-verification
+  link valid, like boolean
+  link record-count, like number
+  link data-byte-count, like number
+  link has-end-of-file, like boolean
+  link error-detail, like text
+
+# Uppercase hexadecimal nibble table (`0..F`).
+firm hex-nibble-table
+  make list
+    '0'
+    '1'
+    '2'
+    '3'
+    '4'
+    '5'
+    '6'
+    '7'
+    '8'
+    '9'
+    'A'
+    'B'
+    'C'
+    'D'
+    'E'
+    'F'
+
+# Format an unsigned 8-bit integer (`0..255`) as two uppercase hex digits.
+task format-hex-byte
+  take value, like number
+  like text
+
+  firm high-nibble, bitwise-and(unsigned-shift-right(value, 4), 15)
+  firm low-nibble, bitwise-and(value, 15)
+  firm high-char, hex-nibble-table.get(high-nibble)
+  firm low-char, hex-nibble-table.get(low-nibble)
+
+  back '{high-char}{low-char}'
+
+# Format an unsigned 16-bit integer as four uppercase hex digits.
+task format-hex-word
+  take value, like number
+  like text
+
+  firm high-byte, format-hex-byte(unsigned-shift-right(value, 8))
+  firm low-byte, format-hex-byte(value)
+
+  back '{high-byte}{low-byte}'
+
+# Compute the exact Intel HEX two's-complement checksum byte for
+# `(byte-count, address-16, record-type, data)`.
+task compute-record-checksum
+  take byte-count, like number
+  take address-16, like number
+  take record-type, like number
+  take data, like list, like number
+  like number
+
+  firm address-high, bitwise-and(unsigned-shift-right(address-16, 8), 255)
+  firm address-low, bitwise-and(address-16, 255)
+  firm masked-type, bitwise-and(record-type, 255)
+
+  flex total
+    add(add(bitwise-and(byte-count, 255), address-high), add(address-low, masked-type))
+
+  walk data
+    take octet
+
+    save total, add(total, bitwise-and(octet, 255))
+
+  back bitwise-and(subtract(256, bitwise-and(total, 255)), 255)
+
+# Write one Intel HEX record (`:LLAAAATT[DD...]CC`) followed by
+# a newline directly into `sink`.
+task write-hex-record
+  take sink, like text-sink
+  take address-16, like number
+  take record-type, like number
+  take data, like list, like number
+  like text-sink
+
+  firm byte-count, data.length
+  firm checksum
+    compute-record-checksum
+      bind byte-count, byte-count
+      bind address-16, address-16
+      bind record-type, record-type
+      bind data, data
+
+  write-text(sink, ':')
+  write-text(sink, format-hex-byte(byte-count))
+  write-text(sink, format-hex-word(address-16))
+  write-text(sink, format-hex-byte(record-type))
+
+  walk data
+    take octet
+
+    write-text(sink, format-hex-byte(octet))
+
+  write-text(sink, format-hex-byte(checksum))
+  write-line(sink)
+
+  back sink
+
+# Emit an IHEX32 Extended Linear Address (`04`) record setting the
+# upper 16 bits of the 32-bit target address.
+task write-extended-linear-address, mark private
+  take sink, like text-sink
+  take upper-16, like number
+  like text-sink
+
+  flex payload, make list
+  payload.push(bitwise-and(unsigned-shift-right(upper-16, 8), 255))
+  payload.push(bitwise-and(upper-16, 255))
+
+  back
+    write-hex-record
+      bind sink, sink
+      bind address-16, 0
+      bind record-type, 4
+      bind data, payload
+
+# Emit an IHEX32 Start Linear Address (`05`) record for a 32-bit entry point.
+task write-start-linear-address, mark private
+  take sink, like text-sink
+  take start-address, like number
+  like text-sink
+
+  flex payload, make list
+  payload.push(bitwise-and(unsigned-shift-right(start-address, 24), 255))
+  payload.push(bitwise-and(unsigned-shift-right(start-address, 16), 255))
+  payload.push(bitwise-and(unsigned-shift-right(start-address, 8), 255))
+  payload.push(bitwise-and(start-address, 255))
+
+  back
+    write-hex-record
+      bind sink, sink
+      bind address-16, 0
+      bind record-type, 5
+      bind data, payload
+
+# Sort segments ascending by `address` via stable insertion sort.
+task sort-hex-segments, mark private
+  take segments, like list, like hex-segment
+  like list, like hex-segment
+
+  flex ordered, make list
+
+  walk segments
+    take segment
+
+    flex inserted, false
+    flex next-ordered, make list
+
+    walk ordered
+      take existing
+
+      fork test
+        and
+          not(inserted)
+          is-below(segment.address, existing.address)
+        hold
+          next-ordered.push(segment)
+          save inserted, true
+
+      next-ordered.push(existing)
+
+    fork test, not(inserted)
+      hold next-ordered.push(segment)
+
+    save ordered, next-ordered
+
+  back ordered
+
+# Encode multiple loadable memory segments as IHEX32 Intel HEX text.
+# Set `start-linear-address` to `-1` to omit record type `05`.
+task encode-intel-hex-segments
+  take segments, like list, like hex-segment
+  take bytes-per-record, like number
+  take start-linear-address, like number
+  like text
+
+  fork test, or(is-below(bytes-per-record, 1), is-above(bytes-per-record, 255))
+    hold
+      halt intel-hex-error
+        bind detail, 'Intel HEX bytes-per-record must be between 1 and 255'
+
+  firm sorted, sort-hex-segments(segments)
+  firm sink, make-text-sink()
+  flex current-upper, 0
+  flex emitted-upper, false
+
+  walk sorted
+    take segment
+
+    fork test, is-below(segment.address, 0)
+      hold
+        halt intel-hex-error
+          bind detail, 'Intel HEX segment address must be non-negative'
+
+    firm total-bytes, bytes-length(segment.data)
+    flex offset, 0
+    flex chunk-step, 0
+
+    walk test
+      hook test, is-below(chunk-step, total-bytes)
+      hook step
+        fork test, is-minimum(offset, total-bytes)
+          hold halt
+
+        firm absolute-address, add(segment.address, offset)
+        firm upper-16, bitwise-and(unsigned-shift-right(absolute-address, 16), 65535)
+        firm lower-16, bitwise-and(absolute-address, 65535)
+
+        fork test
+          or
+            is-unequal(upper-16, current-upper)
+            and
+              is-above(upper-16, 0)
+              not(emitted-upper)
+          hold
+            write-extended-linear-address(sink, upper-16)
+            save current-upper, upper-16
+            save emitted-upper, true
+
+        firm remaining-in-segment, subtract(total-bytes, offset)
+        firm remaining-in-page, subtract(65536, lower-16)
+        flex chunk-size, bytes-per-record
+
+        fork test, is-below(remaining-in-segment, chunk-size)
+          hold save chunk-size, remaining-in-segment
+
+        fork test, is-below(remaining-in-page, chunk-size)
+          hold save chunk-size, remaining-in-page
+
+        flex payload, make list
+        flex index, 0
+
+        walk test
+          hook test, is-below(index, chunk-size)
+          hook step
+            payload.push(byte-at-or(segment.data, add(offset, index), 0))
+            save index, add(index, 1)
+
+        write-hex-record
+          bind sink, sink
+          bind address-16, lower-16
+          bind record-type, 0
+          bind data, payload
+
+        save offset, add(offset, chunk-size)
+        save chunk-step, add(chunk-step, 1)
+
+  fork test, is-minimum(start-linear-address, 0)
+    hold write-start-linear-address(sink, start-linear-address)
+
+  flex empty-payload, make list
+
+  write-hex-record
+    bind sink, sink
+    bind address-16, 0
+    bind record-type, 1
+    bind data, empty-payload
+
+  back finish-text(sink)
+
+# Encode one contiguous byte buffer at `base-address` as standard
+# 16-bytes-per-record Intel HEX text.
+task encode-intel-hex
+  take base-address, like number
+  take data, like bytes
+  like text
+
+  flex segments, make list
+
+  segments.push
+    make hex-segment
+      bind address, base-address
+      bind data, data
+
+  back
+    encode-intel-hex-segments
+      bind segments, segments
+      bind bytes-per-record, 16
+      bind start-linear-address, subtract(0, 1)
+
+# Decode a single ASCII hexadecimal character code to `0..15`, or `-1`.
+task decode-hex-nibble, mark private
+  take code, like number
+  like number
+
+  fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+    hold back subtract(code, 48)
+
+  fork test, and(is-minimum(code, 65), is-maximum(code, 70))
+    hold back subtract(code, 55)
+
+  fork test, and(is-minimum(code, 97), is-maximum(code, 102))
+    hold back subtract(code, 87)
+
+  back subtract(0, 1)
+
+# Parse two hex digits at `index` inside `line`, or return `-1`.
+task parse-hex-byte-at, mark private
+  take line, like text
+  take index, like number
+  like number
+
+  firm high, decode-hex-nibble(rune-code-at(line, index))
+  firm low, decode-hex-nibble(rune-code-at(line, add(index, 1)))
+
+  fork test, or(is-below(high, 0), is-below(low, 0))
+    hold back subtract(0, 1)
+
+  back add(shift-left(high, 4), low)
+
+# Construct a failed verification result with `detail`.
+task make-failed-verification, mark private
+  take record-count, like number
+  take data-byte-count, like number
+  take has-eof, like boolean
+  take detail, like text
+  like intel-hex-verification
+
+  back
+    make intel-hex-verification
+      bind valid, false
+      bind record-count, record-count
+      bind data-byte-count, data-byte-count
+      bind has-end-of-file, has-eof
+      bind error-detail, detail
+
+# Verify every record, byte count, two's-complement checksum, and
+# EOF marker in an Intel HEX text string.
+task verify-intel-hex
+  take hex-text, like text
+  like intel-hex-verification
+
+  firm lines, split(hex-text, '\n')
+  flex record-count, 0
+  flex data-byte-count, 0
+  flex has-eof, false
+
+  walk lines
+    take raw-line
+
+    firm line, raw-line.trim()
+
+    fork test, is-unequal(line, '')
+      hold
+        fork test, not(starts-with(line, ':'))
+          hold
+            firm bad-prefix
+              make-failed-verification
+                bind record-count, record-count
+                bind data-byte-count, data-byte-count
+                bind has-eof, has-eof
+                bind detail, 'Intel HEX record must begin with colon'
+
+            back bad-prefix
+
+        firm line-length, rune-count(line)
+
+        fork test
+          or
+            is-below(line-length, 11)
+            is-unequal(modulo(subtract(line-length, 1), 2), 0)
+          hold
+            firm bad-length
+              make-failed-verification
+                bind record-count, record-count
+                bind data-byte-count, data-byte-count
+                bind has-eof, has-eof
+                bind detail, 'Intel HEX record has invalid character length'
+
+            back bad-length
+
+        firm byte-count, parse-hex-byte-at(line, 1)
+        firm expected-length, add(11, multiply(byte-count, 2))
+
+        fork test, or(is-below(byte-count, 0), is-unequal(line-length, expected-length))
+          hold
+            firm bad-count
+              make-failed-verification
+                bind record-count, record-count
+                bind data-byte-count, data-byte-count
+                bind has-eof, has-eof
+                bind detail, 'Intel HEX byte count does not match record length'
+
+            back bad-count
+
+        firm record-type, parse-hex-byte-at(line, 7)
+
+        fork test, is-below(record-type, 0)
+          hold
+            firm bad-type
+              make-failed-verification
+                bind record-count, record-count
+                bind data-byte-count, data-byte-count
+                bind has-eof, has-eof
+                bind detail, 'Intel HEX record type contains invalid hex digits'
+
+            back bad-type
+
+        flex sum, 0
+        flex position, 1
+
+        walk test
+          hook test, is-below(position, line-length)
+          hook step
+            firm octet, parse-hex-byte-at(line, position)
+
+            fork test, is-below(octet, 0)
+              hold
+                firm bad-hex
+                  make-failed-verification
+                    bind record-count, record-count
+                    bind data-byte-count, data-byte-count
+                    bind has-eof, has-eof
+                    bind detail, 'Intel HEX record contains non-hex characters'
+
+                back bad-hex
+
+            save sum, add(sum, octet)
+            save position, add(position, 2)
+
+        fork test, is-unequal(bitwise-and(sum, 255), 0)
+          hold
+            firm bad-checksum
+              make-failed-verification
+                bind record-count, record-count
+                bind data-byte-count, data-byte-count
+                bind has-eof, has-eof
+                bind detail, 'Intel HEX record checksum mismatch'
+
+            back bad-checksum
+
+        save record-count, add(record-count, 1)
+
+        fork test, is-equal(record-type, 0)
+          hold save data-byte-count, add(data-byte-count, byte-count)
+
+        fork test, is-equal(record-type, 1)
+          hold save has-eof, true
+
+  fork test, not(has-eof)
+    hold
+      firm missing-eof
+        make-failed-verification
+          bind record-count, record-count
+          bind data-byte-count, data-byte-count
+          bind has-eof, false
+          bind detail, 'Intel HEX stream is missing End-Of-File record'
+
+      back missing-eof
+
+  back
+    make intel-hex-verification
+      bind valid, true
+      bind record-count, record-count
+      bind data-byte-count, data-byte-count
+      bind has-end-of-file, true
+      bind error-detail, ''
