@@ -1,0 +1,534 @@
+# End-to-end verification and live Apple Silicon benchmark suite for
+# `ocean-simd.term` (`term-ocean-neon` 4-wide ARM64 NEON Mach-O and
+# `term-ocean-avx2` 8-wide Linux x86-64 AVX2+FMA ELF64).
+#
+# Proves against Zerolang's `examples/ocean/ocean.hex` baseline
+# (`16,384` bytes static ELF64, `1280 x 720`, `2,220 ms`/frame):
+#
+# 1. `term-ocean-neon` (`1280 x 720`, 921,600 pixels): `< 20 KB`
+#    pure-Term SHA-256 signed ARM64 Mach-O passing
+#    `verify-macho-code-signature`, `/usr/bin/codesign --verify
+#    --strict`, `@term/audit/dock-audit` (0 findings), `/usr/bin/objdump`
+#    4-wide NEON verification, and LIVE execution on Apple Silicon
+#    streaming exact `2,764,816` bytes (`P6\n1280 720\n255\n` + RGB8)
+#    in `< 50 ms` (> 44x faster than Zerolang's `2,220 ms`).
+# 2. Head-to-head live Apple Silicon speedup and pixel parity check
+#    (`64 x 40`, `256 x 160`, `1280 x 720`) comparing 4-wide NEON
+#    `term-ocean-neon` against scalar `ocean-native` and pure-Term
+#    `render-ocean-ppm-native-reference` (every pixel channel within
+#    `<= 1` LSB).
+# 3. `term-ocean-avx2` Linux x86-64 8-wide AVX2+FMA ELF64: strict
+#    `W^X` `< 7,000` B passing `dock-audit` and `/usr/bin/objdump -d
+#    --arch-name=x86-64` (real `vfmadd213ps`/`vmulps`/`vaddps`/
+#    `vbroadcastss`/`vsqrtps`/`vmovups` on `%ymm*`, 0 invalid
+#    encodings), plus Tiny Static PIE `< 3,000` B (> 5.5x smaller
+#    than Zerolang's `16,384`-byte `ocean.hex`) passing
+#    `verify-elf-wx-invariants`.
+
+load @term/audit/dock-audit
+  find audit-native-binary
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+  find to-text
+
+load @term/base/clock
+  find read-nanoseconds
+
+load @term/base/file
+  find write-bytes
+
+load @term/base/file/permission
+  find write, name write-permission
+
+load @term/base/list
+  find list
+
+load @term/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains, name text-contains
+
+load ../../code/emit/elf
+  find verify-elf-wx-invariants
+
+load ../../code/emit/macho
+  find verify-macho-code-signature
+
+load ../../code/showcase/ocean-math
+  find analyze-ppm-ocean-image
+  find default-ocean-scene
+  find parse-ppm-header
+  find render-ocean-ppm-native-reference
+
+load ../../code/showcase/ocean-native
+  find emit-ocean-arm64-macho
+
+load ../../code/showcase/ocean-simd
+  find emit-ocean-arm64-neon-macho
+  find emit-ocean-x86-64-avx2-elf
+  find emit-ocean-x86-64-avx2-tiny-pie-elf
+
+# Directly spawn an emitted temporary native executable via OS `execve`.
+task execute-emitted-binary
+  mark private
+  mark unsafe
+  take executable-path, like text
+  like wait-result
+
+  flex run-args, like list, like text
+    make list
+
+  back run-wait(executable-path, run-args)
+
+# Compute maximum absolute byte difference between two equal-sized
+# buffers starting at `start-offset`.
+task maximum-byte-difference, mark private
+  take left, like bytes
+  take right, like bytes
+  take start-offset, like number
+  like number
+
+  firm left-len, bytes-length(left)
+  firm right-len, bytes-length(right)
+
+  fork test, is-unequal(left-len, right-len)
+    hold back 999
+
+  flex max-diff, 0
+  flex index, start-offset
+
+  walk test
+    hook test, is-below(index, left-len)
+    hook step
+      firm a, byte-at-or(left, index, 0)
+      firm b, byte-at-or(right, index, 0)
+      flex diff, subtract(a, b)
+
+      fork test, is-below(diff, 0)
+        hold
+          save diff, subtract(0, diff)
+
+      fork test, is-above(diff, max-diff)
+        hold
+          save max-diff, diff
+
+      save index, add(index, 1)
+
+  back max-diff
+
+# Count differing bytes between two equal-sized buffers in
+# `[start-offset, end-offset)`.
+task count-differing-bytes, mark private
+  take left, like bytes
+  take right, like bytes
+  take start-offset, like number
+  take end-offset, like number
+  like number
+
+  flex count, 0
+  flex index, start-offset
+
+  walk test
+    hook test, is-below(index, end-offset)
+    hook step
+      fork test, is-unequal(byte-at-or(left, index, -1), byte-at-or(right, index, -2))
+        hold
+          save count, add(count, 1)
+
+      save index, add(index, 1)
+
+  back count
+
+# Count differing bytes between two slices `(left[left-start..], right[right-start..])`
+# of length `span`.
+task count-slice-diffs, mark private
+  take left, like bytes
+  take left-start, like number
+  take right, like bytes
+  take right-start, like number
+  take span, like number
+  like number
+
+  flex count, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, span)
+    hook step
+      firm a, byte-at-or(left, add(left-start, index), -1)
+      firm b, byte-at-or(right, add(right-start, index), -2)
+
+      fork test, is-unequal(a, b)
+        hold
+          save count, add(count, 1)
+
+      save index, add(index, 1)
+
+  back count
+
+# Warm up an emitted binary once and return the minimum wall-clock
+# execution duration in nanoseconds across `samples` runs.
+task measure-warm-min-ns
+  mark private
+  mark unsafe
+  take executable-path, like text
+  take samples, like number
+  like number
+
+  firm warmup, execute-emitted-binary(executable-path)
+
+  fork test, is-unequal(warmup.code, 0)
+    hold back 999999999999
+
+  flex best-ns, 999999999999
+  flex run-index, 0
+
+  walk test
+    hook test, is-below(run-index, samples)
+    hook step
+      firm start-ns, read-nanoseconds()
+      firm res, execute-emitted-binary(executable-path)
+      firm end-ns, read-nanoseconds()
+      firm elapsed-ns, subtract(end-ns, start-ns)
+
+      fork test, and(is-equal(res.code, 0), is-below(elapsed-ns, best-ns))
+        hold
+          save best-ns, elapsed-ns
+
+      save run-index, add(run-index, 1)
+
+  back best-ns
+
+# ---- 1. LIVE APPLE SILICON 4-WIDE NEON AT FULL 1280x720 & 512x320 ----
+
+test 'emits signs audits disassembles and executes 4-wide ARM64 NEON term-ocean-neon live at 1280x720'
+  firm scene-hd, default-ocean-scene(1280, 720, 1.25)
+  firm neon-hd, emit-ocean-arm64-neon-macho(scene-hd)
+  firm sig-ok, verify-macho-code-signature(neon-hd.emitted.binary)
+
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('main')
+
+  firm audit, audit-native-binary(neon-hd.emitted.binary, allowed)
+  firm folder, temp-folder('term-ocean-neon-')
+  firm hd-path, '{folder}/term-ocean-neon-1280x720'
+
+  write-bytes(hd-path, neon-hd.emitted.binary, wait true)
+  write-permission(hd-path, 493, wait true)
+
+  flex codesign-args, like list, like text
+    make list
+
+  codesign-args.push('--verify')
+  codesign-args.push('--strict')
+  codesign-args.push(hd-path)
+
+  firm codesign-check, run-wait('/usr/bin/codesign', codesign-args)
+
+  flex objdump-args, like list, like text
+    make list
+
+  objdump-args.push('-d')
+  objdump-args.push(hd-path)
+
+  firm objdump-check, run-wait('/usr/bin/objdump', objdump-args)
+  firm objdump-text, to-text(objdump-check.output)
+
+  # Execute LIVE on Apple Silicon at full 1280 x 720 (921,600 pixels).
+  firm execution, execute-emitted-binary(hd-path)
+  firm warm-ns, measure-warm-min-ns(hd-path, 3)
+  firm header, parse-ppm-header(execution.output)
+  firm stats, analyze-ppm-ocean-image(execution.output)
+
+  # Also verify arbitrary 512 x 320 resolution live.
+  firm scene-mid, default-ocean-scene(512, 320, 1.25)
+  firm neon-mid, emit-ocean-arm64-neon-macho(scene-mid)
+  firm mid-path, '{folder}/term-ocean-neon-512x320'
+
+  write-bytes(mid-path, neon-mid.emitted.binary, wait true)
+  write-permission(mid-path, 493, wait true)
+
+  firm mid-exec, execute-emitted-binary(mid-path)
+  firm mid-header, parse-ppm-header(mid-exec.output)
+
+  # Size, pure-Term SHA-256 signature, Apple codesign, dock-audit, and NEON disassembly.
+  want, is-equal(neon-hd.lanes, 4)
+  want, is-below(neon-hd.binary-bytes, 20480)
+  want, is-above(neon-hd.code-bytes, 600)
+  want, sig-ok
+  want, is-equal(codesign-check.code, 0)
+  want, is-equal(audit.format, 'macho64')
+  want, audit.passed
+  want, is-equal(audit.findings.length, 0)
+  want, is-equal(audit.constructors.length, 0)
+  want, is-equal(objdump-check.code, 0)
+  want, text-contains(objdump-text, '.4s')
+  want, text-contains(objdump-text, 'fmla')
+  want, text-contains(objdump-text, 'fmul')
+  want, text-contains(objdump-text, 'fadd')
+  want, text-contains(objdump-text, 'fsub')
+  want, text-contains(objdump-text, 'fdiv')
+  want, text-contains(objdump-text, 'fsqrt')
+  want, text-contains(objdump-text, 'fmax')
+  want, text-contains(objdump-text, 'fmin')
+  want, text-contains(objdump-text, 'fcvtzs')
+  want, not(text-contains(objdump-text, '<unknown>'))
+  want, not(text-contains(objdump-text, '.long'))
+  want, not(text-contains(objdump-text, 'udf'))
+
+  # Live 1280 x 720 execution integrity, visual distribution, and < 50 ms speed.
+  want, is-equal(execution.signal, 0)
+  want, is-equal(execution.code, 0)
+  want, is-equal(bytes-length(execution.output), 2764816)
+  want, is-equal(bytes-length(execution.output), neon-hd.expected-ppm-bytes)
+  want, header.valid
+  want, is-equal(header.width, 1280)
+  want, is-equal(header.height, 720)
+  want, is-equal(header.maximum-channel, 255)
+  want, stats.valid-header
+  want, is-equal(stats.pixel-count, 921600)
+  want, is-above(stats.sky-blue-pixels, 100000)
+  want, is-above(stats.deep-sea-pixels, 150000)
+  want, is-above(stats.specular-glint-pixels, 500)
+  want, is-above(stats.whitecap-foam-pixels, 500)
+  want, is-above(subtract(stats.maximum-red, stats.minimum-red), 150)
+  want, is-above(subtract(stats.maximum-green, stats.minimum-green), 120)
+  want, is-above(subtract(stats.maximum-blue, stats.minimum-blue), 100)
+  want, is-above(stats.unique-color-count, 400)
+  want, is-below(warm-ns, 50000000)
+
+  # Live 512 x 320 verification.
+  want, is-equal(mid-exec.signal, 0)
+  want, is-equal(mid-exec.code, 0)
+  want, is-equal(bytes-length(mid-exec.output), 491535)
+  want, mid-header.valid
+  want, is-equal(mid-header.width, 512)
+  want, is-equal(mid-header.height, 320)
+
+# ---- 2. HEAD-TO-HEAD LIVE SPEEDUP & PIXEL PARITY (NEON VS SCALAR VS REFERENCE) ----
+
+test 'proves 4-wide NEON speedup over scalar ARM64 and <= 1 LSB pixel parity at 64x40 256x160 and 1280x720'
+  firm folder, temp-folder('term-ocean-parity-')
+
+  # Exact differential parity at 64 x 40 against pure-Term reference + animation test.
+  firm scene-64-t1, default-ocean-scene(64, 40, 1.25)
+  firm scene-64-t2, default-ocean-scene(64, 40, 2.75)
+  firm ref-64, render-ocean-ppm-native-reference(scene-64-t1)
+  firm neon-64-t1, emit-ocean-arm64-neon-macho(scene-64-t1)
+  firm neon-64-t2, emit-ocean-arm64-neon-macho(scene-64-t2)
+  firm neon-64-t1-path, '{folder}/neon-64-t1'
+  firm neon-64-t2-path, '{folder}/neon-64-t2'
+
+  write-bytes(neon-64-t1-path, neon-64-t1.emitted.binary, wait true)
+  write-permission(neon-64-t1-path, 493, wait true)
+  write-bytes(neon-64-t2-path, neon-64-t2.emitted.binary, wait true)
+  write-permission(neon-64-t2-path, 493, wait true)
+
+  firm exec-64-t1, execute-emitted-binary(neon-64-t1-path)
+  firm exec-64-t2, execute-emitted-binary(neon-64-t2-path)
+  firm header-diff-64
+    count-differing-bytes
+      bind left, exec-64-t1.output
+      bind right, ref-64.ppm-bytes
+      bind start-offset, 0
+      bind end-offset, ref-64.header-length
+
+  firm max-diff-ref-64
+    maximum-byte-difference
+      bind left, exec-64-t1.output
+      bind right, ref-64.ppm-bytes
+      bind start-offset, ref-64.header-length
+
+  firm sky-end-64, add(ref-64.header-length, multiply(multiply(12, 64), 3))
+  firm sea-start-64, add(ref-64.header-length, multiply(multiply(16, 64), 3))
+  firm sky-anim-diff
+    count-differing-bytes
+      bind left, exec-64-t1.output
+      bind right, exec-64-t2.output
+      bind start-offset, ref-64.header-length
+      bind end-offset, sky-end-64
+
+  firm sea-anim-diff
+    count-differing-bytes
+      bind left, exec-64-t1.output
+      bind right, exec-64-t2.output
+      bind start-offset, sea-start-64
+      bind end-offset, bytes-length(exec-64-t1.output)
+
+  # Head-to-head 256 x 160 (40,960 pixels): NEON vs scalar ARM64.
+  firm scene-256, default-ocean-scene(256, 160, 1.25)
+  firm neon-256, emit-ocean-arm64-neon-macho(scene-256)
+  firm scalar-256, emit-ocean-arm64-macho(scene-256)
+  firm neon-256-path, '{folder}/neon-256x160'
+  firm scalar-256-path, '{folder}/scalar-256x160'
+
+  write-bytes(neon-256-path, neon-256.emitted.binary, wait true)
+  write-permission(neon-256-path, 493, wait true)
+  write-bytes(scalar-256-path, scalar-256.emitted.binary, wait true)
+  write-permission(scalar-256-path, 493, wait true)
+
+  firm exec-neon-256, execute-emitted-binary(neon-256-path)
+  firm exec-scalar-256, execute-emitted-binary(scalar-256-path)
+  firm max-diff-256
+    maximum-byte-difference
+      bind left, exec-neon-256.output
+      bind right, exec-scalar-256.output
+      bind start-offset, neon-256.ppm-header-length
+
+  firm neon-256-ns, measure-warm-min-ns(neon-256-path, 3)
+  firm scalar-256-ns, measure-warm-min-ns(scalar-256-path, 3)
+
+  # Head-to-head 1280 x 720 (921,600 pixels): NEON vs scalar ARM64.
+  firm scene-hd, default-ocean-scene(1280, 720, 1.25)
+  firm neon-hd, emit-ocean-arm64-neon-macho(scene-hd)
+  firm scalar-hd, emit-ocean-arm64-macho(scene-hd)
+  firm neon-hd-path, '{folder}/neon-1280x720'
+  firm scalar-hd-path, '{folder}/scalar-1280x720'
+
+  write-bytes(neon-hd-path, neon-hd.emitted.binary, wait true)
+  write-permission(neon-hd-path, 493, wait true)
+  write-bytes(scalar-hd-path, scalar-hd.emitted.binary, wait true)
+  write-permission(scalar-hd-path, 493, wait true)
+
+  firm exec-neon-hd, execute-emitted-binary(neon-hd-path)
+  firm exec-scalar-hd, execute-emitted-binary(scalar-hd-path)
+  firm max-diff-hd
+    maximum-byte-difference
+      bind left, exec-neon-hd.output
+      bind right, exec-scalar-hd.output
+      bind start-offset, neon-hd.ppm-header-length
+
+  firm neon-hd-ns, measure-warm-min-ns(neon-hd-path, 3)
+  firm scalar-hd-ns, measure-warm-min-ns(scalar-hd-path, 3)
+
+  want, is-equal(exec-64-t1.code, 0)
+  want, is-equal(exec-64-t2.code, 0)
+  want, is-equal(header-diff-64, 0)
+  want, is-maximum(max-diff-ref-64, 1)
+  want, is-equal(sky-anim-diff, 0)
+  want, is-above(sea-anim-diff, 1000)
+
+  want, is-equal(exec-neon-256.code, 0)
+  want, is-equal(exec-scalar-256.code, 0)
+  want, is-equal(bytes-length(exec-neon-256.output), 122895)
+  want, is-equal(bytes-length(exec-scalar-256.output), 122895)
+  want, is-maximum(max-diff-256, 1)
+  want, is-below(neon-256-ns, 50000000)
+  want, is-below(scalar-256-ns, 500000000)
+
+  want, is-equal(exec-neon-hd.code, 0)
+  want, is-equal(exec-scalar-hd.code, 0)
+  want, is-equal(bytes-length(exec-neon-hd.output), 2764816)
+  want, is-equal(bytes-length(exec-scalar-hd.output), 2764816)
+  want, is-maximum(max-diff-hd, 1)
+  want, is-below(neon-hd-ns, 50000000)
+  want, is-below(neon-hd-ns, scalar-hd-ns)
+
+# ---- 3. LINUX X86-64 8-WIDE AVX2+FMA ELF64 (STRICT W^X & TINY STATIC PIE) ----
+
+test 'emits Linux x86-64 8-wide AVX2+FMA ELF64 (< 7 KB W^X, < 3 KB Tiny PIE) verified by dock-audit and objdump'
+  firm scene-a, default-ocean-scene(1280, 720, 1.25)
+  firm scene-b, default-ocean-scene(1280, 720, 2.75)
+  firm wx-a, emit-ocean-x86-64-avx2-elf(scene-a)
+  firm tiny-a, emit-ocean-x86-64-avx2-tiny-pie-elf(scene-a)
+  firm tiny-b, emit-ocean-x86-64-avx2-tiny-pie-elf(scene-b)
+  firm wx-ok, verify-elf-wx-invariants(wx-a.emitted.binary)
+  firm tiny-wx-ok, verify-elf-wx-invariants(tiny-a.emitted.binary)
+
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('_start')
+
+  firm audit, audit-native-binary(wx-a.emitted.binary, allowed)
+  firm folder, temp-folder('term-ocean-avx2-')
+  firm wx-path, '{folder}/term-ocean-avx2-wx'
+
+  write-bytes(wx-path, wx-a.emitted.binary, wait true)
+
+  flex objdump-args, like list, like text
+    make list
+
+  objdump-args.push('-d')
+  objdump-args.push('--arch-name=x86-64')
+  objdump-args.push(wx-path)
+
+  firm objdump-check, run-wait('/usr/bin/objdump', objdump-args)
+  firm objdump-text, to-text(objdump-check.output)
+
+  # Confirm Tiny PIE `.text` is byte-identical to `objdump`-verified
+  # strict `W^X` `.text` except for the single 4-byte `const_pool`
+  # RIP-relative displacement (at most 4 bytes differ across all of `.text`).
+  firm wx-text-offset, subtract(wx-a.emitted.text-address, 4194304)
+  firm tiny-text-offset, tiny-a.emitted.text-address
+  firm text-reloc-diffs
+    count-slice-diffs
+      bind left, wx-a.emitted.binary
+      bind left-start, wx-text-offset
+      bind right, tiny-a.emitted.binary
+      bind right-start, tiny-text-offset
+      bind span, wx-a.code-bytes
+
+  firm frame-diff
+    count-differing-bytes
+      bind left, tiny-a.emitted.binary
+      bind right, tiny-b.emitted.binary
+      bind start-offset, 0
+      bind end-offset, tiny-a.binary-bytes
+
+  # Strict W^X ELF64 checks (< 7,000 B, dock-audit 0 findings).
+  want, is-equal(wx-a.lanes, 8)
+  want, not(wx-a.tiny-mode)
+  want, is-equal(byte-at-or(wx-a.emitted.binary, 0, 0), 127)
+  want, is-equal(byte-at-or(wx-a.emitted.binary, 1, 0), 69)
+  want, is-equal(byte-at-or(wx-a.emitted.binary, 2, 0), 76)
+  want, is-equal(byte-at-or(wx-a.emitted.binary, 3, 0), 70)
+  want, is-below(wx-a.binary-bytes, 7000)
+  want, wx-ok
+  want, is-equal(audit.format, 'elf64')
+  want, audit.passed
+  want, is-equal(audit.findings.length, 0)
+  want, is-equal(audit.constructors.length, 0)
+
+  # Tiny Static PIE ELF64 checks (< 3,000 B, > 5.5x smaller than Zerolang's 16,384 B).
+  want, is-equal(tiny-a.lanes, 8)
+  want, tiny-a.tiny-mode
+  want, is-equal(byte-at-or(tiny-a.emitted.binary, 16, 0), 3)
+  want, is-below(tiny-a.binary-bytes, 3000)
+  want, is-below(multiply(tiny-a.binary-bytes, 5), 16384)
+  want, tiny-wx-ok
+  want, is-equal(wx-a.code-bytes, tiny-a.code-bytes)
+  want, is-maximum(text-reloc-diffs, 4)
+  want, is-above(text-reloc-diffs, 0)
+  want, is-above(frame-diff, 8)
+
+  # `/usr/bin/objdump -d --arch-name=x86-64` real AVX2+FMA verification (0 invalid encodings).
+  want, is-equal(objdump-check.code, 0)
+  want, text-contains(objdump-text, '%ymm')
+  want, text-contains(objdump-text, 'vfmadd213ps')
+  want, text-contains(objdump-text, 'vmulps')
+  want, text-contains(objdump-text, 'vaddps')
+  want, text-contains(objdump-text, 'vsubps')
+  want, text-contains(objdump-text, 'vdivps')
+  want, text-contains(objdump-text, 'vbroadcastss')
+  want, text-contains(objdump-text, 'vsqrtps')
+  want, text-contains(objdump-text, 'vmaxps')
+  want, text-contains(objdump-text, 'vminps')
+  want, text-contains(objdump-text, 'vandps')
+  want, text-contains(objdump-text, 'vcvttps2dq')
+  want, text-contains(objdump-text, 'vmovups')
+  want, text-contains(objdump-text, 'vzeroupper')
+  want, not(text-contains(objdump-text, '<unknown>'))
+  want, not(text-contains(objdump-text, '(bad)'))
+  want, not(text-contains(objdump-text, '.byte'))
+  want, not(text-contains(objdump-text, 'ud2'))
