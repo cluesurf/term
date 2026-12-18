@@ -94,7 +94,7 @@ Related `mark stable` modules cover `@term/base/log` (`info`, `warn`, `error`, `
 | `@term/base/network/server/request` | Node, Rust, Swift, Kotlin | `mark unstable`. `form request` (`method`, `url`, `path`, `query`, `headers`, `body`, `dock`), `read(request) -> text` |
 | `@term/base/network/server/response` | Node, Rust, Swift, Kotlin | `mark unstable`. `form response`, `form header`, `form event-stream`, `make-ok(body)`, `make-bytes(data, status?)`, `make-stream(stream)`, `make-status(status)`, `make(status?, body?)`, `with-header(response, name, value)`, `with-content-type(response, kind)` |
 
-Other `mark stable` network modules are `@term/base/network/websocket` (Node, browser, Rust, Swift, Kotlin), `@term/base/network/dns`, and the OS-socket modules `@term/base/network/tcp` and `@term/base/network/udp` (Node, Rust, Swift, Kotlin; no browser target). Server-side WebSocket helpers (`@term/base/websocket`, `mark unstable`) and SQL database drivers (`@term/base/database/sqlite`, `@term/base/database/postgres`, `mark unstable`) have narrower host availability (Node and Rust for SQLite/PostgreSQL; Node for WebSocket server listening and broadcast) and refuse unsupported targets explicitly rather than acting as silent no-ops.
+Other `mark stable` network modules are `@term/base/network/websocket` (Node, browser, Rust, Swift, Kotlin), `@term/base/network/dns`, and the OS-socket modules `@term/base/network/tcp` and `@term/base/network/udp` (Node, Rust, Swift, Kotlin; no browser target). Server-side WebSocket helpers (`@term/base/websocket`, `mark unstable`) have narrower host availability (Node for WebSocket server listening and broadcast) and refuse unsupported targets explicitly rather than acting as silent no-ops. SQL database drivers (`@tree/database/sqlite`, `@tree/database/postgres`, `@tree/database/mysql`, `@tree/database/d1`) live in the `@tree/database` package.
 
 ## Cryptography and UUID
 
@@ -160,7 +160,6 @@ Modules that bind OS sockets, native processes, worker threads, or native databa
 | Pure data, math, text, regex, bytes, wire, crypto, cooperative concurrency | yes | yes | yes | yes | yes |
 | `@term/base/file`, `@term/base/network/http`, `@term/base/network/websocket` | yes | yes | yes | yes | yes |
 | `@term/base/file/directory`, `@term/base/file/{blocking,create}`, `@term/base/network/{server,tcp,udp}`, `@term/base/process/run`, `@term/base/task/worker` | yes | no | yes | yes | yes |
-| `@term/base/database/sqlite`, `@term/base/database/postgres` (`mark unstable`) | yes | no | yes | no | no |
 | `@term/base/websocket` server listening/broadcast (`mark unstable`) | yes | no | no | no | no |
 | `@term/base/find/send` (`mark unstable`) | yes | no | no | no | no |
 
