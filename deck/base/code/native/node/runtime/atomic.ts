@@ -101,6 +101,17 @@ const atomic = (() => {
       return Atomics.compareExchange(cell, 0, expectedValue, desiredValue) === expectedValue
     },
 
+    swap: (cell: BigInt64Array, value: number): number => {
+      const nextValue = requireSafeNumber(value, 'swap')
+      return Number(Atomics.exchange(cell, 0, nextValue))
+    },
+
+    cas: (cell: BigInt64Array, expected: number, desired: number): number => {
+      const expectedValue = requireSafeNumber(expected, 'compare-exchange')
+      const desiredValue = requireSafeNumber(desired, 'compare-exchange')
+      return Number(Atomics.compareExchange(cell, 0, expectedValue, desiredValue))
+    },
+
     makeI64: (initial: string): BigInt64Array =>
       allocateCell(parseI64(initial, 'initial')),
 
