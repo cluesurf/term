@@ -190,6 +190,9 @@ load ./forms
   find erased-vars-of-fn
   find is-erased-function
 
+load ./unbox
+  find analyze-unboxed-collections
+
 load ../backend/shapes
   find collection-call
   find collection-read
@@ -774,6 +777,10 @@ form rust-state, mark shared
     like hash
       like text
       like boolean
+  link owned-maps
+    like hash
+      like text
+      like boolean
   link borrowed-names
     like hash
       like text
@@ -951,6 +958,7 @@ task new-rust-state
       bind cell-vars, make hash
       bind lent-names, make hash
       bind owned-names, make hash
+      bind owned-maps, make hash
       bind borrowed-names, make hash
       bind slice-names, make hash
       bind borrow-slice, false
@@ -994,7 +1002,7 @@ task new-rust-state
 # foreign dock aliases trigger TermFloatStateGuard.
 firm safe-rust-stdlib-docks
   flag-set
-    split 'json imath fmath compare_runtime compare-runtime crypto base64 hex bytes path clock channel mutex job http tcp udp io log random bit atomic octets calendar machine locale environment env_variable env-variable work_directory work-directory process child folder shape regex cipher eddsa x25519 termworker server websocket stat walk blocking aio grip watch file_create file-create file_remove file-remove byte_copy byte-copy refusal runner wait_runner wait-runner child_process child-process process_probe process-probe end_code end-code signal_sender signal-sender prompt http_exchange http-exchange http2 server_serve server-serve server_stream server-stream server_thread server-thread current dns'
+    split 'json imath fmath compare_runtime compare-runtime crypto base64 hex bytes path clock channel mutex job http tcp udp io log random bit simd atomic octets calendar machine locale environment env_variable env-variable work_directory work-directory process child folder shape regex cipher eddsa x25519 termworker server websocket stat walk blocking aio grip watch file_create file-create file_remove file-remove byte_copy byte-copy refusal runner wait_runner wait-runner child_process child-process process_probe process-probe end_code end-code signal_sender signal-sender prompt http_exchange http-exchange http2 server_serve server-serve server_stream server-stream server_thread server-thread current dns'
       ' '
 
 task is-dock-ffi-callee
@@ -3050,7 +3058,7 @@ task view
     case variable
       link name, name variable-name
 
-      fork test, st.lent-names.has(variable-name)
+      fork test, or(st.lent-names.has(variable-name), st.owned-maps.has(variable-name))
         hold back vname(variable-name)
     miss flex nothing, 0
 
@@ -3708,6 +3716,16 @@ task collection-expr
       # `TermKey` alike, and a key stored into a map of
       # `TermKey`s is made one
       flex text-key, false
+      flex map-target-name, variable-name-of(op-target)
+      flex owned-map
+        and
+          is-unequal(map-target-name, '')
+          st.owned-maps.has(map-target-name)
+      flex map-receiver, target
+
+      fork test, owned-map
+        hold
+          save map-receiver, vname(map-target-name)
 
       sift held
         case some
@@ -3724,6 +3742,14 @@ task collection-expr
 
       fork test, is-equal(name, 'has')
         hold
+          fork test, owned-map
+            hold
+              fork test, text-key
+                hold
+                  back '{map-receiver}.has_text({str-of(get(args, 0), st, facts)})'
+
+              back '{map-receiver}.contains_key(&{first})'
+
           fork test, text-key
             hold
               back '{target}.borrow().has_text({str-of(get(args, 0), st, facts)})'
@@ -3732,6 +3758,14 @@ task collection-expr
 
       fork test, is-equal(name, 'get')
         hold
+          fork test, owned-map
+            hold
+              fork test, text-key
+                hold
+                  back '{map-receiver}.get_text({str-of(get(args, 0), st, facts)}).cloned().unwrap()'
+
+              back '{map-receiver}.get(&{first}).cloned().unwrap()'
+
           fork test, text-key
             hold
               back '{target}.borrow().get_text({str-of(get(args, 0), st, facts)}).cloned().unwrap()'
@@ -3746,6 +3780,10 @@ task collection-expr
             hold
               save stored, 'TermKey::from({str-of(get(args, 0), st, facts)})'
 
+          fork test, owned-map
+            hold
+              back '\{ let __set_key = {stored}; let __set_value = {get(arg, 1)}; {map-receiver}.insert(__set_key, __set_value); \}'
+
           fork test, bind-target
             hold
               back '\{ let __target = ({target}).clone(); let __set_key = {stored}; let __set_value = {get(arg, 1)}; __target.borrow_mut().insert(__set_key, __set_value); __target \}'
@@ -3754,6 +3792,14 @@ task collection-expr
 
       fork test, is-equal(name, 'delete')
         hold
+          fork test, owned-map
+            hold
+              fork test, text-key
+                hold
+                  back '\{ let __del_key = {first}; {map-receiver}.remove_text(__del_key.as_str()).is_some() \}'
+
+              back '\{ let __del_key = {first}; {map-receiver}.remove(&__del_key).is_some() \}'
+
           fork test, text-key
             hold
               fork test, bind-target
@@ -3770,6 +3816,15 @@ task collection-expr
 
       fork test, is-equal(name, 'keys')
         hold
+          fork test, owned-map
+            hold
+              fork test, and(text-key, facts.context.text-keys)
+                hold
+                  back
+                    wrap-list '{map-receiver}.keys().map(|k| k.as_str().to_string()).collect::<Vec<_>>()'
+
+              back wrap-list('{map-receiver}.keys().cloned().collect::<Vec<_>>()')
+
           fork test, and(text-key, facts.context.text-keys)
             hold
               back
@@ -3779,6 +3834,10 @@ task collection-expr
 
       fork test, is-equal(name, 'values')
         hold
+          fork test, owned-map
+            hold
+              back wrap-list('{map-receiver}.values().cloned().collect::<Vec<_>>()')
+
           back wrap-list('{target}.borrow().values().cloned().collect::<Vec<_>>()')
 
       back ''
@@ -10916,7 +10975,85 @@ task emit-let
 
               back 'let {mutable}{vname(let-name)} = {made};'
 
+          sift let-init
+            case array
+              link items, name literal-array-items
+
+              fork test, is-above(literal-array-items.length, 0)
+                hold
+                  flex rendered-items, make list
+
+                  walk literal-array-items
+                    take array-item
+                    push(rendered-items, bare(box-pushed(let-type, array-item, owned(array-item, st, facts), facts)))
+
+                  back 'let {mutable}{vname(let-name)}: Vec<{spell-element(let-type, facts)}\> = vec![{join-texts(rendered-items, ', ')}];'
+
+            miss flex nothing, 0
+
           back 'let {mutable}{vname(let-name)}: Vec<{spell-element(let-type, facts)}\> = Vec::new();'
+
+      # an owned hash local is a plain `TermMap<K, V>` with zero
+      # `Rc<RefCell<...>>` allocation or borrow overhead
+      fork test
+        and
+          st.owned-maps.has(let-name)
+          is-equal(kind-of(let-type), 'map')
+        hold
+          flex map-mutable, ''
+
+          fork test, st.owned-maps.get(let-name)
+            hold
+              save map-mutable, 'mut '
+
+          flex map-key-type, 'String'
+          flex map-val-type, 'std::rc::Rc<dyn std::any::Any>'
+          flex map-text-key, false
+
+          sift let-type
+            case some
+              link known
+
+              sift known
+                case map
+                  link key, name mk
+                  link value, name mv
+                  save map-text-key, is-text(make some, mk)
+
+                  fork test, and(map-text-key, facts.context.text-keys)
+                    hold save map-key-type, 'TermKey'
+                    miss save map-key-type, spell-type(mk, facts)
+
+                  save map-val-type, spell-type(mv, facts)
+
+                miss flex nothing, 0
+
+            case none
+              flex nothing, 0
+
+          sift let-init
+            case map
+              link entries, name literal-map-entries
+
+              fork test, is-above(literal-map-entries.length, 0)
+                hold
+                  flex rendered-pairs, make list
+
+                  walk literal-map-entries
+                    take map-entry
+                    flex rendered-key, bare(owned(map-entry.key, st, facts))
+
+                    fork test, and(map-text-key, facts.context.text-keys)
+                      hold
+                        save rendered-key, 'TermKey::from({str-of(map-entry.key, st, facts)})'
+
+                    push(rendered-pairs, '({rendered-key}, {bare(owned(map-entry.value, st, facts))})')
+
+                  back 'let {map-mutable}{vname(let-name)}: TermMap<{map-key-type}, {map-val-type}\> = TermMap::from([{join-texts(rendered-pairs, ', ')}]);'
+
+            miss flex nothing, 0
+
+          back 'let {map-mutable}{vname(let-name)}: TermMap<{map-key-type}, {map-val-type}\> = TermMap::new();'
 
       # A HOST VALUE GIVEN A TYPE IS CHECKED HERE, as
       # `__termHost` does on TypeScript: a dynamic the host
@@ -11697,6 +11834,14 @@ task emit-assign
                   flex value
                     bare
                       box-unknown(map-val-type, assign-value, owned(assign-value, st, facts), facts)
+                  flex map-assign-name, variable-name-of(member-target)
+
+                  fork test
+                    and
+                      is-unequal(map-assign-name, '')
+                      st.owned-maps.has(map-assign-name)
+                    hold
+                      back '\{ let __index_value = {value}; let __index = {key}; {vname(map-assign-name)}.insert(__index, __index_value); \}'
 
                   back '\{ let __index_value = {value}; let __index = {key}; {emit-expr(member-target, st, facts)}.borrow_mut().insert(__index, __index_value); \}'
 
@@ -11947,6 +12092,10 @@ task emit-expression-statement
                   save key-init
                     'let __upsert_key = {bare(owned(update.key, st, facts))};'
                   save upsert, 'upsert(__upsert_key'
+
+              fork test, st.owned-maps.has(map-name)
+                hold
+                  back '\{ {key-init} let __upsert_fallback = {fallback}; let __upsert_step = {step}; let __value = {vname(map-name)}.{upsert}, __upsert_fallback); {write} \}'
 
               back '\{ {key-init} let __upsert_fallback = {fallback}; let __upsert_step = {step}; let mut __map = {vname(map-name)}.borrow_mut(); let __value = __map.{upsert}, __upsert_fallback); {write} \}'
 
@@ -12800,6 +12949,7 @@ task emit-parallel-for-each
       flex prev-fresh, st.emitting-fresh
       flex prev-lent, st.lent-names
       flex prev-owned, st.owned-names
+      flex prev-owned-maps, st.owned-maps
       flex prev-borrowed, st.borrowed-names
       flex prev-slice, st.slice-names
       flex prev-cells, st.cell-vars
@@ -12853,6 +13003,7 @@ task emit-parallel-for-each
       save st.emitting-fresh, false
       save st.lent-names, make hash
       save st.owned-names, make hash
+      save st.owned-maps, make hash
       save st.borrowed-names, make hash
       save st.slice-names, make hash
       save st.cell-vars, turn-cells
@@ -12887,6 +13038,7 @@ task emit-parallel-for-each
       save st.emitting-fresh, prev-fresh
       save st.lent-names, prev-lent
       save st.owned-names, prev-owned
+      save st.owned-maps, prev-owned-maps
       save st.borrowed-names, prev-borrowed
       save st.slice-names, prev-slice
       save st.cell-vars, prev-cells
@@ -16355,6 +16507,7 @@ task emit-function
       flex params, join-texts(param-texts, ', ')
       flex previous-lent, st.lent-names
       flex previous-owned, st.owned-names
+      flex previous-owned-maps, st.owned-maps
       flex previous-fresh, st.emitting-fresh
       flex previous-borrowed, st.borrowed-names
       flex previous-slices, st.slice-names
@@ -16387,7 +16540,26 @@ task emit-function
         take one
         owned.set(one.name, one.writes)
 
+      firm unboxed, analyze-unboxed-collections(node)
+
+      walk unboxed.lists.keys()
+        take list-name
+
+        fork test, and(not(st.cell-vars.has(list-name)), not(owned.has(list-name)))
+          hold
+            owned.set(list-name, unboxed.lists.get(list-name))
+
       save st.owned-names, owned
+      flex owned-maps, make hash
+
+      walk unboxed.maps.keys()
+        take map-name
+
+        fork test, not(st.cell-vars.has(map-name))
+          hold
+            owned-maps.set(map-name, unboxed.maps.get(map-name))
+
+      save st.owned-maps, owned-maps
       flex stack, make hash
 
       fork test
@@ -16416,6 +16588,13 @@ task emit-function
       walk entry.owned
         take one
         lent.set(one.name, 'write')
+
+      walk unboxed.lists.keys()
+        take list-name
+
+        fork test, not(st.cell-vars.has(list-name))
+          hold
+            lent.set(list-name, 'write')
 
       save st.lent-names, lent
 
@@ -16755,6 +16934,7 @@ task emit-function
       save st.fn-returns-array, previous-returns-array
       save st.lent-names, previous-lent
       save st.owned-names, previous-owned
+      save st.owned-maps, previous-owned-maps
       save st.emitting-fresh, previous-fresh
       save st.borrowed-names, previous-borrowed
       save st.slice-names, previous-slices
