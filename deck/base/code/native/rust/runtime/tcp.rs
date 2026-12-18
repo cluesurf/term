@@ -381,6 +381,10 @@ mod tcp {
         listener.is_secure()
     }
 
+    pub fn bound_port(listener: Listener) -> i64 {
+        listener.local_addr().map(|address| address.port() as i64).unwrap_or(0)
+    }
+
     // accept the next incoming connection, retrying transient accept or TLS-handshake errors instead of panicking
     pub async fn accept(listener: Listener) -> Connection {
         loop {

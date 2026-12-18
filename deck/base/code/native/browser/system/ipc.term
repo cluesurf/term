@@ -1,355 +1,38 @@
 # Browser local IPC implementation matching the exact signature
-# surface of `@term/base/native/node/system/ipc`. Bridges
-# endpoints across browser contexts via `BroadcastChannel` when
-# available, with a full duplex in-memory queue registry fallback
-# for same-context and headless execution. Internal: reached only
-# through `@term/base/system/ipc`.
+# surface of `@term/base/native/node/system/ipc`. Forwards to
+# the linked `system-ipc` runtime shim
+# (`runtime/system-ipc.ts`). Internal: reached only through
+# `@term/base/system/ipc`.
 mark stable
 
-bind host-browser-ipc-listen
-  mark private
-  take path, like text
-  like number
-
-  case browser
-    role typescript
-      await ((endpointPath: string): Promise<number> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = {
-          peerId: number
-          path: string
-          chunks: Uint8Array[]
-          readWaiters: Array<(chunk: Uint8Array) => void>
-          ended: boolean
-          channel: BroadcastChannel | null
-        }
-        type ServerRecord = {
-          path: string
-          pendingSockets: number[]
-          acceptWaiters: Array<(connId: number) => void>
-          channel: BroadcastChannel | null
-        }
-        type IpcRegistry = {
-          nextId: number
-          servers: Map<number, ServerRecord>
-          serversByPath: Map<string, number>
-          connections: Map<number, ConnRecord>
-        }
-        let registry = globalStore.__termBrowserSystemIpc as IpcRegistry | undefined
-        if (!registry) {
-          registry = {
-            nextId: 1,
-            servers: new Map(),
-            serversByPath: new Map(),
-            connections: new Map(),
-          }
-          globalStore.__termBrowserSystemIpc = registry
-        }
-        const serverId = registry.nextId++
-        let channel: BroadcastChannel | null = null
-        if (typeof BroadcastChannel !== 'undefined') {
-          try {
-            channel = new BroadcastChannel(`term-ipc:${endpointPath}`)
-          } catch {
-            channel = null
-          }
-        }
-        const serverRecord: ServerRecord = {
-          path: endpointPath,
-          pendingSockets: [],
-          acceptWaiters: [],
-          channel,
-        }
-        registry.servers.set(serverId, serverRecord)
-        registry.serversByPath.set(endpointPath, serverId)
-        return Promise.resolve(serverId)
-      })({path})
-
-bind host-browser-ipc-accept
-  mark private
-  take server-id, like number
-  take timeout-milliseconds, like number
-  like number
-
-  case browser
-    role typescript
-      await ((id: number, timeoutMs: number): Promise<number> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ServerRecord = {
-          pendingSockets: number[]
-          acceptWaiters: Array<(connId: number) => void>
-        }
-        type IpcRegistry = { servers: Map<number, ServerRecord> }
-        const registry = globalStore.__termBrowserSystemIpc as IpcRegistry | undefined
-        const record = registry?.servers.get(id)
-        if (!record) return Promise.resolve(0)
-        const queued = record.pendingSockets.shift()
-        if (queued !== undefined) return Promise.resolve(queued)
-        return new Promise<number>((resolve) => {
-          let settled = false
-          const onAccept = (connId: number) => {
-            if (settled) return
-            settled = true
-            clearTimeout(timer)
-            resolve(connId)
-          }
-          const timer = setTimeout(() => {
-            if (settled) return
-            settled = true
-            const index = record.acceptWaiters.indexOf(onAccept)
-            if (index >= 0) record.acceptWaiters.splice(index, 1)
-            resolve(0)
-          }, Math.max(1, timeoutMs))
-          record.acceptWaiters.push(onAccept)
-        })
-      })({server-id}, {timeout-milliseconds})
-
-bind host-browser-ipc-connect
-  mark private
-  take path, like text
-  take timeout-milliseconds, like number
-  like number
-
-  case browser
-    role typescript
-      await ((endpointPath: string, _timeoutMs: number): Promise<number> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = {
-          peerId: number
-          path: string
-          chunks: Uint8Array[]
-          readWaiters: Array<(chunk: Uint8Array) => void>
-          ended: boolean
-          channel: BroadcastChannel | null
-        }
-        type ServerRecord = {
-          path: string
-          pendingSockets: number[]
-          acceptWaiters: Array<(connId: number) => void>
-          channel: BroadcastChannel | null
-        }
-        type IpcRegistry = {
-          nextId: number
-          servers: Map<number, ServerRecord>
-          serversByPath: Map<string, number>
-          connections: Map<number, ConnRecord>
-        }
-        const registry = globalStore.__termBrowserSystemIpc as IpcRegistry | undefined
-        if (!registry) return Promise.resolve(0)
-        const serverId = registry.serversByPath.get(endpointPath)
-        if (serverId === undefined) return Promise.resolve(0)
-        const serverRecord = registry.servers.get(serverId)
-        if (!serverRecord) return Promise.resolve(0)
-        const clientId = registry.nextId++
-        const serverConnId = registry.nextId++
-        registry.connections.set(clientId, {
-          peerId: serverConnId,
-          path: endpointPath,
-          chunks: [],
-          readWaiters: [],
-          ended: false,
-          channel: null,
-        })
-        registry.connections.set(serverConnId, {
-          peerId: clientId,
-          path: endpointPath,
-          chunks: [],
-          readWaiters: [],
-          ended: false,
-          channel: null,
-        })
-        const waiter = serverRecord.acceptWaiters.shift()
-        if (waiter) {
-          waiter(serverConnId)
-        } else {
-          serverRecord.pendingSockets.push(serverConnId)
-        }
-        return Promise.resolve(clientId)
-      })({path}, {timeout-milliseconds})
-
-bind host-browser-ipc-write
-  mark private
-  take connection-id, like number
-  take payload, like bytes
-  like number
-
-  case browser
-    role typescript
-      await ((id: number, raw: Uint8Array): Promise<number> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = {
-          peerId: number
-          chunks: Uint8Array[]
-          readWaiters: Array<(chunk: Uint8Array) => void>
-          ended: boolean
-        }
-        type IpcRegistry = { connections: Map<number, ConnRecord> }
-        const registry = globalStore.__termBrowserSystemIpc as IpcRegistry | undefined
-        const record = registry?.connections.get(id)
-        if (!record || record.ended) return Promise.resolve(-1)
-        const peer = registry?.connections.get(record.peerId)
-        if (!peer || peer.ended) return Promise.resolve(-1)
-        const copy = Uint8Array.from(raw)
-        const waiter = peer.readWaiters.shift()
-        if (waiter) {
-          waiter(copy)
-        } else {
-          peer.chunks.push(copy)
-        }
-        return Promise.resolve(raw.length)
-      })({connection-id}, {payload})
-
-bind host-browser-ipc-read
-  mark private
-  take connection-id, like number
-  take maximum-bytes, like number
-  take timeout-milliseconds, like number
-  like bytes
-
-  case browser
-    role typescript
-      await ((id: number, maxBytes: number, timeoutMs: number): Promise<Uint8Array> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = {
-          chunks: Uint8Array[]
-          readWaiters: Array<(chunk: Uint8Array) => void>
-          ended: boolean
-        }
-        type IpcRegistry = { connections: Map<number, ConnRecord> }
-        const registry = globalStore.__termBrowserSystemIpc as IpcRegistry | undefined
-        const record = registry?.connections.get(id)
-        if (!record) return Promise.resolve(new Uint8Array(0))
-        const takeChunk = (chunk: Uint8Array): Uint8Array => {
-          if (maxBytes > 0 && chunk.length > maxBytes) {
-            const head = chunk.subarray(0, maxBytes)
-            const tail = chunk.subarray(maxBytes)
-            record.chunks.unshift(tail)
-            return Uint8Array.from(head)
-          }
-          return chunk
-        }
-        const existing = record.chunks.shift()
-        if (existing !== undefined) {
-          return Promise.resolve(takeChunk(existing))
-        }
-        if (record.ended) {
-          return Promise.resolve(new Uint8Array(0))
-        }
-        return new Promise<Uint8Array>((resolve) => {
-          let settled = false
-          const onData = (chunk: Uint8Array) => {
-            if (settled) return
-            settled = true
-            clearTimeout(timer)
-            resolve(takeChunk(chunk))
-          }
-          const timer = setTimeout(() => {
-            if (settled) return
-            settled = true
-            const index = record.readWaiters.indexOf(onData)
-            if (index >= 0) record.readWaiters.splice(index, 1)
-            resolve(new Uint8Array(0))
-          }, Math.max(1, timeoutMs))
-          record.readWaiters.push(onData)
-        })
-      })({connection-id}, {maximum-bytes}, {timeout-milliseconds})
-
-bind host-browser-ipc-close-connection
-  mark private
-  take connection-id, like number
-  like boolean
-
-  case browser
-    role typescript
-      await ((id: number): Promise<boolean> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = {
-          peerId: number
-          readWaiters: Array<(chunk: Uint8Array) => void>
-          ended: boolean
-          channel: BroadcastChannel | null
-        }
-        type IpcRegistry = { connections: Map<number, ConnRecord> }
-        const registry = globalStore.__termBrowserSystemIpc as IpcRegistry | undefined
-        const record = registry?.connections.get(id)
-        if (!record) return Promise.resolve(false)
-        registry!.connections.delete(id)
-        record.ended = true
-        while (record.readWaiters.length > 0) {
-          const waiter = record.readWaiters.shift()
-          if (waiter) waiter(new Uint8Array(0))
-        }
-        try { record.channel?.close() } catch {}
-        const peer = registry?.connections.get(record.peerId)
-        if (peer) {
-          peer.ended = true
-          while (peer.readWaiters.length > 0) {
-            const waiter = peer.readWaiters.shift()
-            if (waiter) waiter(new Uint8Array(0))
-          }
-        }
-        return Promise.resolve(true)
-      })({connection-id})
-
-bind host-browser-ipc-close-server
-  mark private
-  take server-id, like number
-  like boolean
-
-  case browser
-    role typescript
-      await ((id: number): Promise<boolean> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ServerRecord = {
-          path: string
-          acceptWaiters: Array<(connId: number) => void>
-          channel: BroadcastChannel | null
-        }
-        type IpcRegistry = {
-          servers: Map<number, ServerRecord>
-          serversByPath: Map<string, number>
-        }
-        const registry = globalStore.__termBrowserSystemIpc as IpcRegistry | undefined
-        const record = registry?.servers.get(id)
-        if (!record) return Promise.resolve(false)
-        registry!.servers.delete(id)
-        if (registry!.serversByPath.get(record.path) === id) {
-          registry!.serversByPath.delete(record.path)
-        }
-        while (record.acceptWaiters.length > 0) {
-          const waiter = record.acceptWaiters.shift()
-          if (waiter) waiter(0)
-        }
-        try { record.channel?.close() } catch {}
-        return Promise.resolve(true)
-      })({server-id})
+bind system-ipc, name 'global:system-ipc'
 
 task native-ipc-listen, mark async
   take path, like text
   like number
 
-  back host-browser-ipc-listen(path)
+  back system-ipc.listen(path, wait true)
 
 task native-ipc-accept, mark async
   take server-id, like number
   take timeout-milliseconds, like number
   like number
 
-  back host-browser-ipc-accept(server-id, timeout-milliseconds)
+  back system-ipc.accept(server-id, timeout-milliseconds, wait true)
 
 task native-ipc-connect, mark async
   take path, like text
   take timeout-milliseconds, like number
   like number
 
-  back host-browser-ipc-connect(path, timeout-milliseconds)
+  back system-ipc.connect(path, timeout-milliseconds, wait true)
 
 task native-ipc-write, mark async
   take connection-id, like number
   take payload, like bytes
   like number
 
-  back host-browser-ipc-write(connection-id, payload)
+  back system-ipc.write(connection-id, payload, wait true)
 
 task native-ipc-read, mark async
   take connection-id, like number
@@ -357,16 +40,20 @@ task native-ipc-read, mark async
   take timeout-milliseconds, like number
   like bytes
 
-  back host-browser-ipc-read(connection-id, maximum-bytes, timeout-milliseconds)
+  back
+    system-ipc.read connection-id
+      maximum-bytes
+      timeout-milliseconds
+      wait true
 
 task native-ipc-close-connection, mark async
   take connection-id, like number
   like boolean
 
-  back host-browser-ipc-close-connection(connection-id)
+  back system-ipc.close-connection(connection-id, wait true)
 
 task native-ipc-close-server, mark async
   take server-id, like number
   like boolean
 
-  back host-browser-ipc-close-server(server-id)
+  back system-ipc.close-server(server-id, wait true)

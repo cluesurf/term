@@ -119,4 +119,9 @@ const tcp = {
       server.close()
       setImmediate(ok)
     }),
+
+  boundPort: (server: Server): number => {
+    const bound = server.address()
+    return typeof bound === 'object' && bound !== null ? bound.port : 0
+  },
 }

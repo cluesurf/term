@@ -13,11 +13,6 @@
 // (note/project/term/compiler/codegen/browser.md, B4).
 const __bitSigned32 = (x: number): boolean => (x | 0) === x
 const __bitUnsigned32 = (x: number): boolean => x >>> 0 === x
-const __bitShiftable = (value: number, count: number): boolean =>
-  Number.isSafeInteger(value) &&
-  Number.isInteger(count) &&
-  count >= 0 &&
-  count < 64
 const __bitWide = (
   op: (a: bigint, b: bigint) => bigint,
   left: number,
@@ -30,47 +25,84 @@ const __bitWide = (
     ),
   )
 const bit = {
-  and: (left: number, right: number): number =>
-    __bitSigned32(left) && __bitSigned32(right)
-      ? left & right
-      : __bitUnsigned32(left) && __bitUnsigned32(right)
-        ? (left & right) >>> 0
-        : __bitWide((a, b) => a & b, left, right),
-  or: (left: number, right: number): number =>
-    __bitSigned32(left) && __bitSigned32(right)
-      ? left | right
-      : __bitUnsigned32(left) && __bitUnsigned32(right)
-        ? (left | right) >>> 0
-        : __bitWide((a, b) => a | b, left, right),
-  exclusiveOr: (left: number, right: number): number =>
-    __bitSigned32(left) && __bitSigned32(right)
-      ? left ^ right
-      : __bitUnsigned32(left) && __bitUnsigned32(right)
-        ? (left ^ right) >>> 0
-        : __bitWide((a, b) => a ^ b, left, right),
+  and: (left: number, right: number): number => {
+    if (__bitSigned32(left) && __bitSigned32(right)) {
+      return left & right
+    }
+    if (
+      (__bitUnsigned32(left) || __bitUnsigned32(right)) &&
+      Number.isFinite(left) &&
+      Number.isFinite(right)
+    ) {
+      return (left & right) >>> 0
+    }
+    return __bitWide((a, b) => a & b, left, right)
+  },
+  or: (left: number, right: number): number => {
+    if (__bitSigned32(left) && __bitSigned32(right)) {
+      return left | right
+    }
+    if (__bitUnsigned32(left) && __bitUnsigned32(right)) {
+      return (left | right) >>> 0
+    }
+    return __bitWide((a, b) => a | b, left, right)
+  },
+  exclusiveOr: (left: number, right: number): number => {
+    if (__bitSigned32(left) && __bitSigned32(right)) {
+      return left ^ right
+    }
+    if (__bitUnsigned32(left) && __bitUnsigned32(right)) {
+      return (left ^ right) >>> 0
+    }
+    return __bitWide((a, b) => a ^ b, left, right)
+  },
   not: (value: number): number =>
     __bitSigned32(value)
       ? ~value
       : Number(BigInt.asIntN(64, ~BigInt(Math.trunc(value)))),
   shiftLeft: (value: number, count: number): number => {
-    if (__bitShiftable(value, count)) {
-      const shifted = value * 2 ** count
-      if (Number.isSafeInteger(shifted)) return shifted + 0
+    if (count < 0 || count >= 64) {
+      return 0
     }
-    return __bitWide((a, b) => a << b, value, count)
+    const shiftCount = Math.trunc(count)
+    if (Number.isSafeInteger(value) && Number.isFinite(count)) {
+      const shifted = value * 2 ** shiftCount
+      if (Number.isSafeInteger(shifted)) {
+        return shifted + 0
+      }
+    }
+    return Number(
+      BigInt.asIntN(64, BigInt(Math.trunc(value)) << BigInt(shiftCount)),
+    )
   },
   // arithmetic (sign-preserving), matching the compiled backends
-  shiftRight: (value: number, count: number): number =>
-    __bitShiftable(value, count)
-      ? Math.floor(value / 2 ** count) + 0
-      : __bitWide((a, b) => a >> b, value, count),
-  shiftRightUnsigned: (value: number, count: number): number =>
-    __bitShiftable(value, count) && value >= 0
-      ? Math.floor(value / 2 ** count)
-      : Number(
-          BigInt.asUintN(64, BigInt(Math.trunc(value))) >>
-            BigInt(Math.trunc(count)),
-        ),
+  shiftRight: (value: number, count: number): number => {
+    if (count < 0) {
+      return 0
+    }
+    if (count >= 64) {
+      return value < 0 ? -1 : 0
+    }
+    const shiftCount = Math.trunc(count)
+    if (Number.isSafeInteger(value) && Number.isFinite(count)) {
+      return Math.floor(value / 2 ** shiftCount) + 0
+    }
+    return Number(
+      BigInt.asIntN(64, BigInt(Math.trunc(value)) >> BigInt(shiftCount)),
+    )
+  },
+  shiftRightUnsigned: (value: number, count: number): number => {
+    if (count < 0 || count >= 64) {
+      return 0
+    }
+    const shiftCount = Math.trunc(count)
+    if (Number.isSafeInteger(value) && value >= 0 && Number.isFinite(count)) {
+      return Math.floor(value / 2 ** shiftCount) + 0
+    }
+    return Number(
+      BigInt.asUintN(64, BigInt(Math.trunc(value))) >> BigInt(shiftCount),
+    )
+  },
   // A SIGNED 32-BIT MULTIPLY WITH WRAPAROUND. `Math.imul` exactly: the high bits are DISCARDED, which is what
   // the classic string hashes are defined in terms of. The other ops here are 64-bit; this one is deliberately not,
   // because a 64-bit product would give a different number and cyrb53 would stop being cyrb53.

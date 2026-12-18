@@ -36,4 +36,6 @@ object tcp {
     suspend fun close(socket: java.net.Socket) { socket.close() }
 
     suspend fun closeServer(server: java.net.ServerSocket) { server.close() }
+
+    fun boundPort(server: java.net.ServerSocket): Long = server.localPort.toLong()
 }

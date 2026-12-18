@@ -10,15 +10,15 @@
 // open, where a missing file cannot be papered over.
 //
 // Reached only through the public file API. See note/project/term/stdlib/native-async-file-and-server.md.
-import * as fs from 'node:fs/promises'
-import { constants as fsConstants } from 'node:fs'
-import * as os from 'node:os'
-import * as path from 'node:path'
+import * as aioFs from 'node:fs/promises'
+import { constants as aioFsConstants } from 'node:fs'
+import * as aioOs from 'node:os'
+import * as aioPath from 'node:path'
 import { randomUUID as aioRandomUuid } from 'node:crypto'
 
 // an open file: the node handle plus cursor, append mode, closed flag, and streaming UTF-8 decoder.
-type Handle = {
-  file: fs.FileHandle | null
+type AioHandle = {
+  file: aioFs.FileHandle | null
   at: number
   append: boolean
   closed: boolean
@@ -26,20 +26,20 @@ type Handle = {
 }
 // a reader keeps one streaming decoder, so a character whose bytes a chunk boundary splits is held until the next
 // chunk completes it (decision 067 section 3, term-self-host-001-0380)
-type Reader = {
-  file: fs.FileHandle
+type AioReader = {
+  file: aioFs.FileHandle
   at: number
   left: number | undefined
   decoder: TextDecoder
 }
-type Writer = { file: fs.FileHandle; at: number }
+type AioWriter = { file: aioFs.FileHandle; at: number }
 
 const aio = {
   // ---- whole file ----
 
   fileRead: async (at: string): Promise<string> => {
     try {
-      return await fs.readFile(at, 'utf8')
+      return await aioFs.readFile(at, 'utf8')
     } catch {
       return ''
     }
@@ -47,7 +47,7 @@ const aio = {
 
   fileReadBytes: async (at: string): Promise<Uint8Array> => {
     try {
-      return new Uint8Array(await fs.readFile(at))
+      return new Uint8Array(await aioFs.readFile(at))
     } catch {
       return new Uint8Array()
     }
@@ -55,7 +55,7 @@ const aio = {
 
   fileWrite: async (at: string, data: string): Promise<void> => {
     try {
-      await fs.writeFile(at, data)
+      await aioFs.writeFile(at, data)
     } catch {
       return
     }
@@ -66,7 +66,7 @@ const aio = {
     data: Uint8Array,
   ): Promise<void> => {
     try {
-      await fs.writeFile(at, data)
+      await aioFs.writeFile(at, data)
     } catch {
       return
     }
@@ -74,7 +74,7 @@ const aio = {
 
   fileAppend: async (at: string, data: string): Promise<void> => {
     try {
-      await fs.appendFile(at, data)
+      await aioFs.appendFile(at, data)
     } catch {
       return
     }
@@ -87,9 +87,9 @@ const aio = {
   ): Promise<void> => {
     try {
       if (deep) {
-        await fs.cp(from, to, { recursive: true })
+        await aioFs.cp(from, to, { recursive: true })
       } else {
-        await fs.copyFile(from, to)
+        await aioFs.copyFile(from, to)
       }
     } catch {
       return
@@ -98,7 +98,7 @@ const aio = {
 
   fileMove: async (from: string, to: string): Promise<void> => {
     try {
-      await fs.rename(from, to)
+      await aioFs.rename(from, to)
     } catch {
       return
     }
@@ -106,7 +106,7 @@ const aio = {
 
   fileRemove: async (at: string, deep: boolean): Promise<void> => {
     try {
-      await fs.rm(at, { recursive: deep, force: true })
+      await aioFs.rm(at, { recursive: deep, force: true })
     } catch {
       return
     }
@@ -116,10 +116,10 @@ const aio = {
   fileTest: async (at: string, kind: string): Promise<boolean> => {
     try {
       if (kind === 'link') {
-        return (await fs.lstat(at)).isSymbolicLink()
+        return (await aioFs.lstat(at)).isSymbolicLink()
       }
 
-      const stats = await fs.stat(at)
+      const stats = await aioFs.stat(at)
 
       switch (kind) {
         case '':
@@ -145,9 +145,9 @@ const aio = {
   ): Promise<void> => {
     try {
       if (hard) {
-        await fs.link(from, to)
+        await aioFs.link(from, to)
       } else {
-        await fs.symlink(from, to)
+        await aioFs.symlink(from, to)
       }
     } catch {
       return
@@ -156,7 +156,7 @@ const aio = {
 
   linkRead: async (at: string): Promise<string> => {
     try {
-      return await fs.readlink(at)
+      return await aioFs.readlink(at)
     } catch {
       return ''
     }
@@ -166,7 +166,7 @@ const aio = {
 
   permissionRead: async (at: string): Promise<number> => {
     try {
-      return (await fs.stat(at)).mode
+      return (await aioFs.stat(at)).mode
     } catch {
       return 0
     }
@@ -174,7 +174,7 @@ const aio = {
 
   permissionWrite: async (at: string, mode: number): Promise<void> => {
     try {
-      await fs.chmod(at, mode)
+      await aioFs.chmod(at, mode)
     } catch {
       return
     }
@@ -182,7 +182,7 @@ const aio = {
 
   ownerUser: async (at: string): Promise<number> => {
     try {
-      return (await fs.stat(at)).uid
+      return (await aioFs.stat(at)).uid
     } catch {
       return 0
     }
@@ -190,7 +190,7 @@ const aio = {
 
   ownerGroup: async (at: string): Promise<number> => {
     try {
-      return (await fs.stat(at)).gid
+      return (await aioFs.stat(at)).gid
     } catch {
       return 0
     }
@@ -202,7 +202,7 @@ const aio = {
     group: number,
   ): Promise<void> => {
     try {
-      await fs.chown(at, user, group)
+      await aioFs.chown(at, user, group)
     } catch {
       return
     }
@@ -217,16 +217,16 @@ const aio = {
     prefix: string,
     suffix: string,
   ): Promise<string> => {
-    const at = path.join(
-      os.tmpdir(),
+    const at = aioPath.join(
+      aioOs.tmpdir(),
       `${prefix}${aioRandomUuid()}${suffix}`,
     )
 
     try {
       if (kind === 'directory') {
-        await fs.mkdir(at, { recursive: true })
+        await aioFs.mkdir(at, { recursive: true })
       } else {
-        await fs.writeFile(at, '')
+        await aioFs.writeFile(at, '')
       }
     } catch {
       return ''
@@ -244,7 +244,7 @@ const aio = {
     create: boolean,
     append: boolean,
     clear: boolean,
-  ): Promise<Handle> => {
+  ): Promise<AioHandle> => {
     if (!read && !write) {
       throw new Error('Invalid open-mode: read or write must be true')
     }
@@ -257,22 +257,22 @@ const aio = {
 
     let flags =
       read && write
-        ? fsConstants.O_RDWR
+        ? aioFsConstants.O_RDWR
         : write
-          ? fsConstants.O_WRONLY
-          : fsConstants.O_RDONLY
+          ? aioFsConstants.O_WRONLY
+          : aioFsConstants.O_RDONLY
 
     if (create) {
-      flags |= fsConstants.O_CREAT
+      flags |= aioFsConstants.O_CREAT
     }
     if (clear) {
-      flags |= fsConstants.O_TRUNC
+      flags |= aioFsConstants.O_TRUNC
     }
     if (append) {
-      flags |= fsConstants.O_APPEND
+      flags |= aioFsConstants.O_APPEND
     }
 
-    const file = await fs.open(at, flags)
+    const file = await aioFs.open(at, flags)
 
     return {
       file,
@@ -283,7 +283,7 @@ const aio = {
     }
   },
 
-  handleClose: async (held: Handle): Promise<void> => {
+  handleClose: async (held: AioHandle): Promise<void> => {
     if (held.closed || !held.file) {
       return
     }
@@ -293,7 +293,7 @@ const aio = {
     await opened.close()
   },
 
-  handleRead: async (held: Handle, size: number): Promise<string> => {
+  handleRead: async (held: AioHandle, size: number): Promise<string> => {
     if (held.closed || !held.file) {
       throw new Error('EBADF: bad file descriptor, read')
     }
@@ -317,7 +317,7 @@ const aio = {
     }
   },
 
-  handleReadBytes: async (held: Handle, size: number): Promise<Uint8Array> => {
+  handleReadBytes: async (held: AioHandle, size: number): Promise<Uint8Array> => {
     if (held.closed || !held.file) {
       throw new Error('EBADF: bad file descriptor, read')
     }
@@ -332,7 +332,7 @@ const aio = {
     return new Uint8Array(buffer.buffer, buffer.byteOffset, got.bytesRead)
   },
 
-  handleWrite: async (held: Handle, data: string): Promise<number> => {
+  handleWrite: async (held: AioHandle, data: string): Promise<number> => {
     if (held.closed || !held.file) {
       throw new Error('EBADF: bad file descriptor, write')
     }
@@ -349,7 +349,7 @@ const aio = {
 
   // `frame` is 'start' (absolute), 'relative' (from the cursor) or 'end' (back from the end)
   handleSeek: async (
-    held: Handle,
+    held: AioHandle,
     offset: number,
     frame: string,
   ): Promise<void> => {
@@ -366,14 +366,14 @@ const aio = {
     held.decoder = new TextDecoder('utf-8', { ignoreBOM: true })
   },
 
-  handleFlush: async (held: Handle): Promise<void> => {
+  handleFlush: async (held: AioHandle): Promise<void> => {
     if (held.closed || !held.file) {
       throw new Error('EBADF: bad file descriptor, flush')
     }
     await held.file.datasync()
   },
 
-  handleClear: async (held: Handle, size: number): Promise<void> => {
+  handleClear: async (held: AioHandle, size: number): Promise<void> => {
     if (held.closed || !held.file) {
       throw new Error('EBADF: bad file descriptor, clear')
     }
@@ -389,8 +389,8 @@ const aio = {
     at: string,
     start: number,
     size: number,
-  ): Promise<Reader> => ({
-    file: await fs.open(at, 'r'),
+  ): Promise<AioReader> => ({
+    file: await aioFs.open(at, 'r'),
     at: Math.max(0, start),
     left: size > 0 ? size : undefined,
     // ignoreBOM keeps a leading byte order mark in the text, as Buffer's decode did
@@ -400,7 +400,7 @@ const aio = {
   // the next chunk, or '' at the end of the stream (or of the window). A chunk ends before an incomplete character,
   // whose bytes the decoder holds for the next one; at the end the held bytes are flushed (as U+FFFD, being
   // incomplete). A chunk that decoded to nothing while bytes were read reads on, so '' only ever means the end
-  readerNext: async (stream: Reader): Promise<string> => {
+  readerNext: async (stream: AioReader): Promise<string> => {
     try {
       while (true) {
         if (stream.left !== undefined && stream.left <= 0) {
@@ -438,7 +438,7 @@ const aio = {
     }
   },
 
-  readerReadBytes: async (stream: Reader): Promise<Uint8Array> => {
+  readerReadBytes: async (stream: AioReader): Promise<Uint8Array> => {
     try {
       if (stream.left !== undefined && stream.left <= 0) {
         return new Uint8Array(0)
@@ -462,7 +462,7 @@ const aio = {
     }
   },
 
-  readerClose: async (stream: Reader): Promise<void> => {
+  readerClose: async (stream: AioReader): Promise<void> => {
     try {
       await stream.file.close()
     } catch {
@@ -470,13 +470,13 @@ const aio = {
     }
   },
 
-  writerOpen: async (at: string, append: boolean): Promise<Writer> => {
-    const file = await fs.open(at, append ? 'a' : 'w')
+  writerOpen: async (at: string, append: boolean): Promise<AioWriter> => {
+    const file = await aioFs.open(at, append ? 'a' : 'w')
 
     return { file, at: append ? (await file.stat()).size : 0 }
   },
 
-  writerPush: async (stream: Writer, data: string): Promise<void> => {
+  writerPush: async (stream: AioWriter, data: string): Promise<void> => {
     try {
       const put = await stream.file.write(data, stream.at, 'utf8')
       stream.at += put.bytesWritten
@@ -485,7 +485,7 @@ const aio = {
     }
   },
 
-  writerClose: async (stream: Writer): Promise<void> => {
+  writerClose: async (stream: AioWriter): Promise<void> => {
     try {
       await stream.file.close()
     } catch {
