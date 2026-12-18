@@ -274,4 +274,57 @@ object octets {
     }
 
     fun builderFinish(handle: TermByteBuilder): ByteArray = handle.finish()
+
+    fun tryDecodeTextBox(value: ByteArray): Any =
+        tryDecodeUtf8(value) ?: (Unit as Any)
+
+    fun tryFromHexBox(text: String): Any =
+        tryFromHex(text) ?: (Unit as Any)
+
+    fun tryFromBase64Box(text: String): Any =
+        tryFromBase64(text) ?: (Unit as Any)
+
+    fun tryIsPresent(value: Any?): Boolean =
+        value != Unit && value != null
+
+    fun tryAsText(value: Any?): String =
+        (value as? String) ?: ""
+
+    fun tryAsBytes(value: Any?): ByteArray =
+        (value as? ByteArray) ?: ByteArray(0)
+
+    fun allocate(count: Long): ByteArray =
+        ByteArray(if (count <= 0L) 0 else count.toInt())
+
+    fun byteAt(value: ByteArray, index: Long): Long {
+        val at = index.toInt()
+        return if (index < 0L || at >= value.size) -1L else (value[at].toInt() and 255).toLong()
+    }
+
+    fun toByteList(value: ByteArray): MutableList<Long> =
+        value.map { item -> (item.toInt() and 255).toLong() }.toMutableList()
+
+    fun fromByteList(values: List<Long>): ByteArray =
+        ByteArray(values.size) { index -> (values[index] and 255L).toByte() }
+
+    fun utf8ByteLength(value: String): Long {
+        val units = value.length
+        var bytes = 0L
+        var index = 0
+        while (index < units) {
+            val code = value[index].code
+            if (code < 0x80) {
+                bytes += 1L
+            } else if (code < 0x800) {
+                bytes += 2L
+            } else if (code in 0xD800..0xDBFF && index + 1 < units && value[index + 1].code in 0xDC00..0xDFFF) {
+                bytes += 4L
+                index += 1
+            } else {
+                bytes += 3L
+            }
+            index += 1
+        }
+        return bytes
+    }
 }

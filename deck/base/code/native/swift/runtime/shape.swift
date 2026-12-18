@@ -37,4 +37,52 @@ enum shape {
         }
     }
     static func isPresent(_ value: Any?) -> Bool { value != nil }
+
+    static func hashLookup<K: Hashable, V, R>(
+        _ map: SeedMap<K, V>,
+        _ key: K,
+        _ onFound: (V) -> R,
+        _ missing: R
+    ) -> R {
+        if let value = map.data[key] {
+            return onFound(value)
+        }
+        return missing
+    }
+
+    static func hashLookupOr<K: Hashable, V>(
+        _ map: SeedMap<K, V>,
+        _ key: K,
+        _ fallback: V
+    ) -> V {
+        return map.data[key] ?? fallback
+    }
+
+    static func hashClear<K: Hashable, V>(_ map: SeedMap<K, V>) -> SeedMap<K, V> {
+        map.data = SeedOrdered()
+        return map
+    }
+
+    static func hashMapValues<K: Hashable, V, W>(
+        _ source: SeedMap<K, V>,
+        _ target: SeedMap<K, W>,
+        _ transform: (V) -> W
+    ) -> SeedMap<K, W> {
+        for (entryKey, entryValue) in source.data {
+            target.setting(entryKey, transform(entryValue))
+        }
+        return target
+    }
+
+    static func hashFoldEntries<K: Hashable, V, S>(
+        _ map: SeedMap<K, V>,
+        _ initial: S,
+        _ combine: (S, K, V) -> S
+    ) -> S {
+        var state = initial
+        for (entryKey, entryValue) in map.data {
+            state = combine(state, entryKey, entryValue)
+        }
+        return state
+    }
 }
