@@ -310,6 +310,17 @@ enum job {
         return job.result
     }
 
+    static func hasRaised(_ job: SeedJob) -> Bool {
+        job.error != nil
+    }
+
+    static func raised(_ job: SeedJob) -> TermException {
+        if let err = job.error {
+            return termException(err)
+        }
+        return termException("a job that did not fail was asked for its raise")
+    }
+
     static func cancel(_ job: SeedJob) {
         job.task?.cancel()
         job.settle("cancelled", (), nil)

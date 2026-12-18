@@ -1,7 +1,5 @@
-# Browser QUIC and HTTP/3 transport bindings. Wraps the browser
-# `WebTransport` API and `fetch` (reporting the real negotiated
-# protocol via Resource Timing when available, never hardcoding
-# `h3`) behind the uniform Term QUIC / HTTP/3 contract.
+# Browser QUIC and HTTP/3 transport bindings over the linked
+# `network-quic` runtime shim (`runtime/network-quic.ts`).
 # Internal: reached only through `@term/base/network/quic`.
 bind quic-endpoint-handle, name 'any'
   mark type
@@ -12,28 +10,22 @@ bind quic-connection-handle, name 'any'
 bind quic-stream-handle, name 'any'
   mark type
 
+bind network-quic, name 'global:network-quic'
+
 load @term/base/bytes
   find bytes
 
 load @term/base/hash
   find hash
 
-bind native-quic-make-endpoint
+task native-quic-make-endpoint
   take host, like text
   take port, like number
   like quic-endpoint-handle
 
-  case browser
-    role typescript
-      ({
-        kind: "browser-webtransport-endpoint",
-        host: {host},
-        port: {port},
-        supported: typeof (globalThis as any).WebTransport === "function",
-      })
+  back network-quic.make-endpoint(read(host), port)
 
-bind native-quic-open-connection
-  mark async
+task native-quic-open-connection, mark async
   take host, like text
   take port, like number
   take protocol, like text
@@ -41,83 +33,31 @@ bind native-quic-open-connection
   take verify-peer, like boolean
   like quic-connection-handle
 
-  case browser
-    role typescript
-      (async (remoteHost: string, remotePort: number, alpn: string, timeoutMs: number, _verifyPeer: boolean) => {
-        const WebTransportCtor = (globalThis as any).WebTransport;
-        if (typeof WebTransportCtor !== "function") {
-          throw new Error("WebTransport API is not available in this browser runtime");
-        }
-        const targetUrl = "https://" + remoteHost + ":" + String(remotePort);
-        const transport = new WebTransportCtor(targetUrl);
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => {
-            try { transport.close({ closeCode: 0, reason: "timeout" }); } catch {}
-            reject(new Error("WebTransport QUIC connection timed out"));
-          }, Math.max(100, Math.trunc(timeoutMs)));
-          Promise.resolve(transport.ready).then(
-            () => {
-              clearTimeout(timer);
-              resolve();
-            },
-            (err: unknown) => {
-              clearTimeout(timer);
-              reject(err);
-            },
-          );
-        });
-        return {
-          kind: "browser-webtransport-connection",
-          transport,
-          host: remoteHost,
-          port: remotePort,
-          protocol: alpn || "h3",
-        };
-      })({host}, {port}, {protocol}, {timeout-milliseconds}, {verify-peer})
+  back
+    network-quic.open-connection
+      read(host)
+      port
+      protocol
+      timeout-milliseconds
+      verify-peer
+      wait true
 
-bind native-quic-open-stream
-  mark async
+task native-quic-open-stream, mark async
   take connection, like quic-connection-handle
   take bidirectional, like boolean
   like quic-stream-handle
 
-  case browser
-    role typescript
-      (async (conn: any, isBidirectional: boolean) => {
-        if (!conn || !conn.transport) {
-          throw new Error("WebTransport connection handle is not open");
-        }
-        const stream = isBidirectional
-          ? await conn.transport.createBidirectionalStream()
-          : await conn.transport.createUnidirectionalStream();
-        return {
-          kind: "browser-webtransport-stream",
-          connection: conn,
-          stream,
-          bidirectional: isBidirectional,
-          open: true,
-        };
-      })({connection}, {bidirectional})
+  back network-quic.open-stream(connection, bidirectional, wait true)
 
-bind native-quic-close-connection
-  mark async
+task native-quic-close-connection, mark async
   take connection, like quic-connection-handle
   take error-code, like number
   take reason, like text
   like void
 
-  case browser
-    role typescript
-      (async (conn: any, code: number, reasonText: string): Promise<void> => {
-        if (conn && conn.transport && typeof conn.transport.close === "function") {
-          try {
-            conn.transport.close({ closeCode: Math.max(0, Math.trunc(code)), reason: reasonText });
-          } catch {}
-        }
-      })({connection}, {error-code}, {reason})
+  network-quic.close-connection connection, error-code, reason, wait true
 
-bind native-http3-send
-  mark async
+task native-http3-send, mark async
   take method, like text
   take url, like text
   take header
@@ -129,45 +69,11 @@ bind native-http3-send
   take verify-peer, like boolean
   like list, like text
 
-  case browser
-    role typescript
-      (async (httpMethod: string, targetUrl: string, headersMap: Map<string, string>, payload: Uint8Array, timeoutMs: number, _verifyPeer: boolean): Promise<string[]> => {
-        try {
-          const headerRecord: Record<string, string> = {};
-          for (const [k, v] of headersMap) {
-            headerRecord[k] = v;
-          }
-          const init: RequestInit = {
-            method: httpMethod,
-            headers: headerRecord,
-            signal: AbortSignal.timeout(Math.max(100, Math.trunc(timeoutMs))),
-          };
-          if (payload.length > 0 && httpMethod !== "GET" && httpMethod !== "HEAD") {
-            init.body = payload;
-          }
-          const response = await fetch(targetUrl, init);
-          const rawBuffer = new Uint8Array(await response.arrayBuffer());
-          let binary = "";
-          for (let i = 0; i < rawBuffer.length; i += 1) {
-            binary += String.fromCharCode(rawBuffer[i]);
-          }
-          const bodyBase64 = btoa(binary);
-          let negotiated = "unknown";
-          if (typeof performance !== "undefined" && typeof performance.getEntriesByName === "function") {
-            const entries = performance.getEntriesByName(targetUrl);
-            const last = entries.length > 0 ? (entries[entries.length - 1] as any) : null;
-            if (last && typeof last.nextHopProtocol === "string" && last.nextHopProtocol.length > 0) {
-              negotiated = last.nextHopProtocol;
-            }
-          }
-          const out: string[] = ["ok", String(response.status), negotiated, bodyBase64];
-          response.headers.forEach((value, key) => {
-            out.push(key.toLowerCase());
-            out.push(value);
-          });
-          return out;
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : String(err);
-          return ["error", message];
-        }
-      })({method}, {url}, {header}, {body}, {timeout-milliseconds}, {verify-peer})
+  back
+    network-quic.http3-send method
+      url
+      header
+      body
+      timeout-milliseconds
+      verify-peer
+      wait true

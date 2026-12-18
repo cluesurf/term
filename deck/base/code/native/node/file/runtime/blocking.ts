@@ -1,45 +1,185 @@
-// Whole-path file calls for node that never await, over fs's *Sync calls. `statPath` and `listPath` build the emitted
-// `StatRaw` and `EntryRaw` records directly (the shim is prepended to the module that declares them, so the types are
-// in scope), one call each. `changed` is `mtimeMs`, which keeps the fraction.
+// Whole-path file calls for Node that never await, over `node:fs` `*Sync`
+// calls. `readPath` and `listPath` return `[code, step, text, ...]` with empty
+// refusal fields when carried out; `readBytesPath` and `readInput` return
+// `{ refusal, step, note, body }` matching `BytesRaw`; `statPath` returns
+// `{ kind, size, changed, inode }` matching `StatRaw`.
 //
-// The import is NOT called `fs`: the prelude puts every shim's imports in one scope and keeps the first `fs` it meets,
-// and a program that also loads the asynchronous file module has `fs` as `node:fs/promises`, so `fs.existsSync` was
-// not a function.
-//
-// Reached only through the public file/blocking API, which has already ruled out a missing path.
+// The import is named `blockingFs` so prelude concatenation never collides
+// with `node:fs/promises`. Reached only through `@term/base/file/blocking`.
 import * as blockingFs from 'node:fs'
 
-const blocking = {
-  readPath: (at: string): string => blockingFs.readFileSync(at, 'utf8'),
+type BlockingBytesRaw = {
+  refusal: string
+  step: string
+  note: string
+  body: Uint8Array
+}
 
-  // a symbolic link is followed, so a link to nothing is not there
+type BlockingStatRaw = {
+  kind: string
+  size: number
+  changed: number
+  inode: number
+}
+
+const blockingRefusal = (problem: unknown): Array<string> => {
+  const err = problem as { code?: unknown; syscall?: unknown } | null
+  const code =
+    typeof err?.code === 'string' && err.code !== '' ? err.code : '?'
+  const step = typeof err?.syscall === 'string' ? err.syscall : ''
+  const text = problem instanceof Error ? problem.message : String(problem)
+  return [code, step, text]
+}
+
+const blockingRefusedBytes = (problem: unknown): BlockingBytesRaw => {
+  const [refusal, step, note] = blockingRefusal(problem)
+  return {
+    refusal: refusal ?? '?',
+    step: step ?? '',
+    note: note ?? '',
+    body: new Uint8Array(0),
+  }
+}
+
+const blocking = {
+  readPath: (at: string): Array<string> => {
+    try {
+      const body = blockingFs.readFileSync(at, 'utf8')
+      return ['', '', '', body]
+    } catch (problem: unknown) {
+      return blockingRefusal(problem)
+    }
+  },
+
+  readBytesPath: (at: string): BlockingBytesRaw => {
+    try {
+      const buffer = blockingFs.readFileSync(at)
+      return {
+        refusal: '',
+        step: '',
+        note: '',
+        body: Uint8Array.from(buffer),
+      }
+    } catch (problem: unknown) {
+      return blockingRefusedBytes(problem)
+    }
+  },
+
+  readInput: (): BlockingBytesRaw => {
+    try {
+      const buffer = blockingFs.readFileSync(0)
+      return {
+        refusal: '',
+        step: '',
+        note: '',
+        body: Uint8Array.from(buffer),
+      }
+    } catch (problem: unknown) {
+      return blockingRefusedBytes(problem)
+    }
+  },
+
   existsPath: (at: string): boolean => blockingFs.existsSync(at),
 
-  statPath: (
-    at: string,
-  ): { kind: string; size: number; changed: number } => {
+  statPath: (at: string): BlockingStatRaw => {
     const stats = blockingFs.statSync(at)
     const kind = stats.isDirectory()
       ? 'directory'
       : stats.isFile()
         ? 'file'
         : 'other'
-
-    return { kind, size: stats.size, changed: stats.mtimeMs }
+    return {
+      kind,
+      size: stats.size,
+      changed: stats.mtimeMs,
+      inode: stats.ino,
+    }
   },
 
-  // the platform's own order, no `.` or `..`, each kind the entry's own with links not followed
-  listPath: (at: string): { name: string; kind: string }[] =>
-    blockingFs.readdirSync(at, { withFileTypes: true }).map(entry => ({
-      name: entry.name,
-      kind: entry.isDirectory()
+  listPath: (at: string): Array<string> => {
+    let entries: Array<blockingFs.Dirent>
+    try {
+      entries = blockingFs.readdirSync(at, { withFileTypes: true })
+    } catch (problem: unknown) {
+      return blockingRefusal(problem)
+    }
+
+    const out: Array<string> = ['', '', '']
+    for (const entry of entries) {
+      const kind = entry.isDirectory()
         ? 'directory'
         : entry.isSymbolicLink()
           ? 'link'
           : entry.isFile()
             ? 'file'
-            : 'other',
-    })),
+            : 'other'
+      out.push(entry.name)
+      out.push(kind)
+    }
+    return out
+  },
 
   realPath: (at: string): string => blockingFs.realpathSync(at),
+
+  kindPath: (at: string): string => {
+    try {
+      const own = blockingFs.lstatSync(at)
+      if (own.isSymbolicLink()) {
+        return 'link'
+      }
+      if (own.isDirectory()) {
+        return 'directory'
+      }
+      if (own.isFile()) {
+        return 'file'
+      }
+      return 'other'
+    } catch {
+      return ''
+    }
+  },
+
+  renamePath: (from: string, to: string): boolean => {
+    try {
+      blockingFs.renameSync(from, to)
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  removeFolderPath: (at: string): boolean => {
+    try {
+      blockingFs.rmdirSync(at)
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  linkPath: (target: string, at: string): boolean => {
+    try {
+      blockingFs.symlinkSync(target, at, 'junction')
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  writePath: (at: string, body: string): boolean => {
+    try {
+      blockingFs.writeFileSync(at, body)
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  readLinkPath: (at: string): string => {
+    try {
+      return blockingFs.readlinkSync(at)
+    } catch {
+      return ''
+    }
+  },
 }

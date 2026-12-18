@@ -1,7 +1,10 @@
 # Cloudflare Workers Queues bindings (`Queue` producer and
-# `Message` consumer). Thin, uniform Term wrapper over the
-# Workers Queues runtime binding with zero `dock load` leaks.
+# `Message` consumer). Forwards to the linked `cloudflare-queue`
+# runtime shim (`runtime/cloudflare-queue.ts`) with zero inline
+# `role` blocks.
 mark stable
+
+bind cloudflare-queue, name 'global:cloudflare-queue'
 
 load @term/base/maybe
   find maybe
@@ -19,6 +22,7 @@ form queue-producer
 form queue-send-options
   link content-type, like text
     fall text 'text'
+
   link delay-seconds, like number
     fall code 0
 
@@ -29,128 +33,6 @@ form queue-message
   link body, like text
   link attempts, like number
   link dock, like dynamic
-
-# ---- platform bindings ----
-bind cf-queue-send
-  mark async
-  take dock, like dynamic
-  take body, like text
-  take content-type, like text
-  take delay-seconds, like number
-  like void
-
-  case cloudflare
-    role typescript
-      (async (dock: any, body: string, ct: string, delay: number): Promise<void> => {
-        const opts: Record<string, unknown> = {};
-        if (ct.length > 0) opts.contentType = ct;
-        if (delay > 0) opts.delaySeconds = delay;
-        if (Object.keys(opts).length > 0) {
-          await dock.send(body, opts);
-        } else {
-          await dock.send(body);
-        }
-      })({dock}, {body}, {content-type}, {delay-seconds})
-  case node
-    role typescript
-      (async (dock: any, body: string, ct: string, delay: number): Promise<void> => {
-        const opts: Record<string, unknown> = {};
-        if (ct.length > 0) opts.contentType = ct;
-        if (delay > 0) opts.delaySeconds = delay;
-        if (Object.keys(opts).length > 0) {
-          await dock.send(body, opts);
-        } else {
-          await dock.send(body);
-        }
-      })({dock}, {body}, {content-type}, {delay-seconds})
-
-bind cf-queue-send-batch
-  mark async
-  take dock, like dynamic
-  take bodies, like list, like text
-  take content-type, like text
-  like void
-
-  case cloudflare
-    role typescript
-      (async (dock: any, bodies: string[], ct: string): Promise<void> => {
-        const batch = bodies.map((body) => (ct.length > 0 ? { body, contentType: ct } : { body }));
-        await dock.sendBatch(batch);
-      })({dock}, {bodies}, {content-type})
-  case node
-    role typescript
-      (async (dock: any, bodies: string[], ct: string): Promise<void> => {
-        const batch = bodies.map((body) => (ct.length > 0 ? { body, contentType: ct } : { body }));
-        await dock.sendBatch(batch);
-      })({dock}, {bodies}, {content-type})
-
-bind cf-queue-ack
-  take dock, like dynamic
-  like void
-
-  case cloudflare
-    role typescript
-      ({dock} as { ack(): void }).ack()
-  case node
-    role typescript
-      ({dock} as { ack(): void }).ack()
-
-bind cf-queue-retry
-  take dock, like dynamic
-  take delay-seconds, like number
-  like void
-
-  case cloudflare
-    role typescript
-      ((dock: any, delay: number): void => {
-        if (delay > 0) {
-          dock.retry({ delaySeconds: delay });
-        } else {
-          dock.retry();
-        }
-      })({dock}, {delay-seconds})
-  case node
-    role typescript
-      ((dock: any, delay: number): void => {
-        if (delay > 0) {
-          dock.retry({ delaySeconds: delay });
-        } else {
-          dock.retry();
-        }
-      })({dock}, {delay-seconds})
-
-bind cf-queue-message-id
-  take raw, like dynamic
-  like text
-
-  case cloudflare
-    role typescript
-      String(({raw} as any)?.id ?? "")
-  case node
-    role typescript
-      String(({raw} as any)?.id ?? "")
-
-bind cf-queue-message-body
-  take raw, like dynamic
-  like text
-
-  case cloudflare
-    role typescript
-      (typeof ({raw} as any)?.body === "string" ? ({raw} as any).body : JSON.stringify(({raw} as any)?.body ?? ""))
-  case node
-    role typescript
-      (typeof ({raw} as any)?.body === "string" ? ({raw} as any).body : JSON.stringify(({raw} as any)?.body ?? ""))
-
-bind cf-queue-message-attempts
-  take raw, like dynamic
-  like number
-
-  case cloudflare
-    role typescript
-      Number(({raw} as any)?.attempts ?? 1)
-  case node
-    role typescript
-      Number(({raw} as any)?.attempts ?? 1)
 
 # ---- public Queue API ----
 # Wrap a Workers Queue producer binding (`env.<NAME>`) into a
@@ -169,9 +51,9 @@ task queue-message-from-raw
 
   back
     make queue-message
-      bind id, cf-queue-message-id(raw)
-      bind body, cf-queue-message-body(raw)
-      bind attempts, cf-queue-message-attempts(raw)
+      bind id, cloudflare-queue.message-id(raw)
+      bind body, cloudflare-queue.message-body(raw)
+      bind attempts, cloudflare-queue.message-attempts(raw)
       bind dock, raw
 
 # Publish a single message body onto the queue with optional
@@ -183,18 +65,24 @@ task queue-send, mark async
     fall make none
   like void
 
-  flex ct, 'text'
-  flex delay, 0
+  flex content-type, 'text'
+  flex delay-seconds, 0
 
   sift options
     case some
-      link opts
-      save ct, opts.content-type
-      save delay, opts.delay-seconds
+      link parsed-options
+
+      save content-type, parsed-options.content-type
+      save delay-seconds, parsed-options.delay-seconds
+
     case none
       code 0
 
-  cf-queue-send producer.dock, body, ct, delay
+  cloudflare-queue.send-message producer.dock
+    body
+    content-type
+    delay-seconds
+    wait true
 
 # Publish a batch of text messages onto the queue in one call.
 task queue-send-batch, mark async
@@ -204,7 +92,10 @@ task queue-send-batch, mark async
     fall 'text'
   like void
 
-  cf-queue-send-batch producer.dock, bodies, content-type
+  cloudflare-queue.send-batch producer.dock
+    bodies
+    content-type
+    wait true
 
 # Acknowledge successful processing of a delivered queue
 # message.
@@ -212,7 +103,7 @@ task queue-acknowledge
   take message, like queue-message
   like void
 
-  cf-queue-ack(message.dock)
+  cloudflare-queue.acknowledge-message(message.dock)
 
 # Request redelivery of a queue message, optionally delayed by
 # `delay-seconds`.
@@ -222,4 +113,4 @@ task queue-retry
     fall 0
   like void
 
-  cf-queue-retry(message.dock, delay-seconds)
+  cloudflare-queue.retry-message(message.dock, delay-seconds)

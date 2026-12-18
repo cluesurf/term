@@ -126,4 +126,22 @@ enum tcp {
     static func close(_ descriptor: Int32) async { _ = Darwin.close(descriptor) }
 
     static func closeServer(_ descriptor: Int32) async { _ = Darwin.close(descriptor) }
+
+    static func boundPort(_ descriptor: Int32) -> Int {
+        var storage = sockaddr_storage()
+        var size = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let said = withUnsafeMutablePointer(to: &storage) { storagePointer in
+            storagePointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { addressPointer in
+                getsockname(descriptor, addressPointer, &size)
+            }
+        }
+        if said != 0 {
+            return 0
+        }
+        return withUnsafePointer(to: &storage) { storagePointer in
+            storagePointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { addressPointer in
+                Int(UInt16(bigEndian: addressPointer.pointee.sin_port))
+            }
+        }
+    }
 }
