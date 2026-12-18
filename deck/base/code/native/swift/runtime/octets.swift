@@ -236,4 +236,51 @@ enum octets {
     static func builderFinish(_ handle: SeedByteBuilder) -> Data {
         return handle.data
     }
+
+    static func tryDecodeTextBox(_ value: Data) -> Any {
+        return tryDecodeUtf8(value).map { $0 as Any } ?? (NSNull() as Any)
+    }
+
+    static func tryFromHexBox(_ text: String) -> Any {
+        return tryFromHex(text).map { $0 as Any } ?? (NSNull() as Any)
+    }
+
+    static func tryFromBase64Box(_ text: String) -> Any {
+        return tryFromBase64(text).map { $0 as Any } ?? (NSNull() as Any)
+    }
+
+    static func tryIsPresent(_ value: Any) -> Bool {
+        return !(value is NSNull)
+    }
+
+    static func tryAsText(_ value: Any) -> String {
+        return (value as? String) ?? ""
+    }
+
+    static func tryAsBytes(_ value: Any) -> Data {
+        return (value as? Data) ?? Data()
+    }
+
+    static func allocate(_ count: Int) -> Data {
+        return Data(count: max(0, count))
+    }
+
+    static func byteAt(_ value: Data, _ index: Int) -> Int {
+        if index < 0 || index >= value.count {
+            return -1
+        }
+        return Int(value[value.index(value.startIndex, offsetBy: index)])
+    }
+
+    static func toByteList(_ value: Data) -> [Int] {
+        return value.map { Int($0) }
+    }
+
+    static func fromByteList(_ values: SeedList<Int>) -> Data {
+        return Data(values.data.map { UInt8(truncatingIfNeeded: $0) })
+    }
+
+    static func utf8ByteLength(_ value: String) -> Int {
+        return value.utf8.count
+    }
 }
