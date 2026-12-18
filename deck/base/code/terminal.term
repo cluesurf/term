@@ -34,58 +34,39 @@ load ./result
 load ./mask
   find io-error
 
+load @term/base/native/{platform}/terminal
+  find native-is-terminal
+  find native-is-error-terminal
+  find native-has-environment
+  find native-set-raw
+  find native-terminal-columns
+  find native-terminal-rows
+  find native-read-input
+  find native-write-output
+
 # whether standard output is a terminal. On node the descriptor
 # is asked, as chalk asks it, never process.stdout, which a
 # worker thread holds as a pipe to its parent whatever the
 # descriptor is
-bind is-terminal
+task is-terminal
   like boolean
 
-  case node
-    text 'process.getBuiltinModule(\'node:tty\').isatty(1)'
-  case browser
-    text 'false'
-  case rust
-    text 'std::io::IsTerminal::is_terminal(&std::io::stdout())'
-  case swift
-    load 'Foundation'
-    text '(isatty(STDOUT_FILENO) != 0)'
-  case kotlin
-    text '(System.console() != null)'
+  back native-is-terminal()
 
 # whether standard error is a terminal. Kotlin's console is one
 # answer for both streams
-bind is-error-terminal
+task is-error-terminal
   like boolean
 
-  case node
-    text 'process.getBuiltinModule(\'node:tty\').isatty(2)'
-  case browser
-    text 'false'
-  case rust
-    text 'std::io::IsTerminal::is_terminal(&std::io::stderr())'
-  case swift
-    load 'Foundation'
-    text '(isatty(STDERR_FILENO) != 0)'
-  case kotlin
-    text '(System.console() != null)'
+  back native-is-error-terminal()
 
 # whether the program has a process environment to read. A page
 # has none (its variables are local storage), and no terminal
 # either, so it never takes color
-bind has-environment
+task has-environment
   like boolean
 
-  case node
-    text 'true'
-  case browser
-    text 'false'
-  case rust
-    text 'true'
-  case swift
-    text 'true'
-  case kotlin
-    text 'true'
+  back native-has-environment()
 
 # the rule itself, on what it reads: whether the stream is a
 # terminal, whether FORCE_COLOR is set and to what, whether
@@ -206,243 +187,54 @@ task paint-always
 # ---- a program that owns the terminal (terminal-target-0006): raw mode, its size,
 # keys in, screens out ----
 #
-# A native's own locals are spelled `__term_*`: `$value` expands
-# to the caller's expression, often a bare variable, and a local
-# of the same name would shadow it (a caller passing its `out`
-# wrote the Stdout handle instead of the text).
-#
 # Raw mode goes through `stty`, the same command on macOS and
 # Linux, run with the terminal as its input so it changes the
 # terminal the program sits in. On node that keeps
 # `process.stdin` untouched: opening it as a stream switches the
 # descriptor to non-blocking, and `read-input` is a blocking
-# read of it. Every backend has a case, so a program that owns
-# the terminal builds everywhere: Swift through `Process` and
-# `ioctl`, Kotlin through `ProcessBuilder` and `System.in`. A
-# page has no terminal, so the browser's cases answer what each
-# says it answers without one. Each Kotlin catch names
-# java.lang.Exception in full: a program that also loads
-# @term/base's exception module emits
-# its own form as data class Exception<P>, and a bare Exception
-# then names that (item term-self-host-001-1894) turn raw mode
-# on (keys arrive one at a time, unechoed, ctrl-c as a byte) or
+# read of it. Every backend forwards to its typed terminal
+# runtime shim (`native/{platform}/terminal`). Turn raw mode on
+# (keys arrive one at a time, unechoed, ctrl-c as a byte) or
 # back off. True when the terminal took it, false when input is
 # not a terminal
-bind set-raw
+task set-raw
   take on, like boolean
   like boolean
 
-  case node
-    role typescript
-      (process.getBuiltinModule('node:child_process').spawnSync('stty', {on} ? ['raw', '-echo'] : ['sane'], { stdio: ['inherit', 'ignore', 'ignore'] }).status === 0)
-  case rust
-    role rust
-      std::process::Command::new("stty").args(if {on} { vec!["raw", "-echo"] } else { vec!["sane"] }).stdin(std::process::Stdio::inherit()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|status| status.success()).unwrap_or(false)
-  case browser
-    text 'false'
-  case swift
-    load 'Foundation'
-    role swift
-      { () -> Bool in
-        let __term_stty = Process();
-        __term_stty.executableURL = URL(fileURLWithPath: "/bin/stty");
-        __term_stty.arguments = {on} ? ["raw", "-echo"] : ["sane"];
-        __term_stty.standardInput = FileHandle.standardInput;
-        __term_stty.standardOutput = FileHandle.nullDevice;
-        __term_stty.standardError = FileHandle.nullDevice;
-        do {
-          try __term_stty.run();
-          __term_stty.waitUntilExit();
-          return __term_stty.terminationStatus == 0
-        } catch { return false }
-      }()
-  case kotlin
-    role kotlin
-      kotlin.run {
-        try {
-          ProcessBuilder(if ({on}) kotlin.collections.listOf("stty", "raw", "-echo") else kotlin.collections.listOf("stty", "sane")).redirectInput(ProcessBuilder.Redirect.INHERIT).start().waitFor() == 0
-        } catch (__term_failed: java.lang.Exception) { false }
-      }
+  back native-set-raw(on)
 
 # the terminal's width in cells, 80 when output is not a
-# terminal. Read from standard output, as node's stdout.columns
-# is: Rust, Swift and Kotlin ask the descriptor itself (ioctl
-# TIOCGWINSZ), so a console's start runs no child process (item
-# term-self-host-001-1169: rust ran stty, which read standard
-# input's terminal, on every start; item
-# term-self-host-001-2135: kotlin did too). Kotlin calls ioctl
-# through java.lang.foreign, whose native access every Kotlin
-# launch grants (--enable-native-access, the jar's manifest);
-# TIOCGWINSZ is 0x40087468 on darwin, 0x5413 on linux, and a JDK
-# older than 22 answers the default
-bind terminal-columns
+# terminal. Read from standard output via `process.stdout` on
+# node or `ioctl(TIOCGWINSZ)` on native backends
+task terminal-columns
   like number
 
-  case node
-    text '(process.stdout.columns ?? 80)'
-  case rust
-    role rust
-      {
-        #[cfg(unix)]
-        fn __term_cols() -> i64 {
-          let mut __term_size: libc::winsize = unsafe { std::mem::zeroed() };
-          if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut __term_size) } == 0 && __term_size.ws_col > 0 {
-            __term_size.ws_col as i64
-          } else {
-            80
-          }
-        }
-        #[cfg(not(unix))]
-        fn __term_cols() -> i64 { 80 }
-        __term_cols()
-      }
-  case browser
-    text '80'
-  case swift
-    load 'Foundation'
-    role swift
-      { () -> Int in
-        var __term_size = winsize();
-        return ioctl(STDOUT_FILENO, TIOCGWINSZ, &__term_size) == 0 && __term_size.ws_col > 0 ? Int(__term_size.ws_col) : 80
-      }()
-  case kotlin
-    role kotlin
-      kotlin.run {
-        try {
-          val __term_linker = java.lang.foreign.Linker.nativeLinker();
-          val __term_ioctl = __term_linker.downcallHandle(__term_linker.defaultLookup().find("ioctl").get(), java.lang.foreign.FunctionDescriptor.of(java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.JAVA_LONG, java.lang.foreign.ValueLayout.ADDRESS), java.lang.foreign.Linker.Option.firstVariadicArg(2));
-          val __term_size = java.lang.foreign.Arena.ofAuto().allocate(8L, 2L);
-          val __term_took = __term_ioctl.invokeWithArguments(1, if (System.getProperty("os.name").startsWith("Mac")) 0x40087468L else 0x5413L, __term_size) as Int;
-          val __term_cells = __term_size.get(java.lang.foreign.ValueLayout.JAVA_SHORT, 2L).toInt() and 65535;
-          if (__term_took == 0 && __term_cells > 0) __term_cells.toLong() else 80L
-        } catch (__term_failed: kotlin.Throwable) { 80L }
-      }
+  back native-terminal-columns()
 
 # the terminal's height in rows, 24 when output is not a
 # terminal
-bind terminal-rows
+task terminal-rows
   like number
 
-  case node
-    text '(process.stdout.rows ?? 24)'
-  case rust
-    role rust
-      {
-        #[cfg(unix)]
-        fn __term_rows() -> i64 {
-          let mut __term_size: libc::winsize = unsafe { std::mem::zeroed() };
-          if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut __term_size) } == 0 && __term_size.ws_row > 0 {
-            __term_size.ws_row as i64
-          } else {
-            24
-          }
-        }
-        #[cfg(not(unix))]
-        fn __term_rows() -> i64 { 24 }
-        __term_rows()
-      }
-  case browser
-    text '24'
-  case swift
-    load 'Foundation'
-    role swift
-      { () -> Int in
-        var __term_size = winsize();
-        return ioctl(STDOUT_FILENO, TIOCGWINSZ, &__term_size) == 0 && __term_size.ws_row > 0 ? Int(__term_size.ws_row) : 24
-      }()
-  case kotlin
-    role kotlin
-      kotlin.run {
-        try {
-          val __term_linker = java.lang.foreign.Linker.nativeLinker();
-          val __term_ioctl = __term_linker.downcallHandle(__term_linker.defaultLookup().find("ioctl").get(), java.lang.foreign.FunctionDescriptor.of(java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.JAVA_INT, java.lang.foreign.ValueLayout.JAVA_LONG, java.lang.foreign.ValueLayout.ADDRESS), java.lang.foreign.Linker.Option.firstVariadicArg(2));
-          val __term_size = java.lang.foreign.Arena.ofAuto().allocate(8L, 2L);
-          val __term_took = __term_ioctl.invokeWithArguments(1, if (System.getProperty("os.name").startsWith("Mac")) 0x40087468L else 0x5413L, __term_size) as Int;
-          val __term_cells = __term_size.get(java.lang.foreign.ValueLayout.JAVA_SHORT, 0L).toInt() and 65535;
-          if (__term_took == 0 && __term_cells > 0) __term_cells.toLong() else 24L
-        } catch (__term_failed: kotlin.Throwable) { 24L }
-      }
+  back native-terminal-rows()
 
 # what the terminal has sent, waiting until it sends something:
 # the bytes of one read, decoded as UTF-8. Empty text when input
 # has ended
-bind read-input
+task read-input
   like text
 
-  case node
-    role typescript
-      (function () {
-        const fs = process.getBuiltinModule('node:fs');
-        const bytes = Buffer.alloc(256);
-        for (;;) {
-          try {
-            const count = fs.readSync(0, bytes, 0, 256, null);
-            return bytes.toString('utf8', 0, count)
-          } catch (error) { if (error.code !== 'EAGAIN') return '' }
-        }
-      })()
-  case rust
-    role rust
-      {
-        use std::io::Read;
-        let mut bytes = [0u8; 256];
-        let count = std::io::stdin().read(&mut bytes).unwrap_or(0);
-        String::from_utf8_lossy(&bytes[..count]).to_string()
-      }
-  case browser
-    text '""'
-  case swift
-    load 'Foundation'
-    role swift
-      { () -> String in
-        var __term_bytes = [UInt8](repeating: 0, count: 256);
-        let __term_count = read(0, &__term_bytes, 256);
-        return __term_count > 0 ? String(decoding: __term_bytes[0..<__term_count], as: UTF8.self) : ""
-      }()
-  case kotlin
-    role kotlin
-      kotlin.run {
-        val __term_bytes = ByteArray(256);
-        val __term_count = System.`in`.read(__term_bytes);
-        if (__term_count > 0) String(__term_bytes, 0, __term_count, Charsets.UTF_8) else ""
-      }
+  back native-read-input()
 
 # The signals such a program answers (a resize, SIGTERM, SIGHUP)
 # are ./native/{platform}/signal. write text to the terminal and
 # flush it, so a screen appears whole and at once. True when it
 # was written
-bind write-output
+task write-output
   take value, like text
   like boolean
 
-  case node
-    role typescript
-      (process.getBuiltinModule('node:fs').writeSync(1, {value}), true)
-  case browser
-    text 'false'
-  case rust
-    role rust
-      {
-        use std::io::Write;
-        let __term_text: String = {value};
-        let mut __term_stdout = std::io::stdout();
-        __term_stdout.write_all(__term_text.as_bytes()).is_ok() && __term_stdout.flush().is_ok()
-      }
-  case swift
-    load 'Foundation'
-    role swift
-      { () -> Bool in
-        let __term_bytes = Array(({value}).utf8);
-        let __term_wrote = __term_bytes.withUnsafeBufferPointer { __term_buffer in write(1, __term_buffer.baseAddress, __term_buffer.count) };
-        return __term_wrote == __term_bytes.count
-      }()
-  case kotlin
-    role kotlin
-      kotlin.run {
-        kotlin.io.print({value});
-        System.out.flush();
-        true
-      }
+  back native-write-output(value)
 
 # `value` in the color when output takes color (`uses-color`),
 # and as it is otherwise
@@ -485,6 +277,7 @@ task paint-256
 
   firm escape, rune-to-text(27)
   firm clamped, clamp-byte(color-index)
+
   back '{escape}[38;5;{clamped}m{value}{escape}[0m'
 
 task background-256
@@ -494,6 +287,7 @@ task background-256
 
   firm escape, rune-to-text(27)
   firm clamped, clamp-byte(color-index)
+
   back '{escape}[48;5;{clamped}m{value}{escape}[0m'
 
 task paint-rgb
@@ -507,6 +301,7 @@ task paint-rgb
   firm r, clamp-byte(red)
   firm g, clamp-byte(green)
   firm b, clamp-byte(blue)
+
   back '{escape}[38;2;{r};{g};{b}m{value}{escape}[0m'
 
 task background-rgb
@@ -520,6 +315,7 @@ task background-rgb
   firm r, clamp-byte(red)
   firm g, clamp-byte(green)
   firm b, clamp-byte(blue)
+
   back '{escape}[48;2;{r};{g};{b}m{value}{escape}[0m'
 
 task style-bold
@@ -562,12 +358,11 @@ task size
           bind columns, terminal-columns()
           bind rows, terminal-rows()
 
-# Scoped raw-mode guard: always restores sane terminal mode even if `action` halts.
+# Scoped raw-mode guard: always restores sane terminal mode even
+# if `action` halts.
 task with-raw
   suit output
-  take action
-    like task
-      like output
+  take action, like task, like output
   like result, head output, head io-error
 
   firm entered, set-raw(true)
@@ -575,16 +370,22 @@ task with-raw
   fork
     mark unsafe
     firm value, action()
+
     fork test
       hook test, entered
-      hold set-raw(false)
+      hold
+        set-raw(false)
+
     back make okay, bind value, value
 
   halt take
     take problem
+
     fork test
       hook test, entered
-      hold set-raw(false)
+      hold
+        set-raw(false)
+
     back make error, bind value, make failed, bind message, problem.note
 
 task repeat-text, mark private
@@ -603,52 +404,66 @@ task repeat-text, mark private
 
   back out
 
-# Render an aligned Unicode box-rule table from column headers and rows.
+# Render an aligned Unicode box-rule table from column headers
+# and rows.
 task format-table
   take headers, like list, like text
   take rows, like list, like list, like text
   like text
 
   firm column-count, headers.length
+
   fork test
     hook test, is-equal(column-count, 0)
     hold back ''
 
   flex widths, make list
   flex col, 0
+
   walk test
     hook test, is-below(col, column-count)
     hook hold
       widths.push(rune-count(get(headers, col)))
+
       save col, add(col, 1)
 
   flex row-index, 0
+
   walk test
     hook test, is-below(row-index, rows.length)
     hook hold
       firm row, get(rows, row-index)
       flex c, 0
+
       walk test
-        hook test, and(is-below(c, column-count), is-below(c, row.length))
+        hook test
+          and
+            is-below(c, column-count)
+            is-below(c, row.length)
         hook hold
           firm cell-width, rune-count(get(row, c))
+
           fork test
             hook test, is-above(cell-width, get(widths, c))
-            hold widths.set(c, cell-width)
+            hold
+              widths.set(c, cell-width)
+
           save c, add(c, 1)
+
       save row-index, add(row-index, 1)
 
   flex lines, make list
-
   flex header-line, ''
   flex separator-line, ''
   save col, 0
+
   walk test
     hook test, is-below(col, column-count)
     hook hold
       firm w, get(widths, col)
       firm padded, pad-right(get(headers, col), w, ' ')
       firm rule, repeat-text('─', w)
+
       fork test
         hook test, is-above(col, 0)
         hold
@@ -657,43 +472,59 @@ task format-table
         miss
           save header-line, padded
           save separator-line, rule
+
       save col, add(col, 1)
 
   lines.push(header-line)
   lines.push(separator-line)
 
   save row-index, 0
+
   walk test
     hook test, is-below(row-index, rows.length)
     hook hold
       firm row, get(rows, row-index)
       flex line, ''
       flex c, 0
+
       walk test
         hook test, is-below(c, column-count)
         hook hold
           flex cell, ''
+
           fork test
             hook test, is-below(c, row.length)
-            hold save cell, get(row, c)
+            hold
+              save cell, get(row, c)
+
           firm padded, pad-right(cell, get(widths, c), ' ')
+
           fork test
             hook test, is-above(c, 0)
-            hold save line, '{line}  {padded}'
-            miss save line, padded
+            hold
+              save line, '{line}  {padded}'
+            miss
+              save line, padded
+
           save c, add(c, 1)
+
       lines.push(line)
+
       save row-index, add(row-index, 1)
 
   flex result-text, ''
   flex line-index, 0
+
   walk test
     hook test, is-below(line-index, lines.length)
     hook hold
       fork test
         hook test, is-above(line-index, 0)
-        hold save result-text, '{result-text}\n{get(lines, line-index)}'
-        miss save result-text, get(lines, line-index)
+        hold
+          save result-text, '{result-text}\n{get(lines, line-index)}'
+        miss
+          save result-text, get(lines, line-index)
+
       save line-index, add(line-index, 1)
 
   back result-text
@@ -716,20 +547,26 @@ task format-tree-children
       firm is-last, is-equal(add(index, 1), total)
       flex branch, '├── '
       flex next-prefix, '{prefix}│   '
+
       fork test
         hook test, is-last
         hold
           save branch, '└── '
           save next-prefix, '{prefix}    '
+
       save out, '{out}\n{prefix}{branch}{child.label}'
+
       fork test
         hook test, is-above(child.children.length, 0)
-        hold save out, '{out}{format-tree-children(child.children, next-prefix)}'
+        hold
+          save out, '{out}{format-tree-children(child.children, next-prefix)}'
+
       save index, add(index, 1)
 
   back out
 
-# Render a hierarchical tree using clean Unicode box-drawing connectors.
+# Render a hierarchical tree using clean Unicode box-drawing
+# connectors.
 task format-tree, mark roam
   take root, like tree-node
   like text
@@ -741,7 +578,8 @@ task format-tree, mark roam
   firm empty-prefix, ''
   back '{root.label}{format-tree-children(root.children, empty-prefix)}'
 
-# Render a deterministic progress bar string (`[████████░░░░] 67%`).
+# Render a deterministic progress bar string
+# (`[████████░░░░] 67%`).
 task format-progress
   take current, like number
   take total, like number
@@ -749,22 +587,37 @@ task format-progress
   like text
 
   flex safe-total, total
+
   fork test
     hook test, is-below(safe-total, 1)
-    hold save safe-total, 1
+    hold
+      save safe-total, 1
 
   flex clamped, current
+
   fork test
     hook test, is-below(clamped, 0)
-    hold save clamped, 0
+    hold
+      save clamped, 0
     hook test, is-above(clamped, safe-total)
-    hold save clamped, safe-total
+    hold
+      save clamped, safe-total
 
-  firm filled, divide(subtract(multiply(clamped, bar-width), modulo(multiply(clamped, bar-width), safe-total)), safe-total)
+  firm filled
+    divide
+      subtract(multiply(clamped, bar-width), modulo(multiply(clamped, bar-width), safe-total))
+      safe-total
+
   firm empty, subtract(bar-width, filled)
-  firm percent, divide(subtract(multiply(clamped, 100), modulo(multiply(clamped, 100), safe-total)), safe-total)
+
+  firm percent
+    divide
+      subtract(multiply(clamped, 100), modulo(multiply(clamped, 100), safe-total))
+      safe-total
+
   firm filled-part, repeat-text('█', filled)
   firm empty-part, repeat-text('░', empty)
+
   back '[{filled-part}{empty-part}] {percent}%'
 
 # Braille spinner frame for step index `step`.
@@ -786,8 +639,10 @@ task spinner-frame
       '⠏'
 
   flex positive, step
+
   fork test
     hook test, is-below(positive, 0)
-    hold save positive, subtract(0, positive)
+    hold
+      save positive, subtract(0, positive)
 
   back get(frames, modulo(positive, 10))

@@ -1,0 +1,1067 @@
+# Automatic owned-collection unboxing analysis for the Rust
+# backend.
+#
+# Identifies provably unshared local `list` and `hash` bindings
+# created inside a non-async task via `make list` / array
+# literal or `make hash` / map literal that never escape through
+# returns, throws, closures, spawns, record/collection stores,
+# variable aliasing, or arbitrary calls, and are only accessed
+# locally through direct collection operations.
+#
+# The Rust emitter lowers qualifying local lists directly to
+# plain `Vec<T>` and qualifying local hashes directly to plain
+# `TermMap<K, V>` with zero `Rc::new(RefCell::new(...))`
+# allocation and zero `.borrow()` / `.borrow_mut()` overhead.
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../node
+  find assign-op
+  find expression
+  find expression-type
+  find statement
+  find type
+
+form unboxed-collections
+  link lists
+    like hash
+      like text
+      like boolean
+
+  link maps
+    like hash
+      like text
+      like boolean
+
+form unbox-scan-state, mark shared
+  link list-candidates
+    like hash
+      like text
+      like boolean
+
+  link map-candidates
+    like hash
+      like text
+      like boolean
+
+  link declared-counts
+    like hash
+      like text
+      like number
+
+  link disqualified
+    like hash
+      like text
+      like boolean
+
+  link written
+    like hash
+      like text
+      like boolean
+
+task empty-unboxed-collections
+  like unboxed-collections
+
+  back
+    make unboxed-collections
+      bind lists, make hash
+      bind maps, make hash
+
+task is-array-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      link known
+
+      sift known
+        case array
+          back true
+        miss back false
+
+    case none
+      back false
+
+task is-map-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      link known
+
+      sift known
+        case map
+          back true
+        miss back false
+
+    case none
+      back false
+
+task is-set-assign-op, mark private
+  take operation, like assign-op
+  like boolean
+
+  sift operation
+    case set
+      back true
+    miss back false
+
+task is-list-write-method, mark private
+  take method-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(method-name, 'push')
+      is-equal(method-name, 'pop')
+      is-equal(method-name, 'set')
+
+task is-list-read-method, mark private
+  take method-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(method-name, 'get')
+      is-equal(method-name, 'at')
+      is-equal(method-name, 'length')
+      is-equal(method-name, 'size')
+
+task is-map-read-method, mark private
+  take method-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(method-name, 'has')
+      is-equal(method-name, 'get')
+      is-equal(method-name, 'keys')
+      is-equal(method-name, 'values')
+      is-equal(method-name, 'size')
+      is-equal(method-name, 'length')
+
+task disqualify-name, mark private
+  take name, like text
+  take state, like unbox-scan-state
+
+  state.disqualified.set(name, true)
+
+task mark-written, mark private
+  take name, like text
+  take state, like unbox-scan-state
+
+  state.written.set(name, true)
+
+task increment-declared, mark private
+  take name, like text
+  take state, like unbox-scan-state
+
+  flex count, 0
+
+  fork test, state.declared-counts.has(name)
+    hold
+      save count, state.declared-counts.get(name)
+
+  firm next-count, add(count, 1)
+
+  state.declared-counts.set(name, next-count)
+
+  fork test, is-above(next-count, 1)
+    hold
+      disqualify-name(name, state)
+
+task collect-candidates-in-block, mark private
+  take statements, like list, like statement
+  take state, like unbox-scan-state
+
+  walk statements
+    take item
+
+    collect-candidates-in-statement(item, state)
+
+task collect-candidates-in-statement, mark private
+  take node, like statement
+  take state, like unbox-scan-state
+
+  sift node
+    case let
+      link name, name let-name
+      link init, name let-init
+      link type, name let-type
+
+      increment-declared(let-name, state)
+
+      flex effective-type, expression-type(let-init)
+
+      sift let-type
+        case some
+          save effective-type, let-type
+        case none
+          firm idle, 0
+
+      sift let-init
+        case array
+          link items, name literal-items
+
+          fork test, is-array-type(effective-type)
+            hold
+              fork test, is-equal(literal-items.length, 0)
+                hold
+                  state.list-candidates.set(let-name, true)
+                miss
+                  state.list-candidates.set(let-name, false)
+
+        case map
+          fork test, is-map-type(effective-type)
+            hold
+              state.map-candidates.set(let-name, true)
+
+        miss firm idle, 0
+
+    case assign
+      link target, name assign-target
+
+      sift assign-target
+        case variable
+          link name, name target-name
+          disqualify-name(target-name, state)
+        miss firm idle, 0
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        collect-candidates-in-block(branch.body, state)
+
+      sift otherwise
+        case some
+          link fallback-body
+          collect-candidates-in-block(fallback-body, state)
+        case none
+          firm idle, 0
+
+    case while
+      link body
+      collect-candidates-in-block(body, state)
+
+    case for-each
+      link item, name item-name
+      link index, name index-name
+      link body
+
+      disqualify-name(item-name, state)
+
+      fork test, is-unequal(index-name, '')
+        hold
+          disqualify-name(index-name, state)
+
+      collect-candidates-in-block(body, state)
+
+    case match
+      link cases
+      link otherwise
+
+      walk cases
+        take arm
+
+        walk arm.binds
+          take binding-name
+
+          disqualify-name(binding-name, state)
+
+        collect-candidates-in-block(arm.body, state)
+
+      sift otherwise
+        case some
+          link fallback-body
+          collect-candidates-in-block(fallback-body, state)
+        case none
+          firm idle, 0
+
+    case guard
+      link body
+      link catch, name catch-clause
+
+      collect-candidates-in-block(body, state)
+
+      sift catch-clause
+        case some
+          link handler
+
+          disqualify-name(handler.name, state)
+          collect-candidates-in-block(handler.body, state)
+
+        case none
+          firm idle, 0
+
+    case function
+      link name, name nested-name
+      disqualify-name(nested-name, state)
+    miss firm idle, 0
+
+task disqualify-all-variables-in-expression, mark private
+  take node, like expression
+  take state, like unbox-scan-state
+
+  sift node
+    case variable
+      link name, name variable-name
+      disqualify-name(variable-name, state)
+
+    case binary
+      link left
+      link right
+
+      disqualify-all-variables-in-expression(left, state)
+      disqualify-all-variables-in-expression(right, state)
+
+    case unary
+      link operand
+      disqualify-all-variables-in-expression(operand, state)
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link expr
+            disqualify-all-variables-in-expression(expr, state)
+          case chunk
+            firm idle, 0
+
+    case array
+      link items
+
+      walk items
+        take item
+
+        disqualify-all-variables-in-expression(item, state)
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+
+        disqualify-all-variables-in-expression(entry.key, state)
+        disqualify-all-variables-in-expression(entry.value, state)
+
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+
+        disqualify-all-variables-in-expression(field.value, state)
+
+      walk positional
+        take item
+
+        disqualify-all-variables-in-expression(item, state)
+
+    case member
+      link target
+      link index
+
+      disqualify-all-variables-in-expression(target, state)
+
+      sift index
+        case some
+          link index-expression
+          disqualify-all-variables-in-expression(index-expression, state)
+        case none
+          firm idle, 0
+
+    case call
+      link callee
+      link args
+
+      disqualify-all-variables-in-expression(callee, state)
+
+      walk args
+        take argument
+
+        disqualify-all-variables-in-expression(argument, state)
+
+    case await
+      link expr
+      disqualify-all-variables-in-expression(expr, state)
+    case closure
+      link body
+      disqualify-all-variables-in-block(body, state)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        disqualify-all-variables-in-expression(branch.cond, state)
+        disqualify-all-variables-in-expression(branch.value, state)
+
+      sift otherwise
+        case some
+          link fallback
+          disqualify-all-variables-in-expression(fallback, state)
+        case none
+          firm idle, 0
+
+    miss firm idle, 0
+
+task disqualify-all-variables-in-block, mark private
+  take statements, like list, like statement
+  take state, like unbox-scan-state
+
+  walk statements
+    take item
+
+    disqualify-all-variables-in-statement(item, state)
+
+task disqualify-all-variables-in-statement, mark private
+  take node, like statement
+  take state, like unbox-scan-state
+
+  sift node
+    case let
+      link init
+      disqualify-all-variables-in-expression(init, state)
+
+    case assign
+      link target
+      link value
+
+      disqualify-all-variables-in-expression(target, state)
+      disqualify-all-variables-in-expression(value, state)
+
+    case expression
+      link expr
+      disqualify-all-variables-in-expression(expr, state)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        disqualify-all-variables-in-expression(branch.cond, state)
+        disqualify-all-variables-in-block(branch.body, state)
+
+      sift otherwise
+        case some
+          link fallback-body
+          disqualify-all-variables-in-block(fallback-body, state)
+        case none
+          firm idle, 0
+
+    case while
+      link cond
+      link body
+
+      disqualify-all-variables-in-expression(cond, state)
+      disqualify-all-variables-in-block(body, state)
+
+    case for-each
+      link iterable
+      link body
+
+      disqualify-all-variables-in-expression(iterable, state)
+      disqualify-all-variables-in-block(body, state)
+
+    case match
+      link subject
+      link cases
+      link otherwise
+
+      disqualify-all-variables-in-expression(subject, state)
+
+      walk cases
+        take arm
+
+        disqualify-all-variables-in-block(arm.body, state)
+
+      sift otherwise
+        case some
+          link fallback-body
+          disqualify-all-variables-in-block(fallback-body, state)
+        case none
+          firm idle, 0
+
+    case return
+      link value
+
+      sift value
+        case some
+          link returned
+          disqualify-all-variables-in-expression(returned, state)
+        case none
+          firm idle, 0
+
+    case throw
+      link value
+      disqualify-all-variables-in-expression(value, state)
+
+    case guard
+      link body
+      link catch, name catch-clause
+
+      disqualify-all-variables-in-block(body, state)
+
+      sift catch-clause
+        case some
+          link handler
+          disqualify-all-variables-in-block(handler.body, state)
+        case none
+          firm idle, 0
+
+    case function
+      link body
+      disqualify-all-variables-in-block(body, state)
+    miss firm idle, 0
+
+task scan-expression-usage, mark private
+  take node, like expression
+  take statement-level, like boolean
+  take state, like unbox-scan-state
+
+  sift node
+    case variable
+      link name, name variable-name
+
+      # Any bare variable read outside an explicitly approved
+      # collection operation is treated as an escape/alias.
+      disqualify-name(variable-name, state)
+
+    case binary
+      link left
+      link right
+
+      scan-expression-usage(left, false, state)
+      scan-expression-usage(right, false, state)
+
+    case unary
+      link operand
+      scan-expression-usage(operand, false, state)
+
+    case template
+      link parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            link expr
+            scan-expression-usage(expr, false, state)
+          case chunk
+            firm idle, 0
+
+    case array
+      link items
+
+      walk items
+        take item
+
+        scan-expression-usage(item, false, state)
+
+    case map
+      link entries
+
+      walk entries
+        take entry
+
+        scan-expression-usage(entry.key, false, state)
+        scan-expression-usage(entry.value, false, state)
+
+    case record
+      link fields
+      link positional
+
+      walk fields
+        take field
+
+        scan-expression-usage(field.value, false, state)
+
+      walk positional
+        take item
+
+        scan-expression-usage(item, false, state)
+
+    case member
+      link target
+      link name, name member-name
+      link index, name member-index
+
+      sift target
+        case variable
+          link name, name target-name
+
+          sift member-index
+            case some
+              link index-expression
+
+              fork test, state.list-candidates.has(target-name)
+                hold
+                  scan-expression-usage(index-expression, false, state)
+                  back
+
+              disqualify-name(target-name, state)
+              scan-expression-usage(index-expression, false, state)
+
+              back
+
+            case none
+              fork test
+                and
+                  state.list-candidates.has(target-name)
+                  or
+                    is-equal(member-name, 'length')
+                    is-equal(member-name, 'size')
+                hold back
+
+              fork test
+                and
+                  state.map-candidates.has(target-name)
+                  or
+                    is-equal(member-name, 'length')
+                    is-equal(member-name, 'size')
+                hold back
+
+              disqualify-name(target-name, state)
+              back
+
+        miss
+          scan-expression-usage(target, false, state)
+
+          sift member-index
+            case some
+              link index-expression
+              scan-expression-usage(index-expression, false, state)
+            case none
+              firm idle, 0
+
+    case call
+      link callee
+      link args
+      link background
+
+      fork test, background
+        hold
+          disqualify-all-variables-in-expression(callee, state)
+
+          walk args
+            take argument
+
+            disqualify-all-variables-in-expression(argument, state)
+
+          back
+
+      # Method call: `target.method(args...)`
+      sift callee
+        case member
+          link target, name receiver
+          link name, name method-name
+          link index, name method-index
+
+          sift method-index
+            case none
+              sift receiver
+                case variable
+                  link name, name receiver-name
+
+                  fork test, state.list-candidates.has(receiver-name)
+                    hold
+                      fork test, is-list-write-method(method-name)
+                        hold
+                          mark-written(receiver-name, state)
+
+                          walk args
+                            take argument
+
+                            scan-expression-usage(argument, false, state)
+
+                          back
+
+                      fork test, is-list-read-method(method-name)
+                        hold
+                          walk args
+                            take argument
+
+                            scan-expression-usage(argument, false, state)
+
+                          back
+
+                      disqualify-name(receiver-name, state)
+
+                      walk args
+                        take argument
+
+                        scan-expression-usage(argument, false, state)
+
+                      back
+
+                  fork test, state.map-candidates.has(receiver-name)
+                    hold
+                      fork test
+                        and
+                          is-equal(method-name, 'set')
+                          statement-level
+                        hold
+                          mark-written(receiver-name, state)
+
+                          walk args
+                            take argument
+
+                            scan-expression-usage(argument, false, state)
+
+                          back
+
+                      fork test, is-equal(method-name, 'delete')
+                        hold
+                          mark-written(receiver-name, state)
+
+                          walk args
+                            take argument
+
+                            scan-expression-usage(argument, false, state)
+
+                          back
+
+                      fork test, is-map-read-method(method-name)
+                        hold
+                          walk args
+                            take argument
+
+                            scan-expression-usage(argument, false, state)
+
+                          back
+
+                      disqualify-name(receiver-name, state)
+
+                      walk args
+                        take argument
+
+                        scan-expression-usage(argument, false, state)
+
+                      back
+
+                miss firm idle, 0
+
+            case some
+              firm idle, 0
+
+        # Free-function collection call: `get(xs, i)`,
+        # `push(xs, v)`, `set(xs, i, v)`, `pop(xs)`
+        case variable
+          link name, name callee-name
+
+          fork test, is-above(args.length, 0)
+            hold
+              firm first-argument, get(args, 0)
+
+              sift first-argument
+                case variable
+                  link name, name target-name
+
+                  fork test, state.list-candidates.has(target-name)
+                    hold
+                      fork test, is-list-write-method(callee-name)
+                        hold
+                          mark-written(target-name, state)
+
+                          flex arg-index, 1
+
+                          walk test
+                            hook test, is-below(arg-index, args.length)
+                            hook hold
+                              scan-expression-usage(get(args, arg-index), false, state)
+
+                              save arg-index, add(arg-index, 1)
+
+                          back
+
+                      fork test, is-list-read-method(callee-name)
+                        hold
+                          flex arg-index, 1
+
+                          walk test
+                            hook test, is-below(arg-index, args.length)
+                            hook hold
+                              scan-expression-usage(get(args, arg-index), false, state)
+
+                              save arg-index, add(arg-index, 1)
+
+                          back
+
+                miss firm idle, 0
+
+        miss firm idle, 0
+
+      scan-expression-usage(callee, false, state)
+
+      walk args
+        take argument
+
+        scan-expression-usage(argument, false, state)
+
+    case await
+      link expr
+      disqualify-all-variables-in-expression(expr, state)
+    case closure
+      link body
+      disqualify-all-variables-in-block(body, state)
+
+    case conditional
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        scan-expression-usage(branch.cond, false, state)
+        scan-expression-usage(branch.value, false, state)
+
+      sift otherwise
+        case some
+          link fallback
+          scan-expression-usage(fallback, false, state)
+        case none
+          firm idle, 0
+
+    miss firm idle, 0
+
+task scan-block-usage, mark private
+  take statements, like list, like statement
+  take state, like unbox-scan-state
+
+  walk statements
+    take item
+
+    scan-statement-usage(item, state)
+
+task scan-statement-usage, mark private
+  take node, like statement
+  take state, like unbox-scan-state
+
+  sift node
+    case let
+      link init
+      scan-expression-usage(init, false, state)
+
+    case assign
+      link target, name assign-target
+      link op, name assign-op
+      link value, name assign-value
+
+      scan-expression-usage(assign-value, false, state)
+
+      sift assign-target
+        case member
+          link target, name container
+          link index, name container-index
+
+          sift container
+            case variable
+              link name, name container-name
+
+              sift container-index
+                case some
+                  link index-expression
+
+                  fork test, state.list-candidates.has(container-name)
+                    hold
+                      mark-written(container-name, state)
+                      scan-expression-usage(index-expression, false, state)
+
+                      back
+
+                  fork test
+                    and
+                      state.map-candidates.has(container-name)
+                      is-set-assign-op(assign-op)
+                    hold
+                      mark-written(container-name, state)
+                      scan-expression-usage(index-expression, false, state)
+
+                      back
+
+                  disqualify-name(container-name, state)
+                  scan-expression-usage(index-expression, false, state)
+
+                  back
+
+                case none
+                  disqualify-name(container-name, state)
+                  back
+
+            miss scan-expression-usage(assign-target, false, state)
+
+        miss scan-expression-usage(assign-target, false, state)
+
+    case expression
+      link expr
+      scan-expression-usage(expr, true, state)
+
+    case if
+      link branches
+      link otherwise
+
+      walk branches
+        take branch
+
+        scan-expression-usage(branch.cond, false, state)
+        scan-block-usage(branch.body, state)
+
+      sift otherwise
+        case some
+          link fallback-body
+          scan-block-usage(fallback-body, state)
+        case none
+          firm idle, 0
+
+    case while
+      link cond
+      link body
+
+      scan-expression-usage(cond, false, state)
+      scan-block-usage(body, state)
+
+    case for-each
+      link iterable
+      link body
+
+      sift iterable
+        case variable
+          link name, name iterable-name
+
+          fork test, not(state.list-candidates.has(iterable-name))
+            hold
+              disqualify-name(iterable-name, state)
+
+        miss scan-expression-usage(iterable, false, state)
+
+      scan-block-usage(body, state)
+
+    case match
+      link subject
+      link cases
+      link otherwise
+
+      scan-expression-usage(subject, false, state)
+
+      walk cases
+        take arm
+
+        scan-block-usage(arm.body, state)
+
+      sift otherwise
+        case some
+          link fallback-body
+          scan-block-usage(fallback-body, state)
+        case none
+          firm idle, 0
+
+    case return
+      link value
+
+      sift value
+        case some
+          link returned
+          scan-expression-usage(returned, false, state)
+        case none
+          firm idle, 0
+
+    case throw
+      link value
+      scan-expression-usage(value, false, state)
+
+    case guard
+      link body
+      link catch, name catch-clause
+
+      scan-block-usage(body, state)
+
+      sift catch-clause
+        case some
+          link handler
+          scan-block-usage(handler.body, state)
+        case none
+          firm idle, 0
+
+    case function
+      link body
+      disqualify-all-variables-in-block(body, state)
+    miss firm idle, 0
+
+task analyze-unboxed-collections
+  take node, like statement
+  like unboxed-collections
+
+  sift node
+    case function
+      link params, name fn-params
+      link body, name fn-body
+      link async, name fn-async
+
+      fork test, fn-async
+        hold back empty-unboxed-collections()
+
+      firm state
+        make unbox-scan-state
+          bind list-candidates, make hash
+          bind map-candidates, make hash
+          bind declared-counts, make hash
+          bind disqualified, make hash
+          bind written, make hash
+
+      walk fn-params
+        take parameter
+
+        disqualify-name(parameter.name, state)
+
+      collect-candidates-in-block(fn-body, state)
+      scan-block-usage(fn-body, state)
+
+      flex unboxed-lists, make hash
+      flex unboxed-maps, make hash
+
+      walk state.list-candidates.keys()
+        take candidate-name
+
+        firm starts-empty, state.list-candidates.get(candidate-name)
+        firm is-written, state.written.has(candidate-name)
+
+        fork test
+          and
+            not(state.disqualified.has(candidate-name))
+            or(starts-empty, not(is-written))
+          hold
+            unboxed-lists.set(candidate-name, is-written)
+
+      walk state.map-candidates.keys()
+        take candidate-name
+
+        fork test, not(state.disqualified.has(candidate-name))
+          hold
+            unboxed-maps.set(candidate-name, state.written.has(candidate-name))
+
+      back
+        make unboxed-collections
+          bind lists, unboxed-lists
+          bind maps, unboxed-maps
+
+    miss back empty-unboxed-collections()
