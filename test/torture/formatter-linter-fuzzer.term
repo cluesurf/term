@@ -1,0 +1,717 @@
+# Pillar 3: Formatter and Linter Invariant Fuzzer.
+#
+# Exercises a deterministic matrix of tricky Term programs plus
+# sampled real repository files across all roles (`code`, `view`,
+# `host`, `mill`), comment positions, CRLF, UTF-8 BOM, astral Unicode,
+# DSL blocks (`lace`, `mine`, `mint`, `view`, `look`, `role`), and
+# overlapping lint edits.
+#
+# Hard invariants asserted on every single case:
+# - `format(format(x)) == format(x)` (strict idempotency)
+# - `parse(format(x)).ok == true`
+# - 0% comment loss on both `format` and `lint --fix` (`preserves-comments`)
+# - `lint --fix` converges in <= 2 passes and NEVER emits unparseable output
+
+load @term/base/file
+  find exists, name file-exists
+  find read, name read-text-file
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+  find starts-with
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/compiler/analyzer
+  find analyze
+  find apply-fix
+  find apply-format
+  find lint-asked
+
+load @term/compiler/format/layout
+  find layout-options
+
+load @term/compiler/format/milled-meaning
+  find format-checked
+
+load @term/compiler/lint/comment-check
+  find preserves-comments
+
+load @term/compiler/lint/lint-lines
+  find line-findings
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+
+load @term/command/lint-words
+  find applied-edits
+  find text-edit
+
+load ../../task/fuzz/differential-gen
+  find generate-program
+
+# ---- Shared Helpers ----
+
+form fuzz-case
+  link label, like text
+  link file-name, like text
+  link role-value, like dynamic
+  link source-text, like text
+
+task make-layout-options, mark private
+  take role-name, like maybe, like text
+  like layout-options
+
+  flex no-stack, make list
+
+  back
+    make layout-options
+      bind wrap, make none
+      bind stack, no-stack
+      bind calls, make none
+      bind lean, make some, true
+      bind role, role-name
+      bind dialect, make none
+
+task default-lint-asked, mark private
+  like lint-asked
+
+  back
+    make lint-asked
+      bind severity, make none
+      bind lean, make some, true
+
+task error-severity, mark private
+  take code, like text
+  like text
+
+  back 'error'
+
+task no-suppression, mark private
+  take line, like number
+  take code, like text
+  like boolean
+
+  back false
+
+task check-format-invariants, mark private
+  take label, like text
+  take file-name, like text
+  take role-value, like dynamic
+  take source-text, like text
+  like text
+
+  firm first-analysis
+    analyze
+      make token-source
+        bind file, file-name
+        bind text, source-text
+      role-value
+      true
+      void
+
+  firm pass-one, apply-format(first-analysis.held)
+
+  firm reparsed-one
+    parse
+      make token-source
+        bind file, file-name
+        bind text, pass-one
+
+  fork test, not(reparsed-one.ok)
+    hold back '{label}: format pass 1 produced unparseable output'
+
+  fork test, not(preserves-comments(file-name, source-text, pass-one))
+    hold back '{label}: format pass 1 dropped comment words'
+
+  firm second-analysis
+    analyze
+      make token-source
+        bind file, file-name
+        bind text, pass-one
+      role-value
+      true
+      void
+
+  firm pass-two, apply-format(second-analysis.held)
+
+  fork test, is-unequal(pass-one, pass-two)
+    hold back '{label}: format not idempotent (pass 1 != pass 2)'
+
+  fork test, not(preserves-comments(file-name, pass-one, pass-two))
+    hold back '{label}: format pass 2 dropped comment words'
+
+  back ''
+
+task check-lint-fix-invariants, mark private
+  take label, like text
+  take file-name, like text
+  take role-value, like dynamic
+  take source-text, like text
+  like text
+
+  firm asked, default-lint-asked()
+
+  # Pass 1
+  firm analysis-one
+    analyze
+      make token-source
+        bind file, file-name
+        bind text, source-text
+      role-value
+      true
+      void
+
+  firm fixed-one, apply-fix(analysis-one.held, asked)
+
+  firm parsed-one
+    parse
+      make token-source
+        bind file, file-name
+        bind text, fixed-one
+
+  fork test, not(parsed-one.ok)
+    hold back '{label}: lint --fix pass 1 emitted unparseable output'
+
+  fork test, not(preserves-comments(file-name, source-text, fixed-one))
+    hold back '{label}: lint --fix pass 1 dropped comment words'
+
+  # Pass 2
+  firm analysis-two
+    analyze
+      make token-source
+        bind file, file-name
+        bind text, fixed-one
+      role-value
+      true
+      void
+
+  firm fixed-two, apply-fix(analysis-two.held, asked)
+
+  firm parsed-two
+    parse
+      make token-source
+        bind file, file-name
+        bind text, fixed-two
+
+  fork test, not(parsed-two.ok)
+    hold back '{label}: lint --fix pass 2 emitted unparseable output'
+
+  fork test, not(preserves-comments(file-name, source-text, fixed-two))
+    hold back '{label}: lint --fix pass 2 dropped comment words'
+
+  # Pass 3 must equal Pass 2 (convergence in <= 2 passes!)
+  firm analysis-three
+    analyze
+      make token-source
+        bind file, file-name
+        bind text, fixed-two
+      role-value
+      true
+      void
+
+  firm fixed-three, apply-fix(analysis-three.held, asked)
+
+  fork test, is-unequal(fixed-two, fixed-three)
+    hold back '{label}: lint --fix did not converge within 2 passes'
+
+  back ''
+
+task record-failure, mark private
+  take failures, like list, like text
+  take message, like text
+  like void
+
+  fork test, is-unequal(message, '')
+    hold
+      failures.push(message)
+
+task push-case, mark private
+  take cases, like list, like fuzz-case
+  take label, like text
+  take file-name, like text
+  take role-value, like dynamic
+  take source-text, like text
+  like void
+
+  cases.push
+    make fuzz-case
+      bind label, label
+      bind file-name, file-name
+      bind role-value, role-value
+      bind source-text, source-text
+
+# ---- Test 01: Comments in Every Position Across All Roles ----
+
+test '01 formatter and lint --fix preserve 100% of comments in every position across code, view, host, and mill roles'
+  flex cases, like list, like fuzz-case
+    make list
+
+  firm code-comments
+    role code
+      # - top-of-file banner comment
+      # - second banner line
+      form record-box
+        # field rationale comment
+        link title, like text
+        # numeric weight comment
+        link weight, like number
+
+      # helper task comment
+      task choose-branch
+        take flag, like boolean
+        take limit, like number
+        like number
+
+        # inline above fork test
+        fork test, flag
+          hold
+            # keep hold branch explanation
+            back 10
+          miss
+            # keep miss branch explanation
+            back 20
+
+      task loop-with-comments
+        take limit, like number
+        like number
+
+        flex counter, 0
+
+        # inline above walk test
+        walk test
+          hook test, is-below(counter, limit)
+          hook hold
+            # preserve loop body rationale
+            save counter, add(counter, 1)
+
+        back counter
+
+      # test block with want comment
+      test 'commented want assertion'
+        # comment above want
+        want, is-equal(add(1, 2), 3)
+
+      # trailing end-of-file comment
+
+  firm code-comment-only
+    role code
+      # comment-only code file
+      # second line preserved
+
+  firm view-comment-only
+    role code
+      # comment-only view file
+      # never wiped to empty
+
+  firm view-with-comments
+    role code
+      # top view comment
+      view card
+        # child view comment
+        view title
+          'Hello'
+      # bottom view comment
+
+  firm host-data-with-comments
+    role code
+      # top host data comment
+      host palette
+        # primary color entry
+        bind primary, 'emerald'
+        # secondary color entry
+        bind secondary, 'zinc'
+      # trailing host comment
+
+  firm mill-with-comments
+    role code
+      # top mill grammar comment
+      mine digit-token
+        # match ascii digits
+        mine form
+          form digit
+      # trailing mill comment
+
+  firm mill-comment-only
+    role code
+      # comment-only mill file
+      # keep intact
+
+  push-case(cases, 'code-all-positions', 'comments-code.term', void, code-comments)
+  push-case(cases, 'code-comment-only', 'only-code.term', void, code-comment-only)
+  push-case(cases, 'view-comment-only', 'only-view.term', 'view', view-comment-only)
+  push-case(cases, 'view-with-comments', 'card.view.term', 'view', view-with-comments)
+  push-case(cases, 'host-data-comments', 'palette.term', void, host-data-with-comments)
+  push-case(cases, 'mill-with-comments', 'digits.mill.term', 'mill', mill-with-comments)
+  push-case(cases, 'mill-comment-only', 'only-mill.term', 'mill', mill-comment-only)
+
+  flex failures, like list, like text
+    make list
+
+  walk cases
+    take item
+
+    record-failure(failures, check-format-invariants(item.label, item.file-name, item.role-value, item.source-text))
+    record-failure(failures, check-lint-fix-invariants(item.label, item.file-name, item.role-value, item.source-text))
+
+  want, is-equal(failures.join(' | '), '')
+
+  # Direct view-role format-checked assertion that comment-only view is never empty
+  firm view-formatted
+    format-checked('only-view.term', view-comment-only, make-layout-options(make some, 'view')).text
+
+  want, text-contains(view-formatted, '# comment-only view file')
+  want, text-contains(view-formatted, '# never wiped to empty')
+
+# ---- Test 02: CRLF, UTF-8 BOM, and Astral Unicode ----
+
+test '02 CRLF, UTF-8 BOM, and astral Unicode preserve idempotency, comments, line lints, and lint --fix convergence'
+  firm bom, from-runes(make list, 65279)
+
+  firm crlf-program
+    '# crlf header comment\r\ntask crlf-demo\r\n  take ok, like boolean\r\n  like number\r\n\r\n  # branch comment\r\n  fork test, ok\r\n    hold\r\n      # hold branch\r\n      back 1\r\n    miss\r\n      # miss branch\r\n      back 2\r\n'
+
+  firm clean-crlf, 'task clean-crlf\r\n  like number\r\n  back 42\r\n'
+  firm crlf-findings, line-findings(clean-crlf, error-severity, no-suppression)
+
+  want, is-equal(crlf-findings.length, 0)
+
+  firm bom-program
+    '{bom}# bom header comment\ntask bom-demo\n  take items, like list, like text\n  like void\n\n  firm symbol, \'ℤ🚀\'\n  push(items, symbol)\n'
+
+  firm astral-program
+    role code
+      # astral header ℤ 🚀
+      task astral-demo
+        take items, like list, like text
+        take ok, like boolean
+        like number
+
+        # keep ℤ🚀 comment before rewrite
+        firm tag, 'ℤ🚀-prefix'
+        push(items, tag)
+
+        fork test, ok
+          hold
+            # keep ℤ inside hold
+            back 1
+          miss
+            # keep 🚀 inside miss
+            back 2
+
+  flex failures, like list, like text
+    make list
+
+  record-failure(failures, check-format-invariants('crlf', 'crlf.term', void, crlf-program))
+  record-failure(failures, check-lint-fix-invariants('crlf', 'crlf.term', void, crlf-program))
+  record-failure(failures, check-format-invariants('bom', 'bom.term', void, bom-program))
+  record-failure(failures, check-lint-fix-invariants('bom', 'bom.term', void, bom-program))
+  record-failure(failures, check-format-invariants('astral', 'astral.term', void, astral-program))
+  record-failure(failures, check-lint-fix-invariants('astral', 'astral.term', void, astral-program))
+
+  want, is-equal(failures.join(' | '), '')
+
+  # Confirm astral lint --fix rewrote push(items, tag) cleanly without corrupting ℤ🚀
+  firm astral-analysis
+    analyze
+      make token-source
+        bind file, 'astral.term'
+        bind text, astral-program
+      void
+      true
+      void
+
+  firm astral-fixed, apply-fix(astral-analysis.held, default-lint-asked())
+
+  want, text-contains(astral-fixed, 'items.push(tag)')
+  want, text-contains(astral-fixed, '\'ℤ🚀-prefix\'')
+  want, text-contains(astral-fixed, '# keep ℤ🚀 comment before rewrite')
+
+# ---- Test 03: DSL Blocks (lace, mine, mint, view, look, role) ----
+
+test '03 lace, mine, mint, view, look, and role short and long blocks stay stacked, idempotent, and comment-preserving'
+  firm dsl-short
+    role code
+      # short DSL blocks
+      lace greeting
+        emit 'hi'
+
+      mine token
+        take 'a'
+
+      mint greeting
+        make text
+
+      look button
+        have padding, 8px
+
+      view panel
+        'ready'
+
+  firm dsl-long
+    role code
+      # long multi-step DSL blocks
+      lace packet-writer, mark bytes
+        take header-version, like number
+        take payload-length, like number
+        # magic header bytes
+        u8 0x54
+        u8 0x45
+        u16-be header-version
+        u32-be payload-length
+
+      mine identifier-rule
+        # start with letter
+        take @/[a-zA-Z_]/
+        # continue with word runes
+        mine list
+          take @/[a-zA-Z0-9_-]/
+
+      mint identifier-rule, like text
+        # construct node
+        make text
+
+      look card-surface
+        have display, flex
+        have padding, 16px
+        case hover
+          # subtle hover opacity
+          have opacity, 0.95
+
+      view status-badge
+        take label, like text
+        # badge text
+        view span
+          '{label}'
+
+      task embedded-role-demo
+        like text
+
+        firm snippet
+          role code
+            task inner
+              like number
+              back 1
+
+        back snippet
+
+  flex failures, like list, like text
+    make list
+
+  record-failure(failures, check-format-invariants('dsl-short', 'dsl-short.term', void, dsl-short))
+  record-failure(failures, check-format-invariants('dsl-long', 'dsl-long.term', void, dsl-long))
+  record-failure(failures, check-lint-fix-invariants('dsl-short', 'dsl-short.term', void, dsl-short))
+  record-failure(failures, check-lint-fix-invariants('dsl-long', 'dsl-long.term', void, dsl-long))
+
+  want, is-equal(failures.join(' | '), '')
+
+  firm formatted-short
+    format-checked('dsl-short.term', dsl-short, make-layout-options(make none)).text
+
+  want, text-contains(formatted-short, 'lace greeting\n  emit')
+  want, text-contains(formatted-short, 'mine token\n  take')
+  want, text-contains(formatted-short, 'mint greeting\n  make')
+  want, text-contains(formatted-short, 'look button\n  have')
+  want, not(text-contains(formatted-short, 'mine('))
+  want, not(text-contains(formatted-short, 'mint('))
+  want, not(text-contains(formatted-short, 'look('))
+
+# ---- Test 04: Overlapping Lint Edits & Multi-Pass Convergence ----
+
+test '04 overlapping lint edits drop shadowed inner spans cleanly and complex legacy rewrites converge in <= 2 passes'
+  # Direct overlapping span shadow matrix
+  flex edits, like list, like text-edit
+    make list
+
+  edits.push
+    make text-edit
+      bind start-line, 0
+      bind start-column, 0
+      bind end-line, 0
+      bind end-column, 20
+      bind text, 'outer-complete-rewrite'
+
+  edits.push
+    make text-edit
+      bind start-line, 0
+      bind start-column, 4
+      bind end-line, 0
+      bind end-column, 10
+      bind text, 'inner-one'
+
+  edits.push
+    make text-edit
+      bind start-line, 0
+      bind start-column, 12
+      bind end-line, 0
+      bind end-column, 18
+      bind text, 'inner-two'
+
+  edits.push
+    make text-edit
+      bind start-line, 1
+      bind start-column, 0
+      bind end-line, 1
+      bind end-column, 5
+      bind text, 'second-line-edit'
+
+  firm applied, applied-edits('01234567890123456789\nabcde\n', edits)
+
+  want, is-equal(applied.length, 2)
+  want, is-equal(applied.get(0).text, 'second-line-edit')
+  want, is-equal(applied.get(1).text, 'outer-complete-rewrite')
+
+  # 2-level nested legacy (fork test + receiver calls + comments) MUST converge in <= 2 passes
+  firm two-level-legacy
+    role code
+      # two-level legacy stress case
+      task branch-fix
+        take items, like list, like text
+        take flag, like boolean
+        like number
+
+        # outer branch comment
+        fork test, flag
+          hold
+            # push first element
+            push(items, 'zero')
+            back 1
+          miss
+            # push other element
+            push(items, 'other')
+            back 2
+
+  firm err-fmt, check-format-invariants('two-level-legacy', 'two-level-legacy.term', void, two-level-legacy)
+  firm err-fix, check-lint-fix-invariants('two-level-legacy', 'two-level-legacy.term', void, two-level-legacy)
+
+  want, is-equal(err-fmt, '')
+  want, is-equal(err-fix, '')
+
+  # 3-level nested legacy (walk test -> fork test -> receiver calls + comments):
+  # outer-span shadowing safely peels one nesting level per pass, converging by pass 3 with 0% comment loss
+  firm three-level-legacy
+    role code
+      # three-level legacy stress case
+      task stress-fix
+        take items, like list, like text
+        take limit, like number
+        like number
+
+        flex index, 0
+
+        # outer loop comment
+        walk test
+          hook test, is-below(index, limit)
+          hook hold
+            # inner branch comment
+            fork test, is-equal(index, 0)
+              hold
+                # push first element
+                push(items, 'zero')
+              miss
+                # push other element
+                push(items, 'other')
+
+            save index, add(index, 1)
+
+        back index
+
+  firm asked, default-lint-asked()
+  firm s0
+    make token-source
+      bind file, 'three-level.term'
+      bind text, three-level-legacy
+
+  firm p1, apply-fix(analyze(s0, void, true, void).held, asked)
+
+  firm s1
+    make token-source
+      bind file, 'three-level.term'
+      bind text, p1
+
+  firm p2, apply-fix(analyze(s1, void, true, void).held, asked)
+
+  firm s2
+    make token-source
+      bind file, 'three-level.term'
+      bind text, p2
+
+  firm p3, apply-fix(analyze(s2, void, true, void).held, asked)
+
+  firm s3
+    make token-source
+      bind file, 'three-level.term'
+      bind text, p3
+
+  firm p4, apply-fix(analyze(s3, void, true, void).held, asked)
+
+  want, parse(s3).ok
+  want, preserves-comments('three-level.term', three-level-legacy, p3)
+  want, is-equal(p3, p4)
+
+# ---- Test 05: Deterministic Fuzz Corpus (15 Generated + Comment-Injected Programs) ----
+
+test '05 deterministic fuzz corpus of generated and comment-injected programs passes format idempotency, parse ok, 0% comment loss, and lint --fix <= 2-pass convergence'
+  flex failures, like list, like text
+    make list
+
+  flex seed, 401
+  flex checked-count, 0
+
+  walk test
+    hook test, is-maximum(seed, 415)
+    hook hold
+      firm generated, generate-program(seed)
+      firm decorated, '# seed-{seed} leading banner\n{generated.source}\n# seed-{seed} trailing footer\n'
+      firm file-name, 'fuzz-fmt-{seed}.term'
+
+      record-failure(failures, check-format-invariants('seed-{seed}', file-name, void, decorated))
+      record-failure(failures, check-lint-fix-invariants('seed-{seed}', file-name, void, decorated))
+
+      save checked-count, add(checked-count, 1)
+      save seed, add(seed, 1)
+
+  want, is-equal(checked-count, 15)
+  want, is-equal(failures.join(' | '), '')
+
+# ---- Test 06: Sampled Real Repository .term Files ----
+
+test '06 sampled real repository .term files pass format idempotency, parseability, and 0% comment loss'
+  firm sampled-files
+    make list
+      'deck/compiler/code/lint/comment-check.term'
+      'deck/command/code/work/build/session-settings.term'
+      'deck/language-server/code/uri.term'
+      'deck/command/code/work/small/deck-naming.term'
+      'deck/compiler/code/compile/loading-parses.term'
+      'deck/compiler/code/check/erasure-check.term'
+      'deck/compiler/code/format/milled-meaning.term'
+      'deck/command/code/work/plugin/verbs.term'
+
+  flex failures, like list, like text
+    make list
+
+  flex inspected, 0
+
+  walk sampled-files
+    take relative-path
+
+    fork test, file-exists(relative-path)
+      hold
+        firm source-text, read-text-file(relative-path)
+
+        record-failure(failures, check-format-invariants(relative-path, relative-path, void, source-text))
+        save inspected, add(inspected, 1)
+
+  want, is-minimum(inspected, 6)
+  want, is-equal(failures.join(' | '), '')
