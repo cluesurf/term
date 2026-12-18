@@ -1,356 +1,82 @@
-# Browser X.509 certificate inspection matching the exact signature
-# surface of `@term/base/native/node/cryptography/certificate`.
-# Decodes PEM blocks and parses ASN.1 DER X.509 TBSCertificate
-# fields synchronously (subject, issuer, serial number, validity
-# timestamps, BasicConstraints CA flag, SubjectAltName entries,
-# raw DER, and issuer-chain matching). Internal: reached only
-# through `@term/base/cryptography/certificate`.
+# Browser X.509 certificate inspection matching the exact
+# signature surface of
+# `@term/base/native/node/cryptography/certificate`. Forwards to
+# the linked `certificate` runtime shim
+# (`runtime/certificate.ts`). Internal: reached only through
+# `@term/base/cryptography/certificate`.
 mark stable
 
-bind host-x509-parse
-  mark private
-  take pem-text, like text
-  like dynamic
-
-  case browser
-    role typescript
-      ((pemText: string) => {
-        const readTlv = (bytes: Uint8Array, offset: number) => {
-          if (offset >= bytes.length) return null
-          const tag = bytes[offset] ?? 0
-          let cursor = offset + 1
-          if (cursor >= bytes.length) return null
-          const firstLength = bytes[cursor] ?? 0
-          cursor += 1
-          let length = 0
-          if ((firstLength & 0x80) === 0) {
-            length = firstLength
-          } else {
-            const count = firstLength & 0x7f
-            if (count === 0 || count > 4 || cursor + count > bytes.length) return null
-            for (let i = 0; i < count; i++) {
-              length = (length << 8) | (bytes[cursor + i] ?? 0)
-            }
-            cursor += count
-          }
-          if (cursor + length > bytes.length) return null
-          return {
-            tag,
-            value: bytes.subarray(cursor, cursor + length),
-            nextOffset: cursor + length,
-          }
-        }
-        const readChildren = (bytes: Uint8Array) => {
-          const items: Array<{ tag: number; value: Uint8Array; nextOffset: number }> = []
-          let cursor = 0
-          while (cursor < bytes.length) {
-            const node = readTlv(bytes, cursor)
-            if (!node) break
-            items.push(node)
-            cursor = node.nextOffset
-          }
-          return items
-        }
-        const decodeOid = (bytes: Uint8Array): string => {
-          if (bytes.length === 0) return ''
-          const first = bytes[0] ?? 0
-          const parts: number[] = [Math.floor(first / 40), first % 40]
-          let current = 0
-          for (let i = 1; i < bytes.length; i++) {
-            const octet = bytes[i] ?? 0
-            current = (current << 7) | (octet & 0x7f)
-            if ((octet & 0x80) === 0) {
-              parts.push(current)
-              current = 0
-            }
-          }
-          return parts.join('.')
-        }
-        const oidNames: Record<string, string> = {
-          '2.5.4.3': 'CN',
-          '2.5.4.6': 'C',
-          '2.5.4.7': 'L',
-          '2.5.4.8': 'ST',
-          '2.5.4.10': 'O',
-          '2.5.4.11': 'OU',
-        }
-        const textDecoder = new TextDecoder('utf-8')
-        const decodeDn = (bytes: Uint8Array): string => {
-          const rdns: string[] = []
-          for (const setNode of readChildren(bytes)) {
-            for (const seqNode of readChildren(setNode.value)) {
-              const pair = readChildren(seqNode.value)
-              if (pair.length >= 2) {
-                const oid = decodeOid(pair[0]!.value)
-                const label = oidNames[oid] ?? oid
-                const val = textDecoder.decode(pair[1]!.value)
-                rdns.push(`${label}=${val}`)
-              }
-            }
-          }
-          return rdns.join('\n')
-        }
-        const decodeTime = (node: { tag: number; value: Uint8Array }): { text: string; ms: number } => {
-          const raw = textDecoder.decode(node.value)
-          let iso = raw
-          if (node.tag === 0x17 && raw.length >= 12) {
-            const yy = Number.parseInt(raw.slice(0, 2), 10)
-            const year = yy >= 50 ? 1900 + yy : 2000 + yy
-            iso = `${year}-${raw.slice(2, 4)}-${raw.slice(4, 6)}T${raw.slice(6, 8)}:${raw.slice(8, 10)}:${raw.slice(10, 12)}Z`
-          } else if (node.tag === 0x18 && raw.length >= 14) {
-            iso = `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}T${raw.slice(8, 10)}:${raw.slice(10, 12)}:${raw.slice(12, 14)}Z`
-          }
-          const ms = Date.parse(iso)
-          return { text: iso, ms: Number.isFinite(ms) ? ms : 0 }
-        }
-        const trimmed = pemText.trim()
-        const match = /-----BEGIN CERTIFICATE-----([\s\S]+?)-----END CERTIFICATE-----/.exec(trimmed)
-        if (!match) return null
-        const base64 = (match[1] ?? '').replace(/\s+/g, '')
-        let binary = ''
-        try {
-          binary = atob(base64)
-        } catch {
-          return null
-        }
-        const rawDer = new Uint8Array(binary.length)
-        for (let i = 0; i < binary.length; i++) {
-          rawDer[i] = binary.charCodeAt(i)
-        }
-        const outer = readTlv(rawDer, 0)
-        if (!outer || outer.tag !== 0x30) return null
-        const certChildren = readChildren(outer.value)
-        if (certChildren.length < 1 || certChildren[0]!.tag !== 0x30) return null
-        const tbsChildren = readChildren(certChildren[0]!.value)
-        let idx = 0
-        if (tbsChildren[0]?.tag === 0xa0) {
-          idx = 1
-        }
-        if (tbsChildren.length < idx + 5) return null
-        const serialBytes = tbsChildren[idx]!.value
-        let serialHex = ''
-        for (let i = 0; i < serialBytes.length; i++) {
-          serialHex += (serialBytes[i] ?? 0).toString(16).padStart(2, '0').toUpperCase()
-        }
-        const issuer = decodeDn(tbsChildren[idx + 2]!.value)
-        const validityChildren = readChildren(tbsChildren[idx + 3]!.value)
-        const validFrom = validityChildren[0] ? decodeTime(validityChildren[0]) : { text: '', ms: 0 }
-        const validTo = validityChildren[1] ? decodeTime(validityChildren[1]) : { text: '', ms: 0 }
-        const subject = decodeDn(tbsChildren[idx + 4]!.value)
-        let isCa = false
-        const sans: string[] = []
-        for (let i = idx + 5; i < tbsChildren.length; i++) {
-          const item = tbsChildren[i]!
-          if (item.tag === 0xa3) {
-            const extSeq = readTlv(item.value, 0)
-            if (extSeq && extSeq.tag === 0x30) {
-              for (const extNode of readChildren(extSeq.value)) {
-                const extParts = readChildren(extNode.value)
-                if (extParts.length < 2) continue
-                const extOid = decodeOid(extParts[0]!.value)
-                const octetNode = extParts[extParts.length - 1]!
-                if (extOid === '2.5.29.19') {
-                  const bcSeq = readTlv(octetNode.value, 0)
-                  if (bcSeq && bcSeq.tag === 0x30) {
-                    const bcItems = readChildren(bcSeq.value)
-                    if (bcItems[0]?.tag === 0x01 && (bcItems[0].value[0] ?? 0) !== 0) {
-                      isCa = true
-                    }
-                  }
-                } else if (extOid === '2.5.29.17') {
-                  const sanSeq = readTlv(octetNode.value, 0)
-                  if (sanSeq && sanSeq.tag === 0x30) {
-                    for (const nameNode of readChildren(sanSeq.value)) {
-                      if (nameNode.tag === 0x82) {
-                        sans.push(`DNS:${textDecoder.decode(nameNode.value)}`)
-                      } else if (nameNode.tag === 0x81) {
-                        sans.push(`email:${textDecoder.decode(nameNode.value)}`)
-                      } else if (nameNode.tag === 0x87 && nameNode.value.length === 4) {
-                        sans.push(
-                          `IP Address:${nameNode.value[0]}.${nameNode.value[1]}.${nameNode.value[2]}.${nameNode.value[3]}`,
-                        )
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-        return {
-          subject,
-          issuer,
-          serialNumber: serialHex,
-          validFromMs: validFrom.ms,
-          validToMs: validTo.ms,
-          validFromText: validFrom.text,
-          validToText: validTo.text,
-          isCa,
-          sans,
-          rawDer,
-        }
-      })({pem-text})
-
-bind host-x509-is-valid-pem
-  mark private
-  take parsed, like dynamic
-  like boolean
-
-  case browser
-    role typescript
-      ({parsed}) !== null
-
-bind host-x509-field-text
-  mark private
-  take parsed, like dynamic
-  take field-name, like text
-  like text
-
-  case browser
-    role typescript
-      ((record: Record<string, unknown> | null, key: string): string => {
-        if (!record) return ''
-        const value = record[key]
-        return typeof value === 'string' ? value : ''
-      })({parsed}, {field-name})
-
-bind host-x509-field-number
-  mark private
-  take parsed, like dynamic
-  take field-name, like text
-  like number
-
-  case browser
-    role typescript
-      ((record: Record<string, unknown> | null, key: string): number => {
-        if (!record) return 0
-        const value = record[key]
-        return typeof value === 'number' ? value : 0
-      })({parsed}, {field-name})
-
-bind host-x509-field-boolean
-  mark private
-  take parsed, like dynamic
-  take field-name, like text
-  like boolean
-
-  case browser
-    role typescript
-      ((record: Record<string, unknown> | null, key: string): boolean => {
-        if (!record) return false
-        return Boolean(record[key])
-      })({parsed}, {field-name})
-
-bind host-x509-field-sans
-  mark private
-  take parsed, like dynamic
-  like list, like text
-
-  case browser
-    role typescript
-      ((record: { sans?: string[] } | null): string[] => {
-        return Array.isArray(record?.sans) ? record.sans : []
-      })({parsed})
-
-bind host-x509-field-der
-  mark private
-  take parsed, like dynamic
-  like bytes
-
-  case browser
-    role typescript
-      ((record: { rawDer?: Uint8Array } | null): Uint8Array => {
-        return record?.rawDer instanceof Uint8Array ? record.rawDer : new Uint8Array(0)
-      })({parsed})
-
-bind host-x509-verify-issued
-  mark private
-  take subject-record, like dynamic
-  take issuer-record, like dynamic
-  like boolean
-
-  case browser
-    role typescript
-      ((
-        subjectRecord: { issuer?: string } | null,
-        issuerRecord: { subject?: string; isCa?: boolean } | null,
-      ): boolean => {
-        if (!subjectRecord || !issuerRecord) return false
-        if (!subjectRecord.issuer || !issuerRecord.subject) return false
-        return subjectRecord.issuer === issuerRecord.subject
-      })({subject-record}, {issuer-record})
+bind certificate, name 'global:certificate'
 
 task x509-is-valid-pem
   take pem-text, like text
   like boolean
 
-  back host-x509-is-valid-pem(host-x509-parse(pem-text))
+  back certificate.is-valid-pem(pem-text)
 
 task x509-subject
   take pem-text, like text
   like text
 
-  back host-x509-field-text(host-x509-parse(pem-text), 'subject')
+  back certificate.subject(pem-text)
 
 task x509-issuer
   take pem-text, like text
   like text
 
-  back host-x509-field-text(host-x509-parse(pem-text), 'issuer')
+  back certificate.issuer(pem-text)
 
 task x509-serial-number
   take pem-text, like text
   like text
 
-  back host-x509-field-text(host-x509-parse(pem-text), 'serialNumber')
+  back certificate.serial-number(pem-text)
 
 task x509-valid-from-milliseconds
   take pem-text, like text
   like number
 
-  back host-x509-field-number(host-x509-parse(pem-text), 'validFromMs')
+  back certificate.valid-from-milliseconds(pem-text)
 
 task x509-valid-to-milliseconds
   take pem-text, like text
   like number
 
-  back host-x509-field-number(host-x509-parse(pem-text), 'validToMs')
+  back certificate.valid-to-milliseconds(pem-text)
 
 task x509-valid-from-text
   take pem-text, like text
   like text
 
-  back host-x509-field-text(host-x509-parse(pem-text), 'validFromText')
+  back certificate.valid-from-text(pem-text)
 
 task x509-valid-to-text
   take pem-text, like text
   like text
 
-  back host-x509-field-text(host-x509-parse(pem-text), 'validToText')
+  back certificate.valid-to-text(pem-text)
 
 task x509-is-certificate-authority
   take pem-text, like text
   like boolean
 
-  back host-x509-field-boolean(host-x509-parse(pem-text), 'isCa')
+  back certificate.is-certificate-authority(pem-text)
 
 task x509-subject-alternative-names
   take pem-text, like text
   like list, like text
 
-  back host-x509-field-sans(host-x509-parse(pem-text))
+  back certificate.subject-alternative-names(pem-text)
 
 task x509-raw-der
   take pem-text, like text
   like bytes
 
-  back host-x509-field-der(host-x509-parse(pem-text))
+  back certificate.raw-der(pem-text)
 
 task x509-verify-issued-by
   take subject-pem, like text
   take issuer-pem, like text
   like boolean
 
-  firm subject-record, host-x509-parse(subject-pem)
-  firm issuer-record, host-x509-parse(issuer-pem)
-  back host-x509-verify-issued(subject-record, issuer-record)
+  back certificate.verify-issued-by(subject-pem, issuer-pem)

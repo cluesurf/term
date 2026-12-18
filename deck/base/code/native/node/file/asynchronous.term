@@ -1,120 +1,43 @@
-# node asynchronous filesystem, over `fs/promises` (libuv's
-# threadpool behind a promise), and watching, over `fs.watch`.
-# TOTAL, like the rest of the native surface: a failure reads as
-# the empty / false / zero answer.
-#
-# Internal: reached only through the public file API.
-bind file-fs, name 'node:fs/promises'
-
-bind file-sync-fs, name 'node:fs'
-
-bind file-path, name 'node:path'
-
-load @term/base/list
-  find push
-
-# the bytes of a node Buffer as a plain Uint8Array, and an empty
-# one
-bind file-octets
-  take data, like dynamic
-  like bytes
-
-  case node
-    role typescript
-      new Uint8Array({data})
-
-bind file-no-octets
-  like bytes
-
-  case node
-    text 'new Uint8Array()'
-
-# the options node's fs takes to copy or watch a whole tree when
-# `deep`
-bind make-tree-options
-  take deep, like boolean
-  like dynamic
-
-  case node
-    role typescript
-      ({ recursive: {deep} })
-
-# the options node's fs takes to remove a path, a whole tree
-# when `deep`, a missing path no error
-bind make-remove-options
-  take deep, like boolean
-  like dynamic
-
-  case node
-    role typescript
-      ({ recursive: {deep}, force: true })
+# node asynchronous filesystem over `node:fs/promises` through
+# the linked `aio` runtime shim (`runtime/aio.ts`), and watching
+# over `node:fs` `watch` through the linked `watch-file` runtime
+# shim (`runtime/watch-file.ts`). TOTAL, like the rest of the
+# native surface: a failure reads as the empty / false / zero
+# answer. Internal: reached only through the public file API.
+bind aio, name 'global:aio'
 
 task file-read, mark async
   take path, like text
   like text
 
-  fork
-    mark unsafe
-    firm data, like text
-      file-fs.read-file(path, 'utf8', wait true)
-
-    back data
-
-  halt take
-    take problem
-
-    back ''
+  back aio.file-read(path, wait true)
 
 task file-read-bytes, mark async
   take path, like text
   like bytes
 
-  fork
-    mark unsafe
-    firm data, file-fs.read-file(path, wait true)
-
-    back file-octets(data)
-
-  halt take
-    take problem
-
-    back file-no-octets()
+  back aio.file-read-bytes(path, wait true)
 
 task file-write, mark async
   take path, like text
   take data, like text
   like void
 
-  fork
-    mark unsafe
-    file-fs.write-file path, data, wait true
-
-  halt take
-    take problem
+  aio.file-write path, data, wait true
 
 task file-write-bytes, mark async
   take path, like text
   take data, like bytes
   like void
 
-  fork
-    mark unsafe
-    file-fs.write-file path, data, wait true
-
-  halt take
-    take problem
+  aio.file-write-bytes path, data, wait true
 
 task file-append, mark async
   take path, like text
   take data, like text
   like void
 
-  fork
-    mark unsafe
-    file-fs.append-file path, data, wait true
-
-  halt take
-    take problem
+  aio.file-append path, data, wait true
 
 task file-copy, mark async
   take from, like text
@@ -123,29 +46,14 @@ task file-copy, mark async
     fall false
   like void
 
-  fork
-    mark unsafe
-    fork test
-      hook test, deep
-      hold
-        file-fs.cp(from, to, make-tree-options(true), wait true)
-      miss
-        file-fs.copy-file from, to, wait true
-
-  halt take
-    take problem
+  aio.file-copy from, to, deep, wait true
 
 task file-move, mark async
   take from, like text
   take to, like text
   like void
 
-  fork
-    mark unsafe
-    file-fs.rename from, to, wait true
-
-  halt take
-    take problem
+  aio.file-move from, to, wait true
 
 task file-remove, mark async
   take path, like text
@@ -153,202 +61,38 @@ task file-remove, mark async
     fall false
   like void
 
-  fork
-    mark unsafe
-    file-fs.rm path, make-remove-options(deep), wait true
+  aio.file-remove path, deep, wait true
 
-  halt take
-    take problem
-
-# an empty `kind` asks only whether the path exists; <file>,
-# <directory> and <link> ask what it is
+# an empty `kind` asks only whether the path exists; `file`,
+# `directory` and `link` ask what it is
 task file-test, mark async
   take path, like text
   take kind, like text
     fall text ''
   like boolean
 
-  fork
-    mark unsafe
-    fork test
-      hook test, is-equal(kind, 'link')
-      hold
-        firm linked, file-fs.lstat(path, wait true)
-        back linked.is-symbolic-link()
-
-    firm stats, file-fs.stat(path, wait true)
-
-    fork test
-      hook test, is-equal(kind, 'file')
-      hold back stats.is-file()
-    fork test
-      hook test, is-equal(kind, 'directory')
-      hold back stats.is-directory()
-
-    back true
-
-  halt take
-    take problem
-
-    back false
+  back aio.file-test(path, kind, wait true)
 
 # ---- watching ----
-#
-# The pull shape the public file/watch API documents: open,
-# await the next change, close. node is the ONE backend where a
-# callback shape would have been natural, and it does not get
-# one: the other three cannot hold it, so the shape all four can
-# hold is the shape all four get. What node contributes here is
-# a queue in front of an event emitter.
+bind watch-dock, name 'any'
+  mark type
+
+bind watch-file, name 'global:watch-file'
+
 load @term/base/file/watch
   find watch-event
   find watcher
-
-load @term/base/native/node/file/refusal
-  find node-refusal
-
-# a watch: the host watcher, the changes no one has asked for
-# yet, the answer of whoever waits for the next one (`asked`),
-# whether it is closed, and the refusal fs.watch threw (its code
-# name, empty when the watch opened, its syscall and its
-# message), which file/watch raises (term-self-host-001-1519)
-form watch-dock
-  link watcher, like dynamic
-  link open, like boolean
-  link ready, like list, like watch-event
-  link waiting, like dynamic
-  link asked, like boolean
-  link closed, like boolean
-  link refusal, like list, like text
-  # whether the watched path is a file: fs.watch then names the
-  # file itself, so a change is the watched path, as on rust,
-  # swift and kotlin, never the path joined with the file's own
-  # name
-  link single, like boolean
-
-# the refusal of a watch that opened: the empty code name, step
-# and text
-task watch-carried
-  like list, like text
-
-  flex out, like list, like text
-    make list
-
-  out.push('')
-  out.push('')
-  out.push('')
-
-  back out
-
-# a promise of the next change, its answer kept on the watch for
-# whoever posts it
-bind watch-wait
-  take held, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      ((watchHeld: any): Promise<any> => new Promise<any>(answer => { watchHeld.waiting = answer }))({held})
-
-task watch-empty
-  like watch-event
-
-  back
-    make watch-event
-      bind kind, ''
-      bind path, ''
-
-# hand the change to whoever is waiting, or hold it until
-# someone asks
-task watch-post
-  take held, like watch-dock
-  take event, like watch-event
-  like void
-
-  fork test
-    hook test, held.asked
-    hold
-      firm answer, held.waiting
-      save held.asked, false
-
-      answer(event)
-    miss
-      push(held.ready, event)
 
 task watch-open, mark async
   take path, like text
   take deep, like boolean
   like watcher
 
-  firm held
-    make watch-dock
-      bind watcher, make void
-      bind open, false
-      bind ready, make list
-      bind waiting, make void
-      bind asked, false
-      bind closed, false
-      bind refusal, watch-carried()
-      bind single, false
-
-  firm on-change
-    task change-seen
-      take change, like text
-      take name, like dynamic
-
-      # node reports <rename> for both a create and a remove, so
-      # which one it was is whether the path is still there.
-      # Anything else is a content change.
-      flex whole, path
-
-      fork test
-        hook test, read name
-        hold
-          fork test
-            hook test, not(held.single)
-            hold
-              save whole, file-path.join(path, call name.to-string)
-
-      flex kind, 'change'
-
-      fork test
-        hook test, is-equal(change, 'rename')
-        hold
-          save kind, 'remove'
-
-          fork test
-            hook test, file-sync-fs.exists-sync(whole)
-            hold
-              save kind, 'create'
-
-      watch-post held
-        make watch-event
-          bind kind, kind
-          bind path, whole
-
-  fork
-    mark unsafe
-    firm host-watcher
-      file-sync-fs.watch(path, make-tree-options(deep), on-change)
-
-    save held.watcher, host-watcher
-    save held.open, true
-    firm stats, file-sync-fs.stat-sync(path)
-
-    fork test
-      hook test, stats.is-directory()
-      miss
-        save held.single, true
-
-  halt take
-    take problem
-
-    save held.closed, true
-    save held.refusal, node-refusal(problem)
+  firm raw, watch-file.watch-open(path, deep, wait true)
 
   back
     make watcher
-      bind dock, held
+      bind dock, raw
       bind path, path
 
 # what fs.watch refused when the watch was opened, or the empty
@@ -357,10 +101,7 @@ task watch-refusal
   take watcher, like watcher
   like list, like text
 
-  firm held, like watch-dock
-    watcher.dock
-
-  back held.refusal
+  back watch-file.watch-refusal(watcher.dock)
 
 # the next change. A closed watcher answers with the empty event
 # rather than waiting forever, so a loop over `watch-next` ends
@@ -369,46 +110,10 @@ task watch-next, mark async
   take watcher, like watcher
   like watch-event
 
-  firm held, like watch-dock
-    watcher.dock
-
-  fork test
-    hook test, is-above(held.ready.length, 0)
-    hold
-      firm first, held.ready.0
-      save held.ready, held.ready.slice(1, held.ready.length)
-
-      back first
-
-  fork test
-    hook test, held.closed
-    hold back watch-empty()
-
-  save held.asked, true
-  back watch-wait(held, wait true)
+  back watch-file.watch-next(watcher.dock, wait true)
 
 task watch-close, mark async
   take watcher, like watcher
   like void
 
-  firm held, like watch-dock
-    watcher.dock
-
-  save held.closed, true
-
-  fork test
-    hook test, held.open
-    hold
-      firm host-watcher, held.watcher
-
-      host-watcher.close()
-
-      save held.open, false
-
-  fork test
-    hook test, held.asked
-    hold
-      firm answer, held.waiting
-      save held.asked, false
-
-      answer(watch-empty())
+  watch-file.watch-close watcher.dock, wait true

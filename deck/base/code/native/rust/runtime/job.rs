@@ -342,10 +342,22 @@ mod job {
         job.0.borrow().result.clone().unwrap_or_else(|| Rc::new(()))
     }
 
-    // what a failed job raised, unchanged, so a typed exception reaches its waiter as itself. native/rust/job.tree
+    // what a failed job raised, unchanged, so a typed exception reaches its waiter as itself. native/rust/job.term
     // raises it
     pub fn raised(job: SeedJob) -> Option<super::TermException> {
         job.0.borrow().raised.clone()
+    }
+
+    pub fn has_raised(job: SeedJob) -> bool {
+        job.0.borrow().raised.is_some()
+    }
+
+    pub fn take_raised(job: SeedJob) -> super::TermException {
+        job.0
+            .borrow()
+            .raised
+            .clone()
+            .unwrap_or_else(|| super::term_fail("a job that did not fail was asked for its raise"))
     }
 
     pub fn cancel(job: SeedJob) {

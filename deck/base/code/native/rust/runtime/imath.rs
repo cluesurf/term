@@ -16,7 +16,17 @@ mod imath {
         exact.or(match base { 0 | 1 => Some(base), -1 => Some(if exponent % 2 == 0 { 1 } else { -1 }), _ => None }).expect("excess: a number past i64")
     }
     pub fn signum(value: i64) -> i64 { value.signum() }
-    pub fn sqrt(value: i64) -> i64 { (value as f64).sqrt() as i64 }
-    pub fn log(value: i64) -> i64 { (value as f64).ln() as i64 }
+    pub fn sqrt(value: i64) -> i64 {
+        if value < 0 {
+            return 0;
+        }
+        (value as f64).sqrt() as i64
+    }
+    pub fn log(value: i64) -> i64 {
+        if value <= 0 {
+            return 0;
+        }
+        (value as f64).ln() as i64
+    }
     pub fn sin(value: i64) -> i64 { (value as f64).sin() as i64 }
 }

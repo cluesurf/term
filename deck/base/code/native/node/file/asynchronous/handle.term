@@ -1,134 +1,14 @@
-# node asynchronous file handles, over `fs/promises` using
-# numeric POSIX flags from `node:fs` `constants` (never string
-# modes like 'w+' or 'r+'). An open file holds the FileHandle,
-# cursor, append mode, closed flag, streaming UTF-8 decoder, and
-# last refusal list (`[code, step, text]`).
-#
-# Internal: reached only through the public file/handle API.
-bind handle-fs, name 'node:fs/promises'
+# node asynchronous file handles over `node:fs/promises` through
+# the linked `file-handle` runtime shim
+# (`runtime/file-handle.ts`). Internal: reached only through the
+# public `file/handle` API.
+bind file-dock, name 'any'
+  mark type
 
-bind handle-sync-fs, name 'node:fs'
-
-bind handle-buffer, name 'global:Buffer'
-
-bind handle-math, name 'global:Math'
+bind file-handle, name 'global:file-handle'
 
 load @term/base/file/handle
   find file
-
-load @term/base/native/node/file/refusal
-  find node-refusal
-
-# the open FileHandle, cursor, append mode, closed state,
-# streaming UTF-8 decoder, and last OS refusal: the private
-# `dock` of the public `file` record
-form file-dock
-  link file, like dynamic
-  link at, like number
-  link append, like boolean
-  link closed, like boolean
-  link decoder, like dynamic
-  link refusal, like list, like text
-
-# empty refusal list indicating the last operation succeeded
-task handle-carried, mark private
-  like list, like text
-
-  flex out, like list, like text
-    make list
-
-  out.push('')
-  out.push('')
-  out.push('')
-
-  back out
-
-# EBADF refusal list for operations attempted on a closed handle
-task handle-closed-refusal, mark private
-  take step, like text
-  like list, like text
-
-  flex out, like list, like text
-    make list
-
-  out.push('EBADF')
-  out.push(step)
-  out.push('file handle is closed')
-
-  back out
-
-# Compute numeric POSIX open flags from the five independent
-# booleans using `node:fs` `constants`, never folding into lossy
-# string modes ('w', 'w+', 'r+').
-bind open-flags
-  take fs-constants, like dynamic
-  take read-flag, like boolean
-  take write-flag, like boolean
-  take create-flag, like boolean
-  take append-flag, like boolean
-  take clear-flag, like boolean
-  like number
-
-  case node
-    role typescript
-      (() => {
-        const constants = {fs-constants};
-        let flags = ({read-flag} && {write-flag})
-          ? constants.O_RDWR
-          : ({write-flag} ? constants.O_WRONLY : constants.O_RDONLY);
-        if ({create-flag}) {
-          flags |= constants.O_CREAT;
-        }
-        if ({clear-flag}) {
-          flags |= constants.O_TRUNC;
-        }
-        if ({append-flag}) {
-          flags |= constants.O_APPEND;
-        }
-        return flags;
-      })()
-
-bind handle-make-decoder
-  like dynamic
-
-  case node
-    role typescript
-      new TextDecoder('utf-8', { ignoreBOM: true })
-
-bind handle-decode-stream
-  take decoder, like dynamic
-  take buffer, like dynamic
-  take count, like number
-  like text
-
-  case node
-    role typescript
-      ({decoder}).decode(({buffer}).subarray(0, {count}), { stream: true })
-
-bind handle-slice-bytes
-  take buffer, like dynamic
-  take count, like number
-  like bytes
-
-  case node
-    role typescript
-      new Uint8Array(({buffer}).buffer, ({buffer}).byteOffset, {count})
-
-bind handle-empty-bytes
-  like bytes
-
-  case node
-    role typescript
-      new Uint8Array(0)
-
-bind handle-write-at-end
-  take opened, like dynamic
-  take data, like text
-  like dynamic
-
-  case node
-    role typescript
-      ({opened}).write({data}, null, 'utf8')
 
 # `read` / `write` / `create` / `append` / `clear` are the five
 # independent bits every platform's open flags are built from.
@@ -146,216 +26,55 @@ task handle-open, mark async
     fall false
   like file
 
-  firm flags
-    open-flags handle-sync-fs.constants
+  firm raw
+    file-handle.open path
       read(read)
       write
       create
       append
       clear
-
-  flex opened, make void
-  flex at, 0
-  flex closed, false
-  flex refusal, handle-carried()
-
-  fork
-    mark unsafe
-    firm opened-handle, handle-fs.open(path, flags, wait true)
-    save opened, opened-handle
-
-    fork test
-      hook test, append
-      hold
-        firm stats, call opened-handle.stat, wait true
-        save at, stats.size
-
-  halt take
-    take problem
-
-    save closed, true
-    save refusal, node-refusal(problem)
+      wait true
 
   back
     make file
-      bind dock
-        make file-dock
-          bind file, opened
-          bind at, at
-          bind append, append
-          bind closed, closed
-          bind decoder, handle-make-decoder()
-          bind refusal, refusal
+      bind dock, raw
       bind path, path
 
 task handle-refusal
   take file, like file
   like list, like text
 
-  firm held, like file-dock
-    file.dock
-
-  back held.refusal
+  back file-handle.refusal(file.dock)
 
 task handle-close, mark async
   take file, like file
   like void
 
-  firm held, like file-dock
-    file.dock
-
-  save held.refusal, handle-carried()
-
-  fork test
-    hook test, held.closed
-    hold back
-
-  flex opened, held.file
-  save held.closed, true
-  save held.file, make void
-
-  fork
-    mark unsafe
-    call opened.close, wait true
-
-  halt take
-    take problem
-
-    save held.refusal, node-refusal(problem)
+  file-handle.close file.dock, wait true
 
 task handle-read, mark async
   take file, like file
   take size, like size
   like text
 
-  firm held, like file-dock
-    file.dock
-
-  save held.refusal, handle-carried()
-
-  fork test
-    hook test, held.closed
-    hold
-      save held.refusal, handle-closed-refusal('read')
-      back ''
-
-  fork test
-    hook test, is-maximum(read(size), 0)
-    hold back ''
-
-  flex opened, held.file
-  firm decoder, held.decoder
-
-  fork
-    mark unsafe
-    flex attempts, 0
-
-    walk test
-      hook test, is-below(attempts, 4)
-      hook step
-        firm buffer, handle-buffer.alloc(read size)
-        firm got, opened.read(buffer, 0, read(size), held.at, wait true)
-        firm count, got.bytes-read
-
-        fork test
-          hook test, is-equal(count, 0)
-          hold back decoder.decode()
-
-        save held.at, add(held.at, count)
-        firm chunk, handle-decode-stream(decoder, buffer, count)
-
-        fork test
-          hook test, is-unequal(chunk, '')
-          hold back chunk
-
-        save attempts, add(attempts, 1)
-
-  halt take
-    take problem
-
-    save held.refusal, node-refusal(problem)
-    back ''
-
-  back ''
+  back file-handle.read(file.dock, read(size), wait true)
 
 task handle-read-bytes, mark async
   take file, like file
   take size, like size
   like bytes
 
-  firm held, like file-dock
-    file.dock
-
-  save held.refusal, handle-carried()
-
-  fork test
-    hook test, held.closed
-    hold
-      save held.refusal, handle-closed-refusal('read')
-      back handle-empty-bytes()
-
-  fork test
-    hook test, is-maximum(read(size), 0)
-    hold back handle-empty-bytes()
-
-  flex opened, held.file
-
-  fork
-    mark unsafe
-    firm buffer, handle-buffer.alloc(read size)
-    firm got, opened.read(buffer, 0, read(size), held.at, wait true)
-    save held.at, add(held.at, got.bytes-read)
-
-    back handle-slice-bytes(buffer, got.bytes-read)
-
-  halt take
-    take problem
-
-    save held.refusal, node-refusal(problem)
-    back handle-empty-bytes()
+  back file-handle.read-bytes(file.dock, read(size), wait true)
 
 task handle-write, mark async
   take file, like file
   take data, like text
   like size
 
-  firm held, like file-dock
-    file.dock
+  back file-handle.write(file.dock, data, wait true)
 
-  save held.refusal, handle-carried()
-
-  fork test
-    hook test, held.closed
-    hold
-      save held.refusal, handle-closed-refusal('write')
-      back 0
-
-  flex opened, held.file
-
-  fork
-    mark unsafe
-    fork test
-      hook test, held.append
-      hold
-        firm put, handle-write-at-end(opened, data, wait true)
-        firm stats, call opened.stat, wait true
-        save held.at, stats.size
-
-        back put.bytes-written
-      miss
-        firm put, opened.write(data, held.at, 'utf8', wait true)
-        save held.at, add(held.at, put.bytes-written)
-
-        back put.bytes-written
-
-  halt take
-    take problem
-
-    save held.refusal, node-refusal(problem)
-    back 0
-
-# `frame` is <start> (absolute), <relative> (from the cursor) or
-# <end> (back from the end)
+# `frame` is `start` (absolute), `relative` (from the cursor) or
+# `end` (back from the end)
 task handle-seek, mark async
   take file, like file
   take offset, like size
@@ -363,66 +82,13 @@ task handle-seek, mark async
     fall text 'start'
   like void
 
-  firm held, like file-dock
-    file.dock
-
-  save held.refusal, handle-carried()
-
-  fork test
-    hook test, held.closed
-    hold
-      save held.refusal, handle-closed-refusal('seek')
-      back
-
-  flex opened, held.file
-
-  fork
-    mark unsafe
-    fork test
-      hook test, is-equal(frame, 'relative')
-      hold
-        save held.at, handle-math.max(0, add(held.at, offset))
-      miss
-        fork test
-          hook test, is-equal(frame, 'end')
-          hold
-            firm stats, call opened.stat, wait true
-            save held.at, handle-math.max(0, subtract(stats.size, offset))
-          miss
-            save held.at, handle-math.max(0, offset)
-
-    save held.decoder, handle-make-decoder()
-
-  halt take
-    take problem
-
-    save held.refusal, node-refusal(problem)
+  file-handle.seek file.dock, offset, frame, wait true
 
 task handle-flush, mark async
   take file, like file
   like void
 
-  firm held, like file-dock
-    file.dock
-
-  save held.refusal, handle-carried()
-
-  fork test
-    hook test, held.closed
-    hold
-      save held.refusal, handle-closed-refusal('flush')
-      back
-
-  flex opened, held.file
-
-  fork
-    mark unsafe
-    call opened.datasync, wait true
-
-  halt take
-    take problem
-
-    save held.refusal, node-refusal(problem)
+  file-handle.flush file.dock, wait true
 
 task handle-clear, mark async
   take file, like file
@@ -430,28 +96,4 @@ task handle-clear, mark async
     fall code 0
   like void
 
-  firm held, like file-dock
-    file.dock
-
-  save held.refusal, handle-carried()
-
-  fork test
-    hook test, held.closed
-    hold
-      save held.refusal, handle-closed-refusal('clear')
-      back
-
-  flex opened, held.file
-  firm kept, handle-math.max(0, read size)
-
-  fork
-    mark unsafe
-    opened.truncate kept, wait true
-
-    save held.at, handle-math.min(held.at, kept)
-    save held.decoder, handle-make-decoder()
-
-  halt take
-    take problem
-
-    save held.refusal, node-refusal(problem)
+  file-handle.clear file.dock, read(size), wait true

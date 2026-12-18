@@ -14,7 +14,7 @@ enum strings {
     static func upper(_ s: String) -> String { return s.uppercased() }
     static func lower(_ s: String) -> String { return s.lowercased() }
     static func trim(_ s: String) -> String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
-    static func repeated(_ s: String, _ n: Int) -> String { return String(repeating: s, count: n) }
+    static func repeated(_ s: String, _ n: Int) -> String { return String(repeating: s, count: Swift.max(0, n)) }
     static func contains(_ s: String, _ part: String) -> Bool { return s.contains(part) }
     static func startsWith(_ s: String, _ prefix: String) -> Bool { return s.hasPrefix(prefix) }
     static func endsWith(_ s: String, _ suffix: String) -> Bool { return s.hasSuffix(suffix) }
