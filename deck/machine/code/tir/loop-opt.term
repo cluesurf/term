@@ -1,0 +1,3136 @@
+# Loop and FMA Optimization Passes for `@term/machine`
+# Region-SSA TIR.
+#
+# Implements five composable mid-end optimization passes over
+# `tir-function` and `tir-module`:
+#
+# 1. Natural Loop Discovery (`find-natural-loops`): iterative dominator
+#    analysis and back-edge natural loop construction finding header,
+#    preheader, body blocks, latches, exit edges, and nesting depth.
+# 2. Loop-Invariant Code Motion (`pass-licm-function`): fixed-point
+#    hoisting of pure non-trapping loop-invariant instructions into the
+#    loop preheader.
+# 3. Induction Variable Strength Reduction
+#    (`pass-strength-reduce-function`): lowers linear `i * stride` and
+#    `base + i * stride` multiplies into incremental additions carried
+#    through header block parameters.
+# 4. Inner-Loop Unrolling (`pass-unroll-loop-function`): unrolls
+#    innermost countable loops by factor `2` or `4` with an exact
+#    scalar remainder epilogue.
+# 5. FMA / MADD Contraction (`pass-fma-contract-function`): collapses
+#    `simd-mul-f32x4` + `simd-add-f32x4` into `simd-fma-f32x4` and
+#    discovers scalar `fmadd`/`fmsub`/`madd`/`msub` contraction sites.
+
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./form
+  find tir-block
+  find tir-block-param
+  find tir-find-block
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-op-uses
+  find tir-remap-op
+  find tir-remap-terminator
+  find tir-switch-arm
+  find tir-terminator
+  find tir-terminator-targets
+  find tir-terminator-uses
+  find tir-type
+
+# ---- Public loop, FMA, and optimization report forms ----
+
+# Directed edge exiting a natural loop body to an outside block.
+form loop-exit-edge
+  link from-block, like number
+  link to-block, like number
+
+# Discovered natural loop with dominator header, preheader,
+# body, latches, exit edges, and nesting depth.
+form natural-loop
+  link header, like number
+  link preheader, like number
+  link has-preheader, like boolean
+  link latch, like number
+  link latches, like list, like number
+  link body-blocks, like list, like number
+  link exit-edges, like list, like loop-exit-edge
+  link depth, like number
+  link is-innermost, like boolean
+
+# Basic linear induction variable carried through a loop header
+# block parameter.
+form basic-induction-variable
+  link header-param-index, like number
+  link value-id, like number
+  link init-value-id, like number
+  link step-value-id, like number
+  link step-is-constant, like boolean
+  link step-constant, like number
+  link next-value-id, like number
+  link is-subtract, like boolean
+  link is-unchecked, like boolean
+  link value-type, like tir-type
+
+# Discovered or fused FMA / MADD contraction site inside one
+# block.
+form fma-contraction-site
+  link block-id, like number
+  link multiply-result-id, like number
+  link accumulate-result-id, like number
+  link factor-left, like number
+  link factor-right, like number
+  link addend, like number
+  link is-subtract, like boolean
+  link is-float, like boolean
+  link is-simd, like boolean
+  link fused-in-tir, like boolean
+  link operation-tag, like text
+
+# Aggregated loop and FMA optimization metrics.
+form loop-opt-report
+  link loops-discovered, like number
+  link hoisted-count, like number
+  link strength-reduced-count, like number
+  link unrolled-loops, like number
+  link fma-fused-count, like number
+  link simd-fma-fused-count, like number
+  link scalar-fma-fused-count, like number
+
+# Outcome of `pass-licm-function`.
+form licm-result
+  link function, like tir-function
+  link hoisted-count, like number
+  link loops-processed, like number
+
+# Outcome of `pass-strength-reduce-function`.
+form strength-reduce-result
+  link function, like tir-function
+  link strength-reduced-count, like number
+
+# Outcome of `pass-unroll-loop-function`.
+form unroll-result
+  link function, like tir-function
+  link unrolled-loops, like number
+  link unroll-factor, like number
+
+# Outcome of `pass-fma-contract-function`.
+form fma-contract-result
+  link function, like tir-function
+  link fma-fused-count, like number
+  link simd-fma-fused-count, like number
+  link scalar-fma-fused-count, like number
+  link sites, like list, like fma-contraction-site
+
+# Outcome of `optimize-loops-function`.
+form loop-opt-result
+  link function, like tir-function
+  link report, like loop-opt-report
+  link loops, like list, like natural-loop
+  link fma-sites, like list, like fma-contraction-site
+
+# Outcome of `optimize-loops-module`.
+form loop-opt-module-result
+  link module, like tir-module
+  link report, like loop-opt-report
+
+# ---- Internal helper records ----
+
+form preheader-ensure-result, mark hide
+  link function, like tir-function
+  link preheader-id, like number
+
+form loop-header-condition, mark hide
+  link iv-param-index, like number
+  link limit-value-id, like number
+  link body-block-id, like number
+  link exit-block-id, like number
+  link exit-arguments, like list, like number
+  link is-unsigned, like boolean
+  link cmp-result-id, like number
+
+form derived-mul-candidate, mark hide
+  link block-id, like number
+  link mul-result-id, like number
+  link biv-value-id, like number
+  link stride-value-id, like number
+  link has-base-add, like boolean
+  link base-value-id, like number
+  link final-result-id, like number
+  link result-type, like tir-type
+  link is-unchecked, like boolean
+  link init-value-id, like number
+  link step-value-id, like number
+  link step-is-constant, like boolean
+  link step-constant, like number
+  link is-subtract, like boolean
+
+# ---- Small collection and SSA utilities ----
+
+task number-list-contains, mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task number-list-add-unique, mark private
+  take items, like list, like number
+  take value, like number
+  like list, like number
+
+  case number-list-contains(items, value)
+    back items
+
+  flex output, like list, like number
+    make list
+
+  walk items
+    take item
+
+    output.push(item)
+
+  output.push(value)
+  back output
+
+task number-list-intersect, mark private
+  take left, like list, like number
+  take right, like list, like number
+  like list, like number
+
+  flex right-set
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk right
+    take item
+
+    right-set.set(item, true)
+
+  flex output, like list, like number
+    make list
+
+  walk left
+    take item
+
+    case right-set.has(item)
+      output.push(item)
+
+  back output
+
+task number-list-subset, mark private
+  take inner, like list, like number
+  take outer, like list, like number
+  like boolean
+
+  flex outer-set
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk outer
+    take item
+
+    outer-set.set(item, true)
+
+  walk inner
+    take item
+
+    case not(outer-set.has(item))
+      back false
+
+  back true
+
+task max-block-id-of, mark private
+  take function, like tir-function
+  like number
+
+  flex highest, 0
+
+  walk function.blocks
+    take block
+
+    case is-above(block.id, highest)
+      save highest, block.id
+
+  back highest
+
+task max-value-id-of, mark private
+  take function, like tir-function
+  like number
+
+  flex highest, function.next-value-id
+
+  walk function.parameters
+    take parameter
+
+    case is-minimum(parameter.value-id, highest)
+      save highest, add(parameter.value-id, 1)
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take parameter
+
+      case is-minimum(parameter.value-id, highest)
+        save highest, add(parameter.value-id, 1)
+
+    walk block.instructions
+      take instruction
+
+      case is-minimum(instruction.result, highest)
+        save highest, add(instruction.result, 1)
+
+  back highest
+
+task replace-function-blocks, mark private
+  take function, like tir-function
+  take blocks, like list, like tir-block
+  take next-value-id, like number
+  like tir-function
+
+  back
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, blocks
+      bind next-value-id, next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+task apply-value-remap, mark private
+  take function, like tir-function
+  take remap-table
+    like hash
+      like number
+      like number
+  like tir-function
+
+  firm lookup
+    task resolve-id
+      take value-id, like number
+      like number
+
+      flex current, value-id
+      flex steps, 0
+
+      walk case
+        and
+          remap-table.has(current)
+          is-below(steps, 64)
+
+        firm next-id, remap-table.get-or(current, current)
+
+        case is-equal(next-id, current)
+          back current
+
+        save current, next-id
+        save steps, add(steps, 1)
+
+      back current
+
+  flex updated-blocks, like list, like tir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    flex updated-insts, like list, like tir-instruction
+      make list
+
+    walk block.instructions
+      take instruction
+
+      updated-insts.push
+        make tir-instruction
+          bind result, instruction.result
+          bind result-type, instruction.result-type
+          bind op, tir-remap-op(instruction.op, lookup)
+          bind proof-proven-safe, instruction.proof-proven-safe
+          bind source-label, instruction.source-label
+
+    updated-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, updated-insts
+        bind terminator, tir-remap-terminator(block.terminator, lookup)
+
+  back
+    replace-function-blocks function, updated-blocks, function.next-value-id
+
+task collect-const-ints, mark private
+  take function, like tir-function
+  like hash
+    like number
+    like number
+
+  flex table
+    like hash
+      like number
+      like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      sift instruction.op
+        case const-int
+          link value
+          table.set(instruction.result, value)
+        miss turn next
+
+  back table
+
+task collect-use-counts, mark private
+  take function, like tir-function
+  like hash
+    like number
+    like number
+
+  flex counts
+    like hash
+      like number
+      like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      walk tir-op-uses(instruction.op)
+        take used-id
+
+        counts.set(used-id, add(counts.get-or(used-id, 0), 1))
+
+    walk tir-terminator-uses(block.terminator)
+      take used-id
+
+      counts.set(used-id, add(counts.get-or(used-id, 0), 1))
+
+  back counts
+
+task collect-loop-defined-ids, mark private
+  take function, like tir-function
+  take loop, like natural-loop
+  like hash
+    like number
+    like boolean
+
+  flex defined
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk loop.body-blocks
+    take block-id
+
+    sift tir-find-block(function, block-id)
+      case some
+        link value, name block
+
+        walk block.parameters
+          take parameter
+
+          defined.set(parameter.value-id, true)
+
+        walk block.instructions
+          take instruction
+
+          case is-minimum(instruction.result, 0)
+            defined.set(instruction.result, true)
+
+      case none
+        turn next
+
+  back defined
+
+task extract-edge-arguments, mark private
+  take terminator, like tir-terminator
+  take target-block-id, like number
+  like maybe, like list, like number
+
+  sift terminator
+    case jump
+      link target
+      link arguments
+
+      case is-equal(target, target-block-id)
+        back make some, bind value, arguments
+
+      back make none
+
+    case branch
+      link then-target
+      link then-arguments
+      link else-target
+      link else-arguments
+
+      case is-equal(then-target, target-block-id)
+        back make some, bind value, then-arguments
+      case is-equal(else-target, target-block-id)
+        back make some, bind value, else-arguments
+
+      back make none
+
+    case switch
+      link arms
+      link default-target
+      link default-arguments
+
+      walk arms
+        take arm
+
+        case is-equal(arm.target-block, target-block-id)
+          back make some, bind value, arm.target-arguments
+
+      case is-equal(default-target, target-block-id)
+        back make some, bind value, default-arguments
+
+      back make none
+
+    miss back make none
+
+task append-edge-argument, mark private
+  take terminator, like tir-terminator
+  take target-block-id, like number
+  take extra-value-id, like number
+  like tir-terminator
+
+  sift terminator
+    case jump
+      link target
+      link arguments
+
+      case is-unequal(target, target-block-id)
+        back terminator
+
+      flex updated, like list, like number
+        make list
+
+      walk arguments
+        take item
+
+        updated.push(item)
+
+      updated.push(extra-value-id)
+
+      back
+        make tir-terminator.jump
+          bind target, target
+          bind arguments, updated
+
+    case branch
+      link condition
+      link then-target
+      link then-arguments
+      link else-target
+      link else-arguments
+
+      flex next-then, like list, like number
+        make list
+
+      walk then-arguments
+        take item
+
+        next-then.push(item)
+
+      case is-equal(then-target, target-block-id)
+        next-then.push(extra-value-id)
+
+      flex next-else, like list, like number
+        make list
+
+      walk else-arguments
+        take item
+
+        next-else.push(item)
+
+      case is-equal(else-target, target-block-id)
+        next-else.push(extra-value-id)
+
+      back
+        make tir-terminator.branch
+          bind condition, condition
+          bind then-target, then-target
+          bind then-arguments, next-then
+          bind else-target, else-target
+          bind else-arguments, next-else
+
+    miss back terminator
+
+task retarget-terminator, mark private
+  take terminator, like tir-terminator
+  take old-target, like number
+  take new-target, like number
+  like tir-terminator
+
+  sift terminator
+    case jump
+      link target
+      link arguments
+
+      case is-equal(target, old-target)
+        back
+          make tir-terminator.jump
+            bind target, new-target
+            bind arguments, arguments
+
+      back terminator
+
+    case branch
+      link condition
+      link then-target
+      link then-arguments
+      link else-target
+      link else-arguments
+
+      flex next-then, then-target
+      flex next-else, else-target
+
+      case is-equal(then-target, old-target)
+        save next-then, new-target
+
+      case is-equal(else-target, old-target)
+        save next-else, new-target
+
+      back
+        make tir-terminator.branch
+          bind condition, condition
+          bind then-target, next-then
+          bind then-arguments, then-arguments
+          bind else-target, next-else
+          bind else-arguments, else-arguments
+
+    case switch
+      link discriminant
+      link arms
+      link default-target
+      link default-arguments
+
+      flex next-arms, like list, like tir-switch-arm
+        make list
+
+      walk arms
+        take arm
+
+        flex arm-target, arm.target-block
+
+        case is-equal(arm-target, old-target)
+          save arm-target, new-target
+
+        next-arms.push
+          make tir-switch-arm
+            bind case-value, arm.case-value
+            bind target-block, arm-target
+            bind target-arguments, arm.target-arguments
+
+      flex next-default, default-target
+
+      case is-equal(next-default, old-target)
+        save next-default, new-target
+
+      back
+        make tir-terminator.switch
+          bind discriminant, discriminant
+          bind arms, next-arms
+          bind default-target, next-default
+          bind default-arguments, default-arguments
+
+    miss back terminator
+
+# ---- 1. Natural Loop Discovery (Dominators + Back-Edges) ----
+
+# Discover all natural loops in `function` via iterative
+# dominator analysis and back-edge reverse reachability. Returns
+# loops sorted innermost-first (`depth` descending).
+task find-natural-loops
+  take function, like tir-function
+  like list, like natural-loop
+
+  flex discovered, like list, like natural-loop
+    make list
+
+  case is-equal(function.blocks.length, 0)
+    back discovered
+
+  firm entry-id, function.blocks.get(0).id
+
+  # Step 1: BFS reachability from entry block.
+  flex reachable-set
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex reachable-list, like list, like number
+    make list
+
+  flex queue, like list, like number
+    make list
+
+  reachable-set.set(entry-id, true)
+  reachable-list.push(entry-id)
+  queue.push(entry-id)
+
+  firm max-bfs-steps, add(function.blocks.length, 1)
+  flex head, 0
+
+  walk case
+    and
+      is-below(head, max-bfs-steps)
+      is-below(head, queue.length)
+
+    firm current-id, queue.get(head)
+    save head, add(head, 1)
+
+    sift tir-find-block(function, current-id)
+      case some
+        link value, name block
+
+        walk tir-terminator-targets(block.terminator)
+          take succ-id
+
+          case not(reachable-set.has(succ-id))
+            reachable-set.set(succ-id, true)
+            reachable-list.push(succ-id)
+            queue.push(succ-id)
+
+      case none
+        turn next
+
+  # Step 2: build predecessor adjacency lists across reachable
+  # blocks.
+  flex predecessors
+    like hash
+      like number
+      like list, like number
+    make hash
+
+  walk reachable-list
+    take block-id
+
+    flex empty-preds, like list, like number
+      make list
+
+    predecessors.set(block-id, empty-preds)
+
+  walk reachable-list
+    take block-id
+
+    sift tir-find-block(function, block-id)
+      case some
+        link value, name block
+
+        walk tir-terminator-targets(block.terminator)
+          take succ-id
+
+          case reachable-set.has(succ-id)
+            firm prev-preds, predecessors.get-or(succ-id, make list)
+
+            predecessors.set(succ-id, number-list-add-unique(prev-preds, block-id))
+
+      case none
+        turn next
+
+  # Step 3: iterative fixed-point dominator sets.
+  flex dominators
+    like hash
+      like number
+      like list, like number
+    make hash
+
+  walk reachable-list
+    take block-id
+
+    fork
+      case is-equal(block-id, entry-id)
+        flex entry-dom, like list, like number
+          make list
+
+        entry-dom.push(entry-id)
+        dominators.set(block-id, entry-dom)
+      miss
+        dominators.set(block-id, reachable-list)
+
+  firm maximum-iterations, add(multiply(reachable-list.length, 4), 16)
+
+  flex iteration, 0
+  flex converged, false
+
+  walk case
+    and
+      is-below(iteration, maximum-iterations)
+      not(converged)
+
+    flex changed, false
+
+    walk reachable-list
+      take block-id
+
+      case is-unequal(block-id, entry-id)
+        firm preds, predecessors.get-or(block-id, make list)
+
+        case is-above(preds.length, 0)
+          firm pred-count, preds.length
+          flex intersected, dominators.get-or(preds.get(0), reachable-list)
+          flex pred-index, 1
+
+          walk case, is-below(pred-index, pred-count)
+            firm pred-dom, dominators.get-or(preds.get(pred-index), reachable-list)
+            save intersected, number-list-intersect(intersected, pred-dom)
+            save pred-index, add(pred-index, 1)
+
+          firm next-dom, number-list-add-unique(intersected, block-id)
+          firm prev-dom, dominators.get-or(block-id, reachable-list)
+
+          case is-unequal(next-dom.length, prev-dom.length)
+            dominators.set(block-id, next-dom)
+
+            save changed, true
+
+    save iteration, add(iteration, 1)
+
+    case not(changed)
+      save converged, true
+
+  # Step 4: identify back-edges `(latch -> header)` where
+  # `header in dom[latch]`, grouping multiple latches by header.
+  flex header-order, like list, like number
+    make list
+
+  flex header-latches
+    like hash
+      like number
+      like list, like number
+    make hash
+
+  walk reachable-list
+    take latch-id
+
+    firm latch-dom, dominators.get-or(latch-id, make list)
+
+    sift tir-find-block(function, latch-id)
+      case some
+        link value, name block
+
+        walk tir-terminator-targets(block.terminator)
+          take header-id
+
+          case number-list-contains(latch-dom, header-id)
+            case not(header-latches.has(header-id))
+              header-order.push(header-id)
+
+              flex init-latches, like list, like number
+                make list
+
+              header-latches.set(header-id, init-latches)
+
+            firm existing, header-latches.get-or(header-id, make list)
+
+            header-latches.set header-id, number-list-add-unique(existing, latch-id)
+
+      case none
+        turn next
+
+  # Step 5: construct natural loop body, preheader, and exit
+  # edges for every discovered header.
+  flex raw-loops, like list, like natural-loop
+    make list
+
+  walk header-order
+    take header-id
+
+    firm latches, header-latches.get-or(header-id, make list)
+
+    flex body-set
+      like hash
+        like number
+        like boolean
+      make hash
+
+    flex worklist, like list, like number
+      make list
+
+    body-set.set(header-id, true)
+
+    walk latches
+      take latch-id
+
+      case not(body-set.has(latch-id))
+        body-set.set(latch-id, true)
+        worklist.push(latch-id)
+
+    firm max-work-steps, add(function.blocks.length, 1)
+    flex work-head, 0
+
+    walk case
+      and
+        is-below(work-head, max-work-steps)
+        is-below(work-head, worklist.length)
+
+      firm node-id, worklist.get(work-head)
+      save work-head, add(work-head, 1)
+
+      walk predecessors.get-or(node-id, make list)
+        take pred-id
+
+        case not(body-set.has(pred-id))
+          body-set.set(pred-id, true)
+          worklist.push(pred-id)
+
+    # Order body blocks deterministically: header first, then
+    # remaining blocks in function order.
+    flex body-blocks, like list, like number
+      make list
+
+    body-blocks.push(header-id)
+
+    walk function.blocks
+      take block
+
+      case
+        and
+          body-set.has(block.id)
+          is-unequal(block.id, header-id)
+
+        body-blocks.push(block.id)
+
+    # Determine dedicated preheader from outside predecessors.
+    flex outside-preds, like list, like number
+      make list
+
+    walk predecessors.get-or(header-id, make list)
+      take pred-id
+
+      case not(body-set.has(pred-id))
+        outside-preds.push(pred-id)
+
+    flex preheader-id, subtract(0, 1)
+    flex has-preheader, false
+
+    case is-equal(outside-preds.length, 1)
+      firm sole-pred, outside-preds.get(0)
+
+      sift tir-find-block(function, sole-pred)
+        case some
+          link value, name pred-block
+
+          firm pred-targets, tir-terminator-targets(pred-block.terminator)
+
+          case is-equal(pred-targets.length, 1)
+            save preheader-id, sole-pred
+            save has-preheader, true
+
+        case none
+          save has-preheader, false
+
+    # Collect exit edges leaving the loop body.
+    flex exits, like list, like loop-exit-edge
+      make list
+
+    walk body-blocks
+      take body-id
+
+      sift tir-find-block(function, body-id)
+        case some
+          link value, name body-block
+
+          walk tir-terminator-targets(body-block.terminator)
+            take target-id
+
+            case not(body-set.has(target-id))
+              exits.push
+                make loop-exit-edge
+                  bind from-block, body-id
+                  bind to-block, target-id
+
+        case none
+          turn next
+
+    raw-loops.push
+      make natural-loop
+        bind header, header-id
+        bind preheader, preheader-id
+        bind has-preheader, has-preheader
+        bind latch, latches.get(0)
+        bind latches, latches
+        bind body-blocks, body-blocks
+        bind exit-edges, exits
+        bind depth, 1
+        bind is-innermost, true
+
+  # Step 6: compute exact loop nesting depth and innermost
+  # flags.
+  firm raw-loop-count, raw-loops.length
+  flex index-a, 0
+
+  walk case, is-below(index-a, raw-loop-count)
+    firm loop-a, raw-loops.get(index-a)
+    flex depth-count, 1
+    flex innermost, true
+    flex index-b, 0
+
+    walk case, is-below(index-b, raw-loop-count)
+      case is-unequal(index-a, index-b)
+        firm loop-b, raw-loops.get(index-b)
+
+        case number-list-subset(loop-a.body-blocks, loop-b.body-blocks)
+          save depth-count, add(depth-count, 1)
+
+        case number-list-subset(loop-b.body-blocks, loop-a.body-blocks)
+          save innermost, false
+
+      save index-b, add(index-b, 1)
+
+    discovered.push
+      make natural-loop
+        bind header, loop-a.header
+        bind preheader, loop-a.preheader
+        bind has-preheader, loop-a.has-preheader
+        bind latch, loop-a.latch
+        bind latches, loop-a.latches
+        bind body-blocks, loop-a.body-blocks
+        bind exit-edges, loop-a.exit-edges
+        bind depth, depth-count
+        bind is-innermost, innermost
+
+    save index-a, add(index-a, 1)
+
+  # Step 7: sort innermost-first (higher depth first, tie-break
+  # by header block id ascending).
+  firm disc-count, discovered.length
+  flex outer-index, 0
+
+  walk case, is-below(outer-index, disc-count)
+    flex best-index, outer-index
+    flex best-loop, discovered.get(outer-index)
+    flex scan-index, add(outer-index, 1)
+
+    walk case, is-below(scan-index, disc-count)
+      firm candidate, discovered.get(scan-index)
+      firm deeper, is-above(candidate.depth, best-loop.depth)
+
+      firm tied-earlier
+        and
+          is-equal(candidate.depth, best-loop.depth)
+          is-below(candidate.header, best-loop.header)
+
+      case or(deeper, tied-earlier)
+        save best-index, scan-index
+        save best-loop, candidate
+
+      save scan-index, add(scan-index, 1)
+
+    case is-unequal(best-index, outer-index)
+      firm displaced, discovered.get(outer-index)
+
+      discovered.set(outer-index, best-loop)
+      discovered.set(best-index, displaced)
+
+    save outer-index, add(outer-index, 1)
+
+  back discovered
+
+# Guarantee a dedicated single-successor preheader block jumping
+# directly into `loop.header`. Reuses `loop.preheader` when
+# already dedicated, otherwise inserts a fresh preheader block
+# preserving SSA.
+task ensure-loop-preheader, mark private
+  take function, like tir-function
+  take loop, like natural-loop
+  like preheader-ensure-result
+
+  case
+    and
+      loop.has-preheader
+      is-minimum(loop.preheader, 0)
+
+    back
+      make preheader-ensure-result
+        bind function, function
+        bind preheader-id, loop.preheader
+
+  firm new-block-id, add(max-block-id-of(function), 1)
+
+  flex next-value, max-value-id-of(function)
+
+  flex body-set
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk loop.body-blocks
+    take body-id
+
+    body-set.set(body-id, true)
+
+  flex header-params, like list, like tir-block-param
+    make list
+
+  sift tir-find-block(function, loop.header)
+    case some
+      link value, name header-block
+      save header-params, header-block.parameters
+    case none
+      save header-params, header-params
+
+  flex preheader-params, like list, like tir-block-param
+    make list
+
+  flex forward-args, like list, like number
+    make list
+
+  walk header-params
+    take param
+
+    firm fresh-id, next-value
+    save next-value, add(next-value, 1)
+
+    preheader-params.push
+      make tir-block-param
+        bind value-id, fresh-id
+        bind param-type, param.param-type
+        bind name, '{param.name}-pre'
+
+    forward-args.push(fresh-id)
+
+  firm preheader-block
+    make tir-block
+      bind id, new-block-id
+      bind label, 'loop-preheader-{loop.header}'
+      bind parameters, preheader-params
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.jump
+          bind target, loop.header
+          bind arguments, forward-args
+
+  flex updated-blocks, like list, like tir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    case is-equal(block.id, loop.header)
+      updated-blocks.push(preheader-block)
+
+    fork
+      case not(body-set.has(block.id))
+        updated-blocks.push
+          make tir-block
+            bind id, block.id
+            bind label, block.label
+            bind parameters, block.parameters
+            bind instructions, block.instructions
+            bind terminator
+              retarget-terminator(block.terminator, loop.header, new-block-id)
+      miss
+        updated-blocks.push(block)
+
+  back
+    make preheader-ensure-result
+      bind function
+        replace-function-blocks(function, updated-blocks, next-value)
+      bind preheader-id, new-block-id
+
+# ---- 2. Loop-Invariant Code Motion (LICM) ----
+
+# Return true when `instruction` is pure and guaranteed
+# non-trapping so hoisting into the loop preheader is
+# unconditionally sound.
+task is-licm-hoistable-instruction, mark private
+  take instruction, like tir-instruction
+  like boolean
+
+  case is-below(instruction.result, 0)
+    back false
+
+  sift instruction.op
+    case const-int
+      back true
+    case const-float
+      back true
+    case const-bool
+      back true
+    case const-rodata
+      back true
+    case const-null
+      back true
+    case add-unchecked
+      back true
+    case sub-unchecked
+      back true
+    case mul-unchecked
+      back true
+    case neg-unchecked
+      back true
+    case fadd
+      back true
+    case fsub
+      back true
+    case fmul
+      back true
+    case fdiv
+      back true
+    case fneg
+      back true
+    case bit-and
+      back true
+    case bit-or
+      back true
+    case bit-xor
+      back true
+    case bit-not
+      back true
+    case shl
+      back true
+    case shr-signed
+      back true
+    case shr-unsigned
+      back true
+    case bool-not
+      back true
+    case bool-and
+      back true
+    case bool-or
+      back true
+    case cmp-eq
+      back true
+    case cmp-ne
+      back true
+    case cmp-lt
+      back true
+    case cmp-le
+      back true
+    case cmp-gt
+      back true
+    case cmp-ge
+      back true
+    case cmp-ult
+      back true
+    case cmp-ule
+      back true
+    case cmp-ugt
+      back true
+    case cmp-uge
+      back true
+    case fcmp-eq
+      back true
+    case fcmp-ne
+      back true
+    case fcmp-lt
+      back true
+    case fcmp-le
+      back true
+    case fcmp-gt
+      back true
+    case fcmp-ge
+      back true
+    case sext
+      back true
+    case zext
+      back true
+    case trunc
+      back true
+    case int-to-float
+      back true
+    case float-to-int
+      back true
+    case bitcast
+      back true
+    case ptr-to-int
+      back true
+    case int-to-ptr
+      back true
+    case gep
+      back true
+    case span-make
+      back true
+    case span-ptr
+      back true
+    case span-len
+      back true
+    case copy
+      back true
+    case simd-splat-f32x4
+      back true
+    case simd-add-f32x4
+      back true
+    case simd-sub-f32x4
+      back true
+    case simd-mul-f32x4
+      back true
+    case simd-fma-f32x4
+      back true
+    case simd-add-u8x16
+      back true
+    case simd-xor-u8x16
+      back true
+    case add-checked
+      back instruction.proof-proven-safe
+    case sub-checked
+      back instruction.proof-proven-safe
+    case mul-checked
+      back instruction.proof-proven-safe
+    case neg-checked
+      back instruction.proof-proven-safe
+    miss back false
+
+# Hoist all pure, side-effect-free loop-invariant instructions
+# out of every natural loop in `function` into each loop's
+# preheader.
+task pass-licm-function
+  take function, like tir-function
+  like licm-result
+
+  flex current-function, function
+  flex total-hoisted, 0
+  flex loops-processed, 0
+  firm initial-loops, find-natural-loops(current-function)
+  firm loop-limit, initial-loops.length
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, loop-limit)
+    firm fresh-loops, find-natural-loops(current-function)
+
+    case is-below(pass-index, fresh-loops.length)
+      firm loop, fresh-loops.get(pass-index)
+      firm defined-in-loop, collect-loop-defined-ids(current-function, loop)
+
+      flex hoisted-ids
+        like hash
+          like number
+          like boolean
+        make hash
+
+      flex hoisted-insts, like list, like tir-instruction
+        make list
+
+      flex fixed-point, false
+      flex sweep-guard, 0
+
+      walk case, and(not(fixed-point), is-below(sweep-guard, 64))
+        flex progress, false
+
+        walk loop.body-blocks
+          take block-id
+
+          sift tir-find-block(current-function, block-id)
+            case some
+              link value, name block
+
+              walk block.instructions
+                take instruction
+
+                case
+                  and
+                    is-licm-hoistable-instruction(instruction)
+                    not(hoisted-ids.has(instruction.result))
+
+                  flex all-invariant, true
+
+                  walk tir-op-uses(instruction.op)
+                    take used-id
+
+                    case
+                      and
+                        defined-in-loop.has(used-id)
+                        not(hoisted-ids.has(used-id))
+
+                      save all-invariant, false
+
+                  case all-invariant
+                    hoisted-ids.set(instruction.result, true)
+                    hoisted-insts.push(instruction)
+
+                    save progress, true
+
+            case none
+              turn next
+
+        save sweep-guard, add(sweep-guard, 1)
+
+        case not(progress)
+          save fixed-point, true
+
+      case is-above(hoisted-insts.length, 0)
+        firm ensured, ensure-loop-preheader(current-function, loop)
+        save current-function, ensured.function
+        firm target-preheader-id, ensured.preheader-id
+
+        flex body-set
+          like hash
+            like number
+            like boolean
+          make hash
+
+        walk loop.body-blocks
+          take body-id
+
+          body-set.set(body-id, true)
+
+        flex next-blocks, like list, like tir-block
+          make list
+
+        walk current-function.blocks
+          take block
+
+          fork
+            case is-equal(block.id, target-preheader-id)
+              flex extended, like list, like tir-instruction
+                make list
+
+              walk block.instructions
+                take existing
+
+                extended.push(existing)
+
+              walk hoisted-insts
+                take moved
+
+                extended.push(moved)
+
+              next-blocks.push
+                make tir-block
+                  bind id, block.id
+                  bind label, block.label
+                  bind parameters, block.parameters
+                  bind instructions, extended
+                  bind terminator, block.terminator
+            case body-set.has(block.id)
+              flex filtered, like list, like tir-instruction
+                make list
+
+              walk block.instructions
+                take existing
+
+                case not(hoisted-ids.has(existing.result))
+                  filtered.push(existing)
+
+              next-blocks.push
+                make tir-block
+                  bind id, block.id
+                  bind label, block.label
+                  bind parameters, block.parameters
+                  bind instructions, filtered
+                  bind terminator, block.terminator
+            miss
+              next-blocks.push(block)
+
+        save current-function
+          replace-function-blocks current-function
+            next-blocks
+            current-function.next-value-id
+
+        save total-hoisted, add(total-hoisted, hoisted-insts.length)
+        save loops-processed, add(loops-processed, 1)
+
+    save pass-index, add(pass-index, 1)
+
+  back
+    make licm-result
+      bind function, current-function
+      bind hoisted-count, total-hoisted
+      bind loops-processed, loops-processed
+
+# ---- 3. Induction Variable Strength Reduction ----
+
+# Detect all basic linear induction variables in `loop` whose
+# update on the back-edge is `iv + step` or `iv - step` with
+# invariant `step`.
+task find-basic-induction-variables
+  take function, like tir-function
+  take loop, like natural-loop
+  like list, like basic-induction-variable
+
+  flex result, like list, like basic-induction-variable
+    make list
+
+  case
+    or
+      not(loop.has-preheader)
+      is-unequal(loop.latches.length, 1)
+
+    back result
+
+  firm maybe-header, tir-find-block(function, loop.header)
+  firm maybe-preheader, tir-find-block(function, loop.preheader)
+  firm maybe-latch, tir-find-block(function, loop.latch)
+
+  sift maybe-header
+    case none
+      back result
+
+    case some
+      link value, name header-block
+
+      sift maybe-preheader
+        case none
+          back result
+
+        case some
+          link value, name preheader-block
+
+          sift maybe-latch
+            case none
+              back result
+
+            case some
+              link value, name latch-block
+
+              firm maybe-init-args
+                extract-edge-arguments(preheader-block.terminator, loop.header)
+
+              firm maybe-back-args
+                extract-edge-arguments(latch-block.terminator, loop.header)
+
+              sift maybe-init-args
+                case none
+                  back result
+
+                case some
+                  link value, name init-args
+
+                  sift maybe-back-args
+                    case none
+                      back result
+
+                    case some
+                      link value, name back-args
+
+                      firm defined-in-loop, collect-loop-defined-ids(function, loop)
+                      firm const-ints, collect-const-ints(function)
+
+                      # Index every instruction inside the loop
+                      # by its result SSA ID.
+                      flex def-map
+                        like hash
+                          like number
+                          like tir-instruction
+                        make hash
+
+                      walk loop.body-blocks
+                        take body-id
+
+                        sift tir-find-block(function, body-id)
+                          case some
+                            link value, name body-block
+
+                            walk body-block.instructions
+                              take instruction
+
+                              case is-minimum(instruction.result, 0)
+                                def-map.set(instruction.result, instruction)
+
+                          case none
+                            turn next
+
+                      firm param-count, header-block.parameters.length
+                      flex param-index, 0
+
+                      walk case, is-below(param-index, param-count)
+                        case
+                          and
+                            is-below(param-index, init-args.length)
+                            is-below(param-index, back-args.length)
+
+                          firm param, header-block.parameters.get(param-index)
+                          firm iv-id, param.value-id
+                          firm init-id, init-args.get(param-index)
+                          firm next-id, back-args.get(param-index)
+
+                          case def-map.has(next-id)
+                            firm update-inst
+                              def-map.get-or next-id
+                                make tir-instruction
+                                  bind result, subtract(0, 1)
+                                  bind result-type, make tir-type.void
+                                  bind op, make tir-op.const-null
+                                  bind proof-proven-safe, false
+                                  bind source-label, ''
+
+                            flex matched, false
+                            flex step-id, subtract(0, 1)
+                            flex is-sub, false
+                            flex is-unchecked, true
+
+                            sift update-inst.op
+                              case add-unchecked
+                                link left
+                                link right
+
+                                fork
+                                  case
+                                    and
+                                      is-equal(left, iv-id)
+                                      not(defined-in-loop.has(right))
+
+                                    save matched, true
+                                    save step-id, right
+                                  case
+                                    and
+                                      is-equal(right, iv-id)
+                                      not(defined-in-loop.has(left))
+
+                                    save matched, true
+                                    save step-id, left
+                                  miss
+                                    save matched, false
+
+                              case add-checked
+                                link left
+                                link right
+
+                                fork
+                                  case
+                                    and
+                                      is-equal(left, iv-id)
+                                      not(defined-in-loop.has(right))
+
+                                    save matched, true
+                                    save step-id, right
+                                    save is-unchecked, false
+                                  case
+                                    and
+                                      is-equal(right, iv-id)
+                                      not(defined-in-loop.has(left))
+
+                                    save matched, true
+                                    save step-id, left
+                                    save is-unchecked, false
+                                  miss
+                                    save matched, false
+
+                              case sub-unchecked
+                                link left
+                                link right
+
+                                case
+                                  and
+                                    is-equal(left, iv-id)
+                                    not(defined-in-loop.has(right))
+
+                                  save matched, true
+                                  save step-id, right
+                                  save is-sub, true
+
+                              case sub-checked
+                                link left
+                                link right
+
+                                case
+                                  and
+                                    is-equal(left, iv-id)
+                                    not(defined-in-loop.has(right))
+
+                                  save matched, true
+                                  save step-id, right
+                                  save is-sub, true
+                                  save is-unchecked, false
+
+                              miss save matched, false
+
+                            case matched
+                              firm has-const-step, const-ints.has(step-id)
+                              firm const-step, const-ints.get-or(step-id, 0)
+
+                              result.push
+                                make basic-induction-variable
+                                  bind header-param-index, param-index
+                                  bind value-id, iv-id
+                                  bind init-value-id, init-id
+                                  bind step-value-id, step-id
+                                  bind step-is-constant, has-const-step
+                                  bind step-constant, const-step
+                                  bind next-value-id, next-id
+                                  bind is-subtract, is-sub
+                                  bind is-unchecked, is-unchecked
+                                  bind value-type, param.param-type
+
+                        save param-index, add(param-index, 1)
+
+                      back result
+
+task strength-reduce-single-loop, mark private
+  take current-function, like tir-function
+  take loop, like natural-loop
+  like strength-reduce-result
+
+  case
+    or
+      not(loop.has-preheader)
+      is-unequal(loop.latches.length, 1)
+
+    back
+      make strength-reduce-result
+        bind function, current-function
+        bind strength-reduced-count, 0
+
+  firm bivs, find-basic-induction-variables(current-function, loop)
+
+  case is-equal(bivs.length, 0)
+    back
+      make strength-reduce-result
+        bind function, current-function
+        bind strength-reduced-count, 0
+
+  firm defined-in-loop, collect-loop-defined-ids(current-function, loop)
+  firm const-ints, collect-const-ints(current-function)
+  firm use-counts, collect-use-counts(current-function)
+
+  flex biv-by-id
+    like hash
+      like number
+      like basic-induction-variable
+    make hash
+
+  walk bivs
+    take biv
+
+    biv-by-id.set(biv.value-id, biv)
+
+  flex candidates, like list, like derived-mul-candidate
+    make list
+
+  flex dropped-ids
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk loop.body-blocks
+    take body-id
+
+    sift tir-find-block(current-function, body-id)
+      case some
+        link value, name body-block
+
+        firm inst-count, body-block.instructions.length
+        flex inst-index, 0
+
+        walk case, is-below(inst-index, inst-count)
+          firm inst, body-block.instructions.get(inst-index)
+          flex found-mul, false
+          flex mul-biv-id, subtract(0, 1)
+          flex mul-stride-id, subtract(0, 1)
+          flex mul-unchecked, true
+
+          sift inst.op
+            case mul-unchecked
+              link left
+              link right
+
+              fork
+                case
+                  and
+                    biv-by-id.has(left)
+                    not(defined-in-loop.has(right))
+
+                  save found-mul, true
+                  save mul-biv-id, left
+                  save mul-stride-id, right
+                case
+                  and
+                    biv-by-id.has(right)
+                    not(defined-in-loop.has(left))
+
+                  save found-mul, true
+                  save mul-biv-id, right
+                  save mul-stride-id, left
+                miss
+                  save found-mul, false
+
+            case mul-checked
+              link left
+              link right
+
+              case inst.proof-proven-safe
+                fork
+                  case
+                    and
+                      biv-by-id.has(left)
+                      not(defined-in-loop.has(right))
+
+                    save found-mul, true
+                    save mul-biv-id, left
+                    save mul-stride-id, right
+                    save mul-unchecked, false
+                  case
+                    and
+                      biv-by-id.has(right)
+                      not(defined-in-loop.has(left))
+
+                    save found-mul, true
+                    save mul-biv-id, right
+                    save mul-stride-id, left
+                    save mul-unchecked, false
+                  miss
+                    save found-mul, false
+
+            miss save found-mul, false
+
+          case found-mul
+            firm biv, biv-by-id.get-or(mul-biv-id, bivs.get(0))
+            flex has-base, false
+            flex base-id, subtract(0, 1)
+            flex final-id, inst.result
+
+            case is-equal(use-counts.get-or(inst.result, 0), 1)
+              flex scan, add(inst-index, 1)
+
+              walk case, is-below(scan, inst-count)
+                case not(has-base)
+                  firm consumer, body-block.instructions.get(scan)
+
+                  sift consumer.op
+                    case add-unchecked
+                      link left
+                      link right
+
+                      fork
+                        case
+                          and
+                            is-equal(left, inst.result)
+                            not(defined-in-loop.has(right))
+
+                          save has-base, true
+                          save base-id, right
+                          save final-id, consumer.result
+
+                          dropped-ids.set(consumer.result, true)
+                        case
+                          and
+                            is-equal(right, inst.result)
+                            not(defined-in-loop.has(left))
+
+                          save has-base, true
+                          save base-id, left
+                          save final-id, consumer.result
+
+                          dropped-ids.set(consumer.result, true)
+                        miss
+                          save has-base, has-base
+
+                    case add-checked
+                      link left
+                      link right
+
+                      case consumer.proof-proven-safe
+                        fork
+                          case
+                            and
+                              is-equal(left, inst.result)
+                              not(defined-in-loop.has(right))
+
+                            save has-base, true
+                            save base-id, right
+                            save final-id, consumer.result
+
+                            dropped-ids.set(consumer.result, true)
+                          case
+                            and
+                              is-equal(right, inst.result)
+                              not(defined-in-loop.has(left))
+
+                            save has-base, true
+                            save base-id, left
+                            save final-id, consumer.result
+
+                            dropped-ids.set(consumer.result, true)
+                          miss
+                            save has-base, has-base
+
+                    miss save has-base, has-base
+
+                save scan, add(scan, 1)
+
+            dropped-ids.set(inst.result, true)
+
+            candidates.push
+              make derived-mul-candidate
+                bind block-id, body-id
+                bind mul-result-id, inst.result
+                bind biv-value-id, mul-biv-id
+                bind stride-value-id, mul-stride-id
+                bind has-base-add, has-base
+                bind base-value-id, base-id
+                bind final-result-id, final-id
+                bind result-type, inst.result-type
+                bind is-unchecked, mul-unchecked
+                bind init-value-id, biv.init-value-id
+                bind step-value-id, biv.step-value-id
+                bind step-is-constant, biv.step-is-constant
+                bind step-constant, biv.step-constant
+                bind is-subtract, biv.is-subtract
+
+          save inst-index, add(inst-index, 1)
+
+      case none
+        turn next
+
+  case is-equal(candidates.length, 0)
+    back
+      make strength-reduce-result
+        bind function, current-function
+        bind strength-reduced-count, 0
+
+  flex next-value, max-value-id-of(current-function)
+
+  flex preheader-extra, like list, like tir-instruction
+    make list
+
+  flex latch-extra, like list, like tir-instruction
+    make list
+
+  flex header-new-params, like list, like tir-block-param
+    make list
+
+  flex preheader-new-args, like list, like number
+    make list
+
+  flex latch-new-args, like list, like number
+    make list
+
+  flex remap-table
+    like hash
+      like number
+      like number
+    make hash
+
+  walk candidates
+    take cand
+
+    firm init-is-zero
+      and
+        const-ints.has(cand.init-value-id)
+        is-equal(const-ints.get-or(cand.init-value-id, 1), 0)
+
+    flex acc-init-id, subtract(0, 1)
+
+    fork
+      case and(init-is-zero, cand.has-base-add)
+        save acc-init-id, cand.base-value-id
+      case init-is-zero
+        firm zero-id, next-value
+        save next-value, add(next-value, 1)
+
+        preheader-extra.push
+          make tir-instruction
+            bind result, zero-id
+            bind result-type, cand.result-type
+            bind op
+              make tir-op.const-int
+                bind value, 0
+                bind result-type, cand.result-type
+            bind proof-proven-safe, true
+            bind source-label, 'sr-init-zero'
+
+        save acc-init-id, zero-id
+      miss
+        firm init-prod-id, next-value
+        save next-value, add(next-value, 1)
+
+        preheader-extra.push
+          make tir-instruction
+            bind result, init-prod-id
+            bind result-type, cand.result-type
+            bind op
+              make tir-op.mul-unchecked
+                bind left, cand.init-value-id
+                bind right, cand.stride-value-id
+            bind proof-proven-safe, true
+            bind source-label, 'sr-init-mul'
+
+        fork
+          case cand.has-base-add
+            firm init-sum-id, next-value
+            save next-value, add(next-value, 1)
+
+            preheader-extra.push
+              make tir-instruction
+                bind result, init-sum-id
+                bind result-type, cand.result-type
+                bind op
+                  make tir-op.add-unchecked
+                    bind left, cand.base-value-id
+                    bind right, init-prod-id
+                bind proof-proven-safe, true
+                bind source-label, 'sr-init-base'
+
+            save acc-init-id, init-sum-id
+          miss
+            save acc-init-id, init-prod-id
+
+    flex delta-id, cand.stride-value-id
+
+    case
+      not
+        and
+          cand.step-is-constant
+          is-equal(cand.step-constant, 1)
+
+      firm computed-delta, next-value
+      save next-value, add(next-value, 1)
+
+      preheader-extra.push
+        make tir-instruction
+          bind result, computed-delta
+          bind result-type, cand.result-type
+          bind op
+            make tir-op.mul-unchecked
+              bind left, cand.step-value-id
+              bind right, cand.stride-value-id
+          bind proof-proven-safe, true
+          bind source-label, 'sr-delta'
+
+      save delta-id, computed-delta
+
+    firm acc-param-id, next-value
+    save next-value, add(next-value, 1)
+    firm acc-next-id, next-value
+    save next-value, add(next-value, 1)
+
+    header-new-params.push
+      make tir-block-param
+        bind value-id, acc-param-id
+        bind param-type, cand.result-type
+        bind name, 'sr-acc-{acc-param-id}'
+
+    preheader-new-args.push(acc-init-id)
+    latch-new-args.push(acc-next-id)
+
+    firm step-op
+      fork
+        case cand.is-subtract
+          make tir-op.sub-unchecked
+            bind left, acc-param-id
+            bind right, delta-id
+        miss
+          make tir-op.add-unchecked
+            bind left, acc-param-id
+            bind right, delta-id
+
+    latch-extra.push
+      make tir-instruction
+        bind result, acc-next-id
+        bind result-type, cand.result-type
+        bind op, step-op
+        bind proof-proven-safe, true
+        bind source-label, 'sr-step'
+
+    remap-table.set(cand.final-result-id, acc-param-id)
+
+  flex updated-blocks, like list, like tir-block
+    make list
+
+  walk current-function.blocks
+    take block
+
+    flex next-params, like list, like tir-block-param
+      make list
+
+    walk block.parameters
+      take param
+
+      next-params.push(param)
+
+    case is-equal(block.id, loop.header)
+      walk header-new-params
+        take added
+
+        next-params.push(added)
+
+    flex next-insts, like list, like tir-instruction
+      make list
+
+    walk block.instructions
+      take existing
+
+      case not(dropped-ids.has(existing.result))
+        next-insts.push(existing)
+
+    case is-equal(block.id, loop.preheader)
+      walk preheader-extra
+        take added
+
+        next-insts.push(added)
+
+    case is-equal(block.id, loop.latch)
+      walk latch-extra
+        take added
+
+        next-insts.push(added)
+
+    flex next-term, block.terminator
+
+    case is-equal(block.id, loop.preheader)
+      walk preheader-new-args
+        take arg-id
+
+        save next-term, append-edge-argument(next-term, loop.header, arg-id)
+
+    case is-equal(block.id, loop.latch)
+      walk latch-new-args
+        take arg-id
+
+        save next-term, append-edge-argument(next-term, loop.header, arg-id)
+
+    updated-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, next-params
+        bind instructions, next-insts
+        bind terminator, next-term
+
+  firm spliced
+    replace-function-blocks(current-function, updated-blocks, next-value)
+
+  firm remapped, apply-value-remap(spliced, remap-table)
+
+  back
+    make strength-reduce-result
+      bind function, remapped
+      bind strength-reduced-count, candidates.length
+
+# Lower linear derived multiplies `i * stride` and affine
+# expressions `base + i * stride` into incremental
+# header-carried additions `acc = acc + step * stride`,
+# eliminating inner-loop multiplies.
+task pass-strength-reduce-function
+  take function, like tir-function
+  like strength-reduce-result
+
+  flex current-function, function
+  flex total-reduced, 0
+  firm initial-loops, find-natural-loops(current-function)
+  firm loop-limit, initial-loops.length
+  flex loop-index, 0
+
+  walk case, is-below(loop-index, loop-limit)
+    firm fresh-loops, find-natural-loops(current-function)
+
+    case is-below(loop-index, fresh-loops.length)
+      firm loop, fresh-loops.get(loop-index)
+      firm outcome, strength-reduce-single-loop(current-function, loop)
+      save current-function, outcome.function
+      save total-reduced, add(total-reduced, outcome.strength-reduced-count)
+
+    save loop-index, add(loop-index, 1)
+
+  back
+    make strength-reduce-result
+      bind function, current-function
+      bind strength-reduced-count, total-reduced
+
+# ---- 4. Inner-Loop Unrolling (Factor 2 or 4 + Remainder Epilogue) ----
+
+# Inspect a 2-block innermost countable loop header to extract
+# its `iv < limit` exit branch.
+task match-countable-header, mark private
+  take function, like tir-function
+  take loop, like natural-loop
+  take biv, like basic-induction-variable
+  like maybe, like loop-header-condition
+
+  case is-unequal(loop.body-blocks.length, 2)
+    back make none
+
+  firm body-block-id, loop.latch
+
+  case is-equal(body-block-id, loop.header)
+    back make none
+
+  firm defined-in-loop, collect-loop-defined-ids(function, loop)
+
+  sift tir-find-block(function, loop.header)
+    case none
+      back make none
+
+    case some
+      link value, name header-block
+
+      sift header-block.terminator
+        case branch
+          link condition
+          link then-target
+          link then-arguments
+          link else-target
+          link else-arguments
+
+          case
+            or
+              is-unequal(then-target, body-block-id)
+              is-above(then-arguments.length, 0)
+
+            back make none
+
+          # Ensure every instruction in header is pure and
+          # locate the `cmp-lt` / `cmp-ult` comparison on
+          # `biv.value-id`.
+          flex matched-cmp, false
+          flex limit-id, subtract(0, 1)
+          flex is-unsigned, false
+
+          walk header-block.instructions
+            take inst
+
+            case not(is-licm-hoistable-instruction(inst))
+              back make none
+
+            case is-equal(inst.result, condition)
+              sift inst.op
+                case cmp-lt
+                  link left
+                  link right
+
+                  case
+                    and
+                      is-equal(left, biv.value-id)
+                      not(defined-in-loop.has(right))
+
+                    save matched-cmp, true
+                    save limit-id, right
+                    save is-unsigned, false
+
+                case cmp-ult
+                  link left
+                  link right
+
+                  case
+                    and
+                      is-equal(left, biv.value-id)
+                      not(defined-in-loop.has(right))
+
+                    save matched-cmp, true
+                    save limit-id, right
+                    save is-unsigned, true
+
+                miss save matched-cmp, false
+
+          case not(matched-cmp)
+            back make none
+
+          back
+            make some
+              bind value
+                make loop-header-condition
+                  bind iv-param-index, biv.header-param-index
+                  bind limit-value-id, limit-id
+                  bind body-block-id, body-block-id
+                  bind exit-block-id, else-target
+                  bind exit-arguments, else-arguments
+                  bind is-unsigned, is-unsigned
+                  bind cmp-result-id, condition
+
+        miss back make none
+
+task body-is-unrollable, mark private
+  take body-block, like tir-block
+  take header-id, like number
+  like boolean
+
+  case is-above(body-block.instructions.length, 64)
+    back false
+
+  walk body-block.instructions
+    take inst
+
+    sift inst.op
+      case call
+        back false
+      case call-indirect
+        back false
+      case tail-call
+        back false
+      case syscall
+        back false
+      case alloca
+        back false
+      miss turn next
+
+  sift body-block.terminator
+    case jump
+      link target
+      back is-equal(target, header-id)
+    miss back false
+
+# Unroll innermost countable loops in `function` by
+# `unroll-factor` (`2` or `4`), emitting an unrolled main loop
+# guarded by `(iv + (factor - 1) * step) < limit` followed by
+# the untouched original loop as an exact remainder epilogue.
+task pass-unroll-loop-function
+  take function, like tir-function
+  take unroll-factor, like number
+  like unroll-result
+
+  case is-below(unroll-factor, 2)
+    back
+      make unroll-result
+        bind function, function
+        bind unrolled-loops, 0
+        bind unroll-factor, unroll-factor
+
+  flex current-function, function
+  flex unrolled-count, 0
+
+  # Snapshot header IDs of innermost countable loops present at
+  # entry so the remainder epilogue is never re-unrolled.
+  firm initial-loops, find-natural-loops(current-function)
+
+  flex target-headers, like list, like number
+    make list
+
+  walk initial-loops
+    take loop
+
+    case loop.is-innermost
+      target-headers.push(loop.header)
+
+  walk target-headers
+    take target-header
+
+    firm fresh-loops, find-natural-loops(current-function)
+
+    flex maybe-loop, like maybe, like natural-loop
+      make none
+
+    walk fresh-loops
+      take candidate
+
+      case is-equal(candidate.header, target-header)
+        save maybe-loop, make some, bind value, candidate
+
+    sift maybe-loop
+      case none
+        turn next
+
+      case some
+        link value, name loop
+
+        case
+          and
+            loop.has-preheader
+            is-equal(loop.latches.length, 1)
+
+          firm bivs, find-basic-induction-variables(current-function, loop)
+
+          # Pick first positive constant-step BIV matching the
+          # header exit condition.
+          flex chosen-biv, like maybe, like basic-induction-variable
+            make none
+
+          flex chosen-cond, like maybe, like loop-header-condition
+            make none
+
+          walk bivs
+            take biv
+
+            case
+              and
+                biv.step-is-constant
+                not(biv.is-subtract)
+                is-above(biv.step-constant, 0)
+
+              sift match-countable-header(current-function, loop, biv)
+                case some
+                  link value, name cond-info
+
+                  save chosen-biv, make some, bind value, biv
+                  save chosen-cond, make some, bind value, cond-info
+
+                case none
+                  turn next
+
+          sift chosen-biv
+            case none
+              turn next
+
+            case some
+              link value, name biv
+
+              sift chosen-cond
+                case none
+                  turn next
+
+                case some
+                  link value, name cond-info
+
+                  firm maybe-header, tir-find-block(current-function, loop.header)
+
+                  firm maybe-body
+                    tir-find-block(current-function, cond-info.body-block-id)
+
+                  sift maybe-header
+                    case none
+                      turn next
+
+                    case some
+                      link value, name header-block
+
+                      sift maybe-body
+                        case none
+                          turn next
+
+                        case some
+                          link value, name body-block
+
+                          case body-is-unrollable(body-block, loop.header)
+                            sift
+                              extract-edge-arguments(body-block.terminator, loop.header)
+                              case none
+                                turn next
+
+                              case some
+                                link value, name back-args
+
+                                flex next-val, max-value-id-of(current-function)
+                                firm next-blk, add(max-block-id-of(current-function), 1)
+                                firm unroll-header-id, next-blk
+                                firm unroll-body-id, add(next-blk, 1)
+
+                                # Allocate unrolled header block
+                                # parameters mirroring
+                                # `header-block`.
+                                flex u-header-params, like list, like tir-block-param
+                                  make list
+
+                                flex u-param-ids, like list, like number
+                                  make list
+
+                                walk header-block.parameters
+                                  take param
+
+                                  firm fresh-param-id, next-val
+                                  save next-val, add(next-val, 1)
+
+                                  u-header-params.push
+                                    make tir-block-param
+                                      bind value-id, fresh-param-id
+                                      bind param-type, param.param-type
+                                      bind name, '{param.name}-unroll'
+
+                                  u-param-ids.push(fresh-param-id)
+
+                                # Emit guard
+                                # `(u_iv + (factor - 1) * step) < limit`.
+                                firm u-iv-id, u-param-ids.get(cond-info.iv-param-index)
+
+                                firm guard-delta
+                                  multiply subtract(unroll-factor, 1), biv.step-constant
+
+                                firm delta-const-id, next-val
+                                save next-val, add(next-val, 1)
+                                firm end-iv-id, next-val
+                                save next-val, add(next-val, 1)
+                                firm u-cond-id, next-val
+                                save next-val, add(next-val, 1)
+
+                                flex u-header-insts, like list, like tir-instruction
+                                  make list
+
+                                u-header-insts.push
+                                  make tir-instruction
+                                    bind result, delta-const-id
+                                    bind result-type, biv.value-type
+                                    bind op
+                                      make tir-op.const-int
+                                        bind value, guard-delta
+                                        bind result-type, biv.value-type
+                                    bind proof-proven-safe, true
+                                    bind source-label, 'unroll-delta'
+
+                                u-header-insts.push
+                                  make tir-instruction
+                                    bind result, end-iv-id
+                                    bind result-type, biv.value-type
+                                    bind op
+                                      make tir-op.add-unchecked
+                                        bind left, u-iv-id
+                                        bind right, delta-const-id
+                                    bind proof-proven-safe, true
+                                    bind source-label, 'unroll-end-iv'
+
+                                firm cmp-op
+                                  fork
+                                    case cond-info.is-unsigned
+                                      make tir-op.cmp-ult
+                                        bind left, end-iv-id
+                                        bind right, cond-info.limit-value-id
+                                    miss
+                                      make tir-op.cmp-lt
+                                        bind left, end-iv-id
+                                        bind right, cond-info.limit-value-id
+
+                                u-header-insts.push
+                                  make tir-instruction
+                                    bind result, u-cond-id
+                                    bind result-type, make tir-type.bool
+                                    bind op, cmp-op
+                                    bind proof-proven-safe, true
+                                    bind source-label, 'unroll-guard'
+
+                                firm u-header-block
+                                  make tir-block
+                                    bind id, unroll-header-id
+                                    bind label, 'unroll-header-{loop.header}'
+                                    bind parameters, u-header-params
+                                    bind instructions, u-header-insts
+                                    bind terminator
+                                      make tir-terminator.branch
+                                        bind condition, u-cond-id
+                                        bind then-target, unroll-body-id
+                                        bind then-arguments, make list
+                                        bind else-target, loop.header
+                                        bind else-arguments, u-param-ids
+
+                                # Replicate `body-block`
+                                # `unroll-factor` times inside
+                                # `unroll-body`.
+                                flex cur-carried, like list, like number
+                                  make list
+
+                                walk u-param-ids
+                                  take param-id
+
+                                  cur-carried.push(param-id)
+
+                                flex u-body-insts, like list, like tir-instruction
+                                  make list
+
+                                flex copy-index, 0
+
+                                walk case, is-below(copy-index, unroll-factor)
+                                  flex copy-map
+                                    like hash
+                                      like number
+                                      like number
+                                    make hash
+
+                                  flex p-idx, 0
+
+                                  walk case
+                                    is-below(p-idx, header-block.parameters.length)
+
+                                    firm orig-param, header-block.parameters.get(p-idx)
+
+                                    copy-map.set orig-param.value-id
+                                      cur-carried.get(p-idx)
+
+                                    save p-idx, add(p-idx, 1)
+
+                                  firm lookup-copy
+                                    task remap-one
+                                      take id, like number
+                                      like number
+
+                                      back copy-map.get-or(id, id)
+
+                                  walk body-block.instructions
+                                    take orig-inst
+
+                                    flex cloned-result, subtract(0, 1)
+
+                                    case is-minimum(orig-inst.result, 0)
+                                      save cloned-result, next-val
+                                      save next-val, add(next-val, 1)
+
+                                    firm mapped-op
+                                      tir-remap-op(orig-inst.op, lookup-copy)
+
+                                    u-body-insts.push
+                                      make tir-instruction
+                                        bind result, cloned-result
+                                        bind result-type, orig-inst.result-type
+                                        bind op, mapped-op
+                                        bind proof-proven-safe
+                                          orig-inst.proof-proven-safe
+                                        bind source-label
+                                          '{orig-inst.source-label}-u{copy-index}'
+
+                                    case is-minimum(orig-inst.result, 0)
+                                      copy-map.set(orig-inst.result, cloned-result)
+
+                                  flex next-carried, like list, like number
+                                    make list
+
+                                  walk back-args
+                                    take back-id
+
+                                    next-carried.push(copy-map.get-or(back-id, back-id))
+
+                                  save cur-carried, next-carried
+                                  save copy-index, add(copy-index, 1)
+
+                                firm u-body-block
+                                  make tir-block
+                                    bind id, unroll-body-id
+                                    bind label, 'unroll-body-{loop.header}'
+                                    bind parameters, make list
+                                    bind instructions, u-body-insts
+                                    bind terminator
+                                      make tir-terminator.jump
+                                        bind target, unroll-header-id
+                                        bind arguments, cur-carried
+
+                                # Splice unrolled blocks ahead of
+                                # the remainder epilogue and
+                                # retarget preheader to
+                                # `unroll-header`.
+                                flex next-blocks, like list, like tir-block
+                                  make list
+
+                                walk current-function.blocks
+                                  take block
+
+                                  case is-equal(block.id, loop.header)
+                                    next-blocks.push(u-header-block)
+                                    next-blocks.push(u-body-block)
+
+                                  fork
+                                    case is-equal(block.id, loop.preheader)
+                                      next-blocks.push
+                                        make tir-block
+                                          bind id, block.id
+                                          bind label, block.label
+                                          bind parameters, block.parameters
+                                          bind instructions, block.instructions
+                                          bind terminator
+                                            retarget-terminator block.terminator
+                                              loop.header
+                                              unroll-header-id
+                                    miss
+                                      next-blocks.push(block)
+
+                                save current-function
+                                  replace-function-blocks current-function
+                                    next-blocks
+                                    next-val
+
+                                save unrolled-count, add(unrolled-count, 1)
+
+  back
+    make unroll-result
+      bind function, current-function
+      bind unrolled-loops, unrolled-count
+      bind unroll-factor, unroll-factor
+
+# ---- 5. FMA / MADD Contraction ----
+
+# Fuse `simd-mul-f32x4` + `simd-add-f32x4` directly into
+# single-op `simd-fma-f32x4`, and detect/tag scalar
+# `fmadd`/`fmsub`/`madd`/`msub` contraction pairs where the
+# product has a single use in the same basic block.
+task pass-fma-contract-function
+  take function, like tir-function
+  like fma-contract-result
+
+  firm use-counts, collect-use-counts(function)
+
+  flex sites, like list, like fma-contraction-site
+    make list
+
+  flex simd-fused, 0
+  flex scalar-fused, 0
+
+  flex next-blocks, like list, like tir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    # Map result ID -> instruction index inside this block.
+    flex index-by-result
+      like hash
+        like number
+        like number
+      make hash
+
+    firm block-inst-count, block.instructions.length
+    flex idx, 0
+
+    walk case, is-below(idx, block-inst-count)
+      firm inst, block.instructions.get(idx)
+
+      case is-minimum(inst.result, 0)
+        index-by-result.set(inst.result, idx)
+
+      save idx, add(idx, 1)
+
+    flex dropped-indices
+      like hash
+        like number
+        like boolean
+      make hash
+
+    flex replaced-ops
+      like hash
+        like number
+        like tir-op
+      make hash
+
+    flex tag-override
+      like hash
+        like number
+        like text
+      make hash
+
+    flex scan, 0
+
+    walk case, is-below(scan, block-inst-count)
+      firm inst, block.instructions.get(scan)
+
+      sift inst.op
+        case simd-add-f32x4
+          link left, name sum-left
+          link right, name sum-right
+
+          flex mul-index, subtract(0, 1)
+          flex addend-id, subtract(0, 1)
+
+          fork
+            case
+              and
+                index-by-result.has(sum-left)
+                is-equal(use-counts.get-or(sum-left, 0), 1)
+
+              firm left-idx, index-by-result.get-or(sum-left, subtract(0, 1))
+
+              sift block.instructions.get(left-idx).op
+                case simd-mul-f32x4
+                  save mul-index, left-idx
+                  save addend-id, sum-right
+                miss save mul-index, subtract(0, 1)
+            case
+              and
+                index-by-result.has(sum-right)
+                is-equal(use-counts.get-or(sum-right, 0), 1)
+
+              firm right-idx, index-by-result.get-or(sum-right, subtract(0, 1))
+
+              sift block.instructions.get(right-idx).op
+                case simd-mul-f32x4
+                  save mul-index, right-idx
+                  save addend-id, sum-left
+                miss save mul-index, subtract(0, 1)
+            miss
+              save mul-index, subtract(0, 1)
+
+          case is-minimum(mul-index, 0)
+            firm mul-inst, block.instructions.get(mul-index)
+
+            sift mul-inst.op
+              case simd-mul-f32x4
+                link left, name fac-left
+                link right, name fac-right
+
+                dropped-indices.set(mul-index, true)
+
+                replaced-ops.set scan
+                  make tir-op.simd-fma-f32x4
+                    bind first, fac-left
+                    bind second, fac-right
+                    bind third, addend-id
+
+                tag-override.set(scan, 'fma:simd-fma-f32x4')
+
+                save simd-fused, add(simd-fused, 1)
+
+                sites.push
+                  make fma-contraction-site
+                    bind block-id, block.id
+                    bind multiply-result-id, mul-inst.result
+                    bind accumulate-result-id, inst.result
+                    bind factor-left, fac-left
+                    bind factor-right, fac-right
+                    bind addend, addend-id
+                    bind is-subtract, false
+                    bind is-float, true
+                    bind is-simd, true
+                    bind fused-in-tir, true
+                    bind operation-tag, 'simd-fma-f32x4'
+
+              miss save simd-fused, simd-fused
+
+        case fadd
+          link left, name sum-left
+          link right, name sum-right
+
+          flex mul-index, subtract(0, 1)
+          flex addend-id, subtract(0, 1)
+
+          fork
+            case
+              and
+                index-by-result.has(sum-left)
+                is-equal(use-counts.get-or(sum-left, 0), 1)
+
+              firm left-idx, index-by-result.get-or(sum-left, subtract(0, 1))
+
+              sift block.instructions.get(left-idx).op
+                case fmul
+                  save mul-index, left-idx
+                  save addend-id, sum-right
+                miss save mul-index, subtract(0, 1)
+            case
+              and
+                index-by-result.has(sum-right)
+                is-equal(use-counts.get-or(sum-right, 0), 1)
+
+              firm right-idx, index-by-result.get-or(sum-right, subtract(0, 1))
+
+              sift block.instructions.get(right-idx).op
+                case fmul
+                  save mul-index, right-idx
+                  save addend-id, sum-left
+                miss save mul-index, subtract(0, 1)
+            miss
+              save mul-index, subtract(0, 1)
+
+          case is-minimum(mul-index, 0)
+            firm mul-inst, block.instructions.get(mul-index)
+
+            sift mul-inst.op
+              case fmul
+                link left, name fac-left
+                link right, name fac-right
+
+                tag-override.set(mul-index, 'fma:fmadd-mul')
+                tag-override.set(scan, 'fma:fmadd')
+
+                save scalar-fused, add(scalar-fused, 1)
+
+                sites.push
+                  make fma-contraction-site
+                    bind block-id, block.id
+                    bind multiply-result-id, mul-inst.result
+                    bind accumulate-result-id, inst.result
+                    bind factor-left, fac-left
+                    bind factor-right, fac-right
+                    bind addend, addend-id
+                    bind is-subtract, false
+                    bind is-float, true
+                    bind is-simd, false
+                    bind fused-in-tir, false
+                    bind operation-tag, 'fmadd'
+
+              miss save scalar-fused, scalar-fused
+
+        case fsub
+          link left, name sub-left
+          link right, name sub-right
+
+          case
+            and
+              index-by-result.has(sub-right)
+              is-equal(use-counts.get-or(sub-right, 0), 1)
+
+            firm right-idx, index-by-result.get-or(sub-right, subtract(0, 1))
+            firm mul-inst, block.instructions.get(right-idx)
+
+            sift mul-inst.op
+              case fmul
+                link left, name fac-left
+                link right, name fac-right
+
+                tag-override.set(right-idx, 'fma:fmsub-mul')
+                tag-override.set(scan, 'fma:fmsub')
+
+                save scalar-fused, add(scalar-fused, 1)
+
+                sites.push
+                  make fma-contraction-site
+                    bind block-id, block.id
+                    bind multiply-result-id, mul-inst.result
+                    bind accumulate-result-id, inst.result
+                    bind factor-left, fac-left
+                    bind factor-right, fac-right
+                    bind addend, sub-left
+                    bind is-subtract, true
+                    bind is-float, true
+                    bind is-simd, false
+                    bind fused-in-tir, false
+                    bind operation-tag, 'fmsub'
+
+              miss save scalar-fused, scalar-fused
+
+        case add-unchecked
+          link left, name sum-left
+          link right, name sum-right
+
+          flex mul-index, subtract(0, 1)
+          flex addend-id, subtract(0, 1)
+
+          fork
+            case
+              and
+                index-by-result.has(sum-left)
+                is-equal(use-counts.get-or(sum-left, 0), 1)
+
+              firm left-idx, index-by-result.get-or(sum-left, subtract(0, 1))
+
+              sift block.instructions.get(left-idx).op
+                case mul-unchecked
+                  save mul-index, left-idx
+                  save addend-id, sum-right
+                miss save mul-index, subtract(0, 1)
+            case
+              and
+                index-by-result.has(sum-right)
+                is-equal(use-counts.get-or(sum-right, 0), 1)
+
+              firm right-idx, index-by-result.get-or(sum-right, subtract(0, 1))
+
+              sift block.instructions.get(right-idx).op
+                case mul-unchecked
+                  save mul-index, right-idx
+                  save addend-id, sum-left
+                miss save mul-index, subtract(0, 1)
+            miss
+              save mul-index, subtract(0, 1)
+
+          case is-minimum(mul-index, 0)
+            firm mul-inst, block.instructions.get(mul-index)
+
+            sift mul-inst.op
+              case mul-unchecked
+                link left, name fac-left
+                link right, name fac-right
+
+                tag-override.set(mul-index, 'fma:madd-mul')
+                tag-override.set(scan, 'fma:madd')
+
+                save scalar-fused, add(scalar-fused, 1)
+
+                sites.push
+                  make fma-contraction-site
+                    bind block-id, block.id
+                    bind multiply-result-id, mul-inst.result
+                    bind accumulate-result-id, inst.result
+                    bind factor-left, fac-left
+                    bind factor-right, fac-right
+                    bind addend, addend-id
+                    bind is-subtract, false
+                    bind is-float, false
+                    bind is-simd, false
+                    bind fused-in-tir, false
+                    bind operation-tag, 'madd'
+
+              miss save scalar-fused, scalar-fused
+
+        case sub-unchecked
+          link left, name sub-left
+          link right, name sub-right
+
+          case
+            and
+              index-by-result.has(sub-right)
+              is-equal(use-counts.get-or(sub-right, 0), 1)
+
+            firm right-idx, index-by-result.get-or(sub-right, subtract(0, 1))
+            firm mul-inst, block.instructions.get(right-idx)
+
+            sift mul-inst.op
+              case mul-unchecked
+                link left, name fac-left
+                link right, name fac-right
+
+                tag-override.set(right-idx, 'fma:msub-mul')
+                tag-override.set(scan, 'fma:msub')
+
+                save scalar-fused, add(scalar-fused, 1)
+
+                sites.push
+                  make fma-contraction-site
+                    bind block-id, block.id
+                    bind multiply-result-id, mul-inst.result
+                    bind accumulate-result-id, inst.result
+                    bind factor-left, fac-left
+                    bind factor-right, fac-right
+                    bind addend, sub-left
+                    bind is-subtract, true
+                    bind is-float, false
+                    bind is-simd, false
+                    bind fused-in-tir, false
+                    bind operation-tag, 'msub'
+
+              miss save scalar-fused, scalar-fused
+
+        miss save simd-fused, simd-fused
+
+      save scan, add(scan, 1)
+
+    flex rewritten-insts, like list, like tir-instruction
+      make list
+
+    flex emit-index, 0
+
+    walk case, is-below(emit-index, block-inst-count)
+      case not(dropped-indices.has(emit-index))
+        firm orig, block.instructions.get(emit-index)
+        firm final-op, replaced-ops.get-or(emit-index, orig.op)
+        firm final-label, tag-override.get-or(emit-index, orig.source-label)
+
+        rewritten-insts.push
+          make tir-instruction
+            bind result, orig.result
+            bind result-type, orig.result-type
+            bind op, final-op
+            bind proof-proven-safe, orig.proof-proven-safe
+            bind source-label, final-label
+
+      save emit-index, add(emit-index, 1)
+
+    next-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, rewritten-insts
+        bind terminator, block.terminator
+
+  firm total-fused, add(simd-fused, scalar-fused)
+
+  back
+    make fma-contract-result
+      bind function
+        replace-function-blocks(function, next-blocks, function.next-value-id)
+      bind fma-fused-count, total-fused
+      bind simd-fma-fused-count, simd-fused
+      bind scalar-fma-fused-count, scalar-fused
+      bind sites, sites
+
+# ---- Combined Loop Optimization Pipeline ----
+
+# Run natural loop discovery, LICM, induction-variable strength
+# reduction, inner-loop unrolling, and FMA contraction in
+# sequence on one `tir-function`.
+task optimize-loops-function
+  take function, like tir-function
+  take unroll-factor, like number
+  like loop-opt-result
+
+  firm loops-before, find-natural-loops(function)
+  firm licm-out, pass-licm-function(function)
+  firm sr-out, pass-strength-reduce-function(licm-out.function)
+
+  firm unroll-out
+    pass-unroll-loop-function(sr-out.function, unroll-factor)
+
+  firm fma-out, pass-fma-contract-function(unroll-out.function)
+
+  firm report
+    make loop-opt-report
+      bind loops-discovered, loops-before.length
+      bind hoisted-count, licm-out.hoisted-count
+      bind strength-reduced-count, sr-out.strength-reduced-count
+      bind unrolled-loops, unroll-out.unrolled-loops
+      bind fma-fused-count, fma-out.fma-fused-count
+      bind simd-fma-fused-count, fma-out.simd-fma-fused-count
+      bind scalar-fma-fused-count, fma-out.scalar-fma-fused-count
+
+  back
+    make loop-opt-result
+      bind function, fma-out.function
+      bind report, report
+      bind loops, loops-before
+      bind fma-sites, fma-out.sites
+
+# Run the complete loop + FMA optimization pipeline across every
+# function in `module`.
+task optimize-loops-module
+  take module, like tir-module
+  take unroll-factor, like number
+  like loop-opt-module-result
+
+  flex optimized-functions, like list, like tir-function
+    make list
+
+  flex total-loops, 0
+  flex total-hoisted, 0
+  flex total-reduced, 0
+  flex total-unrolled, 0
+  flex total-fma, 0
+  flex total-simd-fma, 0
+  flex total-scalar-fma, 0
+
+  walk module.functions
+    take fn-item
+
+    firm outcome, optimize-loops-function(fn-item, unroll-factor)
+
+    optimized-functions.push(outcome.function)
+
+    save total-loops, add(total-loops, outcome.report.loops-discovered)
+    save total-hoisted, add(total-hoisted, outcome.report.hoisted-count)
+
+    save total-reduced
+      add(total-reduced, outcome.report.strength-reduced-count)
+
+    save total-unrolled, add(total-unrolled, outcome.report.unrolled-loops)
+    save total-fma, add(total-fma, outcome.report.fma-fused-count)
+
+    save total-simd-fma
+      add(total-simd-fma, outcome.report.simd-fma-fused-count)
+
+    save total-scalar-fma
+      add(total-scalar-fma, outcome.report.scalar-fma-fused-count)
+
+  firm updated-module
+    make tir-module
+      bind name, module.name
+      bind rodata, module.rodata
+      bind globals, module.globals
+      bind records, module.records
+      bind functions, optimized-functions
+      bind fragment-gaps, module.fragment-gaps
+      bind elided-checks, module.elided-checks
+
+  firm aggregate-report
+    make loop-opt-report
+      bind loops-discovered, total-loops
+      bind hoisted-count, total-hoisted
+      bind strength-reduced-count, total-reduced
+      bind unrolled-loops, total-unrolled
+      bind fma-fused-count, total-fma
+      bind simd-fma-fused-count, total-simd-fma
+      bind scalar-fma-fused-count, total-scalar-fma
+
+  back
+    make loop-opt-module-result
+      bind module, updated-module
+      bind report, aggregate-report
