@@ -1,7 +1,6 @@
-# Node QUIC and HTTP/3 transport bindings. Wraps Node's
-# `node:http2`, `fetch`, and `node:dgram` networking stack
-# behind the uniform Term QUIC / HTTP/3 contract. Internal:
-# reached only through `@term/base/network/quic`.
+# Node QUIC and HTTP/3 transport bindings over the linked
+# `network-quic` runtime shim (`runtime/network-quic.ts`).
+# Internal: reached only through `@term/base/network/quic`.
 bind quic-endpoint-handle, name 'any'
   mark type
 
@@ -11,23 +10,22 @@ bind quic-connection-handle, name 'any'
 bind quic-stream-handle, name 'any'
   mark type
 
+bind network-quic, name 'global:network-quic'
+
 load @term/base/bytes
   find bytes
 
 load @term/base/hash
   find hash
 
-bind native-quic-make-endpoint
+task native-quic-make-endpoint
   take host, like text
   take port, like number
   like quic-endpoint-handle
 
-  case node
-    role typescript
-      ({ kind: "node-quic-endpoint", host: {host}, port: {port}, closed: false })
+  back network-quic.make-endpoint(read(host), port)
 
-bind native-quic-open-connection
-  mark async
+task native-quic-open-connection, mark async
   take host, like text
   take port, like number
   take protocol, like text
@@ -35,69 +33,31 @@ bind native-quic-open-connection
   take verify-peer, like boolean
   like quic-connection-handle
 
-  case node
-    role typescript
-      (async (remoteHost: string, remotePort: number, alpn: string, timeoutMs: number, verifyPeer: boolean) => {
-        const http2 = process.getBuiltinModule("node:http2") as any;
-        const authority = "https://" + remoteHost + ":" + String(remotePort);
-        const session = http2.connect(authority, {
-          rejectUnauthorized: verifyPeer,
-          timeout: Math.max(100, Math.trunc(timeoutMs)),
-          ALPNProtocols: [alpn || "h3", "h2"],
-        });
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => {
-            try { session.close(); } catch {}
-            reject(new Error("QUIC/HTTP3 connection timed out"));
-          }, Math.max(100, Math.trunc(timeoutMs)));
-          session.once("connect", () => {
-            clearTimeout(timer);
-            resolve();
-          });
-          session.once("error", (err: unknown) => {
-            clearTimeout(timer);
-            reject(err);
-          });
-        });
-        return { kind: "node-quic-connection", session, host: remoteHost, port: remotePort, protocol: alpn || "h3", nextStreamId: 0 };
-      })({host}, {port}, {protocol}, {timeout-milliseconds}, {verify-peer})
+  back
+    network-quic.open-connection
+      read(host)
+      port
+      protocol
+      timeout-milliseconds
+      verify-peer
+      wait true
 
-bind native-quic-open-stream
-  mark async
+task native-quic-open-stream, mark async
   take connection, like quic-connection-handle
   take bidirectional, like boolean
   like quic-stream-handle
 
-  case node
-    role typescript
-      (async (conn: any, isBidirectional: boolean) => {
-        const currentId = typeof conn?.nextStreamId === "number" ? conn.nextStreamId : 0;
-        if (conn && typeof conn === "object") {
-          conn.nextStreamId = currentId + 4;
-        }
-        const streamId = isBidirectional ? currentId : currentId + 2;
-        return { kind: "node-quic-stream", connection: conn, streamId, bidirectional: isBidirectional, open: true };
-      })({connection}, {bidirectional})
+  back network-quic.open-stream(connection, bidirectional, wait true)
 
-bind native-quic-close-connection
-  mark async
+task native-quic-close-connection, mark async
   take connection, like quic-connection-handle
   take error-code, like number
   take reason, like text
   like void
 
-  case node
-    role typescript
-      (async (conn: any, _code: number, _reason: string): Promise<void> => {
-        if (conn && conn.session && typeof conn.session.close === "function") {
-          try {
-            conn.session.close();
-          } catch {}
-        }
-      })({connection}, {error-code}, {reason})
+  network-quic.close-connection connection, error-code, reason, wait true
 
-bind native-http3-send
-  mark async
+task native-http3-send, mark async
   take method, like text
   take url, like text
   take header
@@ -109,33 +69,11 @@ bind native-http3-send
   take verify-peer, like boolean
   like list, like text
 
-  case node
-    role typescript
-      (async (httpMethod: string, targetUrl: string, headersMap: Map<string, string>, payload: Uint8Array, timeoutMs: number, _verifyPeer: boolean): Promise<string[]> => {
-        try {
-          const headerRecord: Record<string, string> = {};
-          for (const [k, v] of headersMap) {
-            headerRecord[k] = v;
-          }
-          const init: RequestInit = {
-            method: httpMethod,
-            headers: headerRecord,
-            signal: AbortSignal.timeout(Math.max(100, Math.trunc(timeoutMs))),
-          };
-          if (payload.length > 0 && httpMethod !== "GET" && httpMethod !== "HEAD") {
-            init.body = payload;
-          }
-          const response = await fetch(targetUrl, init);
-          const rawBuffer = new Uint8Array(await response.arrayBuffer());
-          const bodyBase64 = Buffer.from(rawBuffer).toString("base64");
-          const out: string[] = ["ok", String(response.status), "h3", bodyBase64];
-          response.headers.forEach((value, key) => {
-            out.push(key.toLowerCase());
-            out.push(value);
-          });
-          return out;
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : String(err);
-          return ["error", message];
-        }
-      })({method}, {url}, {header}, {body}, {timeout-milliseconds}, {verify-peer})
+  back
+    network-quic.http3-send method
+      url
+      header
+      body
+      timeout-milliseconds
+      verify-peer
+      wait true

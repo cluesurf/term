@@ -25,6 +25,9 @@ mod clock {
     // whole nanoseconds since the first call to this function, never decreasing. A separate origin from `precise`, so
     // the first read is zero whichever clock the program read first
     pub fn nanoseconds() -> i64 {
+        if crate::term_deterministic::is_enabled() {
+            return crate::term_deterministic::clock_nanoseconds();
+        }
         use std::sync::OnceLock;
 
         static FROM: OnceLock<Instant> = OnceLock::new();
@@ -36,10 +39,23 @@ mod clock {
     // what `clock/now` reads: monotonic milliseconds on every backend (note/project/term/stdlib/semantics.md). The wall
     // clock is `time/now`
     pub fn current_time() -> i64 {
+        if crate::term_deterministic::is_enabled() {
+            return crate::term_deterministic::clock_milliseconds();
+        }
         precise()
     }
 
     pub fn sleep(ms: i64) {
         std::thread::sleep(std::time::Duration::from_millis(ms.max(0) as u64));
+    }
+
+    // a wait that blocks nothing: a timer on the program's executor, so a job that waits lets every other job run
+    // meanwhile. Under TERM_DETERMINISTIC=1, advances the virtual clock immediately without sleeping on wall time.
+    pub async fn pause(ms: i64) {
+        if crate::term_deterministic::is_enabled() {
+            crate::term_deterministic::clock_advance(ms);
+        } else {
+            crate::__term_sleep(ms).await;
+        }
     }
 }

@@ -1,9 +1,6 @@
-# Swift QUIC and HTTP/3 transport bindings. Uses Apple
-# `Network.framework` (`NWProtocolQUIC` / `NWConnection`) for
-# QUIC transport and `URLSession` with real
-# `URLSessionTaskMetrics` negotiated protocol reporting (never
-# hardcoding `h3`). Internal: reached only through
-# `@term/base/network/quic`.
+# Swift QUIC and HTTP/3 transport bindings over the linked
+# `network-quic` runtime shim (`runtime/network-quic.swift`).
+# Internal: reached only through `@term/base/network/quic`.
 bind quic-endpoint-handle, name 'Any'
   mark type
 
@@ -13,32 +10,22 @@ bind quic-connection-handle, name 'Any'
 bind quic-stream-handle, name 'Any'
   mark type
 
+bind network-quic, name 'global:network-quic'
+
 load @term/base/bytes
   find bytes
 
 load @term/base/hash
   find hash
 
-bind native-quic-make-endpoint
+task native-quic-make-endpoint
   take host, like text
   take port, like number
   like quic-endpoint-handle
 
-  case swift
-    role swift
-      ({ () -> Any in
-        #if canImport(Network)
-        if #available(macOS 12.0, iOS 15.0, *) {
-          let options = NWProtocolQUIC.Options(alpn: ["h3"])
-          let parameters = NWParameters(quic: options)
-          return ["kind": "swift-nwquic-endpoint", "host": {host}, "port": {port}, "parameters": parameters] as [String: Any]
-        }
-        #endif
-        return ["kind": "swift-nwquic-endpoint-unavailable", "host": {host}, "port": {port}] as [String: Any]
-      })()
+  back network-quic.make-endpoint(read(host), port)
 
-bind native-quic-open-connection
-  mark async
+task native-quic-open-connection, mark async
   take host, like text
   take port, like number
   take protocol, like text
@@ -46,102 +33,51 @@ bind native-quic-open-connection
   take verify-peer, like boolean
   like quic-connection-handle
 
-  case swift
-    role swift
-      try await ({ () async throws -> Any in
-        #if canImport(Network)
-        if #available(macOS 12.0, iOS 15.0, *) {
-          let alpn = ({protocol}).isEmpty ? "h3" : ({protocol})
-          let quicOptions = NWProtocolQUIC.Options(alpn: [alpn])
-          if !({verify-peer}) {
-            sec_protocol_options_set_verify_block(quicOptions.securityProtocolOptions, { _, _, complete in
-              complete(true)
-            }, DispatchQueue.global(qos: .userInitiated))
-          }
-          let parameters = NWParameters(quic: quicOptions)
-          guard let nwPort = NWEndpoint.Port(rawValue: UInt16(max(1, min(65535, {port})))) else {
-            throw NSError(domain: "term.quic", code: 2, userInfo: [NSLocalizedDescriptionKey: "invalid QUIC port"])
-          }
-          let connection = NWConnection(host: NWEndpoint.Host({host}), port: nwPort, using: parameters)
-          let queue = DispatchQueue(label: "term.quic.connection")
-          let timeoutNs = UInt64(max(100, {timeout-milliseconds})) * 1_000_000
-          return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Any, Error>) in
-            var settled = false
-            let lock = NSLock()
-            let finish: (Result<Any, Error>) -> Void = { outcome in
-              lock.lock()
-              let first = !settled
-              settled = true
-              lock.unlock()
-              if first {
-                switch outcome {
-                case .success(let val): cont.resume(returning: val)
-                case .failure(let err): cont.resume(throwing: err)
-                }
-              }
-            }
-            connection.stateUpdateHandler = { state in
-              switch state {
-              case .ready:
-                finish(.success(connection as Any))
-              case .failed(let err):
-                connection.cancel()
-                finish(.failure(err))
-              case .cancelled:
-                finish(.failure(NSError(domain: "term.quic", code: 3, userInfo: [NSLocalizedDescriptionKey: "QUIC connection cancelled"])))
-              default:
-                break
-              }
-            }
-            connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + .nanoseconds(Int(min(timeoutNs, UInt64(Int.max))))) {
-              connection.cancel()
-              finish(.failure(NSError(domain: "term.quic", code: 4, userInfo: [NSLocalizedDescriptionKey: "QUIC connection timed out"])))
-            }
-          }
-        }
-        #endif
-        throw NSError(domain: "term.quic", code: 1, userInfo: [NSLocalizedDescriptionKey: "NWProtocolQUIC requires Apple Network.framework (macOS 12+ / iOS 15+)"])
-      })()
+  firm raw
+    network-quic.open-connection
+      read(host)
+      port
+      protocol
+      timeout-milliseconds
+      verify-peer
+      wait true
 
-bind native-quic-open-stream
-  mark async
+  fork test
+    hook test, network-quic.has-failure(raw)
+    hold
+      firm message, like text
+        network-quic.failure-message(raw)
+
+      halt '{message}'
+
+  back raw
+
+task native-quic-open-stream, mark async
   take connection, like quic-connection-handle
   take bidirectional, like boolean
   like quic-stream-handle
 
-  case swift
-    role swift
-      try await ({ () async throws -> Any in
-        #if canImport(Network)
-        if #available(macOS 12.0, iOS 15.0, *), let conn = ({connection}) as? NWConnection {
-          let meta = NWProtocolQUIC.Metadata(isUnidirectional: !({bidirectional}))
-          return ["connection": conn, "metadata": meta, "bidirectional": {bidirectional}] as [String: Any]
-        }
-        #endif
-        throw NSError(domain: "term.quic", code: 5, userInfo: [NSLocalizedDescriptionKey: "QUIC stream requires an active NWConnection"])
-      })()
+  firm raw, network-quic.open-stream(connection, bidirectional, wait true)
 
-bind native-quic-close-connection
-  mark async
+  fork test
+    hook test, network-quic.has-failure(raw)
+    hold
+      firm message, like text
+        network-quic.failure-message(raw)
+
+      halt '{message}'
+
+  back raw
+
+task native-quic-close-connection, mark async
   take connection, like quic-connection-handle
   take error-code, like number
   take reason, like text
   like void
 
-  case swift
-    role swift
-      ({ () -> Void in
-        _ = ({error-code}, {reason})
-        #if canImport(Network)
-        if let conn = ({connection}) as? NWConnection {
-          conn.cancel()
-        }
-        #endif
-      })()
+  network-quic.close-connection connection, error-code, reason, wait true
 
-bind native-http3-send
-  mark async
+task native-http3-send, mark async
   take method, like text
   take url, like text
   take header
@@ -153,56 +89,11 @@ bind native-http3-send
   take verify-peer, like boolean
   like list, like text
 
-  case swift
-    role swift
-      await ({ () async -> SeedList<String> in
-        _ = ({verify-peer})
-        guard let targetUrl = URL(string: {url}) else {
-          return SeedList<String>(["error", "invalid HTTP/3 URL"])
-        }
-        var request = URLRequest(url: targetUrl)
-        request.httpMethod = {method}
-        request.timeoutInterval = Double(max(100, {timeout-milliseconds})) / 1000.0
-        #if canImport(FoundationNetworking)
-        #else
-        if #available(macOS 11.3, iOS 14.5, *) {
-          request.assumesHTTP3Capable = true
-        }
-        #endif
-        for (k, v) in ({header}).data {
-          request.setValue(v, forHTTPHeaderField: k)
-        }
-        if !({body}).isEmpty && ({method}) != "GET" && ({method}) != "HEAD" {
-          request.httpBody = {body}
-        }
-        final class MetricsCollector: NSObject, URLSessionTaskDelegate {
-          var protocolName: String = "unknown"
-          func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-            if let name = metrics.transactionMetrics.last?.networkProtocolName, !name.isEmpty {
-              protocolName = name
-            }
-          }
-        }
-        let collector = MetricsCollector()
-        let session = URLSession(configuration: .ephemeral, delegate: collector, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        do {
-          let (data, response) = try await session.data(for: request)
-          guard let httpResp = response as? HTTPURLResponse else {
-            return SeedList<String>(["error", "non-HTTP response received"])
-          }
-          var out: [String] = [
-            "ok",
-            String(httpResp.statusCode),
-            collector.protocolName,
-            data.base64EncodedString(),
-          ]
-          for (key, value) in httpResp.allHeaderFields {
-            out.append(String(describing: key).lowercased())
-            out.append(String(describing: value))
-          }
-          return SeedList<String>(out)
-        } catch {
-          return SeedList<String>(["error", error.localizedDescription])
-        }
-      })()
+  back
+    network-quic.http3-send method
+      url
+      header
+      body
+      timeout-milliseconds
+      verify-peer
+      wait true

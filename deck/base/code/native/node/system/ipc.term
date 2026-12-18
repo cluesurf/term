@@ -1,374 +1,37 @@
-# Node.js local IPC Unix domain socket / named pipe bindings
-# over `node:net`. Queues accepted sockets and incoming byte
-# chunks in-memory so sequential and concurrent callers never
-# race. Internal: reached only through `@term/base/system/ipc`.
+# Node.js local IPC Unix domain socket and named pipe bindings.
+# Forwards to the linked `system-ipc` runtime shim
+# (`runtime/system-ipc.ts`, backed by `node:net`). Internal:
+# reached only through `@term/base/system/ipc`.
 mark stable
 
-bind host-ipc-listen
-  mark private
-  take path, like text
-  like number
-
-  case node
-    role typescript
-      await ((endpointPath: string): Promise<number> => {
-        const net = process.getBuiltinModule('node:net')
-        const fs = process.getBuiltinModule('node:fs')
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = {
-          socket: import('node:net').Socket
-          chunks: Uint8Array[]
-          readWaiters: Array<(chunk: Uint8Array) => void>
-          ended: boolean
-        }
-        type ServerRecord = {
-          server: import('node:net').Server
-          path: string
-          pendingSockets: number[]
-          acceptWaiters: Array<(connId: number) => void>
-        }
-        type IpcRegistry = {
-          nextId: number
-          servers: Map<number, ServerRecord>
-          connections: Map<number, ConnRecord>
-        }
-        let registry = globalStore.__termSystemIpc as IpcRegistry | undefined
-        if (!registry) {
-          registry = { nextId: 1, servers: new Map(), connections: new Map() }
-          globalStore.__termSystemIpc = registry
-        }
-        if (!endpointPath.startsWith('\\\\.\\pipe\\')) {
-          try { fs.unlinkSync(endpointPath) } catch {}
-        }
-        return new Promise<number>((resolve) => {
-          const serverId = registry!.nextId++
-          const serverRecord: ServerRecord = {
-            server: null as unknown as import('node:net').Server,
-            path: endpointPath,
-            pendingSockets: [],
-            acceptWaiters: [],
-          }
-          const server = net.createServer((socket) => {
-            const connId = registry!.nextId++
-            const connRecord: ConnRecord = {
-              socket,
-              chunks: [],
-              readWaiters: [],
-              ended: false,
-            }
-            socket.on('data', (chunk: Buffer) => {
-              const copy = Uint8Array.from(chunk)
-              const waiter = connRecord.readWaiters.shift()
-              if (waiter) {
-                waiter(copy)
-              } else {
-                connRecord.chunks.push(copy)
-              }
-            })
-            const finish = () => {
-              connRecord.ended = true
-              while (connRecord.readWaiters.length > 0) {
-                const waiter = connRecord.readWaiters.shift()
-                if (waiter) waiter(new Uint8Array(0))
-              }
-            }
-            socket.on('end', finish)
-            socket.on('close', finish)
-            socket.on('error', finish)
-            registry!.connections.set(connId, connRecord)
-            const acceptWaiter = serverRecord.acceptWaiters.shift()
-            if (acceptWaiter) {
-              acceptWaiter(connId)
-            } else {
-              serverRecord.pendingSockets.push(connId)
-            }
-          })
-          serverRecord.server = server
-          server.once('error', () => resolve(0))
-          server.listen(endpointPath, () => {
-            registry!.servers.set(serverId, serverRecord)
-            resolve(serverId)
-          })
-        })
-      })({path})
-
-bind host-ipc-accept
-  mark private
-  take server-id, like number
-  take timeout-milliseconds, like number
-  like number
-
-  case node
-    role typescript
-      await ((id: number, timeoutMs: number): Promise<number> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ServerRecord = {
-          pendingSockets: number[]
-          acceptWaiters: Array<(connId: number) => void>
-        }
-        type IpcRegistry = { servers: Map<number, ServerRecord> }
-        const registry = globalStore.__termSystemIpc as IpcRegistry | undefined
-        const record = registry?.servers.get(id)
-        if (!record) return Promise.resolve(0)
-        const queued = record.pendingSockets.shift()
-        if (queued !== undefined) return Promise.resolve(queued)
-        return new Promise<number>((resolve) => {
-          let settled = false
-          const onAccept = (connId: number) => {
-            if (settled) return
-            settled = true
-            clearTimeout(timer)
-            resolve(connId)
-          }
-          const timer = setTimeout(() => {
-            if (settled) return
-            settled = true
-            const index = record.acceptWaiters.indexOf(onAccept)
-            if (index >= 0) record.acceptWaiters.splice(index, 1)
-            resolve(0)
-          }, Math.max(1, timeoutMs))
-          record.acceptWaiters.push(onAccept)
-        })
-      })({server-id}, {timeout-milliseconds})
-
-bind host-ipc-connect
-  mark private
-  take path, like text
-  take timeout-milliseconds, like number
-  like number
-
-  case node
-    role typescript
-      await ((endpointPath: string, timeoutMs: number): Promise<number> => {
-        const net = process.getBuiltinModule('node:net')
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = {
-          socket: import('node:net').Socket
-          chunks: Uint8Array[]
-          readWaiters: Array<(chunk: Uint8Array) => void>
-          ended: boolean
-        }
-        type IpcRegistry = {
-          nextId: number
-          connections: Map<number, ConnRecord>
-        }
-        let registry = globalStore.__termSystemIpc as IpcRegistry | undefined
-        if (!registry) {
-          registry = { nextId: 1, connections: new Map() }
-          globalStore.__termSystemIpc = registry
-        }
-        return new Promise<number>((resolve) => {
-          let settled = false
-          const socket = net.createConnection(endpointPath)
-          const timer = setTimeout(() => {
-            if (settled) return
-            settled = true
-            try { socket.destroy() } catch {}
-            resolve(0)
-          }, Math.max(1, timeoutMs))
-          socket.once('error', () => {
-            if (settled) return
-            settled = true
-            clearTimeout(timer)
-            resolve(0)
-          })
-          socket.once('connect', () => {
-            if (settled) return
-            settled = true
-            clearTimeout(timer)
-            const connId = registry!.nextId++
-            const connRecord: ConnRecord = {
-              socket,
-              chunks: [],
-              readWaiters: [],
-              ended: false,
-            }
-            socket.on('data', (chunk: Buffer) => {
-              const copy = Uint8Array.from(chunk)
-              const waiter = connRecord.readWaiters.shift()
-              if (waiter) {
-                waiter(copy)
-              } else {
-                connRecord.chunks.push(copy)
-              }
-            })
-            const finish = () => {
-              connRecord.ended = true
-              while (connRecord.readWaiters.length > 0) {
-                const waiter = connRecord.readWaiters.shift()
-                if (waiter) waiter(new Uint8Array(0))
-              }
-            }
-            socket.on('end', finish)
-            socket.on('close', finish)
-            socket.on('error', finish)
-            registry!.connections.set(connId, connRecord)
-            resolve(connId)
-          })
-        })
-      })({path}, {timeout-milliseconds})
-
-bind host-ipc-write
-  mark private
-  take connection-id, like number
-  take payload, like bytes
-  like number
-
-  case node
-    role typescript
-      await ((id: number, raw: Uint8Array): Promise<number> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = { socket: import('node:net').Socket; ended: boolean }
-        type IpcRegistry = { connections: Map<number, ConnRecord> }
-        const registry = globalStore.__termSystemIpc as IpcRegistry | undefined
-        const record = registry?.connections.get(id)
-        if (!record || record.ended) return Promise.resolve(-1)
-        return new Promise<number>((resolve) => {
-          record.socket.write(raw, (problem?: Error | null) => {
-            if (problem) {
-              resolve(-1)
-            } else {
-              resolve(raw.length)
-            }
-          })
-        })
-      })({connection-id}, {payload})
-
-bind host-ipc-read
-  mark private
-  take connection-id, like number
-  take maximum-bytes, like number
-  take timeout-milliseconds, like number
-  like bytes
-
-  case node
-    role typescript
-      await ((id: number, maxBytes: number, timeoutMs: number): Promise<Uint8Array> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = {
-          chunks: Uint8Array[]
-          readWaiters: Array<(chunk: Uint8Array) => void>
-          ended: boolean
-        }
-        type IpcRegistry = { connections: Map<number, ConnRecord> }
-        const registry = globalStore.__termSystemIpc as IpcRegistry | undefined
-        const record = registry?.connections.get(id)
-        if (!record) return Promise.resolve(new Uint8Array(0))
-        const takeChunk = (chunk: Uint8Array): Uint8Array => {
-          if (maxBytes > 0 && chunk.length > maxBytes) {
-            const head = chunk.subarray(0, maxBytes)
-            const tail = chunk.subarray(maxBytes)
-            record.chunks.unshift(tail)
-            return Uint8Array.from(head)
-          }
-          return chunk
-        }
-        const existing = record.chunks.shift()
-        if (existing !== undefined) {
-          return Promise.resolve(takeChunk(existing))
-        }
-        if (record.ended) {
-          return Promise.resolve(new Uint8Array(0))
-        }
-        return new Promise<Uint8Array>((resolve) => {
-          let settled = false
-          const onData = (chunk: Uint8Array) => {
-            if (settled) return
-            settled = true
-            clearTimeout(timer)
-            resolve(takeChunk(chunk))
-          }
-          const timer = setTimeout(() => {
-            if (settled) return
-            settled = true
-            const index = record.readWaiters.indexOf(onData)
-            if (index >= 0) record.readWaiters.splice(index, 1)
-            resolve(new Uint8Array(0))
-          }, Math.max(1, timeoutMs))
-          record.readWaiters.push(onData)
-        })
-      })({connection-id}, {maximum-bytes}, {timeout-milliseconds})
-
-bind host-ipc-close-connection
-  mark private
-  take connection-id, like number
-  like boolean
-
-  case node
-    role typescript
-      await ((id: number): Promise<boolean> => {
-        const globalStore = globalThis as Record<string, unknown>
-        type ConnRecord = { socket: import('node:net').Socket; ended: boolean }
-        type IpcRegistry = { connections: Map<number, ConnRecord> }
-        const registry = globalStore.__termSystemIpc as IpcRegistry | undefined
-        const record = registry?.connections.get(id)
-        if (!record) return Promise.resolve(false)
-        registry!.connections.delete(id)
-        record.ended = true
-        try { record.socket.destroy() } catch {}
-        return Promise.resolve(true)
-      })({connection-id})
-
-bind host-ipc-close-server
-  mark private
-  take server-id, like number
-  like boolean
-
-  case node
-    role typescript
-      await ((id: number): Promise<boolean> => {
-        const fs = process.getBuiltinModule('node:fs')
-        const globalStore = globalThis as Record<string, unknown>
-        type ServerRecord = {
-          server: import('node:net').Server
-          path: string
-          acceptWaiters: Array<(connId: number) => void>
-        }
-        type IpcRegistry = { servers: Map<number, ServerRecord> }
-        const registry = globalStore.__termSystemIpc as IpcRegistry | undefined
-        const record = registry?.servers.get(id)
-        if (!record) return Promise.resolve(false)
-        registry!.servers.delete(id)
-        while (record.acceptWaiters.length > 0) {
-          const waiter = record.acceptWaiters.shift()
-          if (waiter) waiter(0)
-        }
-        return new Promise<boolean>((resolve) => {
-          record.server.close(() => {
-            if (!record.path.startsWith('\\\\.\\pipe\\')) {
-              try { fs.unlinkSync(record.path) } catch {}
-            }
-            resolve(true)
-          })
-        })
-      })({server-id})
+bind system-ipc, name 'global:system-ipc'
 
 task native-ipc-listen, mark async
   take path, like text
   like number
 
-  back host-ipc-listen(path)
+  back system-ipc.listen(path, wait true)
 
 task native-ipc-accept, mark async
   take server-id, like number
   take timeout-milliseconds, like number
   like number
 
-  back host-ipc-accept(server-id, timeout-milliseconds)
+  back system-ipc.accept(server-id, timeout-milliseconds, wait true)
 
 task native-ipc-connect, mark async
   take path, like text
   take timeout-milliseconds, like number
   like number
 
-  back host-ipc-connect(path, timeout-milliseconds)
+  back system-ipc.connect(path, timeout-milliseconds, wait true)
 
 task native-ipc-write, mark async
   take connection-id, like number
   take payload, like bytes
   like number
 
-  back host-ipc-write(connection-id, payload)
+  back system-ipc.write(connection-id, payload, wait true)
 
 task native-ipc-read, mark async
   take connection-id, like number
@@ -376,16 +39,20 @@ task native-ipc-read, mark async
   take timeout-milliseconds, like number
   like bytes
 
-  back host-ipc-read(connection-id, maximum-bytes, timeout-milliseconds)
+  back
+    system-ipc.read connection-id
+      maximum-bytes
+      timeout-milliseconds
+      wait true
 
 task native-ipc-close-connection, mark async
   take connection-id, like number
   like boolean
 
-  back host-ipc-close-connection(connection-id)
+  back system-ipc.close-connection(connection-id, wait true)
 
 task native-ipc-close-server, mark async
   take server-id, like number
   like boolean
 
-  back host-ipc-close-server(server-id)
+  back system-ipc.close-server(server-id, wait true)
