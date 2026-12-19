@@ -1,0 +1,567 @@
+# Deterministic SplitMix64 seeded WebAssembly fuzzer and delta shrinker
+# for `@term/machine`.
+#
+# Generates typed boundary and SplitMix64 pseudorandom inputs matching
+# an exported wasm32 function's signature, executes each candidate on
+# the built-in pure-Term interpreter (`interpret.term`), catches traps,
+# bounds errors, and fuel/timeout failures, and deterministically shrinks
+# crashing inputs to minimal reproducers.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/list
+  find list
+
+load ../isa/wasm/encode
+  find wasm-value-type
+
+load ../isa/wasm/module
+  find wasm-export-kind
+  find wasm-function-type
+  find wasm-import-kind
+
+load ./decode-primary
+  find decode-wasm-primary
+
+load ./interpret
+  find default-wasm-runtime-limits
+  find default-wasm-wasi-context
+  find make-wasm-f32
+  find make-wasm-f64
+  find make-wasm-i32
+  find make-wasm-i64
+  find normalize-i32
+  find normalize-u32
+  find run-wasm-export
+  find wasm-runtime-limits
+  find wasm-value
+
+# Configuration for `fuzz-wasm-export`.
+form wasm-fuzz-options
+  link seed, like number
+    fall 1
+  link iterations, like number
+    fall 128
+  link shrink-budget, like number
+    fall 64
+  link stop-on-first-finding, like boolean
+    fall false
+  link limits, like wasm-runtime-limits
+
+# One discovered crashing or trapping input paired with its minimized reproducer.
+form wasm-fuzz-finding
+  link iteration, like number
+  link trap-code, like text
+  link trap-message, like text
+  link original-arguments, like list, like wasm-value
+  link minimized-arguments, like list, like wasm-value
+  link shrink-steps, like number
+
+# Complete result from `fuzz-wasm-export`.
+form wasm-fuzz-result
+  link ok, like boolean
+  link seed, like number
+  link iterations-run, like number
+  link passed-count, like number
+  link crash-count, like number
+  link findings, like list, like wasm-fuzz-finding
+  link errors, like list, like text
+
+# Mutable 64-bit SplitMix64 generator state stored as two unsigned 32-bit words.
+form splitmix64-state
+  mark hide
+  mark shared
+  link low, like number
+  link high, like number
+
+# Build default fuzzer options for a deterministic `seed` and `iterations`.
+task default-wasm-fuzz-options
+  take seed, like number
+  take iterations, like number
+  like wasm-fuzz-options
+
+  back
+    make wasm-fuzz-options
+      bind seed, seed
+      bind iterations, iterations
+      bind shrink-budget, 64
+      bind stop-on-first-finding, false
+      bind limits, default-wasm-runtime-limits()
+
+task add-u64-words, mark private
+  take left-low, like number
+  take left-high, like number
+  take right-low, like number
+  take right-high, like number
+  like list, like number
+
+  firm low-sum, add(left-low, right-low)
+  flex carry, 0
+
+  case is-minimum(low-sum, 4294967296)
+    save carry, 1
+
+  flex pair, like list, like number
+    make list
+
+  pair.push(normalize-u32(low-sum))
+  pair.push(normalize-u32(add(add(left-high, right-high), carry)))
+
+  back pair
+
+task mul-u64-words, mark private
+  take left-low, like number
+  take left-high, like number
+  take right-low, like number
+  take right-high, like number
+  like list, like number
+
+  firm a0, bitwise-and(left-low, 65535)
+  firm a1, unsigned-shift-right(left-low, 16)
+  firm a2, bitwise-and(left-high, 65535)
+  firm a3, unsigned-shift-right(left-high, 16)
+
+  firm b0, bitwise-and(right-low, 65535)
+  firm b1, unsigned-shift-right(right-low, 16)
+  firm b2, bitwise-and(right-high, 65535)
+  firm b3, unsigned-shift-right(right-high, 16)
+
+  firm p0, multiply(a0, b0)
+  firm c0, bitwise-and(p0, 65535)
+  firm carry0, unsigned-shift-right(p0, 16)
+
+  firm p1, add(add(multiply(a0, b1), multiply(a1, b0)), carry0)
+  firm c1, bitwise-and(p1, 65535)
+  firm carry1, unsigned-shift-right(p1, 16)
+
+  firm p2, add(add(add(multiply(a0, b2), multiply(a1, b1)), multiply(a2, b0)), carry1)
+  firm c2, bitwise-and(p2, 65535)
+  firm carry2, unsigned-shift-right(p2, 16)
+
+  firm p3, add(add(add(add(multiply(a0, b3), multiply(a1, b2)), multiply(a2, b1)), multiply(a3, b0)), carry2)
+  firm c3, bitwise-and(p3, 65535)
+
+  flex pair, like list, like number
+    make list
+
+  pair.push(normalize-u32(bitwise-or(c0, shift-left(c1, 16))))
+  pair.push(normalize-u32(bitwise-or(c2, shift-left(c3, 16))))
+
+  back pair
+
+task shr-u64-words, mark private
+  take low, like number
+  take high, like number
+  take shift-amount, like number
+  like list, like number
+
+  firm borrow, normalize-u32(shift-left(high, subtract(32, shift-amount)))
+  firm next-low, normalize-u32(bitwise-or(unsigned-shift-right(low, shift-amount), borrow))
+  firm next-high, unsigned-shift-right(high, shift-amount)
+
+  flex pair, like list, like number
+    make list
+
+  pair.push(next-low)
+  pair.push(next-high)
+
+  back pair
+
+# Advance SplitMix64 state and return the next 64-bit output as `[low, high]`.
+task splitmix64-next-words, mark private
+  take generator, like splitmix64-state
+  like list, like number
+
+  # state += 0x9E3779B97F4A7C15
+  firm advanced, add-u64-words(generator.low, generator.high, 2135587861, 2654435769)
+  save generator.low, advanced.get(0)
+  save generator.high, advanced.get(1)
+
+  # z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+  firm s30, shr-u64-words(generator.low, generator.high, 30)
+  firm x1-low, normalize-u32(bitwise-exclusive-or(generator.low, s30.get(0)))
+  firm x1-high, normalize-u32(bitwise-exclusive-or(generator.high, s30.get(1)))
+  firm m1, mul-u64-words(x1-low, x1-high, 484763065, 3210233709)
+
+  # z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+  firm s27, shr-u64-words(m1.get(0), m1.get(1), 27)
+  firm x2-low, normalize-u32(bitwise-exclusive-or(m1.get(0), s27.get(0)))
+  firm x2-high, normalize-u32(bitwise-exclusive-or(m1.get(1), s27.get(1)))
+  firm m2, mul-u64-words(x2-low, x2-high, 321982955, 2496678331)
+
+  # z ^ (z >> 31)
+  firm s31, shr-u64-words(m2.get(0), m2.get(1), 31)
+
+  flex out, like list, like number
+    make list
+
+  out.push(normalize-u32(bitwise-exclusive-or(m2.get(0), s31.get(0))))
+  out.push(normalize-u32(bitwise-exclusive-or(m2.get(1), s31.get(1))))
+
+  back out
+
+task generate-i32-input, mark private
+  take generator, like splitmix64-state
+  take iteration, like number
+  like number
+
+  firm words, splitmix64-next-words(generator)
+  firm raw, words.get(0)
+
+  sift iteration
+    case 0
+      back 0
+    case 1
+      back 1
+    case 2
+      back subtract(0, 1)
+    case 3
+      back subtract(0, 2147483648)
+    case 4
+      back 2147483647
+    case 5
+      back 16
+    case 6
+      back 256
+    case 7
+      back 65536
+    miss
+      # Mix compact ranges with full 32-bit integers to hit both
+      # small-index bugs and overflow/wraparound boundaries.
+      firm bucket, modulo(words.get(1), 4)
+
+      sift bucket
+        case 0
+          back subtract(modulo(raw, 257), 128)
+        case 1
+          back modulo(raw, 1024)
+        case 2
+          back modulo(raw, 131072)
+        miss
+          back normalize-i32(raw)
+
+task generate-typed-arguments, mark private
+  take generator, like splitmix64-state
+  take function-type, like wasm-function-type
+  take iteration, like number
+  like list, like wasm-value
+
+  flex arguments, like list, like wasm-value
+    make list
+
+  walk function-type.parameters
+    take parameter-type
+
+    sift parameter-type
+      case wasm-i32
+        arguments.push(make-wasm-i32(generate-i32-input(generator, iteration)))
+      case wasm-i64
+        firm words, splitmix64-next-words(generator)
+
+        fork
+          case is-equal(iteration, 0)
+            arguments.push(make-wasm-i64(0))
+          case is-equal(iteration, 1)
+            arguments.push(make-wasm-i64(1))
+          case is-equal(iteration, 2)
+            arguments.push(make-wasm-i64(subtract(0, 1)))
+          miss
+            arguments.push
+              make wasm-value.val-i64
+                bind low, words.get(0)
+                bind high, words.get(1)
+      case wasm-f32
+        firm sample, generate-i32-input(generator, iteration)
+        arguments.push(make-wasm-f32(divide(to-decimal(sample), 4.0)))
+      case wasm-f64
+        firm sample, generate-i32-input(generator, iteration)
+        arguments.push(make-wasm-f64(divide(to-decimal(sample), 4.0)))
+      case wasm-v128
+        firm w0, splitmix64-next-words(generator)
+        firm w1, splitmix64-next-words(generator)
+        arguments.push
+          make wasm-value.val-v128
+            bind lane-0, w0.get(0)
+            bind lane-1, w0.get(1)
+            bind lane-2, w1.get(0)
+            bind lane-3, w1.get(1)
+      miss
+        arguments.push(make-wasm-i32(0))
+
+  back arguments
+
+task copy-arguments, mark private
+  take arguments, like list, like wasm-value
+  like list, like wasm-value
+
+  flex cloned, like list, like wasm-value
+    make list
+
+  walk arguments
+    take value
+
+    cloned.push(value)
+
+  back cloned
+
+task shrink-single-value-candidates, mark private
+  take value, like wasm-value
+  take include-zero, like boolean
+  like list, like wasm-value
+
+  flex candidates, like list, like wasm-value
+    make list
+
+  sift value
+    case val-i32
+      take value, name inner
+
+      case is-unequal(inner, 0)
+        case include-zero
+          candidates.push(make-wasm-i32(0))
+
+        fork
+          case is-above(inner, 1)
+            firm half, divide(inner, 2)
+            firm three-quarters, subtract(inner, divide(inner, 4))
+            candidates.push(make-wasm-i32(half))
+
+            case and(is-above(three-quarters, half), is-below(three-quarters, inner))
+              candidates.push(make-wasm-i32(three-quarters))
+
+            candidates.push(make-wasm-i32(subtract(inner, 1)))
+          case is-below(inner, subtract(0, 1))
+            candidates.push(make-wasm-i32(subtract(0, inner)))
+            candidates.push(make-wasm-i32(divide(inner, 2)))
+            candidates.push(make-wasm-i32(add(inner, 1)))
+          miss
+            save candidates, candidates
+    case val-i64
+      take low
+      take high
+
+      case or(is-unequal(low, 0), is-unequal(high, 0))
+        case include-zero
+          candidates.push(make-wasm-i64(0))
+
+        candidates.push(make-wasm-i64(1))
+    case val-f32
+      take raw-bits
+
+      case is-unequal(raw-bits, 0)
+        case include-zero
+          candidates.push(make-wasm-f32(0.0))
+
+        candidates.push(make-wasm-f32(1.0))
+    case val-f64
+      take value, name inner
+
+      case is-unequal(inner, 0.0)
+        case include-zero
+          candidates.push(make-wasm-f64(0.0))
+
+        candidates.push(make-wasm-f64(1.0))
+    miss
+      save candidates, candidates
+
+  back candidates
+
+task reproduces-trap, mark private
+  mark roam
+  take binary, like bytes
+  take export-name, like text
+  take arguments, like list, like wasm-value
+  take limits, like wasm-runtime-limits
+  like boolean
+
+  firm outcome, run-wasm-export(binary, export-name, arguments, default-wasm-wasi-context(), limits)
+
+  back outcome.trapped
+
+# Deterministically delta-shrink a crashing argument vector toward zero
+# while preserving trap reproduction.
+task shrink-crashing-arguments
+  mark private
+  mark roam
+  take binary, like bytes
+  take export-name, like text
+  take initial-arguments, like list, like wasm-value
+  take budget, like number
+  take limits, like wasm-runtime-limits
+  like list, like wasm-value
+
+  flex current, copy-arguments(initial-arguments)
+  flex remaining, budget
+  flex improved, true
+  flex round-index, 0
+
+  walk case, and(improved, is-above(remaining, 0))
+    save improved, false
+    flex arg-index, 0
+
+    walk case, and(is-below(arg-index, current.length), is-above(remaining, 0))
+      firm candidates, shrink-single-value-candidates(current.get(arg-index), is-equal(round-index, 0))
+      flex cand-index, 0
+
+      walk case, and(is-below(cand-index, candidates.length), is-above(remaining, 0))
+        flex trial, copy-arguments(current)
+        trial.set(arg-index, candidates.get(cand-index))
+        save remaining, subtract(remaining, 1)
+
+        case reproduces-trap(binary, export-name, trial, limits)
+          save current, trial
+          save improved, true
+          save cand-index, candidates.length
+
+        save cand-index, add(cand-index, 1)
+
+      save arg-index, add(arg-index, 1)
+
+    save round-index, add(round-index, 1)
+
+  back current
+
+# Fuzz an exported WebAssembly function deterministically with SplitMix64
+# inputs and shrink every discovered trap to a minimal reproducer.
+task fuzz-wasm-export, mark roam
+  take binary, like bytes
+  take export-name, like text
+  take options, like wasm-fuzz-options
+  like wasm-fuzz-result
+
+  flex findings, like list, like wasm-fuzz-finding
+    make list
+
+  flex errors, like list, like text
+    make list
+
+  firm decoded, decode-wasm-primary(binary)
+
+  case not(decoded.ok)
+    errors.push('failed to decode wasm binary before fuzzing')
+
+    back
+      make wasm-fuzz-result
+        bind ok, false
+        bind seed, options.seed
+        bind iterations-run, 0
+        bind passed-count, 0
+        bind crash-count, 0
+        bind findings, findings
+        bind errors, errors
+
+  firm spec, decoded.module-spec
+  flex imported-func-types, like list, like number
+    make list
+
+  walk spec.imports
+    take entry
+
+    sift entry.kind
+      case import-func
+        take type-index
+        imported-func-types.push(type-index)
+      miss
+        save imported-func-types, imported-func-types
+
+  flex all-func-types, like list, like number
+    make list
+
+  walk imported-func-types
+    take type-index
+
+    all-func-types.push(type-index)
+
+  walk spec.functions
+    take function-def
+
+    all-func-types.push(function-def.type-index)
+
+  flex export-func-index, subtract(0, 1)
+
+  walk spec.exports
+    take entry
+
+    sift entry.kind
+      case export-func
+        case is-equal(entry.name, export-name)
+          save export-func-index, entry.index
+      miss
+        save export-func-index, export-func-index
+
+  case is-below(export-func-index, 0)
+    errors.push('exported function "{export-name}" not found in wasm module')
+
+    back
+      make wasm-fuzz-result
+        bind ok, false
+        bind seed, options.seed
+        bind iterations-run, 0
+        bind passed-count, 0
+        bind crash-count, 0
+        bind findings, findings
+        bind errors, errors
+
+  firm function-type, spec.types.get(all-func-types.get(export-func-index))
+  firm generator
+    make splitmix64-state
+      bind low, normalize-u32(options.seed)
+      bind high, normalize-u32(bitwise-exclusive-or(options.seed, 2654435769))
+
+  flex iterations-run, 0
+  flex passed-count, 0
+  flex crash-count, 0
+  flex iteration, 0
+
+  walk case, is-below(iteration, options.iterations)
+    firm args, generate-typed-arguments(generator, function-type, iteration)
+    firm outcome, run-wasm-export(binary, export-name, args, default-wasm-wasi-context(), options.limits)
+    save iterations-run, add(iterations-run, 1)
+
+    fork
+      case outcome.trapped
+        save crash-count, add(crash-count, 1)
+        firm minimized, shrink-crashing-arguments(binary, export-name, args, options.shrink-budget, options.limits)
+
+        flex shrink-steps, 0
+
+        case is-above(options.shrink-budget, 0)
+          save shrink-steps, options.shrink-budget
+
+        findings.push
+          make wasm-fuzz-finding
+            bind iteration, iteration
+            bind trap-code, outcome.trap-code
+            bind trap-message, outcome.trap-message
+            bind original-arguments, args
+            bind minimized-arguments, minimized
+            bind shrink-steps, shrink-steps
+
+        case options.stop-on-first-finding
+          save iteration, options.iterations
+      miss
+        save passed-count, add(passed-count, 1)
+
+    save iteration, add(iteration, 1)
+
+  back
+    make wasm-fuzz-result
+      bind ok, is-equal(crash-count, 0)
+      bind seed, options.seed
+      bind iterations-run, iterations-run
+      bind passed-count, passed-count
+      bind crash-count, crash-count
+      bind findings, findings
+      bind errors, errors

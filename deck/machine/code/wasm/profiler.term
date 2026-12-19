@@ -1,0 +1,331 @@
+# Exact execution profiler for WebAssembly modules in `@term/machine`.
+#
+# Steps the pure-Term interpreter (`interpret.term`) and counts exact
+# executed steps per function, per opcode mnemonic, and per module byte
+# offset, returning deterministically ranked hotspot tables.
+mark stable
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load ./interpret
+  find create-wasm-vm
+  find finish-wasm-vm
+  find prepare-wasm-call
+  find step-wasm-vm
+  find wasm-runtime-limits
+  find wasm-value
+  find wasm-wasi-context
+
+# Step and call count profile for one function.
+form wasm-function-profile
+  link function-index, like number
+  link function-name, like text
+  link call-count, like number
+  link step-count, like number
+  link percent-basis-points, like number
+
+# Step count profile for one opcode mnemonic.
+form wasm-opcode-profile
+  link mnemonic, like text
+  link step-count, like number
+  link percent-basis-points, like number
+
+# Step count profile for one exact module byte offset.
+form wasm-offset-profile
+  link module-byte-offset, like number
+  link function-index, like number
+  link mnemonic, like text
+  link step-count, like number
+  link percent-basis-points, like number
+
+# Complete execution profiling report with ranked hotspots.
+form wasm-profile-report
+  link ok, like boolean
+  link trapped, like boolean
+  link trap-message, like text
+  link results, like list, like wasm-value
+  link total-steps, like number
+  link by-function, like list, like wasm-function-profile
+  link by-opcode, like list, like wasm-opcode-profile
+  link by-offset, like list, like wasm-offset-profile
+  link hottest-function, like text
+  link hottest-opcode, like text
+  link hottest-offset, like number
+  link stdout-text, like text
+
+task compute-basis-points, mark private
+  take count, like number
+  take total, like number
+  like number
+
+  case is-maximum(total, 0)
+    back 0
+
+  back divide(multiply(count, 10000), total)
+
+task sort-function-profiles-desc, mark private
+  take items, like list, like wasm-function-profile
+  like list, like wasm-function-profile
+
+  flex sorted, like list, like wasm-function-profile
+    make list
+
+  walk items
+    take item
+
+    sorted.push(item)
+    flex position, subtract(sorted.length, 1)
+
+    walk case, is-above(position, 0)
+      firm previous, sorted.get(subtract(position, 1))
+      firm current, sorted.get(position)
+
+      case is-above(current.step-count, previous.step-count)
+        sorted.set(subtract(position, 1), current)
+        sorted.set(position, previous)
+
+      save position, subtract(position, 1)
+
+  back sorted
+
+task sort-opcode-profiles-desc, mark private
+  take items, like list, like wasm-opcode-profile
+  like list, like wasm-opcode-profile
+
+  flex sorted, like list, like wasm-opcode-profile
+    make list
+
+  walk items
+    take item
+
+    sorted.push(item)
+    flex position, subtract(sorted.length, 1)
+
+    walk case, is-above(position, 0)
+      firm previous, sorted.get(subtract(position, 1))
+      firm current, sorted.get(position)
+
+      case is-above(current.step-count, previous.step-count)
+        sorted.set(subtract(position, 1), current)
+        sorted.set(position, previous)
+
+      save position, subtract(position, 1)
+
+  back sorted
+
+task sort-offset-profiles-desc, mark private
+  take items, like list, like wasm-offset-profile
+  like list, like wasm-offset-profile
+
+  flex sorted, like list, like wasm-offset-profile
+    make list
+
+  walk items
+    take item
+
+    sorted.push(item)
+    flex position, subtract(sorted.length, 1)
+
+    walk case, is-above(position, 0)
+      firm previous, sorted.get(subtract(position, 1))
+      firm current, sorted.get(position)
+
+      case is-above(current.step-count, previous.step-count)
+        sorted.set(subtract(position, 1), current)
+        sorted.set(position, previous)
+
+      save position, subtract(position, 1)
+
+  back sorted
+
+# Profile an exported WebAssembly function and rank exact step hotspots
+# by function, opcode mnemonic, and module byte offset.
+task profile-wasm-export, mark roam
+  take binary, like bytes
+  take export-name, like text
+  take arguments, like list, like wasm-value
+  take wasi, like wasm-wasi-context
+  take limits, like wasm-runtime-limits
+  like wasm-profile-report
+
+  firm state, create-wasm-vm(binary, wasi, limits)
+
+  flex function-ids, like list, like number
+    make list
+
+  flex function-names
+    like hash
+      like number
+      like text
+    make hash
+
+  flex function-steps
+    like hash
+      like number
+      like number
+    make hash
+
+  flex function-calls
+    like hash
+      like number
+      like number
+    make hash
+
+  flex opcode-names, like list, like text
+    make list
+
+  flex opcode-steps
+    like hash
+      like text
+      like number
+    make hash
+
+  flex offset-keys, like list, like number
+    make list
+
+  flex offset-steps
+    like hash
+      like number
+      like number
+    make hash
+
+  flex offset-functions
+    like hash
+      like number
+      like number
+    make hash
+
+  flex offset-mnemonics
+    like hash
+      like number
+      like text
+    make hash
+
+  case not(state.trapped)
+    case prepare-wasm-call(state, export-name, arguments)
+      case is-above(state.call-stack.length, 0)
+        firm root-frame, state.call-stack.get(0)
+        function-ids.push(root-frame.function-index)
+        function-names.set(root-frame.function-index, root-frame.function-name)
+        function-calls.set(root-frame.function-index, 1)
+
+      walk case, and(not(state.done), not(state.trapped))
+        step-wasm-vm(state)
+        firm event, state.last-step
+
+        case event.executed
+          case not(function-names.has(event.function-index))
+            function-ids.push(event.function-index)
+            function-names.set(event.function-index, event.function-name)
+
+          function-steps.set(event.function-index, add(function-steps.get-or(event.function-index, 0), 1))
+
+          case event.did-call
+            case not(function-names.has(event.callee-index))
+              function-ids.push(event.callee-index)
+              function-names.set(event.callee-index, event.callee-name)
+
+            function-calls.set(event.callee-index, add(function-calls.get-or(event.callee-index, 0), 1))
+
+          case not(opcode-steps.has(event.mnemonic))
+            opcode-names.push(event.mnemonic)
+
+          opcode-steps.set(event.mnemonic, add(opcode-steps.get-or(event.mnemonic, 0), 1))
+
+          case not(offset-steps.has(event.module-byte-offset))
+            offset-keys.push(event.module-byte-offset)
+            offset-functions.set(event.module-byte-offset, event.function-index)
+            offset-mnemonics.set(event.module-byte-offset, event.mnemonic)
+
+          offset-steps.set(event.module-byte-offset, add(offset-steps.get-or(event.module-byte-offset, 0), 1))
+
+  firm total-steps, state.steps-executed
+
+  flex raw-functions, like list, like wasm-function-profile
+    make list
+
+  walk function-ids
+    take function-index
+
+    firm count, function-steps.get-or(function-index, 0)
+
+    raw-functions.push
+      make wasm-function-profile
+        bind function-index, function-index
+        bind function-name, function-names.get-or(function-index, 'func_{function-index}')
+        bind call-count, function-calls.get-or(function-index, 0)
+        bind step-count, count
+        bind percent-basis-points, compute-basis-points(count, total-steps)
+
+  flex raw-opcodes, like list, like wasm-opcode-profile
+    make list
+
+  walk opcode-names
+    take mnemonic
+
+    firm count, opcode-steps.get-or(mnemonic, 0)
+
+    raw-opcodes.push
+      make wasm-opcode-profile
+        bind mnemonic, mnemonic
+        bind step-count, count
+        bind percent-basis-points, compute-basis-points(count, total-steps)
+
+  flex raw-offsets, like list, like wasm-offset-profile
+    make list
+
+  walk offset-keys
+    take byte-offset
+
+    firm count, offset-steps.get-or(byte-offset, 0)
+
+    raw-offsets.push
+      make wasm-offset-profile
+        bind module-byte-offset, byte-offset
+        bind function-index, offset-functions.get-or(byte-offset, 0)
+        bind mnemonic, offset-mnemonics.get-or(byte-offset, '')
+        bind step-count, count
+        bind percent-basis-points, compute-basis-points(count, total-steps)
+
+  firm by-function, sort-function-profiles-desc(raw-functions)
+  firm by-opcode, sort-opcode-profiles-desc(raw-opcodes)
+  firm by-offset, sort-offset-profiles-desc(raw-offsets)
+
+  flex hottest-function, ''
+
+  case is-above(by-function.length, 0)
+    save hottest-function, by-function.get(0).function-name
+
+  flex hottest-opcode, ''
+
+  case is-above(by-opcode.length, 0)
+    save hottest-opcode, by-opcode.get(0).mnemonic
+
+  flex hottest-offset, subtract(0, 1)
+
+  case is-above(by-offset.length, 0)
+    save hottest-offset, by-offset.get(0).module-byte-offset
+
+  firm run-outcome, finish-wasm-vm(state)
+
+  back
+    make wasm-profile-report
+      bind ok, not(state.trapped)
+      bind trapped, state.trapped
+      bind trap-message, state.trap-message
+      bind results, run-outcome.results
+      bind total-steps, total-steps
+      bind by-function, by-function
+      bind by-opcode, by-opcode
+      bind by-offset, by-offset
+      bind hottest-function, hottest-function
+      bind hottest-opcode, hottest-opcode
+      bind hottest-offset, hottest-offset
+      bind stdout-text, run-outcome.stdout-text
