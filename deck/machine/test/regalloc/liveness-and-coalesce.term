@@ -1,0 +1,462 @@
+# Regression Verification Suite for Liveness Range Shortening
+# and Physical-Register-Aware IRC Coalescing in `@term/machine`.
+#
+# Verifies:
+# 1. `shorten-range-start` in `regalloc/liveness.term` shortens
+#    ALL `[block-start, pt]` spans of multi-use vregs down to
+#    `def-point`, eliminating false interferences and false
+#    call-clobber conflicts before the definition point.
+# 2. `shorten-range-start` preserves exact lifetime holes across
+#    redefined multi-use vregs within a single basic block.
+# 3. `passes-george` and `try-coalesce-step` in
+#    `regalloc/coalesce.term` reject coalescing an uncolored vreg
+#    into a precolored node whenever ANY neighbor of that vreg is
+#    pinned to the SAME physical register via a distinct vreg ID
+#    (covering AArch64 `X0`, x86-64 `RAX`/`RDI`, and FP `D0`).
+# 4. Two-step alias cascade across two distinct precolored nodes
+#    pinned to the same physical register rejects the second
+#    conflicting coalesce cleanly with zero conflicts.
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../../code/lir/form
+  find cond-code
+  find lir-block
+  find lir-function
+  find lir-inst
+  find lir-op
+  find make-inst
+  find make-vreg
+  find make-vreg-fixed
+  find operand
+  find reg-class
+  find reloc-kind
+  find target-aarch64-darwin
+  find target-spec
+  find target-x86-64-linux
+  find trap-kind
+  find vreg
+
+load ../../code/regalloc/coalesce
+  find allocate-coalescing
+
+load ../../code/regalloc/linear-scan
+  find assigned-preg-of
+
+load ../../code/regalloc/liveness
+  find compute-liveness
+  find interval-covers-point
+  find intervals-overlap
+  find live-interval
+
+# ---- LIR construction helpers ----
+
+task make-bin-inst, mark private
+  take id, like number
+  take op, like lir-op
+  take dst, like vreg
+  take left, like vreg
+  take right, like vreg
+  take width, like number
+  like lir-inst
+
+  flex defs, make list
+  defs.push(dst)
+
+  flex uses, make list
+  uses.push(left)
+  uses.push(right)
+
+  flex ops, make list
+  ops.push make operand.reg, bind value, dst
+  ops.push make operand.reg, bind value, left
+  ops.push make operand.reg, bind value, right
+
+  back
+    make-inst
+      bind id, id
+      bind op, op
+      bind defs, defs
+      bind uses, uses
+      bind operands, ops
+      bind width, width
+
+task make-mov-inst, mark private
+  take id, like number
+  take dst, like vreg
+  take src, like vreg
+  take width, like number
+  like lir-inst
+
+  flex defs, make list
+  defs.push(dst)
+
+  flex uses, make list
+  uses.push(src)
+
+  flex ops, make list
+  ops.push make operand.reg, bind value, dst
+  ops.push make operand.reg, bind value, src
+
+  back
+    make-inst
+      bind id, id
+      bind op, make lir-op.mov
+      bind defs, defs
+      bind uses, uses
+      bind operands, ops
+      bind width, width
+
+task make-imm-inst, mark private
+  take id, like number
+  take dst, like vreg
+  take imm-val, like number
+  take width, like number
+  like lir-inst
+
+  flex defs, make list
+  defs.push(dst)
+
+  flex ops, make list
+  ops.push make operand.reg, bind value, dst
+  ops.push
+    make operand.imm
+      bind value, imm-val
+      bind width, width
+
+  back
+    make-inst
+      bind id, id
+      bind op, make lir-op.mov-imm
+      bind defs, defs
+      bind uses, make list
+      bind operands, ops
+      bind width, width
+
+task make-call-inst, mark private
+  take id, like number
+  take callee, like text
+  take defs, like list, like vreg
+  take uses, like list, like vreg
+  take width, like number
+  like lir-inst
+
+  firm no-cond, like maybe, like cond-code
+    make none
+  firm no-block, like maybe, like number
+    make none
+  firm no-trap, like maybe, like trap-kind
+    make none
+  flex ops, make list
+
+  ops.push
+    make operand.sym
+      bind name, callee
+      bind reloc, make reloc-kind.pcrel32
+      bind addend, 0
+
+  back
+    make lir-inst
+      bind id, id
+      bind op, make lir-op.call-direct
+      bind defs, defs
+      bind uses, uses
+      bind operands, ops
+      bind width, width
+      bind cond, no-cond
+      bind target-block, no-block
+      bind fallthrough-block, no-block
+      bind callee, make some, bind value, callee
+      bind trap, no-trap
+      bind clobbers, make list
+      bind is-copy, false
+
+task make-ret-inst, mark private
+  take id, like number
+  take val, like vreg
+  like lir-inst
+
+  flex uses, make list
+  uses.push(val)
+
+  flex ops, make list
+  ops.push make operand.reg, bind value, val
+
+  back
+    make-inst
+      bind id, id
+      bind op, make lir-op.ret
+      bind defs, make list
+      bind uses, uses
+      bind operands, ops
+      bind width, val.width
+
+task make-single-block-fn, mark private
+  take name, like text
+  take insts, like list, like lir-inst
+  take next-vreg, like number
+  take next-inst, like number
+  take is-leaf, like boolean
+  like lir-function
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  back
+    make lir-function
+      bind name, name
+      bind params, make list
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, next-vreg
+      bind next-inst-id, next-inst
+      bind is-leaf, is-leaf
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+task find-interval, mark private
+  take intervals, like list, like live-interval
+  take vreg-id, like number
+  like live-interval
+
+  walk intervals
+    take iv
+
+    fork test, is-equal(iv.vreg-id, vreg-id)
+      hold back iv
+
+  back intervals.get(0)
+
+# ---- 1. Multi-use vreg range shortening ----
+
+test '1. shorten-range-start shortens ALL ranges of multi-use vregs to def-point without false call clobbers'
+  firm target, target-aarch64-darwin()
+  firm gpr, make reg-class.gpr
+  firm add-op, make lir-op.add
+  firm v1, make-vreg(1, gpr, 64)
+  firm v2, make-vreg(2, gpr, 64)
+  firm v3, make-vreg(3, gpr, 64)
+  firm v4, make-vreg(4, gpr, 64)
+  firm v5, make-vreg(5, gpr, 64)
+
+  # Block 0 points:
+  #   i0 (pt=0, def=1):  v1 = mov-imm 10
+  #   i1 (pt=2, call=3): call helper()
+  #   i2 (pt=4, def=5):  v2 = add v1, v1       (v1 dies at 4, v2 defined at 5)
+  #   i3 (pt=6, def=7):  v3 = add v2, v2       (use #1 of v2)
+  #   i4 (pt=8, def=9):  v4 = add v2, v3       (use #2 of v2)
+  #   i5 (pt=10, def=11): v5 = add v2, v4      (use #3 of v2)
+  #   i6 (pt=12, def=13): ret v5
+  flex insts, make list
+
+  flex no-call-regs, like list, like vreg
+    make list
+
+  insts.push(make-imm-inst(0, v1, 10, 64))
+  insts.push(make-call-inst(1, 'helper', no-call-regs, no-call-regs, 64))
+  insts.push(make-bin-inst(2, add-op, v2, v1, v1, 64))
+  insts.push(make-bin-inst(3, add-op, v3, v2, v2, 64))
+  insts.push(make-bin-inst(4, add-op, v4, v2, v3, 64))
+  insts.push(make-bin-inst(5, add-op, v5, v2, v4, 64))
+  insts.push(make-ret-inst(6, v5))
+
+  firm func, make-single-block-fn('multi-use-short', insts, 6, 7, false)
+  firm live, compute-liveness(func, target)
+  firm iv1, find-interval(live.intervals, 1)
+  firm iv2, find-interval(live.intervals, 2)
+
+  # `v1` spans [1, 4] and genuinely crosses the call at point 3.
+  want is-equal(iv1.start, 1)
+  want is-equal(iv1.finish, 4)
+  want iv1.crosses-call
+
+  # `v2` is defined at point 5 (after the call at 3) and used at
+  # points 6, 8, and 10: ALL its ranges must shorten to start at 5!
+  want is-equal(iv2.start, 5)
+  want is-equal(iv2.finish, 10)
+  want is-equal(iv2.ranges.length, 1)
+  want not(iv2.crosses-call)
+  want is-equal(iv2.clobbered-pregs.length, 0)
+
+  # `v1` [1, 4] and `v2` [5, 10] must be strictly disjoint!
+  want not(intervals-overlap(iv1, iv2))
+
+# ---- 2. Multi-def + multi-use lifetime hole preservation ----
+
+test '2. shorten-range-start preserves exact lifetime holes for redefined multi-use vregs in one block'
+  firm target, target-aarch64-darwin()
+  firm gpr, make reg-class.gpr
+  firm add-op, make lir-op.add
+  firm v0, make-vreg(1, gpr, 64)
+  firm v10, make-vreg(10, gpr, 64)
+  firm v11, make-vreg(11, gpr, 64)
+  firm v12, make-vreg(12, gpr, 64)
+  firm v13, make-vreg(13, gpr, 64)
+  firm v14, make-vreg(14, gpr, 64)
+  firm v15, make-vreg(15, gpr, 64)
+
+  # i0 (pt=0, def=1):  v0  = mov-imm 5
+  # i1 (pt=2, def=3):  v10 = add v0, v0      (def #1 of v10 at point 3)
+  # i2 (pt=4, def=5):  v11 = add v10, v10    (use #1 of def #1 at 4)
+  # i3 (pt=6, def=7):  v12 = add v10, v11    (use #2 of def #1 at 6)
+  # i4 (pt=8, def=9):  v13 = mov-imm 99      (hole: v10 is dead across 7..10)
+  # i5 (pt=10, def=11): v10 = add v13, v12   (def #2 of v10 at point 11)
+  # i6 (pt=12, def=13): v14 = add v10, v13   (use #1 of def #2 at 12)
+  # i7 (pt=14, def=15): v15 = add v10, v14   (use #2 of def #2 at 14)
+  # i8 (pt=16, def=17): ret v15
+  flex insts, make list
+
+  insts.push(make-imm-inst(0, v0, 5, 64))
+  insts.push(make-bin-inst(1, add-op, v10, v0, v0, 64))
+  insts.push(make-bin-inst(2, add-op, v11, v10, v10, 64))
+  insts.push(make-bin-inst(3, add-op, v12, v10, v11, 64))
+  insts.push(make-imm-inst(4, v13, 99, 64))
+  insts.push(make-bin-inst(5, add-op, v10, v13, v12, 64))
+  insts.push(make-bin-inst(6, add-op, v14, v10, v13, 64))
+  insts.push(make-bin-inst(7, add-op, v15, v10, v14, 64))
+  insts.push(make-ret-inst(8, v15))
+
+  firm func, make-single-block-fn('multi-def-hole', insts, 16, 9, true)
+  firm live, compute-liveness(func, target)
+  firm iv10, find-interval(live.intervals, 10)
+  firm iv0, find-interval(live.intervals, 1)
+
+  # `v10` must have 2 disjoint sub-ranges: [3, 6] and [11, 14].
+  want is-equal(iv10.start, 3)
+  want is-equal(iv10.finish, 14)
+  want is-equal(iv10.ranges.length, 2)
+  want is-equal(iv10.ranges.get(0).start, 3)
+  want is-equal(iv10.ranges.get(0).finish, 6)
+  want is-equal(iv10.ranges.get(1).start, 11)
+  want is-equal(iv10.ranges.get(1).finish, 14)
+  want not(interval-covers-point(iv10, 0))
+  want not(interval-covers-point(iv10, 8))
+  want not(interval-covers-point(iv10, 9))
+  want not(intervals-overlap(iv0, iv10))
+
+# ---- 3. Distinct fixed-pin vregs sharing one physical register (AArch64 X0, x86-64 RAX & RDI) ----
+
+task verify-shared-pin-rejection, mark private
+  take target, like target-spec
+  take preg-id, like number
+  take reg-kind, like reg-class
+  take fn-name, like text
+  like boolean
+
+  # `pre1` (vreg 1) and `pre2` (vreg 3) are DISTINCT vreg IDs
+  # both pinned to physical register `preg-id`.
+  #   i0 (pt=0, def=1): pre1 = mov-imm 11          ([1, 2])
+  #   i1 (pt=2, def=3): v    = mov pre1            (copy; v starts at 3)
+  #   i2 (pt=4, def=5): pre2 = mov-imm 22          ([5, 6], overlaps v!)
+  #   i3 (pt=6, def=7): out  = add/fadd pre2, v    (v is [3, 6])
+  #   i4 (pt=8, def=9): ret out
+  firm pre1, make-vreg-fixed(1, reg-kind, 64, preg-id)
+  firm v, make-vreg(2, reg-kind, 64)
+  firm pre2, make-vreg-fixed(3, reg-kind, 64, preg-id)
+  firm out, make-vreg(4, reg-kind, 64)
+  flex add-op, make lir-op.add
+
+  sift reg-kind
+    case fpr
+      save add-op, make lir-op.fadd
+    miss save add-op, make lir-op.add
+
+  flex insts, make list
+
+  insts.push(make-imm-inst(0, pre1, 11, 64))
+  insts.push(make-mov-inst(1, v, pre1, 64))
+  insts.push(make-imm-inst(2, pre2, 22, 64))
+  insts.push(make-bin-inst(3, add-op, out, pre2, v, 64))
+  insts.push(make-ret-inst(4, out))
+
+  firm func, make-single-block-fn(fn-name, insts, 5, 5, true)
+  firm res, allocate-coalescing(func, target)
+  firm p-pre1, assigned-preg-of(res.alloc.assignments, 1)
+  firm p-v, assigned-preg-of(res.alloc.assignments, 2)
+  firm p-pre2, assigned-preg-of(res.alloc.assignments, 3)
+
+  back
+    and
+      is-equal(res.alloc.conflicts, 0)
+      and
+        is-equal(res.alloc.clobber-violations, 0)
+        and
+          is-equal(p-pre1, preg-id)
+          and
+            is-equal(p-pre2, preg-id)
+            and(is-minimum(p-v, 0), is-unequal(p-v, preg-id))
+
+test '3. IRC rejects coalescing into precolored vreg when neighbor is pinned to same physical register (X0, RAX, RDI, D0)'
+  firm a64, target-aarch64-darwin()
+  firm x64, target-x86-64-linux()
+  firm gpr, make reg-class.gpr
+  firm fpr, make reg-class.fpr
+
+  # AArch64 X0 (preg 0)
+  want verify-shared-pin-rejection(a64, 0, gpr, 'a64-x0-shared-pin')
+
+  # x86-64 RAX (preg 0) and RDI (preg 7)
+  want verify-shared-pin-rejection(x64, 0, gpr, 'x64-rax-shared-pin')
+  want verify-shared-pin-rejection(x64, 7, gpr, 'x64-rdi-shared-pin')
+
+  # AArch64 FP D0 (preg 0 in fpr class)
+  want verify-shared-pin-rejection(a64, 0, fpr, 'a64-d0-shared-pin')
+
+# ---- 4. Two-step alias cascade across two distinct fixed-pin vregs ----
+
+test '4. IRC rejects second coalescing step when first coalesce pinned an interfering neighbor to the same physical register'
+  firm target, target-aarch64-darwin()
+  firm gpr, make reg-class.gpr
+  firm add-op, make lir-op.add
+
+  # `p1` [1, 2] (fixed X0) --copy--> `a` [3, 6]
+  # `b` [5, 8] interferes with `a` [3, 6], and has copy --> `p2` [9, 10] (fixed X0).
+  # Neither `p1` nor `p2` overlaps the other, nor overlaps the other's copy partner!
+  # Step 1 may coalesce `(p1, a)` -> `a` becomes X0 (in `adj[b]`).
+  # Step 2 MUST reject `(p2, b)` because `b`'s neighbor `p1` is pinned to X0!
+  firm p1, make-vreg-fixed(1, gpr, 64, 0)
+  firm a, make-vreg(2, gpr, 64)
+  firm b, make-vreg(3, gpr, 64)
+  firm r1, make-vreg(4, gpr, 64)
+  firm p2, make-vreg-fixed(5, gpr, 64, 0)
+  firm r2, make-vreg(6, gpr, 64)
+
+  flex insts, make list
+
+  insts.push(make-imm-inst(0, p1, 10, 64))
+  insts.push(make-mov-inst(1, a, p1, 64))
+  insts.push(make-imm-inst(2, b, 20, 64))
+  insts.push(make-bin-inst(3, add-op, r1, a, b, 64))
+  insts.push(make-mov-inst(4, p2, b, 64))
+  insts.push(make-bin-inst(5, add-op, r2, p2, r1, 64))
+  insts.push(make-ret-inst(6, r2))
+
+  firm func, make-single-block-fn('two-step-pin-cascade', insts, 7, 7, true)
+  firm res, allocate-coalescing(func, target)
+  firm preg-p1, assigned-preg-of(res.alloc.assignments, 1)
+  firm preg-a, assigned-preg-of(res.alloc.assignments, 2)
+  firm preg-b, assigned-preg-of(res.alloc.assignments, 3)
+  firm preg-p2, assigned-preg-of(res.alloc.assignments, 5)
+
+  want is-equal(res.alloc.conflicts, 0)
+  want is-equal(res.alloc.clobber-violations, 0)
+  want is-equal(preg-p1, 0)
+  want is-equal(preg-p2, 0)
+  want is-minimum(preg-a, 0)
+  want is-minimum(preg-b, 0)
+  want is-unequal(preg-a, preg-b)
