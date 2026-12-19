@@ -111,6 +111,15 @@ form elf-emit-result
   link rodata-address, like number
   link data-address, like number
   link is-64-bit, like boolean
+  link ok, like boolean
+    fall true
+  link diagnostics, like list, like text
+    fall make list
+
+# Internal result of applying ELF text relocations.
+form elf-relocation-result, mark hide
+  link patched-text, like bytes
+  link diagnostics, like list, like text
 
 # ELF specification constants.
 firm elf-type-exec, 2
@@ -341,10 +350,17 @@ task apply-elf-relocations, mark private
   take bss-address, like number
   take symbols, like list, like elf-symbol
   take relocations, like list, like elf-relocation
-  like bytes
+  like elf-relocation-result
+
+  flex diagnostics, like list, like text
+    make list
 
   fork test, is-equal(relocations.length, 0)
-    hold back text-bytes
+    hold
+      back
+        make elf-relocation-result
+          bind patched-text, text-bytes
+          bind diagnostics, diagnostics
 
   firm builder, make-byte-builder()
 
@@ -361,8 +377,10 @@ task apply-elf-relocations, mark private
         bind data-address, data-address
         bind bss-address, bss-address
 
-    fork test, is-minimum(target-address, 0)
+    fork test, is-below(target-address, 0)
       hold
+        diagnostics.push 'unresolved ELF relocation symbol "{relocation.target-symbol}" at .text+{relocation.at-offset}'
+      miss
         firm patch-address, add(text-address, relocation.at-offset)
         firm resolved, add(target-address, relocation.addend)
 
@@ -408,23 +426,31 @@ task apply-elf-relocations, mark private
               bitwise-and(unsigned-shift-right(resolved-u32, 24), 255)
 
           case aarch64-adr-21
-            firm existing, read-u32-le-at(text-bytes, relocation.at-offset)
             firm delta, subtract(resolved, patch-address)
-            firm delta-u32, bitwise-and(delta, 4294967295)
-            firm immlo, bitwise-and(delta-u32, 3)
-            firm immhi, bitwise-and(unsigned-shift-right(delta-u32, 2), 524287)
-            firm cleared, bitwise-and(existing, 2667577375)
-            firm patched
-              bitwise-or bitwise-or(cleared, shift-left(immlo, 29))
-                shift-left(immhi, 5)
 
-            builder.set-byte(relocation.at-offset, bitwise-and(patched, 255))
-            builder.set-byte add(relocation.at-offset, 1)
-              bitwise-and(unsigned-shift-right(patched, 8), 255)
-            builder.set-byte add(relocation.at-offset, 2)
-              bitwise-and(unsigned-shift-right(patched, 16), 255)
-            builder.set-byte add(relocation.at-offset, 3)
-              bitwise-and(unsigned-shift-right(patched, 24), 255)
+            fork test
+              or
+                is-below(delta, -1048576)
+                is-above(delta, 1048575)
+              hold
+                diagnostics.push 'aarch64-adr-21 relocation for "{relocation.target-symbol}" out of signed 21-bit range (+/- 1 MiB): delta={delta}'
+              miss
+                firm existing, read-u32-le-at(text-bytes, relocation.at-offset)
+                firm delta-u32, bitwise-and(delta, 4294967295)
+                firm immlo, bitwise-and(delta-u32, 3)
+                firm immhi, bitwise-and(unsigned-shift-right(delta-u32, 2), 524287)
+                firm cleared, bitwise-and(existing, 2667577375)
+                firm patched
+                  bitwise-or bitwise-or(cleared, shift-left(immlo, 29))
+                    shift-left(immhi, 5)
+
+                builder.set-byte(relocation.at-offset, bitwise-and(patched, 255))
+                builder.set-byte add(relocation.at-offset, 1)
+                  bitwise-and(unsigned-shift-right(patched, 8), 255)
+                builder.set-byte add(relocation.at-offset, 2)
+                  bitwise-and(unsigned-shift-right(patched, 16), 255)
+                builder.set-byte add(relocation.at-offset, 3)
+                  bitwise-and(unsigned-shift-right(patched, 24), 255)
 
           case aarch64-call-26
             firm existing, read-u32-le-at(text-bytes, relocation.at-offset)
@@ -465,7 +491,10 @@ task apply-elf-relocations, mark private
             builder.set-byte add(relocation.at-offset, 3)
               bitwise-and(unsigned-shift-right(patched, 24), 255)
 
-  back builder.finish()
+  back
+    make elf-relocation-result
+      bind patched-text, builder.finish()
+      bind diagnostics, diagnostics
 
 # Write one 56-byte `Elf64_Phdr`.
 task write-elf64-phdr, mark private
@@ -573,7 +602,7 @@ task emit-elf64-tiny, mark private
   firm text-address, add(base-address, text-offset)
   firm rodata-address, add(base-address, rodata-offset)
   firm entry-address, add(text-address, input.entry-offset)
-  firm patched-text
+  firm relocation-result
     apply-elf-relocations
       bind text-bytes, input.text-bytes
       bind text-address, text-address
@@ -582,6 +611,21 @@ task emit-elf64-tiny, mark private
       bind bss-address, rodata-address
       bind symbols, input.symbols
       bind relocations, input.relocations
+
+  fork test, is-above(relocation-result.diagnostics.length, 0)
+    hold
+      back
+        make elf-emit-result
+          bind binary, from-text('')
+          bind entry-address, entry-address
+          bind text-address, text-address
+          bind rodata-address, rodata-address
+          bind data-address, 0
+          bind is-64-bit, true
+          bind ok, false
+          bind diagnostics, relocation-result.diagnostics
+
+  firm patched-text, relocation-result.patched-text
   firm sink, make-byte-sink()
 
   # 64-byte Elf64_Ehdr
@@ -732,7 +776,7 @@ task emit-elf64-wx, mark private
     take global-sym
     all-symbols.push(global-sym)
 
-  firm patched-text
+  firm relocation-result
     apply-elf-relocations
       bind text-bytes, input.text-bytes
       bind text-address, text-address
@@ -741,6 +785,21 @@ task emit-elf64-wx, mark private
       bind bss-address, bss-address
       bind symbols, all-symbols
       bind relocations, input.relocations
+
+  fork test, is-above(relocation-result.diagnostics.length, 0)
+    hold
+      back
+        make elf-emit-result
+          bind binary, from-text('')
+          bind entry-address, entry-address
+          bind text-address, text-address
+          bind rodata-address, rodata-address
+          bind data-address, data-address
+          bind is-64-bit, true
+          bind ok, false
+          bind diagnostics, relocation-result.diagnostics
+
+  firm patched-text, relocation-result.patched-text
 
   # Build `.strtab` and symbol name offsets.
   firm strtab-sink, make-byte-sink()
@@ -1146,7 +1205,7 @@ task emit-elf32-wx, mark private
   firm data-offset, elf-align-up(add(text-offset, text-length), elf-page-size)
   firm data-address, add(base-address, data-offset)
   firm bss-address, add(data-address, data-length)
-  firm patched-text
+  firm relocation-result
     apply-elf-relocations
       bind text-bytes, input.text-bytes
       bind text-address, text-address
@@ -1155,6 +1214,21 @@ task emit-elf32-wx, mark private
       bind bss-address, bss-address
       bind symbols, input.symbols
       bind relocations, input.relocations
+
+  fork test, is-above(relocation-result.diagnostics.length, 0)
+    hold
+      back
+        make elf-emit-result
+          bind binary, from-text('')
+          bind entry-address, entry-address
+          bind text-address, text-address
+          bind rodata-address, rodata-address
+          bind data-address, data-address
+          bind is-64-bit, false
+          bind ok, false
+          bind diagnostics, relocation-result.diagnostics
+
+  firm patched-text, relocation-result.patched-text
   firm sink, make-byte-sink()
 
   # 52-byte Elf32_Ehdr
