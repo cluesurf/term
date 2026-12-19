@@ -359,19 +359,19 @@ const ROUND3_PROPOSALS = [
   {
     id: 'P5-inline-case-destructure',
     title: 'Inline `case` destructuring and single-line `case` arms',
-    summary: 'Allow `case addition, link left, right` and `case stop, back make stopped` (matching already-working single-line `hold back x` and `miss back x`) to eliminate 1-2 extra indented lines per ADT match arm.',
+    summary: 'Allow `case addition, take left, right` and `case stop, back make stopped` (matching already-working single-line `hold back x` and `miss back x`) to eliminate 1-2 extra indented lines per ADT match arm.',
     readability: 'High (reads like a crisp table in `sift` blocks, matching `hold`/`miss` symmetry)',
     complexity: 'Small (~25 lines in fork/mine.term + minting-flow.term)',
-    ambiguityRisk: 'Very low (`case` already opens an arm; `link` and `back` are reserved statement heads)',
+    ambiguityRisk: 'Very low (`case` already opens an arm; `take` and `back` are reserved statement heads)',
     transform(src) {
       let out = src
       out = out.replace(
-        /^([ ]*)case ([a-z0-9-]+)\n\1  link ([a-z0-9-]+)\n\1  link ([a-z0-9-]+)$/gm,
-        '$1case $2, link $3, $4'
+        /^([ ]*)case ([a-z0-9-]+)\n\1  take ([a-z0-9-]+)\n\1  take ([a-z0-9-]+)$/gm,
+        '$1case $2, take $3, $4'
       )
       out = out.replace(
-        /^([ ]*)case ([a-z0-9-]+)\n\1  link ([a-z0-9-]+)$/gm,
-        '$1case $2, link $3'
+        /^([ ]*)case ([a-z0-9-]+)\n\1  take ([a-z0-9-]+)$/gm,
+        '$1case $2, take $3'
       )
       out = out.replace(
         /^([ ]*)case ([a-z0-9-]+)\n\1  back ([^\n]+)$/gm,

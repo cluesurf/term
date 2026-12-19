@@ -59,6 +59,7 @@ load ../lir/form
 
 load ../isa/x86-64/form
   find make-movabs-64
+  find make-movabs-parts
   find mem-base-disp
   find mem-rip-symbol
   find x64-alu-op
@@ -66,6 +67,7 @@ load ../isa/x86-64/form
   find x64-encoded
   find x64-inst
   find x64-mem
+  find x64-ps-op
   find x64-reg
   find x64-reloc
   find x64-reloc-kind
@@ -179,7 +181,7 @@ task vreg-preg-id, mark private
 
   sift reg.fixed-preg
     case some
-      link value
+      take value
       back value
     case none
       back 0
@@ -328,6 +330,56 @@ task x64-cond-from-lir, mark private
     case carry
       back make x64-cond.b
 
+task x64-fp-cond-from-lir, mark private
+  take condition, like cond-code
+  like x64-cond
+
+  # SSE2 `ucomiss`/`ucomisd` write CF/ZF/PF (unsigned flags), not SF/OF.
+  sift condition
+    case eq
+      back make x64-cond.e
+    case ne
+      back make x64-cond.ne
+    case lt
+      back make x64-cond.b
+    case le
+      back make x64-cond.be
+    case gt
+      back make x64-cond.a
+    case ge
+      back make x64-cond.ae
+    miss back x64-cond-from-lir(condition)
+
+task update-x64-float-cmp-flag, mark private
+  take op, like lir-op
+  take previous, like boolean
+  like boolean
+
+  sift op
+    case fcmp
+      back true
+    case mov
+      back previous
+    case copy-fixed
+      back previous
+    case mov-imm
+      back previous
+    case spill-load
+      back previous
+    case spill-store
+      back previous
+    case lea
+      back previous
+    case mem-load
+      back previous
+    case mem-store
+      back previous
+    case nop
+      back previous
+    case set-cond
+      back previous
+    miss back false
+
 task fits-signed-32, mark private
   take value, like number
   like boolean
@@ -349,6 +401,27 @@ task pick-x64-scratch, mark private
 
   back -1
 
+task pick-x64-xmm-scratch, mark private
+  take first, like number
+  take second, like number
+  like number
+
+  firm norm-first
+    fork test, is-minimum(first, 16)
+      hold first
+      miss add(first, 16)
+  firm norm-second
+    fork test, is-minimum(second, 16)
+      hold second
+      miss add(second, 16)
+
+  fork test, and(is-unequal(norm-first, 31), is-unequal(norm-second, 31))
+    hold back 31
+  fork test, and(is-unequal(norm-first, 30), is-unequal(norm-second, 30))
+    hold back 30
+
+  back 29
+
 task first-imm-value, mark private
   take operands, like list, like operand
   like number
@@ -358,11 +431,213 @@ task first-imm-value, mark private
 
     sift item
       case imm
-        link value
+        take value
         back value
       miss turn next
 
   back 0
+
+task imm-operand-count, mark private
+  take operands, like list, like operand
+  like number
+
+  flex count, 0
+
+  walk operands
+    take item
+
+    sift item
+      case imm
+        save count, add(count, 1)
+      miss turn next
+
+  back count
+
+task nth-imm-value, mark private
+  take operands, like list, like operand
+  take target-index, like number
+  like number
+
+  flex seen, 0
+
+  walk operands
+    take item
+
+    sift item
+      case imm
+        take value
+        fork test, is-equal(seen, target-index)
+          hold back value
+        save seen, add(seen, 1)
+      miss turn next
+
+  back 0
+
+# Emit a GPR/XMM or cross-bank bitwise move (`mov`, `movss`/`movsd`, `movq`).
+task emit-x64-vreg-move, mark private
+  take out, like list, like x64-inst
+  take dst-v, like vreg
+  take src-v, like vreg
+  like list, like x64-inst
+
+  firm dst-p, vreg-preg-id(dst-v)
+  firm src-p, vreg-preg-id(src-v)
+  firm dst-fp, vreg-is-fpr(dst-v)
+  firm src-fp, vreg-is-fpr(src-v)
+
+  fork test, and(dst-fp, src-fp)
+    hold
+      fork test, is-unequal(dst-p, src-p)
+        hold
+          fork test, is-equal(dst-v.width, 32)
+            hold
+              out.push
+                make x64-inst.movss-rr
+                  bind destination, x64-xmm-from-id(dst-p)
+                  bind source, x64-xmm-from-id(src-p)
+            miss
+              out.push
+                make x64-inst.movsd-rr
+                  bind destination, x64-xmm-from-id(dst-p)
+                  bind source, x64-xmm-from-id(src-p)
+      back out
+
+  fork test, and(dst-fp, not(src-fp))
+    hold
+      out.push
+        make x64-inst.movq-xr
+          bind destination, x64-xmm-from-id(dst-p)
+          bind source, x64-gpr-from-id(src-p)
+      back out
+
+  fork test, and(not(dst-fp), src-fp)
+    hold
+      out.push
+        make x64-inst.movq-rx
+          bind destination, x64-gpr-from-id(dst-p)
+          bind source, x64-xmm-from-id(src-p)
+      back out
+
+  fork test, is-unequal(dst-p, src-p)
+    hold
+      out.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, x64-gpr-from-id(dst-p)
+          bind source, x64-gpr-from-id(src-p)
+
+  back out
+
+# Emit an aliasing-safe two-address scalar SSE2 binary op for `f32` or `f64`.
+task emit-x64-fp-binary, mark private
+  take out, like list, like x64-inst
+  take ss-op, like x64-ss-op
+  take sd-op, like x64-sd-op
+  take is-commutative, like boolean
+  take is-f32, like boolean
+  take dst-p, like number
+  take left-p, like number
+  take right-p, like number
+  like list, like x64-inst
+
+  firm dst-x, x64-xmm-from-id(dst-p)
+  firm left-x, x64-xmm-from-id(left-p)
+  firm right-x, x64-xmm-from-id(right-p)
+
+  fork test, is-equal(dst-p, left-p)
+    hold
+      fork test, is-f32
+        hold
+          out.push
+            make x64-inst.sse-ss-rr
+              bind operation, ss-op
+              bind destination, dst-x
+              bind source, right-x
+        miss
+          out.push
+            make x64-inst.sse-sd-rr
+              bind operation, sd-op
+              bind destination, dst-x
+              bind source, right-x
+      back out
+
+  fork test, and(is-commutative, is-equal(dst-p, right-p))
+    hold
+      fork test, is-f32
+        hold
+          out.push
+            make x64-inst.sse-ss-rr
+              bind operation, ss-op
+              bind destination, dst-x
+              bind source, left-x
+        miss
+          out.push
+            make x64-inst.sse-sd-rr
+              bind operation, sd-op
+              bind destination, dst-x
+              bind source, left-x
+      back out
+
+  fork test, is-unequal(dst-p, right-p)
+    hold
+      fork test, is-f32
+        hold
+          out.push
+            make x64-inst.movss-rr
+              bind destination, dst-x
+              bind source, left-x
+          out.push
+            make x64-inst.sse-ss-rr
+              bind operation, ss-op
+              bind destination, dst-x
+              bind source, right-x
+        miss
+          out.push
+            make x64-inst.movsd-rr
+              bind destination, dst-x
+              bind source, left-x
+          out.push
+            make x64-inst.sse-sd-rr
+              bind operation, sd-op
+              bind destination, dst-x
+              bind source, right-x
+      back out
+
+  # Non-commutative `dst == right` and `dst != left`: save `right` into
+  # scratch XMM before overwriting `dst` with `left`.
+  firm scratch-x, x64-xmm-from-id(pick-x64-xmm-scratch(left-p, right-p))
+
+  fork test, is-f32
+    hold
+      out.push
+        make x64-inst.movss-rr
+          bind destination, scratch-x
+          bind source, right-x
+      out.push
+        make x64-inst.movss-rr
+          bind destination, dst-x
+          bind source, left-x
+      out.push
+        make x64-inst.sse-ss-rr
+          bind operation, ss-op
+          bind destination, dst-x
+          bind source, scratch-x
+    miss
+      out.push
+        make x64-inst.movsd-rr
+          bind destination, scratch-x
+          bind source, right-x
+      out.push
+        make x64-inst.movsd-rr
+          bind destination, dst-x
+          bind source, left-x
+      out.push
+        make x64-inst.sse-sd-rr
+          bind operation, sd-op
+          bind destination, dst-x
+          bind source, scratch-x
+
+  back out
 
 task first-stack-slot-offset, mark private
   take operands, like list, like operand
@@ -373,7 +648,7 @@ task first-stack-slot-offset, mark private
 
     sift item
       case stack-slot
-        link offset
+        take offset
         back offset
       miss turn next
 
@@ -388,7 +663,7 @@ task first-stack-slot-index, mark private
 
     sift item
       case stack-slot
-        link index
+        take index
         back index
       miss turn next
 
@@ -403,7 +678,7 @@ task first-mem-offset, mark private
 
     sift item
       case mem
-        link offset
+        take offset
         back offset
       miss turn next
 
@@ -418,7 +693,7 @@ task first-sym-name, mark private
 
     sift item
       case sym
-        link name
+        take name
         back name
       miss turn next
 
@@ -445,9 +720,9 @@ task scan-x64-alloca-bytes, mark private
 
             sift op
               case stack-slot
-                link index
-                link offset
-                link width
+                take index
+                take offset
+                take width
                 fork test, is-below(index, 0)
                   hold
                     firm end-off, add(offset, width)
@@ -739,6 +1014,7 @@ task emit-x64-function
 
       firm inst-count, blk.insts.length
       flex inst-index, 0
+      flex last-cmp-was-float, false
 
       walk test
         hook test, is-below(inst-index, inst-count)
@@ -758,62 +1034,34 @@ task emit-x64-function
             case mov
               fork test, and(is-above(inst.defs.length, 0), is-above(inst.uses.length, 0))
                 hold
-                  firm dst-v, inst.defs.get(0)
-                  firm src-v, inst.uses.get(0)
-                  firm dst-p, vreg-preg-id(dst-v)
-                  firm src-p, vreg-preg-id(src-v)
-                  fork test, is-unequal(dst-p, src-p)
-                    hold
-                      fork test, vreg-is-fpr(dst-v)
-                        hold
-                          out.push
-                            make x64-inst.movsd-rr
-                              bind destination, x64-xmm-from-id(dst-p)
-                              bind source, x64-xmm-from-id(src-p)
-                        miss
-                          out.push
-                            make x64-inst.mov-rr
-                              bind width, make x64-width.w64
-                              bind destination, x64-gpr-from-id(dst-p)
-                              bind source, x64-gpr-from-id(src-p)
+                  save out, emit-x64-vreg-move(out, inst.defs.get(0), inst.uses.get(0))
 
             case copy-fixed
               fork test, and(is-above(inst.defs.length, 0), is-above(inst.uses.length, 0))
                 hold
-                  firm dst-v, inst.defs.get(0)
-                  firm src-v, inst.uses.get(0)
-                  firm dst-p, vreg-preg-id(dst-v)
-                  firm src-p, vreg-preg-id(src-v)
-                  fork test, is-unequal(dst-p, src-p)
-                    hold
-                      fork test, vreg-is-fpr(dst-v)
-                        hold
-                          out.push
-                            make x64-inst.movsd-rr
-                              bind destination, x64-xmm-from-id(dst-p)
-                              bind source, x64-xmm-from-id(src-p)
-                        miss
-                          out.push
-                            make x64-inst.mov-rr
-                              bind width, make x64-width.w64
-                              bind destination, x64-gpr-from-id(dst-p)
-                              bind source, x64-gpr-from-id(src-p)
+                  save out, emit-x64-vreg-move(out, inst.defs.get(0), inst.uses.get(0))
 
             case mov-imm
               fork test, is-above(inst.defs.length, 0)
                 hold
                   firm dst-v, inst.defs.get(0)
                   firm dst-r, x64-gpr-from-id(vreg-preg-id(dst-v))
-                  firm imm-val, first-imm-value(inst.operands)
-                  fork test, fits-signed-32(imm-val)
+                  fork test, is-minimum(imm-operand-count(inst.operands), 2)
                     hold
-                      out.push
-                        make x64-inst.mov-ri
-                          bind width, make x64-width.w64
-                          bind destination, dst-r
-                          bind immediate, imm-val
+                      firm lo-word, nth-imm-value(inst.operands, 0)
+                      firm hi-word, nth-imm-value(inst.operands, 1)
+                      out.push make-movabs-parts(dst-r, lo-word, hi-word)
                     miss
-                      out.push make-movabs-64(dst-r, imm-val)
+                      firm imm-val, first-imm-value(inst.operands)
+                      fork test, fits-signed-32(imm-val)
+                        hold
+                          out.push
+                            make x64-inst.mov-ri
+                              bind width, make x64-width.w64
+                              bind destination, dst-r
+                              bind immediate, imm-val
+                        miss
+                          out.push make-movabs-64(dst-r, imm-val)
 
             case spill-load
               fork test, is-above(inst.defs.length, 0)
@@ -1444,9 +1692,11 @@ task emit-x64-function
                   bind source, x64-gpr-from-id(vreg-preg-id(inst.uses.get(1)))
 
             case fcmp
-              firm left-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(0)))
-              firm right-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(1)))
-              fork test, is-equal(inst.width, 32)
+              firm left-v, inst.uses.get(0)
+              firm right-v, inst.uses.get(1)
+              firm left-x, x64-xmm-from-id(vreg-preg-id(left-v))
+              firm right-x, x64-xmm-from-id(vreg-preg-id(right-v))
+              fork test, or(is-equal(inst.width, 32), is-equal(left-v.width, 32))
                 hold
                   out.push
                     make x64-inst.ucomiss-rr
@@ -1463,8 +1713,12 @@ task emit-x64-function
               flex x64-cc, make x64-cond.e
               sift inst.cond
                 case some
-                  link value
-                  save x64-cc, x64-cond-from-lir(value)
+                  take value
+                  fork test, last-cmp-was-float
+                    hold
+                      save x64-cc, x64-fp-cond-from-lir(value)
+                    miss
+                      save x64-cc, x64-cond-from-lir(value)
                 case none
                   save x64-cc, make x64-cond.e
               out.push
@@ -1478,77 +1732,204 @@ task emit-x64-function
                   bind source, dst-r
 
             case fadd
-              firm dst-x, x64-xmm-from-id(vreg-preg-id(inst.defs.get(0)))
-              firm left-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(0)))
-              firm right-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(1)))
-              out.push
-                make x64-inst.movsd-rr
-                  bind destination, dst-x
-                  bind source, left-x
-              out.push
-                make x64-inst.sse-sd-rr
-                  bind operation, make x64-sd-op.op-addsd
-                  bind destination, dst-x
-                  bind source, right-x
+              firm dst-v, inst.defs.get(0)
+              firm is-f32, or(is-equal(inst.width, 32), is-equal(dst-v.width, 32))
+              save out
+                emit-x64-fp-binary
+                  bind out, out
+                  bind ss-op, make x64-ss-op.op-addss
+                  bind sd-op, make x64-sd-op.op-addsd
+                  bind is-commutative, true
+                  bind is-f32, is-f32
+                  bind dst-p, vreg-preg-id(dst-v)
+                  bind left-p, vreg-preg-id(inst.uses.get(0))
+                  bind right-p, vreg-preg-id(inst.uses.get(1))
 
             case fsub
-              firm dst-x, x64-xmm-from-id(vreg-preg-id(inst.defs.get(0)))
-              firm left-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(0)))
-              firm right-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(1)))
-              out.push
-                make x64-inst.movsd-rr
-                  bind destination, dst-x
-                  bind source, left-x
-              out.push
-                make x64-inst.sse-sd-rr
-                  bind operation, make x64-sd-op.op-subsd
-                  bind destination, dst-x
-                  bind source, right-x
+              firm dst-v, inst.defs.get(0)
+              firm is-f32, or(is-equal(inst.width, 32), is-equal(dst-v.width, 32))
+              save out
+                emit-x64-fp-binary
+                  bind out, out
+                  bind ss-op, make x64-ss-op.op-subss
+                  bind sd-op, make x64-sd-op.op-subsd
+                  bind is-commutative, false
+                  bind is-f32, is-f32
+                  bind dst-p, vreg-preg-id(dst-v)
+                  bind left-p, vreg-preg-id(inst.uses.get(0))
+                  bind right-p, vreg-preg-id(inst.uses.get(1))
 
             case fmul
-              firm dst-x, x64-xmm-from-id(vreg-preg-id(inst.defs.get(0)))
-              firm left-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(0)))
-              firm right-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(1)))
-              out.push
-                make x64-inst.movsd-rr
-                  bind destination, dst-x
-                  bind source, left-x
-              out.push
-                make x64-inst.sse-sd-rr
-                  bind operation, make x64-sd-op.op-mulsd
-                  bind destination, dst-x
-                  bind source, right-x
+              firm dst-v, inst.defs.get(0)
+              firm is-f32, or(is-equal(inst.width, 32), is-equal(dst-v.width, 32))
+              save out
+                emit-x64-fp-binary
+                  bind out, out
+                  bind ss-op, make x64-ss-op.op-mulss
+                  bind sd-op, make x64-sd-op.op-mulsd
+                  bind is-commutative, true
+                  bind is-f32, is-f32
+                  bind dst-p, vreg-preg-id(dst-v)
+                  bind left-p, vreg-preg-id(inst.uses.get(0))
+                  bind right-p, vreg-preg-id(inst.uses.get(1))
 
             case fdiv
-              firm dst-x, x64-xmm-from-id(vreg-preg-id(inst.defs.get(0)))
-              firm left-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(0)))
-              firm right-x, x64-xmm-from-id(vreg-preg-id(inst.uses.get(1)))
-              out.push
-                make x64-inst.movsd-rr
-                  bind destination, dst-x
-                  bind source, left-x
-              out.push
-                make x64-inst.sse-sd-rr
-                  bind operation, make x64-sd-op.op-divsd
-                  bind destination, dst-x
-                  bind source, right-x
+              firm dst-v, inst.defs.get(0)
+              firm is-f32, or(is-equal(inst.width, 32), is-equal(dst-v.width, 32))
+              save out
+                emit-x64-fp-binary
+                  bind out, out
+                  bind ss-op, make x64-ss-op.op-divss
+                  bind sd-op, make x64-sd-op.op-divsd
+                  bind is-commutative, false
+                  bind is-f32, is-f32
+                  bind dst-p, vreg-preg-id(dst-v)
+                  bind left-p, vreg-preg-id(inst.uses.get(0))
+                  bind right-p, vreg-preg-id(inst.uses.get(1))
+
+            case fneg
+              firm dst-v, inst.defs.get(0)
+              firm src-v, inst.uses.get(0)
+              firm dst-p, vreg-preg-id(dst-v)
+              firm src-p, vreg-preg-id(src-v)
+              firm dst-x, x64-xmm-from-id(dst-p)
+              firm src-x, x64-xmm-from-id(src-p)
+              firm is-f32, or(is-equal(inst.width, 32), is-equal(dst-v.width, 32))
+              flex intrinsic-name, ''
+              sift inst.callee
+                case some
+                  take value
+                  save intrinsic-name, value
+                case none
+                  save intrinsic-name, ''
+              sift intrinsic-name
+                case '__term_sqrt'
+                  fork test, is-f32
+                    hold
+                      out.push
+                        make x64-inst.sse-ss-rr
+                          bind operation, make x64-ss-op.op-sqrtss
+                          bind destination, dst-x
+                          bind source, src-x
+                    miss
+                      out.push
+                        make x64-inst.sse-sd-rr
+                          bind operation, make x64-sd-op.op-sqrtsd
+                          bind destination, dst-x
+                          bind source, src-x
+                case '__term_abs'
+                  firm scratch-x, x64-xmm-from-id(pick-x64-xmm-scratch(dst-p, src-p))
+                  firm scratch-r, make x64-reg.r11
+                  fork test, is-f32
+                    hold
+                      out.push make-movabs-parts(scratch-r, 2147483647, 0)
+                      out.push
+                        make x64-inst.movq-xr
+                          bind destination, scratch-x
+                          bind source, scratch-r
+                      fork test, is-unequal(dst-p, src-p)
+                        hold
+                          out.push
+                            make x64-inst.movss-rr
+                              bind destination, dst-x
+                              bind source, src-x
+                      out.push
+                        make x64-inst.sse-ps-rr
+                          bind operation, make x64-ps-op.op-andps
+                          bind destination, dst-x
+                          bind source, scratch-x
+                    miss
+                      out.push make-movabs-parts(scratch-r, 4294967295, 2147483647)
+                      out.push
+                        make x64-inst.movq-xr
+                          bind destination, scratch-x
+                          bind source, scratch-r
+                      fork test, is-unequal(dst-p, src-p)
+                        hold
+                          out.push
+                            make x64-inst.movsd-rr
+                              bind destination, dst-x
+                              bind source, src-x
+                      out.push
+                        make x64-inst.sse-ps-rr
+                          bind operation, make x64-ps-op.op-andps
+                          bind destination, dst-x
+                          bind source, scratch-x
+                miss
+                  firm scratch-x, x64-xmm-from-id(pick-x64-xmm-scratch(dst-p, src-p))
+                  firm scratch-r, make x64-reg.r11
+                  fork test, is-f32
+                    hold
+                      out.push make-movabs-parts(scratch-r, 2147483648, 0)
+                      out.push
+                        make x64-inst.movq-xr
+                          bind destination, scratch-x
+                          bind source, scratch-r
+                      fork test, is-unequal(dst-p, src-p)
+                        hold
+                          out.push
+                            make x64-inst.movss-rr
+                              bind destination, dst-x
+                              bind source, src-x
+                      out.push
+                        make x64-inst.sse-ps-rr
+                          bind operation, make x64-ps-op.op-xorps
+                          bind destination, dst-x
+                          bind source, scratch-x
+                    miss
+                      out.push make-movabs-parts(scratch-r, 0, 2147483648)
+                      out.push
+                        make x64-inst.movq-xr
+                          bind destination, scratch-x
+                          bind source, scratch-r
+                      fork test, is-unequal(dst-p, src-p)
+                        hold
+                          out.push
+                            make x64-inst.movsd-rr
+                              bind destination, dst-x
+                              bind source, src-x
+                      out.push
+                        make x64-inst.sse-ps-rr
+                          bind operation, make x64-ps-op.op-xorps
+                          bind destination, dst-x
+                          bind source, scratch-x
 
             case itof
-              out.push
-                make x64-inst.cvtsi2sd-rr
-                  bind destination, x64-xmm-from-id(vreg-preg-id(inst.defs.get(0)))
-                  bind source, x64-gpr-from-id(vreg-preg-id(inst.uses.get(0)))
+              firm dst-v, inst.defs.get(0)
+              firm dst-x, x64-xmm-from-id(vreg-preg-id(dst-v))
+              firm src-r, x64-gpr-from-id(vreg-preg-id(inst.uses.get(0)))
+              fork test, or(is-equal(inst.width, 32), is-equal(dst-v.width, 32))
+                hold
+                  out.push
+                    make x64-inst.cvtsi2ss-rr
+                      bind destination, dst-x
+                      bind source, src-r
+                miss
+                  out.push
+                    make x64-inst.cvtsi2sd-rr
+                      bind destination, dst-x
+                      bind source, src-r
 
             case ftoi
-              out.push
-                make x64-inst.cvttsd2si-rr
-                  bind destination, x64-gpr-from-id(vreg-preg-id(inst.defs.get(0)))
-                  bind source, x64-xmm-from-id(vreg-preg-id(inst.uses.get(0)))
+              firm dst-r, x64-gpr-from-id(vreg-preg-id(inst.defs.get(0)))
+              firm src-v, inst.uses.get(0)
+              firm src-x, x64-xmm-from-id(vreg-preg-id(src-v))
+              fork test, is-equal(src-v.width, 32)
+                hold
+                  out.push
+                    make x64-inst.cvttss2si-rr
+                      bind destination, dst-r
+                      bind source, src-x
+                miss
+                  out.push
+                    make x64-inst.cvttsd2si-rr
+                      bind destination, dst-r
+                      bind source, src-x
 
             case call-direct
               sift inst.callee
                 case some
-                  link value, name callee-name
+                  take value, name callee-name
                   out.push
                     make x64-inst.call-label
                       bind target, x64-function-symbol(callee-name)
@@ -1568,7 +1949,7 @@ task emit-x64-function
             case jmp
               sift inst.target-block
                 case some
-                  link value, name target-id
+                  take value, name target-id
                   fork test, is-unequal(target-id, next-block-id)
                     hold
                       out.push
@@ -1583,14 +1964,14 @@ task emit-x64-function
 
               sift inst.target-block
                 case some
-                  link value
+                  take value
                   save taken-id, value
                 case none
                   save taken-id, -1
 
               sift inst.fallthrough-block
                 case some
-                  link value
+                  take value
                   save fall-id, value
                 case none
                   save fall-id, -1
@@ -1613,8 +1994,12 @@ task emit-x64-function
                   flex x64-cc, make x64-cond.ne
                   sift inst.cond
                     case some
-                      link value
-                      save x64-cc, x64-cond-from-lir(value)
+                      take value
+                      fork test, last-cmp-was-float
+                        hold
+                          save x64-cc, x64-fp-cond-from-lir(value)
+                        miss
+                          save x64-cc, x64-cond-from-lir(value)
                     case none
                       save x64-cc, make x64-cond.ne
                   fork test, is-minimum(taken-id, 0)
@@ -1636,6 +2021,7 @@ task emit-x64-function
             miss
               out.push make x64-inst.nop
 
+          save last-cmp-was-float, update-x64-float-cmp-flag(inst.op, last-cmp-was-float)
           save inst-index, add(inst-index, 1)
 
       save block-index, add(block-index, 1)
