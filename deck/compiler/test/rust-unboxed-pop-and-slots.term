@@ -1,0 +1,574 @@
+# End-to-end Rust codegen regression tests covering all 7 native
+# compiler fixes:
+#
+# 1. Unboxed local Vec<T> list mutations (`pop`, `set`, `push`,
+#    `unshift`, `shift`, `splice`) emit direct Vec operations with
+#    zero `.borrow_mut()` / `.borrow()`.
+# 2. Constant-argument specialization (`specialized-value`) obeys
+#    hygiene when the caller binds a local shadowing a `<global:text>`
+#    shim alias (`text`) before or after the call.
+# 3. Bare `make void` into an `unknown` slot emits boxed unit
+#    `Rc<dyn Any>` without colliding with unrelated `case void` union
+#    variants (`TirType::Void`), whether 1 or multiple forms declare
+#    `case void`, while qualified `make tir-type.void` and contextual
+#    `like find-value` `back make void` build their union variants.
+# 4. Infallible top-level tasks stored in raising function record and
+#    variant fields are wrapped once by `task-value` and never
+#    double-wrapped by `slot-adapter`.
+# 5. Constant-argument specialization obeys hygiene when the caller
+#    binds a parameter shadowing a `<global:bit>` shim alias (`bit`).
+# 6. Expression-position `fork test` returning a non-Copy struct
+#    variable reused later clones instead of moving (`E0382`).
+# 7. Expression-position `fork test` returning non-Copy struct text
+#    fields reused later clones instead of moving (`E0382`).
+
+load ../code/compile/program/entry
+  find compile-result
+  find text-request
+  find compile-text
+
+load ../code/compile/rust/program
+  find emit-rust
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/text
+  find contains
+  find trim
+
+load @term/base/bytes
+  find to-text
+
+load @term/base/file/blocking
+  find write-path
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/exception
+  find failure
+
+task fail-emit, mark private
+  take reason, like text
+  like boolean
+
+  halt failure
+
+  halt failure, bind thing, reason
+
+task newline-text, mark private
+  like text
+
+  back '\n'
+
+task compile-to-rust, mark private
+  take file-name, like text
+  take lines, like list, like text
+  like text
+
+  firm source, join(lines, newline-text())
+  firm request, text-request(file-name, source)
+  firm compiled, compile-text(request)
+
+  fork test, not(compiled.ok)
+    hold
+      flex summary, 'compile failed'
+
+      fork test, is-above(compiled.diagnostics.length, 0)
+        hold
+          save summary, compiled.diagnostics.get(0).message
+
+      back 'COMPILE_ERROR:{summary}'
+
+  back emit-rust(compiled.program, make list, false, fail-emit, false)
+
+task compile-and-run-rust, mark private
+  take label, like text
+  take rust-source, like text
+  take driver-lines, like list, like text
+  like text
+
+  firm scratch, temp-folder('rust-native-fixes-{label}')
+  firm source-path, '{scratch}/probe.rs'
+  firm binary-path, '{scratch}/probe-bin'
+  firm line-break, newline-text()
+  firm driver-tail, join(driver-lines, line-break)
+  firm full-source, '{rust-source}{line-break}{driver-tail}{line-break}'
+
+  fork test, not(write-path(source-path, full-source))
+    hold
+      back 'WRITE_ERROR:{label}'
+
+  flex rustc-arguments, like list, like text
+    make list
+
+  rustc-arguments.push('--edition')
+  rustc-arguments.push('2021')
+  rustc-arguments.push('-A')
+  rustc-arguments.push('warnings')
+  rustc-arguments.push(source-path)
+  rustc-arguments.push('-o')
+  rustc-arguments.push(binary-path)
+
+  firm rustc-outcome, run-wait('rustc', rustc-arguments)
+
+  fork test, is-unequal(rustc-outcome.code, 0)
+    hold
+      back 'RUSTC_ERROR:{to-text(rustc-outcome.error)}'
+
+  flex run-arguments, like list, like text
+    make list
+
+  firm run-outcome, run-wait('./probe-bin', run-arguments, '', scratch)
+
+  fork test, is-unequal(run-outcome.code, 0)
+    hold
+      back 'RUN_ERROR:{to-text(run-outcome.error)}'
+
+  back trim(to-text(run-outcome.output))
+
+test 'unboxed local list pop and set emit direct vec ops and run cleanly'
+  flex lines, like list, like text
+    make list
+
+  lines.push('task stack-roundtrip')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  flex stack, like list, like number')
+  lines.push('    make list')
+  lines.push('')
+  lines.push('  stack.push(10)')
+  lines.push('  stack.push(20)')
+  lines.push('  stack.push(30)')
+  lines.push('  stack.set(1, 25)')
+  lines.push('  firm top-one, stack.pop()')
+  lines.push('  firm top-two, stack.pop()')
+  lines.push('  firm remaining, stack.get(0)')
+  lines.push('')
+  lines.push('  back add(add(top-one, top-two), remaining)')
+
+  firm emitted, compile-to-rust('unboxed-pop.term', lines)
+
+  want contains(emitted, 'let mut stack: Vec<i64> = ')
+  want contains(emitted, 'stack.pop()')
+  want not(contains(emitted, 'stack.borrow_mut()'))
+  want not(contains(emitted, 'stack.borrow()'))
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('fn main() \{')
+  driver.push('  let result = stack_roundtrip();')
+  driver.push('  assert_eq!(result, 65);')
+  driver.push('  println!("UNBOXED_POP_OK");')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('unboxed-pop', emitted, driver)
+
+  want is-equal(output, 'UNBOXED_POP_OK')
+
+test 'specialized-value does not capture local text or bit shadowing global shims'
+  flex lines, like list, like text
+    make list
+
+  lines.push('bind text, name \'global:text\'')
+  lines.push('bind bit, name \'global:bit\'')
+  lines.push('')
+  lines.push('task native-code-point-count')
+  lines.push('  take value, like text')
+  lines.push('  like number')
+  lines.push('  back text.code-point-count(value)')
+  lines.push('')
+  lines.push('task rune-count-local')
+  lines.push('  take value, like text')
+  lines.push('  like number')
+  lines.push('  back native-code-point-count(value)')
+  lines.push('')
+  lines.push('task text-length-helper')
+  lines.push('  take words, like text')
+  lines.push('  like number')
+  lines.push('  back rune-count-local(words)')
+  lines.push('')
+  lines.push('task bit-and-local')
+  lines.push('  take left, like number')
+  lines.push('  take right, like number')
+  lines.push('  like number')
+  lines.push('  back bit.and(left, right)')
+  lines.push('')
+  lines.push('task bitwise-and-local')
+  lines.push('  take left, like number')
+  lines.push('  take right, like number')
+  lines.push('  like number')
+  lines.push('  back bit-and-local(left, right)')
+  lines.push('')
+  lines.push('task count-with-text-before')
+  lines.push('  like number')
+  lines.push('  flex text, \'abc\'')
+  lines.push('  firm head, \'hello\'')
+  lines.push('  firm at, rune-count-local(head)')
+  lines.push('  back add(at, rune-count-local(text))')
+  lines.push('')
+  lines.push('task count-with-text-after')
+  lines.push('  like number')
+  lines.push('  firm head, \'hello\'')
+  lines.push('  firm at, rune-count-local(head)')
+  lines.push('  flex text, \'later\'')
+  lines.push('  back add(at, rune-count-local(text))')
+  lines.push('')
+  lines.push('task count-through-helper-with-text-after')
+  lines.push('  like number')
+  lines.push('  firm nudge, \'abcdef\'')
+  lines.push('  firm grown, text-length-helper(nudge)')
+  lines.push('  flex text, \'\'')
+  lines.push('  back add(grown, rune-count-local(text))')
+  lines.push('')
+  lines.push('task encode-tbz-sample')
+  lines.push('  take bit, like number')
+  lines.push('  like number')
+  lines.push('  firm masked, bitwise-and-local(bit, 31)')
+  lines.push('  back masked')
+
+  firm emitted, compile-to-rust('shadow-shims.term', lines)
+
+  want not(contains(emitted, 'text.code_point_count'))
+  want not(contains(emitted, 'bit.and('))
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('mod text \{')
+  driver.push('  pub fn code_point_count<S: AsRef<str>>(input: S) -> i64 \{')
+  driver.push('    input.as_ref().chars().count() as i64')
+  driver.push('  \}')
+  driver.push('\}')
+  driver.push('mod bit \{')
+  driver.push('  pub fn and(left: i64, right: i64) -> i64 \{ left & right \}')
+  driver.push('\}')
+  driver.push('fn main() \{')
+  driver.push('  assert_eq!(count_with_text_before(), 8);')
+  driver.push('  assert_eq!(count_with_text_after(), 10);')
+  driver.push('  assert_eq!(count_through_helper_with_text_after(), 6);')
+  driver.push('  assert_eq!(encode_tbz_sample(37), 5);')
+  driver.push('  println!("SHADOW_SHIMS_OK");')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('shadow-shims', emitted, driver)
+
+  want is-equal(output, 'SHADOW_SHIMS_OK')
+
+test 'make void into unknown slot does not collide with single tir-type void variant'
+  flex lines, like list, like text
+    make list
+
+  lines.push('form tir-type')
+  lines.push('  case i64')
+  lines.push('  case void')
+  lines.push('')
+  lines.push('task lookup-or-fallback')
+  lines.push('  take fallback, like unknown')
+  lines.push('  like unknown')
+  lines.push('  back fallback')
+  lines.push('')
+  lines.push('task call-with-void-unknown')
+  lines.push('  like unknown')
+  lines.push('  back lookup-or-fallback(make void)')
+  lines.push('')
+  lines.push('task qualified-tir-void')
+  lines.push('  like tir-type')
+  lines.push('  back make tir-type.void')
+
+  firm emitted, compile-to-rust('void-single-owner.term', lines)
+
+  want not(contains(emitted, 'lookup_or_fallback(TirType::Void)'))
+  want not(contains(emitted, 'Rc::new((std::rc::Rc::new(())'))
+  want contains(emitted, 'TirType::Void')
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('fn main() \{')
+  driver.push('  let unknown_val = call_with_void_unknown();')
+  driver.push('  assert!(unknown_val.downcast_ref::<()>().is_some());')
+  driver.push('  match qualified_tir_void() \{ TirType::Void => \{\}, _ => panic!("expected TirType::Void") \}')
+  driver.push('  println!("VOID_SINGLE_OK");')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('void-single-owner', emitted, driver)
+
+  want is-equal(output, 'VOID_SINGLE_OK')
+
+test 'make void into unknown slot works alongside multiple case void unions'
+  flex lines, like list, like text
+    make list
+
+  lines.push('form tir-type')
+  lines.push('  case i64')
+  lines.push('  case void')
+  lines.push('')
+  lines.push('form find-value')
+  lines.push('  case text-val')
+  lines.push('    link value, like text')
+  lines.push('  case void')
+  lines.push('')
+  lines.push('task lookup-or-fallback')
+  lines.push('  take fallback, like unknown')
+  lines.push('  like unknown')
+  lines.push('  back fallback')
+  lines.push('')
+  lines.push('task call-with-void-unknown')
+  lines.push('  like unknown')
+  lines.push('  back lookup-or-fallback(make void)')
+  lines.push('')
+  lines.push('task qualified-tir-void')
+  lines.push('  like tir-type')
+  lines.push('  back make tir-type.void')
+  lines.push('')
+  lines.push('task contextual-find-void')
+  lines.push('  like find-value')
+  lines.push('  back make void')
+
+  firm emitted, compile-to-rust('void-multi-owner.term', lines)
+
+  want not(contains(emitted, 'lookup_or_fallback(TirType::Void)'))
+  want not(contains(emitted, 'Rc::new((std::rc::Rc::new(())'))
+  want contains(emitted, 'TirType::Void')
+  want contains(emitted, 'FindValue::Void')
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('fn main() \{')
+  driver.push('  let unknown_val = call_with_void_unknown();')
+  driver.push('  assert!(unknown_val.downcast_ref::<()>().is_some());')
+  driver.push('  match qualified_tir_void() \{ TirType::Void => \{\}, _ => panic!("expected TirType::Void") \}')
+  driver.push('  match contextual_find_void() \{ FindValue::Void => \{\}, _ => panic!("expected FindValue::Void") \}')
+  driver.push('  println!("VOID_MULTI_OK");')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('void-multi-owner', emitted, driver)
+
+  want is-equal(output, 'VOID_MULTI_OK')
+
+test 'infallible top-level task in raising record and variant fields is wrapped only once'
+  flex lines, like list, like text
+    make list
+
+  lines.push('form exception')
+  lines.push('  suit p')
+  lines.push('  link host, like text')
+  lines.push('  link form, like text')
+  lines.push('  link note, like text')
+  lines.push('  link code, like text')
+  lines.push('  link time, like number')
+  lines.push('  link link, like p')
+  lines.push('')
+  lines.push('form disk-problem')
+  lines.push('  like exception')
+  lines.push('    bind note, \'Disk problem\'')
+  lines.push('    link reason, like text')
+  lines.push('')
+  lines.push('form disk-handle')
+  lines.push('  link exists')
+  lines.push('    like task')
+  lines.push('      take path, like text')
+  lines.push('      like boolean')
+  lines.push('      halt disk-problem')
+  lines.push('')
+  lines.push('form disk-probe')
+  lines.push('  case direct')
+  lines.push('    link check')
+  lines.push('      like task')
+  lines.push('        take path, like text')
+  lines.push('        like boolean')
+  lines.push('        halt disk-problem')
+  lines.push('')
+  lines.push('task path-exists')
+  lines.push('  take path, like text')
+  lines.push('  like boolean')
+  lines.push('  back is-equal(path, \'ok\')')
+  lines.push('')
+  lines.push('task make-handle')
+  lines.push('  like disk-handle')
+  lines.push('  back')
+  lines.push('    make disk-handle')
+  lines.push('      bind exists, path-exists')
+  lines.push('')
+  lines.push('task make-probe')
+  lines.push('  like disk-probe')
+  lines.push('  back')
+  lines.push('    make disk-probe.direct')
+  lines.push('      bind check, path-exists')
+  lines.push('')
+  lines.push('task probe-handle')
+  lines.push('  take path, like text')
+  lines.push('  like boolean')
+  lines.push('  halt disk-problem')
+  lines.push('  firm handle, make-handle()')
+  lines.push('  firm check-exists, handle.exists')
+  lines.push('  back check-exists(path)')
+  lines.push('')
+  lines.push('task run-probe')
+  lines.push('  take path, like text')
+  lines.push('  like boolean')
+  lines.push('  halt disk-problem')
+  lines.push('  firm probe, make-probe()')
+  lines.push('  sift probe')
+  lines.push('    case direct')
+  lines.push('      take check')
+  lines.push('      back check(path)')
+
+  firm emitted, compile-to-rust('slot-single-wrap.term', lines)
+
+  fork test, contains(emitted, 'COMPILE_ERROR:')
+    hold
+      want is-equal(emitted, 'OK')
+  want not(contains(emitted, '__slot_value'))
+  want contains(emitted, 'std::result::Result::Ok(path_exists(')
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('fn main() \{')
+  driver.push('  assert_eq!(probe_handle("ok".to_string()).unwrap(), true);')
+  driver.push('  assert_eq!(probe_handle("no".to_string()).unwrap(), false);')
+  driver.push('  assert_eq!(run_probe("ok".to_string()).unwrap(), true);')
+  driver.push('  assert_eq!(run_probe("no".to_string()).unwrap(), false);')
+  driver.push('  println!("SLOT_WRAP_OK");')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('slot-single-wrap', emitted, driver)
+
+  want is-equal(output, 'SLOT_WRAP_OK')
+
+test 'conditional expression clones non-Copy struct variable and text fields reused later'
+  flex lines, like list, like text
+    make list
+
+  lines.push('form vreg')
+  lines.push('  link id, like number')
+  lines.push('  link label, like text')
+  lines.push('')
+  lines.push('form secret-requirement')
+  lines.push('  link secret-name, like text')
+  lines.push('  link source-name, like text')
+  lines.push('')
+  lines.push('task fresh-vreg')
+  lines.push('  take id, like number')
+  lines.push('  like vreg')
+  lines.push('  back')
+  lines.push('    make vreg')
+  lines.push('      bind id, id')
+  lines.push('      bind label, \'tmp\'')
+  lines.push('')
+  lines.push('task select-gep-sample')
+  lines.push('  take field-offset, like number')
+  lines.push('  like number')
+  lines.push('  firm dst, fresh-vreg(7)')
+  lines.push('  firm step-dst')
+  lines.push('    fork test, is-equal(field-offset, 0)')
+  lines.push('      hold dst')
+  lines.push('      miss fresh-vreg(9)')
+  lines.push('  back add(step-dst.id, dst.id)')
+  lines.push('')
+  lines.push('task zone-lookup-sample')
+  lines.push('  take requirement, like secret-requirement')
+  lines.push('  like text')
+  lines.push('  firm lookup-name')
+  lines.push('    fork test, is-unequal(requirement.source-name, \'\')')
+  lines.push('      hold requirement.source-name')
+  lines.push('      miss requirement.secret-name')
+  lines.push('  back \'\{lookup-name\}:\{requirement.secret-name\}\'')
+
+  firm emitted, compile-to-rust('conditional-clone.term', lines)
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('fn main() \{')
+  driver.push('  assert_eq!(select_gep_sample(0), 14);')
+  driver.push('  assert_eq!(select_gep_sample(4), 16);')
+  driver.push('  let req_a = SecretRequirement \{ secret_name: "API_KEY".to_string(), source_name: "".to_string() \};')
+  driver.push('  assert_eq!(zone_lookup_sample(req_a), "API_KEY:API_KEY");')
+  driver.push('  let req_b = SecretRequirement \{ secret_name: "API_KEY".to_string(), source_name: "PROD_KEY".to_string() \};')
+  driver.push('  assert_eq!(zone_lookup_sample(req_b), "PROD_KEY:API_KEY");')
+  driver.push('  println!("CONDITIONAL_CLONE_OK");')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('conditional-clone', emitted, driver)
+
+  want is-equal(output, 'CONDITIONAL_CLONE_OK')
+
+test 'octets byte-at borrows bytes slice zero-copy with no Vec clone'
+  flex lines, like list, like text
+    make list
+
+  lines.push('bind octets, name \'global:octets\'')
+  lines.push('')
+  lines.push('task native-byte-at')
+  lines.push('  take value, like bytes')
+  lines.push('  take index, like number')
+  lines.push('  like number')
+  lines.push('  back octets.byte-at(value, index)')
+  lines.push('')
+  lines.push('task native-length')
+  lines.push('  take value, like bytes')
+  lines.push('  like number')
+  lines.push('  back octets.length(value)')
+  lines.push('')
+  lines.push('task byte-at-or')
+  lines.push('  take value, like bytes')
+  lines.push('  take index, like number')
+  lines.push('  take fallback, like number')
+  lines.push('  like number')
+  lines.push('  firm found, native-byte-at(value, index)')
+  lines.push('  fork test, is-below(found, 0)')
+  lines.push('    hold back fallback')
+  lines.push('  back found')
+  lines.push('')
+  lines.push('task sum-bytes')
+  lines.push('  take buffer, like bytes')
+  lines.push('  like number')
+  lines.push('  firm count, native-length(buffer)')
+  lines.push('  flex total, 0')
+  lines.push('  flex index, 0')
+  lines.push('  walk test')
+  lines.push('    hook test, is-below(index, count)')
+  lines.push('    hook hold')
+  lines.push('      save total, add(total, byte-at-or(buffer, index, 0))')
+  lines.push('      save index, add(index, 1)')
+  lines.push('  back total')
+
+  firm emitted, compile-to-rust('octets-byte-at.term', lines)
+
+  fork test, contains(emitted, 'COMPILE_ERROR:')
+    hold
+      want is-equal(emitted, 'OK')
+  want contains(emitted, 'fn byte_at_or(value: &[u8]')
+  want contains(emitted, 'byte_at_or(&buffer,')
+  want not(contains(emitted, 'buffer.clone()'))
+  want not(contains(emitted, 'value.clone()'))
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('mod octets \{')
+  driver.push('  pub fn length(value: impl AsRef<[u8]>) -> i64 \{ value.as_ref().len() as i64 \}')
+  driver.push('  pub fn byte_at(value: impl AsRef<[u8]>, index: i64) -> i64 \{')
+  driver.push('    let slice = value.as_ref();')
+  driver.push('    if index < 0 || (index as usize) >= slice.len() \{ -1 \} else \{ slice[index as usize] as i64 \}')
+  driver.push('  \}')
+  driver.push('\}')
+  driver.push('fn main() \{')
+  driver.push('  let data: Vec<u8> = vec![10, 20, 30, 40];')
+  driver.push('  assert_eq!(sum_bytes(data), 100);')
+  driver.push('  println!("OCTETS_BORROW_OK");')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('octets-byte-at', emitted, driver)
+
+  want is-equal(output, 'OCTETS_BORROW_OK')

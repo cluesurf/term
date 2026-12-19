@@ -1,0 +1,1140 @@
+# End-to-End Verification Suite for Freestanding Coreutils,
+# Router, Ocean, and Render3D TIR Lowering (`tir/lower` +
+# `tir/lower-closures`).
+#
+# Verifies all five freestanding lowering capabilities end-to-end
+# on parsed real Term 4.0 source programs and AST modules:
+#   1. Freestanding `@term/base/*` stdlib import mapping (both
+#      `load @term/base/*` bare calls and `statement.native`
+#      module-qualified calls) -> `__term_sys_*`, `__term_bytes_*`,
+#      `__term_builder_*`, `__term_list_*`, `__term_text_*`,
+#      `__term_sqrt`, etc. with 0 `fragment-gap` errors.
+#   2. String-label `sift`/`match` lowering (`case 'POST'`,
+#      `case '-n'`, `case '--'`) into `__term_text_equals` +
+#      conditional `branch` chains, plus multi-digit integer
+#      `sift` (`case 110`, `case 101`, `case 69`).
+#   3. Receiver method calls (`items.push`, `items.get`,
+#      `items.set`, `items.pop`, `items.length`, `raw.trim`,
+#      `raw.contains`, `builder.append-byte`, `builder.finish`)
+#      lowering cleanly to freestanding runtime calls or `span-len`
+#      without closure-dispatch misfires.
+#   4. Math and float builtins (`square-root`, `absolute`,
+#      `round-down`, `sine`, `cosine`, `exponent`,
+#      `natural-logarithm`, `power`, `to-decimal`, `to-number`,
+#      `multiply-32`, `pi`, `tau`) lowering to exact TIR ops.
+#   5. Error handling (`guard`/`throw`), non-constant `module-let`
+#      initializers (`__term_module_init`), and leaf-sync
+#      `mark async` (`write-bytes(..., wait true)`), plus full
+#      parity + optimization pass with 0 `fragment-gap` errors.
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/compiler/compile/minting/base
+  find mill
+  find mill-result
+
+load @term/compiler/compile/node
+  find catch-clause
+  find expression
+  find function-param
+  find generic-param
+  find number-type
+  find statement
+  find string-type
+  find type
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+
+load ../../code/tir/eval
+  find eval-tir-module
+  find tir-eval-result
+  find tir-runtime-value
+
+load ../../code/tir/form
+  find tir-block
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-terminator
+
+load ../../code/tir/lower
+  find lower-program
+
+load ../../code/tir/lower-closures
+  find lower-full-parity-module
+
+load ../../code/tir/pass
+  find optimize-tir-module-with-report
+
+# ---- Parsing & TIR inspection helpers ----
+
+task parse-and-mill, mark private
+  take file-name, like text
+  take source-lines, like list, like text
+  like mill-result
+
+  flex newline-codes, like list, like number
+    make list
+
+  newline-codes.push(10)
+
+  firm source-text, join(source-lines, from-runes(newline-codes))
+  firm parsed
+    parse
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  fork test, not(parsed.ok)
+    hold
+      flex empty-program, like list, like statement
+        make list
+
+      back
+        make mill-result
+          bind ok, false
+          bind program, empty-program
+          bind twins, make list
+          bind diagnostics, parsed.diagnostics
+
+  back mill(parsed.tree, file-name, make none, false)
+
+task make-span-1, mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'tir-lowering-coreutils.term'
+      bind start, origin
+      bind end, origin
+
+task module-has-function, mark private
+  take module, like tir-module
+  take target-name, like text
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    fork test, is-equal(fn-item.name, target-name)
+      hold back true
+
+  back false
+
+task module-has-call, mark private
+  take module, like tir-module
+  take callee-name, like text
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    walk fn-item.blocks
+      take block-item
+
+      walk block-item.instructions
+        take instruction
+
+        sift instruction.op
+          case call
+            take callee
+
+            fork test, is-equal(callee, callee-name)
+              hold back true
+
+          miss turn next
+
+  back false
+
+task module-has-span-len, mark private
+  take module, like tir-module
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    walk fn-item.blocks
+      take block-item
+
+      walk block-item.instructions
+        take instruction
+
+        sift instruction.op
+          case span-len
+            back true
+          miss turn next
+
+  back false
+
+task module-has-int-to-float, mark private
+  take module, like tir-module
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    walk fn-item.blocks
+      take block-item
+
+      walk block-item.instructions
+        take instruction
+
+        sift instruction.op
+          case int-to-float
+            back true
+          miss turn next
+
+  back false
+
+task module-has-float-to-int, mark private
+  take module, like tir-module
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    walk fn-item.blocks
+      take block-item
+
+      walk block-item.instructions
+        take instruction
+
+        sift instruction.op
+          case float-to-int
+            back true
+          miss turn next
+
+  back false
+
+task module-has-const-float, mark private
+  take module, like tir-module
+  take expected, like float
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    walk fn-item.blocks
+      take block-item
+
+      walk block-item.instructions
+        take instruction
+
+        sift instruction.op
+          case const-float
+            take value
+
+            fork test, is-equal(value, expected)
+              hold back true
+
+          miss turn next
+
+  back false
+
+task module-has-mul, mark private
+  take module, like tir-module
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    walk fn-item.blocks
+      take block-item
+
+      walk block-item.instructions
+        take instruction
+
+        sift instruction.op
+          case mul-checked
+            back true
+          case mul-unchecked
+            back true
+          miss turn next
+
+  back false
+
+task module-has-trap, mark private
+  take module, like tir-module
+  take trap-code, like text
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    walk fn-item.blocks
+      take block-item
+
+      walk block-item.instructions
+        take instruction
+
+        sift instruction.op
+          case trap
+            take code
+
+            fork test, is-equal(code, trap-code)
+              hold back true
+
+          miss turn next
+
+  back false
+
+task function-has-branch, mark private
+  take module, like tir-module
+  take fn-name, like text
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    fork test, is-equal(fn-item.name, fn-name)
+      hold
+        walk fn-item.blocks
+          take block-item
+
+          sift block-item.terminator
+            case branch
+              back true
+            miss turn next
+
+  back false
+
+task function-has-switch, mark private
+  take module, like tir-module
+  take fn-name, like text
+  like boolean
+
+  walk module.functions
+    take fn-item
+
+    walk fn-item.blocks
+      take block-item
+
+      fork test, is-equal(fn-item.name, fn-name)
+        hold
+          sift block-item.terminator
+            case switch
+              back true
+            miss turn next
+
+  back false
+
+task eval-int-of, mark private
+  take result, like tir-eval-result
+  like number
+
+  sift result.value
+    case val-int
+      take value
+      back value
+    miss back subtract(0, 999999)
+
+# ---- 1. Freestanding @term/base stdlib import mapping ----
+
+test '1. lowers freestanding @term/base imports and native module bindings with zero fragment gaps'
+  flex lines, like list, like text
+    make list
+
+  lines.push('load @term/base/console')
+  lines.push('  find write')
+  lines.push('  find log')
+  lines.push('  find write-line')
+  lines.push('  find write-output')
+  lines.push('  find write-error')
+  lines.push('  find read-input')
+  lines.push('')
+  lines.push('load @term/base/process/current')
+  lines.push('  find read-arguments')
+  lines.push('  find exit')
+  lines.push('')
+  lines.push('load @term/base/environment')
+  lines.push('  find variable')
+  lines.push('  find all')
+  lines.push('')
+  lines.push('load @term/base/file/blocking')
+  lines.push('  find read-bytes')
+  lines.push('  find write-bytes')
+  lines.push('  find exists')
+  lines.push('  find open')
+  lines.push('  find close')
+  lines.push('')
+  lines.push('load @term/base/bytes')
+  lines.push('  find make-bytes')
+  lines.push('  find byte-at')
+  lines.push('  find set-byte')
+  lines.push('  find slice')
+  lines.push('  find from-text')
+  lines.push('  find to-text')
+  lines.push('')
+  lines.push('load @term/base/byte-builder')
+  lines.push('  find make-byte-builder')
+  lines.push('  find push-byte')
+  lines.push('  find push-bytes')
+  lines.push('  find to-bytes')
+  lines.push('')
+  lines.push('load @term/base/list')
+  lines.push('  find push')
+  lines.push('  find pop')
+  lines.push('  find set')
+  lines.push('  find join')
+  lines.push('')
+  lines.push('load @term/base/text')
+  lines.push('  find rune-count')
+  lines.push('  find contains')
+  lines.push('  find starts-with')
+  lines.push('  find ends-with')
+  lines.push('  find substring')
+  lines.push('  find trim')
+  lines.push('  find split')
+  lines.push('  find index-of')
+  lines.push('')
+  lines.push('load @term/base/clock')
+  lines.push('  find sleep')
+  lines.push('  find now')
+  lines.push('')
+  lines.push('load @term/base/machine')
+  lines.push('  find read-kernel-name')
+  lines.push('  find read-host-name')
+  lines.push('  find read-kernel-release')
+  lines.push('  find read-architecture')
+  lines.push('')
+  lines.push('task run-coreutils-smoke')
+  lines.push('  take path, like text')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  firm argv, read-arguments()')
+  lines.push('  firm home-dir, variable(\'HOME\')')
+  lines.push('  firm env-all, all()')
+  lines.push('  firm kernel, read-kernel-name()')
+  lines.push('  firm host, read-host-name()')
+  lines.push('  firm release, read-kernel-release()')
+  lines.push('  firm arch, read-architecture()')
+  lines.push('  firm start-ns, now()')
+  lines.push('  sleep(1000)')
+  lines.push('  write(kernel)')
+  lines.push('  log(host)')
+  lines.push('  write-line(release)')
+  lines.push('  write-error(arch)')
+  lines.push('  firm stdin-bytes, read-input()')
+  lines.push('  write-output(stdin-bytes)')
+  lines.push('  firm has-file, exists(path)')
+  lines.push('  firm raw-file, read-bytes(path)')
+  lines.push('  write-bytes(path, raw-file)')
+  lines.push('  firm fd, open(path)')
+  lines.push('  close(fd)')
+  lines.push('  firm buf, make-bytes(16)')
+  lines.push('  set-byte(buf, 0, 65)')
+  lines.push('  firm first-byte, byte-at(buf, 0)')
+  lines.push('  firm sub-buf, slice(buf, 0, 4)')
+  lines.push('  firm from-str, from-text(home-dir)')
+  lines.push('  firm as-str, to-text(sub-buf)')
+  lines.push('  firm builder, make-byte-builder()')
+  lines.push('  push-byte(builder, first-byte)')
+  lines.push('  push-bytes(builder, from-str)')
+  lines.push('  firm built, to-bytes(builder)')
+  lines.push('  flex nums, make list')
+  lines.push('  push(nums, 42)')
+  lines.push('  set(nums, 0, 7)')
+  lines.push('  firm popped, pop(nums)')
+  lines.push('  firm joined, join(argv, \' \')')
+  lines.push('  firm trimmed, trim(joined)')
+  lines.push('  firm has-ok, contains(trimmed, \'ok\')')
+  lines.push('  firm starts, starts-with(trimmed, \'-\')')
+  lines.push('  firm ends, ends-with(trimmed, \'!\')')
+  lines.push('  firm sub, substring(trimmed, 0, 2)')
+  lines.push('  firm parts, split(trimmed, \',\')')
+  lines.push('  firm pos, index-of(trimmed, \'a\')')
+  lines.push('  firm runes, rune-count(as-str)')
+  lines.push('  exit(0)')
+  lines.push('  back add(start-ns, add(popped, add(pos, runes)))')
+
+  firm milled, parse-and-mill('coreutils-smoke.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm lowered, lower-program('coreutils-smoke', milled.program)
+  firm parity, lower-full-parity-module('coreutils-smoke-parity', milled.program)
+
+  want is-equal(lowered.fragment-gaps.length, 0)
+  want is-equal(parity.tir-module.fragment-gaps.length, 0)
+
+  # Verify all freestanding stdlib symbols mapped cleanly.
+  want module-has-call(lowered, '__term_sys_write_text')
+  want module-has-call(lowered, '__term_sys_write_line')
+  want module-has-call(lowered, '__term_sys_write_bytes')
+  want module-has-call(lowered, '__term_sys_write_error')
+  want module-has-call(lowered, '__term_sys_read_stdin')
+  want module-has-call(lowered, '__term_sys_argv')
+  want module-has-call(lowered, '__term_sys_exit')
+  want module-has-call(lowered, '__term_sys_getenv')
+  want module-has-call(lowered, '__term_sys_envp')
+  want module-has-call(lowered, '__term_sys_read_file')
+  want module-has-call(lowered, '__term_sys_write_file')
+  want module-has-call(lowered, '__term_sys_file_exists')
+  want module-has-call(lowered, '__term_sys_openat')
+  want module-has-call(lowered, '__term_sys_close')
+  want module-has-call(lowered, '__term_bytes_make')
+  want module-has-call(lowered, '__term_bytes_at')
+  want module-has-call(lowered, '__term_bytes_set')
+  want module-has-call(lowered, '__term_bytes_slice')
+  want module-has-call(lowered, '__term_bytes_from_text')
+  want module-has-call(lowered, '__term_bytes_to_text')
+  want module-has-call(lowered, '__term_builder_new')
+  want module-has-call(lowered, '__term_builder_push_byte')
+  want module-has-call(lowered, '__term_builder_push_bytes')
+  want module-has-call(lowered, '__term_builder_to_bytes')
+  want module-has-call(lowered, '__term_list_push')
+  want module-has-call(lowered, '__term_list_pop')
+  want module-has-call(lowered, '__term_list_set')
+  want module-has-call(lowered, '__term_list_join')
+  want module-has-call(lowered, '__term_text_rune_count')
+  want module-has-call(lowered, '__term_text_contains')
+  want module-has-call(lowered, '__term_text_starts_with')
+  want module-has-call(lowered, '__term_text_ends_with')
+  want module-has-call(lowered, '__term_text_substring')
+  want module-has-call(lowered, '__term_text_trim')
+  want module-has-call(lowered, '__term_text_split')
+  want module-has-call(lowered, '__term_text_index_of')
+  want module-has-call(lowered, '__term_sys_sleep_ns')
+  want module-has-call(lowered, '__term_sys_clock_ns')
+  want module-has-call(lowered, '__term_sys_uname_field')
+
+  # Also verify explicit `statement.native` module bindings lower with 0 gaps!
+  flex native-program, like list, like statement
+    make list
+
+  native-program.push
+    make statement.native
+      bind alias, 'term-console'
+      bind module, '@term/base/console'
+      bind span, make-span-1()
+  native-program.push
+    make statement.native
+      bind alias, 'term-env'
+      bind module, '@term/base/environment'
+      bind span, make-span-1()
+  native-program.push
+    make statement.native
+      bind alias, 'term-file'
+      bind module, '@term/base/file/blocking'
+      bind span, make-span-1()
+  native-program.push
+    make statement.native
+      bind alias, 'term-math'
+      bind module, '@term/base/math'
+      bind span, make-span-1()
+
+  flex native-body, like list, like statement
+    make list
+
+  flex env-args, like list, like expression
+    make list
+
+  env-args.push
+    make expression.string
+      bind value, 'PATH'
+      bind span, make-span-1()
+
+  native-body.push
+    make statement.let
+      bind name, 'env-path'
+      bind init
+        make expression.call
+          bind callee
+            make expression.member
+              bind target
+                make expression.variable
+                  bind name, 'term-env'
+                  bind span, make-span-1()
+              bind name, 'read'
+              bind index, make none
+              bind span, make-span-1()
+          bind args, env-args
+          bind span, make-span-1()
+      bind mutable, false
+      bind span, make-span-1()
+
+  flex log-args, like list, like expression
+    make list
+
+  log-args.push
+    make expression.variable
+      bind name, 'env-path'
+      bind span, make-span-1()
+
+  native-body.push
+    make statement.expression
+      bind expr
+        make expression.call
+          bind callee
+            make expression.member
+              bind target
+                make expression.variable
+                  bind name, 'term-console'
+                  bind span, make-span-1()
+              bind name, 'write-line'
+              bind index, make none
+              bind span, make-span-1()
+          bind args, log-args
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex read-args, like list, like expression
+    make list
+
+  read-args.push
+    make expression.string
+      bind value, '/etc/hosts'
+      bind span, make-span-1()
+
+  native-body.push
+    make statement.expression
+      bind expr
+        make expression.call
+          bind callee
+            make expression.member
+              bind target
+                make expression.variable
+                  bind name, 'term-file'
+                  bind span, make-span-1()
+              bind name, 'read-bytes'
+              bind index, make none
+              bind span, make-span-1()
+          bind args, read-args
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex sqrt-args, like list, like expression
+    make list
+
+  sqrt-args.push
+    make expression.float
+      bind value, 9.0
+      bind span, make-span-1()
+
+  native-body.push
+    make statement.let
+      bind name, 'root-val'
+      bind init
+        make expression.call
+          bind callee
+            make expression.member
+              bind target
+                make expression.variable
+                  bind name, 'term-math'
+                  bind span, make-span-1()
+              bind name, 'square-root'
+              bind index, make none
+              bind span, make-span-1()
+          bind args, sqrt-args
+          bind span, make-span-1()
+      bind mutable, false
+      bind span, make-span-1()
+
+  native-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 0
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex no-params, like list, like function-param
+    make list
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  native-program.push
+    make statement.function
+      bind name, 'use-native-modules'
+      bind params, no-params
+      bind body, native-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  firm native-lowered, lower-program('native-bindings', native-program)
+  firm native-parity, lower-full-parity-module('native-bindings-parity', native-program)
+
+  want is-equal(native-lowered.fragment-gaps.length, 0)
+  want is-equal(native-parity.tir-module.fragment-gaps.length, 0)
+  want module-has-call(native-lowered, '__term_sys_getenv')
+  want module-has-call(native-lowered, '__term_sys_write_line')
+  want module-has-call(native-lowered, '__term_sys_read_file')
+  want module-has-call(native-lowered, '__term_sqrt')
+
+# ---- 2. String-label sift/match lowering + multi-digit integer sift ----
+
+test '2. lowers string-label sift arms to __term_text_equals branches and multi-digit int sift to switch'
+  flex lines, like list, like text
+    make list
+
+  lines.push('task route-http-method')
+  lines.push('  take method, like text')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  sift method')
+  lines.push('    case \'GET\'')
+  lines.push('      back 200')
+  lines.push('    case \'POST\'')
+  lines.push('      back 201')
+  lines.push('    case \'DELETE\'')
+  lines.push('      back 204')
+  lines.push('    miss back 405')
+  lines.push('')
+  lines.push('task classify-cli-flag')
+  lines.push('  take token, like text')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  sift token')
+  lines.push('    case \'-n\'')
+  lines.push('      back 1')
+  lines.push('    case \'--\'')
+  lines.push('      back 2')
+  lines.push('    case \'-e\'')
+  lines.push('      back 3')
+  lines.push('    miss back 0')
+  lines.push('')
+  lines.push('task classify-echo-octet')
+  lines.push('  take octet, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  sift octet')
+  lines.push('    case 110')
+  lines.push('      back 1')
+  lines.push('    case 101')
+  lines.push('      back 2')
+  lines.push('    case 69')
+  lines.push('      back 3')
+  lines.push('    miss back 0')
+
+  firm milled, parse-and-mill('string-match.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm lowered, lower-program('string-match', milled.program)
+  firm parity, lower-full-parity-module('string-match-parity', milled.program)
+
+  want is-equal(lowered.fragment-gaps.length, 0)
+  want is-equal(parity.tir-module.fragment-gaps.length, 0)
+  want module-has-call(lowered, '__term_text_equals')
+  want function-has-branch(lowered, 'route-http-method')
+  want function-has-branch(lowered, 'classify-cli-flag')
+  want function-has-switch(lowered, 'classify-echo-octet')
+  want is-minimum(lowered.rodata.length, 6)
+
+  # Verify multi-digit integer switch evaluates cleanly in TIR interpreter!
+  flex echo-arg, like list, like tir-runtime-value
+    make list
+
+  echo-arg.push(make tir-runtime-value.val-int, bind value, 101)
+
+  firm eval-res, eval-tir-module(lowered, 'classify-echo-octet', echo-arg)
+
+  want eval-res.ok
+  want is-equal(eval-int-of(eval-res), 2)
+
+# ---- 3. Receiver method calls & property reads ----
+
+test '3. lowers receiver dot-method calls on lists, texts, and byte builders cleanly'
+  flex lines, like list, like text
+    make list
+
+  lines.push('load @term/base/byte-builder')
+  lines.push('  find make-byte-builder')
+  lines.push('')
+  lines.push('load @term/base/bytes')
+  lines.push('  find from-text')
+  lines.push('')
+  lines.push('load @term/base/list')
+  lines.push('  find list')
+  lines.push('')
+  lines.push('task exercise-receivers')
+  lines.push('  take raw-text, like text')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  flex items, make list')
+  lines.push('  items.push(10)')
+  lines.push('  items.push(20)')
+  lines.push('  items.set(0, 99)')
+  lines.push('  firm first, items.get(0)')
+  lines.push('  firm last, items.pop()')
+  lines.push('  firm count, items.length')
+  lines.push('')
+  lines.push('  firm cleaned, raw-text.trim()')
+  lines.push('  firm has-ok, cleaned.contains(\'ok\')')
+  lines.push('  firm has-dash, cleaned.starts-with(\'-\')')
+  lines.push('  firm has-bang, cleaned.ends-with(\'!\')')
+  lines.push('  firm head, cleaned.substring(0, 3)')
+  lines.push('  firm pieces, cleaned.split(\',\')')
+  lines.push('  firm needle-pos, cleaned.index-of(\'x\')')
+  lines.push('  firm text-len, cleaned.length')
+  lines.push('')
+  lines.push('  firm builder, make-byte-builder()')
+  lines.push('  builder.append-byte(65)')
+  lines.push('  builder.append-bytes(from-text(head))')
+  lines.push('  firm finished, builder.finish()')
+  lines.push('  firm finished-len, finished.length')
+  lines.push('')
+  lines.push('  back add(first, add(last, add(count, add(needle-pos, add(text-len, finished-len)))))')
+
+  firm milled, parse-and-mill('receivers.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm lowered, lower-program('receivers', milled.program)
+  firm parity, lower-full-parity-module('receivers-parity', milled.program)
+
+  want is-equal(lowered.fragment-gaps.length, 0)
+  want is-equal(parity.tir-module.fragment-gaps.length, 0)
+
+  # Ensure closure pass did NOT hijack receiver calls into `__closure_dispatch_*`!
+  want not(module-has-function(parity.tir-module, '__closure_dispatch_0'))
+  want not(module-has-function(parity.tir-module, '__closure_dispatch_1'))
+  want not(module-has-function(parity.tir-module, '__closure_dispatch_2'))
+
+  want module-has-call(lowered, '__term_list_push')
+  want module-has-call(lowered, '__term_list_get')
+  want module-has-call(lowered, '__term_list_set')
+  want module-has-call(lowered, '__term_list_pop')
+  want module-has-span-len(lowered)
+  want module-has-call(lowered, '__term_text_trim')
+  want module-has-call(lowered, '__term_text_contains')
+  want module-has-call(lowered, '__term_text_starts_with')
+  want module-has-call(lowered, '__term_text_ends_with')
+  want module-has-call(lowered, '__term_text_substring')
+  want module-has-call(lowered, '__term_text_split')
+  want module-has-call(lowered, '__term_text_index_of')
+  want module-has-call(lowered, '__term_builder_push_byte')
+  want module-has-call(lowered, '__term_builder_push_bytes')
+  want module-has-call(lowered, '__term_builder_to_bytes')
+
+# ---- 4. Math & float builtins ----
+
+test '4. lowers math and float builtins to exact freestanding calls, itof/ftoi, mul, and const-float'
+  flex lines, like list, like text
+    make list
+
+  lines.push('load @term/base/bit')
+  lines.push('  find multiply-32')
+  lines.push('')
+  lines.push('load @term/base/float')
+  lines.push('  find absolute')
+  lines.push('  find cosine')
+  lines.push('  find exponent')
+  lines.push('  find natural-logarithm')
+  lines.push('  find pi')
+  lines.push('  find power')
+  lines.push('  find round-down')
+  lines.push('  find sine')
+  lines.push('  find square-root')
+  lines.push('  find tau')
+  lines.push('  find to-decimal')
+  lines.push('  find to-number')
+  lines.push('')
+  lines.push('task wave-dispersion-kernel')
+  lines.push('  take count, like number')
+  lines.push('  take phase, like float')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  firm as-float, to-decimal(count)')
+  lines.push('  firm angle, multiply(phase, tau())')
+  lines.push('  firm half-turn, pi()')
+  lines.push('  firm s, sine(angle)')
+  lines.push('  firm c, cosine(add(angle, half-turn))')
+  lines.push('  firm mag, square-root(add(multiply(s, s), multiply(c, c)))')
+  lines.push('  firm damped, multiply(absolute(mag), exponent(natural-logarithm(power(as-float, 2.0))))')
+  lines.push('  firm floored, round-down(damped)')
+  lines.push('  firm hashed, multiply-32(to-number(floored), 2654435761)')
+  lines.push('  back hashed')
+
+  firm milled, parse-and-mill('ocean-math.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm lowered, lower-program('ocean-math', milled.program)
+  firm parity, lower-full-parity-module('ocean-math-parity', milled.program)
+
+  want is-equal(lowered.fragment-gaps.length, 0)
+  want is-equal(parity.tir-module.fragment-gaps.length, 0)
+  want module-has-call(lowered, '__term_sqrt')
+  want module-has-call(lowered, '__term_abs')
+  want module-has-call(lowered, '__term_floor')
+  want module-has-call(lowered, '__term_sin')
+  want module-has-call(lowered, '__term_cos')
+  want module-has-call(lowered, '__term_exp')
+  want module-has-call(lowered, '__term_log')
+  want module-has-call(lowered, '__term_pow')
+  want module-has-int-to-float(lowered)
+  want module-has-float-to-int(lowered)
+  want module-has-mul(lowered)
+  want module-has-const-float(lowered, 3.141592653589793)
+  want module-has-const-float(lowered, 6.283185307179586)
+
+# ---- 5. Guard/throw, non-constant module-let, and leaf-sync mark async ----
+
+test '5. lowers guard/throw, non-constant module-let (__term_module_init), and leaf-sync mark async'
+  # 5A. Guard/throw (both caught via eval-tir-module AND uncaught -> __term_panic)
+  flex guard-program, like list, like statement
+    make list
+
+  flex try-body, like list, like statement
+    make list
+
+  try-body.push
+    make statement.throw
+      bind value
+        make expression.integer
+          bind value, 77
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex catch-body, like list, like statement
+    make list
+
+  catch-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.variable
+            bind name, 'err-code'
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex caught-fn-body, like list, like statement
+    make list
+
+  caught-fn-body.push
+    make statement.guard
+      bind body, try-body
+      bind catch
+        make some
+          make catch-clause
+            bind name, 'err-code'
+            bind body, catch-body
+            bind span, make-span-1()
+      bind span, make-span-1()
+  caught-fn-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 0
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex uncaught-body, like list, like statement
+    make list
+
+  uncaught-body.push
+    make statement.throw
+      bind value
+        make expression.string
+          bind value, 'fatal failure'
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex no-params, like list, like function-param
+    make list
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  guard-program.push
+    make statement.function
+      bind name, 'recover-throw'
+      bind params, no-params
+      bind body, caught-fn-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+  guard-program.push
+    make statement.function
+      bind name, 'panic-throw'
+      bind params, no-params
+      bind body, uncaught-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  firm guard-lowered, lower-program('guard-throw', guard-program)
+  firm guard-parity, lower-full-parity-module('guard-throw-parity', guard-program)
+
+  want is-equal(guard-lowered.fragment-gaps.length, 0)
+  want is-equal(guard-parity.tir-module.fragment-gaps.length, 0)
+  want module-has-call(guard-lowered, '__term_panic')
+  want module-has-trap(guard-lowered, 'throw')
+
+  # Evaluate caught throw directly in the TIR interpreter!
+  flex no-eval-args, like list, like tir-runtime-value
+    make list
+
+  firm caught-eval, eval-tir-module(guard-lowered, 'recover-throw', no-eval-args)
+
+  want caught-eval.ok
+  want is-equal(eval-int-of(caught-eval), 77)
+
+  # 5B. Non-constant module-let initializers + leaf-sync mark async parsed from real Term!
+  flex async-lines, like list, like text
+    make list
+
+  async-lines.push('load @term/base/byte-builder')
+  async-lines.push('  find make-byte-builder')
+  async-lines.push('')
+  async-lines.push('load @term/base/file')
+  async-lines.push('  find write-bytes')
+  async-lines.push('')
+  async-lines.push('load @term/base/console')
+  async-lines.push('  find read-input')
+  async-lines.push('')
+  async-lines.push('task compute-seed')
+  async-lines.push('  take base, like number')
+  async-lines.push('  like number')
+  async-lines.push('  back add(multiply(base, 3), 1)')
+  async-lines.push('')
+  async-lines.push('firm banner-text, \'coreutils-ready\'')
+  async-lines.push('firm scale-factor, 2.5')
+  async-lines.push('firm verbose-flag, true')
+  async-lines.push('firm folded-limit, multiply(4, 1024)')
+  async-lines.push('firm runtime-seed, compute-seed(7)')
+  async-lines.push('firm shared-items, make list')
+  async-lines.push('')
+  async-lines.push('task main')
+  async-lines.push('  mark async')
+  async-lines.push('  like number')
+  async-lines.push('')
+  async-lines.push('  firm builder, make-byte-builder()')
+  async-lines.push('  builder.append-text(banner-text)')
+  async-lines.push('  write-bytes(\'out.bin\', builder.finish(), wait true)')
+  async-lines.push('  firm incoming, read-input(wait true)')
+  async-lines.push('  shared-items.push(runtime-seed)')
+  async-lines.push('  back add(folded-limit, add(runtime-seed, incoming.length))')
+
+  firm async-milled, parse-and-mill('async-and-globals.term', async-lines)
+
+  want async-milled.ok
+  want is-equal(async-milled.diagnostics.length, 0)
+
+  firm async-lowered, lower-program('async-and-globals', async-milled.program)
+  firm async-parity
+    lower-full-parity-module('async-and-globals-parity', async-milled.program)
+
+  want is-equal(async-lowered.fragment-gaps.length, 0)
+  want is-equal(async-parity.tir-module.fragment-gaps.length, 0)
+  want module-has-function(async-lowered, '__term_module_init')
+  want module-has-function(async-lowered, 'main')
+  want module-has-call(async-lowered, '__term_global_set')
+  want module-has-call(async-lowered, '__term_global_get')
+  want module-has-call(async-lowered, '__term_sys_write_file')
+  want module-has-call(async-lowered, '__term_sys_read_stdin')
+
+# ---- 6. Combined realistic coreutils + ocean + router program through full parity + optimizer ----
+
+test '6. compiles combined realistic app through lower-full-parity-module and TIR optimizer with 0 gaps'
+  flex lines, like list, like text
+    make list
+
+  lines.push('load @term/base/byte-builder')
+  lines.push('  find make-byte-builder')
+  lines.push('')
+  lines.push('load @term/base/console')
+  lines.push('  find log')
+  lines.push('')
+  lines.push('load @term/base/file')
+  lines.push('  find write-bytes')
+  lines.push('')
+  lines.push('load @term/base/float')
+  lines.push('  find cosine')
+  lines.push('  find pi')
+  lines.push('  find sine')
+  lines.push('  find square-root')
+  lines.push('  find to-decimal')
+  lines.push('  find to-number')
+  lines.push('')
+  lines.push('load @term/base/maybe')
+  lines.push('  find maybe')
+  lines.push('')
+  lines.push('load @term/base/process/current')
+  lines.push('  find read-arguments')
+  lines.push('')
+  lines.push('firm default-palette, make list')
+  lines.push('')
+  lines.push('task dispatch-mode')
+  lines.push('  take mode, like text')
+  lines.push('  like maybe, like number')
+  lines.push('')
+  lines.push('  sift mode')
+  lines.push('    case \'ocean\'')
+  lines.push('      back make some, 1')
+  lines.push('    case \'render\'')
+  lines.push('      back make some, 2')
+  lines.push('    miss back make none')
+  lines.push('')
+  lines.push('task main')
+  lines.push('  mark async')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  firm argv, read-arguments()')
+  lines.push('  flex samples, make list')
+  lines.push('  firm step, to-decimal(argv.length)')
+  lines.push('  firm energy, square-root(add(sine(step), add(cosine(pi()), 3.0)))')
+  lines.push('  samples.push(to-number(energy))')
+  lines.push('  firm chosen, dispatch-mode(\'ocean\')')
+  lines.push('  flex code, 0')
+  lines.push('  sift chosen')
+  lines.push('    case some')
+  lines.push('      take selected')
+  lines.push('      save code, selected')
+  lines.push('    case none')
+  lines.push('      save code, 99')
+  lines.push('  firm builder, make-byte-builder()')
+  lines.push('  builder.append-byte(65)')
+  lines.push('  write-bytes(\'scene.png\', builder.finish(), wait true)')
+  lines.push('  log(\'code=\{code\}\')')
+  lines.push('  back add(code, default-palette.length)')
+
+  firm milled, parse-and-mill('combined-app.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm parity, lower-full-parity-module('combined-app', milled.program)
+  firm opt-res, optimize-tir-module-with-report(parity.tir-module)
+
+  want is-equal(parity.tir-module.fragment-gaps.length, 0)
+  want is-equal(opt-res.module.fragment-gaps.length, 0)
+  want module-has-function(opt-res.module, '__term_module_init')
+  want module-has-function(opt-res.module, 'main')
+  want module-has-call(opt-res.module, '__term_text_equals')
+  want module-has-call(opt-res.module, '__term_sys_argv')
+  want module-has-call(opt-res.module, '__term_sqrt')
+  want module-has-call(opt-res.module, '__term_sys_write_file')
+  want module-has-call(opt-res.module, '__term_list_push')
+  want module-has-call(opt-res.module, '__term_builder_to_bytes')
