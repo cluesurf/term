@@ -3,8 +3,20 @@
 # `v128` SIMD instructions.
 mark stable
 
+load @term/base/bit
+  find bitwise-and
+  find shift-left
+  find unsigned-shift-right
+
 load @term/base/bytes
   find to-hex
+
+load @term/base/float
+  find is-finite, name float-is-finite
+
+load @term/base/float/bits
+  find float-high-word
+  find float-low-word
 
 load @term/base/lace/sink
   find finish-text
@@ -19,6 +31,7 @@ load @term/base/list
   find list
 
 load ./encode
+  find float-to-f32-bits
   find wasm-instruction
   find wasm-value-type
 
@@ -28,7 +41,8 @@ load ./module
   find wasm-import-kind
   find wasm-module-spec
 
-# Format a `wasm-value-type` as its WAT keyword (`i32`, `i64`, `f32`, `f64`, `v128`, etc.).
+# Format a `wasm-value-type` as its WAT keyword (`i32`, `i64`,
+# `f32`, `f64`, `v128`, etc.).
 task wasm-value-type-text
   take value-type, like wasm-value-type
   like text
@@ -51,7 +65,8 @@ task wasm-value-type-text
     case wasm-void
       back ''
 
-# Format optional WAT block result clause (` (result i32)` or empty).
+# Format optional WAT block result clause (` (result i32)` or
+# empty).
 task block-result-text, mark private
   take block-type, like wasm-value-type
   like text
@@ -62,28 +77,38 @@ task block-result-text, mark private
     hold back ''
     miss back ' (result {name})'
 
-# Format optional WAT memory alignment/offset attributes.
+# Format optional WAT memory alignment/offset attributes
+# (emitting `align=2^alignment` in bytes whenever non-zero or
+# smaller than the instruction's natural log2 alignment).
 task memarg-text, mark private
   take alignment, like number
   take offset, like number
+  take natural-log2, like number
   like text
 
   flex parts, make list
 
   fork test, is-above(offset, 0)
-    hold parts.push('offset={offset}')
+    hold
+      parts.push('offset={offset}')
 
-  fork test, is-above(alignment, 0)
-    hold parts.push('align={alignment}')
+  fork test
+    or
+      is-unequal(alignment, natural-log2)
+      is-above(alignment, 0)
+    hold
+      firm align-bytes, shift-left(1, alignment)
+
+      parts.push('align={align-bytes}')
 
   fork test, is-equal(parts.length, 0)
     hold back ''
 
   firm joined, parts.join(' ')
-
   back ' {joined}'
 
-# Format a WAT export descriptor kind (`func`, `table`, `memory`, `global`).
+# Format a WAT export descriptor kind (`func`, `table`,
+# `memory`, `global`).
 task export-kind-text, mark private
   take kind, like wasm-export-kind
   like text
@@ -97,6 +122,238 @@ task export-kind-text, mark private
       back 'memory'
     case export-global
       back 'global'
+
+task hex-nibble-text, mark private
+  take nibble, like number
+  like text
+
+  sift nibble
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'a'
+    case 11
+      back 'b'
+    case 12
+      back 'c'
+    case 13
+      back 'd'
+    case 14
+      back 'e'
+    miss back 'f'
+
+task hex-word-fixed, mark private
+  take word, like number
+  take digit-count, like number
+  like text
+
+  flex pieces, like list, like text
+    make list
+
+  flex remaining, digit-count
+
+  walk case, is-above(remaining, 0)
+    save remaining, subtract(remaining, 1)
+
+    firm nibble
+      bitwise-and(unsigned-shift-right(word, multiply(remaining, 4)), 15)
+
+    pieces.push(hex-nibble-text(nibble))
+
+  back pieces.join('')
+
+task hex-words-trimmed, mark private
+  take high-word, like number
+  take high-digits, like number
+  take low-word, like number
+  take low-digits, like number
+  like text
+
+  flex pieces, like list, like text
+    make list
+
+  flex started, false
+  flex remaining-high, high-digits
+
+  walk case, is-above(remaining-high, 0)
+    save remaining-high, subtract(remaining-high, 1)
+
+    firm nibble
+      bitwise-and unsigned-shift-right(high-word, multiply(remaining-high, 4))
+        15
+
+    case or(started, is-above(nibble, 0))
+      save started, true
+
+      pieces.push(hex-nibble-text(nibble))
+
+  flex remaining-low, low-digits
+
+  walk case, is-above(remaining-low, 0)
+    save remaining-low, subtract(remaining-low, 1)
+
+    firm nibble
+      bitwise-and unsigned-shift-right(low-word, multiply(remaining-low, 4))
+        15
+
+    case or(started, is-above(nibble, 0))
+      save started, true
+
+      pieces.push(hex-nibble-text(nibble))
+
+  case is-equal(pieces.length, 0)
+    back '0'
+
+  back pieces.join('')
+
+task format-signed-exponent, mark private
+  take unbiased, like number
+  like text
+
+  case is-below(unbiased, 0)
+    back 'p-{subtract(0, unbiased)}'
+
+  back 'p+{unbiased}'
+
+# Format raw IEEE-754 binary32 bits as a spec-compliant
+# WebAssembly 2.0 WAT literal (`inf`, `-inf`, `nan`,
+# `nan:0x...`, or exact hexfloat).
+task format-f32-bits-wat, mark private
+  take raw-bits, like number
+  like text
+
+  firm sign-bit, bitwise-and(unsigned-shift-right(raw-bits, 31), 1)
+  firm exponent-32, bitwise-and(unsigned-shift-right(raw-bits, 23), 255)
+  firm fraction-23, bitwise-and(raw-bits, 8388607)
+  flex sign-prefix, ''
+
+  case is-equal(sign-bit, 1)
+    save sign-prefix, '-'
+
+  case is-equal(exponent-32, 255)
+    case is-equal(fraction-23, 0)
+      back '{sign-prefix}inf'
+    case is-equal(fraction-23, 4194304)
+      back '{sign-prefix}nan'
+
+    firm payload-hex, hex-words-trimmed(0, 0, fraction-23, 6)
+    back '{sign-prefix}nan:0x{payload-hex}'
+
+  case is-equal(exponent-32, 0)
+    case is-equal(fraction-23, 0)
+      back '{sign-prefix}0x0p+0'
+
+    firm subnormal-hex, hex-word-fixed(shift-left(fraction-23, 1), 6)
+    back '{sign-prefix}0x0.{subnormal-hex}p-126'
+
+  firm normal-hex, hex-word-fixed(shift-left(fraction-23, 1), 6)
+  firm exponent-text, format-signed-exponent(subtract(exponent-32, 127))
+
+  back '{sign-prefix}0x1.{normal-hex}{exponent-text}'
+
+# Format raw IEEE-754 binary64 words `(low-word, high-word)` as
+# a spec-compliant WebAssembly 2.0 WAT literal.
+task format-f64-bits-wat, mark private
+  take low-word, like number
+  take high-word, like number
+  like text
+
+  firm sign-bit, bitwise-and(unsigned-shift-right(high-word, 31), 1)
+  firm exponent-64, bitwise-and(unsigned-shift-right(high-word, 20), 2047)
+  firm fraction-high, bitwise-and(high-word, 1048575)
+  firm fraction-low, bitwise-and(low-word, 4294967295)
+  flex sign-prefix, ''
+
+  case is-equal(sign-bit, 1)
+    save sign-prefix, '-'
+
+  case is-equal(exponent-64, 2047)
+    case
+      and
+        is-equal(fraction-high, 0)
+        is-equal(fraction-low, 0)
+
+      back '{sign-prefix}inf'
+
+    case
+      and
+        is-equal(fraction-high, 524288)
+        is-equal(fraction-low, 0)
+
+      back '{sign-prefix}nan'
+
+    firm payload-hex, hex-words-trimmed(fraction-high, 5, fraction-low, 8)
+    back '{sign-prefix}nan:0x{payload-hex}'
+
+  case is-equal(exponent-64, 0)
+    case
+      and
+        is-equal(fraction-high, 0)
+        is-equal(fraction-low, 0)
+
+      back '{sign-prefix}0x0p+0'
+
+    firm high-hex, hex-word-fixed(fraction-high, 5)
+    firm low-hex, hex-word-fixed(fraction-low, 8)
+
+    back '{sign-prefix}0x0.{high-hex}{low-hex}p-1022'
+
+  firm high-hex, hex-word-fixed(fraction-high, 5)
+  firm low-hex, hex-word-fixed(fraction-low, 8)
+  firm exponent-text, format-signed-exponent(subtract(exponent-64, 1023))
+
+  back '{sign-prefix}0x1.{high-hex}{low-hex}{exponent-text}'
+
+task format-f32-value-wat, mark private
+  take value, like float
+  like text
+
+  firm bits, float-to-f32-bits(value)
+
+  case
+    or
+      is-equal(bitwise-and(unsigned-shift-right(bits, 23), 255), 255)
+      is-equal(bits, 2147483648)
+
+    back format-f32-bits-wat(bits)
+
+  back '{value}'
+
+task format-f64-value-wat, mark private
+  take value, like float
+  like text
+
+  firm high-word, float-high-word(value)
+  firm low-word, float-low-word(value)
+
+  case
+    or
+      not(float-is-finite(value))
+      and
+        is-equal(high-word, 2147483648)
+        is-equal(low-word, 0)
+
+    back format-f64-bits-wat(low-word, high-word)
+
+  back '{value}'
 
 # Print a single WebAssembly instruction into `sink`.
 task print-wasm-instruction-into
@@ -128,35 +385,45 @@ task print-wasm-instruction-into
     case op-br-if
       take depth
       write-text(sink, 'br_if {depth}')
+
     case op-br-table
       take targets
       take default-target
-      flex pieces, make list
 
+      flex pieces, make list
       walk targets
         take target-depth
 
         pieces.push('{target-depth}')
 
       pieces.push('{default-target}')
+
       firm joined, pieces.join(' ')
+
       write-text(sink, 'br_table {joined}')
+
     case op-return
       write-text(sink, 'return')
     case op-call
       take function-index
       write-text(sink, 'call {function-index}')
+
     case op-call-indirect
       take type-index
       take table-index
       write-text(sink, 'call_indirect {table-index} (type {type-index})')
+
     case op-return-call
       take function-index
       write-text(sink, 'return_call {function-index}')
+
     case op-return-call-indirect
       take type-index
       take table-index
-      write-text(sink, 'return_call_indirect {table-index} (type {type-index})')
+
+      write-text sink
+        'return_call_indirect {table-index} (type {type-index})'
+
     case op-drop
       write-text(sink, 'drop')
     case op-select
@@ -176,98 +443,122 @@ task print-wasm-instruction-into
     case op-global-set
       take index
       write-text(sink, 'global.set {index}')
+
     case op-i32-load
       take alignment
       take offset
-      write-text(sink, 'i32.load{memarg-text(alignment, offset)}')
+      write-text(sink, 'i32.load{memarg-text(alignment, offset, 2)}')
+
     case op-i64-load
       take alignment
       take offset
-      write-text(sink, 'i64.load{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.load{memarg-text(alignment, offset, 3)}')
+
     case op-f32-load
       take alignment
       take offset
-      write-text(sink, 'f32.load{memarg-text(alignment, offset)}')
+      write-text(sink, 'f32.load{memarg-text(alignment, offset, 2)}')
+
     case op-f64-load
       take alignment
       take offset
-      write-text(sink, 'f64.load{memarg-text(alignment, offset)}')
+      write-text(sink, 'f64.load{memarg-text(alignment, offset, 3)}')
+
     case op-i32-load8-s
       take alignment
       take offset
-      write-text(sink, 'i32.load8_s{memarg-text(alignment, offset)}')
+      write-text(sink, 'i32.load8_s{memarg-text(alignment, offset, 0)}')
+
     case op-i32-load8-u
       take alignment
       take offset
-      write-text(sink, 'i32.load8_u{memarg-text(alignment, offset)}')
+      write-text(sink, 'i32.load8_u{memarg-text(alignment, offset, 0)}')
+
     case op-i32-load16-s
       take alignment
       take offset
-      write-text(sink, 'i32.load16_s{memarg-text(alignment, offset)}')
+      write-text(sink, 'i32.load16_s{memarg-text(alignment, offset, 1)}')
+
     case op-i32-load16-u
       take alignment
       take offset
-      write-text(sink, 'i32.load16_u{memarg-text(alignment, offset)}')
+      write-text(sink, 'i32.load16_u{memarg-text(alignment, offset, 1)}')
+
     case op-i64-load8-s
       take alignment
       take offset
-      write-text(sink, 'i64.load8_s{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.load8_s{memarg-text(alignment, offset, 0)}')
+
     case op-i64-load8-u
       take alignment
       take offset
-      write-text(sink, 'i64.load8_u{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.load8_u{memarg-text(alignment, offset, 0)}')
+
     case op-i64-load16-s
       take alignment
       take offset
-      write-text(sink, 'i64.load16_s{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.load16_s{memarg-text(alignment, offset, 1)}')
+
     case op-i64-load16-u
       take alignment
       take offset
-      write-text(sink, 'i64.load16_u{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.load16_u{memarg-text(alignment, offset, 1)}')
+
     case op-i64-load32-s
       take alignment
       take offset
-      write-text(sink, 'i64.load32_s{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.load32_s{memarg-text(alignment, offset, 2)}')
+
     case op-i64-load32-u
       take alignment
       take offset
-      write-text(sink, 'i64.load32_u{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.load32_u{memarg-text(alignment, offset, 2)}')
+
     case op-i32-store
       take alignment
       take offset
-      write-text(sink, 'i32.store{memarg-text(alignment, offset)}')
+      write-text(sink, 'i32.store{memarg-text(alignment, offset, 2)}')
+
     case op-i64-store
       take alignment
       take offset
-      write-text(sink, 'i64.store{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.store{memarg-text(alignment, offset, 3)}')
+
     case op-f32-store
       take alignment
       take offset
-      write-text(sink, 'f32.store{memarg-text(alignment, offset)}')
+      write-text(sink, 'f32.store{memarg-text(alignment, offset, 2)}')
+
     case op-f64-store
       take alignment
       take offset
-      write-text(sink, 'f64.store{memarg-text(alignment, offset)}')
+      write-text(sink, 'f64.store{memarg-text(alignment, offset, 3)}')
+
     case op-i32-store8
       take alignment
       take offset
-      write-text(sink, 'i32.store8{memarg-text(alignment, offset)}')
+      write-text(sink, 'i32.store8{memarg-text(alignment, offset, 0)}')
+
     case op-i32-store16
       take alignment
       take offset
-      write-text(sink, 'i32.store16{memarg-text(alignment, offset)}')
+      write-text(sink, 'i32.store16{memarg-text(alignment, offset, 1)}')
+
     case op-i64-store8
       take alignment
       take offset
-      write-text(sink, 'i64.store8{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.store8{memarg-text(alignment, offset, 0)}')
+
     case op-i64-store16
       take alignment
       take offset
-      write-text(sink, 'i64.store16{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.store16{memarg-text(alignment, offset, 1)}')
+
     case op-i64-store32
       take alignment
       take offset
-      write-text(sink, 'i64.store32{memarg-text(alignment, offset)}')
+      write-text(sink, 'i64.store32{memarg-text(alignment, offset, 2)}')
+
     case op-memory-size
       write-text(sink, 'memory.size')
     case op-memory-grow
@@ -290,17 +581,19 @@ task print-wasm-instruction-into
       write-text(sink, 'i64.const {value}')
     case op-f32-const
       take value
-      write-text(sink, 'f32.const {value}')
+      write-text(sink, 'f32.const {format-f32-value-wat(value)}')
     case op-f32-const-bits
       take raw-bits
-      write-text(sink, 'f32.const (; bits {raw-bits} ;)')
+      write-text(sink, 'f32.const {format-f32-bits-wat(raw-bits)}')
     case op-f64-const
       take value
-      write-text(sink, 'f64.const {value}')
+      write-text(sink, 'f64.const {format-f64-value-wat(value)}')
+
     case op-f64-const-bits
       take low-word
       take high-word
-      write-text(sink, 'f64.const (; bits {high-word}:{low-word} ;)')
+      write-text(sink, 'f64.const {format-f64-bits-wat(low-word, high-word)}')
+
     case op-i32-eqz
       write-text(sink, 'i32.eqz')
     case op-i32-eq
@@ -529,62 +822,79 @@ task print-wasm-instruction-into
       write-text(sink, 'f32.reinterpret_i32')
     case op-f64-reinterpret-i64
       write-text(sink, 'f64.reinterpret_i64')
+
     case op-v128-load
       take alignment
       take offset
-      write-text(sink, 'v128.load{memarg-text(alignment, offset)}')
+      write-text(sink, 'v128.load{memarg-text(alignment, offset, 4)}')
+
     case op-v128-load8-splat
       take alignment
       take offset
-      write-text(sink, 'v128.load8_splat{memarg-text(alignment, offset)}')
+      write-text(sink, 'v128.load8_splat{memarg-text(alignment, offset, 0)}')
+
     case op-v128-load16-splat
       take alignment
       take offset
-      write-text(sink, 'v128.load16_splat{memarg-text(alignment, offset)}')
+      write-text(sink, 'v128.load16_splat{memarg-text(alignment, offset, 1)}')
+
     case op-v128-load32-splat
       take alignment
       take offset
-      write-text(sink, 'v128.load32_splat{memarg-text(alignment, offset)}')
+      write-text(sink, 'v128.load32_splat{memarg-text(alignment, offset, 2)}')
+
     case op-v128-load64-splat
       take alignment
       take offset
-      write-text(sink, 'v128.load64_splat{memarg-text(alignment, offset)}')
+      write-text(sink, 'v128.load64_splat{memarg-text(alignment, offset, 3)}')
+
     case op-v128-store
       take alignment
       take offset
-      write-text(sink, 'v128.store{memarg-text(alignment, offset)}')
+      write-text(sink, 'v128.store{memarg-text(alignment, offset, 4)}')
+
     case op-v128-load32-lane
       take alignment
       take offset
       take lane
-      write-text(sink, 'v128.load32_lane{memarg-text(alignment, offset)} {lane}')
+
+      write-text sink
+        'v128.load32_lane{memarg-text(alignment, offset, 2)} {lane}'
+
     case op-v128-store32-lane
       take alignment
       take offset
       take lane
-      write-text(sink, 'v128.store32_lane{memarg-text(alignment, offset)} {lane}')
+
+      write-text sink
+        'v128.store32_lane{memarg-text(alignment, offset, 2)} {lane}'
+
     case op-v128-const
       take octets
-      flex pieces, make list
 
+      flex pieces, make list
       walk octets
         take octet
 
         pieces.push('{octet}')
 
       firm joined, pieces.join(' ')
+
       write-text(sink, 'v128.const i8x16 {joined}')
+
     case op-i8x16-shuffle
       take lanes
-      flex pieces, make list
 
+      flex pieces, make list
       walk lanes
         take lane
 
         pieces.push('{lane}')
 
       firm joined, pieces.join(' ')
+
       write-text(sink, 'i8x16.shuffle {joined}')
+
     case op-i8x16-splat
       write-text(sink, 'i8x16.splat')
     case op-i32x4-splat
@@ -678,7 +988,8 @@ task print-wasm-function-into, mark private
   write-text(sink, '(func')
 
   fork test, is-unequal(function-def.name, '')
-    hold write-text(sink, ' ${function-def.name}')
+    hold
+      write-text(sink, ' ${function-def.name}')
 
   write-text(sink, ' (type {function-def.type-index})')
   push-indent(sink)
@@ -693,7 +1004,7 @@ task print-wasm-function-into, mark private
       hook test, is-below(local-index, count-limit)
       hook step
         write-line(sink)
-        write-text(sink, '(local {wasm-value-type-text(local-decl.value-type)})')
+        write-text sink, '(local {wasm-value-type-text(local-decl.value-type)})'
         save local-index, add(local-index, 1)
 
   walk function-def.instructions
@@ -708,12 +1019,14 @@ task print-wasm-function-into, mark private
 
   back sink
 
-# Print an entire WebAssembly module specification in WAT text format.
+# Print an entire WebAssembly module specification in WAT text
+# format.
 task print-wasm-module
   take module-spec, like wasm-module-spec
   like text
 
   firm sink, make-text-sink()
+
   write-text(sink, '(module')
   push-indent(sink)
 
@@ -736,6 +1049,7 @@ task print-wasm-module
       write-text(sink, ' (result {wasm-value-type-text(result-type)})')
 
     write-text(sink, '))')
+
     save type-index, add(type-index, 1)
 
   walk module-spec.imports
@@ -748,22 +1062,28 @@ task print-wasm-module
       case import-func
         take type-index
         write-text(sink, '(func (type {type-index}))')
+
       case import-table
         take table
 
         fork
           case table.has-maximum
-            write-text(sink, '(table {table.minimum-elements} {table.maximum-elements} {wasm-value-type-text(table.element-type)})')
+            write-text sink
+              '(table {table.minimum-elements} {table.maximum-elements} {wasm-value-type-text(table.element-type)})'
           miss
-            write-text(sink, '(table {table.minimum-elements} {wasm-value-type-text(table.element-type)})')
+            write-text sink
+              '(table {table.minimum-elements} {wasm-value-type-text(table.element-type)})'
+
       case import-memory
         take memory
 
         fork
           case memory.has-maximum
-            write-text(sink, '(memory {memory.minimum-pages} {memory.maximum-pages})')
+            write-text sink
+              '(memory {memory.minimum-pages} {memory.maximum-pages})'
           miss
             write-text(sink, '(memory {memory.minimum-pages})')
+
       case import-global
         take value-type
         take is-mutable
@@ -783,9 +1103,11 @@ task print-wasm-module
 
     fork
       case table-spec.has-maximum
-        write-text(sink, '(table {table-spec.minimum-elements} {table-spec.maximum-elements} {wasm-value-type-text(table-spec.element-type)})')
+        write-text sink
+          '(table {table-spec.minimum-elements} {table-spec.maximum-elements} {wasm-value-type-text(table-spec.element-type)})'
       miss
-        write-text(sink, '(table {table-spec.minimum-elements} {wasm-value-type-text(table-spec.element-type)})')
+        write-text sink
+          '(table {table-spec.minimum-elements} {wasm-value-type-text(table-spec.element-type)})'
 
   walk module-spec.memories
     take memory-spec
@@ -794,7 +1116,8 @@ task print-wasm-module
 
     fork
       case memory-spec.has-maximum
-        write-text(sink, '(memory {memory-spec.minimum-pages} {memory-spec.maximum-pages})')
+        write-text sink
+          '(memory {memory-spec.minimum-pages} {memory-spec.maximum-pages})'
       miss
         write-text(sink, '(memory {memory-spec.minimum-pages})')
 
@@ -805,9 +1128,11 @@ task print-wasm-module
 
     fork
       case global-spec.is-mutable
-        write-text(sink, '(global (mut {wasm-value-type-text(global-spec.value-type)})')
+        write-text sink
+          '(global (mut {wasm-value-type-text(global-spec.value-type)})'
       miss
-        write-text(sink, '(global {wasm-value-type-text(global-spec.value-type)}')
+        write-text sink
+          '(global {wasm-value-type-text(global-spec.value-type)}'
 
     walk global-spec.init-instructions
       take instruction
@@ -827,6 +1152,9 @@ task print-wasm-module
 
     write-line(sink)
     write-text(sink, '(elem')
+
+    case is-above(element-segment.table-index, 0)
+      write-text(sink, ' (table {element-segment.table-index})')
 
     walk element-segment.offset-instructions
       take instruction
@@ -853,7 +1181,9 @@ task print-wasm-module
     take entry
 
     write-line(sink)
-    write-text(sink, '(export "{entry.name}" ({export-kind-text(entry.kind)} {entry.index}))')
+
+    write-text sink
+      '(export "{entry.name}" ({export-kind-text(entry.kind)} {entry.index}))'
 
   walk module-spec.data-segments
     take segment
@@ -864,7 +1194,8 @@ task print-wasm-module
       case segment.is-passive
         write-text(sink, '(data (; passive hex {to-hex(segment.payload)} ;))')
       miss
-        write-text(sink, '(data (i32.const {segment.memory-offset}) (; hex {to-hex(segment.payload)} ;))')
+        write-text sink
+          '(data (i32.const {segment.memory-offset}) (; hex {to-hex(segment.payload)} ;))'
 
   pop-indent(sink)
   write-line(sink)
