@@ -7,6 +7,9 @@
 # annotations, and fail-closed `fragment-gap` diagnostics (never
 # silent fallbacks).
 
+load @term/base/bit
+  find multiply-32
+
 load @term/base/bytes
   find from-text
   find to-byte-list
@@ -128,10 +131,15 @@ form loop-target-frame, mark hide
   link continue-block, like number
   link break-block, like number
 
-form guard-target-frame, mark hide
+form guard-target-frame
+  mark hide
+  mark shared
   link catch-block, like number
   link error-slot, like number
   link has-catch, like boolean
+  link error-type, like tir-type
+  link error-type-set, like boolean
+  link error-record-name, like text
 
 form deferred-global-init, mark hide
   link name, like text
@@ -189,6 +197,10 @@ form module-lower-context
     like hash
       like text
       like number
+  link global-record-names
+    like hash
+      like text
+      like text
   link native-modules
     like hash
       like text
@@ -532,6 +544,140 @@ task value-type-of, mark private
   like tir-type
 
   back context.value-types.get-or(value-id, make tir-type.i64)
+
+task clone-number-hash, mark private
+  take source
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex copied, make hash
+
+  walk source.keys()
+    take key
+    copied.set(key, source.get-or(key, 0))
+
+  back copied
+
+task clone-type-hash, mark private
+  take source
+    like hash
+      like text
+      like tir-type
+  like hash
+    like text
+    like tir-type
+
+  flex copied, make hash
+
+  walk source.keys()
+    take key
+    copied.set(key, source.get-or(key, make tir-type.i64))
+
+  back copied
+
+task tir-type-kind-tag, mark private
+  take value-type, like tir-type
+  like text
+
+  sift value-type
+    case i8
+      back 'i8'
+    case i16
+      back 'i16'
+    case i32
+      back 'i32'
+    case i64
+      back 'i64'
+    case u8
+      back 'u8'
+    case u16
+      back 'u16'
+    case u32
+      back 'u32'
+    case u64
+      back 'u64'
+    case f32
+      back 'f32'
+    case f64
+      back 'f64'
+    case bool
+      back 'bool'
+    case ptr
+      back 'ptr'
+    case void
+      back 'void'
+    case span
+      back 'span'
+    case array
+      back 'array'
+    case struct
+      back 'struct'
+    case simd-f32x4
+      back 'simd-f32x4'
+    case simd-u8x16
+      back 'simd-u8x16'
+
+task tir-type-same-kind, mark private
+  take left, like tir-type
+  take right, like tir-type
+  like boolean
+
+  back is-equal(tir-type-kind-tag(left), tir-type-kind-tag(right))
+
+task is-empty-record-constructor, mark private
+  take expr, like expression
+  take target-name, like text
+  like boolean
+
+  sift expr
+    case record
+      take name
+      take fields
+      take positional
+      back
+        and
+          is-equal(name, target-name)
+          and(is-equal(fields.length, 0), is-equal(positional.length, 0))
+    case array
+      take items
+      back and(is-equal(target-name, 'list'), is-equal(items.length, 0))
+    miss back false
+
+task emit-empty-list-new, mark private
+  take context, like function-lower-context
+  like number
+
+  firm init-cap-id
+    emit-instruction
+      bind context, context
+      bind op
+        make tir-op.const-int
+          bind value, 8
+          bind result-type, make tir-type.i64
+      bind result-type, make tir-type.i64
+      bind proven-safe, true
+      bind label, 'list-init-cap'
+  flex list-new-args, make list
+  list-new-args.push(init-cap-id)
+  save context.is-leaf, false
+
+  firm list-id
+    emit-instruction
+      bind context, context
+      bind op
+        make tir-op.call
+          bind callee, '__term_list_new'
+          bind arguments, list-new-args
+      bind result-type, tir-ptr-type()
+      bind proven-safe, false
+      bind label, 'list-new'
+
+  context.value-record-names.set(list-id, 'list')
+  back list-id
 
 task span-element-type, mark private
   take container-type, like tir-type
@@ -1965,6 +2111,7 @@ task resolve-receiver-method-mapping, mark private
     or
       is-equal(receiver-record, 'hash')
       is-equal(receiver-record, '__term_hash_table')
+  firm is-list-rec, is-equal(receiver-record, 'list')
 
   sift method-name
     case 'push'
@@ -1999,6 +2146,8 @@ task resolve-receiver-method-mapping, mark private
           bind runtime-name, '__term_hash_values'
           bind result-type, make tir-type.span, bind element, make tir-type.i64
     case 'slice'
+      fork test, is-list-rec
+        hold back make-stdlib-mapping('__term_list_slice', tir-ptr-type())
       fork test, is-u8-span
         hold back make-stdlib-mapping('__term_bytes_slice', make-u8-span-type())
       fork test, is-any-span
@@ -2006,7 +2155,7 @@ task resolve-receiver-method-mapping, mark private
       back
         make-stdlib-mapping
           bind runtime-name, '__term_list_slice'
-          bind result-type, make tir-type.span, bind element, make tir-type.i64
+          bind result-type, tir-ptr-type()
     case 'join'
       back make-stdlib-mapping('__term_list_join', make-u8-span-type())
     case 'trim'
@@ -2153,10 +2302,48 @@ task lower-special-math-op
         hold
           firm left-id, lower-expression(context, arguments.get(0))
           firm right-id, lower-expression(context, arguments.get(1))
-          firm op, make binary-op.times
+          firm left-32
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.trunc
+                  bind operand, left-id
+                  bind target-type, make tir-type.i32
+              bind result-type, make tir-type.i32
+              bind proven-safe, true
+              bind label, 'mul32-lhs'
+          firm right-32
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.trunc
+                  bind operand, right-id
+                  bind target-type, make tir-type.i32
+              bind result-type, make tir-type.i32
+              bind proven-safe, true
+              bind label, 'mul32-rhs'
+          firm prod-32
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.mul-unchecked
+                  bind left, left-32
+                  bind right, right-32
+              bind result-type, make tir-type.i32
+              bind proven-safe, true
+              bind label, 'mul32'
+          firm widened
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.sext
+                  bind operand, prod-32
+                  bind target-type, make tir-type.i64
+              bind result-type, make tir-type.i64
+              bind proven-safe, true
+              bind label, 'mul32-sext'
 
-          back
-            make some, bind value, emit-binary-op(context, op, left-id, right-id, line)
+          back make some, bind value, widened
 
     case 'pi'
       fork test, is-equal(arguments.length, 0)
@@ -2923,7 +3110,7 @@ task lower-expression
           get-args.push(idx-id)
           save context.is-leaf, false
 
-          back
+          firm global-id
             emit-instruction
               bind context, context
               bind op
@@ -2933,6 +3120,13 @@ task lower-expression
               bind result-type, global-type
               bind proven-safe, false
               bind label, 'global-{name}'
+
+          fork test, context.module-context.global-record-names.has(name)
+            hold
+              context.value-record-names.set global-id
+                context.module-context.global-record-names.get-or(name, '')
+
+          back global-id
 
       fork test, is-equal(name, 'pi')
         hold
@@ -3321,20 +3515,7 @@ task lower-expression
           not(context.module-context.record-table.has(name))
           is-equal(fields.length, 0)
           is-equal(positional.length, 0)
-        hold
-          flex empty-list-args, make list
-          save context.is-leaf, false
-
-          back
-            emit-instruction
-              bind context, context
-              bind op
-                make tir-op.call
-                  bind callee, '__term_list_new'
-                  bind arguments, empty-list-args
-              bind result-type, make tir-type.span, bind element, make tir-type.i64
-              bind proven-safe, false
-              bind label, 'list-new'
+        hold back emit-empty-list-new(context)
 
       fork test
         and
@@ -3629,6 +3810,12 @@ task lower-expression
     case array
       take items
       take type
+
+      # Empty `make list` mills to `expression.array` with 0 items;
+      # lower it to the dynamic heap list ABI (`__term_list_new(8)` -> `ptr`).
+      fork test, is-equal(items.length, 0)
+        hold back emit-empty-list-new(context)
+
       flex elem-type, make tir-type.i64
       flex lowered-items, make list
 
@@ -3818,6 +4005,25 @@ task lower-expression
           take idx-expr
           firm idx-id, lower-expression(context, idx-expr)
           firm target-type, value-type-of(context, target-id)
+
+          fork test, not(is-span-type(target-type))
+            hold
+              flex dyn-get-args, make list
+              dyn-get-args.push(target-id)
+              dyn-get-args.push(idx-id)
+              save context.is-leaf, false
+
+              back
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.call
+                      bind callee, '__term_list_get'
+                      bind arguments, dyn-get-args
+                  bind result-type, make tir-type.i64
+                  bind proven-safe, false
+                  bind label, 'call-__term_list_get'
+
           firm elem-type, span-element-type(target-type)
           firm elem-size, tir-type-byte-size(elem-type)
           firm elem-align, tir-type-alignment(elem-type)
@@ -3897,6 +4103,24 @@ task lower-expression
                       bind result-type, make tir-type.i64
                       bind proven-safe, true
                       bind label, 'span-len'
+
+              fork test
+                is-equal(context.value-record-names.get-or(target-id, ''), 'list')
+                hold
+                  flex list-len-args, make list
+                  list-len-args.push(target-id)
+                  save context.is-leaf, false
+
+                  back
+                    emit-instruction
+                      bind context, context
+                      bind op
+                        make tir-op.call
+                          bind callee, '__term_list_length'
+                          bind arguments, list-len-args
+                      bind result-type, make tir-type.i64
+                      bind proven-safe, false
+                      bind label, 'call-__term_list_length'
 
           firm rec-name, context.value-record-names.get-or(target-id, '')
           firm maybe-slot, lookup-field-slot(context.module-context, rec-name, name)
@@ -4090,9 +4314,9 @@ task lower-expression
 
     case await
       take expr
-      flex can-lower-sync, context.allow-sync-await
+      flex can-lower-sync, false
 
-      fork test, not(can-lower-sync)
+      fork test, context.allow-sync-await
         hold
           sift expr
             case call
@@ -4438,7 +4662,12 @@ task lower-statement
       take type
       firm init-id, lower-expression(context, init)
       firm inferred-type, value-type-of(context, init-id)
-      firm binding-type, maybe-type-to-tir(type, inferred-type)
+      firm init-record, context.value-record-names.get-or(init-id, '')
+      flex binding-type, maybe-type-to-tir(type, inferred-type)
+
+      fork test, is-equal(init-record, 'list')
+        hold
+          save binding-type, tir-ptr-type()
 
       fork test, mutable
         hold
@@ -4594,6 +4823,49 @@ task lower-statement
               take idx-expr
               firm idx-id, lower-expression(context, idx-expr)
               firm base-type, value-type-of(context, base-id)
+
+              fork test, not(is-span-type(base-type))
+                hold
+                  flex next-id, rhs-id
+
+                  sift op
+                    case set
+                      save next-id, rhs-id
+                    miss
+                      flex cur-args, make list
+                      cur-args.push(base-id)
+                      cur-args.push(idx-id)
+                      save context.is-leaf, false
+
+                      firm current-id
+                        emit-instruction
+                          bind context, context
+                          bind op
+                            make tir-op.call
+                              bind callee, '__term_list_get'
+                              bind arguments, cur-args
+                          bind result-type, make tir-type.i64
+                          bind proven-safe, false
+                          bind label, 'assign-list-get'
+
+                      save next-id, apply-assign-op(context, op, current-id, rhs-id, line)
+
+                  flex set-args, make list
+                  set-args.push(base-id)
+                  set-args.push(idx-id)
+                  set-args.push(next-id)
+                  save context.is-leaf, false
+
+                  emit-void-instruction
+                    bind context, context
+                    bind op
+                      make tir-op.call
+                        bind callee, '__term_list_set'
+                        bind arguments, set-args
+                    bind proven-safe, false
+                    bind label, 'assign-list-set'
+                  back
+
               firm elem-type, span-element-type(base-type)
               firm elem-size, tir-type-byte-size(elem-type)
               firm elem-align, tir-type-alignment(elem-type)
@@ -4868,24 +5140,45 @@ task lower-statement
       firm line, span.start.line
       firm span-id, lower-expression(context, iterable)
       firm span-type, value-type-of(context, span-id)
+      firm iterable-is-span, is-span-type(span-type)
       firm elem-type, span-element-type(span-type)
       firm elem-size, tir-type-byte-size(elem-type)
       firm elem-align, tir-type-alignment(elem-type)
       firm stride, tir-align-up(elem-size, elem-align)
-      firm ptr-id
-        emit-instruction
-          bind context, context
-          bind op, make tir-op.span-ptr, bind span-value, span-id
-          bind result-type, tir-typed-ptr(elem-type)
-          bind proven-safe, true
-          bind label, 'foreach-ptr'
-      firm len-id
-        emit-instruction
-          bind context, context
-          bind op, make tir-op.span-len, bind span-value, span-id
-          bind result-type, make tir-type.i64
-          bind proven-safe, true
-          bind label, 'foreach-len'
+      flex ptr-id, subtract(0, 1)
+      flex len-id, subtract(0, 1)
+
+      fork test, iterable-is-span
+        hold
+          save ptr-id
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.span-ptr, bind span-value, span-id
+              bind result-type, tir-typed-ptr(elem-type)
+              bind proven-safe, true
+              bind label, 'foreach-ptr'
+          save len-id
+            emit-instruction
+              bind context, context
+              bind op, make tir-op.span-len, bind span-value, span-id
+              bind result-type, make tir-type.i64
+              bind proven-safe, true
+              bind label, 'foreach-len'
+        miss
+          flex list-len-args, make list
+          list-len-args.push(span-id)
+          save context.is-leaf, false
+          save len-id
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.call
+                  bind callee, '__term_list_length'
+                  bind arguments, list-len-args
+              bind result-type, make tir-type.i64
+              bind proven-safe, false
+              bind label, 'foreach-list-len'
+
       firm zero-id
         emit-instruction
           bind context, context
@@ -4960,44 +5253,63 @@ task lower-statement
             bind else-arguments, empty-args
       switch-block(context, body-block)
 
-      fork test, is-index-line-elided(context, line)
-        hold
-          save context.module-context.elided-checks
-            add(context.module-context.elided-checks, 1)
-        miss
-          emit-void-instruction
-            bind context, context
-            bind op
-              make tir-op.bounds-check
-                bind index, idx-param
-                bind length, len-id
-            bind proven-safe, false
-            bind label, 'foreach-bounds'
+      flex elem-val, subtract(0, 1)
 
-      firm elem-addr
-        emit-instruction
-          bind context, context
-          bind op
-            make tir-op.gep
-              bind base, ptr-id
-              bind index, idx-param
-              bind stride, stride
-              bind field-offset, 0
-              bind field-name, ''
-          bind result-type, tir-typed-ptr(elem-type)
-          bind proven-safe, true
-          bind label, 'foreach-gep'
-      firm elem-val
-        emit-instruction
-          bind context, context
-          bind op
-            make tir-op.load
-              bind address, elem-addr
-              bind value-type, elem-type
-              bind alignment, elem-align
-          bind result-type, elem-type
-          bind proven-safe, true
-          bind label, item
+      fork test, iterable-is-span
+        hold
+          fork test, is-index-line-elided(context, line)
+            hold
+              save context.module-context.elided-checks
+                add(context.module-context.elided-checks, 1)
+            miss
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.bounds-check
+                    bind index, idx-param
+                    bind length, len-id
+                bind proven-safe, false
+                bind label, 'foreach-bounds'
+
+          firm elem-addr
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.gep
+                  bind base, ptr-id
+                  bind index, idx-param
+                  bind stride, stride
+                  bind field-offset, 0
+                  bind field-name, ''
+              bind result-type, tir-typed-ptr(elem-type)
+              bind proven-safe, true
+              bind label, 'foreach-gep'
+          save elem-val
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.load
+                  bind address, elem-addr
+                  bind value-type, elem-type
+                  bind alignment, elem-align
+              bind result-type, elem-type
+              bind proven-safe, true
+              bind label, item
+        miss
+          flex list-get-args, make list
+          list-get-args.push(span-id)
+          list-get-args.push(idx-param)
+          save context.is-leaf, false
+          save elem-val
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.call
+                  bind callee, '__term_list_get'
+                  bind arguments, list-get-args
+              bind result-type, make tir-type.i64
+              bind proven-safe, false
+              bind label, item
 
       context.immutable-bindings.set(item, elem-val)
 
@@ -5074,40 +5386,42 @@ task lower-statement
           back
 
       firm subject-id, lower-expression(context, subject)
+      firm subject-type, value-type-of(context, subject-id)
+      firm subject-is-text, is-u8-span-type(subject-type)
+      firm subject-is-record, context.value-record-names.has(subject-id)
       firm merge-block, create-block(context, 'match-merge')
       firm default-block, create-block(context, 'match-default')
       flex empty-args, make list
       flex is-variant-match, false
 
-      walk cases
-        take arm
+      fork test, not(subject-is-text)
+        hold
+          walk cases
+            take arm
 
-        fork test, context.module-context.variant-table.has(arm.label)
-          hold
-            save is-variant-match, true
+            fork test
+              and
+                not(is-string-type-maybe(arm.type))
+                context.module-context.variant-table.has(arm.label)
+              hold
+                save is-variant-match, true
 
       flex is-string-match, false
 
       fork test, and(not(is-variant-match), is-above(cases.length, 0))
         hold
-          firm subject-type, value-type-of(context, subject-id)
-
-          fork test, is-u8-span-type(subject-type)
+          fork test, subject-is-text
             hold
               save is-string-match, true
+            miss
+              fork test, not(subject-is-record)
+                hold
+                  walk cases
+                    take arm
 
-          walk cases
-            take arm
-
-            fork test, is-string-type-maybe(arm.type)
-              hold
-                save is-string-match, true
-
-            sift parse-integer-label(arm.label)
-              case none
-                save is-string-match, true
-              case some
-                save is-string-match, is-string-match
+                    fork test, is-string-type-maybe(arm.type)
+                      hold
+                        save is-string-match, true
 
       flex any-falls-through, false
 
@@ -5543,20 +5857,23 @@ task lower-statement
                   bind count, 1
                   bind byte-size, 16
                   bind alignment, 8
-              bind result-type, tir-typed-ptr(make tir-type.i64)
+              bind result-type, tir-ptr-type()
               bind proven-safe, true
               bind label, 'guard-error-slot'
           firm catch-block, create-block(context, 'guard-catch')
           firm merge-block, create-block(context, 'guard-merge')
           flex empty-args, make list
           flex any-falls-through, false
-
-          context.guard-stack.push
+          firm frame
             make guard-target-frame
               bind catch-block, catch-block
               bind error-slot, error-slot
               bind has-catch, true
+              bind error-type, make tir-type.i64
+              bind error-type-set, false
+              bind error-record-name, ''
 
+          context.guard-stack.push(frame)
           lower-statement-list(context, body)
           context.guard-stack.pop()
 
@@ -5572,23 +5889,47 @@ task lower-statement
 
           switch-block(context, catch-block)
 
+          firm saved-immut, clone-number-hash(context.immutable-bindings)
+          firm saved-mut-slots, clone-number-hash(context.mutable-slots)
+          firm saved-mut-types, clone-type-hash(context.mutable-slot-types)
+
           fork test, is-unequal(clause.name, '')
             hold
+              flex caught-type, make tir-type.i64
+
+              fork test, frame.error-type-set
+                hold
+                  save caught-type, frame.error-type
+
+              firm caught-align, tir-type-alignment(caught-type)
               firm caught-val
                 emit-instruction
                   bind context, context
                   bind op
                     make tir-op.load
                       bind address, error-slot
-                      bind value-type, make tir-type.i64
-                      bind alignment, 8
-                  bind result-type, make tir-type.i64
+                      bind value-type, caught-type
+                      bind alignment, caught-align
+                  bind result-type, caught-type
                   bind proven-safe, true
                   bind label, clause.name
+
+              fork test, context.mutable-slots.has(clause.name)
+                hold
+                  context.mutable-slots.remove(clause.name)
+                  context.mutable-slot-types.remove(clause.name)
+
+              fork test, is-unequal(frame.error-record-name, '')
+                hold
+                  context.value-record-names.set(caught-val, frame.error-record-name)
 
               context.immutable-bindings.set(clause.name, caught-val)
 
           lower-statement-list(context, clause.body)
+
+          save context.immutable-bindings, saved-immut
+          save context.mutable-slots, saved-mut-slots
+          save context.mutable-slot-types, saved-mut-types
 
           fork test, not(current-block(context).terminated)
             hold
@@ -5611,6 +5952,7 @@ task lower-statement
 
     case throw
       take value
+      take span, name throw-span
       firm err-val, lower-expression(context, value)
 
       fork test, is-above(context.guard-stack.length, 0)
@@ -5621,6 +5963,24 @@ task lower-statement
           fork test, top-frame.has-catch
             hold
               firm err-type, value-type-of(context, err-val)
+
+              fork test, top-frame.error-type-set
+                hold
+                  fork test, not(tir-type-same-kind(top-frame.error-type, err-type))
+                    hold
+                      record-fragment-gap context.module-context
+                        context.function-name
+                        'throw'
+                        'conflicting thrown value types inside single guard'
+                        throw-span.start.line
+                miss
+                  save top-frame.error-type, err-type
+                  save top-frame.error-type-set, true
+
+                  fork test, context.value-record-names.has(err-val)
+                    hold
+                      save top-frame.error-record-name
+                        context.value-record-names.get-or(err-val, '')
 
               emit-void-instruction
                 bind context, context
@@ -5771,7 +6131,52 @@ task expr-is-leaf-sync-async
         case none
           back true
 
-    miss back true
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take value, name inner
+
+            fork test, not(expr-is-leaf-sync-async(inner))
+              hold back false
+          miss turn next
+
+      back true
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        fork test
+          or
+            not(expr-is-leaf-sync-async(entry.key))
+            not(expr-is-leaf-sync-async(entry.value))
+          hold back false
+
+      back true
+
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+    case null
+      back true
+    case variable
+      back true
+
+    miss back false
 
 task stmts-are-leaf-sync-async
   mark private
@@ -5859,6 +6264,15 @@ task stmts-are-leaf-sync-async
         walk cases
           take arm
 
+          sift arm.guard
+            case some
+              take guard-expr
+
+              fork test, not(expr-is-leaf-sync-async(guard-expr))
+                hold back false
+            case none
+              firm ignored-arm-guard, 0
+
           fork test, not(stmts-are-leaf-sync-async(arm.body))
             hold back false
 
@@ -5908,7 +6322,24 @@ task stmts-are-leaf-sync-async
           case none
             firm ignored-ret, 0
 
-      miss turn next
+      case hold
+        take expr
+
+        fork test, not(expr-is-leaf-sync-async(expr))
+          hold back false
+
+      case break
+        turn next
+      case continue
+        turn next
+      case exit
+        turn next
+      case debug
+        turn next
+      case probe
+        turn next
+
+      miss back false
 
   back true
 
@@ -5999,7 +6430,7 @@ task try-fold-constant-int
                         case 'multiply'
                           back make some, bind value, multiply(lv, rv)
                         case 'multiply-32'
-                          back make some, bind value, multiply(lv, rv)
+                          back make some, bind value, multiply-32(lv, rv)
                         miss back make none
 
                     case none
@@ -6088,13 +6519,13 @@ task infer-global-tir-type, mark private
     case template
       back make-u8-span-type()
     case array
+      take items
+
+      fork test, is-equal(items.length, 0)
+        hold back tir-ptr-type()
+
       back make tir-type.span, bind element, make tir-type.i64
     case record
-      take name
-
-      fork test, is-equal(name, 'list')
-        hold back make tir-type.span, bind element, make tir-type.i64
-
       back tir-ptr-type()
     case call
       take callee
@@ -6386,6 +6817,7 @@ task lower-program-with-hints, mark roam
       bind global-bool-values, make hash
       bind global-rodata, make hash
       bind global-slot-indices, make hash
+      bind global-record-names, make hash
       bind native-modules, make hash
       bind deferred-globals, deferred-globals
       bind records, records
@@ -6460,79 +6892,82 @@ task lower-program-with-hints, mark roam
         take mutable
         take type
         firm slot-index, module-context.globals.length
+        flex folded, false
 
-        sift init
-          case integer
-            take value
-            firm g-type, maybe-type-to-tir(type, make tir-type.i64)
+        fork test, not(mutable)
+          hold
+            sift init
+              case integer
+                take value
+                firm g-type, maybe-type-to-tir(type, make tir-type.i64)
 
-            module-context.global-types.set(name, g-type)
-            module-context.global-values.set(name, value)
-            module-context.global-slot-indices.set(name, slot-index)
-            module-context.globals.push
-              make tir-global
-                bind name, name
-                bind global-type, g-type
-                bind mutable, mutable
-                bind initial-integer, value
-                bind initial-rodata, subtract(0, 1)
+                module-context.global-types.set(name, g-type)
+                module-context.global-values.set(name, value)
+                module-context.global-slot-indices.set(name, slot-index)
+                module-context.globals.push
+                  make tir-global
+                    bind name, name
+                    bind global-type, g-type
+                    bind mutable, mutable
+                    bind initial-integer, value
+                    bind initial-rodata, subtract(0, 1)
+                save folded, true
 
-          case float
-            take value
-            firm g-type, maybe-type-to-tir(type, make tir-type.f64)
+              case float
+                take value
+                firm g-type, maybe-type-to-tir(type, make tir-type.f64)
 
-            module-context.global-types.set(name, g-type)
-            module-context.global-float-values.set(name, value)
-            module-context.global-slot-indices.set(name, slot-index)
-            module-context.globals.push
-              make tir-global
-                bind name, name
-                bind global-type, g-type
-                bind mutable, mutable
-                bind initial-integer, 0
-                bind initial-rodata, subtract(0, 1)
+                module-context.global-types.set(name, g-type)
+                module-context.global-float-values.set(name, value)
+                module-context.global-slot-indices.set(name, slot-index)
+                module-context.globals.push
+                  make tir-global
+                    bind name, name
+                    bind global-type, g-type
+                    bind mutable, mutable
+                    bind initial-integer, 0
+                    bind initial-rodata, subtract(0, 1)
+                save folded, true
 
-          case boolean
-            take value
-            firm g-type, make tir-type.bool
-            flex init-int, 0
+              case boolean
+                take value
+                firm g-type, make tir-type.bool
+                flex init-int, 0
 
-            fork test, value
-              hold
-                save init-int, 1
+                fork test, value
+                  hold
+                    save init-int, 1
 
-            module-context.global-types.set(name, g-type)
-            module-context.global-bool-values.set(name, value)
-            module-context.global-slot-indices.set(name, slot-index)
-            module-context.globals.push
-              make tir-global
-                bind name, name
-                bind global-type, g-type
-                bind mutable, mutable
-                bind initial-integer, init-int
-                bind initial-rodata, subtract(0, 1)
+                module-context.global-types.set(name, g-type)
+                module-context.global-bool-values.set(name, value)
+                module-context.global-slot-indices.set(name, slot-index)
+                module-context.globals.push
+                  make tir-global
+                    bind name, name
+                    bind global-type, g-type
+                    bind mutable, mutable
+                    bind initial-integer, init-int
+                    bind initial-rodata, subtract(0, 1)
+                save folded, true
 
-          case string
-            take value
-            firm blob, intern-rodata-string(module-context, value)
-            firm g-type, make-u8-span-type()
+              case string
+                take value
+                firm blob, intern-rodata-string(module-context, value)
+                firm g-type, make-u8-span-type()
 
-            module-context.global-types.set(name, g-type)
-            module-context.global-rodata.set(name, blob.id)
-            module-context.global-slot-indices.set(name, slot-index)
-            module-context.globals.push
-              make tir-global
-                bind name, name
-                bind global-type, g-type
-                bind mutable, mutable
-                bind initial-integer, 0
-                bind initial-rodata, blob.id
+                module-context.global-types.set(name, g-type)
+                module-context.global-rodata.set(name, blob.id)
+                module-context.global-slot-indices.set(name, slot-index)
+                module-context.globals.push
+                  make tir-global
+                    bind name, name
+                    bind global-type, g-type
+                    bind mutable, mutable
+                    bind initial-integer, 0
+                    bind initial-rodata, blob.id
+                save folded, true
 
-          miss
-            flex folded, false
-
-            fork test, not(mutable)
-              hold
+              miss
                 sift try-fold-constant-int(module-context, init)
                   case some
                     take folded-int
@@ -6571,26 +7006,35 @@ task lower-program-with-hints, mark roam
                       case none
                         save folded, false
 
-            fork test, not(folded)
-              hold
-                firm inferred, infer-global-tir-type(module-context, init)
-                firm g-type, maybe-type-to-tir(type, inferred)
+        fork test, not(folded)
+          hold
+            firm inferred, infer-global-tir-type(module-context, init)
+            flex g-type, maybe-type-to-tir(type, inferred)
 
-                module-context.global-types.set(name, g-type)
-                module-context.global-slot-indices.set(name, slot-index)
-                module-context.globals.push
-                  make tir-global
-                    bind name, name
-                    bind global-type, g-type
-                    bind mutable, mutable
-                    bind initial-integer, 0
-                    bind initial-rodata, subtract(0, 1)
-                module-context.deferred-globals.push
-                  make deferred-global-init
-                    bind name, name
-                    bind initializer, init
-                    bind global-type, g-type
-                    bind mutable, mutable
+            fork test, is-empty-record-constructor(init, 'list')
+              hold
+                save g-type, tir-ptr-type()
+                module-context.global-record-names.set(name, 'list')
+
+            fork test, is-empty-record-constructor(init, 'hash')
+              hold
+                module-context.global-record-names.set(name, 'hash')
+
+            module-context.global-types.set(name, g-type)
+            module-context.global-slot-indices.set(name, slot-index)
+            module-context.globals.push
+              make tir-global
+                bind name, name
+                bind global-type, g-type
+                bind mutable, mutable
+                bind initial-integer, 0
+                bind initial-rodata, subtract(0, 1)
+            module-context.deferred-globals.push
+              make deferred-global-init
+                bind name, name
+                bind initializer, init
+                bind global-type, g-type
+                bind mutable, mutable
 
       case view
         take name
