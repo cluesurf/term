@@ -9,6 +9,10 @@ load @term/base/bit
   find bitwise-and
   find bitwise-or
   find shift-left
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find make-byte-builder
 
 load @term/base/bytes
   find bytes
@@ -44,6 +48,31 @@ form pe-subsystem
   case console
   case graphical
 
+# Section owning an internal PE symbol definition.
+form pe-section-kind
+  case text
+  case rdata
+  case data
+
+# Relocation kinds resolved directly into `.text`.
+form pe-relocation-kind
+  case x86-64-relative-32
+  case x86-64-absolute-64
+
+# Internal PE symbol definition for relocation resolution.
+form pe-symbol
+  link name, like text
+  link section, like pe-section-kind
+  link offset, like number
+
+# Internal relocation patched into `.text`.
+form pe-relocation
+  link kind, like pe-relocation-kind
+  link at-offset, like number
+  link target-symbol, like text
+  link addend, like number
+    fall 0
+
 # Input specification for emitting a PE32+ or PE32 executable.
 form pe-image-input
   link architecture, like pe-architecture
@@ -57,6 +86,10 @@ form pe-image-input
   link import-dll, like text
     fall 'kernel32.dll'
   link import-symbols, like list, like text
+  link symbols, like list, like pe-symbol
+    fall make list
+  link relocations, like list, like pe-relocation
+    fall make list
 
 # Emitted PE binary plus resolved section RVAs and IAT slot
 # RVAs.
@@ -67,6 +100,8 @@ form pe-emit-result
   link entry-rva, like number
   link text-rva, like number
   link rdata-rva, like number
+  link data-rva, like number
+    fall 0
   link idata-rva, like number
   link iat-rva, like number
   link iat-size, like number
@@ -74,6 +109,15 @@ form pe-emit-result
     like hash
       like text
       like number
+  link ok, like boolean
+    fall true
+  link diagnostics, like list, like text
+    fall make list
+
+# Internal result of applying PE text relocations.
+form pe-relocation-result, mark hide
+  link patched-text, like bytes
+  link diagnostics, like list, like text
 
 # PE/COFF format constants.
 firm pe-dos-header-size, 64
@@ -367,6 +411,139 @@ task build-pe-idata-section, mark private
       bind iat-byte-size, thunk-table-size
       bind slot-rvas, slot-rvas
 
+# Resolve a PE symbol's RVA from section RVAs.
+task resolve-pe-symbol-rva, mark private
+  take symbol, like pe-symbol
+  take text-rva, like number
+  take rdata-rva, like number
+  take data-rva, like number
+  like number
+
+  sift symbol.section
+    case text
+      back add(text-rva, symbol.offset)
+    case rdata
+      back add(rdata-rva, symbol.offset)
+    case data
+      back add(data-rva, symbol.offset)
+
+# Look up a PE symbol's RVA by name across internal sections and
+# IAT slots, returning `-1` if missing.
+task lookup-pe-symbol-rva, mark private
+  take symbols, like list, like pe-symbol
+  take iat-slot-rvas
+    like hash
+      like text
+      like number
+  take target-name, like text
+  take text-rva, like number
+  take rdata-rva, like number
+  take data-rva, like number
+  like number
+
+  walk symbols
+    take entry
+
+    fork test, is-equal(entry.name, target-name)
+      hold
+        back
+          resolve-pe-symbol-rva
+            bind symbol, entry
+            bind text-rva, text-rva
+            bind rdata-rva, rdata-rva
+            bind data-rva, data-rva
+
+  fork test, iat-slot-rvas.has(target-name)
+    hold
+      back iat-slot-rvas.get(target-name)
+
+  back -1
+
+# Patch internal `.rdata`/`.data`/`.text` RIP-relative and abs64
+# relocations into a copy of `text-bytes`.
+task apply-pe-relocations, mark private
+  take text-bytes, like bytes
+  take image-base, like number
+  take text-rva, like number
+  take rdata-rva, like number
+  take data-rva, like number
+  take iat-slot-rvas
+    like hash
+      like text
+      like number
+  take symbols, like list, like pe-symbol
+  take relocations, like list, like pe-relocation
+  like pe-relocation-result
+
+  flex diagnostics, like list, like text
+    make list
+
+  fork test, is-equal(relocations.length, 0)
+    hold
+      back
+        make pe-relocation-result
+          bind patched-text, text-bytes
+          bind diagnostics, diagnostics
+
+  firm builder, make-byte-builder()
+
+  builder.append(text-bytes)
+
+  walk relocations
+    take relocation
+    firm target-rva
+      lookup-pe-symbol-rva
+        bind symbols, symbols
+        bind iat-slot-rvas, iat-slot-rvas
+        bind target-name, relocation.target-symbol
+        bind text-rva, text-rva
+        bind rdata-rva, rdata-rva
+        bind data-rva, data-rva
+
+    fork test, is-below(target-rva, 0)
+      hold
+        diagnostics.push 'unresolved PE relocation symbol "{relocation.target-symbol}" at .text+{relocation.at-offset}'
+      miss
+        firm patch-rva, add(text-rva, relocation.at-offset)
+        firm resolved-rva, add(target-rva, relocation.addend)
+
+        sift relocation.kind
+          case x86-64-relative-32
+            firm delta, subtract(resolved-rva, add(patch-rva, 4))
+            firm delta-u32, bitwise-and(delta, 4294967295)
+
+            builder.set-byte(relocation.at-offset, bitwise-and(delta-u32, 255))
+            builder.set-byte add(relocation.at-offset, 1)
+              bitwise-and(unsigned-shift-right(delta-u32, 8), 255)
+            builder.set-byte add(relocation.at-offset, 2)
+              bitwise-and(unsigned-shift-right(delta-u32, 16), 255)
+            builder.set-byte add(relocation.at-offset, 3)
+              bitwise-and(unsigned-shift-right(delta-u32, 24), 255)
+
+          case x86-64-absolute-64
+            firm resolved-va, add(image-base, resolved-rva)
+
+            builder.set-byte(relocation.at-offset, bitwise-and(resolved-va, 255))
+            builder.set-byte add(relocation.at-offset, 1)
+              bitwise-and(unsigned-shift-right(resolved-va, 8), 255)
+            builder.set-byte add(relocation.at-offset, 2)
+              bitwise-and(unsigned-shift-right(resolved-va, 16), 255)
+            builder.set-byte add(relocation.at-offset, 3)
+              bitwise-and(unsigned-shift-right(resolved-va, 24), 255)
+            builder.set-byte add(relocation.at-offset, 4)
+              bitwise-and(unsigned-shift-right(resolved-va, 32), 255)
+            builder.set-byte add(relocation.at-offset, 5)
+              bitwise-and(unsigned-shift-right(resolved-va, 40), 255)
+            builder.set-byte add(relocation.at-offset, 6)
+              bitwise-and(unsigned-shift-right(resolved-va, 48), 255)
+            builder.set-byte add(relocation.at-offset, 7)
+              bitwise-and(unsigned-shift-right(resolved-va, 56), 255)
+
+  back
+    make pe-relocation-result
+      bind patched-text, builder.finish()
+      bind diagnostics, diagnostics
+
 # Emit a complete Windows PE32+ (64-bit) or PE32 (32-bit)
 # executable with DOS stub, COFF/Optional headers, `.text`,
 # `.rdata`, `.idata` (minimal `kernel32.dll` IAT), and optional
@@ -476,6 +653,36 @@ task emit-pe-executable
   firm size-of-initialized-data, add(add(rdata-raw-size, idata-raw-size), data-raw-size)
   firm entry-rva, add(text-rva, input.entry-offset)
   firm iat-rva, add(idata-rva, idata-info.iat-relative-offset)
+  firm relocation-result
+    apply-pe-relocations
+      bind text-bytes, input.text-bytes
+      bind image-base, image-base
+      bind text-rva, text-rva
+      bind rdata-rva, rdata-rva
+      bind data-rva, data-rva
+      bind iat-slot-rvas, idata-info.slot-rvas
+      bind symbols, input.symbols
+      bind relocations, input.relocations
+
+  fork test, is-above(relocation-result.diagnostics.length, 0)
+    hold
+      back
+        make pe-emit-result
+          bind binary, from-text('')
+          bind is-pe32-plus, is-pe32-plus
+          bind image-base, image-base
+          bind entry-rva, entry-rva
+          bind text-rva, text-rva
+          bind rdata-rva, rdata-rva
+          bind data-rva, data-rva
+          bind idata-rva, idata-rva
+          bind iat-rva, iat-rva
+          bind iat-size, idata-info.iat-byte-size
+          bind iat-slot-rvas, idata-info.slot-rvas
+          bind ok, false
+          bind diagnostics, relocation-result.diagnostics
+
+  firm patched-text, relocation-result.patched-text
   firm sink, make-byte-sink()
 
   # 64-byte DOS Header ('MZ' + e_lfanew = 0x80)
@@ -617,7 +824,7 @@ task emit-pe-executable
 
   # Section Payloads (each padded to FileAlignment = 512)
   pe-pad-to(sink, text-raw-offset)
-  write-bytes(sink, input.text-bytes)
+  write-bytes(sink, patched-text)
   pe-pad-to(sink, add(text-raw-offset, text-raw-size))
   pe-pad-to(sink, rdata-raw-offset)
   write-bytes(sink, input.rdata-bytes)
@@ -640,10 +847,13 @@ task emit-pe-executable
       bind entry-rva, entry-rva
       bind text-rva, text-rva
       bind rdata-rva, rdata-rva
+      bind data-rva, data-rva
       bind idata-rva, idata-rva
       bind iat-rva, iat-rva
       bind iat-size, idata-info.iat-byte-size
       bind iat-slot-rvas, idata-info.slot-rvas
+      bind ok, true
+      bind diagnostics, relocation-result.diagnostics
 
 # Read a 16-bit little-endian unsigned integer from `buffer` at
 # `offset`.
