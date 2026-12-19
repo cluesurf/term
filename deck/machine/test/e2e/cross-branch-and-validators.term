@@ -1,0 +1,3283 @@
+# Live ARM64 Globals, IEEE-754 Math, and Post-Pass Invariant
+# Verifier Suite (@term/machine).
+#
+# Verifies end-to-end across lowering, optimization, register
+# allocation, freestanding leaves, and signed Apple Silicon
+# Mach-O emission:
+#   1. Raw Term 4.0 source with mutable module-level `flex`
+#      integer and `f64` globals compiled through `compile-text`
+#      -> `lower-program` -> `compile-program-units` -> LIVE ARM64
+#      execution verifying `__term_module_init`, `__term_global_get`,
+#      and `__term_global_set`.
+#   2. LIVE ARM64 execution of `cos(NaN)`, `cos(+Inf)`,
+#      `cos(-Inf)`, `sin(-Inf)`, and `pow(-1.0, 2^52 + 1) == -1.0`
+#      vs `pow(-1.0, 2^53) == 1.0` (IEEE-754 parity cutoff).
+#   3. Fail-closed `tir/lower` and `driver/program` diagnostics for
+#      unsupported runtime-initialized `flex` and `firm` global types,
+#      structural type equality across `array`/`span`/`struct`/`ptr`,
+#      16-byte `guard-error-slot` alignment, conflicting nested thrown
+#      types inside a single `guard`, and `> 16`-byte thrown values.
+#   4. `optimize/check-alloc` positive validation on real LSRA and
+#      Tier 1 IRC allocations plus planted-fault mutation tests.
+#   5. `optimize/check-reshape` positive validation on real
+#      lowered and optimized TIR modules plus planted-fault
+#      mutation tests.
+#   6. Win64 callee-saved XMM prologue/epilogue save/restore emission
+#      and `__term_pow` 32-byte Win64 shadow space.
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/file
+  find write-bytes
+
+load @term/base/file/permission
+  find write, name write-permission
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/compiler/compile/minting/base
+  find mill
+  find mill-result
+
+load @term/compiler/compile/node
+  find assign-op
+  find catch-clause
+  find expression
+  find field-value
+  find float-type
+  find form-field
+  find function-param
+  find generic-param
+  find number-type
+  find statement
+  find statement-branch
+  find type
+
+load @term/compiler/compile/program/entry
+  find compile-text
+  find text-request
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+
+load ../../code/driver/emit-aarch64
+  find allocated-lir-function
+  find emit-a64-function
+
+load ../../code/driver/emit-x86-64
+  find emit-x64-function
+
+load ../../code/driver/program
+  find compile-program-units
+  find make-statement-unit
+  find program-compile-options
+  find program-compile-result
+  find program-source-unit
+
+load ../../code/driver/select
+  find select-tir-module-to-lir
+
+load ../../code/emit/macho
+  find verify-macho-code-signature
+
+load ../../code/isa/x86-64/print
+  find print-x64-function
+
+load ../../code/lir/form
+  find cond-code
+  find lir-block
+  find lir-function
+  find lir-inst
+  find lir-op
+  find lir-param
+  find make-inst
+  find make-vreg
+  find make-vreg-fixed
+  find operand
+  find reg-class
+  find target-aarch64-darwin
+  find target-x86-64-linux
+  find target-x86-64-windows
+  find trap-kind
+  find vreg
+
+load ../../code/optimize/check-alloc
+  find alloc-check-result
+  find alloc-violation
+  find verify-allocation-result
+
+load ../../code/optimize/check-reshape
+  find reshape-check-result
+  find reshape-violation
+  find verify-tir-function
+  find verify-tir-module
+
+load ../../code/regalloc/coalesce
+  find allocate-coalescing
+
+load ../../code/regalloc/linear-scan
+  find alloc-result
+  find allocate-linear-scan
+  find reg-assignment
+  find rewrite-allocated-function
+
+load ../../code/runtime/freestanding-leaves
+  find build-x64-freestanding-leaf
+
+load ../../code/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-field-type
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-terminator
+  find tir-type
+  find tir-typed-ptr
+
+load ../../code/tir/loop-opt
+  find optimize-loops-module
+
+load ../../code/tir/lower
+  find lower-program
+  find tir-type-structurally-equal
+
+load ../../code/tir/pass
+  find optimize-tir-module-with-report
+
+# ---- Helpers ----
+
+task newline-text, mark private
+  like text
+
+  flex codes, like list, like number
+    make list
+
+  codes.push(10)
+  back from-runes(codes)
+
+task make-span-1, mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'live-validator-test.term'
+      bind start, origin
+      bind end, origin
+
+task parse-and-mill, mark private
+  take file-name, like text
+  take lines, like list, like text
+  like mill-result
+
+  firm source-text, join(lines, newline-text())
+
+  firm parsed
+    parse
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  case not(parsed.ok)
+    flex empty-program, like list, like statement
+      make list
+
+    back
+      make mill-result
+        bind ok, false
+        bind program, empty-program
+        bind twins, make list
+        bind diagnostics, parsed.diagnostics
+
+  back
+    mill parsed.tree
+      file-name
+      make none
+      false
+
+task compile-for-target
+  mark private
+  mark roam
+  take module-name, like text
+  take statements, like list, like statement
+  take target-name, like text
+  like program-compile-result
+
+  flex no-deps, like list, like text
+    make list
+
+  flex units, like list, like program-source-unit
+    make list
+
+  units.push
+    make-statement-unit(module-name, '{module-name}.term', no-deps, statements)
+
+  firm options
+    make program-compile-options
+      bind target-name, target-name
+      bind entry-name, 'main'
+      bind tier, 1
+      bind unroll-factor, 2
+      bind enable-loop-opt, true
+      bind enable-vectorize, true
+      bind enable-scheduler, true
+      bind enable-syscalls, true
+      bind tiny-elf, false
+      bind hot-patch-slots, false
+      bind emit-assembly, false
+
+  back compile-program-units(units, options)
+
+task write-and-run-a64
+  mark private
+  mark unsafe
+  take prefix, like text
+  take name, like text
+  take binary, like bytes
+  like wait-result
+
+  firm folder, temp-folder(prefix)
+  firm bin-path, '{folder}/{name}'
+
+  write-bytes(bin-path, binary)
+  write-permission(bin-path, 493)
+
+  flex verify-args, like list, like text
+    make list
+
+  verify-args.push('--verify')
+  verify-args.push('--strict')
+  verify-args.push(bin-path)
+
+  firm sign-check, run-wait('/usr/bin/codesign', verify-args, '')
+
+  case is-unequal(sign-check.code, 0)
+    back sign-check
+
+  flex empty-args, like list, like text
+    make list
+
+  back run-wait(bin-path, empty-args, '')
+
+task has-gap-with, mark private
+  take module, like tir-module
+  take construct, like text
+  take reason-part, like text
+  like boolean
+
+  walk module.fragment-gaps
+    take gap
+
+    fork test
+      and
+        is-equal(gap.construct, construct)
+        text-contains(gap.reason, reason-part)
+      hold back true
+
+  back false
+
+task has-alloc-violation, mark private
+  take result, like alloc-check-result
+  take kind, like text
+  like boolean
+
+  walk result.violations
+    take item
+
+    case is-equal(item.kind, kind)
+      back true
+
+  back false
+
+task has-reshape-violation, mark private
+  take result, like reshape-check-result
+  take kind, like text
+  like boolean
+
+  walk result.violations
+    take item
+
+    case is-equal(item.kind, kind)
+      back true
+
+  back false
+
+task clone-assignments, mark private
+  take source
+    like hash
+      like number
+      like reg-assignment
+  like hash
+    like number
+    like reg-assignment
+
+  flex copy, make hash
+
+  firm fallback
+    make reg-assignment.assigned-preg, bind preg, subtract(0, 1)
+
+  walk source.keys()
+    take key
+
+    copy.set(key, source.get-or(key, fallback))
+
+  back copy
+
+task make-imm-lir, mark private
+  take id, like number
+  take dst, like vreg
+  take imm-val, like number
+  like lir-inst
+
+  flex defs, make list
+  defs.push(dst)
+
+  flex ops, make list
+
+  ops.push make operand.reg, bind value, dst
+
+  ops.push
+    make operand.imm
+      bind value, imm-val
+      bind width, dst.width
+
+  back
+    make-inst
+      bind id, id
+      bind op, make lir-op.mov-imm
+      bind defs, defs
+      bind uses, make list
+      bind operands, ops
+      bind width, dst.width
+
+task make-add-lir, mark private
+  take id, like number
+  take dst, like vreg
+  take left, like vreg
+  take right, like vreg
+  like lir-inst
+
+  flex defs, make list
+  defs.push(dst)
+
+  flex uses, make list
+
+  uses.push(left)
+  uses.push(right)
+
+  flex ops, make list
+
+  ops.push make operand.reg, bind value, dst
+  ops.push make operand.reg, bind value, left
+  ops.push make operand.reg, bind value, right
+
+  back
+    make-inst
+      bind id, id
+      bind op, make lir-op.add
+      bind defs, defs
+      bind uses, uses
+      bind operands, ops
+      bind width, dst.width
+
+task make-ret-lir, mark private
+  take id, like number
+  take val, like vreg
+  like lir-inst
+
+  flex uses, make list
+  uses.push(val)
+
+  flex ops, make list
+
+  ops.push make operand.reg, bind value, val
+
+  back
+    make-inst
+      bind id, id
+      bind op, make lir-op.ret
+      bind defs, make list
+      bind uses, uses
+      bind operands, ops
+      bind width, val.width
+
+task make-single-block-lir, mark private
+  take name, like text
+  take insts, like list, like lir-inst
+  take next-vreg-id, like number
+  take next-inst-id, like number
+  like lir-function
+
+  flex blocks, make list
+
+  blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  back
+    make lir-function
+      bind name, name
+      bind params, make list
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, blocks
+      bind next-vreg-id, next-vreg-id
+      bind next-inst-id, next-inst-id
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+# ---- Test 1: Raw Term 4.0 module globals & mutable i64/f64 globals live on ARM64 ----
+
+test '1. raw Term 4.0 and mutable i64/f64 globals run live on ARM64 Mach-O'
+  # 1A. Raw Term 4.0 source with runtime-initialized
+  # module-level integer and f64 globals compiled end-to-end
+  # through compile-text -> lower-program ->
+  # compile-program-units -> ARM64 Mach-O.
+  flex lines, like list, like text
+    make list
+
+  lines.push('task compute-base')
+  lines.push('  take seed, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  back add(multiply(seed, 3), 2)')
+  lines.push('')
+  lines.push('task compute-scale')
+  lines.push('  take seed, like float')
+  lines.push('  like float')
+  lines.push('')
+  lines.push('  back add(seed, 2.0)')
+  lines.push('')
+  lines.push('firm base-count, compute-base(10)')
+  lines.push('firm scale-factor, compute-scale(1.5)')
+  lines.push('')
+  lines.push('task read-scaled')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  fork test, is-equal(multiply(scale-factor, 4.0), 14.0)')
+  lines.push('    hold back 14')
+  lines.push('  back 0')
+  lines.push('')
+  lines.push('task main')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  back add(base-count, read-scaled())')
+
+  firm source-text, '{join(lines, newline-text())}{newline-text()}'
+
+  firm compiled
+    compile-text(text-request('live-globals.term', source-text))
+
+  want compiled.ok
+  want is-equal(compiled.diagnostics.length, 0)
+
+  firm lowered, lower-program('live-globals', compiled.program)
+
+  want is-equal(lowered.fragment-gaps.length, 0)
+
+  firm reshape-ok, verify-tir-module(lowered)
+
+  want reshape-ok.ok
+  want is-above(reshape-ok.checked-blocks, 0)
+  want is-above(reshape-ok.checked-instructions, 0)
+
+  firm a64
+    compile-for-target
+      bind module-name, 'live-globals'
+      bind statements, compiled.program
+      bind target-name, 'aarch64-darwin'
+
+  want a64.ok
+  want a64.signature-verified
+  want a64.audit-passed
+  want verify-macho-code-signature(a64.binary)
+
+  # base-count = 10 * 3 + 2 = 32, scale-factor = 1.5 + 2.0 = 3.5
+  # -> 3.5 * 4.0 = 14 -> exit 46
+  firm run-res
+    write-and-run-a64
+      bind prefix, 'term-live-globals-'
+      bind name, 'live-globals'
+      bind binary, a64.binary
+
+  want is-equal(run-res.signal, 0)
+  want is-equal(run-res.code, 46)
+
+  # 1B. Mutable module-level `statement.let` (i64 + f64) mutated
+  # across functions via __term_module_init + __term_global_set +
+  # __term_global_get + f64<->i64 bitcast LIVE on ARM64!
+  flex no-params, like list, like function-param
+    make list
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  flex bump-body, like list, like statement
+    make list
+
+  bump-body.push
+    make statement.assign
+      bind target
+        make expression.variable
+          bind name, 'counter'
+          bind span, make-span-1()
+      bind op, make assign-op.add
+      bind value
+        make expression.integer
+          bind value, 7
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  bump-body.push
+    make statement.assign
+      bind target
+        make expression.variable
+          bind name, 'factor'
+          bind span, make-span-1()
+      bind op, make assign-op.add
+      bind value
+        make expression.float
+          bind value, 2.0
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex mul-args, like list, like expression
+    make list
+
+  mul-args.push
+    make expression.variable
+      bind name, 'factor'
+      bind span, make-span-1()
+
+  mul-args.push
+    make expression.float
+      bind value, 4.0
+      bind span, make-span-1()
+
+  flex to-num-args, like list, like expression
+    make list
+
+  to-num-args.push
+    make expression.call
+      bind callee
+        make expression.variable
+          bind name, 'multiply'
+          bind span, make-span-1()
+      bind args, mul-args
+      bind span, make-span-1()
+
+  bump-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.call
+            bind callee
+              make expression.variable
+                bind name, 'to-number'
+                bind span, make-span-1()
+            bind args, to-num-args
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push
+    make statement.assign
+      bind target
+        make expression.variable
+          bind name, 'counter'
+          bind span, make-span-1()
+      bind op, make assign-op.add
+      bind value
+        make expression.integer
+          bind value, 15
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  main-body.push
+    make statement.let
+      bind name, 'scaled'
+      bind init
+        make expression.call
+          bind callee
+            make expression.variable
+              bind name, 'bump-globals'
+              bind span, make-span-1()
+          bind args, make list
+          bind span, make-span-1()
+      bind mutable, false
+      bind span, make-span-1()
+
+  flex sum-args, like list, like expression
+    make list
+
+  sum-args.push
+    make expression.variable
+      bind name, 'counter'
+      bind span, make-span-1()
+
+  sum-args.push
+    make expression.variable
+      bind name, 'scaled'
+      bind span, make-span-1()
+
+  main-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.call
+            bind callee
+              make expression.variable
+                bind name, 'add'
+                bind span, make-span-1()
+            bind args, sum-args
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex mut-prog, like list, like statement
+    make list
+
+  mut-prog.push
+    make statement.let
+      bind name, 'counter'
+      bind type, make some, number-type()
+      bind init
+        make expression.integer
+          bind value, 10
+          bind span, make-span-1()
+      bind mutable, true
+      bind span, make-span-1()
+
+  mut-prog.push
+    make statement.let
+      bind name, 'factor'
+      bind type, make some, float-type()
+      bind init
+        make expression.float
+          bind value, 1.5
+          bind span, make-span-1()
+      bind mutable, true
+      bind span, make-span-1()
+
+  mut-prog.push
+    make statement.function
+      bind name, 'bump-globals'
+      bind params, no-params
+      bind body, bump-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  mut-prog.push
+    make statement.function
+      bind name, 'main'
+      bind params, no-params
+      bind body, main-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  firm mut-lowered, lower-program('mut-live-globals', mut-prog)
+
+  want is-equal(mut-lowered.fragment-gaps.length, 0)
+  want verify-tir-module(mut-lowered).ok
+
+  firm mut-a64
+    compile-for-target
+      bind module-name, 'mut-live-globals'
+      bind statements, mut-prog
+      bind target-name, 'aarch64-darwin'
+
+  want mut-a64.ok
+  want mut-a64.signature-verified
+  want mut-a64.audit-passed
+  want verify-macho-code-signature(mut-a64.binary)
+
+  # counter: 10 + 15 + 7 = 32, factor: (1.5 + 2.0) * 4.0 = 14 ->
+  # exit 46
+  firm mut-run
+    write-and-run-a64
+      bind prefix, 'term-mut-globals-'
+      bind name, 'mut-live-globals'
+      bind binary, mut-a64.binary
+
+  want is-equal(mut-run.signal, 0)
+  want is-equal(mut-run.code, 46)
+
+# ---- Test 2: Live ARM64 cos/sin Inf/NaN and pow 2^52+1 vs 2^53 parity ----
+
+test '2. cos/sin Inf/NaN and pow 2^52+1 vs 2^53 parity run live on ARM64'
+  flex lines, like list, like text
+    make list
+
+  lines.push('task main')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  firm zero, 0.0')
+  lines.push('  firm one, 1.0')
+  lines.push('  firm neg-one, subtract(0.0, 1.0)')
+  lines.push('  firm nan-val, divide(zero, zero)')
+  lines.push('  firm pos-inf, divide(one, zero)')
+  lines.push('  firm neg-inf, divide(neg-one, zero)')
+  lines.push('')
+  lines.push('  firm c-nan, __term_cos(nan-val)')
+  lines.push('  fork test, is-equal(c-nan, c-nan)')
+  lines.push('    hold back 11')
+  lines.push('')
+  lines.push('  firm c-pinf, __term_cos(pos-inf)')
+  lines.push('  fork test, is-equal(c-pinf, c-pinf)')
+  lines.push('    hold back 12')
+  lines.push('')
+  lines.push('  firm c-ninf, __term_cos(neg-inf)')
+  lines.push('  fork test, is-equal(c-ninf, c-ninf)')
+  lines.push('    hold back 13')
+  lines.push('')
+  lines.push('  firm s-ninf, __term_sin(neg-inf)')
+  lines.push('  fork test, is-equal(s-ninf, s-ninf)')
+  lines.push('    hold back 14')
+  lines.push('')
+
+  # Verify high-exponent IEEE-754 parity cutoff
+  lines.push('  firm two-pow-52, 4503599627370496.0')
+  lines.push('  firm odd-high, add(two-pow-52, 1.0)')
+  lines.push('  firm two-pow-53, multiply(two-pow-52, 2.0)')
+  lines.push('  firm p-odd, __term_pow(neg-one, odd-high)')
+  lines.push('  fork test, is-unequal(p-odd, neg-one)')
+  lines.push('    hold back 15')
+  lines.push('')
+  lines.push('  firm p-even, __term_pow(neg-one, two-pow-53)')
+  lines.push('  fork test, is-unequal(p-even, one)')
+  lines.push('    hold back 16')
+  lines.push('')
+  lines.push('  back 0')
+
+  firm milled, parse-and-mill('ieee-parity.term', lines)
+
+  want milled.ok
+  want is-equal(milled.diagnostics.length, 0)
+
+  firm a64
+    compile-for-target
+      bind module-name, 'ieee-parity'
+      bind statements, milled.program
+      bind target-name, 'aarch64-darwin'
+
+  want a64.ok
+  want a64.signature-verified
+  want a64.audit-passed
+  want verify-macho-code-signature(a64.binary)
+
+  firm run-res
+    write-and-run-a64
+      bind prefix, 'term-ieee-parity-'
+      bind name, 'ieee-parity'
+      bind binary, a64.binary
+
+  want is-equal(run-res.signal, 0)
+  want is-equal(run-res.code, 0)
+
+  firm x64
+    compile-for-target
+      bind module-name, 'ieee-parity'
+      bind statements, milled.program
+      bind target-name, 'x86-64-linux'
+
+  want x64.ok
+  want x64.wx-verified
+  want x64.audit-passed
+
+# ---- Test 3: Fail-closed mutable globals & guard/throw checks ----
+
+test '3. fail closed on non-scalar globals, conflicting throws, and >16B throws'
+  flex no-params, like list, like function-param
+    make list
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  # 3A. Mutable f32, array<i64,4>, and span<i64> globals fail
+  # closed in tir/lower
+  flex f32-type-args, like list, like type
+    make list
+
+  flex arr-type-args, like list, like type
+    make list
+
+  arr-type-args.push(number-type())
+
+  flex arr-val-args, like list, like expression
+    make list
+
+  arr-val-args.push
+    make expression.integer
+      bind value, 4
+      bind span, make-span-1()
+
+  firm f32-ast-type
+    make type.named
+      bind name, 'f32'
+      bind args, f32-type-args
+      bind value-args, make list
+      bind alias, make none
+
+  firm arr4-ast-type
+    make type.named
+      bind name, 'array'
+      bind args, arr-type-args
+      bind value-args, arr-val-args
+      bind alias, make none
+
+  flex arr-items, like list, like expression
+    make list
+
+  arr-items.push
+    make expression.integer
+      bind value, 1
+      bind span, make-span-1()
+
+  arr-items.push
+    make expression.integer
+      bind value, 2
+      bind span, make-span-1()
+
+  flex bad-global-prog, like list, like statement
+    make list
+
+  bad-global-prog.push
+    make statement.let
+      bind name, 'bad-f32'
+      bind type, make some, f32-ast-type
+      bind init
+        make expression.float
+          bind value, 1.0
+          bind span, make-span-1()
+      bind mutable, true
+      bind span, make-span-1()
+
+  bad-global-prog.push
+    make statement.let
+      bind name, 'bad-arr4'
+      bind type, make some, arr4-ast-type
+      bind init
+        make expression.integer
+          bind value, 0
+          bind span, make-span-1()
+      bind mutable, true
+      bind span, make-span-1()
+
+  bad-global-prog.push
+    make statement.let
+      bind name, 'bad-span-i64'
+      bind init
+        make expression.array
+          bind items, arr-items
+          bind span, make-span-1()
+      bind mutable, true
+      bind span, make-span-1()
+
+  firm bad-globals-tir, lower-program('bad-globals', bad-global-prog)
+
+  want is-minimum(bad-globals-tir.fragment-gaps.length, 3)
+  want
+    has-gap-with
+      bind module, bad-globals-tir
+      bind construct, 'mutable-global-type'
+      bind reason-part, 'bad-f32'
+  want
+    has-gap-with
+      bind module, bad-globals-tir
+      bind construct, 'mutable-global-type'
+      bind reason-part, 'bad-arr4'
+  want
+    has-gap-with
+      bind module, bad-globals-tir
+      bind construct, 'mutable-global-type'
+      bind reason-part, 'bad-span-i64'
+
+  # Mutable text (span<u8>) global fails closed in
+  # driver/program before native emission
+  flex text-main-body, like list, like statement
+    make list
+
+  text-main-body.push
+    make statement.assign
+      bind target
+        make expression.variable
+          bind name, 'greeting'
+          bind span, make-span-1()
+      bind op, make assign-op.set
+      bind value
+        make expression.string
+          bind value, 'world'
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  text-main-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 0
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex text-global-prog, like list, like statement
+    make list
+
+  text-global-prog.push
+    make statement.let
+      bind name, 'greeting'
+      bind init
+        make expression.string
+          bind value, 'hello'
+          bind span, make-span-1()
+      bind mutable, true
+      bind span, make-span-1()
+
+  text-global-prog.push
+    make statement.function
+      bind name, 'main'
+      bind params, no-params
+      bind body, text-main-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  # Mutable text (span<u8>) global fails closed in BOTH
+  # tir/lower and driver/program
+  firm text-global-tir, lower-program('mut-text-global', text-global-prog)
+
+  want
+    has-gap-with
+      bind module, text-global-tir
+      bind construct, 'mutable-global-type'
+      bind reason-part, 'greeting'
+  want
+    has-gap-with
+      bind module, text-global-tir
+      bind construct, 'mutable-global-type'
+      bind reason-part, 'not supported by 64-bit GPR global slots'
+
+  firm text-global-native
+    compile-for-target
+      bind module-name, 'mut-text-global'
+      bind statements, text-global-prog
+      bind target-name, 'aarch64-darwin'
+
+  want not(text-global-native.ok)
+  want is-above(text-global-native.diagnostics.length, 0)
+  want
+    text-contains text-global-native.diagnostics.get(0)
+      'not supported by 64-bit GPR global slots'
+
+  # Runtime-initialized non-scalar firm globals fail closed in
+  # tir/lower and driver/program
+  flex rt-firm-prog, like list, like statement
+    make list
+
+  rt-firm-prog.push
+    make statement.let
+      bind name, 'rt-firm-span'
+      bind init
+        make expression.array
+          bind items, arr-items
+          bind span, make-span-1()
+      bind mutable, false
+      bind span, make-span-1()
+
+  rt-firm-prog.push
+    make statement.let
+      bind name, 'rt-firm-f32'
+      bind type, make some, f32-ast-type
+      bind init
+        make expression.call
+          bind callee
+            make expression.variable
+              bind name, 'make-f32'
+              bind span, make-span-1()
+          bind args, make list
+          bind span, make-span-1()
+      bind mutable, false
+      bind span, make-span-1()
+
+  rt-firm-prog.push
+    make statement.function
+      bind name, 'make-f32'
+      bind params, no-params
+      bind body, make list
+      bind result, make some, f32-ast-type
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  rt-firm-prog.push
+    make statement.function
+      bind name, 'main'
+      bind params, no-params
+      bind body, make list
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  firm rt-firm-tir, lower-program('rt-firm-bad', rt-firm-prog)
+
+  want
+    has-gap-with
+      bind module, rt-firm-tir
+      bind construct, 'global-type'
+      bind reason-part, 'rt-firm-span'
+  want
+    has-gap-with
+      bind module, rt-firm-tir
+      bind construct, 'global-type'
+      bind reason-part, 'rt-firm-f32'
+
+  firm rt-firm-native
+    compile-for-target
+      bind module-name, 'rt-firm-bad'
+      bind statements, rt-firm-prog
+      bind target-name, 'aarch64-darwin'
+
+  want not(rt-firm-native.ok)
+  want is-above(rt-firm-native.diagnostics.length, 0)
+  want
+    text-contains rt-firm-native.diagnostics.get(0)
+      'not supported by 64-bit GPR global slots'
+
+  # Compile-time constant rodata firm string global still
+  # compiles cleanly
+  flex const-str-main-body, like list, like statement
+    make list
+
+  const-str-main-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 0
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex const-str-prog, like list, like statement
+    make list
+
+  const-str-prog.push
+    make statement.let
+      bind name, 'banner'
+      bind init
+        make expression.string
+          bind value, 'hello'
+          bind span, make-span-1()
+      bind mutable, false
+      bind span, make-span-1()
+
+  const-str-prog.push
+    make statement.function
+      bind name, 'main'
+      bind params, no-params
+      bind body, const-str-main-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  firm const-str-tir, lower-program('const-str', const-str-prog)
+
+  want is-equal(const-str-tir.fragment-gaps.length, 0)
+
+  firm const-str-native
+    compile-for-target
+      bind module-name, 'const-str'
+      bind statements, const-str-prog
+      bind target-name, 'aarch64-darwin'
+
+  want const-str-native.ok
+  want const-str-native.audit-passed
+
+  # Structural type equality distinguishes array<ptr<i32>, 4> vs
+  # array<ptr<f64>, 4> and struct layouts
+  firm arr-ptr-i32
+    make tir-type.array
+      bind element, tir-typed-ptr(make tir-type.i32)
+      bind count, 4
+
+  firm arr-ptr-f64
+    make tir-type.array
+      bind element, tir-typed-ptr(make tir-type.f64)
+      bind count, 4
+
+  firm span-ptr-i32
+    make tir-type.span, bind element, tir-typed-ptr(make tir-type.i32)
+
+  firm span-ptr-f64
+    make tir-type.span, bind element, tir-typed-ptr(make tir-type.f64)
+
+  flex struct-fields-a, like list, like tir-field-type
+    make list
+
+  struct-fields-a.push
+    make tir-field-type
+      bind name, 'value'
+      bind field-type, make tir-type.i64
+
+  flex struct-fields-b, like list, like tir-field-type
+    make list
+
+  struct-fields-b.push
+    make tir-field-type
+      bind name, 'value'
+      bind field-type, make tir-type.f64
+
+  firm struct-a
+    make tir-type.struct
+      bind name, 'box'
+      bind fields, struct-fields-a
+
+  firm struct-b
+    make tir-type.struct
+      bind name, 'box'
+      bind fields, struct-fields-b
+
+  want tir-type-structurally-equal(arr-ptr-i32, arr-ptr-i32)
+  want not(tir-type-structurally-equal(arr-ptr-i32, arr-ptr-f64))
+  want not(tir-type-structurally-equal(span-ptr-i32, span-ptr-f64))
+  want tir-type-structurally-equal(struct-a, struct-a)
+  want not(tir-type-structurally-equal(struct-a, struct-b))
+
+  # 3B. Conflicting nested span<u8> vs span<i64> throws inside a
+  # single guard
+  flex flag-params, like list, like function-param
+    make list
+
+  flag-params.push
+    make function-param
+      bind name, 'flag'
+      bind type, make some, number-type()
+
+  flex throw-str-body, like list, like statement
+    make list
+
+  throw-str-body.push
+    make statement.throw
+      bind value
+        make expression.string
+          bind value, 'boom'
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex throw-span-body, like list, like statement
+    make list
+
+  throw-span-body.push
+    make statement.throw
+      bind value
+        make expression.array
+          bind items, arr-items
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex if-branches, like list, like statement-branch
+    make list
+
+  if-branches.push
+    make statement-branch
+      bind cond
+        make expression.variable
+          bind name, 'flag'
+          bind span, make-span-1()
+      bind body, throw-str-body
+
+  flex guard-try-body, like list, like statement
+    make list
+
+  guard-try-body.push
+    make statement.if
+      bind branches, if-branches
+      bind otherwise, make some, throw-span-body
+      bind span, make-span-1()
+
+  flex catch-body, like list, like statement
+    make list
+
+  catch-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 1
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex conflict-fn-body, like list, like statement
+    make list
+
+  conflict-fn-body.push
+    make statement.guard
+      bind body, guard-try-body
+      bind catch
+        make some
+          make catch-clause
+            bind name, 'err'
+            bind body, catch-body
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  conflict-fn-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 0
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex conflict-prog, like list, like statement
+    make list
+
+  conflict-prog.push
+    make statement.function
+      bind name, 'conflict-span-throw'
+      bind params, flag-params
+      bind body, conflict-fn-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  firm conflict-tir, lower-program('conflict-span-throw', conflict-prog)
+
+  want
+    has-gap-with
+      bind module, conflict-tir
+      bind construct, 'throw'
+      bind reason-part, 'conflicting thrown value types inside single guard'
+
+  # 3C. Conflicting distinct record types (err-alpha vs
+  # err-beta) inside a single guard
+  flex fields-a, like list, like form-field
+    make list
+
+  fields-a.push
+    make form-field
+      bind name, 'code'
+      bind type, number-type()
+
+  flex fields-b, like list, like form-field
+    make list
+
+  fields-b.push
+    make form-field
+      bind name, 'detail'
+      bind type, number-type()
+
+  flex fv-a, like list, like field-value
+    make list
+
+  fv-a.push
+    make field-value
+      bind name, 'code'
+      bind value
+        make expression.integer
+          bind value, 1
+          bind span, make-span-1()
+
+  flex fv-b, like list, like field-value
+    make list
+
+  fv-b.push
+    make field-value
+      bind name, 'detail'
+      bind value
+        make expression.integer
+          bind value, 2
+          bind span, make-span-1()
+
+  flex throw-rec-a, like list, like statement
+    make list
+
+  throw-rec-a.push
+    make statement.throw
+      bind value
+        make expression.record
+          bind name, 'err-alpha'
+          bind fields, fv-a
+          bind positional, make list
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex throw-rec-b, like list, like statement
+    make list
+
+  throw-rec-b.push
+    make statement.throw
+      bind value
+        make expression.record
+          bind name, 'err-beta'
+          bind fields, fv-b
+          bind positional, make list
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex rec-branches, like list, like statement-branch
+    make list
+
+  rec-branches.push
+    make statement-branch
+      bind cond
+        make expression.variable
+          bind name, 'flag'
+          bind span, make-span-1()
+      bind body, throw-rec-a
+
+  flex rec-try-body, like list, like statement
+    make list
+
+  rec-try-body.push
+    make statement.if
+      bind branches, rec-branches
+      bind otherwise, make some, throw-rec-b
+      bind span, make-span-1()
+
+  flex rec-fn-body, like list, like statement
+    make list
+
+  rec-fn-body.push
+    make statement.guard
+      bind body, rec-try-body
+      bind catch
+        make some
+          make catch-clause
+            bind name, 'err'
+            bind body, catch-body
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  rec-fn-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 0
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex rec-prog, like list, like statement
+    make list
+
+  rec-prog.push
+    make statement.record-type
+      bind name, 'err-alpha'
+      bind params, make list
+      bind fields, fields-a
+      bind variants, make list
+      bind span, make-span-1()
+
+  rec-prog.push
+    make statement.record-type
+      bind name, 'err-beta'
+      bind params, make list
+      bind fields, fields-b
+      bind variants, make list
+      bind span, make-span-1()
+
+  rec-prog.push
+    make statement.function
+      bind name, 'conflict-record-throw'
+      bind params, flag-params
+      bind body, rec-fn-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  firm rec-conflict-tir, lower-program('conflict-record-throw', rec-prog)
+
+  want
+    has-gap-with
+      bind module, rec-conflict-tir
+      bind construct, 'throw'
+      bind reason-part, 'conflicting thrown value types inside single guard'
+
+  # 3D. >16-byte thrown value (array<i64,4> == 32 bytes) fails
+  # closed
+  flex big-params, like list, like function-param
+    make list
+
+  big-params.push
+    make function-param
+      bind name, 'payload'
+      bind type, make some, arr4-ast-type
+
+  flex big-try-body, like list, like statement
+    make list
+
+  big-try-body.push
+    make statement.throw
+      bind value
+        make expression.variable
+          bind name, 'payload'
+          bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex big-fn-body, like list, like statement
+    make list
+
+  big-fn-body.push
+    make statement.guard
+      bind body, big-try-body
+      bind catch
+        make some
+          make catch-clause
+            bind name, 'err'
+            bind body, catch-body
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  big-fn-body.push
+    make statement.return
+      bind value
+        make some
+          make expression.integer
+            bind value, 0
+            bind span, make-span-1()
+      bind span, make-span-1()
+
+  flex big-prog, like list, like statement
+    make list
+
+  big-prog.push
+    make statement.function
+      bind name, 'throw-oversized'
+      bind params, big-params
+      bind body, big-fn-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+  firm big-tir, lower-program('throw-oversized', big-prog)
+
+  want
+    has-gap-with
+      bind module, big-tir
+      bind construct, 'throw'
+      bind reason-part, 'thrown value exceeds 16-byte guard slot'
+
+  # 3E. guard-error-slot alloca is 16-byte aligned for 16-byte
+  # SIMD throws
+  flex found-guard-slot-align, 0
+
+  walk big-tir.functions
+    take tfn
+
+    walk tfn.blocks
+      take tblk
+
+      walk tblk.instructions
+        take tinst
+
+        case is-equal(tinst.source-label, 'guard-error-slot')
+          sift tinst.op
+            case alloca
+              take alignment
+              save found-guard-slot-align, alignment
+            miss turn next
+
+  want is-equal(found-guard-slot-align, 16)
+
+# ---- Test 4: check-alloc positive & planted-fault negative suite ----
+
+test '4. check-alloc validates LSRA/IRC allocations and planted faults'
+  firm target, target-aarch64-darwin()
+
+  # Positive pass on real lowered + selected LIR functions (both
+  # LSRA and Tier 1 IRC)
+  flex lines, like list, like text
+    make list
+
+  lines.push('task compute')
+  lines.push('  take a, like number')
+  lines.push('  take b, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  flex acc, 0')
+  lines.push('  flex i, 0')
+  lines.push('  walk test')
+  lines.push('    hook test, is-below(i, a)')
+  lines.push('    hook hold')
+  lines.push('      save acc, add(acc, multiply(i, b))')
+  lines.push('      save i, add(i, 1)')
+  lines.push('  back acc')
+
+  firm milled, parse-and-mill('alloc-valid.term', lines)
+
+  want milled.ok
+
+  firm tir-mod, lower-program('alloc-valid', milled.program)
+  firm opt-tir, optimize-tir-module-with-report(tir-mod).module
+  firm lir-mod, select-tir-module-to-lir(opt-tir, target)
+
+  want is-above(lir-mod.functions.length, 0)
+
+  walk lir-mod.functions
+    take lir-fn
+
+    firm lsra-res, allocate-linear-scan(lir-fn, target)
+    firm lsra-check, verify-allocation-result(lir-fn, lsra-res, target)
+
+    want lsra-check.ok
+    want is-equal(lsra-check.violations.length, 0)
+    want is-above(lsra-check.checked-vregs, 0)
+
+    firm irc-res, allocate-coalescing(lir-fn, target)
+
+    want is-equal(irc-res.splits-inserted, 0)
+
+    firm irc-check, verify-allocation-result(lir-fn, irc-res.alloc, target)
+
+    want irc-check.ok
+    want is-equal(irc-check.violations.length, 0)
+
+  # Build a compact 3-vreg interfering LIR function with a fixed
+  # pin on v0 -> X0
+  firm gpr-bank, make reg-class.gpr
+  firm v0, make-vreg-fixed(0, gpr-bank, 64, 0)
+  firm v1, make-vreg(1, gpr-bank, 64)
+  firm v2, make-vreg(2, gpr-bank, 64)
+  flex insts, make list
+
+  insts.push
+    make-imm-lir
+      bind id, 0
+      bind dst, v0
+      bind imm-val, 10
+
+  insts.push
+    make-imm-lir
+      bind id, 1
+      bind dst, v1
+      bind imm-val, 20
+
+  insts.push
+    make-add-lir
+      bind id, 2
+      bind dst, v2
+      bind left, v0
+      bind right, v1
+
+  insts.push(make-ret-lir(3, v2))
+
+  firm base-fn
+    make-single-block-lir
+      bind name, 'fault-probe'
+      bind insts, insts
+      bind next-vreg-id, 3
+      bind next-inst-id, 4
+
+  firm clean-alloc, allocate-linear-scan(base-fn, target)
+  firm clean-check, verify-allocation-result(base-fn, clean-alloc, target)
+
+  want clean-check.ok
+  want is-equal(clean-check.checked-vregs, 3)
+  want is-above(clean-check.checked-interferences, 0)
+
+  # Fault A: Overlapping physical register assignment (v0 and v1
+  # both assigned X0)
+  firm overlap-map, clone-assignments(clean-alloc.assignments)
+  firm preg-0, make reg-assignment.assigned-preg, bind preg, 0
+
+  overlap-map.set(1, preg-0)
+
+  firm overlap-alloc
+    make alloc-result
+      bind function, clean-alloc.function
+      bind assignments, overlap-map
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, clean-alloc.spill-slot-count
+      bind spills-emitted, clean-alloc.spills-emitted
+      bind reloads-emitted, clean-alloc.reloads-emitted
+      bind remats-emitted, clean-alloc.remats-emitted
+      bind moves-coalesced, clean-alloc.moves-coalesced
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm overlap-check
+    verify-allocation-result(base-fn, overlap-alloc, target)
+
+  want not(overlap-check.ok)
+  want has-alloc-violation(overlap-check, 'register-interference')
+
+  # Fault B: Violated fixed physical-register pin (v0 pinned to
+  # X0, assigned X5)
+  firm bad-pin-map, clone-assignments(clean-alloc.assignments)
+  firm preg-5, make reg-assignment.assigned-preg, bind preg, 5
+
+  bad-pin-map.set(0, preg-5)
+
+  firm bad-pin-alloc
+    make alloc-result
+      bind function, clean-alloc.function
+      bind assignments, bad-pin-map
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, clean-alloc.spill-slot-count
+      bind spills-emitted, clean-alloc.spills-emitted
+      bind reloads-emitted, clean-alloc.reloads-emitted
+      bind remats-emitted, clean-alloc.remats-emitted
+      bind moves-coalesced, clean-alloc.moves-coalesced
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm bad-pin-check
+    verify-allocation-result(base-fn, bad-pin-alloc, target)
+
+  want not(bad-pin-check.ok)
+  want has-alloc-violation(bad-pin-check, 'fixed-pin-mismatch')
+
+  # Fault C: Wrong register class (GPR v1 assigned FPR V0 = preg
+  # 32)
+  firm bad-class-map, clone-assignments(clean-alloc.assignments)
+  firm preg-32, make reg-assignment.assigned-preg, bind preg, 32
+
+  bad-class-map.set(1, preg-32)
+
+  firm bad-class-alloc
+    make alloc-result
+      bind function, clean-alloc.function
+      bind assignments, bad-class-map
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, clean-alloc.spill-slot-count
+      bind spills-emitted, clean-alloc.spills-emitted
+      bind reloads-emitted, clean-alloc.reloads-emitted
+      bind remats-emitted, clean-alloc.remats-emitted
+      bind moves-coalesced, clean-alloc.moves-coalesced
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm bad-class-check
+    verify-allocation-result(base-fn, bad-class-alloc, target)
+
+  want not(bad-class-check.ok)
+  want has-alloc-violation(bad-class-check, 'wrong-reg-class')
+
+  # Fault D: Overlapping spill slots for interfering vregs (v0
+  # and v1 both on slot 0)
+  firm spill-map, clone-assignments(clean-alloc.assignments)
+  firm slot-0, make reg-assignment.assigned-slot, bind slot, 0
+
+  spill-map.set(0, slot-0)
+  spill-map.set(1, slot-0)
+
+  firm spill-alloc
+    make alloc-result
+      bind function, clean-alloc.function
+      bind assignments, spill-map
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, 1
+      bind spills-emitted, 2
+      bind reloads-emitted, 2
+      bind remats-emitted, 0
+      bind moves-coalesced, 0
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm spill-check, verify-allocation-result(base-fn, spill-alloc, target)
+
+  want not(spill-check.ok)
+  want has-alloc-violation(spill-check, 'spill-slot-interference')
+
+  # Fault E: Unassigned vreg (v1 missing from assignment table)
+  firm missing-map, make hash
+  firm preg-2, make reg-assignment.assigned-preg, bind preg, 2
+
+  missing-map.set(0, preg-0)
+  missing-map.set(2, preg-2)
+
+  firm missing-alloc
+    make alloc-result
+      bind function, clean-alloc.function
+      bind assignments, missing-map
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, 0
+      bind spills-emitted, 0
+      bind reloads-emitted, 0
+      bind remats-emitted, 0
+      bind moves-coalesced, 0
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm missing-check
+    verify-allocation-result(base-fn, missing-alloc, target)
+
+  want not(missing-check.ok)
+  want has-alloc-violation(missing-check, 'unassigned-vreg')
+
+  # Fault F: Misaligned frame size (24 bytes on 16-byte-aligned
+  # AArch64 target)
+  firm bad-frame-fn
+    make lir-function
+      bind name, clean-alloc.function.name
+      bind params, clean-alloc.function.params
+      bind return-width, clean-alloc.function.return-width
+      bind return-is-float, clean-alloc.function.return-is-float
+      bind blocks, clean-alloc.function.blocks
+      bind next-vreg-id, clean-alloc.function.next-vreg-id
+      bind next-inst-id, clean-alloc.function.next-inst-id
+      bind is-leaf, clean-alloc.function.is-leaf
+      bind stack-slots, clean-alloc.function.stack-slots
+      bind frame-size, 24
+      bind zero-page-bytes, clean-alloc.function.zero-page-bytes
+
+  firm bad-frame-alloc
+    make alloc-result
+      bind function, bad-frame-fn
+      bind assignments, clean-alloc.assignments
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, clean-alloc.spill-slot-count
+      bind spills-emitted, clean-alloc.spills-emitted
+      bind reloads-emitted, clean-alloc.reloads-emitted
+      bind remats-emitted, clean-alloc.remats-emitted
+      bind moves-coalesced, clean-alloc.moves-coalesced
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm bad-frame-check
+    verify-allocation-result(base-fn, bad-frame-alloc, target)
+
+  want not(bad-frame-check.ok)
+  want has-alloc-violation(bad-frame-check, 'frame-alignment')
+
+  # Fault G: Rewritten instruction fixed-preg disagrees with
+  # alloc.assignments
+  firm orig-blk, clean-alloc.function.blocks.get(0)
+  flex bad-rw-insts, make list
+
+  walk orig-blk.insts
+    take r-inst
+
+    fork
+      case is-equal(r-inst.id, 1)
+        firm wrong-v1, make-vreg-fixed(1, gpr-bank, 64, 9)
+        flex wrong-defs, make list
+
+        wrong-defs.push(wrong-v1)
+
+        flex wrong-ops, make list
+
+        wrong-ops.push make operand.reg, bind value, wrong-v1
+
+        wrong-ops.push
+          make operand.imm
+            bind value, 20
+            bind width, 64
+
+        bad-rw-insts.push
+          make lir-inst
+            bind id, r-inst.id
+            bind op, r-inst.op
+            bind defs, wrong-defs
+            bind uses, r-inst.uses
+            bind operands, wrong-ops
+            bind width, r-inst.width
+            bind cond, r-inst.cond
+            bind target-block, r-inst.target-block
+            bind fallthrough-block, r-inst.fallthrough-block
+            bind callee, r-inst.callee
+            bind trap, r-inst.trap
+            bind clobbers, r-inst.clobbers
+            bind is-copy, r-inst.is-copy
+      miss
+        bad-rw-insts.push(r-inst)
+
+  flex bad-rw-blocks, make list
+
+  bad-rw-blocks.push
+    make lir-block
+      bind id, orig-blk.id
+      bind label, orig-blk.label
+      bind insts, bad-rw-insts
+      bind predecessors, orig-blk.predecessors
+      bind successors, orig-blk.successors
+      bind loop-depth, orig-blk.loop-depth
+      bind is-cold, orig-blk.is-cold
+
+  firm bad-rw-fn
+    make lir-function
+      bind name, clean-alloc.function.name
+      bind params, clean-alloc.function.params
+      bind return-width, clean-alloc.function.return-width
+      bind return-is-float, clean-alloc.function.return-is-float
+      bind blocks, bad-rw-blocks
+      bind next-vreg-id, clean-alloc.function.next-vreg-id
+      bind next-inst-id, clean-alloc.function.next-inst-id
+      bind is-leaf, clean-alloc.function.is-leaf
+      bind stack-slots, clean-alloc.function.stack-slots
+      bind frame-size, clean-alloc.function.frame-size
+      bind zero-page-bytes, clean-alloc.function.zero-page-bytes
+
+  firm bad-rw-alloc
+    make alloc-result
+      bind function, bad-rw-fn
+      bind assignments, clean-alloc.assignments
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, clean-alloc.spill-slot-count
+      bind spills-emitted, clean-alloc.spills-emitted
+      bind reloads-emitted, clean-alloc.reloads-emitted
+      bind remats-emitted, clean-alloc.remats-emitted
+      bind moves-coalesced, clean-alloc.moves-coalesced
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm bad-rw-check
+    verify-allocation-result(base-fn, bad-rw-alloc, target)
+
+  want not(bad-rw-check.ok)
+  want has-alloc-violation(bad-rw-check, 'rewritten-preg-mismatch')
+
+  # Fault G2: Rewritten operand.mem base-reg disagrees with
+  # alloc.assignments
+  firm no-idx-reg, like maybe, like vreg
+    make none
+
+  flex bad-mem-insts, make list
+
+  walk orig-blk.insts
+    take r-inst
+
+    fork
+      case is-equal(r-inst.id, 2)
+        firm bad-mem-base, make-vreg-fixed(1, gpr-bank, 64, 11)
+        flex bad-mem-ops, make list
+
+        bad-mem-ops.push
+          make operand.mem
+            bind base-reg, bad-mem-base
+            bind index-reg, no-idx-reg
+            bind scale, 1
+            bind offset, 0
+            bind width, 64
+
+        bad-mem-insts.push
+          make lir-inst
+            bind id, r-inst.id
+            bind op, r-inst.op
+            bind defs, r-inst.defs
+            bind uses, r-inst.uses
+            bind operands, bad-mem-ops
+            bind width, r-inst.width
+            bind cond, r-inst.cond
+            bind target-block, r-inst.target-block
+            bind fallthrough-block, r-inst.fallthrough-block
+            bind callee, r-inst.callee
+            bind trap, r-inst.trap
+            bind clobbers, r-inst.clobbers
+            bind is-copy, r-inst.is-copy
+      miss
+        bad-mem-insts.push(r-inst)
+
+  flex bad-mem-blocks, make list
+
+  bad-mem-blocks.push
+    make lir-block
+      bind id, orig-blk.id
+      bind label, orig-blk.label
+      bind insts, bad-mem-insts
+      bind predecessors, orig-blk.predecessors
+      bind successors, orig-blk.successors
+      bind loop-depth, orig-blk.loop-depth
+      bind is-cold, orig-blk.is-cold
+
+  firm bad-mem-fn
+    make lir-function
+      bind name, clean-alloc.function.name
+      bind params, clean-alloc.function.params
+      bind return-width, clean-alloc.function.return-width
+      bind return-is-float, clean-alloc.function.return-is-float
+      bind blocks, bad-mem-blocks
+      bind next-vreg-id, clean-alloc.function.next-vreg-id
+      bind next-inst-id, clean-alloc.function.next-inst-id
+      bind is-leaf, clean-alloc.function.is-leaf
+      bind stack-slots, clean-alloc.function.stack-slots
+      bind frame-size, clean-alloc.function.frame-size
+      bind zero-page-bytes, clean-alloc.function.zero-page-bytes
+
+  firm bad-mem-alloc
+    make alloc-result
+      bind function, bad-mem-fn
+      bind assignments, clean-alloc.assignments
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, clean-alloc.spill-slot-count
+      bind spills-emitted, clean-alloc.spills-emitted
+      bind reloads-emitted, clean-alloc.reloads-emitted
+      bind remats-emitted, clean-alloc.remats-emitted
+      bind moves-coalesced, clean-alloc.moves-coalesced
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm bad-mem-check
+    verify-allocation-result(base-fn, bad-mem-alloc, target)
+
+  want not(bad-mem-check.ok)
+  want has-alloc-violation(bad-mem-check, 'rewritten-preg-mismatch')
+
+  # Fault H: Unpinned vreg assigned reserved physical registers
+  # (sp = 31 and x18 = 18)
+  firm sp-map, clone-assignments(clean-alloc.assignments)
+
+  sp-map.set 1, make reg-assignment.assigned-preg, bind preg, 31
+
+  firm sp-alloc
+    make alloc-result
+      bind function, clean-alloc.function
+      bind assignments, sp-map
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, clean-alloc.spill-slot-count
+      bind spills-emitted, 0
+      bind reloads-emitted, 0
+      bind remats-emitted, 0
+      bind moves-coalesced, 0
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm sp-check, verify-allocation-result(base-fn, sp-alloc, target)
+
+  want not(sp-check.ok)
+  want has-alloc-violation(sp-check, 'non-allocatable-preg')
+
+  firm x18-map, clone-assignments(clean-alloc.assignments)
+
+  x18-map.set 1, make reg-assignment.assigned-preg, bind preg, 18
+
+  firm x18-alloc
+    make alloc-result
+      bind function, clean-alloc.function
+      bind assignments, x18-map
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, clean-alloc.spill-slot-count
+      bind spills-emitted, 0
+      bind reloads-emitted, 0
+      bind remats-emitted, 0
+      bind moves-coalesced, 0
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm x18-check, verify-allocation-result(base-fn, x18-alloc, target)
+
+  want not(x18-check.ok)
+  want has-alloc-violation(x18-check, 'non-allocatable-preg')
+
+  # Fault I: Spill slot >= spill-slot-count and undersized
+  # frame-size (< spill-slot-count * 8)
+  firm oob-slot-map, clone-assignments(clean-alloc.assignments)
+
+  oob-slot-map.set 1, make reg-assignment.assigned-slot, bind slot, 2
+
+  firm oob-slot-alloc
+    make alloc-result
+      bind function, clean-alloc.function
+      bind assignments, oob-slot-map
+      bind used-callee-saved, clean-alloc.used-callee-saved
+      bind spill-slot-count, 2
+      bind spills-emitted, 1
+      bind reloads-emitted, 1
+      bind remats-emitted, 0
+      bind moves-coalesced, 0
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm oob-slot-check
+    verify-allocation-result(base-fn, oob-slot-alloc, target)
+
+  want not(oob-slot-check.ok)
+  want has-alloc-violation(oob-slot-check, 'spill-slot-out-of-bounds')
+  want has-alloc-violation(oob-slot-check, 'frame-too-small')
+
+# ---- Test 5: check-reshape positive & planted-fault negative suite ----
+
+test '5. check-reshape validates optimized TIR and catches CFG/SSA/dominance bugs'
+  # Positive pass on multi-branch + loop TIR module through
+  # lower -> SSA opt -> loop opt
+  flex lines, like list, like text
+    make list
+
+  lines.push('task branch-and-loop')
+  lines.push('  take n, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  flex total, 0')
+  lines.push('  flex i, 0')
+  lines.push('  walk test')
+  lines.push('    hook test, is-below(i, n)')
+  lines.push('    hook hold')
+  lines.push('      fork test, is-above(i, 3)')
+  lines.push('        hold')
+  lines.push('          save total, add(total, i)')
+  lines.push('        miss')
+  lines.push('          save total, add(total, 1)')
+  lines.push('      fork test, is-equal(modulo(i, 2), 0)')
+  lines.push('        hold')
+  lines.push('          save total, add(total, 2)')
+  lines.push('      save i, add(i, 1)')
+  lines.push('  back total')
+
+  firm milled, parse-and-mill('reshape-valid.term', lines)
+
+  want milled.ok
+
+  firm lowered, lower-program('reshape-valid', milled.program)
+  firm opt-ssa, optimize-tir-module-with-report(lowered).module
+  firm opt-loop, optimize-loops-module(opt-ssa, 2).module
+  firm lowered-verdict, verify-tir-module(lowered)
+  firm ssa-verdict, verify-tir-module(opt-ssa)
+  firm loop-verdict, verify-tir-module(opt-loop)
+
+  want lowered-verdict.ok
+  want is-above(lowered-verdict.checked-blocks, 4)
+  want ssa-verdict.ok
+  want loop-verdict.ok
+
+  # Fault A: Missing target block ID (jump to block 99)
+  flex bad-target-blocks, make list
+
+  bad-target-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.jump
+          bind target, 99
+          bind arguments, make list
+
+  firm bad-target-fn
+    make tir-function
+      bind name, 'missing-target'
+      bind parameters, make list
+      bind return-type, make tir-type.i64
+      bind blocks, bad-target-blocks
+      bind next-value-id, 0
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm bad-target-check, verify-tir-function(bad-target-fn)
+
+  want not(bad-target-check.ok)
+  want has-reshape-violation(bad-target-check, 'missing-target-block')
+
+  # Fault B: Wrong block-parameter argument arity (block 1
+  # expects 1 param, jump sends 0)
+  flex arity-b1-params, make list
+
+  arity-b1-params.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'x'
+
+  flex arity-blocks, make list
+
+  arity-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, make list
+
+  arity-blocks.push
+    make tir-block
+      bind id, 1
+      bind label, 'exit'
+      bind parameters, arity-b1-params
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 0
+
+  firm arity-fn
+    make tir-function
+      bind name, 'bad-arity'
+      bind parameters, make list
+      bind return-type, make tir-type.i64
+      bind blocks, arity-blocks
+      bind next-value-id, 1
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm arity-check, verify-tir-function(arity-fn)
+
+  want not(arity-check.ok)
+  want has-reshape-violation(arity-check, 'block-arg-arity')
+
+  # Fault C: Duplicate block label ('entry' repeated on block 1)
+  flex dup-label-blocks, make list
+
+  dup-label-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, make list
+
+  dup-label-blocks.push
+    make tir-block
+      bind id, 1
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, false
+          bind value, subtract(0, 1)
+
+  firm dup-label-fn
+    make tir-function
+      bind name, 'dup-label'
+      bind parameters, make list
+      bind return-type, make tir-type.void
+      bind blocks, dup-label-blocks
+      bind next-value-id, 0
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm dup-label-check, verify-tir-function(dup-label-fn)
+
+  want not(dup-label-check.ok)
+  want has-reshape-violation(dup-label-check, 'duplicate-block-label')
+
+  # Fault D: Duplicate SSA value definition (%0 defined twice)
+  flex dup-def-insts, make list
+
+  dup-def-insts.push
+    make tir-instruction
+      bind result, 0
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'first'
+
+  dup-def-insts.push
+    make tir-instruction
+      bind result, 0
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 2
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'second'
+
+  flex dup-def-blocks, make list
+
+  dup-def-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, dup-def-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 0
+
+  firm dup-def-fn
+    make tir-function
+      bind name, 'dup-def'
+      bind parameters, make list
+      bind return-type, make tir-type.i64
+      bind blocks, dup-def-blocks
+      bind next-value-id, 1
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm dup-def-check, verify-tir-function(dup-def-fn)
+
+  want not(dup-def-check.ok)
+  want has-reshape-violation(dup-def-check, 'duplicate-ssa-def')
+
+  # Fault E: Use-before-def within the same block (%1 used at
+  # inst 0, defined at inst 1)
+  flex ubd-insts, make list
+
+  ubd-insts.push
+    make tir-instruction
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 1
+          bind right, 1
+      bind proof-proven-safe, true
+      bind source-label, 'early-use'
+
+  ubd-insts.push
+    make tir-instruction
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 5
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'late-def'
+
+  flex ubd-blocks, make list
+
+  ubd-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, ubd-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 2
+
+  firm ubd-fn
+    make tir-function
+      bind name, 'use-before-def'
+      bind parameters, make list
+      bind return-type, make tir-type.i64
+      bind blocks, ubd-blocks
+      bind next-value-id, 3
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm ubd-check, verify-tir-function(ubd-fn)
+
+  want not(ubd-check.ok)
+  want has-reshape-violation(ubd-check, 'use-before-def')
+
+  # Fault F: Non-dominated cross-block SSA use (value %10
+  # defined in then-block 1, used in merge-block 3)
+  flex dom-entry-insts, make list
+
+  dom-entry-insts.push
+    make tir-instruction
+      bind result, 0
+      bind result-type, make tir-type.bool
+      bind op, make tir-op.const-bool, bind value, true
+      bind proof-proven-safe, true
+      bind source-label, 'cond'
+
+  flex dom-then-insts, make list
+
+  dom-then-insts.push
+    make tir-instruction
+      bind result, 10
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 7
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'then-only'
+
+  flex dom-blocks, make list
+
+  dom-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, dom-entry-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 0
+          bind then-target, 1
+          bind then-arguments, make list
+          bind else-target, 2
+          bind else-arguments, make list
+
+  dom-blocks.push
+    make tir-block
+      bind id, 1
+      bind label, 'then-arm'
+      bind parameters, make list
+      bind instructions, dom-then-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 3
+          bind arguments, make list
+
+  dom-blocks.push
+    make tir-block
+      bind id, 2
+      bind label, 'else-arm'
+      bind parameters, make list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.jump
+          bind target, 3
+          bind arguments, make list
+
+  dom-blocks.push
+    make tir-block
+      bind id, 3
+      bind label, 'merge'
+      bind parameters, make list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 10
+
+  firm dom-fn
+    make tir-function
+      bind name, 'non-dominated'
+      bind parameters, make list
+      bind return-type, make tir-type.i64
+      bind blocks, dom-blocks
+      bind next-value-id, 11
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm dom-check, verify-tir-function(dom-fn)
+
+  want not(dom-check.ok)
+  want has-reshape-violation(dom-check, 'non-dominated-use')
+
+  # Fault G: Entry block (blocks[0]) has non-empty block
+  # parameters
+  flex entry-param-list, make list
+
+  entry-param-list.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'illegal-entry-phi'
+
+  flex entry-param-blocks, make list
+
+  entry-param-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, entry-param-list
+      bind instructions, make list
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 0
+
+  firm entry-param-fn
+    make tir-function
+      bind name, 'entry-with-params'
+      bind parameters, make list
+      bind return-type, make tir-type.i64
+      bind blocks, entry-param-blocks
+      bind next-value-id, 1
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm entry-param-check, verify-tir-function(entry-param-fn)
+
+  want not(entry-param-check.ok)
+  want has-reshape-violation(entry-param-check, 'entry-block-parameters')
+
+# ---- Test 6: Win64 XMM ABI, 16-byte alloca base, and spill-frame ----
+
+test '6. Win64 XMM6..XMM15 ABI, alloca 16B alignment, and unused param spill frame'
+  firm win-target, target-x86-64-windows()
+  firm fpr-bank, make reg-class.fpr
+
+  firm f-arg0
+    make-vreg-fixed
+      bind id, 0
+      bind reg-class, fpr-bank
+      bind width, 64
+      bind preg-id, 16
+
+  firm f-arg1
+    make-vreg-fixed
+      bind id, 1
+      bind reg-class, fpr-bank
+      bind width, 64
+      bind preg-id, 17
+
+  firm f-keep0
+    make-vreg
+      bind id, 2
+      bind reg-class, fpr-bank
+      bind width, 64
+
+  firm f-keep1
+    make-vreg
+      bind id, 3
+      bind reg-class, fpr-bank
+      bind width, 64
+
+  firm f-sum
+    make-vreg
+      bind id, 4
+      bind reg-class, fpr-bank
+      bind width, 64
+
+  firm f-ret
+    make-vreg-fixed
+      bind id, 5
+      bind reg-class, fpr-bank
+      bind width, 64
+      bind preg-id, 16
+
+  # 6A. Verify Win64 XMM ABI tables: xmm6..xmm15 (22..31)
+  # callee-saved and volatile xmm4/xmm5 (20, 21) scratch
+  # excluded from alloc-fprs
+  want is-equal(win-target.callee-saved-fprs.length, 10)
+  want is-equal(win-target.callee-saved-fprs.get(0), 22)
+  want is-equal(win-target.callee-saved-fprs.get(9), 31)
+  want is-equal(win-target.scratch-fprs.length, 2)
+  want is-equal(win-target.scratch-fprs.get(0), 20)
+  want is-equal(win-target.scratch-fprs.get(1), 21)
+
+  flex alloc-has-20, false
+  flex alloc-has-21, false
+  flex alloc-has-30, false
+  flex alloc-has-31, false
+
+  walk win-target.allocatable-fprs
+    take alloc-fp
+
+    case is-equal(alloc-fp, 20)
+      save alloc-has-20, true
+
+    case is-equal(alloc-fp, 21)
+      save alloc-has-21, true
+
+    case is-equal(alloc-fp, 30)
+      save alloc-has-30, true
+
+    case is-equal(alloc-fp, 31)
+      save alloc-has-31, true
+
+  want not(alloc-has-20)
+  want not(alloc-has-21)
+  want alloc-has-30
+  want alloc-has-31
+
+  flex win-insts, make list
+
+  win-insts.push
+    make-inst
+      bind id, 0
+      bind op, make lir-op.frame-setup
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+
+  # Seed entry argument FPRs (xmm0, xmm1) and copy to unpinned
+  # vregs kept live across a call
+  flex def-a0, make list
+  def-a0.push(f-arg0)
+
+  flex ops-a0, make list
+
+  ops-a0.push make operand.reg, bind value, f-arg0
+
+  win-insts.push
+    make-inst
+      bind id, 1
+      bind op, make lir-op.nop
+      bind defs, def-a0
+      bind uses, make list
+      bind operands, ops-a0
+      bind width, 64
+
+  flex def-a1, make list
+  def-a1.push(f-arg1)
+
+  flex ops-a1, make list
+
+  ops-a1.push make operand.reg, bind value, f-arg1
+
+  win-insts.push
+    make-inst
+      bind id, 2
+      bind op, make lir-op.nop
+      bind defs, def-a1
+      bind uses, make list
+      bind operands, ops-a1
+      bind width, 64
+
+  flex def-k0, make list
+  def-k0.push(f-keep0)
+
+  flex use-k0, make list
+  use-k0.push(f-arg0)
+
+  flex ops-k0, make list
+
+  ops-k0.push make operand.reg, bind value, f-keep0
+  ops-k0.push make operand.reg, bind value, f-arg0
+
+  win-insts.push
+    make-inst
+      bind id, 3
+      bind op, make lir-op.mov
+      bind defs, def-k0
+      bind uses, use-k0
+      bind operands, ops-k0
+      bind width, 64
+
+  flex def-k1, make list
+  def-k1.push(f-keep1)
+
+  flex use-k1, make list
+  use-k1.push(f-arg1)
+
+  flex ops-k1, make list
+
+  ops-k1.push make operand.reg, bind value, f-keep1
+  ops-k1.push make operand.reg, bind value, f-arg1
+
+  win-insts.push
+    make-inst
+      bind id, 4
+      bind op, make lir-op.mov
+      bind defs, def-k1
+      bind uses, use-k1
+      bind operands, ops-k1
+      bind width, 64
+
+  # Call clobbering all Win64 caller-saved registers (xmm0..xmm5 +
+  # volatile GPRs)
+  flex call-clobs, make list
+  walk win-target.caller-saved-gprs
+    take g-clob
+
+    call-clobs.push(g-clob)
+
+  walk win-target.caller-saved-fprs
+    take f-clob
+
+    call-clobs.push(f-clob)
+
+  firm no-cond, like maybe, like cond-code
+    make none
+
+  firm no-blk, like maybe, like number
+    make none
+
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  win-insts.push
+    make lir-inst
+      bind id, 5
+      bind op, make lir-op.call-direct
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+      bind cond, no-cond
+      bind target-block, no-blk
+      bind fallthrough-block, no-blk
+      bind callee, make some, bind value, 'helper'
+      bind trap, no-trap
+      bind clobbers, call-clobs
+      bind is-copy, false
+
+  # Use both preserved FPRs after the call -> allocator must
+  # pick callee-saved xmm6/xmm7
+  flex def-sum, make list
+  def-sum.push(f-sum)
+
+  flex use-sum, make list
+
+  use-sum.push(f-keep0)
+  use-sum.push(f-keep1)
+
+  flex ops-sum, make list
+
+  ops-sum.push make operand.reg, bind value, f-sum
+  ops-sum.push make operand.reg, bind value, f-keep0
+  ops-sum.push make operand.reg, bind value, f-keep1
+
+  win-insts.push
+    make-inst
+      bind id, 6
+      bind op, make lir-op.fadd
+      bind defs, def-sum
+      bind uses, use-sum
+      bind operands, ops-sum
+      bind width, 64
+
+  flex def-ret, make list
+  def-ret.push(f-ret)
+
+  flex use-ret, make list
+  use-ret.push(f-sum)
+
+  flex ops-ret, make list
+
+  ops-ret.push make operand.reg, bind value, f-ret
+  ops-ret.push make operand.reg, bind value, f-sum
+
+  win-insts.push
+    make-inst
+      bind id, 7
+      bind op, make lir-op.copy-fixed
+      bind defs, def-ret
+      bind uses, use-ret
+      bind operands, ops-ret
+      bind width, 64
+
+  win-insts.push
+    make-inst
+      bind id, 8
+      bind op, make lir-op.frame-teardown
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+
+  win-insts.push(make-ret-lir(9, f-ret))
+
+  flex win-blocks, make list
+
+  win-blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, win-insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm win-lir-fn
+    make lir-function
+      bind name, 'win-xmm-preserve'
+      bind params, make list
+      bind return-width, 64
+      bind return-is-float, true
+      bind blocks, win-blocks
+      bind next-vreg-id, 6
+      bind next-inst-id, 10
+      bind is-leaf, false
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  firm win-alloc, allocate-linear-scan(win-lir-fn, win-target)
+
+  firm win-alloc-check
+    verify-allocation-result(win-lir-fn, win-alloc, win-target)
+
+  want win-alloc-check.ok
+  want is-equal(win-alloc-check.violations.length, 0)
+
+  flex saved-xmm-count, 0
+
+  walk win-alloc.used-callee-saved
+    take saved-preg
+
+    case is-minimum(saved-preg, 22)
+      save saved-xmm-count, add(saved-xmm-count, 1)
+
+  want is-minimum(saved-xmm-count, 2)
+
+  firm win-emitted
+    emit-x64-function
+      make allocated-lir-function
+        bind function, win-alloc.function
+        bind used-callee-saved, win-alloc.used-callee-saved
+        bind spill-slot-count, win-alloc.spill-slot-count
+      win-target
+
+  want text-contains(win-emitted.assembly, 'sub rsp, 64')
+  want
+    text-contains win-emitted.assembly
+      'movups xmmword ptr [rsp + 32], xmm6'
+  want
+    text-contains win-emitted.assembly
+      'movups xmmword ptr [rsp + 48], xmm7'
+  want
+    text-contains win-emitted.assembly
+      'movups xmm6, xmmword ptr [rsp + 32]'
+  want
+    text-contains win-emitted.assembly
+      'movups xmm7, xmmword ptr [rsp + 48]'
+  want text-contains(win-emitted.assembly, 'add rsp, 64')
+
+  # Verify x86-64 `__term_pow` freestanding leaf reserves
+  # 32-byte Win64 shadow space
+  firm pow-insts
+    build-x64-freestanding-leaf
+      bind canonical-symbol, '__term_pow'
+      bind is-macos, false
+      bind stateless-heap, false
+
+  firm pow-asm, print-x64-function(pow-insts)
+
+  want text-contains(pow-asm, 'sub rsp, 56')
+  want text-contains(pow-asm, 'movsd qword ptr [rsp + 32], xmm1')
+  want text-contains(pow-asm, 'mov qword ptr [rsp + 40], r8')
+  want text-contains(pow-asm, 'movsd xmm1, qword ptr [rsp + 32]')
+  want text-contains(pow-asm, 'mov r8, qword ptr [rsp + 40]')
+  want text-contains(pow-asm, 'add rsp, 56')
+
+  # 6B. Win64 fneg, __term_abs, and non-commutative fsub must
+  # use volatile xmm4/xmm5 scratch (never unsaved non-volatile
+  # xmm6..xmm15), and xmm14/xmm15 save/restore emits movups
+  # pairs
+  flex scratch-insts, make list
+
+  scratch-insts.push
+    make-inst
+      bind id, 0
+      bind op, make lir-op.frame-setup
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+
+  flex abs-defs, make list
+  abs-defs.push(f-arg0)
+
+  flex abs-uses, make list
+  abs-uses.push(f-arg0)
+
+  flex abs-ops, make list
+
+  abs-ops.push make operand.reg, bind value, f-arg0
+  abs-ops.push make operand.reg, bind value, f-arg0
+
+  scratch-insts.push
+    make lir-inst
+      bind id, 1
+      bind op, make lir-op.fneg
+      bind defs, abs-defs
+      bind uses, abs-uses
+      bind operands, abs-ops
+      bind width, 64
+      bind cond, no-cond
+      bind target-block, no-blk
+      bind fallthrough-block, no-blk
+      bind callee, make some, bind value, '__term_abs'
+      bind trap, no-trap
+      bind clobbers, make list
+      bind is-copy, false
+
+  flex neg-defs, make list
+  neg-defs.push(f-arg1)
+
+  flex neg-uses, make list
+  neg-uses.push(f-arg1)
+
+  flex neg-ops, make list
+
+  neg-ops.push make operand.reg, bind value, f-arg1
+  neg-ops.push make operand.reg, bind value, f-arg1
+
+  scratch-insts.push
+    make-inst
+      bind id, 2
+      bind op, make lir-op.fneg
+      bind defs, neg-defs
+      bind uses, neg-uses
+      bind operands, neg-ops
+      bind width, 64
+
+  # Non-commutative fsub with dst == right (xmm1 = xmm0 - xmm1)
+  flex sub-defs, make list
+  sub-defs.push(f-arg1)
+
+  flex sub-uses, make list
+
+  sub-uses.push(f-arg0)
+  sub-uses.push(f-arg1)
+
+  flex sub-ops, make list
+
+  sub-ops.push make operand.reg, bind value, f-arg1
+  sub-ops.push make operand.reg, bind value, f-arg0
+  sub-ops.push make operand.reg, bind value, f-arg1
+
+  scratch-insts.push
+    make-inst
+      bind id, 3
+      bind op, make lir-op.fsub
+      bind defs, sub-defs
+      bind uses, sub-uses
+      bind operands, sub-ops
+      bind width, 64
+
+  scratch-insts.push
+    make-inst
+      bind id, 4
+      bind op, make lir-op.frame-teardown
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+
+  scratch-insts.push(make-ret-lir(5, f-arg1))
+
+  flex scratch-blocks, make list
+
+  scratch-blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, scratch-insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm scratch-fn
+    make lir-function
+      bind name, 'win-xmm-scratch-check'
+      bind params, make list
+      bind return-width, 64
+      bind return-is-float, true
+      bind blocks, scratch-blocks
+      bind next-vreg-id, 6
+      bind next-inst-id, 6
+      bind is-leaf, false
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  flex high-callee-xmms, make list
+
+  high-callee-xmms.push(30)
+  high-callee-xmms.push(31)
+
+  firm scratch-emitted
+    emit-x64-function
+      make allocated-lir-function
+        bind function, scratch-fn
+        bind used-callee-saved, high-callee-xmms
+        bind spill-slot-count, 0
+      win-target
+
+  want
+    text-contains
+      bind text, scratch-emitted.assembly
+      bind pattern, 'movups xmmword ptr [rsp + 32], xmm14'
+  want
+    text-contains
+      bind text, scratch-emitted.assembly
+      bind pattern, 'movups xmmword ptr [rsp + 48], xmm15'
+  want
+    text-contains
+      bind text, scratch-emitted.assembly
+      bind pattern, 'movups xmm14, xmmword ptr [rsp + 32]'
+  want
+    text-contains
+      bind text, scratch-emitted.assembly
+      bind pattern, 'movups xmm15, xmmword ptr [rsp + 48]'
+  want text-contains(scratch-emitted.assembly, 'movq xmm5, r11')
+  want text-contains(scratch-emitted.assembly, 'andps xmm0, xmm5')
+  want text-contains(scratch-emitted.assembly, 'xorps xmm1, xmm5')
+  want text-contains(scratch-emitted.assembly, 'movsd xmm5, xmm1')
+  want text-contains(scratch-emitted.assembly, 'subsd xmm1, xmm5')
+  want not(text-contains(scratch-emitted.assembly, 'movq xmm15'))
+  want not(text-contains(scratch-emitted.assembly, 'movq xmm14'))
+  want not(text-contains(scratch-emitted.assembly, 'movq xmm13'))
+  want not(text-contains(scratch-emitted.assembly, 'movsd xmm15'))
+
+  # 6C. Odd spill-slot-count keeps alloca-base 16-byte aligned
+  # on x86-64 (SysV and Win64) and AArch64
+  firm gpr-bank, make reg-class.gpr
+
+  firm rax-reg
+    make-vreg-fixed
+      bind id, 0
+      bind reg-class, gpr-bank
+      bind width, 64
+      bind preg-id, 0
+
+  flex lea-defs, make list
+  lea-defs.push(rax-reg)
+
+  flex lea-ops, make list
+
+  lea-ops.push make operand.reg, bind value, rax-reg
+
+  lea-ops.push
+    make operand.stack-slot
+      bind index, subtract(0, 1)
+      bind offset, 0
+      bind width, 16
+
+  flex align-insts, make list
+
+  align-insts.push
+    make-inst
+      bind id, 0
+      bind op, make lir-op.frame-setup
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+
+  align-insts.push
+    make-inst
+      bind id, 1
+      bind op, make lir-op.lea
+      bind defs, lea-defs
+      bind uses, make list
+      bind operands, lea-ops
+      bind width, 64
+
+  align-insts.push
+    make-inst
+      bind id, 2
+      bind op, make lir-op.frame-teardown
+      bind defs, make list
+      bind uses, make list
+      bind operands, make list
+      bind width, 64
+
+  align-insts.push(make-ret-lir(3, rax-reg))
+
+  flex align-blocks, make list
+
+  align-blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, align-insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm align-leaf-fn
+    make lir-function
+      bind name, 'odd-spill-alloca-leaf'
+      bind params, make list
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, align-blocks
+      bind next-vreg-id, 1
+      bind next-inst-id, 4
+      bind is-leaf, true
+      bind stack-slots, 1
+      bind frame-size, 16
+      bind zero-page-bytes, 0
+
+  firm align-nonleaf-fn
+    make lir-function
+      bind name, 'odd-spill-alloca-win64'
+      bind params, make list
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, align-blocks
+      bind next-vreg-id, 1
+      bind next-inst-id, 4
+      bind is-leaf, false
+      bind stack-slots, 1
+      bind frame-size, 16
+      bind zero-page-bytes, 0
+
+  firm sysv-align-emit
+    emit-x64-function
+      make allocated-lir-function
+        bind function, align-leaf-fn
+        bind used-callee-saved, make list
+        bind spill-slot-count, 1
+      target-x86-64-linux()
+
+  want text-contains(sysv-align-emit.assembly, 'lea rax, [rsp + 16]')
+  want not(text-contains(sysv-align-emit.assembly, 'lea rax, [rsp + 8]'))
+
+  firm win-align-emit
+    emit-x64-function
+      make allocated-lir-function
+        bind function, align-nonleaf-fn
+        bind used-callee-saved, make list
+        bind spill-slot-count, 1
+      win-target
+
+  want text-contains(win-align-emit.assembly, 'lea rax, [rsp + 48]')
+  want not(text-contains(win-align-emit.assembly, 'lea rax, [rsp + 40]'))
+
+  firm a64-align-emit
+    emit-a64-function
+      make allocated-lir-function
+        bind function, align-leaf-fn
+        bind used-callee-saved, make list
+        bind spill-slot-count, 1
+      true
+
+  want text-contains(a64-align-emit.assembly, 'add x0, sp, #16')
+  want not(text-contains(a64-align-emit.assembly, 'add x0, sp, #8'))
+
+  # 6D. Spilled unused parameter still folds into frame-size >=
+  # spill-slot-count * 8 and passes verify-allocation-result
+  firm sysv-target, target-x86-64-linux()
+
+  firm unused-param-vr
+    make-vreg
+      bind id, 0
+      bind reg-class, gpr-bank
+      bind width, 64
+
+  firm ret-vr
+    make-vreg-fixed
+      bind id, 1
+      bind reg-class, gpr-bank
+      bind width, 64
+      bind preg-id, 0
+
+  flex unused-params, make list
+
+  unused-params.push
+    make lir-param
+      bind vreg, unused-param-vr
+      bind width, 64
+      bind is-float, false
+
+  flex unused-insts, make list
+
+  unused-insts.push
+    make-imm-lir
+      bind id, 0
+      bind dst, ret-vr
+      bind imm-val, 42
+
+  unused-insts.push(make-ret-lir(1, ret-vr))
+
+  flex unused-blocks, make list
+
+  unused-blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, unused-insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm unused-param-fn
+    make lir-function
+      bind name, 'spilled-unused-param'
+      bind params, unused-params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, unused-blocks
+      bind next-vreg-id, 2
+      bind next-inst-id, 2
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  flex unused-assign, make hash
+
+  unused-assign.set 0, make reg-assignment.assigned-slot, bind slot, 0
+  unused-assign.set 1, make reg-assignment.assigned-preg, bind preg, 0
+
+  firm unused-rewritten
+    rewrite-allocated-function
+      bind func, unused-param-fn
+      bind assignments, unused-assign
+      bind target, sysv-target
+
+  want is-equal(unused-rewritten.function.stack-slots, 1)
+  want is-minimum(unused-rewritten.function.frame-size, 8)
+
+  firm unused-alloc
+    make alloc-result
+      bind function, unused-rewritten.function
+      bind assignments, unused-assign
+      bind used-callee-saved, make list
+      bind spill-slot-count, 1
+      bind spills-emitted, unused-rewritten.spills-emitted
+      bind reloads-emitted, unused-rewritten.reloads-emitted
+      bind remats-emitted, unused-rewritten.remats-emitted
+      bind moves-coalesced, unused-rewritten.moves-coalesced
+      bind conflicts, 0
+      bind clobber-violations, 0
+
+  firm unused-check
+    verify-allocation-result
+      bind original-func, unused-param-fn
+      bind alloc, unused-alloc
+      bind target, sysv-target
+
+  want unused-check.ok
+  want is-equal(unused-check.violations.length, 0)
+
+  # Also verify live allocate-linear-scan with 13 GPR params on
+  # x86-64 SysV (12 allocatable GPRs) where param 12 is unused
+  flex crowded-params, make list
+  flex crowded-insts, make list
+  flex param-index, 0
+  flex next-inst-id, 0
+
+  walk case, is-below(param-index, 13)
+    firm param-vr
+      make-vreg
+        bind id, param-index
+        bind reg-class, gpr-bank
+        bind width, 64
+
+    crowded-params.push
+      make lir-param
+        bind vreg, param-vr
+        bind width, 64
+        bind is-float, false
+
+    save param-index, add(param-index, 1)
+
+  # Chain adds across params 0..11 so all 12 stay live at entry
+  # while param 12 is completely unreferenced
+  flex acc-vr
+    make-vreg
+      bind id, 0
+      bind reg-class, gpr-bank
+      bind width, 64
+
+  flex next-vreg-id, 13
+  flex sum-index, 1
+
+  walk case, is-below(sum-index, 12)
+    firm rhs-vr
+      make-vreg
+        bind id, sum-index
+        bind reg-class, gpr-bank
+        bind width, 64
+
+    firm dst-vr
+      make-vreg
+        bind id, next-vreg-id
+        bind reg-class, gpr-bank
+        bind width, 64
+
+    crowded-insts.push
+      make-add-lir
+        bind id, next-inst-id
+        bind dst, dst-vr
+        bind left, acc-vr
+        bind right, rhs-vr
+
+    save acc-vr, dst-vr
+    save next-vreg-id, add(next-vreg-id, 1)
+    save next-inst-id, add(next-inst-id, 1)
+    save sum-index, add(sum-index, 1)
+
+  crowded-insts.push(make-ret-lir(next-inst-id, acc-vr))
+
+  save next-inst-id, add(next-inst-id, 1)
+  flex crowded-blocks, make list
+
+  crowded-blocks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, crowded-insts
+      bind predecessors, make list
+      bind successors, make list
+      bind loop-depth, 0
+      bind is-cold, false
+
+  firm crowded-fn
+    make lir-function
+      bind name, 'crowded-unused-param'
+      bind params, crowded-params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, crowded-blocks
+      bind next-vreg-id, next-vreg-id
+      bind next-inst-id, next-inst-id
+      bind is-leaf, true
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  firm crowded-alloc, allocate-linear-scan(crowded-fn, sysv-target)
+
+  want is-minimum(crowded-alloc.spill-slot-count, 1)
+
+  firm crowded-min-frame, multiply(crowded-alloc.spill-slot-count, 8)
+
+  want is-minimum(crowded-alloc.function.frame-size, crowded-min-frame)
+
+  firm crowded-check
+    verify-allocation-result
+      bind original-func, crowded-fn
+      bind alloc, crowded-alloc
+      bind target, sysv-target
+
+  want crowded-check.ok
+  want is-equal(crowded-check.violations.length, 0)
