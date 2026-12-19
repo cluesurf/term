@@ -1,0 +1,760 @@
+# Post-Pass TIR CFG, SSA, and Dominance Invariant Verifier for
+# `@term/machine`.
+#
+# Independently verifies a `tir-module` or `tir-function` after
+# lowering and optimization passes (`tir/pass`, `tir/loop-opt`,
+# `tir/vectorize`), enforcing structural Region-SSA invariants:
+#
+#   1. Non-empty CFG with unique block IDs and non-empty unique
+#      block labels within each function.
+#   2. Every block terminates with a valid terminator targeting
+#      existing block IDs inside the function.
+#   3. Every jump, branch, and switch edge supplies an exact
+#      argument count matching the target block's parameter count.
+#   4. Zero duplicate SSA value definitions across function
+#      parameters, block parameters, and instructions.
+#   5. Every SSA operand used in an instruction or terminator is
+#      defined, appears strictly before use within the same block,
+#      and strictly dominates every reachable cross-block use.
+
+load @term/base/hash
+  find get-or
+  find hash
+
+load @term/base/list
+  find list
+
+load ../tir/form
+  find tir-block
+  find tir-block-param
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op-uses
+  find tir-switch-arm
+  find tir-terminator
+  find tir-terminator-uses
+
+# Single structural SSA or CFG violation discovered in a TIR
+# function.
+form reshape-violation
+  link kind, like text
+  link function-name, like text
+  link block-id, like number
+  link value-id, like number
+  link message, like text
+
+# Complete structured verdict returned by `verify-tir-function`
+# and `verify-tir-module`.
+form reshape-check-result
+  link ok, like boolean
+  link violations, like list, like reshape-violation
+  link checked-blocks, like number
+  link checked-instructions, like number
+
+# Shared mutable state for CFG edge construction and violation
+# collection (shared handle for mutable collection).
+form reshape-state
+  mark hide
+  mark shared
+  link violations, like list, like reshape-violation
+  link predecessors, like list, like list, like number
+  link successors, like list, like list, like number
+
+task push-reshape-violation, mark private
+  take state, like reshape-state
+  take kind, like text
+  take function-name, like text
+  take block-id, like number
+  take value-id, like number
+  take message, like text
+  like void
+
+  state.violations.push
+    make reshape-violation
+      bind kind, kind
+      bind function-name, function-name
+      bind block-id, block-id
+      bind value-id, value-id
+      bind message, message
+
+task list-has-index, mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task intersect-index-sets, mark private
+  take left, like list, like number
+  take right, like list, like number
+  like list, like number
+
+  flex right-set, make hash
+
+  walk right
+    take item
+
+    right-set.set(item, true)
+
+  flex out, make list
+
+  walk left
+    take item
+
+    case right-set.has(item)
+      out.push(item)
+
+  back out
+
+task index-sets-equal, mark private
+  take left, like list, like number
+  take right, like list, like number
+  like boolean
+
+  case is-unequal(left.length, right.length)
+    back false
+
+  flex seen, make hash
+
+  walk left
+    take item
+
+    seen.set(item, true)
+
+  walk right
+    take item
+
+    case not(seen.has(item))
+      back false
+
+  back true
+
+task check-edge-target, mark private
+  take state, like reshape-state
+  take function-name, like text
+  take source-block-id, like number
+  take source-index, like number
+  take target-block-id, like number
+  take arg-count, like number
+  take edge-name, like text
+  take blocks, like list, like tir-block
+  take block-index-by-id
+    like hash
+      like number
+      like number
+  like void
+
+  case not(block-index-by-id.has(target-block-id))
+    push-reshape-violation
+      bind state, state
+      bind kind, 'missing-target-block'
+      bind function-name, function-name
+      bind block-id, source-block-id
+      bind value-id, subtract(0, 1)
+      bind message
+        '{edge-name} from block {source-block-id} targets missing {target-block-id}'
+
+    back
+
+  firm target-index, get-or(block-index-by-id, target-block-id, 0)
+  firm target-block, blocks.get(target-index)
+  firm expected-count, target-block.parameters.length
+
+  case is-unequal(arg-count, expected-count)
+    push-reshape-violation
+      bind state, state
+      bind kind, 'block-arg-arity'
+      bind function-name, function-name
+      bind block-id, source-block-id
+      bind value-id, subtract(0, 1)
+      bind message
+        'arity mismatch on {edge-name} {source-block-id}->{target-block-id}'
+
+  firm pred-list, state.predecessors.get(target-index)
+
+  case not(list-has-index(pred-list, source-index))
+    flex next-preds, make list
+    walk pred-list
+      take existing
+
+      next-preds.push(existing)
+
+    next-preds.push(source-index)
+    state.predecessors.set(target-index, next-preds)
+
+  firm succ-list, state.successors.get(source-index)
+
+  case not(list-has-index(succ-list, target-index))
+    flex next-succs, make list
+    walk succ-list
+      take existing
+
+      next-succs.push(existing)
+
+    next-succs.push(target-index)
+    state.successors.set(source-index, next-succs)
+
+task check-ssa-use, mark private
+  take state, like reshape-state
+  take function-name, like text
+  take block-id, like number
+  take block-index, like number
+  take use-order, like number
+  take used-id, like number
+  take is-reachable, like boolean
+  take def-block
+    like hash
+      like number
+      like number
+  take def-order
+    like hash
+      like number
+      like number
+  take dom-sets, like list, like list, like number
+  like void
+
+  case not(def-block.has(used-id))
+    push-reshape-violation
+      bind state, state
+      bind kind, 'undefined-ssa-use'
+      bind function-name, function-name
+      bind block-id, block-id
+      bind value-id, used-id
+      bind message
+        'use of undefined SSA value %{used-id} in block {block-id}'
+
+    back
+
+  firm defining-block, get-or(def-block, used-id, subtract(0, 1))
+  firm defining-order, get-or(def-order, used-id, subtract(0, 1))
+
+  # Function parameters (`defining-block == -1`) dominate the
+  # entire CFG.
+  case is-equal(defining-block, subtract(0, 1))
+    back
+
+  # Same-block uses must appear strictly after the defining
+  # instruction (block parameters have `defining-order == -1`,
+  # terminators pass `use-order == instructions.length`).
+  case is-equal(defining-block, block-index)
+    case is-minimum(defining-order, use-order)
+      push-reshape-violation
+        bind state, state
+        bind kind, 'use-before-def'
+        bind function-name, function-name
+        bind block-id, block-id
+        bind value-id, used-id
+        bind message
+          'SSA %{used-id} used at {use-order} before def at {defining-order}'
+
+    back
+
+  # Cross-block uses in reachable blocks require dominance.
+  case is-reachable
+    firm dom-list, dom-sets.get(block-index)
+
+    case not(list-has-index(dom-list, defining-block))
+      push-reshape-violation
+        bind state, state
+        bind kind, 'non-dominated-use'
+        bind function-name, function-name
+        bind block-id, block-id
+        bind value-id, used-id
+        bind message
+          'SSA %{used-id} in block {defining-block} does not dominate {block-id}'
+
+task check-block-terminator, mark private
+  take state, like reshape-state
+  take func, like tir-function
+  take blk, like tir-block
+  take b-idx, like number
+  take block-index-by-id
+    like hash
+      like number
+      like number
+  like void
+
+  sift blk.terminator
+    case jump
+      take target
+      take arguments
+
+      check-edge-target
+        bind state, state
+        bind function-name, func.name
+        bind source-block-id, blk.id
+        bind source-index, b-idx
+        bind target-block-id, target
+        bind arg-count, arguments.length
+        bind edge-name, 'jump'
+        bind blocks, func.blocks
+        bind block-index-by-id, block-index-by-id
+
+    case branch
+      take then-target
+      take then-arguments
+      take else-target
+      take else-arguments
+
+      check-edge-target
+        bind state, state
+        bind function-name, func.name
+        bind source-block-id, blk.id
+        bind source-index, b-idx
+        bind target-block-id, then-target
+        bind arg-count, then-arguments.length
+        bind edge-name, 'branch-then'
+        bind blocks, func.blocks
+        bind block-index-by-id, block-index-by-id
+
+      check-edge-target
+        bind state, state
+        bind function-name, func.name
+        bind source-block-id, blk.id
+        bind source-index, b-idx
+        bind target-block-id, else-target
+        bind arg-count, else-arguments.length
+        bind edge-name, 'branch-else'
+        bind blocks, func.blocks
+        bind block-index-by-id, block-index-by-id
+
+    case switch
+      take arms
+      take default-target
+      take default-arguments
+
+      walk arms
+        take arm
+
+        check-edge-target
+          bind state, state
+          bind function-name, func.name
+          bind source-block-id, blk.id
+          bind source-index, b-idx
+          bind target-block-id, arm.target-block
+          bind arg-count, arm.target-arguments.length
+          bind edge-name, 'switch-arm'
+          bind blocks, func.blocks
+          bind block-index-by-id, block-index-by-id
+
+      check-edge-target
+        bind state, state
+        bind function-name, func.name
+        bind source-block-id, blk.id
+        bind source-index, b-idx
+        bind target-block-id, default-target
+        bind arg-count, default-arguments.length
+        bind edge-name, 'switch-default'
+        bind blocks, func.blocks
+        bind block-index-by-id, block-index-by-id
+
+    case ret
+      back
+    case unreachable
+      back
+
+# Independently verify CFG well-formedness, block-parameter
+# arity, unique SSA definitions, and dominance of every SSA use
+# inside a single `tir-function`.
+task verify-tir-function
+  take func, like tir-function
+  like reshape-check-result
+
+  firm state
+    make reshape-state
+      bind violations, make list
+      bind predecessors, make list
+      bind successors, make list
+
+  firm block-count, func.blocks.length
+  flex checked-instructions, 0
+
+  case is-equal(block-count, 0)
+    push-reshape-violation
+      bind state, state
+      bind kind, 'empty-function'
+      bind function-name, func.name
+      bind block-id, subtract(0, 1)
+      bind value-id, subtract(0, 1)
+      bind message, 'function "{func.name}" has zero basic blocks'
+
+    back
+      make reshape-check-result
+        bind ok, false
+        bind violations, state.violations
+        bind checked-blocks, 0
+        bind checked-instructions, 0
+
+  # 1. Reject entry-block parameters and validate unique block IDs
+  #    and non-empty unique block labels.
+  firm entry-block, func.blocks.get(0)
+
+  case is-above(entry-block.parameters.length, 0)
+    push-reshape-violation
+      bind state, state
+      bind kind, 'entry-block-parameters'
+      bind function-name, func.name
+      bind block-id, entry-block.id
+      bind value-id, subtract(0, 1)
+      bind message
+        'entry block {entry-block.id} in "{func.name}" has block parameters'
+
+  flex block-index-by-id, make hash
+  flex seen-labels, make hash
+  flex b-idx, 0
+
+  walk case, is-below(b-idx, block-count)
+    firm blk, func.blocks.get(b-idx)
+
+    state.predecessors.push(make list)
+    state.successors.push(make list)
+
+    fork
+      case block-index-by-id.has(blk.id)
+        push-reshape-violation
+          bind state, state
+          bind kind, 'duplicate-block-id'
+          bind function-name, func.name
+          bind block-id, blk.id
+          bind value-id, subtract(0, 1)
+          bind message, 'duplicate block id {blk.id} in function "{func.name}"'
+      miss
+        block-index-by-id.set(blk.id, b-idx)
+
+    fork
+      case is-equal(blk.label, '')
+        push-reshape-violation
+          bind state, state
+          bind kind, 'empty-block-label'
+          bind function-name, func.name
+          bind block-id, blk.id
+          bind value-id, subtract(0, 1)
+          bind message, 'block {blk.id} has empty label in function "{func.name}"'
+      case seen-labels.has(blk.label)
+        push-reshape-violation
+          bind state, state
+          bind kind, 'duplicate-block-label'
+          bind function-name, func.name
+          bind block-id, blk.id
+          bind value-id, subtract(0, 1)
+          bind message
+            'duplicate label "{blk.label}" at block {blk.id} in "{func.name}"'
+      miss
+        seen-labels.set(blk.label, true)
+
+    save b-idx, add(b-idx, 1)
+
+  # 2. Validate terminator targets and block-parameter argument arity,
+  #    while building predecessor and successor CFG edges.
+  save b-idx, 0
+
+  walk case, is-below(b-idx, block-count)
+    firm blk, func.blocks.get(b-idx)
+
+    check-block-terminator
+      bind state, state
+      bind func, func
+      bind blk, blk
+      bind b-idx, b-idx
+      bind block-index-by-id, block-index-by-id
+
+    save b-idx, add(b-idx, 1)
+
+  # 3. Record all SSA definitions and reject duplicate definitions.
+  flex def-block, make hash
+  flex def-order, make hash
+
+  walk func.parameters
+    take param
+
+    fork
+      case is-below(param.value-id, 0)
+        push-reshape-violation
+          bind state, state
+          bind kind, 'invalid-result-id'
+          bind function-name, func.name
+          bind block-id, func.blocks.get(0).id
+          bind value-id, param.value-id
+          bind message
+            'param "{param.name}" has negative SSA value id {param.value-id}'
+      case def-block.has(param.value-id)
+        push-reshape-violation
+          bind state, state
+          bind kind, 'duplicate-ssa-def'
+          bind function-name, func.name
+          bind block-id, func.blocks.get(0).id
+          bind value-id, param.value-id
+          bind message
+            'duplicate SSA def for function parameter %{param.value-id}'
+      miss
+        def-block.set(param.value-id, subtract(0, 1))
+        def-order.set(param.value-id, subtract(0, 1))
+
+  save b-idx, 0
+
+  walk case, is-below(b-idx, block-count)
+    firm blk, func.blocks.get(b-idx)
+
+    walk blk.parameters
+      take bparam
+
+      fork
+        case is-below(bparam.value-id, 0)
+          push-reshape-violation
+            bind state, state
+            bind kind, 'invalid-result-id'
+            bind function-name, func.name
+            bind block-id, blk.id
+            bind value-id, bparam.value-id
+            bind message
+              'block {blk.id} param "{bparam.name}" has negative id {bparam.value-id}'
+        case def-block.has(bparam.value-id)
+          push-reshape-violation
+            bind state, state
+            bind kind, 'duplicate-ssa-def'
+            bind function-name, func.name
+            bind block-id, blk.id
+            bind value-id, bparam.value-id
+            bind message
+              'duplicate SSA def for block param %{bparam.value-id} in block {blk.id}'
+        miss
+          def-block.set(bparam.value-id, b-idx)
+          def-order.set(bparam.value-id, subtract(0, 1))
+
+    flex inst-idx, 0
+    firm inst-count, blk.instructions.length
+
+    walk case, is-below(inst-idx, inst-count)
+      firm inst, blk.instructions.get(inst-idx)
+      save checked-instructions, add(checked-instructions, 1)
+
+      case is-minimum(inst.result, 0)
+        fork
+          case def-block.has(inst.result)
+            push-reshape-violation
+              bind state, state
+              bind kind, 'duplicate-ssa-def'
+              bind function-name, func.name
+              bind block-id, blk.id
+              bind value-id, inst.result
+              bind message
+                'duplicate SSA definition for %{inst.result} in block {blk.id}'
+          miss
+            def-block.set(inst.result, b-idx)
+            def-order.set(inst.result, inst-idx)
+
+      save inst-idx, add(inst-idx, 1)
+
+    save b-idx, add(b-idx, 1)
+
+  # 4. Compute reachability from entry block 0 (at most `block-count`
+  #    unique nodes are ever enqueued) and iterative dominator sets.
+  flex reachable, make hash
+
+  flex worklist, like list, like number
+    make list
+
+  reachable.set(0, true)
+  worklist.push(0)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, block-count)
+    case is-below(cursor, worklist.length)
+      firm current-idx, worklist.get(cursor)
+
+      walk state.successors.get(current-idx)
+        take succ-idx
+
+        case not(reachable.has(succ-idx))
+          reachable.set(succ-idx, true)
+          worklist.push(succ-idx)
+
+    save cursor, add(cursor, 1)
+
+  flex all-reachable, like list, like number
+    make list
+
+  save b-idx, 0
+
+  walk case, is-below(b-idx, block-count)
+    case reachable.has(b-idx)
+      all-reachable.push(b-idx)
+
+    save b-idx, add(b-idx, 1)
+
+  flex dom-sets, like list, like list, like number
+    make list
+
+  save b-idx, 0
+
+  walk case, is-below(b-idx, block-count)
+    fork
+      case is-equal(b-idx, 0)
+        flex entry-dom, make list
+
+        entry-dom.push(0)
+        dom-sets.push(entry-dom)
+      case reachable.has(b-idx)
+        flex copy-all, make list
+        walk all-reachable
+          take r-idx
+
+          copy-all.push(r-idx)
+
+        dom-sets.push(copy-all)
+      miss
+        dom-sets.push(make list)
+
+    save b-idx, add(b-idx, 1)
+
+  firm max-dom-iters, add(multiply(block-count, 4), 8)
+
+  flex dom-iter, 0
+  flex dom-converged, false
+
+  walk case, is-below(dom-iter, max-dom-iters)
+    case not(dom-converged)
+      flex changed, false
+      save b-idx, 1
+
+      walk case, is-below(b-idx, block-count)
+        case reachable.has(b-idx)
+          flex has-pred, false
+
+          flex next-dom, like list, like number
+            make list
+
+          walk state.predecessors.get(b-idx)
+            take p-idx
+
+            case reachable.has(p-idx)
+              fork
+                case has-pred
+                  save next-dom, intersect-index-sets(next-dom, dom-sets.get(p-idx))
+                miss
+                  save has-pred, true
+
+                  walk dom-sets.get(p-idx)
+                    take d-idx
+
+                    next-dom.push(d-idx)
+
+          case not(list-has-index(next-dom, b-idx))
+            next-dom.push(b-idx)
+
+          case not(index-sets-equal(dom-sets.get(b-idx), next-dom))
+            dom-sets.set(b-idx, next-dom)
+
+            save changed, true
+
+        save b-idx, add(b-idx, 1)
+
+      case not(changed)
+        save dom-converged, true
+
+    save dom-iter, add(dom-iter, 1)
+
+  case not(dom-converged)
+    push-reshape-violation
+      bind state, state
+      bind kind, 'dominator-non-convergence'
+      bind function-name, func.name
+      bind block-id, entry-block.id
+      bind value-id, subtract(0, 1)
+      bind message
+        'dominator fixpoint exceeded {max-dom-iters} iters in "{func.name}"'
+
+  # 5. Verify every instruction and terminator SSA use is defined,
+  #    ordered strictly after its definition within the same block,
+  #    and dominated across reachable blocks.
+  save b-idx, 0
+
+  walk case, is-below(b-idx, block-count)
+    firm blk, func.blocks.get(b-idx)
+    firm is-reach, reachable.has(b-idx)
+    flex inst-idx, 0
+    firm inst-count, blk.instructions.length
+
+    walk case, is-below(inst-idx, inst-count)
+      firm inst, blk.instructions.get(inst-idx)
+
+      walk tir-op-uses(inst.op)
+        take used-id
+
+        check-ssa-use
+          bind state, state
+          bind function-name, func.name
+          bind block-id, blk.id
+          bind block-index, b-idx
+          bind use-order, inst-idx
+          bind used-id, used-id
+          bind is-reachable, is-reach
+          bind def-block, def-block
+          bind def-order, def-order
+          bind dom-sets, dom-sets
+
+      save inst-idx, add(inst-idx, 1)
+
+    walk tir-terminator-uses(blk.terminator)
+      take term-used-id
+
+      check-ssa-use
+        bind state, state
+        bind function-name, func.name
+        bind block-id, blk.id
+        bind block-index, b-idx
+        bind use-order, inst-count
+        bind used-id, term-used-id
+        bind is-reachable, is-reach
+        bind def-block, def-block
+        bind def-order, def-order
+        bind dom-sets, dom-sets
+
+    save b-idx, add(b-idx, 1)
+
+  back
+    make reshape-check-result
+      bind ok, is-equal(state.violations.length, 0)
+      bind violations, state.violations
+      bind checked-blocks, block-count
+      bind checked-instructions, checked-instructions
+
+# Independently verify every function inside a `tir-module`.
+task verify-tir-module
+  take module, like tir-module
+  like reshape-check-result
+
+  flex all-violations, like list, like reshape-violation
+    make list
+
+  flex total-blocks, 0
+  flex total-instructions, 0
+
+  walk module.functions
+    take func
+
+    firm fn-result, verify-tir-function(func)
+    save total-blocks, add(total-blocks, fn-result.checked-blocks)
+
+    save total-instructions
+      add(total-instructions, fn-result.checked-instructions)
+
+    walk fn-result.violations
+      take violation
+
+      all-violations.push(violation)
+
+  back
+    make reshape-check-result
+      bind ok, is-equal(all-violations.length, 0)
+      bind violations, all-violations
+      bind checked-blocks, total-blocks
+      bind checked-instructions, total-instructions
