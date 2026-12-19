@@ -82,12 +82,21 @@ load @term/compiler/compile/stubbing
 
 load @term/compiler/compile/program/entry
   find compile-result
+  find result-kind
   find text-request
   find compile-text
   find emit-typescript
   find encode-compile-result
   find decode-compile-result
   find ensure-output-codec
+
+load @term/command/work/cache/compile-store
+  find compile-memo-disabled
+  find project-cache
+  find process-cache
+
+load @term/command/work/cache/node-compile-cache
+  find compile-cache-state
 
 load ../support/judging
   find make-record
@@ -192,8 +201,14 @@ task make-test-disk-store
 
       firm file, disk-entry-file(dir, kind, key)
 
-      make-folder(p-dir(file))
-      back f-write(file, value)
+      fork
+        mark unsafe
+        make-folder(p-dir(file))
+        back f-write(file, value)
+
+      halt take
+        take problem
+        back false
 
   back
     make entry-store
@@ -319,13 +334,16 @@ test 'stored-entry-parse round-trips all 5 cache shapes: mill, scan, unit, trace
   want hold, usable-entry('trace', parsed-trace)
   want hold, contains(stored-entry-text(parsed-trace), 'trace:a.term')
 
-  # 5. output
-  firm output-raw, '\{"code":"export const answer = 42;","files":["base.ts"]\}'
+  # 5. output (`CompileResult`)
+  ensure-output-codec()
+
+  firm sample-cr, compile-text(text-request('shape-out.term', 'task answer\n  like number\n  back 42\n'))
+  firm output-raw, encode-compile-result(sample-cr)
   firm parsed-output, stored-entry-parse(output-raw, 'output')
 
   want hold, not(stored-absent(parsed-output))
   want hold, usable-entry('output', parsed-output)
-  want hold, contains(stored-entry-text(parsed-output), 'answer = 42')
+  want hold, contains(stored-entry-text(parsed-output), '"kind":"emit_result"')
 
 task is-none-mill
   take v, like maybe, like unit-milled
@@ -448,6 +466,10 @@ test 'pure-Term ImportScan and UnitMilled codecs preserve structure and null ali
   want hold, refused-decoded-matches(sample-refused-decoded)
 
 test 'disk compile-cache round-trips mill, scan, and output across cold caches'
+  ensure-output-codec()
+
+  firm sample-disk-cr, compile-text(text-request('disk-out.term', 'task ok\n  like number\n  back 1\n'))
+  firm sample-disk-cr-json, encode-compile-result(sample-disk-cr)
   firm store-dir, p-join(temp-folder('cutoff-disk-shapes-'), 'store')
   firm cache-1
     make-compile-cache store-cache-io(test-version-of, make-test-disk-store(store-dir))
@@ -472,7 +494,7 @@ test 'disk compile-cache round-trips mill, scan, and output across cold caches'
     task
       like unknown
 
-      back stored-entry-parse('\{"code":"const ok = 1;"\}', 'output')
+      back stored-entry-parse(sample-disk-cr-json, 'output')
   flex ignored-out-1, output(cache-1, 'graph-key-1', build-out-1, 'output')
 
   want hold, is-equal(cache-1.misses, 3)
@@ -558,7 +580,7 @@ test 'output CompileResult codec round-trips ok and refused CompileResult and hi
 
   firm cr-ok-json, encode-compile-result(cr-ok)
 
-  want hold, contains(cr-ok-json, '"kind":"emit-result"')
+  want hold, contains(cr-ok-json, '"kind":"emit_result"')
 
   firm cr-ok-dec, decode-compile-result(cr-ok-json)
 
@@ -571,7 +593,7 @@ test 'output CompileResult codec round-trips ok and refused CompileResult and hi
 
   firm cr-bad-json, encode-compile-result(cr-bad)
 
-  want hold, contains(cr-bad-json, '"kind":"refused-result"')
+  want hold, contains(cr-bad-json, '"kind":"refused_result"')
 
   firm cr-bad-dec, decode-compile-result(cr-bad-json)
 
@@ -587,7 +609,7 @@ test 'output CompileResult codec round-trips ok and refused CompileResult and hi
 
   firm re-cr, stored-entry-text(parsed-cr)
 
-  want hold, contains(re-cr, '"kind":"emit-result"')
+  want hold, contains(re-cr, '"kind":"emit_result"')
 
   # 4. End-to-end `compile-text` disk `'output'` cache hit across 2 cold caches
   firm cr-store-dir, p-join(temp-folder('cutoff-output-cr-'), 'store')
@@ -899,3 +921,158 @@ test 'string literal matching an unrelated dependency task name does NOT cause f
   want hold, sep-b5.ok
   want hold, built-has-file(sep-b5.built, '/code/helper.tree')
   want hold, not(built-has-file(sep-b5.built, '/code/base.tree'))
+
+# =========================================================================
+# 4. Bidirectional result-kind codec, hardened 'output' validation, and TERM_MEMO=off
+# =========================================================================
+task result-kind-json-sample
+  take wire-kind, like text
+  like text
+
+  back '\{"ok":true,"kind":"{wire-kind}","diagnostics":[],"program":[],"warnings":[],"css":\{"form":"none"\},"style":\{"form":"none"\},"styleDark":\{"form":"none"\},"openClaims":[],"kernel":\{"form":"none"\},"uncertified":\{"form":"none"\},"roll":\{"form":"none"\},"fastRoll":\{"form":"none"\},"twins":\{"form":"none"\},"cover":\{"form":"none"\},"written":\{"form":"none"\},"pending":\{"form":"none"\},"emitOptions":\{"env":\{"form":"some","value":"node"\},"wake":\{"form":"none"\},"library":\{"form":"some","value":false\},"sourceMap":\{"form":"none"\},"generatedFile":\{"form":"none"\},"mapUrl":\{"form":"none"\},"traceFrames":\{"form":"none"\},"runtimeImport":\{"form":"none"\}\},"optimized":false\}'
+
+task result-kind-roundtrips-to
+  take wire-kind, like text
+  take expected-snake, like text
+  like boolean
+
+  sift decode-compile-result(result-kind-json-sample(wire-kind))
+    case none
+      back false
+    case some
+      take decoded
+      firm encoded, encode-compile-result(decoded)
+      back contains(encoded, '"kind":"{expected-snake}"')
+
+test 'cr-result-kind codec emits canonical snake_case and decodes both snake_case and kebab-case for all 6 variants'
+  want result-kind-roundtrips-to('refused_result', 'refused_result')
+  want result-kind-roundtrips-to('refused-result', 'refused_result')
+  want result-kind-roundtrips-to('look_result', 'look_result')
+  want result-kind-roundtrips-to('look-result', 'look_result')
+  want result-kind-roundtrips-to('data_result', 'data_result')
+  want result-kind-roundtrips-to('data-result', 'data_result')
+  want result-kind-roundtrips-to('mill_result', 'mill_result')
+  want result-kind-roundtrips-to('mill-result', 'mill_result')
+  want result-kind-roundtrips-to('roll_result', 'roll_result')
+  want result-kind-roundtrips-to('roll-result', 'roll_result')
+  want result-kind-roundtrips-to('emit_result', 'emit_result')
+  want result-kind-roundtrips-to('emit-result', 'emit_result')
+  want is-none-compile-result(decode-compile-result(result-kind-json-sample('unknown_result')))
+
+test 'corrupt output cache entries fail usable-entry and miss cleanly on disk read without panicking'
+  ensure-output-codec()
+
+  want not(usable-entry('output', stored-entry-parse('\{\}', 'output')))
+  want not(usable-entry('output', stored-entry-parse('\{"ok":true\}', 'output')))
+  want not(usable-entry('output', stored-entry-parse('[]', 'output')))
+  want not(usable-entry('output', stored-entry-parse('\{"code":"not-a-compile-result"\}', 'output')))
+  want
+    not
+      usable-entry 'output'
+        stored-entry-parse '\{"ok":true,"kind":"emit_result","diagnostics":[],"program":[],"emitOptions":null\}'
+          'output'
+
+  # End-to-end poisoned disk 'output' entry: cold compile misses cleanly and heals
+  firm poison-src, 'task triple\n  take n, like number\n  like number\n  back add(add(n, n), n)\n'
+  firm poison-dir, p-join(temp-folder('cutoff-poison-output-'), 'store')
+  firm warm-cache
+    make-compile-cache
+      store-cache-io(test-version-of, make-test-disk-store(poison-dir))
+      32
+      32
+      make-text-hashes()
+  firm warm-req, text-request('triple.term', poison-src)
+  save warm-req.cache, make some, warm-cache
+  firm warm-built, compile-text(warm-req)
+
+  want warm-built.ok
+
+  firm expected-ts, emit-typescript(warm-built)
+  firm output-dir, p-join(poison-dir, 'output')
+  firm output-files, test-fs.readdir-sync(output-dir)
+
+  want is-above(output-files.length, 0)
+
+  walk output-files
+    take file-name
+    f-write(p-join(output-dir, file-name), '\{"ok":true\}')
+
+  firm cold-cache
+    make-compile-cache
+      store-cache-io(test-version-of, make-test-disk-store(poison-dir))
+      32
+      32
+      make-text-hashes()
+  firm cold-req, text-request('triple.term', poison-src)
+  save cold-req.cache, make some, cold-cache
+  firm cold-built, compile-text(cold-req)
+
+  want cold-built.ok
+  want is-above(cold-cache.misses, 0)
+  want is-equal(emit-typescript(cold-built), expected-ts)
+
+test 'TERM_MEMO=off disables compile cache and bypasses on-disk and in-process hits'
+  remove-variable('TERM_MEMO')
+  want not(compile-memo-disabled())
+
+  set-variable('TERM_MEMO', 'off')
+  want compile-memo-disabled()
+
+  set-variable('TERM_MEMO', '0')
+  want compile-memo-disabled()
+
+  set-variable('TERM_MEMO', 'false')
+  want compile-memo-disabled()
+
+  set-variable('TERM_MEMO', 'on')
+  want not(compile-memo-disabled())
+
+  remove-variable('TERM_MEMO')
+
+  firm memo-root, temp-folder('cutoff-term-memo-off-')
+  firm memo-src, 'task square\n  take n, like number\n  like number\n  back multiply(n, n)\n'
+
+  # Warm on-disk + in-process cache while TERM_MEMO is unset
+  firm warm-host, process-cache(memo-root)
+  firm warm-state, compile-cache-state(warm-host)
+  firm warm-req, text-request('square.term', memo-src)
+  save warm-req.cache, make some, warm-state
+  firm warm-built, compile-text(warm-req)
+
+  want warm-built.ok
+  want is-above(warm-state.misses, 0)
+
+  # Confirm a fresh project-cache hits disk when TERM_MEMO is unset
+  firm hit-host, project-cache(memo-root)
+  firm hit-state, compile-cache-state(hit-host)
+  firm hit-req, text-request('square.term', memo-src)
+  save hit-req.cache, make some, hit-state
+  firm hit-built, compile-text(hit-req)
+
+  want hit-built.ok
+  want is-equal(hit-state.misses, 0)
+  want is-above(hit-state.disk-hits, 0)
+
+  # With TERM_MEMO=off, process-cache and project-cache bypass disk AND prior process cache
+  set-variable('TERM_MEMO', 'off')
+
+  firm off-process-host, process-cache(memo-root)
+  firm off-process-state, compile-cache-state(off-process-host)
+  firm off-process-req, text-request('square.term', memo-src)
+  save off-process-req.cache, make some, off-process-state
+  firm off-process-built, compile-text(off-process-req)
+
+  firm off-project-host, project-cache(memo-root)
+  firm off-project-state, compile-cache-state(off-project-host)
+  firm off-project-req, text-request('square.term', memo-src)
+  save off-project-req.cache, make some, off-project-state
+  firm off-project-built, compile-text(off-project-req)
+
+  remove-variable('TERM_MEMO')
+
+  want off-process-built.ok
+  want is-above(off-process-state.misses, 0)
+  want is-equal(off-process-state.disk-hits, 0)
+  want off-project-built.ok
+  want is-above(off-project-state.misses, 0)
+  want is-equal(off-project-state.disk-hits, 0)
