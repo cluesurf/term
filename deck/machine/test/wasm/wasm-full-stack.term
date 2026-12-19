@@ -15,10 +15,10 @@
 #      compact & padded modules and refusing corrupted headers, sections,
 #      overlong/non-minimal LEB128, disallowed profile ops, and primary vs.
 #      secondary decoder disagreements.
-#   4. Formal wasm32 leaf verification (`verify-leaf.term`) proving compliant
-#      modules with tamper-evident SHA-256 receipts and refusing disallowed
-#      opcodes, unbounded loops, out-of-bounds SIMD/linear-memory accesses,
-#      disallowed WASI imports, and invalid tail/indirect calls.
+#   4. Static wasm32 leaf-contract verification (`verify-leaf.term`) checking
+#      compliant modules with policy-bound SHA-256 receipt digests and refusing
+#      disallowed opcodes, unbounded loops, out-of-bounds SIMD/linear-memory
+#      accesses, disallowed WASI imports, and invalid tail/indirect calls.
 #   5. Step-by-step tracing (`trace.term`), deterministic SplitMix64 fuzzing
 #      and shrinking (`fuzz.term`), exact execution profiling (`profiler.term`),
 #      and hard deterministic interpreter limits (fuel, call depth, pages).
@@ -38,8 +38,11 @@ load @term/base/bytes
 
 load @term/base/float
   find absolute, name float-absolute
+  find is-infinite, name float-is-infinite
+  find is-not-a-number, name float-is-nan
 
 load @term/base/float/bits
+  find float-from-words
   find float-high-word
   find float-low-word
 
@@ -111,6 +114,9 @@ load ../../code/isa/wasm/module
   find wasm-module-spec
   find wasm-table-spec
 
+load ../../code/isa/wasm/print
+  find print-wasm-module
+
 load ../../code/tir/form
   find tir-block
   find tir-block-param
@@ -179,6 +185,8 @@ load ../../code/wasm/verify-leaf
   find verify-wasm-leaf-module
   find verify-wasm-leaf-receipt
   find wasm-leaf-contract
+  find wasm-leaf-function-proof
+  find wasm-verification-receipt
 
 # ---- Subprocess V8 WebAssembly.instantiate harness ----
 
@@ -1575,10 +1583,10 @@ test 'dual-decoder validator refuses corrupted headers, bad sections, bad LEB128
   want not(disagree-res.decoders-agree)
   want is-above(disagree-res.disagreements.length, 0)
 
-# ---- Test 8: Formal wasm32 leaf verifier + SHA-256 receipts + refusal cases ----
+# ---- Test 8: Static wasm32 leaf-contract verifier + SHA-256 receipts + refusal cases ----
 
-test 'formal leaf verifier emits tamper-evident SHA-256 receipts and refuses unsafe modules'
-  # 1. Compliant wasm32-core module passes and receipt is cryptographically bound.
+test 'static leaf-contract verifier emits policy-bound SHA-256 receipt digests and refuses unsafe modules'
+  # 1. Compliant wasm32-core module passes and receipt is policy-bound.
   firm compiled, compile-statements-to-wasm(build-sample-term-program(), default-wasm-compile-options(make wasm-target-profile.wasm32-core))
   want compiled.ok
 
@@ -2228,3 +2236,2344 @@ test 'interpreter enforces hard deterministic fuel, call-depth, and linear-memor
   want grow-ok.ok
   want is-equal(wasm-value-as-i32(grow-ok.results.get(0)), 1)
   want is-equal(grow-ok.memory-pages, 2)
+
+# ---- Helpers for Hardening Regression Tests (13..18) ----
+
+task build-single-raw-body-wasm, mark private
+  take result-type-byte, like number
+  take body-octets, like list, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  # Magic + version 1
+  write-u8(sink, 0)
+  write-u8(sink, 97)
+  write-u8(sink, 115)
+  write-u8(sink, 109)
+  write-u8(sink, 1)
+  write-u8(sink, 0)
+  write-u8(sink, 0)
+  write-u8(sink, 0)
+  # Type section (id=1, size=5): 1 type () -> (result-type-byte)
+  write-u8(sink, 1)
+  write-u8(sink, 5)
+  write-u8(sink, 1)
+  write-u8(sink, 96)
+  write-u8(sink, 0)
+  write-u8(sink, 1)
+  write-u8(sink, result-type-byte)
+  # Function section (id=3, size=2): 1 function of type 0
+  write-u8(sink, 3)
+  write-u8(sink, 2)
+  write-u8(sink, 1)
+  write-u8(sink, 0)
+  # Code section (id=10): 1 body [local_count=0, ...body-octets, 0x0b]
+  firm body-size, add(body-octets.length, 2)
+  firm section-size, add(body-size, 2)
+  write-u8(sink, 10)
+  write-u8(sink, section-size)
+  write-u8(sink, 1)
+  write-u8(sink, body-size)
+  write-u8(sink, 0)
+
+  walk body-octets
+    take octet
+
+    write-u8(sink, octet)
+
+  write-u8(sink, 11)
+
+  back finish-bytes(sink)
+
+# ---- Test 13: v128.load32_lane / store32_lane + WAT byte alignment + multi-table elem printing ----
+
+test 'v128.load32_lane and v128.store32_lane match V8 and WAT prints byte alignments and element table index'
+  flex types, like list, like wasm-function-type
+    make list
+  types.push(make-type-sig(make-empty-types(), make-single-type(i32-type())))
+
+  flex tables, like list, like wasm-table-spec
+    make list
+  tables.push
+    make wasm-table-spec
+      bind element-type, make wasm-value-type.wasm-funcref
+      bind minimum-elements, 2
+      bind has-maximum, true
+      bind maximum-elements, 2
+  tables.push
+    make wasm-table-spec
+      bind element-type, make wasm-value-type.wasm-funcref
+      bind minimum-elements, 2
+      bind has-maximum, true
+      bind maximum-elements, 2
+
+  flex elem-offset, like list, like wasm-instruction
+    make list
+  elem-offset.push(make wasm-instruction.op-i32-const, bind value, 0)
+
+  flex elem-funcs, like list, like number
+    make list
+  elem-funcs.push(0)
+
+  flex elements, like list, like wasm-element-segment
+    make list
+  elements.push
+    make wasm-element-segment
+      bind table-index, 1
+      bind offset-instructions, elem-offset
+      bind function-indices, elem-funcs
+
+  # Memory layout:
+  #   [0..15]  = v128 initial lanes (10, 20, 30, 40)
+  #   [16..19] = 0x11223344 (287454020)
+  #   load v128 from 0 (align=4 -> 16B), load32_lane lane 2 from offset 16 (align=2 -> 4B),
+  #   store32_lane lane 2 to offset 32 (align=2 -> 4B), store full v128 to 48,
+  #   return (mem[32] + mem[48] + mem[52] + mem[60]) using align=0 (align=1) on one load!
+  flex lane-locals, like list, like wasm-local-decl
+    make list
+  lane-locals.push(make-local-group(1, make wasm-value-type.wasm-v128))
+
+  flex lane-code, like list, like wasm-instruction
+    make list
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 10)
+  lane-code.push(inst-i32-store(2, 0))
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 4)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 20)
+  lane-code.push(inst-i32-store(2, 0))
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 8)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 30)
+  lane-code.push(inst-i32-store(2, 0))
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 12)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 40)
+  lane-code.push(inst-i32-store(2, 0))
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 16)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 287454020)
+  lane-code.push(inst-i32-store(2, 0))
+
+  # v = v128.load(0); v = v128.load32_lane[2](addr=12, offset=4, v)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 12)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  lane-code.push
+    make wasm-instruction.op-v128-load
+      bind alignment, 4
+      bind offset, 0
+  lane-code.push
+    make wasm-instruction.op-v128-load32-lane
+      bind alignment, 2
+      bind offset, 4
+      bind lane, 2
+  lane-code.push(make wasm-instruction.op-local-tee, bind index, 0)
+
+  # v128.store32_lane[2](addr=28, offset=4, v) -> writes lane 2 to address 32
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 28)
+  lane-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  lane-code.push
+    make wasm-instruction.op-v128-store32-lane
+      bind alignment, 2
+      bind offset, 4
+      bind lane, 2
+
+  # v128.store(addr=48, v) -> lanes 0,1,2,3 at 48,52,56,60
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 48)
+  lane-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  lane-code.push
+    make wasm-instruction.op-v128-store
+      bind alignment, 4
+      bind offset, 0
+  lane-code.push(make wasm-instruction.op-drop)
+
+  # Sum mem[32] (align=0 -> align=1) + mem[48] + mem[52] + mem[56] + mem[60]
+  # = 287454020 + 10 + 20 + 287454020 + 40 = 574908110
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 32)
+  lane-code.push(inst-i32-load(0, 0))
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 48)
+  lane-code.push(inst-i32-load(2, 0))
+  lane-code.push(make wasm-instruction.op-i32-add)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 52)
+  lane-code.push(inst-i32-load(2, 0))
+  lane-code.push(make wasm-instruction.op-i32-add)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 56)
+  lane-code.push(inst-i32-load(2, 0))
+  lane-code.push(make wasm-instruction.op-i32-add)
+  lane-code.push(make wasm-instruction.op-i32-const, bind value, 60)
+  lane-code.push(inst-i32-load(2, 0))
+  lane-code.push(make wasm-instruction.op-i32-add)
+
+  flex functions, like list, like wasm-function-def
+    make list
+  functions.push(make-fn-def('lane_roundtrip', 0, lane-locals, lane-code))
+
+  flex exports, like list, like wasm-export
+    make list
+  exports.push(make-export-func('lane_roundtrip', 0))
+  exports.push(make-export-memory('memory', 0))
+
+  firm module-spec
+    make wasm-module-spec
+      bind types, types
+      bind imports, make list
+      bind tables, tables
+      bind memories, make-memory-1(1, 2)
+      bind globals, make list
+      bind exports, exports
+      bind has-start-function, false
+      bind start-function-index, 0
+      bind elements, elements
+      bind functions, functions
+      bind data-segments, make list
+
+  firm binary, encode-wasm-module(module-spec)
+  firm wat, print-wasm-module(module-spec)
+
+  # WAT prints byte alignments (2^alignment) and non-zero element table index.
+  want text-contains(wat, 'align=1')
+  want text-contains(wat, 'align=4')
+  want text-contains(wat, 'align=16')
+  want text-contains(wat, '(elem (table 1)')
+
+  firm val-res, validate-wasm-module(binary, default-wasm-validation-options(make wasm-target-profile.wasm32-core-simd))
+  want val-res.ok
+  want val-res.decoders-agree
+
+  firm interp, run-wasm-export(binary, 'lane_roundtrip', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want interp.ok
+  want is-equal(wasm-value-as-i32(interp.results.get(0)), 574908110)
+
+  firm v8-res, run-node-v8(binary, v8-call-script('console.log(ex.lane_roundtrip());'))
+  want is-equal(v8-res.code, 0)
+  want is-equal(trim(to-text(v8-res.output)), '574908110')
+
+  # WAT prints valid WebAssembly 2.0 float/hexfloat literals with ZERO `(; bits` comments!
+  flex flt-types, like list, like wasm-function-type
+    make list
+  flt-types.push(make-type-sig(make-empty-types(), make-empty-types()))
+
+  flex flt-code, like list, like wasm-instruction
+    make list
+  # f64: NaN, -Inf, +Inf, -0.0, 1.0, 1.5, subnormal 2^-1074, pi, non-canonical NaN payload
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 0
+      bind high-word, 2146959360
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 0
+      bind high-word, 4293918720
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 0
+      bind high-word, 2146435072
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 0
+      bind high-word, 2147483648
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 0
+      bind high-word, 1072693248
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 0
+      bind high-word, 1073217536
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 1
+      bind high-word, 0
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 1413754136
+      bind high-word, 1074340347
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push
+    make wasm-instruction.op-f64-const-bits
+      bind low-word, 1
+      bind high-word, 2146959360
+  flt-code.push(make wasm-instruction.op-drop)
+  # f32: NaN, -Inf, +Inf, -0.0, 1.0, 1.5, subnormal 2^-149, non-canonical NaN payload
+  flt-code.push(make wasm-instruction.op-f32-const-bits, bind raw-bits, 2143289344)
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push(make wasm-instruction.op-f32-const-bits, bind raw-bits, 4286578688)
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push(make wasm-instruction.op-f32-const-bits, bind raw-bits, 2139095040)
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push(make wasm-instruction.op-f32-const-bits, bind raw-bits, 2147483648)
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push(make wasm-instruction.op-f32-const-bits, bind raw-bits, 1065353216)
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push(make wasm-instruction.op-f32-const-bits, bind raw-bits, 1069547520)
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push(make wasm-instruction.op-f32-const-bits, bind raw-bits, 1)
+  flt-code.push(make wasm-instruction.op-drop)
+  flt-code.push(make wasm-instruction.op-f32-const-bits, bind raw-bits, 2143289345)
+  flt-code.push(make wasm-instruction.op-drop)
+
+  flex flt-funcs, like list, like wasm-function-def
+    make list
+  flt-funcs.push(make-fn-def('float_literals', 0, make-empty-locals(), flt-code))
+
+  firm flt-wat
+    print-wasm-module
+      make wasm-module-spec
+        bind types, flt-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make list
+        bind globals, make list
+        bind exports, make list
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, flt-funcs
+        bind data-segments, make list
+
+  want not(text-contains(flt-wat, '(; bits'))
+  want text-contains(flt-wat, 'f64.const nan\n')
+  want text-contains(flt-wat, 'f64.const -inf\n')
+  want text-contains(flt-wat, 'f64.const inf\n')
+  want text-contains(flt-wat, 'f64.const -0x0p+0\n')
+  want text-contains(flt-wat, 'f64.const 0x1.0000000000000p+0\n')
+  want text-contains(flt-wat, 'f64.const 0x1.8000000000000p+0\n')
+  want text-contains(flt-wat, 'f64.const 0x0.0000000000001p-1022\n')
+  want text-contains(flt-wat, 'f64.const 0x1.921fb54442d18p+1\n')
+  want text-contains(flt-wat, 'f64.const nan:0x8000000000001\n')
+  want text-contains(flt-wat, 'f32.const nan\n')
+  want text-contains(flt-wat, 'f32.const -inf\n')
+  want text-contains(flt-wat, 'f32.const inf\n')
+  want text-contains(flt-wat, 'f32.const -0x0p+0\n')
+  want text-contains(flt-wat, 'f32.const 0x1.000000p+0\n')
+  want text-contains(flt-wat, 'f32.const 0x1.800000p+0\n')
+  want text-contains(flt-wat, 'f32.const 0x0.000002p-126\n')
+  want text-contains(flt-wat, 'f32.const nan:0x400001\n')
+
+  # Overflowing finite f64 values (such as 1e40) in op-f32-const MUST print as `inf` / `-inf`, never `1e+40`.
+  flex ovf-f32-code, like list, like wasm-instruction
+    make list
+
+  firm ten-pow-20, 100000000000000000000.0
+  firm one-e40, multiply(ten-pow-20, ten-pow-20)
+
+  ovf-f32-code.push(make wasm-instruction.op-f32-const, bind value, one-e40)
+  ovf-f32-code.push(make wasm-instruction.op-drop)
+  ovf-f32-code.push(make wasm-instruction.op-f32-const, bind value, subtract(0.0, one-e40))
+  ovf-f32-code.push(make wasm-instruction.op-drop)
+
+  flex ovf-f32-funcs, like list, like wasm-function-def
+    make list
+
+  ovf-f32-funcs.push(make-fn-def('f32_overflow_literals', 0, make-empty-locals(), ovf-f32-code))
+
+  firm ovf-f32-wat
+    print-wasm-module
+      make wasm-module-spec
+        bind types, flt-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make list
+        bind globals, make list
+        bind exports, make list
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, ovf-f32-funcs
+        bind data-segments, make list
+
+  want text-contains(ovf-f32-wat, 'f32.const inf\n')
+  want text-contains(ovf-f32-wat, 'f32.const -inf\n')
+  want not(text-contains(ovf-f32-wat, '1e+40'))
+
+  # Printed WAT for full f64 math leaves has ZERO `(; bits` comments and emits valid literals!
+  firm math-wat-tir
+    make tir-module
+      bind name, 'math_wat_check'
+      bind functions, make list
+      bind globals, make list
+      bind rodata, make list
+      bind records, make list
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+  firm math-wat-opts
+    make wasm-compile-options
+      bind profile, make wasm-target-profile.wasm32-core
+      bind entry-name, ''
+      bind emit-wat, true
+      bind padded-slots, false
+      bind slot-capacity, 256
+      bind initial-memory-pages, 1
+      bind maximum-memory-pages, 4
+      bind export-all-functions, true
+      bind include-math-leaves, true
+      bind include-bump-allocator, false
+      bind include-wasi-write, false
+
+  firm math-wat-res, compile-tir-module-to-wasm(math-wat-tir, math-wat-opts)
+  want math-wat-res.ok
+  want not(text-contains(math-wat-res.wat, '(; bits'))
+  want text-contains(math-wat-res.wat, 'f64.const nan')
+  want text-contains(math-wat-res.wat, 'f64.const inf')
+  want text-contains(math-wat-res.wat, 'f64.const -inf')
+  want text-contains(math-wat-res.wat, 'f64.const -0x0p+0')
+  want text-contains(math-wat-res.wat, 'f64.const 0x1.62e42fee00000p-1')
+
+# ---- Test 14: Fail-closed >53-bit i64.const & non-minimal s32/s64 LEB128 ----
+
+test 'both decoders fail closed on i64.const outside 53-bit safe range and reject non-minimal s32/s64 LEB128'
+  # 1. Exact safe boundary +2^53 - 1 = 9007199254740991:
+  #    7 groups of 0xff (with continuation) + 0x0f -> valid in BOTH decoders.
+  flex max-safe-body, like list, like number
+    make list
+  max-safe-body.push(66)
+  max-safe-body.push(255)
+  max-safe-body.push(255)
+  max-safe-body.push(255)
+  max-safe-body.push(255)
+  max-safe-body.push(255)
+  max-safe-body.push(255)
+  max-safe-body.push(255)
+  max-safe-body.push(15)
+
+  firm max-safe-wasm, build-single-raw-body-wasm(126, max-safe-body)
+  firm max-safe-p, decode-wasm-primary(max-safe-wasm)
+  firm max-safe-s, decode-wasm-secondary(max-safe-wasm)
+  want max-safe-p.ok
+  want max-safe-s.ok
+  firm max-safe-val, validate-wasm-module(max-safe-wasm, default-wasm-validation-options(make wasm-target-profile.wasm32-core))
+  want max-safe-val.ok
+  want max-safe-val.decoders-agree
+
+  sift max-safe-p.function-bodies.get(0).instructions.get(0).instruction
+    case op-i64-const
+      take value
+      want is-equal(value, 9007199254740991)
+    miss
+      want false
+
+  # 2. Exact safe boundary -(2^53 - 1) = -9007199254740991:
+  #    [0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x70] -> valid in BOTH decoders.
+  flex min-safe-body, like list, like number
+    make list
+  min-safe-body.push(66)
+  min-safe-body.push(129)
+  min-safe-body.push(128)
+  min-safe-body.push(128)
+  min-safe-body.push(128)
+  min-safe-body.push(128)
+  min-safe-body.push(128)
+  min-safe-body.push(128)
+  min-safe-body.push(112)
+
+  firm min-safe-wasm, build-single-raw-body-wasm(126, min-safe-body)
+  firm min-safe-p, decode-wasm-primary(min-safe-wasm)
+  firm min-safe-s, decode-wasm-secondary(min-safe-wasm)
+  want min-safe-p.ok
+  want min-safe-s.ok
+  firm min-safe-val, validate-wasm-module(min-safe-wasm, default-wasm-validation-options(make wasm-target-profile.wasm32-core))
+  want min-safe-val.ok
+  want min-safe-val.decoders-agree
+
+  sift min-safe-p.function-bodies.get(0).instructions.get(0).instruction
+    case op-i64-const
+      take value
+      want is-equal(value, subtract(0, 9007199254740991))
+    miss
+      want false
+
+  # 2b. -2^53 = -9007199254740992 (past MIN_SAFE_INTEGER): BOTH decoders fail closed cleanly!
+  flex past-min-body, like list, like number
+    make list
+  past-min-body.push(66)
+  past-min-body.push(128)
+  past-min-body.push(128)
+  past-min-body.push(128)
+  past-min-body.push(128)
+  past-min-body.push(128)
+  past-min-body.push(128)
+  past-min-body.push(128)
+  past-min-body.push(112)
+
+  firm past-min-wasm, build-single-raw-body-wasm(126, past-min-body)
+  want not(decode-wasm-primary(past-min-wasm).ok)
+  want not(decode-wasm-secondary(past-min-wasm).ok)
+
+  # 3. Out-of-range +2^53 = 9007199254740992 (byte 7 payload = 16): BOTH decoders MUST fail closed!
+  flex over-pos-body, like list, like number
+    make list
+  over-pos-body.push(66)
+  over-pos-body.push(128)
+  over-pos-body.push(128)
+  over-pos-body.push(128)
+  over-pos-body.push(128)
+  over-pos-body.push(128)
+  over-pos-body.push(128)
+  over-pos-body.push(128)
+  over-pos-body.push(16)
+
+  firm over-pos-wasm, build-single-raw-body-wasm(126, over-pos-body)
+  want not(decode-wasm-primary(over-pos-wasm).ok)
+  want not(decode-wasm-secondary(over-pos-wasm).ok)
+
+  # 4. Out-of-range -2^53 - 1 (byte 7 payload = 111): BOTH decoders MUST fail closed!
+  flex over-neg-body, like list, like number
+    make list
+  over-neg-body.push(66)
+  over-neg-body.push(255)
+  over-neg-body.push(255)
+  over-neg-body.push(255)
+  over-neg-body.push(255)
+  over-neg-body.push(255)
+  over-neg-body.push(255)
+  over-neg-body.push(255)
+  over-neg-body.push(111)
+
+  firm over-neg-wasm, build-single-raw-body-wasm(126, over-neg-body)
+  want not(decode-wasm-primary(over-neg-wasm).ok)
+  want not(decode-wasm-secondary(over-neg-wasm).ok)
+
+  # 5. Out-of-range byte 8 non-sign-extension: BOTH decoders MUST fail closed!
+  flex over-b8-body, like list, like number
+    make list
+  over-b8-body.push(66)
+  over-b8-body.push(128)
+  over-b8-body.push(128)
+  over-b8-body.push(128)
+  over-b8-body.push(128)
+  over-b8-body.push(128)
+  over-b8-body.push(128)
+  over-b8-body.push(128)
+  over-b8-body.push(128)
+  over-b8-body.push(1)
+
+  firm over-b8-wasm, build-single-raw-body-wasm(126, over-b8-body)
+  want not(decode-wasm-primary(over-b8-wasm).ok)
+  want not(decode-wasm-secondary(over-b8-wasm).ok)
+
+  # 6. Non-minimal s32 (`i32.const 1` encoded in 2 bytes: [0x81, 0x00]) -> strict-minimal-leb refuses!
+  flex nonmin-s32-body, like list, like number
+    make list
+  nonmin-s32-body.push(65)
+  nonmin-s32-body.push(129)
+  nonmin-s32-body.push(0)
+
+  firm nonmin-s32-wasm, build-single-raw-body-wasm(127, nonmin-s32-body)
+  firm nonmin-s32-dec, decode-wasm-primary(nonmin-s32-wasm)
+  want nonmin-s32-dec.ok
+  want nonmin-s32-dec.has-non-minimal-leb
+
+  firm strict-opts
+    make wasm-validation-options
+      bind profile, make wasm-target-profile.wasm32-core
+      bind require-padded-slots, false
+      bind strict-minimal-leb, true
+      bind require-zero-custom-sections, false
+
+  want not(validate-wasm-module(nonmin-s32-wasm, strict-opts).ok)
+
+  # 7. Non-minimal s64 (`i64.const -1` encoded in 2 bytes: [0xff, 0x7f]) -> strict-minimal-leb refuses!
+  flex nonmin-s64-body, like list, like number
+    make list
+  nonmin-s64-body.push(66)
+  nonmin-s64-body.push(255)
+  nonmin-s64-body.push(127)
+
+  firm nonmin-s64-wasm, build-single-raw-body-wasm(126, nonmin-s64-body)
+  firm nonmin-s64-dec, decode-wasm-primary(nonmin-s64-wasm)
+  want nonmin-s64-dec.ok
+  want nonmin-s64-dec.has-non-minimal-leb
+  want not(validate-wasm-module(nonmin-s64-wasm, strict-opts).ok)
+
+# ---- Test 15: start, i64.trunc bounds, structural call_indirect, br_table, memory.init/data.drop, fd_seek+fd_write ----
+
+test 'interpreter matches Wasm 2.0 on start, i64.trunc bounds, structural call_indirect, br_table, memory.init, and fd_write cursor'
+  # 15a: start function mutates global 0 from 7 -> 42 before export runs (V8 + interpreter).
+  flex start-types, like list, like wasm-function-type
+    make list
+  start-types.push(make-type-sig(make-empty-types(), make-empty-types()))
+  start-types.push(make-type-sig(make-empty-types(), make-single-type(i32-type())))
+
+  flex start-globals, like list, like wasm-global-spec
+    make list
+  flex g-init, like list, like wasm-instruction
+    make list
+  g-init.push(make wasm-instruction.op-i32-const, bind value, 7)
+  start-globals.push
+    make wasm-global-spec
+      bind value-type, i32-type()
+      bind is-mutable, true
+      bind init-instructions, g-init
+
+  flex start-code, like list, like wasm-instruction
+    make list
+  start-code.push(make wasm-instruction.op-global-get, bind index, 0)
+  start-code.push(make wasm-instruction.op-i32-const, bind value, 35)
+  start-code.push(make wasm-instruction.op-i32-add)
+  start-code.push(make wasm-instruction.op-global-set, bind index, 0)
+
+  flex read-g-code, like list, like wasm-instruction
+    make list
+  read-g-code.push(make wasm-instruction.op-global-get, bind index, 0)
+
+  flex start-funcs, like list, like wasm-function-def
+    make list
+  start-funcs.push(make-fn-def('init_state', 0, make-empty-locals(), start-code))
+  start-funcs.push(make-fn-def('read_state', 1, make-empty-locals(), read-g-code))
+
+  flex start-exports, like list, like wasm-export
+    make list
+  start-exports.push(make-export-func('read_state', 1))
+
+  firm start-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, start-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make list
+        bind globals, start-globals
+        bind exports, start-exports
+        bind has-start-function, true
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, start-funcs
+        bind data-segments, make list
+
+  firm start-interp, run-wasm-export(start-binary, 'read_state', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want start-interp.ok
+  want is-equal(wasm-value-as-i32(start-interp.results.get(0)), 42)
+
+  firm start-v8, run-node-v8(start-binary, v8-call-script('console.log(ex.read_state());'))
+  want is-equal(start-v8.code, 0)
+  want is-equal(trim(to-text(start-v8.output)), '42')
+
+  # 15b: i64.trunc_f{32,64}_{s,u} 64-bit range overflow traps and exact boundary values!
+  flex trunc-types, like list, like wasm-function-type
+    make list
+  trunc-types.push(make-type-sig(make-single-type(make wasm-value-type.wasm-f64), make-single-type(make wasm-value-type.wasm-i64)))
+  trunc-types.push(make-type-sig(make-single-type(make wasm-value-type.wasm-f32), make-single-type(make wasm-value-type.wasm-i64)))
+
+  flex tf64s, like list, like wasm-instruction
+    make list
+  tf64s.push(make wasm-instruction.op-local-get, bind index, 0)
+  tf64s.push(make wasm-instruction.op-i64-trunc-f64-s)
+
+  flex tf64u, like list, like wasm-instruction
+    make list
+  tf64u.push(make wasm-instruction.op-local-get, bind index, 0)
+  tf64u.push(make wasm-instruction.op-i64-trunc-f64-u)
+
+  flex tf32s, like list, like wasm-instruction
+    make list
+  tf32s.push(make wasm-instruction.op-local-get, bind index, 0)
+  tf32s.push(make wasm-instruction.op-i64-trunc-f32-s)
+
+  flex tf32u, like list, like wasm-instruction
+    make list
+  tf32u.push(make wasm-instruction.op-local-get, bind index, 0)
+  tf32u.push(make wasm-instruction.op-i64-trunc-f32-u)
+
+  flex trunc-funcs, like list, like wasm-function-def
+    make list
+  trunc-funcs.push(make-fn-def('t64s', 0, make-empty-locals(), tf64s))
+  trunc-funcs.push(make-fn-def('t64u', 0, make-empty-locals(), tf64u))
+  trunc-funcs.push(make-fn-def('t32s', 1, make-empty-locals(), tf32s))
+  trunc-funcs.push(make-fn-def('t32u', 1, make-empty-locals(), tf32u))
+
+  flex trunc-exports, like list, like wasm-export
+    make list
+  trunc-exports.push(make-export-func('t64s', 0))
+  trunc-exports.push(make-export-func('t64u', 1))
+  trunc-exports.push(make-export-func('t32s', 2))
+  trunc-exports.push(make-export-func('t32u', 3))
+
+  firm trunc-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, trunc-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make list
+        bind globals, make list
+        bind exports, trunc-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, trunc-funcs
+        bind data-segments, make list
+
+  flex arg-2p63, like list, like wasm-value
+    make list
+  arg-2p63.push(make-wasm-f64(9223372036854775808.0))
+  firm res-s-ovf, run-wasm-export(trunc-binary, 't64s', arg-2p63, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want res-s-ovf.trapped
+  want is-equal(res-s-ovf.trap-code, 'invalid-conversion')
+
+  flex arg-neg-2p63, like list, like wasm-value
+    make list
+  arg-neg-2p63.push(make-wasm-f64(subtract(0.0, 9223372036854775808.0)))
+  firm res-s-min, run-wasm-export(trunc-binary, 't64s', arg-neg-2p63, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want res-s-min.ok
+  sift res-s-min.results.get(0)
+    case val-i64
+      take low
+      take high
+      want is-equal(low, 0)
+      want is-equal(high, 2147483648)
+    miss
+      want false
+
+  flex arg-2p64, like list, like wasm-value
+    make list
+  arg-2p64.push(make-wasm-f64(18446744073709551616.0))
+  firm res-u-ovf, run-wasm-export(trunc-binary, 't64u', arg-2p64, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want res-u-ovf.trapped
+  want is-equal(res-u-ovf.trap-code, 'invalid-conversion')
+
+  flex arg-u-max-f64, like list, like wasm-value
+    make list
+  arg-u-max-f64.push(make-wasm-f64(18446744073709549568.0))
+  firm res-u-max, run-wasm-export(trunc-binary, 't64u', arg-u-max-f64, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want res-u-max.ok
+  sift res-u-max.results.get(0)
+    case val-i64
+      take low
+      take high
+      want is-equal(low, 4294965248)
+      want is-equal(high, 4294967295)
+    miss
+      want false
+
+  flex arg-f32-2p63, like list, like wasm-value
+    make list
+  arg-f32-2p63.push(make-wasm-f32(9223372036854775808.0))
+  want run-wasm-export(trunc-binary, 't32s', arg-f32-2p63, default-wasm-wasi-context(), default-wasm-runtime-limits()).trapped
+
+  flex arg-f32-2p64, like list, like wasm-value
+    make list
+  arg-f32-2p64.push(make-wasm-f32(18446744073709551616.0))
+  want run-wasm-export(trunc-binary, 't32u', arg-f32-2p64, default-wasm-wasi-context(), default-wasm-runtime-limits()).trapped
+
+  # 15c: Structural call_indirect & return_call_indirect across distinct duplicate type indices + table 1 + br_table default.
+  flex ind-types, like list, like wasm-function-type
+    make list
+  ind-types.push(make-type-sig(make-single-type(i32-type()), make-single-type(i32-type())))
+  ind-types.push(make-type-sig(make-single-type(i32-type()), make-single-type(i32-type())))
+  ind-types.push(make-type-sig(make-pair-types(i32-type(), i32-type()), make-single-type(i32-type())))
+
+  flex ind-tables, like list, like wasm-table-spec
+    make list
+  ind-tables.push
+    make wasm-table-spec
+      bind element-type, make wasm-value-type.wasm-funcref
+      bind minimum-elements, 2
+      bind has-maximum, true
+      bind maximum-elements, 2
+  ind-tables.push
+    make wasm-table-spec
+      bind element-type, make wasm-value-type.wasm-funcref
+      bind minimum-elements, 2
+      bind has-maximum, true
+      bind maximum-elements, 2
+
+  flex off0, like list, like wasm-instruction
+    make list
+  off0.push(make wasm-instruction.op-i32-const, bind value, 0)
+  flex fn0-list, like list, like number
+    make list
+  fn0-list.push(0)
+
+  flex ind-elements, like list, like wasm-element-segment
+    make list
+  ind-elements.push
+    make wasm-element-segment
+      bind table-index, 0
+      bind offset-instructions, off0
+      bind function-indices, fn0-list
+  ind-elements.push
+    make wasm-element-segment
+      bind table-index, 1
+      bind offset-instructions, off0
+      bind function-indices, fn0-list
+
+  # func 0 (type 0): x + 10
+  flex inc10-code, like list, like wasm-instruction
+    make list
+  inc10-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  inc10-code.push(make wasm-instruction.op-i32-const, bind value, 10)
+  inc10-code.push(make wasm-instruction.op-i32-add)
+
+  # func 1 (type 0): calls table 0 slot 0 using type 1 (structurally equal to type 0!)
+  flex ci-struct-code, like list, like wasm-instruction
+    make list
+  ci-struct-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  ci-struct-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  ci-struct-code.push
+    make wasm-instruction.op-call-indirect
+      bind type-index, 1
+      bind table-index, 0
+
+  # func 2 (type 0): tail-calls table 1 slot 0 using type 1 (structural + non-zero table!)
+  flex rci-struct-code, like list, like wasm-instruction
+    make list
+  rci-struct-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  rci-struct-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  rci-struct-code.push
+    make wasm-instruction.op-return-call-indirect
+      bind type-index, 1
+      bind table-index, 1
+
+  # func 3 (type 0): calls table 0 slot 0 with mismatched type 2 -> MUST trap!
+  flex ci-bad-code, like list, like wasm-instruction
+    make list
+  ci-bad-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  ci-bad-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  ci-bad-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  ci-bad-code.push
+    make wasm-instruction.op-call-indirect
+      bind type-index, 2
+      bind table-index, 0
+
+  # func 4 (type 0): br_table [0, 1] default=2 -> selector 0=>100, 1=>200, out-of-bounds/neg=>300
+  flex brt-targets, like list, like number
+    make list
+  brt-targets.push(0)
+  brt-targets.push(1)
+
+  flex brt-code, like list, like wasm-instruction
+    make list
+  brt-code.push(make wasm-instruction.op-block, bind block-type, make wasm-value-type.wasm-void)
+  brt-code.push(make wasm-instruction.op-block, bind block-type, make wasm-value-type.wasm-void)
+  brt-code.push(make wasm-instruction.op-block, bind block-type, make wasm-value-type.wasm-void)
+  brt-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  brt-code.push
+    make wasm-instruction.op-br-table
+      bind targets, brt-targets
+      bind default-target, 2
+  brt-code.push(make wasm-instruction.op-end)
+  brt-code.push(make wasm-instruction.op-i32-const, bind value, 100)
+  brt-code.push(make wasm-instruction.op-return)
+  brt-code.push(make wasm-instruction.op-end)
+  brt-code.push(make wasm-instruction.op-i32-const, bind value, 200)
+  brt-code.push(make wasm-instruction.op-return)
+  brt-code.push(make wasm-instruction.op-end)
+  brt-code.push(make wasm-instruction.op-i32-const, bind value, 300)
+
+  flex ind-funcs, like list, like wasm-function-def
+    make list
+  ind-funcs.push(make-fn-def('inc10', 0, make-empty-locals(), inc10-code))
+  ind-funcs.push(make-fn-def('ci_struct', 0, make-empty-locals(), ci-struct-code))
+  ind-funcs.push(make-fn-def('rci_struct', 0, make-empty-locals(), rci-struct-code))
+  ind-funcs.push(make-fn-def('ci_bad', 0, make-empty-locals(), ci-bad-code))
+  ind-funcs.push(make-fn-def('brt_dispatch', 0, make-empty-locals(), brt-code))
+
+  flex ind-exports, like list, like wasm-export
+    make list
+  ind-exports.push(make-export-func('ci_struct', 1))
+  ind-exports.push(make-export-func('rci_struct', 2))
+  ind-exports.push(make-export-func('ci_bad', 3))
+  ind-exports.push(make-export-func('brt_dispatch', 4))
+
+  firm ind-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, ind-types
+        bind imports, make list
+        bind tables, ind-tables
+        bind memories, make list
+        bind globals, make list
+        bind exports, ind-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, ind-elements
+        bind functions, ind-funcs
+        bind data-segments, make list
+
+  flex arg-5, like list, like wasm-value
+    make list
+  arg-5.push(make-wasm-i32(5))
+
+  firm ci-ok, run-wasm-export(ind-binary, 'ci_struct', arg-5, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want ci-ok.ok
+  want is-equal(wasm-value-as-i32(ci-ok.results.get(0)), 15)
+
+  firm rci-ok, run-wasm-export(ind-binary, 'rci_struct', arg-5, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want rci-ok.ok
+  want is-equal(wasm-value-as-i32(rci-ok.results.get(0)), 15)
+
+  firm ci-trap, run-wasm-export(ind-binary, 'ci_bad', arg-5, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want ci-trap.trapped
+  want is-equal(ci-trap.trap-code, 'indirect-call-type-mismatch')
+
+  flex arg-99, like list, like wasm-value
+    make list
+  arg-99.push(make-wasm-i32(99))
+  flex arg-neg1, like list, like wasm-value
+    make list
+  arg-neg1.push(make-wasm-i32(subtract(0, 1)))
+
+  want is-equal(wasm-value-as-i32(run-wasm-export(ind-binary, 'brt_dispatch', arg-99, default-wasm-wasi-context(), default-wasm-runtime-limits()).results.get(0)), 300)
+  want is-equal(wasm-value-as-i32(run-wasm-export(ind-binary, 'brt_dispatch', arg-neg1, default-wasm-wasi-context(), default-wasm-runtime-limits()).results.get(0)), 300)
+
+  firm ind-v8, run-node-v8(ind-binary, v8-call-script('let bad=0;try<:ex.ci_bad(5);:>catch(_)<:bad=1;:>console.log([ex.ci_struct(5),ex.rci_struct(5),bad,ex.brt_dispatch(0),ex.brt_dispatch(1),ex.brt_dispatch(99),ex.brt_dispatch(-1)].join(","));'))
+  want is-equal(ind-v8.code, 0)
+  want is-equal(trim(to-text(ind-v8.output)), '15,15,1,100,200,300,300')
+
+  # 15d: Active data segment implicitly dropped on instantiation + data.drop + count==0 OOB traps!
+  flex mem-types, like list, like wasm-function-type
+    make list
+  mem-types.push(make-type-sig(make-empty-types(), make-single-type(i32-type())))
+  flex three-i32, like list, like wasm-value-type
+    make list
+  three-i32.push(i32-type())
+  three-i32.push(i32-type())
+  three-i32.push(i32-type())
+  mem-types.push(make-type-sig(three-i32, make-empty-types()))
+
+  flex init-active-code, like list, like wasm-instruction
+    make list
+  init-active-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  init-active-code.push(make wasm-instruction.op-local-get, bind index, 1)
+  init-active-code.push(make wasm-instruction.op-local-get, bind index, 2)
+  init-active-code.push(make wasm-instruction.op-memory-init, bind data-index, 0)
+
+  flex init-passive-and-drop-code, like list, like wasm-instruction
+    make list
+  init-passive-and-drop-code.push(make wasm-instruction.op-i32-const, bind value, 32)
+  init-passive-and-drop-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  init-passive-and-drop-code.push(make wasm-instruction.op-i32-const, bind value, 4)
+  init-passive-and-drop-code.push(make wasm-instruction.op-memory-init, bind data-index, 1)
+  init-passive-and-drop-code.push(make wasm-instruction.op-data-drop, bind data-index, 1)
+  init-passive-and-drop-code.push(make wasm-instruction.op-i32-const, bind value, 32)
+  init-passive-and-drop-code.push
+    make wasm-instruction.op-i32-load8-u
+      bind alignment, 0
+      bind offset, 0
+
+  flex drop-then-src-oob-code, like list, like wasm-instruction
+    make list
+  drop-then-src-oob-code.push(make wasm-instruction.op-data-drop, bind data-index, 1)
+  drop-then-src-oob-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  drop-then-src-oob-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  drop-then-src-oob-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  drop-then-src-oob-code.push(make wasm-instruction.op-memory-init, bind data-index, 1)
+  drop-then-src-oob-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+
+  flex data-segs, like list, like wasm-data-segment
+    make list
+  data-segs.push
+    make wasm-data-segment
+      bind memory-offset, 0
+      bind payload, from-text('ABCD')
+      bind is-passive, false
+  data-segs.push
+    make wasm-data-segment
+      bind memory-offset, 0
+      bind payload, from-text('WXYZ')
+      bind is-passive, true
+
+  flex mem-funcs, like list, like wasm-function-def
+    make list
+  mem-funcs.push(make-fn-def('init_active', 1, make-empty-locals(), init-active-code))
+  mem-funcs.push(make-fn-def('init_passive', 0, make-empty-locals(), init-passive-and-drop-code))
+  mem-funcs.push(make-fn-def('drop_src_oob', 0, make-empty-locals(), drop-then-src-oob-code))
+
+  flex mem-exports, like list, like wasm-export
+    make list
+  mem-exports.push(make-export-func('init_active', 0))
+  mem-exports.push(make-export-func('init_passive', 1))
+  mem-exports.push(make-export-func('drop_src_oob', 2))
+
+  firm mem-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, mem-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, mem-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, mem-funcs
+        bind data-segments, data-segs
+
+  flex a-len1, like list, like wasm-value
+    make list
+  a-len1.push(make-wasm-i32(16))
+  a-len1.push(make-wasm-i32(0))
+  a-len1.push(make-wasm-i32(1))
+  want run-wasm-export(mem-binary, 'init_active', a-len1, default-wasm-wasi-context(), default-wasm-runtime-limits()).trapped
+
+  flex a-src1-len0, like list, like wasm-value
+    make list
+  a-src1-len0.push(make-wasm-i32(16))
+  a-src1-len0.push(make-wasm-i32(1))
+  a-src1-len0.push(make-wasm-i32(0))
+  want run-wasm-export(mem-binary, 'init_active', a-src1-len0, default-wasm-wasi-context(), default-wasm-runtime-limits()).trapped
+
+  flex a-dst-oob-len0, like list, like wasm-value
+    make list
+  a-dst-oob-len0.push(make-wasm-i32(70000))
+  a-dst-oob-len0.push(make-wasm-i32(0))
+  a-dst-oob-len0.push(make-wasm-i32(0))
+  want run-wasm-export(mem-binary, 'init_active', a-dst-oob-len0, default-wasm-wasi-context(), default-wasm-runtime-limits()).trapped
+
+  flex a-zero-ok, like list, like wasm-value
+    make list
+  a-zero-ok.push(make-wasm-i32(16))
+  a-zero-ok.push(make-wasm-i32(0))
+  a-zero-ok.push(make-wasm-i32(0))
+  want run-wasm-export(mem-binary, 'init_active', a-zero-ok, default-wasm-wasi-context(), default-wasm-runtime-limits()).ok
+
+  firm pas-ok, run-wasm-export(mem-binary, 'init_passive', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want pas-ok.ok
+  want is-equal(wasm-value-as-i32(pas-ok.results.get(0)), 87)
+
+  want run-wasm-export(mem-binary, 'drop_src_oob', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits()).trapped
+
+  firm mem-v8, run-node-v8(mem-binary, v8-call-script('const t=(f)=><:try<:f();return 0;:>catch(_)<:return 1;:>:>;console.log([t(()=>ex.init_active(16,0,1)),t(()=>ex.init_active(16,1,0)),t(()=>ex.init_active(70000,0,0)),t(()=>ex.init_active(16,0,0)),ex.init_passive(),t(()=>ex.drop_src_oob())].join(","));'))
+  want is-equal(mem-v8.code, 0)
+  want is-equal(trim(to-text(mem-v8.output)), '1,1,1,0,87,1')
+
+  # 15e: WASI fd_seek + fd_write overwrites at handle.cursor instead of appending!
+  flex wasi-types, like list, like wasm-function-type
+    make list
+  # type 0: path_open(i32 x 5, i64, i64, i32, i32) -> (i32)
+  flex po-params, like list, like wasm-value-type
+    make list
+  po-params.push(i32-type())
+  po-params.push(i32-type())
+  po-params.push(i32-type())
+  po-params.push(i32-type())
+  po-params.push(i32-type())
+  po-params.push(make wasm-value-type.wasm-i64)
+  po-params.push(make wasm-value-type.wasm-i64)
+  po-params.push(i32-type())
+  po-params.push(i32-type())
+  wasi-types.push(make-type-sig(po-params, make-single-type(i32-type())))
+  # type 1: fd_write / fd_read(i32, i32, i32, i32) -> (i32)
+  flex io-params, like list, like wasm-value-type
+    make list
+  io-params.push(i32-type())
+  io-params.push(i32-type())
+  io-params.push(i32-type())
+  io-params.push(i32-type())
+  wasi-types.push(make-type-sig(io-params, make-single-type(i32-type())))
+  # type 2: fd_seek(i32, i64, i32, i32) -> (i32)
+  flex seek-params, like list, like wasm-value-type
+    make list
+  seek-params.push(i32-type())
+  seek-params.push(make wasm-value-type.wasm-i64)
+  seek-params.push(i32-type())
+  seek-params.push(i32-type())
+  wasi-types.push(make-type-sig(seek-params, make-single-type(i32-type())))
+  # type 3: () -> (i32)
+  wasi-types.push(make-type-sig(make-empty-types(), make-single-type(i32-type())))
+
+  flex wasi-imports, like list, like wasm-import
+    make list
+  wasi-imports.push
+    make wasm-import
+      bind module-name, 'wasi_snapshot_preview1'
+      bind field-name, 'path_open'
+      bind kind, make wasm-import-kind.import-func, bind type-index, 0
+  wasi-imports.push
+    make wasm-import
+      bind module-name, 'wasi_snapshot_preview1'
+      bind field-name, 'fd_write'
+      bind kind, make wasm-import-kind.import-func, bind type-index, 1
+  wasi-imports.push
+    make wasm-import
+      bind module-name, 'wasi_snapshot_preview1'
+      bind field-name, 'fd_seek'
+      bind kind, make wasm-import-kind.import-func, bind type-index, 2
+  wasi-imports.push
+    make wasm-import
+      bind module-name, 'wasi_snapshot_preview1'
+      bind field-name, 'fd_read'
+      bind kind, make wasm-import-kind.import-func, bind type-index, 1
+
+  # Data: [0..4]="a.txt", [16..21]="ABCDEF", [32..33]="XY"
+  flex wasi-data, like list, like wasm-data-segment
+    make list
+  wasi-data.push
+    make wasm-data-segment
+      bind memory-offset, 0
+      bind payload, from-text('a.txt')
+      bind is-passive, false
+  wasi-data.push
+    make wasm-data-segment
+      bind memory-offset, 16
+      bind payload, from-text('ABCDEF')
+      bind is-passive, false
+  wasi-data.push
+    make wasm-data-segment
+      bind memory-offset, 32
+      bind payload, from-text('XY')
+      bind is-passive, false
+
+  # func 4 (overwrite_file): open "a.txt" -> write "ABCDEF" -> seek 2 -> write "XY" -> seek 0 -> read 6 -> write to stdout(fd=1) -> return bytes read
+  flex ow-locals, like list, like wasm-local-decl
+    make list
+  ow-locals.push(make-local-group(1, i32-type()))
+
+  flex ow-code, like list, like wasm-instruction
+    make list
+  # path_open(dirfd=3, dirflags=0, path=0, path_len=5, oflags=1, rights=0, rights_inh=0, fdflags=0, opened_fd_ptr=100)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 3)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 5)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  ow-code.push(make wasm-instruction.op-i64-const, bind value, 0)
+  ow-code.push(make wasm-instruction.op-i64-const, bind value, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 100)
+  ow-code.push(make wasm-instruction.op-call, bind function-index, 0)
+  ow-code.push(make wasm-instruction.op-drop)
+  # local 0 = opened fd at mem[100]
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 100)
+  ow-code.push(inst-i32-load(2, 0))
+  ow-code.push(make wasm-instruction.op-local-set, bind index, 0)
+  # iov at 120: ptr=16, len=6 -> fd_write(fd, 120, 1, 140)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 120)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 16)
+  ow-code.push(inst-i32-store(2, 0))
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 124)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 6)
+  ow-code.push(inst-i32-store(2, 0))
+  ow-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 120)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 140)
+  ow-code.push(make wasm-instruction.op-call, bind function-index, 1)
+  ow-code.push(make wasm-instruction.op-drop)
+  # fd_seek(fd, 2, SEEK_SET=0, 150)
+  ow-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  ow-code.push(make wasm-instruction.op-i64-const, bind value, 2)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 150)
+  ow-code.push(make wasm-instruction.op-call, bind function-index, 2)
+  ow-code.push(make wasm-instruction.op-drop)
+  # iov at 120: ptr=32, len=2 -> fd_write(fd, 120, 1, 140) overwrites bytes 2..3 with "XY"
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 120)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 32)
+  ow-code.push(inst-i32-store(2, 0))
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 124)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 2)
+  ow-code.push(inst-i32-store(2, 0))
+  ow-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 120)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 140)
+  ow-code.push(make wasm-instruction.op-call, bind function-index, 1)
+  ow-code.push(make wasm-instruction.op-drop)
+  # fd_seek(fd, 0, SEEK_SET=0, 150)
+  ow-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  ow-code.push(make wasm-instruction.op-i64-const, bind value, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 150)
+  ow-code.push(make wasm-instruction.op-call, bind function-index, 2)
+  ow-code.push(make wasm-instruction.op-drop)
+  # iov at 120: ptr=200, len=16 -> fd_read(fd, 120, 1, 144)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 120)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 200)
+  ow-code.push(inst-i32-store(2, 0))
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 124)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 16)
+  ow-code.push(inst-i32-store(2, 0))
+  ow-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 120)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 144)
+  ow-code.push(make wasm-instruction.op-call, bind function-index, 3)
+  ow-code.push(make wasm-instruction.op-drop)
+  # write read bytes to stdout (fd=1) using len from mem[144]
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 120)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 200)
+  ow-code.push(inst-i32-store(2, 0))
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 124)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 144)
+  ow-code.push(inst-i32-load(2, 0))
+  ow-code.push(inst-i32-store(2, 0))
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 120)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 148)
+  ow-code.push(make wasm-instruction.op-call, bind function-index, 1)
+  ow-code.push(make wasm-instruction.op-drop)
+  ow-code.push(make wasm-instruction.op-i32-const, bind value, 144)
+  ow-code.push(inst-i32-load(2, 0))
+
+  flex ow-funcs, like list, like wasm-function-def
+    make list
+  ow-funcs.push(make-fn-def('overwrite_file', 3, ow-locals, ow-code))
+
+  flex ow-exports, like list, like wasm-export
+    make list
+  ow-exports.push(make-export-func('overwrite_file', 4))
+  ow-exports.push(make-export-memory('memory', 0))
+
+  firm ow-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, wasi-types
+        bind imports, wasi-imports
+        bind tables, make list
+        bind memories, make-memory-1(1, 2)
+        bind globals, make list
+        bind exports, ow-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, ow-funcs
+        bind data-segments, wasi-data
+
+  firm ow-res, run-wasm-export(ow-binary, 'overwrite_file', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want ow-res.ok
+  want is-equal(wasm-value-as-i32(ow-res.results.get(0)), 6)
+  want is-equal(ow-res.stdout-text, 'ABXYEF')
+
+  # 15f: OOB active element segment (positive OOB and negative offset) traps instantiation!
+  flex oob-elem-tables, like list, like wasm-table-spec
+    make list
+  oob-elem-tables.push
+    make wasm-table-spec
+      bind element-type, make wasm-value-type.wasm-funcref
+      bind minimum-elements, 1
+      bind has-maximum, true
+      bind maximum-elements, 1
+
+  flex oob-elem-off, like list, like wasm-instruction
+    make list
+  oob-elem-off.push(make wasm-instruction.op-i32-const, bind value, 2)
+
+  flex oob-elem-neg-off, like list, like wasm-instruction
+    make list
+  oob-elem-neg-off.push(make wasm-instruction.op-i32-const, bind value, subtract(0, 1))
+
+  flex oob-elem-segs, like list, like wasm-element-segment
+    make list
+  oob-elem-segs.push
+    make wasm-element-segment
+      bind table-index, 0
+      bind offset-instructions, oob-elem-off
+      bind function-indices, fn0-list
+
+  flex oob-elem-neg-segs, like list, like wasm-element-segment
+    make list
+  oob-elem-neg-segs.push
+    make wasm-element-segment
+      bind table-index, 0
+      bind offset-instructions, oob-elem-neg-off
+      bind function-indices, fn0-list
+
+  flex noop-types, like list, like wasm-function-type
+    make list
+  noop-types.push(make-type-sig(make-empty-types(), make-single-type(i32-type())))
+
+  flex noop-code, like list, like wasm-instruction
+    make list
+  noop-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+
+  flex noop-funcs, like list, like wasm-function-def
+    make list
+  noop-funcs.push(make-fn-def('ping', 0, make-empty-locals(), noop-code))
+
+  flex noop-exports, like list, like wasm-export
+    make list
+  noop-exports.push(make-export-func('ping', 0))
+
+  firm oob-elem-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, noop-types
+        bind imports, make list
+        bind tables, oob-elem-tables
+        bind memories, make list
+        bind globals, make list
+        bind exports, noop-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, oob-elem-segs
+        bind functions, noop-funcs
+        bind data-segments, make list
+
+  firm oob-elem-res, run-wasm-export(oob-elem-bin, 'ping', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want not(oob-elem-res.ok)
+  want oob-elem-res.trapped
+  want is-equal(oob-elem-res.trap-code, 'out-of-bounds')
+
+  firm oob-elem-neg-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, noop-types
+        bind imports, make list
+        bind tables, oob-elem-tables
+        bind memories, make list
+        bind globals, make list
+        bind exports, noop-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, oob-elem-neg-segs
+        bind functions, noop-funcs
+        bind data-segments, make list
+
+  firm oob-elem-neg-res, run-wasm-export(oob-elem-neg-bin, 'ping', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want not(oob-elem-neg-res.ok)
+  want oob-elem-neg-res.trapped
+
+  # 15g: OOB active data segment (offset past memory and negative offset) traps instantiation!
+  flex oob-data-segs, like list, like wasm-data-segment
+    make list
+  oob-data-segs.push
+    make wasm-data-segment
+      bind memory-offset, 65534
+      bind payload, from-text('ABCD')
+      bind is-passive, false
+
+  firm oob-data-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, noop-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, noop-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, noop-funcs
+        bind data-segments, oob-data-segs
+
+  firm oob-data-res, run-wasm-export(oob-data-bin, 'ping', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want not(oob-data-res.ok)
+  want oob-data-res.trapped
+  want is-equal(oob-data-res.trap-code, 'out-of-bounds')
+
+  # 15h: Invalid start signature (() -> (i32)) rejected by validate-wasm-module and traps instantiation!
+  firm bad-start-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, noop-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make list
+        bind globals, make list
+        bind exports, noop-exports
+        bind has-start-function, true
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, noop-funcs
+        bind data-segments, make list
+
+  firm bad-start-val, validate-wasm-module(bad-start-bin, default-wasm-validation-options(make wasm-target-profile.wasm32-core))
+  want not(bad-start-val.ok)
+
+  firm bad-start-run, run-wasm-export(bad-start-bin, 'ping', make(list), default-wasm-wasi-context(), default-wasm-runtime-limits())
+  want not(bad-start-run.ok)
+  want bad-start-run.trapped
+  want is-equal(bad-start-run.trap-code, 'invalid-start')
+
+  # 15i: WASI fd_write / fd_read return EBADF (8) on invalid/dir/wrong-direction fds (even 0-len)
+  # and EFAULT (21) cleanly without trapping or partial stdout mutation!
+  flex err-io-code, like list, like wasm-instruction
+    make list
+  # Write iov[0] = { ptr=16 ("ABCDEF"), len=2 } at 256, iov[1] = { ptr=70000 (OOB), len=4 } at 264
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 256)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 16)
+  err-io-code.push(inst-i32-store(2, 0))
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 260)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 2)
+  err-io-code.push(inst-i32-store(2, 0))
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 264)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 70000)
+  err-io-code.push(inst-i32-store(2, 0))
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 268)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 4)
+  err-io-code.push(inst-i32-store(2, 0))
+  # 1. fd_write(fd=99, iovs=256, iovs_len=0, nwritten=280) -> must be 8 (EBADF) even with 0 iovecs
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 99)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 256)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 280)
+  err-io-code.push(make wasm-instruction.op-call, bind function-index, 1)
+  # 2. fd_write(fd=3 [dir '/'], iovs=256, iovs_len=1, nwritten=280) -> must be 8 (EBADF)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 3)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 256)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 280)
+  err-io-code.push(make wasm-instruction.op-call, bind function-index, 1)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 10)
+  err-io-code.push(make wasm-instruction.op-i32-mul)
+  err-io-code.push(make wasm-instruction.op-i32-add)
+  # 3. fd_write(fd=0 [stdin], iovs=256, iovs_len=0, nwritten=280) -> must be 8 (EBADF)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 256)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 280)
+  err-io-code.push(make wasm-instruction.op-call, bind function-index, 1)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 100)
+  err-io-code.push(make wasm-instruction.op-i32-mul)
+  err-io-code.push(make wasm-instruction.op-i32-add)
+  # 4. fd_read(fd=1 [stdout], iovs=256, iovs_len=0, nread=280) -> must be 8 (EBADF)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 256)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 280)
+  err-io-code.push(make wasm-instruction.op-call, bind function-index, 3)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 1000)
+  err-io-code.push(make wasm-instruction.op-i32-mul)
+  err-io-code.push(make wasm-instruction.op-i32-add)
+  # 5. fd_read(fd=3 [dir '/'], iovs=256, iovs_len=0, nread=280) -> must be 8 (EBADF)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 3)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 256)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 280)
+  err-io-code.push(make wasm-instruction.op-call, bind function-index, 3)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 10000)
+  err-io-code.push(make wasm-instruction.op-i32-mul)
+  err-io-code.push(make wasm-instruction.op-i32-add)
+  # 6. fd_write(fd=1, iovs=256, iovs_len=2 [valid + OOB], nwritten=280) -> must return 21 (EFAULT), NOT trap, and leave stdout empty!
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 256)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 2)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 280)
+  err-io-code.push(make wasm-instruction.op-call, bind function-index, 1)
+  err-io-code.push(make wasm-instruction.op-i32-const, bind value, 100000)
+  err-io-code.push(make wasm-instruction.op-i32-mul)
+  err-io-code.push(make wasm-instruction.op-i32-add)
+
+  flex err-io-funcs, like list, like wasm-function-def
+    make list
+  err-io-funcs.push(make-fn-def('check_wasi_errors', 3, make-empty-locals(), err-io-code))
+
+  flex err-io-exports, like list, like wasm-export
+    make list
+  err-io-exports.push(make-export-func('check_wasi_errors', 4))
+  err-io-exports.push(make-export-memory('memory', 0))
+
+  firm err-io-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, wasi-types
+        bind imports, wasi-imports
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, err-io-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, err-io-funcs
+        bind data-segments, wasi-data
+
+  firm err-wasi-ctx, default-wasm-wasi-context()
+  firm err-io-res, run-wasm-export(err-io-binary, 'check_wasi_errors', make(list), err-wasi-ctx, default-wasm-runtime-limits())
+  want err-io-res.ok
+  want not(err-io-res.trapped)
+  # Packed codes: 8 + 8*10 + 8*100 + 8*1000 + 8*10000 + 21*100000 = 2188888
+  want is-equal(wasm-value-as-i32(err-io-res.results.get(0)), 2188888)
+  want is-equal(err-io-res.stdout-text, '')
+  want not(err-wasi-ctx.files.has('/'))
+
+# ---- Test 16: IEEE-754 f64 math leaf edge cases matching live V8 ----
+
+test 'Wasm f64 math leaves handle NaN, Inf, zero, and negative bases identically to V8'
+  firm math-tir
+    make tir-module
+      bind name, 'math_edges'
+      bind functions, make list
+      bind globals, make list
+      bind rodata, make list
+      bind records, make list
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+  firm math-opts
+    make wasm-compile-options
+      bind profile, make wasm-target-profile.wasm32-core
+      bind entry-name, ''
+      bind emit-wat, false
+      bind padded-slots, false
+      bind slot-capacity, 256
+      bind initial-memory-pages, 1
+      bind maximum-memory-pages, 4
+      bind export-all-functions, true
+      bind include-math-leaves, true
+      bind include-bump-allocator, false
+      bind include-wasi-write, false
+
+  firm math-compiled, compile-tir-module-to-wasm(math-tir, math-opts)
+  want math-compiled.ok
+
+  firm qnan-val, float-from-words(2146959360, 0)
+  firm pos-inf-val, float-from-words(2146435072, 0)
+  firm neg-inf-val, float-from-words(4293918720, 0)
+
+  flex one-nan, like list, like wasm-value
+    make list
+  one-nan.push(make-wasm-f64(qnan-val))
+
+  flex one-pos-inf, like list, like wasm-value
+    make list
+  one-pos-inf.push(make-wasm-f64(pos-inf-val))
+
+  flex one-neg-inf, like list, like wasm-value
+    make list
+  one-neg-inf.push(make-wasm-f64(neg-inf-val))
+
+  flex one-zero, like list, like wasm-value
+    make list
+  one-zero.push(make-wasm-f64(0.0))
+
+  flex one-neg1, like list, like wasm-value
+    make list
+  one-neg1.push(make-wasm-f64(subtract(0.0, 1.0)))
+
+  flex pow-zero-neg1, like list, like wasm-value
+    make list
+  pow-zero-neg1.push(make-wasm-f64(0.0))
+  pow-zero-neg1.push(make-wasm-f64(subtract(0.0, 1.0)))
+
+  flex pow-neg2-3, like list, like wasm-value
+    make list
+  pow-neg2-3.push(make-wasm-f64(subtract(0.0, 2.0)))
+  pow-neg2-3.push(make-wasm-f64(3.0))
+
+  flex pow-neg2-half, like list, like wasm-value
+    make list
+  pow-neg2-half.push(make-wasm-f64(subtract(0.0, 2.0)))
+  pow-neg2-half.push(make-wasm-f64(0.5))
+
+  firm exp-nan, run-wasm-export(math-compiled.binary, '__term_exp', one-nan, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm exp-pinf, run-wasm-export(math-compiled.binary, '__term_exp', one-pos-inf, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm exp-ninf, run-wasm-export(math-compiled.binary, '__term_exp', one-neg-inf, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm log-zero, run-wasm-export(math-compiled.binary, '__term_log', one-zero, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm log-neg1, run-wasm-export(math-compiled.binary, '__term_log', one-neg1, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm log-pinf, run-wasm-export(math-compiled.binary, '__term_log', one-pos-inf, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-z-n1, run-wasm-export(math-compiled.binary, '__term_pow', pow-zero-neg1, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-n2-3, run-wasm-export(math-compiled.binary, '__term_pow', pow-neg2-3, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-n2-h, run-wasm-export(math-compiled.binary, '__term_pow', pow-neg2-half, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm sin-nan, run-wasm-export(math-compiled.binary, '__term_sin', one-nan, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm cos-pinf, run-wasm-export(math-compiled.binary, '__term_cos', one-pos-inf, default-wasm-wasi-context(), default-wasm-runtime-limits())
+
+  want exp-nan.ok
+  want float-is-nan(wasm-value-as-f64(exp-nan.results.get(0)))
+  want exp-pinf.ok
+  want and(float-is-infinite(wasm-value-as-f64(exp-pinf.results.get(0))), is-above(wasm-value-as-f64(exp-pinf.results.get(0)), 0.0))
+  want exp-ninf.ok
+  want is-equal(wasm-value-as-f64(exp-ninf.results.get(0)), 0.0)
+  want log-zero.ok
+  want and(float-is-infinite(wasm-value-as-f64(log-zero.results.get(0))), is-below(wasm-value-as-f64(log-zero.results.get(0)), 0.0))
+  want log-neg1.ok
+  want float-is-nan(wasm-value-as-f64(log-neg1.results.get(0)))
+  want log-pinf.ok
+  want and(float-is-infinite(wasm-value-as-f64(log-pinf.results.get(0))), is-above(wasm-value-as-f64(log-pinf.results.get(0)), 0.0))
+  want pow-z-n1.ok
+  want and(float-is-infinite(wasm-value-as-f64(pow-z-n1.results.get(0))), is-above(wasm-value-as-f64(pow-z-n1.results.get(0)), 0.0))
+  want pow-n2-3.ok
+  want is-below(float-absolute(subtract(wasm-value-as-f64(pow-n2-3.results.get(0)), subtract(0.0, 8.0))), 0.0000001)
+  want pow-n2-h.ok
+  want float-is-nan(wasm-value-as-f64(pow-n2-h.results.get(0)))
+  want sin-nan.ok
+  want float-is-nan(wasm-value-as-f64(sin-nan.results.get(0)))
+  want cos-pinf.ok
+  want float-is-nan(wasm-value-as-f64(cos-pinf.results.get(0)))
+
+  firm math-v8
+    run-node-v8
+      math-compiled.binary
+      v8-call-script('const b=new ArrayBuffer(8),dv=new DataView(b);const hx=v=><:dv.setFloat64(0,v,false);return dv.getUint32(0,false).toString(16).padStart(8,"0")+dv.getUint32(4,false).toString(16).padStart(8,"0");:>;console.log([hx(ex.__term_exp(NaN)),hx(ex.__term_exp(Infinity)),hx(ex.__term_exp(-Infinity)),hx(ex.__term_log(0)),hx(ex.__term_log(-1)),hx(ex.__term_log(Infinity)),hx(ex.__term_pow(0,-1)),hx(ex.__term_pow(-2,3)),hx(ex.__term_pow(-2,0.5)),hx(ex.__term_sin(NaN)),hx(ex.__term_cos(Infinity))].join(","));')
+
+  want is-equal(math-v8.code, 0)
+  firm v8-hexes, split(trim(to-text(math-v8.output)), ',')
+  want is-equal(v8-hexes.length, 11)
+  want is-equal(float64-hex-bits(wasm-value-as-f64(exp-nan.results.get(0))), v8-hexes.get(0))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(exp-pinf.results.get(0))), v8-hexes.get(1))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(exp-ninf.results.get(0))), v8-hexes.get(2))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(log-zero.results.get(0))), v8-hexes.get(3))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(log-neg1.results.get(0))), v8-hexes.get(4))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(log-pinf.results.get(0))), v8-hexes.get(5))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-z-n1.results.get(0))), v8-hexes.get(6))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-n2-3.results.get(0))), v8-hexes.get(7))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-n2-h.results.get(0))), v8-hexes.get(8))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(sin-nan.results.get(0))), v8-hexes.get(9))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(cos-pinf.results.get(0))), v8-hexes.get(10))
+
+  # IEEE-754 subnormal log, extreme exp (Cody-Waite + split 2^k), DBL_MAX sin/cos, and IEEE-754-2008 §9.2.1 pow!
+  firm sub-min-val, float-from-words(0, 1)
+  firm sub-1030-val, float-from-words(4096, 0)
+  firm neg-zero-val, float-from-words(2147483648, 0)
+  firm dbl-max-val, float-from-words(2146435071, 4294967295)
+
+  flex one-sub-min, like list, like wasm-value
+    make list
+  one-sub-min.push(make-wasm-f64(sub-min-val))
+
+  flex one-sub-1030, like list, like wasm-value
+    make list
+  one-sub-1030.push(make-wasm-f64(sub-1030-val))
+
+  flex one-exp-7095, like list, like wasm-value
+    make list
+  one-exp-7095.push(make-wasm-f64(709.5))
+
+  flex one-exp-n7083, like list, like wasm-value
+    make list
+  one-exp-n7083.push(make-wasm-f64(subtract(0.0, 708.3)))
+
+  flex one-exp-n744, like list, like wasm-value
+    make list
+  one-exp-n744.push(make-wasm-f64(subtract(0.0, 744.0)))
+
+  flex one-dbl-max, like list, like wasm-value
+    make list
+  one-dbl-max.push(make-wasm-f64(dbl-max-val))
+
+  flex pow-1-nan-a, like list, like wasm-value
+    make list
+  pow-1-nan-a.push(make-wasm-f64(1.0))
+  pow-1-nan-a.push(make-wasm-f64(qnan-val))
+
+  flex pow-1-inf-a, like list, like wasm-value
+    make list
+  pow-1-inf-a.push(make-wasm-f64(1.0))
+  pow-1-inf-a.push(make-wasm-f64(pos-inf-val))
+
+  flex pow-ninf-half-a, like list, like wasm-value
+    make list
+  pow-ninf-half-a.push(make-wasm-f64(neg-inf-val))
+  pow-ninf-half-a.push(make-wasm-f64(0.5))
+
+  flex pow-ninf-nhalf-a, like list, like wasm-value
+    make list
+  pow-ninf-nhalf-a.push(make-wasm-f64(neg-inf-val))
+  pow-ninf-nhalf-a.push(make-wasm-f64(subtract(0.0, 0.5)))
+
+  flex pow-n0-n3-a, like list, like wasm-value
+    make list
+  pow-n0-n3-a.push(make-wasm-f64(neg-zero-val))
+  pow-n0-n3-a.push(make-wasm-f64(subtract(0.0, 3.0)))
+
+  flex pow-n0-3-a, like list, like wasm-value
+    make list
+  pow-n0-3-a.push(make-wasm-f64(neg-zero-val))
+  pow-n0-3-a.push(make-wasm-f64(3.0))
+
+  flex pow-n1-inf-a, like list, like wasm-value
+    make list
+  pow-n1-inf-a.push(make-wasm-f64(subtract(0.0, 1.0)))
+  pow-n1-inf-a.push(make-wasm-f64(pos-inf-val))
+
+  firm log-sub-min, run-wasm-export(math-compiled.binary, '__term_log', one-sub-min, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm log-sub-1030, run-wasm-export(math-compiled.binary, '__term_log', one-sub-1030, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm exp-7095, run-wasm-export(math-compiled.binary, '__term_exp', one-exp-7095, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm exp-n7083, run-wasm-export(math-compiled.binary, '__term_exp', one-exp-n7083, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm exp-n744, run-wasm-export(math-compiled.binary, '__term_exp', one-exp-n744, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm sin-dmax, run-wasm-export(math-compiled.binary, '__term_sin', one-dbl-max, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm cos-dmax, run-wasm-export(math-compiled.binary, '__term_cos', one-dbl-max, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-1-nan, run-wasm-export(math-compiled.binary, '__term_pow', pow-1-nan-a, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-1-inf, run-wasm-export(math-compiled.binary, '__term_pow', pow-1-inf-a, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-ninf-half, run-wasm-export(math-compiled.binary, '__term_pow', pow-ninf-half-a, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-ninf-nhalf, run-wasm-export(math-compiled.binary, '__term_pow', pow-ninf-nhalf-a, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-n0-n3, run-wasm-export(math-compiled.binary, '__term_pow', pow-n0-n3-a, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-n0-3, run-wasm-export(math-compiled.binary, '__term_pow', pow-n0-3-a, default-wasm-wasi-context(), default-wasm-runtime-limits())
+  firm pow-n1-inf, run-wasm-export(math-compiled.binary, '__term_pow', pow-n1-inf-a, default-wasm-wasi-context(), default-wasm-runtime-limits())
+
+  want log-sub-min.ok
+  want log-sub-1030.ok
+  want exp-7095.ok
+  want exp-n7083.ok
+  want exp-n744.ok
+  want sin-dmax.ok
+  want cos-dmax.ok
+  want not(float-is-nan(wasm-value-as-f64(sin-dmax.results.get(0))))
+  want not(float-is-nan(wasm-value-as-f64(cos-dmax.results.get(0))))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-1-nan.results.get(0))), '3ff0000000000000')
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-1-inf.results.get(0))), '3ff0000000000000')
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-ninf-half.results.get(0))), '7ff0000000000000')
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-ninf-nhalf.results.get(0))), '0000000000000000')
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-n0-n3.results.get(0))), 'fff0000000000000')
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-n0-3.results.get(0))), '8000000000000000')
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-n1-inf.results.get(0))), '3ff0000000000000')
+
+  firm ext-v8
+    run-node-v8
+      math-compiled.binary
+      v8-call-script('const b=new ArrayBuffer(8),dv=new DataView(b);const hx=v=><:dv.setFloat64(0,v,false);return dv.getUint32(0,false).toString(16).padStart(8,"0")+dv.getUint32(4,false).toString(16).padStart(8,"0");:>;const rel=(a,r)=>Math.abs(a-r)/Math.max(Math.abs(r),1e-323);const okLog1=rel(ex.__term_log(5e-324),Math.log(5e-324))<1e-12;const okLog2=rel(ex.__term_log(Math.pow(2,-1030)),Math.log(Math.pow(2,-1030)))<1e-12;const okExp1=rel(ex.__term_exp(709.5),Math.exp(709.5))<1e-12;const okExp2=rel(ex.__term_exp(-708.3),Math.exp(-708.3))<1e-12;const okExp3=rel(ex.__term_exp(-744.0),Math.exp(-744.0))<1e-2;console.log([okLog1,okLog2,okExp1,okExp2,okExp3,hx(ex.__term_log(5e-324)),hx(ex.__term_log(Math.pow(2,-1030))),hx(ex.__term_exp(709.5)),hx(ex.__term_exp(-708.3)),hx(ex.__term_exp(-744.0)),hx(ex.__term_pow(1.0,NaN)),hx(ex.__term_pow(1.0,Infinity)),hx(ex.__term_pow(-Infinity,0.5)),hx(ex.__term_pow(-Infinity,-0.5)),hx(ex.__term_pow(-0.0,-3.0)),hx(ex.__term_pow(-0.0,3.0)),hx(ex.__term_pow(-1.0,Infinity))].join(","));')
+
+  want is-equal(ext-v8.code, 0)
+  firm ext-parts, split(trim(to-text(ext-v8.output)), ',')
+  want is-equal(ext-parts.length, 17)
+  want is-equal(ext-parts.get(0), 'true')
+  want is-equal(ext-parts.get(1), 'true')
+  want is-equal(ext-parts.get(2), 'true')
+  want is-equal(ext-parts.get(3), 'true')
+  want is-equal(ext-parts.get(4), 'true')
+  want is-equal(float64-hex-bits(wasm-value-as-f64(log-sub-min.results.get(0))), ext-parts.get(5))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(log-sub-1030.results.get(0))), ext-parts.get(6))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(exp-7095.results.get(0))), ext-parts.get(7))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(exp-n7083.results.get(0))), ext-parts.get(8))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(exp-n744.results.get(0))), ext-parts.get(9))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-1-nan.results.get(0))), ext-parts.get(10))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-1-inf.results.get(0))), ext-parts.get(11))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-ninf-half.results.get(0))), ext-parts.get(12))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-ninf-nhalf.results.get(0))), ext-parts.get(13))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-n0-n3.results.get(0))), ext-parts.get(14))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-n0-3.results.get(0))), ext-parts.get(15))
+  want is-equal(float64-hex-bits(wasm-value-as-f64(pow-n1-inf.results.get(0))), ext-parts.get(16))
+
+  # Selective math-leaf emission: calling only __term_sin emits only __term_sin,
+  # while calling __term_pow pulls in __term_exp + __term_log + __term_pow without sin/cos.
+  flex sel-sin-params, like list, like tir-block-param
+    make list
+  sel-sin-params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, make tir-type.f64
+      bind name, 'x'
+
+  flex sel-sin-args, like list, like number
+    make list
+  sel-sin-args.push(1)
+
+  flex sel-sin-insts, like list, like tir-instruction
+    make list
+  sel-sin-insts.push
+    make tir-instruction
+      bind result, 2
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_sin'
+          bind arguments, sel-sin-args
+      bind proof-proven-safe, false
+      bind source-label, ''
+
+  flex sel-sin-blocks, like list, like tir-block
+    make list
+  sel-sin-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, sel-sin-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 2
+
+  flex sel-sin-funcs, like list, like tir-function
+    make list
+  sel-sin-funcs.push
+    make tir-function
+      bind name, 'only_sin'
+      bind parameters, sel-sin-params
+      bind return-type, make tir-type.f64
+      bind blocks, sel-sin-blocks
+      bind next-value-id, 3
+      bind alloc-zero, true
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.wasm
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm sel-sin-tir
+    make tir-module
+      bind name, 'selective_sin'
+      bind functions, sel-sin-funcs
+      bind globals, make list
+      bind rodata, make list
+      bind records, make list
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+  firm sel-opts, default-wasm-compile-options(make wasm-target-profile.wasm32-core)
+  firm sel-sin-res, compile-tir-module-to-wasm(sel-sin-tir, sel-opts)
+  want sel-sin-res.ok
+  want text-contains(sel-sin-res.wat, '$__term_sin')
+  want not(text-contains(sel-sin-res.wat, '$__term_cos'))
+  want not(text-contains(sel-sin-res.wat, '$__term_exp'))
+  want not(text-contains(sel-sin-res.wat, '$__term_log'))
+  want not(text-contains(sel-sin-res.wat, '$__term_pow'))
+
+  flex sel-pow-params, like list, like tir-block-param
+    make list
+  sel-pow-params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, make tir-type.f64
+      bind name, 'x'
+  sel-pow-params.push
+    make tir-block-param
+      bind value-id, 2
+      bind param-type, make tir-type.f64
+      bind name, 'y'
+
+  flex sel-pow-args, like list, like number
+    make list
+  sel-pow-args.push(1)
+  sel-pow-args.push(2)
+
+  flex sel-pow-insts, like list, like tir-instruction
+    make list
+  sel-pow-insts.push
+    make tir-instruction
+      bind result, 3
+      bind result-type, make tir-type.f64
+      bind op
+        make tir-op.call
+          bind callee, '__term_pow'
+          bind arguments, sel-pow-args
+      bind proof-proven-safe, false
+      bind source-label, ''
+
+  flex sel-pow-blocks, like list, like tir-block
+    make list
+  sel-pow-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, sel-pow-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 3
+
+  flex sel-pow-funcs, like list, like tir-function
+    make list
+  sel-pow-funcs.push
+    make tir-function
+      bind name, 'only_pow'
+      bind parameters, sel-pow-params
+      bind return-type, make tir-type.f64
+      bind blocks, sel-pow-blocks
+      bind next-value-id, 4
+      bind alloc-zero, true
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.wasm
+      bind proof-facts, make list
+      bind is-exported, true
+
+  firm sel-pow-tir
+    make tir-module
+      bind name, 'selective_pow'
+      bind functions, sel-pow-funcs
+      bind globals, make list
+      bind rodata, make list
+      bind records, make list
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+  firm sel-pow-res, compile-tir-module-to-wasm(sel-pow-tir, sel-opts)
+  want sel-pow-res.ok
+  want not(text-contains(sel-pow-res.wat, '$__term_sin'))
+  want not(text-contains(sel-pow-res.wat, '$__term_cos'))
+  want text-contains(sel-pow-res.wat, '$__term_exp')
+  want text-contains(sel-pow-res.wat, '$__term_log')
+  want text-contains(sel-pow-res.wat, '$__term_pow')
+
+# ---- Test 17: verify-leaf policy digest binding, rejected receipt refusal, br_table loops, i64/SIMD/bulk OOB ----
+
+test 'verify-leaf binds all policy fields in receipt digest, refuses failed receipts, and catches br_table loops and i64/bulk OOB'
+  flex vl-types, like list, like wasm-function-type
+    make list
+  vl-types.push(make-type-sig(make-empty-types(), make-single-type(i32-type())))
+
+  flex ok-code, like list, like wasm-instruction
+    make list
+  ok-code.push(make wasm-instruction.op-i32-const, bind value, 42)
+
+  flex ok-funcs, like list, like wasm-function-def
+    make list
+  ok-funcs.push(make-fn-def('answer', 0, make-empty-locals(), ok-code))
+
+  flex ok-exports, like list, like wasm-export
+    make list
+  ok-exports.push(make-export-func('answer', 0))
+
+  firm ok-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, vl-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, ok-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, ok-funcs
+        bind data-segments, make list
+
+  firm contract-a, default-wasm-leaf-contract(make wasm-target-profile.wasm32-core)
+  firm contract-b
+    make wasm-leaf-contract
+      bind profile, make wasm-target-profile.wasm32-core
+      bind require-padded-slots, false
+      bind maximum-linear-memory-bytes, contract-a.maximum-linear-memory-bytes
+      bind allow-indirect-calls, contract-a.allow-indirect-calls
+      bind allow-tail-calls, false
+      bind require-bounded-loops, true
+      bind require-memory-safety, true
+      bind require-simd-bounds, true
+
+  firm receipt-a, verify-wasm-leaf-module(ok-binary, contract-a)
+  firm receipt-b, verify-wasm-leaf-module(ok-binary, contract-b)
+
+  want receipt-a.ok
+  want receipt-b.ok
+  want verify-wasm-leaf-receipt(ok-binary, receipt-a)
+  want verify-wasm-leaf-receipt(ok-binary, receipt-b)
+  want is-unequal(receipt-a.receipt-sha256, receipt-b.receipt-sha256)
+
+  # Tampering any policy field on receipt-a MUST fail policy-bound SHA-256 receipt digest verification!
+  firm tampered-policy
+    make wasm-verification-receipt
+      bind ok, receipt-a.ok
+      bind profile-name, receipt-a.profile-name
+      bind module-sha256, receipt-a.module-sha256
+      bind receipt-sha256, receipt-a.receipt-sha256
+      bind decoders-agreed, receipt-a.decoders-agreed
+      bind require-padded-slots, receipt-a.require-padded-slots
+      bind maximum-linear-memory-bytes, receipt-a.maximum-linear-memory-bytes
+      bind allow-indirect-calls, receipt-a.allow-indirect-calls
+      bind allow-tail-calls, false
+      bind require-bounded-loops, receipt-a.require-bounded-loops
+      bind require-memory-safety, receipt-a.require-memory-safety
+      bind require-simd-bounds, receipt-a.require-simd-bounds
+      bind function-proofs, receipt-a.function-proofs
+      bind violations, receipt-a.violations
+
+  want not(verify-wasm-leaf-receipt(ok-binary, tampered-policy))
+
+  # Unbounded loop using op-br-table back-edge MUST be rejected, and its failed receipt MUST NOT verify!
+  flex brt-loop-targets, like list, like number
+    make list
+  brt-loop-targets.push(0)
+
+  flex brt-loop-code, like list, like wasm-instruction
+    make list
+  brt-loop-code.push(make wasm-instruction.op-loop, bind block-type, make wasm-value-type.wasm-void)
+  brt-loop-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  brt-loop-code.push
+    make wasm-instruction.op-br-table
+      bind targets, brt-loop-targets
+      bind default-target, 0
+  brt-loop-code.push(make wasm-instruction.op-end)
+  brt-loop-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+
+  flex brt-loop-funcs, like list, like wasm-function-def
+    make list
+  brt-loop-funcs.push(make-fn-def('brt_spin', 0, make-empty-locals(), brt-loop-code))
+
+  flex brt-loop-exports, like list, like wasm-export
+    make list
+  brt-loop-exports.push(make-export-func('brt_spin', 0))
+
+  firm brt-loop-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, vl-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, brt-loop-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, brt-loop-funcs
+        bind data-segments, make list
+
+  firm brt-loop-receipt, verify-wasm-leaf-module(brt-loop-binary, contract-a)
+  want not(brt-loop-receipt.ok)
+  want is-above(brt-loop-receipt.violations.length, 0)
+  want not(verify-wasm-leaf-receipt(brt-loop-binary, brt-loop-receipt))
+
+  # Out-of-bounds i64 sub-word load/store, v128.load8_splat, and bulk memory.fill/copy/init!
+  flex oob-code, like list, like wasm-instruction
+    make list
+  # 1. i64.load8_u at 65536 (exceeds 1 page = 65536)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 65536)
+  oob-code.push
+    make wasm-instruction.op-i64-load8-u
+      bind alignment, 0
+      bind offset, 0
+  oob-code.push(make wasm-instruction.op-drop)
+  # 2. i64.store32 at 65534 (end = 65538 > 65536)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 65534)
+  oob-code.push(make wasm-instruction.op-i64-const, bind value, 1)
+  oob-code.push
+    make wasm-instruction.op-i64-store32
+      bind alignment, 2
+      bind offset, 0
+  # 3. v128.load8_splat at 65536
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 65536)
+  oob-code.push
+    make wasm-instruction.op-v128-load8-splat
+      bind alignment, 0
+      bind offset, 0
+  oob-code.push(make wasm-instruction.op-drop)
+  # 4. memory.fill(dest=65500, val=0, count=100)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 65500)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 100)
+  oob-code.push(make wasm-instruction.op-memory-fill)
+  # 5. memory.copy(dest=0, src=65500, count=100)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 65500)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 100)
+  oob-code.push(make wasm-instruction.op-memory-copy)
+  # 6. memory.init 0 (dest=0, src=2, count=10 on 4-byte passive segment)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 2)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 10)
+  oob-code.push(make wasm-instruction.op-memory-init, bind data-index, 0)
+  oob-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+
+  flex oob-data, like list, like wasm-data-segment
+    make list
+  oob-data.push
+    make wasm-data-segment
+      bind memory-offset, 0
+      bind payload, from-text('ABCD')
+      bind is-passive, true
+
+  flex oob-funcs, like list, like wasm-function-def
+    make list
+  oob-funcs.push(make-fn-def('all_oob', 0, make-empty-locals(), oob-code))
+
+  flex oob-exports, like list, like wasm-export
+    make list
+  oob-exports.push(make-export-func('all_oob', 0))
+
+  firm oob-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, vl-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, oob-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, oob-funcs
+        bind data-segments, oob-data
+
+  firm oob-receipt, verify-wasm-leaf-module(oob-binary, default-wasm-leaf-contract(make wasm-target-profile.wasm32-core-simd))
+  want not(oob-receipt.ok)
+  # Every one of the 6 OOB accesses produces a violation!
+  want is-minimum(oob-receipt.violations.length, 6)
+  want not(verify-wasm-leaf-receipt(oob-binary, oob-receipt))
+
+  # Tampering function-proofs on receipt-a MUST fail verify-wasm-leaf-receipt!
+  firm orig-proof, receipt-a.function-proofs.get(0)
+  flex tampered-proofs, like list, like wasm-leaf-function-proof
+    make list
+  tampered-proofs.push
+    make wasm-leaf-function-proof
+      bind function-index, orig-proof.function-index
+      bind function-name, orig-proof.function-name
+      bind verified, false
+      bind instruction-count, orig-proof.instruction-count
+      bind loop-count, orig-proof.loop-count
+      bind all-loops-bounded, orig-proof.all-loops-bounded
+      bind memory-access-count, orig-proof.memory-access-count
+      bind simd-access-count, orig-proof.simd-access-count
+      bind indirect-call-count, orig-proof.indirect-call-count
+      bind tail-call-count, orig-proof.tail-call-count
+      bind violations, orig-proof.violations
+
+  firm tampered-proof-receipt
+    make wasm-verification-receipt
+      bind ok, receipt-a.ok
+      bind profile-name, receipt-a.profile-name
+      bind module-sha256, receipt-a.module-sha256
+      bind receipt-sha256, receipt-a.receipt-sha256
+      bind decoders-agreed, receipt-a.decoders-agreed
+      bind require-padded-slots, receipt-a.require-padded-slots
+      bind maximum-linear-memory-bytes, receipt-a.maximum-linear-memory-bytes
+      bind allow-indirect-calls, receipt-a.allow-indirect-calls
+      bind allow-tail-calls, receipt-a.allow-tail-calls
+      bind require-bounded-loops, receipt-a.require-bounded-loops
+      bind require-memory-safety, receipt-a.require-memory-safety
+      bind require-simd-bounds, receipt-a.require-simd-bounds
+      bind function-proofs, tampered-proofs
+      bind violations, receipt-a.violations
+
+  want not(verify-wasm-leaf-receipt(ok-binary, tampered-proof-receipt))
+
+  # Abstract operand stack tests:
+  # 1. Valid: `local.get 0; i32.const -1; i32.eqz; i32.store` (base is unknown `none`, value is `none`) -> ACCEPTED!
+  flex stack-types, like list, like wasm-function-type
+    make list
+  stack-types.push(make-type-sig(make-single-type(i32-type()), make-empty-types()))
+
+  flex valid-store-code, like list, like wasm-instruction
+    make list
+  valid-store-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  valid-store-code.push(make wasm-instruction.op-i32-const, bind value, subtract(0, 1))
+  valid-store-code.push(make wasm-instruction.op-i32-eqz)
+  valid-store-code.push(inst-i32-store(2, 0))
+
+  flex valid-store-funcs, like list, like wasm-function-def
+    make list
+  valid-store-funcs.push(make-fn-def('valid_store', 0, make-empty-locals(), valid-store-code))
+
+  firm valid-store-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, stack-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, make list
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, valid-store-funcs
+        bind data-segments, make list
+
+  firm valid-store-receipt, verify-wasm-leaf-module(valid-store-bin, contract-a)
+  want valid-store-receipt.ok
+  want verify-wasm-leaf-receipt(valid-store-bin, valid-store-receipt)
+
+  # 2. Invalid: `i32.const 99999999; local.get 0; nop; i32.store` (base is `some(99999999)`) -> REJECTED!
+  flex bad-store-code, like list, like wasm-instruction
+    make list
+  bad-store-code.push(make wasm-instruction.op-i32-const, bind value, 99999999)
+  bad-store-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  bad-store-code.push(make wasm-instruction.op-nop)
+  bad-store-code.push(inst-i32-store(2, 0))
+
+  flex bad-store-funcs, like list, like wasm-function-def
+    make list
+  bad-store-funcs.push(make-fn-def('bad_store', 0, make-empty-locals(), bad-store-code))
+
+  firm bad-store-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, stack-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, make list
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, bad-store-funcs
+        bind data-segments, make list
+
+  firm bad-store-receipt, verify-wasm-leaf-module(bad-store-bin, contract-a)
+  want not(bad-store-receipt.ok)
+  want is-above(bad-store-receipt.violations.length, 0)
+
+  # 3. Active `memory.init` (referencing an active data segment dropped at instantiation) -> REJECTED!
+  flex active-init-code, like list, like wasm-instruction
+    make list
+  active-init-code.push(make wasm-instruction.op-i32-const, bind value, 16)
+  active-init-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+  active-init-code.push(make wasm-instruction.op-i32-const, bind value, 2)
+  active-init-code.push(make wasm-instruction.op-memory-init, bind data-index, 0)
+  active-init-code.push(make wasm-instruction.op-i32-const, bind value, 0)
+
+  flex active-init-data, like list, like wasm-data-segment
+    make list
+  active-init-data.push
+    make wasm-data-segment
+      bind memory-offset, 0
+      bind payload, from-text('ABCD')
+      bind is-passive, false
+
+  flex active-init-funcs, like list, like wasm-function-def
+    make list
+  active-init-funcs.push(make-fn-def('active_init', 0, make-empty-locals(), active-init-code))
+
+  firm active-init-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, vl-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, make list
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, active-init-funcs
+        bind data-segments, active-init-data
+
+  firm active-init-receipt, verify-wasm-leaf-module(active-init-bin, contract-a)
+  want not(active-init-receipt.ok)
+  want is-above(active-init-receipt.violations.length, 0)
+
+  # 4. Bounded loop using `op-br-table` with both back-edge (0) and exit (1) targets -> ACCEPTED!
+  flex brt-bounded-targets, like list, like number
+    make list
+  brt-bounded-targets.push(1)
+
+  flex brt-bounded-code, like list, like wasm-instruction
+    make list
+  brt-bounded-code.push(make wasm-instruction.op-block, bind block-type, make wasm-value-type.wasm-void)
+  brt-bounded-code.push(make wasm-instruction.op-loop, bind block-type, make wasm-value-type.wasm-void)
+  brt-bounded-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  brt-bounded-code.push(make wasm-instruction.op-i32-const, bind value, 1)
+  brt-bounded-code.push(make wasm-instruction.op-i32-sub)
+  brt-bounded-code.push(make wasm-instruction.op-local-tee, bind index, 0)
+  brt-bounded-code.push
+    make wasm-instruction.op-br-table
+      bind targets, brt-bounded-targets
+      bind default-target, 0
+  brt-bounded-code.push(make wasm-instruction.op-end)
+  brt-bounded-code.push(make wasm-instruction.op-end)
+
+  flex brt-bounded-funcs, like list, like wasm-function-def
+    make list
+  brt-bounded-funcs.push(make-fn-def('brt_bounded', 0, make-empty-locals(), brt-bounded-code))
+
+  firm brt-bounded-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, stack-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, make list
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, brt-bounded-funcs
+        bind data-segments, make list
+
+  firm brt-bounded-receipt, verify-wasm-leaf-module(brt-bounded-bin, contract-a)
+  want brt-bounded-receipt.ok
+
+  # 5. Nested `if { return } else { i32.const 4; drop } end` preserves outer constant `99999999` -> REJECTED!
+  flex ret-oob-code, like list, like wasm-instruction
+    make list
+
+  ret-oob-code.push(make wasm-instruction.op-i32-const, bind value, 99999999)
+  ret-oob-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  ret-oob-code.push(make wasm-instruction.op-if, bind block-type, make wasm-value-type.wasm-void)
+  ret-oob-code.push(make wasm-instruction.op-return)
+  ret-oob-code.push(make wasm-instruction.op-else)
+  ret-oob-code.push(make wasm-instruction.op-i32-const, bind value, 4)
+  ret-oob-code.push(make wasm-instruction.op-drop)
+  ret-oob-code.push(make wasm-instruction.op-end)
+  ret-oob-code.push(inst-i32-load(2, 0))
+  ret-oob-code.push(make wasm-instruction.op-drop)
+
+  flex ret-oob-funcs, like list, like wasm-function-def
+    make list
+
+  ret-oob-funcs.push(make-fn-def('ret_preserve_oob', 0, make-empty-locals(), ret-oob-code))
+
+  firm ret-oob-bin
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, stack-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make-memory-1(1, 1)
+        bind globals, make list
+        bind exports, make list
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, ret-oob-funcs
+        bind data-segments, make list
+
+  firm ret-oob-receipt, verify-wasm-leaf-module(ret-oob-bin, contract-a)
+  want not(ret-oob-receipt.ok)
+  want is-above(ret-oob-receipt.violations.length, 0)
+  want text-contains(ret-oob-receipt.violations.get(0), '100000003')
+
+# ---- Test 18: True fuzz.term shrink-steps tracking ----
+
+test 'fuzz-wasm-export reports actual shrink iterations taken rather than constant shrink-budget'
+  flex fz-types, like list, like wasm-function-type
+    make list
+  fz-types.push(make-type-sig(make-single-type(i32-type()), make-single-type(i32-type())))
+
+  # func 0 (trap_zero): traps only when x == 0 (already minimal -> 0 shrink steps!)
+  flex tz-code, like list, like wasm-instruction
+    make list
+  tz-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  tz-code.push(make wasm-instruction.op-i32-eqz)
+  tz-code.push(make wasm-instruction.op-if, bind block-type, make wasm-value-type.wasm-void)
+  tz-code.push(make wasm-instruction.op-unreachable)
+  tz-code.push(make wasm-instruction.op-end)
+  tz-code.push(make wasm-instruction.op-local-get, bind index, 0)
+
+  # func 1 (trap_ge_10): traps when x >= 10 -> shrinks from > 10 down to 10 in < shrink-budget steps!
+  flex t10-code, like list, like wasm-instruction
+    make list
+  t10-code.push(make wasm-instruction.op-local-get, bind index, 0)
+  t10-code.push(make wasm-instruction.op-i32-const, bind value, 10)
+  t10-code.push(make wasm-instruction.op-i32-ge-s)
+  t10-code.push(make wasm-instruction.op-if, bind block-type, make wasm-value-type.wasm-void)
+  t10-code.push(make wasm-instruction.op-unreachable)
+  t10-code.push(make wasm-instruction.op-end)
+  t10-code.push(make wasm-instruction.op-local-get, bind index, 0)
+
+  flex fz-funcs, like list, like wasm-function-def
+    make list
+  fz-funcs.push(make-fn-def('trap_zero', 0, make-empty-locals(), tz-code))
+  fz-funcs.push(make-fn-def('trap_ge_10', 0, make-empty-locals(), t10-code))
+
+  flex fz-exports, like list, like wasm-export
+    make list
+  fz-exports.push(make-export-func('trap_zero', 0))
+  fz-exports.push(make-export-func('trap_ge_10', 1))
+
+  firm fz-binary
+    encode-wasm-module
+      make wasm-module-spec
+        bind types, fz-types
+        bind imports, make list
+        bind tables, make list
+        bind memories, make list
+        bind globals, make list
+        bind exports, fz-exports
+        bind has-start-function, false
+        bind start-function-index, 0
+        bind elements, make list
+        bind functions, fz-funcs
+        bind data-segments, make list
+
+  firm fz-opts
+    make wasm-fuzz-options
+      bind seed, 42
+      bind iterations, 32
+      bind shrink-budget, 64
+      bind stop-on-first-finding, true
+      bind limits, default-wasm-runtime-limits()
+
+  firm zero-res, fuzz-wasm-export(fz-binary, 'trap_zero', fz-opts)
+  want is-equal(zero-res.crash-count, 1)
+  want is-equal(wasm-value-as-i32(zero-res.findings.get(0).minimized-arguments.get(0)), 0)
+  want is-equal(zero-res.findings.get(0).shrink-steps, 0)
+
+  firm ge10-res, fuzz-wasm-export(fz-binary, 'trap_ge_10', fz-opts)
+  want is-equal(ge10-res.crash-count, 1)
+  want is-equal(wasm-value-as-i32(ge10-res.findings.get(0).minimized-arguments.get(0)), 10)
+  want is-above(ge10-res.findings.get(0).shrink-steps, 0)
+  want is-below(ge10-res.findings.get(0).shrink-steps, 64)
