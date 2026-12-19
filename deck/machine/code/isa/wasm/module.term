@@ -75,17 +75,60 @@ form wasm-function-def
   link locals, like list, like wasm-local-decl
   link instructions, like list, like wasm-instruction
 
-# Active data segment initialized at a constant linear-memory offset.
+# Table specification for the Table section (id `4`).
+form wasm-table-spec
+  link element-type, like wasm-value-type
+  link minimum-elements, like number
+  link has-maximum, like boolean
+  link maximum-elements, like number
+
+# Import descriptor kind (`func=0`, `table=1`, `memory=2`, `global=3`).
+form wasm-import-kind
+  case import-func
+    link type-index, like number
+  case import-table
+    link table, like wasm-table-spec
+  case import-memory
+    link memory, like wasm-memory-spec
+  case import-global
+    link value-type, like wasm-value-type
+    link is-mutable, like boolean
+
+# Single entry in the Import section (id `2`).
+form wasm-import
+  link module-name, like text
+  link field-name, like text
+  link kind, like wasm-import-kind
+
+# Active element segment populating a table with function indices (id `9`).
+form wasm-element-segment
+  link table-index, like number
+  link offset-instructions, like list, like wasm-instruction
+  link function-indices, like list, like number
+
+# Active or passive data segment for the Data section (id `11`).
 form wasm-data-segment
   link memory-offset, like number
   link payload, like bytes
+  link is-passive, like boolean
+    fall false
 
 # Complete WebAssembly binary module specification.
 form wasm-module-spec
   link types, like list, like wasm-function-type
+  link imports, like list, like wasm-import
+    fall make list
+  link tables, like list, like wasm-table-spec
+    fall make list
   link memories, like list, like wasm-memory-spec
   link globals, like list, like wasm-global-spec
   link exports, like list, like wasm-export
+  link has-start-function, like boolean
+    fall false
+  link start-function-index, like number
+    fall 0
+  link elements, like list, like wasm-element-segment
+    fall make list
   link functions, like list, like wasm-function-def
   link data-segments, like list, like wasm-data-segment
 
@@ -193,6 +236,64 @@ task build-type-section, mark private
 
   back finish-bytes(sink)
 
+# Encode the Import section payload (id `2`).
+task build-import-section, mark private
+  take imports, like list, like wasm-import
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, imports.length)
+
+  walk imports
+    take entry
+
+    write-wasm-name(sink, entry.module-name)
+    write-wasm-name(sink, entry.field-name)
+
+    sift entry.kind
+      case import-func
+        take type-index
+        write-u8(sink, 0)
+        write-uleb128(sink, type-index)
+      case import-table
+        take table
+        write-u8(sink, 1)
+        write-u8(sink, wasm-value-type-byte(table.element-type))
+
+        fork
+          case table.has-maximum
+            write-u8(sink, 1)
+            write-uleb128(sink, table.minimum-elements)
+            write-uleb128(sink, table.maximum-elements)
+          miss
+            write-u8(sink, 0)
+            write-uleb128(sink, table.minimum-elements)
+      case import-memory
+        take memory
+        write-u8(sink, 2)
+
+        fork
+          case memory.has-maximum
+            write-u8(sink, 1)
+            write-uleb128(sink, memory.minimum-pages)
+            write-uleb128(sink, memory.maximum-pages)
+          miss
+            write-u8(sink, 0)
+            write-uleb128(sink, memory.minimum-pages)
+      case import-global
+        take value-type
+        take is-mutable
+        write-u8(sink, 3)
+        write-u8(sink, wasm-value-type-byte(value-type))
+
+        fork
+          case is-mutable
+            write-u8(sink, 1)
+          miss
+            write-u8(sink, 0)
+
+  back finish-bytes(sink)
+
 # Encode the Function section payload (id `3`).
 task build-function-section, mark private
   take functions, like list, like wasm-function-def
@@ -208,6 +309,30 @@ task build-function-section, mark private
 
   back finish-bytes(sink)
 
+# Encode the Table section payload (id `4`).
+task build-table-section, mark private
+  take tables, like list, like wasm-table-spec
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, tables.length)
+
+  walk tables
+    take table-spec
+
+    write-u8(sink, wasm-value-type-byte(table-spec.element-type))
+
+    fork
+      case table-spec.has-maximum
+        write-u8(sink, 1)
+        write-uleb128(sink, table-spec.minimum-elements)
+        write-uleb128(sink, table-spec.maximum-elements)
+      miss
+        write-u8(sink, 0)
+        write-uleb128(sink, table-spec.minimum-elements)
+
+  back finish-bytes(sink)
+
 # Encode the Memory section payload (id `5`).
 task build-memory-section, mark private
   take memories, like list, like wasm-memory-spec
@@ -219,8 +344,8 @@ task build-memory-section, mark private
   walk memories
     take memory-spec
 
-    fork test, memory-spec.has-maximum
-      hold
+    fork
+      case memory-spec.has-maximum
         write-u8(sink, 1)
         write-uleb128(sink, memory-spec.minimum-pages)
         write-uleb128(sink, memory-spec.maximum-pages)
@@ -243,9 +368,11 @@ task build-global-section, mark private
 
     write-u8(sink, wasm-value-type-byte(global-spec.value-type))
 
-    fork test, global-spec.is-mutable
-      hold write-u8(sink, 1)
-      miss write-u8(sink, 0)
+    fork
+      case global-spec.is-mutable
+        write-u8(sink, 1)
+      miss
+        write-u8(sink, 0)
 
     walk global-spec.init-instructions
       take instruction
@@ -273,6 +400,90 @@ task build-export-section, mark private
 
   back finish-bytes(sink)
 
+# Encode the Start section payload (id `8`).
+task build-start-section, mark private
+  take start-index, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, start-index)
+
+  back finish-bytes(sink)
+
+# Encode the Element section payload (id `9`).
+task build-element-section, mark private
+  take elements, like list, like wasm-element-segment
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, elements.length)
+
+  walk elements
+    take segment
+
+    fork
+      case is-equal(segment.table-index, 0)
+        write-u8(sink, 0)
+      miss
+        write-u8(sink, 2)
+        write-uleb128(sink, segment.table-index)
+
+    walk segment.offset-instructions
+      take instruction
+
+      encode-wasm-into(sink, instruction)
+
+    write-u8(sink, 11)
+
+    case is-unequal(segment.table-index, 0)
+      write-u8(sink, 0)
+
+    write-uleb128(sink, segment.function-indices.length)
+
+    walk segment.function-indices
+      take function-index
+
+      write-uleb128(sink, function-index)
+
+  back finish-bytes(sink)
+
+# Determine whether the module requires a DataCount section (id `12`).
+task needs-data-count-section, mark private
+  take module-spec, like wasm-module-spec
+  like boolean
+
+  walk module-spec.data-segments
+    take segment
+
+    case segment.is-passive
+      back true
+
+  walk module-spec.functions
+    take function-def
+
+    walk function-def.instructions
+      take instruction
+
+      sift instruction
+        case op-memory-init
+          back true
+        case op-data-drop
+          back true
+        miss
+          turn next
+
+  back false
+
+# Encode the DataCount section payload (id `12`).
+task build-data-count-section, mark private
+  take segment-count, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, segment-count)
+
+  back finish-bytes(sink)
+
 # Encode the Data section payload (id `11`).
 task build-data-section, mark private
   take segments, like list, like wasm-data-segment
@@ -284,9 +495,14 @@ task build-data-section, mark private
   walk segments
     take segment
 
-    write-u8(sink, 0)
-    encode-wasm-into(sink, make wasm-instruction.op-i32-const, bind value, segment.memory-offset)
-    write-u8(sink, 11)
+    fork
+      case segment.is-passive
+        write-u8(sink, 1)
+      miss
+        write-u8(sink, 0)
+        encode-wasm-into(sink, make wasm-instruction.op-i32-const, bind value, segment.memory-offset)
+        write-u8(sink, 11)
+
     write-uleb128(sink, bytes-length(segment.payload))
     write-bytes(sink, segment.payload)
 
@@ -308,26 +524,43 @@ task write-wasm-header, mark private
 
   back sink
 
-# Write all pre-code sections (Type, Function, Memory, Global, Export).
+# Write all pre-code sections in canonical WebAssembly section order:
+# Type (1), Import (2), Function (3), Table (4), Memory (5), Global (6),
+# Export (7), Start (8), Element (9), DataCount (12 when required).
 task write-pre-code-sections, mark private
   take sink, like byte-sink
   take module-spec, like wasm-module-spec
   like byte-sink
 
-  fork test, is-above(module-spec.types.length, 0)
-    hold write-section(sink, 1, build-type-section(module-spec.types))
+  case is-above(module-spec.types.length, 0)
+    write-section(sink, 1, build-type-section(module-spec.types))
 
-  fork test, is-above(module-spec.functions.length, 0)
-    hold write-section(sink, 3, build-function-section(module-spec.functions))
+  case is-above(module-spec.imports.length, 0)
+    write-section(sink, 2, build-import-section(module-spec.imports))
 
-  fork test, is-above(module-spec.memories.length, 0)
-    hold write-section(sink, 5, build-memory-section(module-spec.memories))
+  case is-above(module-spec.functions.length, 0)
+    write-section(sink, 3, build-function-section(module-spec.functions))
 
-  fork test, is-above(module-spec.globals.length, 0)
-    hold write-section(sink, 6, build-global-section(module-spec.globals))
+  case is-above(module-spec.tables.length, 0)
+    write-section(sink, 4, build-table-section(module-spec.tables))
 
-  fork test, is-above(module-spec.exports.length, 0)
-    hold write-section(sink, 7, build-export-section(module-spec.exports))
+  case is-above(module-spec.memories.length, 0)
+    write-section(sink, 5, build-memory-section(module-spec.memories))
+
+  case is-above(module-spec.globals.length, 0)
+    write-section(sink, 6, build-global-section(module-spec.globals))
+
+  case is-above(module-spec.exports.length, 0)
+    write-section(sink, 7, build-export-section(module-spec.exports))
+
+  case module-spec.has-start-function
+    write-section(sink, 8, build-start-section(module-spec.start-function-index))
+
+  case is-above(module-spec.elements.length, 0)
+    write-section(sink, 9, build-element-section(module-spec.elements))
+
+  case needs-data-count-section(module-spec)
+    write-section(sink, 12, build-data-count-section(module-spec.data-segments.length))
 
   back sink
 

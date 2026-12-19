@@ -7,6 +7,7 @@ mark stable
 load @term/base/bit
   find bitwise-and
   find bitwise-or
+  find shift-left
   find shift-right
   find unsigned-shift-right
 
@@ -14,6 +15,7 @@ load @term/base/bytes
   find bytes
 
 load @term/base/float/bits
+  find float-from-words
   find float-high-word
   find float-low-word
 
@@ -194,6 +196,116 @@ task encode-uleb128-padded-5
 
   back finish-bytes(sink)
 
+# Convert an IEEE-754 binary64 `float` to its exact 32-bit unsigned
+# IEEE-754 binary32 bit pattern (round-to-nearest-even).
+task float-to-f32-bits
+  take value, like float
+  like number
+
+  firm high-word, float-high-word(value)
+  firm low-word, float-low-word(value)
+  firm sign-bit, bitwise-and(unsigned-shift-right(high-word, 31), 1)
+  firm sign-mask, shift-left(sign-bit, 31)
+  firm exponent-64, bitwise-and(unsigned-shift-right(high-word, 20), 2047)
+  firm fraction-high, bitwise-and(high-word, 1048575)
+
+  case is-equal(exponent-64, 2047)
+    case and(is-equal(fraction-high, 0), is-equal(low-word, 0))
+      back bitwise-or(sign-mask, 2139095040)
+
+    back bitwise-or(sign-mask, 2143289344)
+
+  case is-equal(exponent-64, 0)
+    back sign-mask
+
+  flex exponent-32, subtract(exponent-64, 896)
+
+  case is-minimum(exponent-32, 255)
+    back bitwise-or(sign-mask, 2139095040)
+
+  case is-above(exponent-32, 0)
+    flex mantissa, bitwise-or(shift-left(fraction-high, 3), unsigned-shift-right(low-word, 29))
+    firm guard, bitwise-and(unsigned-shift-right(low-word, 28), 1)
+    firm sticky, is-unequal(bitwise-and(low-word, 268435455), 0)
+
+    case and(is-equal(guard, 1), or(sticky, is-equal(bitwise-and(mantissa, 1), 1)))
+      save mantissa, add(mantissa, 1)
+
+      case is-equal(mantissa, 8388608)
+        save mantissa, 0
+        save exponent-32, add(exponent-32, 1)
+
+        case is-minimum(exponent-32, 255)
+          back bitwise-or(sign-mask, 2139095040)
+
+    back bitwise-or(sign-mask, bitwise-or(shift-left(exponent-32, 23), mantissa))
+
+  firm shift-amount, subtract(1, exponent-32)
+
+  case is-above(shift-amount, 24)
+    back sign-mask
+
+  firm full-significand, bitwise-or(8388608, bitwise-or(shift-left(fraction-high, 3), unsigned-shift-right(low-word, 29)))
+  flex subnormal-mantissa, unsigned-shift-right(full-significand, shift-amount)
+  firm half-bit, shift-left(1, subtract(shift-amount, 1))
+  firm lost-mask, subtract(shift-left(1, shift-amount), 1)
+  firm lost-bits, bitwise-and(full-significand, lost-mask)
+  firm extra-sticky, is-unequal(bitwise-and(low-word, 536870911), 0)
+
+  case or(is-above(lost-bits, half-bit), and(is-equal(lost-bits, half-bit), or(extra-sticky, is-equal(bitwise-and(subnormal-mantissa, 1), 1))))
+    save subnormal-mantissa, add(subnormal-mantissa, 1)
+
+  back bitwise-or(sign-mask, subnormal-mantissa)
+
+# Convert a 32-bit unsigned IEEE-754 binary32 bit pattern into its
+# exact IEEE-754 binary64 `float` value.
+task f32-bits-to-float
+  take raw-bits, like number
+  like float
+
+  firm bits, bitwise-and(raw-bits, 4294967295)
+  firm sign-bit, bitwise-and(unsigned-shift-right(bits, 31), 1)
+  firm sign-mask, shift-left(sign-bit, 31)
+  firm exponent-32, bitwise-and(unsigned-shift-right(bits, 23), 255)
+  firm fraction-23, bitwise-and(bits, 8388607)
+
+  case is-equal(exponent-32, 0)
+    case is-equal(fraction-23, 0)
+      back float-from-words(sign-mask, 0)
+
+    flex normalized, fraction-23
+    flex shift-count, 0
+    flex step-index, 0
+
+    walk case, is-below(step-index, 24)
+      case is-equal(bitwise-and(normalized, 8388608), 0)
+        save normalized, shift-left(normalized, 1)
+        save shift-count, add(shift-count, 1)
+
+      save step-index, add(step-index, 1)
+
+    firm subnormal-exponent-64, subtract(897, shift-count)
+    firm mantissa-23, bitwise-and(normalized, 8388607)
+    firm high-subnormal, bitwise-or(sign-mask, bitwise-or(shift-left(subnormal-exponent-64, 20), unsigned-shift-right(mantissa-23, 3)))
+    firm low-subnormal, shift-left(bitwise-and(mantissa-23, 7), 29)
+
+    back float-from-words(high-subnormal, low-subnormal)
+
+  case is-equal(exponent-32, 255)
+    case is-equal(fraction-23, 0)
+      back float-from-words(bitwise-or(sign-mask, 2146435072), 0)
+
+    firm high-not-a-number, bitwise-or(sign-mask, bitwise-or(2146959360, unsigned-shift-right(fraction-23, 3)))
+    firm low-not-a-number, shift-left(bitwise-and(fraction-23, 7), 29)
+
+    back float-from-words(high-not-a-number, low-not-a-number)
+
+  firm exponent-64, add(exponent-32, 896)
+  firm high-word, bitwise-or(sign-mask, bitwise-or(shift-left(exponent-64, 20), unsigned-shift-right(fraction-23, 3)))
+  firm low-word, shift-left(bitwise-and(fraction-23, 7), 29)
+
+  back float-from-words(high-word, low-word)
+
 # Typed WebAssembly 1.0/2.0 + `v128` SIMD instruction AST.
 form wasm-instruction
   # Control flow
@@ -211,10 +323,18 @@ form wasm-instruction
     link depth, like number
   case op-br-if
     link depth, like number
+  case op-br-table
+    link targets, like list, like number
+    link default-target, like number
   case op-return
   case op-call
     link function-index, like number
   case op-call-indirect
+    link type-index, like number
+    link table-index, like number
+  case op-return-call
+    link function-index, like number
+  case op-return-call-indirect
     link type-index, like number
     link table-index, like number
   # Parametric & variables
@@ -243,6 +363,36 @@ form wasm-instruction
   case op-f64-load
     link alignment, like number
     link offset, like number
+  case op-i32-load8-s
+    link alignment, like number
+    link offset, like number
+  case op-i32-load8-u
+    link alignment, like number
+    link offset, like number
+  case op-i32-load16-s
+    link alignment, like number
+    link offset, like number
+  case op-i32-load16-u
+    link alignment, like number
+    link offset, like number
+  case op-i64-load8-s
+    link alignment, like number
+    link offset, like number
+  case op-i64-load8-u
+    link alignment, like number
+    link offset, like number
+  case op-i64-load16-s
+    link alignment, like number
+    link offset, like number
+  case op-i64-load16-u
+    link alignment, like number
+    link offset, like number
+  case op-i64-load32-s
+    link alignment, like number
+    link offset, like number
+  case op-i64-load32-u
+    link alignment, like number
+    link offset, like number
   case op-i32-store
     link alignment, like number
     link offset, like number
@@ -255,8 +405,27 @@ form wasm-instruction
   case op-f64-store
     link alignment, like number
     link offset, like number
+  case op-i32-store8
+    link alignment, like number
+    link offset, like number
+  case op-i32-store16
+    link alignment, like number
+    link offset, like number
+  case op-i64-store8
+    link alignment, like number
+    link offset, like number
+  case op-i64-store16
+    link alignment, like number
+    link offset, like number
+  case op-i64-store32
+    link alignment, like number
+    link offset, like number
   case op-memory-size
   case op-memory-grow
+  case op-memory-init
+    link data-index, like number
+  case op-data-drop
+    link data-index, like number
   case op-memory-copy
   case op-memory-fill
   # Constants
@@ -264,6 +433,8 @@ form wasm-instruction
     link value, like number
   case op-i64-const
     link value, like number
+  case op-f32-const
+    link value, like float
   case op-f32-const-bits
     link raw-bits, like number
   case op-f64-const
@@ -280,58 +451,153 @@ form wasm-instruction
   case op-i32-gt-s
   case op-i32-gt-u
   case op-i32-le-s
+  case op-i32-le-u
   case op-i32-ge-s
+  case op-i32-ge-u
+  case op-i32-clz
+  case op-i32-ctz
+  case op-i32-popcnt
   case op-i32-add
   case op-i32-sub
   case op-i32-mul
   case op-i32-div-s
   case op-i32-div-u
   case op-i32-rem-s
+  case op-i32-rem-u
   case op-i32-and
   case op-i32-or
   case op-i32-xor
   case op-i32-shl
   case op-i32-shr-s
   case op-i32-shr-u
+  case op-i32-rotl
+  case op-i32-rotr
   # i64 numeric & comparisons
   case op-i64-eqz
   case op-i64-eq
   case op-i64-ne
   case op-i64-lt-s
+  case op-i64-lt-u
   case op-i64-gt-s
+  case op-i64-gt-u
+  case op-i64-le-s
+  case op-i64-le-u
+  case op-i64-ge-s
+  case op-i64-ge-u
   case op-i64-add
   case op-i64-sub
   case op-i64-mul
   case op-i64-div-s
+  case op-i64-div-u
+  case op-i64-rem-s
+  case op-i64-rem-u
   case op-i64-and
   case op-i64-or
   case op-i64-xor
   case op-i64-shl
   case op-i64-shr-s
   case op-i64-shr-u
-  # f32 / f64 numeric & conversions
+  # f32 / f64 comparisons, numeric & conversions
+  case op-f32-eq
+  case op-f32-ne
+  case op-f32-lt
+  case op-f32-gt
+  case op-f32-le
+  case op-f32-ge
+  case op-f64-eq
+  case op-f64-ne
+  case op-f64-lt
+  case op-f64-gt
+  case op-f64-le
+  case op-f64-ge
+  case op-f32-abs
+  case op-f32-neg
+  case op-f32-ceil
+  case op-f32-floor
+  case op-f32-trunc
+  case op-f32-sqrt
   case op-f32-add
   case op-f32-sub
   case op-f32-mul
   case op-f32-div
+  case op-f32-min
+  case op-f32-max
+  case op-f64-abs
+  case op-f64-neg
+  case op-f64-ceil
+  case op-f64-floor
+  case op-f64-trunc
+  case op-f64-sqrt
   case op-f64-add
   case op-f64-sub
   case op-f64-mul
   case op-f64-div
+  case op-f64-min
+  case op-f64-max
   case op-i32-wrap-i64
+  case op-i32-trunc-f32-s
+  case op-i32-trunc-f32-u
+  case op-i32-trunc-f64-s
+  case op-i32-trunc-f64-u
   case op-i64-extend-i32-s
   case op-i64-extend-i32-u
+  case op-i64-trunc-f32-s
+  case op-i64-trunc-f32-u
+  case op-i64-trunc-f64-s
+  case op-i64-trunc-f64-u
+  case op-f32-convert-i32-s
+  case op-f32-convert-i32-u
+  case op-f32-convert-i64-s
+  case op-f32-convert-i64-u
+  case op-f32-demote-f64
+  case op-f64-convert-i32-s
+  case op-f64-convert-i32-u
+  case op-f64-convert-i64-s
+  case op-f64-convert-i64-u
+  case op-f64-promote-f32
+  case op-i32-reinterpret-f32
+  case op-i64-reinterpret-f64
+  case op-f32-reinterpret-i32
+  case op-f64-reinterpret-i64
   # WebAssembly 2.0 `v128` SIMD (`0xFD` prefix)
   case op-v128-load
+    link alignment, like number
+    link offset, like number
+  case op-v128-load8-splat
+    link alignment, like number
+    link offset, like number
+  case op-v128-load16-splat
+    link alignment, like number
+    link offset, like number
+  case op-v128-load32-splat
+    link alignment, like number
+    link offset, like number
+  case op-v128-load64-splat
     link alignment, like number
     link offset, like number
   case op-v128-store
     link alignment, like number
     link offset, like number
+  case op-v128-load32-lane
+    link alignment, like number
+    link offset, like number
+    link lane, like number
+  case op-v128-store32-lane
+    link alignment, like number
+    link offset, like number
+    link lane, like number
   case op-v128-const
     link octets, like list, like number
+  case op-i8x16-shuffle
+    link lanes, like list, like number
+  case op-i8x16-splat
   case op-i32x4-splat
   case op-f32x4-splat
+  case op-f64x2-splat
+  case op-i8x16-extract-lane-u
+    link lane, like number
+  case op-i8x16-replace-lane
+    link lane, like number
   case op-i32x4-extract-lane
     link lane, like number
   case op-i32x4-replace-lane
@@ -340,20 +606,34 @@ form wasm-instruction
     link lane, like number
   case op-f32x4-replace-lane
     link lane, like number
+  case op-f64x2-extract-lane
+    link lane, like number
+  case op-f64x2-replace-lane
+    link lane, like number
   case op-v128-not
   case op-v128-and
   case op-v128-or
   case op-v128-xor
+  case op-v128-bitselect
+  case op-i8x16-add
+  case op-i8x16-sub
   case op-i32x4-add
   case op-i32x4-sub
   case op-i32x4-mul
+  case op-f32x4-abs
+  case op-f32x4-neg
+  case op-f32x4-sqrt
   case op-f32x4-add
   case op-f32x4-sub
   case op-f32x4-mul
   case op-f32x4-div
-  case op-f32x4-sqrt
+  case op-f32x4-min
+  case op-f32x4-max
+  case op-f64x2-sqrt
   case op-f64x2-add
+  case op-f64x2-sub
   case op-f64x2-mul
+  case op-f64x2-div
 
 # Emit a `memarg` pair (`align` as log2 alignment + `offset`).
 task write-memarg, mark private
@@ -413,6 +693,18 @@ task encode-wasm-into
       take depth
       write-u8(sink, 13)
       write-uleb128(sink, depth)
+    case op-br-table
+      take targets
+      take default-target
+      write-u8(sink, 14)
+      write-uleb128(sink, targets.length)
+
+      walk targets
+        take target-depth
+
+        write-uleb128(sink, target-depth)
+
+      write-uleb128(sink, default-target)
     case op-return
       write-u8(sink, 15)
     case op-call
@@ -423,6 +715,16 @@ task encode-wasm-into
       take type-index
       take table-index
       write-u8(sink, 17)
+      write-uleb128(sink, type-index)
+      write-uleb128(sink, table-index)
+    case op-return-call
+      take function-index
+      write-u8(sink, 18)
+      write-uleb128(sink, function-index)
+    case op-return-call-indirect
+      take type-index
+      take table-index
+      write-u8(sink, 19)
       write-uleb128(sink, type-index)
       write-uleb128(sink, table-index)
     case op-drop
@@ -469,6 +771,56 @@ task encode-wasm-into
       take offset
       write-u8(sink, 43)
       write-memarg(sink, alignment, offset)
+    case op-i32-load8-s
+      take alignment
+      take offset
+      write-u8(sink, 44)
+      write-memarg(sink, alignment, offset)
+    case op-i32-load8-u
+      take alignment
+      take offset
+      write-u8(sink, 45)
+      write-memarg(sink, alignment, offset)
+    case op-i32-load16-s
+      take alignment
+      take offset
+      write-u8(sink, 46)
+      write-memarg(sink, alignment, offset)
+    case op-i32-load16-u
+      take alignment
+      take offset
+      write-u8(sink, 47)
+      write-memarg(sink, alignment, offset)
+    case op-i64-load8-s
+      take alignment
+      take offset
+      write-u8(sink, 48)
+      write-memarg(sink, alignment, offset)
+    case op-i64-load8-u
+      take alignment
+      take offset
+      write-u8(sink, 49)
+      write-memarg(sink, alignment, offset)
+    case op-i64-load16-s
+      take alignment
+      take offset
+      write-u8(sink, 50)
+      write-memarg(sink, alignment, offset)
+    case op-i64-load16-u
+      take alignment
+      take offset
+      write-u8(sink, 51)
+      write-memarg(sink, alignment, offset)
+    case op-i64-load32-s
+      take alignment
+      take offset
+      write-u8(sink, 52)
+      write-memarg(sink, alignment, offset)
+    case op-i64-load32-u
+      take alignment
+      take offset
+      write-u8(sink, 53)
+      write-memarg(sink, alignment, offset)
     case op-i32-store
       take alignment
       take offset
@@ -489,12 +841,48 @@ task encode-wasm-into
       take offset
       write-u8(sink, 57)
       write-memarg(sink, alignment, offset)
+    case op-i32-store8
+      take alignment
+      take offset
+      write-u8(sink, 58)
+      write-memarg(sink, alignment, offset)
+    case op-i32-store16
+      take alignment
+      take offset
+      write-u8(sink, 59)
+      write-memarg(sink, alignment, offset)
+    case op-i64-store8
+      take alignment
+      take offset
+      write-u8(sink, 60)
+      write-memarg(sink, alignment, offset)
+    case op-i64-store16
+      take alignment
+      take offset
+      write-u8(sink, 61)
+      write-memarg(sink, alignment, offset)
+    case op-i64-store32
+      take alignment
+      take offset
+      write-u8(sink, 62)
+      write-memarg(sink, alignment, offset)
     case op-memory-size
       write-u8(sink, 63)
       write-u8(sink, 0)
     case op-memory-grow
       write-u8(sink, 64)
       write-u8(sink, 0)
+    case op-memory-init
+      take data-index
+      write-u8(sink, 252)
+      write-uleb128(sink, 8)
+      write-uleb128(sink, data-index)
+      write-u8(sink, 0)
+    case op-data-drop
+      take data-index
+      write-u8(sink, 252)
+      write-uleb128(sink, 9)
+      write-uleb128(sink, data-index)
     case op-memory-copy
       write-u8(sink, 252)
       write-u8(sink, 10)
@@ -512,6 +900,10 @@ task encode-wasm-into
       take value
       write-u8(sink, 66)
       write-sleb128(sink, value)
+    case op-f32-const
+      take value
+      write-u8(sink, 67)
+      write-u32-le(sink, float-to-f32-bits(value))
     case op-f32-const-bits
       take raw-bits
       write-u8(sink, 67)
@@ -543,8 +935,18 @@ task encode-wasm-into
       write-u8(sink, 75)
     case op-i32-le-s
       write-u8(sink, 76)
+    case op-i32-le-u
+      write-u8(sink, 77)
     case op-i32-ge-s
       write-u8(sink, 78)
+    case op-i32-ge-u
+      write-u8(sink, 79)
+    case op-i32-clz
+      write-u8(sink, 103)
+    case op-i32-ctz
+      write-u8(sink, 104)
+    case op-i32-popcnt
+      write-u8(sink, 105)
     case op-i32-add
       write-u8(sink, 106)
     case op-i32-sub
@@ -557,6 +959,8 @@ task encode-wasm-into
       write-u8(sink, 110)
     case op-i32-rem-s
       write-u8(sink, 111)
+    case op-i32-rem-u
+      write-u8(sink, 112)
     case op-i32-and
       write-u8(sink, 113)
     case op-i32-or
@@ -569,6 +973,10 @@ task encode-wasm-into
       write-u8(sink, 117)
     case op-i32-shr-u
       write-u8(sink, 118)
+    case op-i32-rotl
+      write-u8(sink, 119)
+    case op-i32-rotr
+      write-u8(sink, 120)
     case op-i64-eqz
       write-u8(sink, 80)
     case op-i64-eq
@@ -577,8 +985,20 @@ task encode-wasm-into
       write-u8(sink, 82)
     case op-i64-lt-s
       write-u8(sink, 83)
+    case op-i64-lt-u
+      write-u8(sink, 84)
     case op-i64-gt-s
       write-u8(sink, 85)
+    case op-i64-gt-u
+      write-u8(sink, 86)
+    case op-i64-le-s
+      write-u8(sink, 87)
+    case op-i64-le-u
+      write-u8(sink, 88)
+    case op-i64-ge-s
+      write-u8(sink, 89)
+    case op-i64-ge-u
+      write-u8(sink, 90)
     case op-i64-add
       write-u8(sink, 124)
     case op-i64-sub
@@ -587,6 +1007,12 @@ task encode-wasm-into
       write-u8(sink, 126)
     case op-i64-div-s
       write-u8(sink, 127)
+    case op-i64-div-u
+      write-u8(sink, 128)
+    case op-i64-rem-s
+      write-u8(sink, 129)
+    case op-i64-rem-u
+      write-u8(sink, 130)
     case op-i64-and
       write-u8(sink, 131)
     case op-i64-or
@@ -599,6 +1025,42 @@ task encode-wasm-into
       write-u8(sink, 135)
     case op-i64-shr-u
       write-u8(sink, 136)
+    case op-f32-eq
+      write-u8(sink, 91)
+    case op-f32-ne
+      write-u8(sink, 92)
+    case op-f32-lt
+      write-u8(sink, 93)
+    case op-f32-gt
+      write-u8(sink, 94)
+    case op-f32-le
+      write-u8(sink, 95)
+    case op-f32-ge
+      write-u8(sink, 96)
+    case op-f64-eq
+      write-u8(sink, 97)
+    case op-f64-ne
+      write-u8(sink, 98)
+    case op-f64-lt
+      write-u8(sink, 99)
+    case op-f64-gt
+      write-u8(sink, 100)
+    case op-f64-le
+      write-u8(sink, 101)
+    case op-f64-ge
+      write-u8(sink, 102)
+    case op-f32-abs
+      write-u8(sink, 139)
+    case op-f32-neg
+      write-u8(sink, 140)
+    case op-f32-ceil
+      write-u8(sink, 141)
+    case op-f32-floor
+      write-u8(sink, 142)
+    case op-f32-trunc
+      write-u8(sink, 143)
+    case op-f32-sqrt
+      write-u8(sink, 145)
     case op-f32-add
       write-u8(sink, 146)
     case op-f32-sub
@@ -607,6 +1069,22 @@ task encode-wasm-into
       write-u8(sink, 148)
     case op-f32-div
       write-u8(sink, 149)
+    case op-f32-min
+      write-u8(sink, 150)
+    case op-f32-max
+      write-u8(sink, 151)
+    case op-f64-abs
+      write-u8(sink, 153)
+    case op-f64-neg
+      write-u8(sink, 154)
+    case op-f64-ceil
+      write-u8(sink, 155)
+    case op-f64-floor
+      write-u8(sink, 156)
+    case op-f64-trunc
+      write-u8(sink, 157)
+    case op-f64-sqrt
+      write-u8(sink, 159)
     case op-f64-add
       write-u8(sink, 160)
     case op-f64-sub
@@ -615,75 +1093,211 @@ task encode-wasm-into
       write-u8(sink, 162)
     case op-f64-div
       write-u8(sink, 163)
+    case op-f64-min
+      write-u8(sink, 164)
+    case op-f64-max
+      write-u8(sink, 165)
     case op-i32-wrap-i64
       write-u8(sink, 167)
+    case op-i32-trunc-f32-s
+      write-u8(sink, 168)
+    case op-i32-trunc-f32-u
+      write-u8(sink, 169)
+    case op-i32-trunc-f64-s
+      write-u8(sink, 170)
+    case op-i32-trunc-f64-u
+      write-u8(sink, 171)
     case op-i64-extend-i32-s
       write-u8(sink, 172)
     case op-i64-extend-i32-u
       write-u8(sink, 173)
+    case op-i64-trunc-f32-s
+      write-u8(sink, 174)
+    case op-i64-trunc-f32-u
+      write-u8(sink, 175)
+    case op-i64-trunc-f64-s
+      write-u8(sink, 176)
+    case op-i64-trunc-f64-u
+      write-u8(sink, 177)
+    case op-f32-convert-i32-s
+      write-u8(sink, 178)
+    case op-f32-convert-i32-u
+      write-u8(sink, 179)
+    case op-f32-convert-i64-s
+      write-u8(sink, 180)
+    case op-f32-convert-i64-u
+      write-u8(sink, 181)
+    case op-f32-demote-f64
+      write-u8(sink, 182)
+    case op-f64-convert-i32-s
+      write-u8(sink, 183)
+    case op-f64-convert-i32-u
+      write-u8(sink, 184)
+    case op-f64-convert-i64-s
+      write-u8(sink, 185)
+    case op-f64-convert-i64-u
+      write-u8(sink, 186)
+    case op-f64-promote-f32
+      write-u8(sink, 187)
+    case op-i32-reinterpret-f32
+      write-u8(sink, 188)
+    case op-i64-reinterpret-f64
+      write-u8(sink, 189)
+    case op-f32-reinterpret-i32
+      write-u8(sink, 190)
+    case op-f64-reinterpret-i64
+      write-u8(sink, 191)
     case op-v128-load
       take alignment
       take offset
       write-simd-op(sink, 0)
+      write-memarg(sink, alignment, offset)
+    case op-v128-load8-splat
+      take alignment
+      take offset
+      write-simd-op(sink, 7)
+      write-memarg(sink, alignment, offset)
+    case op-v128-load16-splat
+      take alignment
+      take offset
+      write-simd-op(sink, 8)
+      write-memarg(sink, alignment, offset)
+    case op-v128-load32-splat
+      take alignment
+      take offset
+      write-simd-op(sink, 9)
+      write-memarg(sink, alignment, offset)
+    case op-v128-load64-splat
+      take alignment
+      take offset
+      write-simd-op(sink, 10)
       write-memarg(sink, alignment, offset)
     case op-v128-store
       take alignment
       take offset
       write-simd-op(sink, 11)
       write-memarg(sink, alignment, offset)
+    case op-v128-load32-lane
+      take alignment
+      take offset
+      take lane
+
+      case or(is-below(lane, 0), is-above(lane, 3))
+        halt wasm-encode-error
+          bind detail, 'v128.load32_lane lane index must be in 0..3'
+
+      write-simd-op(sink, 86)
+      write-memarg(sink, alignment, offset)
+      write-u8(sink, lane)
+    case op-v128-store32-lane
+      take alignment
+      take offset
+      take lane
+
+      case or(is-below(lane, 0), is-above(lane, 3))
+        halt wasm-encode-error
+          bind detail, 'v128.store32_lane lane index must be in 0..3'
+
+      write-simd-op(sink, 90)
+      write-memarg(sink, alignment, offset)
+      write-u8(sink, lane)
     case op-v128-const
       take octets
 
-      fork test, is-unequal(octets.length, 16)
-        hold
-          halt wasm-encode-error
-            bind detail, 'v128.const requires exactly 16 octets'
+      case is-unequal(octets.length, 16)
+        halt wasm-encode-error
+          bind detail, 'v128.const requires exactly 16 octets'
 
       write-simd-op(sink, 12)
       write-octet-list(sink, octets)
+    case op-i8x16-shuffle
+      take lanes
+
+      case is-unequal(lanes.length, 16)
+        halt wasm-encode-error
+          bind detail, 'i8x16.shuffle requires exactly 16 lane indices'
+
+      write-simd-op(sink, 13)
+      write-octet-list(sink, lanes)
+    case op-i8x16-splat
+      write-simd-op(sink, 15)
     case op-i32x4-splat
       write-simd-op(sink, 17)
     case op-f32x4-splat
       write-simd-op(sink, 19)
+    case op-f64x2-splat
+      write-simd-op(sink, 20)
+    case op-i8x16-extract-lane-u
+      take lane
+
+      case or(is-below(lane, 0), is-above(lane, 15))
+        halt wasm-encode-error
+          bind detail, 'i8x16 lane index must be in 0..15'
+
+      write-simd-op(sink, 22)
+      write-u8(sink, lane)
+    case op-i8x16-replace-lane
+      take lane
+
+      case or(is-below(lane, 0), is-above(lane, 15))
+        halt wasm-encode-error
+          bind detail, 'i8x16 lane index must be in 0..15'
+
+      write-simd-op(sink, 23)
+      write-u8(sink, lane)
     case op-i32x4-extract-lane
       take lane
 
-      fork test, or(is-below(lane, 0), is-above(lane, 3))
-        hold
-          halt wasm-encode-error
-            bind detail, 'i32x4 lane index must be in 0..3'
+      case or(is-below(lane, 0), is-above(lane, 3))
+        halt wasm-encode-error
+          bind detail, 'i32x4 lane index must be in 0..3'
 
       write-simd-op(sink, 27)
       write-u8(sink, lane)
     case op-i32x4-replace-lane
       take lane
 
-      fork test, or(is-below(lane, 0), is-above(lane, 3))
-        hold
-          halt wasm-encode-error
-            bind detail, 'i32x4 lane index must be in 0..3'
+      case or(is-below(lane, 0), is-above(lane, 3))
+        halt wasm-encode-error
+          bind detail, 'i32x4 lane index must be in 0..3'
 
       write-simd-op(sink, 28)
       write-u8(sink, lane)
     case op-f32x4-extract-lane
       take lane
 
-      fork test, or(is-below(lane, 0), is-above(lane, 3))
-        hold
-          halt wasm-encode-error
-            bind detail, 'f32x4 lane index must be in 0..3'
+      case or(is-below(lane, 0), is-above(lane, 3))
+        halt wasm-encode-error
+          bind detail, 'f32x4 lane index must be in 0..3'
 
       write-simd-op(sink, 31)
       write-u8(sink, lane)
     case op-f32x4-replace-lane
       take lane
 
-      fork test, or(is-below(lane, 0), is-above(lane, 3))
-        hold
-          halt wasm-encode-error
-            bind detail, 'f32x4 lane index must be in 0..3'
+      case or(is-below(lane, 0), is-above(lane, 3))
+        halt wasm-encode-error
+          bind detail, 'f32x4 lane index must be in 0..3'
 
       write-simd-op(sink, 32)
+      write-u8(sink, lane)
+    case op-f64x2-extract-lane
+      take lane
+
+      case or(is-below(lane, 0), is-above(lane, 1))
+        halt wasm-encode-error
+          bind detail, 'f64x2 lane index must be in 0..1'
+
+      write-simd-op(sink, 33)
+      write-u8(sink, lane)
+    case op-f64x2-replace-lane
+      take lane
+
+      case or(is-below(lane, 0), is-above(lane, 1))
+        halt wasm-encode-error
+          bind detail, 'f64x2 lane index must be in 0..1'
+
+      write-simd-op(sink, 34)
       write-u8(sink, lane)
     case op-v128-not
       write-simd-op(sink, 77)
@@ -693,12 +1307,24 @@ task encode-wasm-into
       write-simd-op(sink, 80)
     case op-v128-xor
       write-simd-op(sink, 81)
+    case op-v128-bitselect
+      write-simd-op(sink, 82)
+    case op-i8x16-add
+      write-simd-op(sink, 110)
+    case op-i8x16-sub
+      write-simd-op(sink, 113)
     case op-i32x4-add
       write-simd-op(sink, 174)
     case op-i32x4-sub
       write-simd-op(sink, 177)
     case op-i32x4-mul
       write-simd-op(sink, 181)
+    case op-f32x4-abs
+      write-simd-op(sink, 224)
+    case op-f32x4-neg
+      write-simd-op(sink, 225)
+    case op-f32x4-sqrt
+      write-simd-op(sink, 227)
     case op-f32x4-add
       write-simd-op(sink, 228)
     case op-f32x4-sub
@@ -707,12 +1333,20 @@ task encode-wasm-into
       write-simd-op(sink, 230)
     case op-f32x4-div
       write-simd-op(sink, 231)
-    case op-f32x4-sqrt
-      write-simd-op(sink, 227)
+    case op-f32x4-min
+      write-simd-op(sink, 232)
+    case op-f32x4-max
+      write-simd-op(sink, 233)
+    case op-f64x2-sqrt
+      write-simd-op(sink, 239)
     case op-f64x2-add
       write-simd-op(sink, 240)
+    case op-f64x2-sub
+      write-simd-op(sink, 241)
     case op-f64x2-mul
       write-simd-op(sink, 242)
+    case op-f64x2-div
+      write-simd-op(sink, 243)
 
   back sink
 

@@ -59,6 +59,7 @@ form macho-relocation-kind
   case aarch64-adr-21
   case aarch64-call-26
   case x86-64-relative-32
+  case x86-64-absolute-64
 
 # Internal Mach-O symbol entry for relocation and `LC_SYMTAB`.
 form macho-symbol
@@ -106,6 +107,15 @@ form macho-emit-result
   link code-signature-offset, like number
   link code-signature-size, like number
   link code-hash-page-count, like number
+  link ok, like boolean
+    fall true
+  link diagnostics, like list, like text
+    fall make list
+
+# Internal result of applying Mach-O text relocations.
+form macho-relocation-result, mark hide
+  link patched-text, like bytes
+  link diagnostics, like list, like text
 
 # Mach-O 64-bit header and load command constants.
 firm macho-magic-64, 4277009103
@@ -359,10 +369,17 @@ task apply-macho-relocations, mark private
   take data-address, like number
   take symbols, like list, like macho-symbol
   take relocations, like list, like macho-relocation
-  like bytes
+  like macho-relocation-result
+
+  flex diagnostics, like list, like text
+    make list
 
   fork test, is-equal(relocations.length, 0)
-    hold back text-bytes
+    hold
+      back
+        make macho-relocation-result
+          bind patched-text, text-bytes
+          bind diagnostics, diagnostics
 
   firm builder, make-byte-builder()
 
@@ -379,30 +396,40 @@ task apply-macho-relocations, mark private
         bind cstring-address, cstring-address
         bind data-address, data-address
 
-    fork test, is-minimum(target-address, 0)
+    fork test, is-below(target-address, 0)
       hold
+        diagnostics.push 'unresolved Mach-O relocation symbol "{relocation.target-symbol}" at __text+{relocation.at-offset}'
+      miss
         firm patch-address, add(text-address, relocation.at-offset)
         firm resolved, add(target-address, relocation.addend)
 
         sift relocation.kind
           case aarch64-adr-21
-            firm existing, macho-read-u32-le(text-bytes, relocation.at-offset)
             firm delta, subtract(resolved, patch-address)
-            firm delta-u32, bitwise-and(delta, 4294967295)
-            firm immlo, bitwise-and(delta-u32, 3)
-            firm immhi, bitwise-and(unsigned-shift-right(delta-u32, 2), 524287)
-            firm cleared, bitwise-and(existing, 2667577375)
-            firm patched
-              bitwise-or bitwise-or(cleared, shift-left(immlo, 29))
-                shift-left(immhi, 5)
 
-            builder.set-byte(relocation.at-offset, bitwise-and(patched, 255))
-            builder.set-byte add(relocation.at-offset, 1)
-              bitwise-and(unsigned-shift-right(patched, 8), 255)
-            builder.set-byte add(relocation.at-offset, 2)
-              bitwise-and(unsigned-shift-right(patched, 16), 255)
-            builder.set-byte add(relocation.at-offset, 3)
-              bitwise-and(unsigned-shift-right(patched, 24), 255)
+            fork test
+              or
+                is-below(delta, -1048576)
+                is-above(delta, 1048575)
+              hold
+                diagnostics.push 'aarch64-adr-21 relocation for "{relocation.target-symbol}" out of signed 21-bit range (+/- 1 MiB): delta={delta}'
+              miss
+                firm existing, macho-read-u32-le(text-bytes, relocation.at-offset)
+                firm delta-u32, bitwise-and(delta, 4294967295)
+                firm immlo, bitwise-and(delta-u32, 3)
+                firm immhi, bitwise-and(unsigned-shift-right(delta-u32, 2), 524287)
+                firm cleared, bitwise-and(existing, 2667577375)
+                firm patched
+                  bitwise-or bitwise-or(cleared, shift-left(immlo, 29))
+                    shift-left(immhi, 5)
+
+                builder.set-byte(relocation.at-offset, bitwise-and(patched, 255))
+                builder.set-byte add(relocation.at-offset, 1)
+                  bitwise-and(unsigned-shift-right(patched, 8), 255)
+                builder.set-byte add(relocation.at-offset, 2)
+                  bitwise-and(unsigned-shift-right(patched, 16), 255)
+                builder.set-byte add(relocation.at-offset, 3)
+                  bitwise-and(unsigned-shift-right(patched, 24), 255)
 
           case aarch64-call-26
             firm existing, macho-read-u32-le(text-bytes, relocation.at-offset)
@@ -432,7 +459,27 @@ task apply-macho-relocations, mark private
             builder.set-byte add(relocation.at-offset, 3)
               bitwise-and(unsigned-shift-right(delta-u32, 24), 255)
 
-  back builder.finish()
+          case x86-64-absolute-64
+            builder.set-byte(relocation.at-offset, bitwise-and(resolved, 255))
+            builder.set-byte add(relocation.at-offset, 1)
+              bitwise-and(unsigned-shift-right(resolved, 8), 255)
+            builder.set-byte add(relocation.at-offset, 2)
+              bitwise-and(unsigned-shift-right(resolved, 16), 255)
+            builder.set-byte add(relocation.at-offset, 3)
+              bitwise-and(unsigned-shift-right(resolved, 24), 255)
+            builder.set-byte add(relocation.at-offset, 4)
+              bitwise-and(unsigned-shift-right(resolved, 32), 255)
+            builder.set-byte add(relocation.at-offset, 5)
+              bitwise-and(unsigned-shift-right(resolved, 40), 255)
+            builder.set-byte add(relocation.at-offset, 6)
+              bitwise-and(unsigned-shift-right(resolved, 48), 255)
+            builder.set-byte add(relocation.at-offset, 7)
+              bitwise-and(unsigned-shift-right(resolved, 56), 255)
+
+  back
+    make macho-relocation-result
+      bind patched-text, builder.finish()
+      bind diagnostics, diagnostics
 
 # Write one 72-byte `segment_command_64` header (sections
 # follow).
@@ -819,7 +866,7 @@ task emit-macho-executable
     all-symbols.push(external-sym)
 
   # Patch relocations in `__TEXT,__text`.
-  firm patched-text
+  firm relocation-result
     apply-macho-relocations
       bind text-bytes, input.text-bytes
       bind text-address, text-vmaddr
@@ -828,6 +875,22 @@ task emit-macho-executable
       bind data-address, data-vmaddr
       bind symbols, all-symbols
       bind relocations, input.relocations
+
+  fork test, is-above(relocation-result.diagnostics.length, 0)
+    hold
+      back
+        make macho-emit-result
+          bind binary, from-text('')
+          bind entry-file-offset, add(text-file-offset, input.entry-offset)
+          bind text-virtual-address, text-vmaddr
+          bind cstring-virtual-address, cstring-vmaddr
+          bind code-signature-offset, 0
+          bind code-signature-size, 0
+          bind code-hash-page-count, 0
+          bind ok, false
+          bind diagnostics, relocation-result.diagnostics
+
+  firm patched-text, relocation-result.patched-text
 
   # Build __LINKEDIT blobs before code signature.
   firm chained-fixups-blob
