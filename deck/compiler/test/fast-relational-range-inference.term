@@ -1,0 +1,518 @@
+# Range inference, branch/loop interval propagation, static
+# bounds / divisor / width discharge in `fast-relational.term`,
+# and Lean 4.37.1 signature-lock verification in
+# `kernel/tamper.term`.
+
+load @term/base/list
+  find list
+
+load @term/base/integer/big
+  find big-integer
+  find big-from-number
+  find make-big-integer
+  find big-compare
+
+load ../code/check/certificate
+  find linear
+  find inequality
+
+load ../code/check/eliminate
+  find at-most
+  find at-least
+  find below
+  find above
+
+load ../code/check/fast-relational
+  find exact-interval
+  find make-bounded-interval
+  find make-point-interval
+  find make-lower-interval
+  find make-upper-interval
+  find interval-equal
+  find interval-is-subset
+  find interval-widen
+  find interval-widen-with-thresholds
+  find interval-to-safe-float
+  find interval-add
+  find interval-excludes-zero
+  find interval-is-within-range
+  find make-interval-environment
+  find interval-environment-lookup
+  find interval-environment-assign
+  find interval-environment-join
+  find interval-environment-widen
+  find interval-environment-refine-variable-constant
+  find interval-environment-refine-variable-pair
+  find interval-environment-to-inequalities
+  find infer-variable-intervals
+  find infer-linear-interval
+  find fast-relational-proves
+  find fast-relational-excludes-zero
+  find fast-relational-within-range
+
+load @term/base/text
+  find contains
+
+load ../code/check/kernel/tamper
+  find parse-check-signatures
+  find verify-theorem-signature
+  find inject-nonce-verification-footer
+
+# ---- linear helpers ----
+
+task variable-linear
+  take name, like text
+  like linear
+
+  flex terms, make hash
+  save terms.{name}, 1.0
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, 0.0
+
+task constant-linear
+  take value, like float
+  like linear
+
+  back
+    make linear
+      bind terms, make hash
+      bind constant, value
+
+task scaled-linear
+  take name, like text
+  take factor, like float
+  like linear
+
+  flex terms, make hash
+  save terms.{name}, factor
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, 0.0
+
+task sum-linear
+  take left, like linear
+  take right, like linear
+  like linear
+
+  flex terms, make hash
+
+  walk left.terms.keys()
+    take key
+
+    save terms.{key}, left.terms.get(key)
+
+  walk right.terms.keys()
+    take key
+
+    flex existing, 0.0
+
+    case terms.has(key)
+      save existing, terms.get(key)
+
+    save terms.{key}, add(existing, right.terms.get(key))
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, add(left.constant, right.constant)
+
+task add-equality
+  take facts, like list, like inequality
+  take left, like linear
+  take right, like linear
+
+  facts.push(at-most(left, right))
+  facts.push(at-least(left, right))
+
+# ---- 1. Branch refinement (`case is-below(i, n)`, `is-minimum(x, 0)`, `is-above(d, 0)`) ----
+
+test 'branch refinement propagates exact intervals in true and negated branches'
+  flex env, make-interval-environment()
+
+  # n in [1, 16], i in [-4, 20], x unbounded, d unbounded
+  save env
+    interval-environment-assign
+      bind environment, env
+      bind variable, 'n'
+      bind interval
+        make-bounded-interval(big-from-number(1), big-from-number(16))
+
+  save env
+    interval-environment-assign
+      bind environment, env
+      bind variable, 'i'
+      bind interval
+        make-bounded-interval(big-from-number(-4), big-from-number(20))
+
+  # `case is-minimum(i, 0)` and `case is-below(i, n)` => i in
+  # [0, 15]
+  firm nonneg-branch
+    interval-environment-refine-variable-constant
+      bind environment, env
+      bind variable, 'i'
+      bind operator, 'is-minimum'
+      bind constant, big-from-number(0)
+      bind negated, false
+
+  firm in-bounds-branch
+    interval-environment-refine-variable-pair
+      bind environment, nonneg-branch
+      bind left-variable, 'i'
+      bind operator, 'is-below'
+      bind right-variable, 'n'
+      bind negated, false
+
+  firm i-in-bounds, interval-environment-lookup(in-bounds-branch, 'i')
+
+  want in-bounds-branch.consistent
+  want
+    interval-equal i-in-bounds
+      make-bounded-interval(big-from-number(0), big-from-number(15))
+
+  # Negated branch of `case is-minimum(i, 0)` => i in [-4, -1]
+  firm neg-branch
+    interval-environment-refine-variable-constant
+      bind environment, env
+      bind variable, 'i'
+      bind operator, 'is-minimum'
+      bind constant, big-from-number(0)
+      bind negated, true
+
+  firm i-neg, interval-environment-lookup(neg-branch, 'i')
+
+  want neg-branch.consistent
+  want
+    interval-equal i-neg
+      make-bounded-interval(big-from-number(-4), big-from-number(-1))
+
+  # `case is-above(d, 0)` => d >= 1 (excludes zero); negated =>
+  # d <= 0 (does not exclude zero)
+  firm positive-divisor
+    interval-environment-refine-variable-constant
+      bind environment, env
+      bind variable, 'd'
+      bind operator, 'is-above'
+      bind constant, big-from-number(0)
+      bind negated, false
+
+  firm nonpositive-divisor
+    interval-environment-refine-variable-constant
+      bind environment, env
+      bind variable, 'd'
+      bind operator, 'is-above'
+      bind constant, big-from-number(0)
+      bind negated, true
+
+  want
+    interval-excludes-zero
+      interval-environment-lookup(positive-divisor, 'd')
+  want
+    not
+      interval-excludes-zero(interval-environment-lookup(nonpositive-divisor, 'd'))
+
+# ---- 2. Branch join and loop threshold widening soundness ----
+
+test 'interval join and threshold widening converge soundly across loops'
+  flex left-branch, make-interval-environment()
+
+  save left-branch
+    interval-environment-assign
+      bind environment, left-branch
+      bind variable, 'level'
+      bind interval
+        make-bounded-interval(big-from-number(1), big-from-number(120))
+
+  save left-branch
+    interval-environment-assign
+      bind environment, left-branch
+      bind variable, 'only-left'
+      bind interval, make-point-interval(big-from-number(7))
+
+  flex right-branch, make-interval-environment()
+
+  save right-branch
+    interval-environment-assign
+      bind environment, right-branch
+      bind variable, 'level'
+      bind interval
+        make-bounded-interval(big-from-number(40), big-from-number(255))
+
+  firm joined, interval-environment-join(left-branch, right-branch)
+  firm level-joined, interval-environment-lookup(joined, 'level')
+  firm only-left-joined, interval-environment-lookup(joined, 'only-left')
+
+  # level survives as [1, 255] (fits u8 and excludes zero!);
+  # only-left is unbounded
+  want
+    interval-equal level-joined
+      make-bounded-interval(big-from-number(1), big-from-number(255))
+  want interval-excludes-zero(level-joined)
+  want
+    interval-is-within-range level-joined
+      big-from-number(0)
+      big-from-number(255)
+  want not(only-left-joined.has-lower)
+  want not(only-left-joined.has-upper)
+
+  # Loop counter `i = 0`, stepped `i = i + 1` under threshold
+  # `100`
+  firm entry, make-point-interval(big-from-number(0))
+
+  firm after-step
+    interval-add(entry, make-point-interval(big-from-number(1)))
+
+  flex thresholds, like list, like big-integer
+    make list
+
+  thresholds.push(big-from-number(0))
+  thresholds.push(big-from-number(100))
+
+  firm widened
+    interval-widen-with-thresholds
+      bind previous, entry
+      bind next, after-step
+      bind thresholds, thresholds
+
+  want interval-is-subset(entry, widened)
+  want interval-is-subset(after-step, widened)
+  want
+    interval-equal widened
+      make-bounded-interval(big-from-number(0), big-from-number(100))
+
+  # Unthresholded widening drops upper bound to +inf while
+  # keeping lower >= 0
+  firm open-widened, interval-widen(entry, after-step)
+
+  want open-widened.has-lower
+  want is-equal(big-compare(open-widened.lower, big-from-number(0)), 0)
+  want not(open-widened.has-upper)
+
+  # Materialized inequalities round-trip back into
+  # `fast-relational-proves`
+  firm facts, interval-environment-to-inequalities(joined)
+
+  firm proves-nonzero
+    fast-relational-excludes-zero(facts, variable-linear('level'))
+
+  firm proves-u8
+    fast-relational-within-range
+      bind facts, facts
+      bind target, variable-linear('level')
+      bind minimum-bound, big-from-number(0)
+      bind maximum-bound, big-from-number(255)
+
+  want proves-nonzero.proved
+  want proves-u8.proved
+
+# ---- 3. Multi-domain `infer-variable-intervals` & `infer-linear-interval` ----
+
+test 'multi-domain interval inference tightens LUF, DiffGraph, UTVPI, and Kahn chains'
+  flex facts, like list, like inequality
+    make list
+
+  # 0 <= a <= 10, b = 2*a + 3 => b in [3, 23], c = b + 1 => c in
+  # [4, 24]
+  facts.push(at-least(variable-linear('a'), constant-linear(0.0)))
+  facts.push(at-most(variable-linear('a'), constant-linear(10.0)))
+
+  add-equality facts
+    variable-linear('b')
+    sum-linear(scaled-linear('a', 2.0), constant-linear(3.0))
+
+  add-equality facts
+    variable-linear('c')
+    sum-linear(variable-linear('b'), constant-linear(1.0))
+
+  # UTVPI: x + y <= 10 and y - x <= 2 => 2*y <= 12 => y <= 6
+  facts.push
+    at-most(sum-linear(variable-linear('x'), variable-linear('y')), constant-linear(10.0))
+
+  facts.push
+    at-most(sum-linear(variable-linear('y'), scaled-linear('x', -1.0)), constant-linear(2.0))
+
+  firm inferred, infer-variable-intervals(facts)
+
+  want inferred.valid
+  want inferred.consistent
+  want inferred.intervals.has('b')
+  want inferred.intervals.has('c')
+  want inferred.intervals.has('y')
+  want
+    interval-equal inferred.intervals.get('b')
+      make-bounded-interval(big-from-number(3), big-from-number(23))
+  want
+    interval-equal inferred.intervals.get('c')
+      make-bounded-interval(big-from-number(4), big-from-number(24))
+  want inferred.intervals.get('y').has-upper
+  want
+    is-equal
+      big-compare(inferred.intervals.get('y').upper, big-from-number(6))
+      0
+
+  # Linear expression `c - a` has exact interval via Kahn
+  # back-substitution: c - a = (2a + 4) - a = a + 4 in [4, 14]
+  # (tighter than [4-10, 24-0] = [-6, 24]!)
+  firm diff-expr
+    sum-linear(variable-linear('c'), scaled-linear('a', -1.0))
+
+  firm diff-interval, infer-linear-interval(facts, diff-expr)
+
+  want
+    interval-equal diff-interval
+      make-bounded-interval(big-from-number(4), big-from-number(14))
+  want interval-excludes-zero(diff-interval)
+
+# ---- 4. Static non-zero divisor & integer-conversion discharge + fail-closed soundness ----
+
+test 'non-zero divisor and width range checks discharge soundly and refuse unsafe/float cases'
+  flex facts, like list, like inequality
+    make list
+
+  # Integer tightening: 2 * d >= 1 => d >= 1 => d != 0
+  facts.push(at-least(scaled-linear('d', 2.0), constant-linear(1.0)))
+
+  # Bounded unsigned byte computation: 0 <= p <= 100, 0 <= q <=
+  # 155 => p + q in [0, 255]
+  facts.push(at-least(variable-linear('p'), constant-linear(0.0)))
+  facts.push(at-most(variable-linear('p'), constant-linear(100.0)))
+  facts.push(at-least(variable-linear('q'), constant-linear(0.0)))
+  facts.push(at-most(variable-linear('q'), constant-linear(155.0)))
+
+  # Zero-spanning variable `z in [-1, 1]` must NOT pass
+  # excludes-zero
+  facts.push(at-least(variable-linear('z'), constant-linear(-1.0)))
+  facts.push(at-most(variable-linear('z'), constant-linear(1.0)))
+
+  firm d-nonzero
+    fast-relational-excludes-zero(facts, variable-linear('d'))
+
+  firm z-nonzero
+    fast-relational-excludes-zero(facts, variable-linear('z'))
+
+  want d-nonzero.proved
+  want not(z-nonzero.proved)
+
+  firm sum-pq, sum-linear(variable-linear('p'), variable-linear('q'))
+
+  firm pq-fits-u8
+    fast-relational-within-range
+      bind facts, facts
+      bind target, sum-pq
+      bind minimum-bound, big-from-number(0)
+      bind maximum-bound, big-from-number(255)
+
+  firm pq-plus-one-fits-u8
+    fast-relational-within-range
+      bind facts, facts
+      bind target, sum-linear(sum-pq, constant-linear(1.0))
+      bind minimum-bound, big-from-number(0)
+      bind maximum-bound, big-from-number(255)
+
+  want pq-fits-u8.proved
+  want not(pq-plus-one-fits-u8.proved)
+
+  # Fail-closed on fractional float constraint `0.5 * f >= 0.25`
+  flex float-facts, like list, like inequality
+    make list
+
+  float-facts.push
+    at-least(scaled-linear('f', 0.5), constant-linear(0.25))
+
+  firm float-inferred, infer-variable-intervals(float-facts)
+
+  firm float-nonzero
+    fast-relational-excludes-zero(float-facts, variable-linear('f'))
+
+  want not(float-inferred.valid)
+  want not(float-nonzero.proved)
+
+  # Fail-closed on big-integer past 2^53 - 1 in
+  # `interval-to-safe-float`
+  flex huge-rejected, false
+
+  sift interval-to-safe-float(make-big-integer('9007199254740992'))
+    case none
+      save huge-rejected, true
+    case some
+      take unexpected
+      save huge-rejected, is-below(unexpected, -1.0)
+
+  want huge-rejected
+
+# ---- 5. Lean 4.37.1 wrapped `#check` signature parsing & lock soundness ----
+
+test 'parse-check-signatures and verify-theorem-signature accept wrapped Lean 4.37.1 output and reject weakened types'
+  firm transcript
+    text
+      TermExport.«zero-credit-conserves» : ∀ (balance_1 : TermExport.tally),
+        TermExport.«add-tally» balance_1 TermExport.tally.zero = balance_1
+      TermExport.«monotone-step-commutes» : ∀ (base_14 delta_15 : TermExport.tally),
+        TermExport.«add-tally» base_14 (TermExport.tally.next delta_15) =
+          TermExport.tally.next (TermExport.«add-tally» base_14 delta_15)
+      TermExport.«cancel-idempotent» : ∀ (current_16 : TermExport.state),
+        TermExport.cancel (TermExport.cancel current_16) = TermExport.cancel current_16
+      TermExport.«cancel-reaches-final» : ∀ (current_25 : TermExport.state),
+        TermExport.«is-final» (TermExport.cancel current_25) = TermExport.flag.yes
+      TermExport.«settled-immutable» : TermExport.cancel TermExport.state.settled = TermExport.state.settled
+      TermExport.«final-stays-final» : ∀ (current_27 : TermExport.state),
+        TermExport.«is-final» (TermExport.cancel (TermExport.cancel current_27)) = TermExport.flag.yes
+
+  firm parsed, parse-check-signatures(transcript)
+
+  want parsed.has('zero-credit-conserves')
+  want parsed.has('monotone-step-commutes')
+  want parsed.has('cancel-idempotent')
+  want parsed.has('cancel-reaches-final')
+  want parsed.has('settled-immutable')
+  want parsed.has('final-stays-final')
+  want
+    verify-theorem-signature '(balance_1 : TermExport.«tally») : ((TermExport.«add-tally» (balance_1) (@TermExport.«tally».«zero»)) = balance_1)'
+      parsed.get('zero-credit-conserves')
+  want
+    verify-theorem-signature '(base_14 : TermExport.«tally») (delta_15 : TermExport.«tally») : ((TermExport.«add-tally» (base_14) ((@TermExport.«tally».«next» (delta_15)))) = (@TermExport.«tally».«next» ((TermExport.«add-tally» (base_14) (delta_15)))))'
+      parsed.get('monotone-step-commutes')
+  want
+    verify-theorem-signature '(current_16 : TermExport.«state») : ((TermExport.«cancel» ((TermExport.«cancel» (current_16)))) = (TermExport.«cancel» (current_16)))'
+      parsed.get('cancel-idempotent')
+  want
+    verify-theorem-signature '(current_25 : TermExport.«state») : ((TermExport.«is-final» ((TermExport.«cancel» (current_25)))) = @TermExport.«flag».«yes»)'
+      parsed.get('cancel-reaches-final')
+  want
+    verify-theorem-signature ': ((TermExport.«cancel» (@TermExport.«state».«settled»)) = @TermExport.«state».«settled»)'
+      parsed.get('settled-immutable')
+  want
+    verify-theorem-signature '(current_27 : TermExport.«state») : ((TermExport.«is-final» ((TermExport.«cancel» ((TermExport.«cancel» (current_27)))))) = @TermExport.«flag».«yes»)'
+      parsed.get('final-stays-final')
+
+  # Verification footer disables dot-notation pretty-printing
+  # for `#check`
+  flex claims, like list, like text
+    make list
+
+  claims.push('monotone-step-commutes')
+
+  firm fenced
+    inject-nonce-verification-footer
+      bind source, 'end\n#print axioms TermExport.«monotone-step-commutes»'
+      bind claims, claims
+      bind nonce, 'deadbeef0123456789abcdef'
+      bind include-checks, true
+
+  want contains(fenced, 'set_option pp.fieldNotation false')
+  want contains(fenced, '#check @TermExport.«monotone-step-commutes»')
+
+  # Tampered / weakened types must still be strictly rejected
+  want
+    not
+      verify-theorem-signature('(current_16 : TermExport.«state») : ((TermExport.«cancel» ((TermExport.«cancel» (current_16)))) = (TermExport.«cancel» (current_16)))', '∀ (current_16 : TermExport.state), True')
+  want
+    not
+      verify-theorem-signature(': ((TermExport.«cancel» (@TermExport.«state».«settled»)) = @TermExport.«state».«settled»)', '0 = 0')
+  want
+    not
+      verify-theorem-signature('(balance_1 : TermExport.«tally») : ((TermExport.«add-tally» (balance_1) (@TermExport.«tally».«zero»)) = balance_1)', '∀ (balance_1 : TermExport.tally), TermExport.«add-tally» balance_1 TermExport.tally.zero = TermExport.tally.zero')
