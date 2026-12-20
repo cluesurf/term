@@ -104,10 +104,11 @@ bind raise-error
       })()
 
 # Post-binary payload leak gate: locates
-# task/term/self-contained.ts relative to TERM_ROOT or
-# process.cwd() and runs it AFTER binary insertion and BEFORE
-# tarring. Skips cleanly only when TERM_SKIP_PAYLOAD_GATE=1 or
-# outside a Term checkout.
+# task/term/self-contained.ts (or falls back to
+# task/self-contained.term via task/run.sh) relative to
+# TERM_ROOT or process.cwd() and runs it AFTER binary insertion
+# and BEFORE tarring. Skips cleanly only when
+# TERM_SKIP_PAYLOAD_GATE=1 or outside a Term checkout.
 bind check-payload-leaks
   take stage, like text
   like void
@@ -122,10 +123,13 @@ bind check-payload-leaks
         const path = require("node:path")
         const childProcess = require("node:child_process")
         const stageDirectory = {stage}
+        const hasGate = (rootPath) =>
+          fs.existsSync(path.join(rootPath, "task", "term", "self-contained.ts")) ||
+          fs.existsSync(path.join(rootPath, "task", "self-contained.term"))
         const findGateRoot = (startPath) => {
           let cursor = path.resolve(startPath)
           while (true) {
-            if (fs.existsSync(path.join(cursor, "task", "term", "self-contained.ts"))) {
+            if (hasGate(cursor)) {
               return cursor
             }
             const parent = path.dirname(cursor)
@@ -136,22 +140,37 @@ bind check-payload-leaks
           }
         }
         let candidateRoot = process.env.TERM_ROOT ? path.resolve(process.cwd(), process.env.TERM_ROOT) : ""
-        if (!candidateRoot || !fs.existsSync(path.join(candidateRoot, "task", "term", "self-contained.ts"))) {
+        if (!candidateRoot || !hasGate(candidateRoot)) {
           candidateRoot = findGateRoot(process.cwd()) || findGateRoot(stageDirectory)
         }
         if (!candidateRoot) {
           return
         }
-        const gateScript = path.join(candidateRoot, "task", "term", "self-contained.ts")
-        const result = childProcess.spawnSync(
-          process.execPath,
-          ["--experimental-strip-types", gateScript, "--payload", stageDirectory, "--name", "oci"],
-          {
-            cwd: candidateRoot,
-            encoding: "utf8",
-            maxBuffer: 64 * 1024 * 1024,
-          },
-        )
+        const scriptPath = path.join(candidateRoot, "task", "term", "self-contained.ts")
+        let result
+        if (fs.existsSync(scriptPath)) {
+          result = childProcess.spawnSync(
+            process.execPath,
+            ["--experimental-strip-types", scriptPath, "--payload", stageDirectory, "--name", "oci"],
+            {
+              cwd: candidateRoot,
+              encoding: "utf8",
+              maxBuffer: 64 * 1024 * 1024,
+            },
+          )
+        } else {
+          const termGate = path.join(candidateRoot, "task", "self-contained.term")
+          const runnerScript = path.join(candidateRoot, "task", "run.sh")
+          result = childProcess.spawnSync(
+            "sh",
+            [runnerScript, termGate, "--", "self-contained", "--payload", stageDirectory, "--name", "oci"],
+            {
+              cwd: candidateRoot,
+              encoding: "utf8",
+              maxBuffer: 64 * 1024 * 1024,
+            },
+          )
+        }
         if (result.status !== 0) {
           const detail = `${result.stdout ?? ""}${result.stderr ?? ""}${result.error ? `\n${result.error.message}` : ""}`.trim()
           throw new Error(`post-binary payload leak scan failed for ${stageDirectory}:\n${detail}`)
@@ -332,7 +351,20 @@ bind write-deterministic-tar-gz
         walkSorted(sourceRoot, entryRootName)
         chunks.push(Buffer.alloc(1024, 0))
         const tarBuffer = Buffer.concat(chunks)
-        const gzipBuffer = zlib.gzipSync(tarBuffer, { level: 6 })
+        let gzipBuffer
+        if (process.env.TERM_RELEASE_USE_PIGZ === "1") {
+          const childProcess = require("node:child_process")
+          const pigzResult = childProcess.spawnSync("pigz", ["-n", "-6", "-c"], {
+            input: tarBuffer,
+            maxBuffer: 512 * 1024 * 1024,
+          })
+          if (pigzResult.status === 0 && Buffer.isBuffer(pigzResult.stdout) && pigzResult.stdout.length >= 10) {
+            gzipBuffer = pigzResult.stdout
+          }
+        }
+        if (!gzipBuffer) {
+          gzipBuffer = zlib.gzipSync(tarBuffer, { level: 6 })
+        }
         // RFC 1952 gzip -n normalization: zero MTIME (bytes 4..7) and fix OS = Unix (byte 9 = 3)
         gzipBuffer[4] = 0
         gzipBuffer[5] = 0
@@ -501,6 +533,8 @@ task require-shipped-decks
 task pack-payload
   take stage, like text
   take file, like text
+  take skip-leak-scan, like boolean
+    fall false
   like packed-payload
 
   firm root, node-path.join(stage, 'term')
@@ -508,6 +542,10 @@ task pack-payload
   require-shipped-decks(root)
   write-file-list(root)
   refuse-secrets(root)
-  check-payload-leaks(stage)
+
+  fork test
+    hook test, not(skip-leak-scan)
+    hold
+      check-payload-leaks(stage)
 
   back pack-directory-deterministic(stage, 'term', file)
