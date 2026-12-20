@@ -1,0 +1,1686 @@
+# Post-decode machine-code and constant-time verification tests
+# for both x86-64 and AArch64. Encodes real functions using the
+# `@term/machine` encoders and verifies valid
+# prologues/epilogues, aligned calls, diamond control flow, and
+# negative controls (unbalanced stack frames, misaligned calls,
+# invalid/mid-word branch targets, forbidden privileged opcodes,
+# and constant-time violations in secret mode).
+load @term/base/bytes
+  find bytes
+  find concat, name concat-bytes
+  find from-byte-list
+
+load @term/base/list
+  find list
+
+load ../../code/isa/aarch64/encode
+  find encode-a64-function
+
+load ../../code/isa/aarch64/form
+  find a64-cond
+  find a64-index-mode
+  find a64-inst
+  find a64-reg
+  find reg-fp
+  find reg-lr
+  find reg-sp
+  find reg-x
+
+load ../../code/isa/verify-machine
+  find default-verify-policy
+  find machine-architecture
+  find machine-verify-report
+  find secret-verify-policy
+  find verify-aarch64
+  find verify-finding
+  find verify-machine-code
+  find verify-policy
+  find verify-x86-64
+
+load ../../code/isa/x86-64/encode
+  find encode-x64-function
+
+load ../../code/isa/x86-64/form
+  find x64-alu-op
+  find x64-cond
+  find x64-inst
+  find x64-reg
+  find x64-width
+
+# Return true when `report.findings` contains at least one
+# finding with `kind == expected-kind`.
+task has-finding-kind, mark private
+  take report, like machine-verify-report
+  take expected-kind, like text
+  like boolean
+
+  walk report.findings
+    take item
+
+    case is-equal(item.kind, expected-kind)
+      back true
+
+  back false
+
+# ---- 1. x86-64 valid functions ----
+test 'x86-64 verifier accepts balanced prologue, aligned call, and branch'
+  flex instructions, like list, like x64-inst
+    make list
+
+  instructions.push make push-r, bind register, make rbp
+
+  instructions.push
+    make mov-rr
+      bind width, make w64
+      bind destination, make rbp
+      bind source, make rsp
+
+  instructions.push
+    make alu-ri
+      bind operation, make op-sub
+      bind width, make w64
+      bind destination, make rsp
+      bind immediate, 16
+
+  instructions.push
+    make alu-ri
+      bind operation, make op-cmp
+      bind width, make w64
+      bind destination, make rdi
+      bind immediate, 0
+
+  instructions.push
+    make jcc-label
+      bind condition, make e
+      bind target, 'skip-call'
+
+  instructions.push make call-label, bind target, 'external-helper'
+  instructions.push make label, bind name, 'skip-call'
+
+  instructions.push
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, make rsp
+      bind immediate, 16
+
+  instructions.push make pop-r, bind register, make rbp
+  instructions.push(make ret)
+
+  firm encoded, encode-x64-function(instructions)
+
+  firm report
+    verify-machine-code
+      bind architecture, make x86-64
+      bind code, encoded.bytes
+      bind policy, default-verify-policy()
+
+  want report.passed
+  want is-equal(report.architecture, 'x86-64')
+  want is-equal(report.instruction-count, 9)
+  want is-equal(report.max-stack-depth, 24)
+  want is-equal(report.findings.length, 0)
+
+test 'x86-64 verifier accepts diamond early-return control flow'
+  flex instructions, like list, like x64-inst
+    make list
+
+  instructions.push make push-r, bind register, make rbp
+
+  instructions.push
+    make mov-rr
+      bind width, make w64
+      bind destination, make rbp
+      bind source, make rsp
+
+  instructions.push
+    make alu-ri
+      bind operation, make op-sub
+      bind width, make w64
+      bind destination, make rsp
+      bind immediate, 32
+
+  instructions.push
+    make alu-ri
+      bind operation, make op-cmp
+      bind width, make w64
+      bind destination, make rdi
+      bind immediate, 0
+
+  instructions.push
+    make jcc-label
+      bind condition, make ne
+      bind target, 'nonzero'
+
+  instructions.push
+    make mov-ri
+      bind width, make w32
+      bind destination, make rax
+      bind immediate, 0
+
+  instructions.push
+    make mov-rr
+      bind width, make w64
+      bind destination, make rsp
+      bind source, make rbp
+
+  instructions.push make pop-r, bind register, make rbp
+  instructions.push(make ret)
+  instructions.push make label, bind name, 'nonzero'
+
+  instructions.push
+    make mov-ri
+      bind width, make w32
+      bind destination, make rax
+      bind immediate, 1
+
+  instructions.push
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, make rsp
+      bind immediate, 32
+
+  instructions.push make pop-r, bind register, make rbp
+  instructions.push(make ret)
+
+  firm encoded, encode-x64-function(instructions)
+  firm report, verify-x86-64(encoded.bytes, default-verify-policy())
+
+  want report.passed
+  want is-equal(report.max-stack-depth, 40)
+
+# ---- 2. x86-64 negative controls ----
+test 'x86-64 verifier rejects unbalanced stack frame at ret'
+  flex instructions, like list, like x64-inst
+    make list
+
+  instructions.push make push-r, bind register, make rbp
+
+  instructions.push
+    make alu-ri
+      bind operation, make op-sub
+      bind width, make w64
+      bind destination, make rsp
+      bind immediate, 16
+
+  instructions.push make pop-r, bind register, make rbp
+  instructions.push(make ret)
+
+  firm encoded, encode-x64-function(instructions)
+  firm report, verify-x86-64(encoded.bytes, default-verify-policy())
+
+  want not(report.passed)
+  want has-finding-kind(report, 'stack-unbalanced-return')
+
+test 'x86-64 verifier rejects 16-byte misaligned stack at call site'
+  flex instructions, like list, like x64-inst
+    make list
+
+  # Entry RSP is 8 mod 16, so subtracting 16 leaves RSP 8 mod 16
+  # (misaligned) at the call site.
+  instructions.push
+    make alu-ri
+      bind operation, make op-sub
+      bind width, make w64
+      bind destination, make rsp
+      bind immediate, 16
+
+  instructions.push make call-label, bind target, 'helper'
+
+  instructions.push
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, make rsp
+      bind immediate, 16
+
+  instructions.push(make ret)
+
+  firm encoded, encode-x64-function(instructions)
+  firm report, verify-x86-64(encoded.bytes, default-verify-policy())
+
+  want not(report.passed)
+  want has-finding-kind(report, 'stack-misaligned-call')
+
+test 'x86-64 verifier rejects out-of-bounds and mid-instruction jump targets'
+  # Out-of-bounds forward jump (`jmp +64`).
+  flex oob-instructions, like list, like x64-inst
+    make list
+
+  oob-instructions.push make jmp-rel8, bind offset, 64
+  oob-instructions.push(make ret)
+
+  firm oob-encoded, encode-x64-function(oob-instructions)
+
+  firm oob-report
+    verify-x86-64(oob-encoded.bytes, default-verify-policy())
+
+  want not(oob-report.passed)
+  want has-finding-kind(oob-report, 'invalid-branch-target')
+
+  # Mid-instruction jump: `jmp +1` (2 bytes, next offset = 2)
+  # lands at offset 3 inside `mov eax, 42` (`B8 2A 00 00 00` at
+  # offset 2..6).
+  flex mid-instructions, like list, like x64-inst
+    make list
+
+  mid-instructions.push make jmp-rel8, bind offset, 1
+
+  mid-instructions.push
+    make mov-ri
+      bind width, make w32
+      bind destination, make rax
+      bind immediate, 42
+
+  mid-instructions.push(make ret)
+
+  firm mid-encoded, encode-x64-function(mid-instructions)
+
+  firm mid-report
+    verify-x86-64(mid-encoded.bytes, default-verify-policy())
+
+  want not(mid-report.passed)
+  want has-finding-kind(mid-report, 'invalid-branch-target')
+
+test 'x86-64 verifier rejects forbidden hlt, int 0x80, syscall, and truncation'
+  # `hlt; ret` (`0xF4 0xC3`)
+  flex hlt-octets, make list
+
+  hlt-octets.push(244)
+  hlt-octets.push(195)
+
+  firm hlt-report
+    verify-x86-64(from-byte-list(hlt-octets), default-verify-policy())
+
+  want not(hlt-report.passed)
+  want has-finding-kind(hlt-report, 'forbidden-opcode')
+
+  # `int 0x80; ret` (`0xCD 0x80 0xC3`)
+  flex int80-octets, make list
+
+  int80-octets.push(205)
+  int80-octets.push(128)
+  int80-octets.push(195)
+
+  firm int80-report
+    verify-x86-64(from-byte-list(int80-octets), default-verify-policy())
+
+  want not(int80-report.passed)
+  want has-finding-kind(int80-report, 'forbidden-opcode')
+
+  # `syscall; ret` disallowed by default policy, allowed when
+  # `allow-syscall: true`.
+  flex syscall-instructions, like list, like x64-inst
+    make list
+
+  syscall-instructions.push(make syscall)
+  syscall-instructions.push(make ret)
+
+  firm syscall-encoded, encode-x64-function(syscall-instructions)
+
+  firm denied-report
+    verify-x86-64(syscall-encoded.bytes, default-verify-policy())
+
+  want not(denied-report.passed)
+  want has-finding-kind(denied-report, 'forbidden-opcode')
+
+  firm allow-policy
+    make verify-policy
+      bind allow-syscall, true
+      bind secret-mode, false
+      bind check-stack-alignment, true
+
+  firm allowed-report, verify-x86-64(syscall-encoded.bytes, allow-policy)
+
+  want allowed-report.passed
+
+  # Truncated lone REX prefix (`0x48`).
+  flex truncated-octets, make list
+  truncated-octets.push(72)
+
+  firm truncated-report
+    verify-x86-64(from-byte-list(truncated-octets), default-verify-policy())
+
+  want not(truncated-report.passed)
+  want has-finding-kind(truncated-report, 'truncated-instruction')
+
+test 'x86-64 secret mode rejects idiv, jcc, and rdtsc while allowing cmovcc'
+  # Valid constant-time leaf using `cmp`, `cmovcc`, `xor`,
+  # `ret`.
+  flex ct-instructions, like list, like x64-inst
+    make list
+
+  ct-instructions.push
+    make alu-rr
+      bind operation, make op-cmp
+      bind width, make w64
+      bind destination, make rdi
+      bind source, make rsi
+
+  ct-instructions.push
+    make cmovcc-rr
+      bind condition, make e
+      bind width, make w64
+      bind destination, make rax
+      bind source, make rdx
+
+  ct-instructions.push(make ret)
+
+  firm ct-encoded, encode-x64-function(ct-instructions)
+  firm ct-report, verify-x86-64(ct-encoded.bytes, secret-verify-policy())
+
+  want ct-report.passed
+
+  # Variable-time `idiv` rejected in secret mode.
+  flex div-instructions, like list, like x64-inst
+    make list
+
+  div-instructions.push(make cqo)
+
+  div-instructions.push
+    make idiv-r
+      bind width, make w64
+      bind divisor, make rcx
+
+  div-instructions.push(make ret)
+
+  firm div-encoded, encode-x64-function(div-instructions)
+
+  firm div-report
+    verify-x86-64(div-encoded.bytes, secret-verify-policy())
+
+  want not(div-report.passed)
+  want has-finding-kind(div-report, 'secret-variable-time')
+
+  # Conditional branch rejected in secret mode.
+  flex branch-instructions, like list, like x64-inst
+    make list
+
+  branch-instructions.push
+    make alu-ri
+      bind operation, make op-cmp
+      bind width, make w64
+      bind destination, make rdi
+      bind immediate, 0
+
+  branch-instructions.push
+    make jcc-label
+      bind condition, make e
+      bind target, 'done'
+
+  branch-instructions.push
+    make mov-ri
+      bind width, make w32
+      bind destination, make rax
+      bind immediate, 1
+
+  branch-instructions.push make label, bind name, 'done'
+  branch-instructions.push(make ret)
+
+  firm branch-encoded, encode-x64-function(branch-instructions)
+
+  firm branch-report
+    verify-x86-64(branch-encoded.bytes, secret-verify-policy())
+
+  want not(branch-report.passed)
+  want has-finding-kind(branch-report, 'secret-branch')
+
+  # `rdtsc; ret` (`0x0F 0x31 0xC3`) rejected in secret mode.
+  flex rdtsc-octets, make list
+
+  rdtsc-octets.push(15)
+  rdtsc-octets.push(49)
+  rdtsc-octets.push(195)
+
+  firm rdtsc-report
+    verify-x86-64(from-byte-list(rdtsc-octets), secret-verify-policy())
+
+  want not(rdtsc-report.passed)
+  want has-finding-kind(rdtsc-report, 'forbidden-opcode')
+
+# ---- 3. AArch64 valid functions and negative controls ----
+test 'AArch64 verifier accepts balanced prologue, aligned bl, and branch'
+  flex instructions, like list, like a64-inst
+    make list
+
+  instructions.push
+    make stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, subtract(0, 16)
+      bind mode, make index-pre
+
+  instructions.push
+    make mov
+      bind destination, reg-fp()
+      bind source, reg-sp()
+
+  instructions.push
+    make sub-imm
+      bind destination, reg-sp()
+      bind source, reg-sp()
+      bind immediate, 16
+      bind shift-12, false
+
+  instructions.push
+    make cbz
+      bind source, reg-x(0)
+      bind target, 'skip-call'
+
+  instructions.push make bl, bind target, 'external-helper'
+  instructions.push make label, bind name, 'skip-call'
+
+  instructions.push
+    make add-imm
+      bind destination, reg-sp()
+      bind source, reg-sp()
+      bind immediate, 16
+      bind shift-12, false
+
+  instructions.push
+    make ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make index-post
+
+  instructions.push make ret, bind target, reg-lr()
+
+  firm encoded, encode-a64-function(instructions)
+
+  firm report
+    verify-machine-code
+      bind architecture, make aarch64
+      bind code, encoded.code
+      bind policy, default-verify-policy()
+
+  want report.passed
+  want is-equal(report.architecture, 'aarch64')
+  want is-equal(report.instruction-count, 8)
+  want is-equal(report.max-stack-depth, 32)
+  want is-equal(report.findings.length, 0)
+
+test 'AArch64 verifier rejects unbalanced stack, bad branch, and forbidden ops'
+  # Unbalanced stack frame at `ret`.
+  flex unbalanced, like list, like a64-inst
+    make list
+
+  unbalanced.push
+    make sub-imm
+      bind destination, reg-sp()
+      bind source, reg-sp()
+      bind immediate, 16
+      bind shift-12, false
+
+  unbalanced.push make ret, bind target, reg-lr()
+
+  firm unbalanced-report
+    verify-aarch64 encode-a64-function(unbalanced).code
+      default-verify-policy()
+
+  want not(unbalanced-report.passed)
+  want has-finding-kind(unbalanced-report, 'stack-unbalanced-return')
+
+  # Misaligned 8-byte SP before `bl`.
+  flex misaligned, like list, like a64-inst
+    make list
+
+  misaligned.push
+    make sub-imm
+      bind destination, reg-sp()
+      bind source, reg-sp()
+      bind immediate, 8
+      bind shift-12, false
+
+  misaligned.push make bl, bind target, 'helper'
+
+  misaligned.push
+    make add-imm
+      bind destination, reg-sp()
+      bind source, reg-sp()
+      bind immediate, 8
+      bind shift-12, false
+
+  misaligned.push make ret, bind target, reg-lr()
+
+  firm misaligned-report
+    verify-aarch64 encode-a64-function(misaligned).code
+      default-verify-policy()
+
+  want not(misaligned-report.passed)
+  want has-finding-kind(misaligned-report, 'stack-misaligned-call')
+
+  # Out-of-bounds branch target (`b +128`).
+  flex bad-branch, like list, like a64-inst
+    make list
+
+  bad-branch.push make b-imm, bind offset, 128
+  bad-branch.push make ret, bind target, reg-lr()
+
+  firm bad-branch-report
+    verify-aarch64 encode-a64-function(bad-branch).code
+      default-verify-policy()
+
+  want not(bad-branch-report.passed)
+  want has-finding-kind(bad-branch-report, 'invalid-branch-target')
+
+  # Disallowed `svc #0` and `brk #0`.
+  flex svc-list, like list, like a64-inst
+    make list
+
+  svc-list.push make svc, bind immediate, 0
+  svc-list.push make ret, bind target, reg-lr()
+
+  firm svc-report
+    verify-aarch64 encode-a64-function(svc-list).code
+      default-verify-policy()
+
+  want not(svc-report.passed)
+  want has-finding-kind(svc-report, 'forbidden-opcode')
+
+  flex brk-list, like list, like a64-inst
+    make list
+
+  brk-list.push make brk, bind immediate, 0
+  brk-list.push make ret, bind target, reg-lr()
+
+  firm brk-report
+    verify-aarch64 encode-a64-function(brk-list).code
+      default-verify-policy()
+
+  want not(brk-report.passed)
+  want has-finding-kind(brk-report, 'forbidden-opcode')
+
+  # Undefined `udf #0` (`0x00000000`) and non-4-byte-aligned
+  # buffer.
+  flex udf-octets, make list
+
+  udf-octets.push(0)
+  udf-octets.push(0)
+  udf-octets.push(0)
+  udf-octets.push(0)
+
+  firm udf-report
+    verify-aarch64(from-byte-list(udf-octets), default-verify-policy())
+
+  want not(udf-report.passed)
+  want has-finding-kind(udf-report, 'forbidden-opcode')
+
+  flex short-octets, make list
+
+  short-octets.push(1)
+  short-octets.push(2)
+  short-octets.push(3)
+
+  firm short-report
+    verify-aarch64(from-byte-list(short-octets), default-verify-policy())
+
+  want not(short-report.passed)
+  want has-finding-kind(short-report, 'unaligned-text-length')
+
+test 'AArch64 secret mode rejects udiv, sdiv, and b.cond while allowing csel'
+  # Valid constant-time leaf using `cmp-imm`, `csel`, `ret`.
+  flex ct-list, like list, like a64-inst
+    make list
+
+  ct-list.push
+    make cmp-imm
+      bind source, reg-x(0)
+      bind immediate, 0
+      bind shift-12, false
+
+  ct-list.push
+    make csel
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+      bind condition, make eq
+
+  ct-list.push make ret, bind target, reg-lr()
+
+  firm ct-report
+    verify-aarch64 encode-a64-function(ct-list).code, secret-verify-policy()
+
+  want ct-report.passed
+
+  # `udiv` rejected in secret mode.
+  flex udiv-list, like list, like a64-inst
+    make list
+
+  udiv-list.push
+    make udiv
+      bind destination, reg-x(0)
+      bind left, reg-x(0)
+      bind right, reg-x(1)
+
+  udiv-list.push make ret, bind target, reg-lr()
+
+  firm udiv-report
+    verify-aarch64 encode-a64-function(udiv-list).code
+      secret-verify-policy()
+
+  want not(udiv-report.passed)
+  want has-finding-kind(udiv-report, 'secret-variable-time')
+
+  # `sdiv` rejected in secret mode.
+  flex sdiv-list, like list, like a64-inst
+    make list
+
+  sdiv-list.push
+    make sdiv
+      bind destination, reg-x(0)
+      bind left, reg-x(0)
+      bind right, reg-x(1)
+
+  sdiv-list.push make ret, bind target, reg-lr()
+
+  firm sdiv-report
+    verify-aarch64 encode-a64-function(sdiv-list).code
+      secret-verify-policy()
+
+  want not(sdiv-report.passed)
+  want has-finding-kind(sdiv-report, 'secret-variable-time')
+
+  # `b.cond` rejected in secret mode.
+  flex cond-list, like list, like a64-inst
+    make list
+
+  cond-list.push
+    make b-cond
+      bind condition, make eq
+      bind target, 'end'
+
+  cond-list.push make nop
+  cond-list.push make label, bind name, 'end'
+  cond-list.push make ret, bind target, reg-lr()
+
+  firm cond-report
+    verify-aarch64 encode-a64-function(cond-list).code
+      secret-verify-policy()
+
+  want not(cond-report.passed)
+  want has-finding-kind(cond-report, 'secret-branch')
+
+# ---- 4. Regression tests for loop balance, decoding, SP, and FP ----
+test 'x86-64 verifier catches unbalanced loop back-edge and allows internal calls'
+  # Unbalanced loop:
+  # `loop: push rbx; dec rdi; jnz loop; pop rbx; ret`
+  # (`53 48 FF CF 75 FA 5B C3`).
+  flex unbalanced-loop, make list
+
+  unbalanced-loop.push(83)
+  unbalanced-loop.push(72)
+  unbalanced-loop.push(255)
+  unbalanced-loop.push(207)
+  unbalanced-loop.push(117)
+  unbalanced-loop.push(250)
+  unbalanced-loop.push(91)
+  unbalanced-loop.push(195)
+
+  firm loop-report
+    verify-x86-64(from-byte-list(unbalanced-loop), default-verify-policy())
+
+  want not(loop-report.passed)
+  want has-finding-kind(loop-report, 'stack-depth-mismatch')
+
+  # Balanced loop:
+  # `push rbx; loop: dec rdi; jnz loop; pop rbx; ret`
+  # (`53 48 FF CF 75 FB 5B C3`).
+  flex balanced-loop, make list
+
+  balanced-loop.push(83)
+  balanced-loop.push(72)
+  balanced-loop.push(255)
+  balanced-loop.push(207)
+  balanced-loop.push(117)
+  balanced-loop.push(251)
+  balanced-loop.push(91)
+  balanced-loop.push(195)
+
+  firm balanced-report
+    verify-x86-64(from-byte-list(balanced-loop), default-verify-policy())
+
+  want balanced-report.passed
+
+  # Internal recursive call from depth 8 to offset 0 (depth 0):
+  # `push rbp; call -6; pop rbp; ret`
+  # (`55 E8 FA FF FF FF 5D C3`).
+  flex recursive-call, make list
+
+  recursive-call.push(85)
+  recursive-call.push(232)
+  recursive-call.push(250)
+  recursive-call.push(255)
+  recursive-call.push(255)
+  recursive-call.push(255)
+  recursive-call.push(93)
+  recursive-call.push(195)
+
+  firm recursive-report
+    verify-x86-64(from-byte-list(recursive-call), default-verify-policy())
+
+  want recursive-report.passed
+
+  # Internal call targeting a mid-instruction byte (offset 2)
+  # still fails: `push rbp; call -4; pop rbp; ret`
+  # (`55 E8 FC FF FF FF 5D C3`).
+  flex mid-call, make list
+
+  mid-call.push(85)
+  mid-call.push(232)
+  mid-call.push(252)
+  mid-call.push(255)
+  mid-call.push(255)
+  mid-call.push(255)
+  mid-call.push(93)
+  mid-call.push(195)
+
+  firm mid-call-report
+    verify-x86-64(from-byte-list(mid-call), default-verify-policy())
+
+  want not(mid-call-report.passed)
+  want has-finding-kind(mid-call-report, 'invalid-branch-target')
+
+test 'x86-64 verifier handles 0x80 imm8, REX.W over 0x66, 0x66 push/pop, and 0x8B fp'
+  # `sub ah, 8; ret` (`80 EC 08 C3`, no REX) writes `AH`, not
+  # `RSP`, and must pass with `max-stack-depth == 0`.
+  flex ah-octets, make list
+
+  ah-octets.push(128)
+  ah-octets.push(236)
+  ah-octets.push(8)
+  ah-octets.push(195)
+
+  firm ah-report
+    verify-x86-64(from-byte-list(ah-octets), default-verify-policy())
+
+  want ah-report.passed
+  want is-equal(ah-report.instruction-count, 2)
+  want is-equal(ah-report.max-stack-depth, 0)
+
+  # `sub spl, 8; ret` (`48 80 EC 08 C3`, REX prefix) modifies
+  # `SPL` (`RSP[7:0]`) and must be rejected as
+  # `unbalanced-stack`.
+  flex spl-octets, make list
+
+  spl-octets.push(72)
+  spl-octets.push(128)
+  spl-octets.push(236)
+  spl-octets.push(8)
+  spl-octets.push(195)
+
+  firm spl-report
+    verify-x86-64(from-byte-list(spl-octets), default-verify-policy())
+
+  want not(spl-report.passed)
+  want has-finding-kind(spl-report, 'unbalanced-stack')
+
+  # `66 48 81 EC 10 00 00 00` (`REX.W` overrides `0x66` ->
+  # 4-byte imm32) followed by `add rsp, 16; ret`
+  # (`48 83 C4 10 C3`).
+  flex rexw66-octets, make list
+
+  rexw66-octets.push(102)
+  rexw66-octets.push(72)
+  rexw66-octets.push(129)
+  rexw66-octets.push(236)
+  rexw66-octets.push(16)
+  rexw66-octets.push(0)
+  rexw66-octets.push(0)
+  rexw66-octets.push(0)
+  rexw66-octets.push(72)
+  rexw66-octets.push(131)
+  rexw66-octets.push(196)
+  rexw66-octets.push(16)
+  rexw66-octets.push(195)
+
+  firm rexw66-report
+    verify-x86-64(from-byte-list(rexw66-octets), default-verify-policy())
+
+  want rexw66-report.passed
+  want is-equal(rexw66-report.instruction-count, 3)
+  want is-equal(rexw66-report.max-stack-depth, 16)
+
+  # 16-bit `push bx; pop bx; ret` (`66 53 66 5B C3`) tracks
+  # 2-byte delta.
+  flex push16-octets, make list
+
+  push16-octets.push(102)
+  push16-octets.push(83)
+  push16-octets.push(102)
+  push16-octets.push(91)
+  push16-octets.push(195)
+
+  firm push16-report
+    verify-x86-64(from-byte-list(push16-octets), default-verify-policy())
+
+  want push16-report.passed
+  want is-equal(push16-report.max-stack-depth, 2)
+
+  # `0x8B` frame pointer save and restore: `push rbp`,
+  # `mov rbp, rsp` (`48 8B EC`), `sub rsp, 16`, `mov rsp, rbp`
+  # (`48 8B E5`), `pop rbp`, `ret`.
+  flex mov8b-octets, make list
+
+  mov8b-octets.push(85)
+  mov8b-octets.push(72)
+  mov8b-octets.push(139)
+  mov8b-octets.push(236)
+  mov8b-octets.push(72)
+  mov8b-octets.push(131)
+  mov8b-octets.push(236)
+  mov8b-octets.push(16)
+  mov8b-octets.push(72)
+  mov8b-octets.push(139)
+  mov8b-octets.push(229)
+  mov8b-octets.push(93)
+  mov8b-octets.push(195)
+
+  firm mov8b-report
+    verify-x86-64(from-byte-list(mov8b-octets), default-verify-policy())
+
+  want mov8b-report.passed
+  want is-equal(mov8b-report.max-stack-depth, 24)
+
+test 'verifier handles external AArch64 bl, dynamic SP writes, and sqrt/NEON fdiv'
+  # Linked external AArch64 `bl +4096; ret` (`0x94000400`,
+  # `0xD65F03C0`).
+  flex ext-bl, make list
+
+  ext-bl.push(0)
+  ext-bl.push(4)
+  ext-bl.push(0)
+  ext-bl.push(148)
+  ext-bl.push(192)
+  ext-bl.push(3)
+  ext-bl.push(95)
+  ext-bl.push(214)
+
+  firm ext-bl-report
+    verify-aarch64(from-byte-list(ext-bl), default-verify-policy())
+
+  want ext-bl-report.passed
+
+  # x86-64 dynamic SP exchange `xchg rax, rsp; ret` (`48 94 C3`)
+  # fails.
+  flex xchg-rsp, make list
+
+  xchg-rsp.push(72)
+  xchg-rsp.push(148)
+  xchg-rsp.push(195)
+
+  firm xchg-rsp-report
+    verify-x86-64(from-byte-list(xchg-rsp), default-verify-policy())
+
+  want not(xchg-rsp-report.passed)
+  want has-finding-kind(xchg-rsp-report, 'unbalanced-stack')
+
+  # x86-64 `xchg rax, r12; ret` (`49 94 C3`, `rex-b == 1`) does
+  # not touch RSP.
+  flex xchg-r12, make list
+
+  xchg-r12.push(73)
+  xchg-r12.push(148)
+  xchg-r12.push(195)
+
+  firm xchg-r12-report
+    verify-x86-64(from-byte-list(xchg-r12), default-verify-policy())
+
+  want xchg-r12-report.passed
+
+  # AArch64 dynamic SP register add `add sp, sp, x0; ret`
+  # (`0x8B2063FF`, `0xD65F03C0`) fails.
+  flex a64-dyn-sp, make list
+
+  a64-dyn-sp.push(255)
+  a64-dyn-sp.push(99)
+  a64-dyn-sp.push(32)
+  a64-dyn-sp.push(139)
+  a64-dyn-sp.push(192)
+  a64-dyn-sp.push(3)
+  a64-dyn-sp.push(95)
+  a64-dyn-sp.push(214)
+
+  firm a64-dyn-sp-report
+    verify-aarch64(from-byte-list(a64-dyn-sp), default-verify-policy())
+
+  want not(a64-dyn-sp-report.passed)
+  want has-finding-kind(a64-dyn-sp-report, 'unbalanced-stack')
+
+  # x86-64 `sqrtsd xmm0, xmm1; ret` (`F2 0F 51 C1 C3`) fails in
+  # secret mode.
+  flex sqrtsd-octets, make list
+
+  sqrtsd-octets.push(242)
+  sqrtsd-octets.push(15)
+  sqrtsd-octets.push(81)
+  sqrtsd-octets.push(193)
+  sqrtsd-octets.push(195)
+
+  firm sqrtsd-report
+    verify-x86-64(from-byte-list(sqrtsd-octets), secret-verify-policy())
+
+  want not(sqrtsd-report.passed)
+  want has-finding-kind(sqrtsd-report, 'secret-variable-time')
+
+  # AArch64 scalar `fsqrt d0, d1; ret` (`0x1E61C020`,
+  # `0xD65F03C0`) fails in secret mode.
+  flex a64-fsqrt, make list
+
+  a64-fsqrt.push(32)
+  a64-fsqrt.push(192)
+  a64-fsqrt.push(97)
+  a64-fsqrt.push(30)
+  a64-fsqrt.push(192)
+  a64-fsqrt.push(3)
+  a64-fsqrt.push(95)
+  a64-fsqrt.push(214)
+
+  firm a64-fsqrt-report
+    verify-aarch64(from-byte-list(a64-fsqrt), secret-verify-policy())
+
+  want not(a64-fsqrt-report.passed)
+  want has-finding-kind(a64-fsqrt-report, 'secret-variable-time')
+
+  # AArch64 NEON `fdiv v0.2d, v1.2d, v2.2d; ret` (`0x6E62FC20`,
+  # `0xD65F03C0`) fails in secret mode.
+  flex a64-vfdiv, make list
+
+  a64-vfdiv.push(32)
+  a64-vfdiv.push(252)
+  a64-vfdiv.push(98)
+  a64-vfdiv.push(110)
+  a64-vfdiv.push(192)
+  a64-vfdiv.push(3)
+  a64-vfdiv.push(95)
+  a64-vfdiv.push(214)
+
+  firm a64-vfdiv-report
+    verify-aarch64(from-byte-list(a64-vfdiv), secret-verify-policy())
+
+  want not(a64-vfdiv-report.passed)
+  want has-finding-kind(a64-vfdiv-report, 'secret-variable-time')
+
+  # AArch64 NEON `fsqrt v0.2d, v1.2d; ret` (`0x6EE1F820`,
+  # `0xD65F03C0`) fails in secret mode.
+  flex a64-vfsqrt, make list
+
+  a64-vfsqrt.push(32)
+  a64-vfsqrt.push(248)
+  a64-vfsqrt.push(225)
+  a64-vfsqrt.push(110)
+  a64-vfsqrt.push(192)
+  a64-vfsqrt.push(3)
+  a64-vfsqrt.push(95)
+  a64-vfsqrt.push(214)
+
+  firm a64-vfsqrt-report
+    verify-aarch64(from-byte-list(a64-vfsqrt), secret-verify-policy())
+
+  want not(a64-vfsqrt-report.passed)
+  want has-finding-kind(a64-vfsqrt-report, 'secret-variable-time')
+
+test 'x86-64 verifier checks out-of-order CFG back-edges cleanly'
+  # Unbalanced out-of-order CFG: `0: jmp 3`, `2: ret`,
+  # `3: push rbx`, `4: jmp 2` (`EB 01 C3 53 EB FC`).
+  flex unbalanced-backedge, make list
+
+  unbalanced-backedge.push(235)
+  unbalanced-backedge.push(1)
+  unbalanced-backedge.push(195)
+  unbalanced-backedge.push(83)
+  unbalanced-backedge.push(235)
+  unbalanced-backedge.push(252)
+
+  firm unbalanced-backedge-report
+    verify-x86-64
+      bind code, from-byte-list(unbalanced-backedge)
+      bind policy, default-verify-policy()
+
+  want not(unbalanced-backedge-report.passed)
+  want
+    has-finding-kind(unbalanced-backedge-report, 'stack-unbalanced-return')
+
+  # Balanced out-of-order CFG: `0: jmp 3`, `2: ret`,
+  # `3: push rbx`, `4: pop rbx`, `5: jmp 2`
+  # (`EB 01 C3 53 5B EB FB`).
+  flex balanced-backedge, make list
+
+  balanced-backedge.push(235)
+  balanced-backedge.push(1)
+  balanced-backedge.push(195)
+  balanced-backedge.push(83)
+  balanced-backedge.push(91)
+  balanced-backedge.push(235)
+  balanced-backedge.push(251)
+
+  firm balanced-backedge-report
+    verify-x86-64
+      bind code, from-byte-list(balanced-backedge)
+      bind policy, default-verify-policy()
+
+  want balanced-backedge-report.passed
+  want is-equal(balanced-backedge-report.max-stack-depth, 8)
+  want is-equal(balanced-backedge-report.findings.length, 0)
+
+  # Unreachable trailing `pop rbx`, `ret` after a balanced `ret`
+  # (`53 5B C3 5B C3`) must not trigger a stale-depth underflow.
+  flex trailing-unreachable, make list
+
+  trailing-unreachable.push(83)
+  trailing-unreachable.push(91)
+  trailing-unreachable.push(195)
+  trailing-unreachable.push(91)
+  trailing-unreachable.push(195)
+
+  firm trailing-report
+    verify-x86-64
+      bind code, from-byte-list(trailing-unreachable)
+      bind policy, default-verify-policy()
+
+  want trailing-report.passed
+  want is-equal(trailing-report.findings.length, 0)
+
+test 'x86-64 verifier rejects non-FP writes to rsp and esp'
+  # `sub esp, 16` followed by `ret` (`83 EC 10 C3`).
+  flex sub-esp, make list
+
+  sub-esp.push(131)
+  sub-esp.push(236)
+  sub-esp.push(16)
+  sub-esp.push(195)
+
+  firm sub-esp-report
+    verify-x86-64(from-byte-list(sub-esp), default-verify-policy())
+
+  want not(sub-esp-report.passed)
+  want has-finding-kind(sub-esp-report, 'unbalanced-stack')
+
+  # `and rsp, -16` followed by `ret` (`48 83 E4 F0 C3`).
+  flex and-rsp, make list
+
+  and-rsp.push(72)
+  and-rsp.push(131)
+  and-rsp.push(228)
+  and-rsp.push(240)
+  and-rsp.push(195)
+
+  firm and-rsp-report
+    verify-x86-64(from-byte-list(and-rsp), default-verify-policy())
+
+  want not(and-rsp-report.passed)
+  want has-finding-kind(and-rsp-report, 'unbalanced-stack')
+
+  # `mov rsp, rax` followed by `ret` (`48 89 C4 C3`).
+  flex mov-rsp-rax, make list
+
+  mov-rsp-rax.push(72)
+  mov-rsp-rax.push(137)
+  mov-rsp-rax.push(196)
+  mov-rsp-rax.push(195)
+
+  firm mov-rsp-rax-report
+    verify-x86-64(from-byte-list(mov-rsp-rax), default-verify-policy())
+
+  want not(mov-rsp-rax-report.passed)
+  want has-finding-kind(mov-rsp-rax-report, 'unbalanced-stack')
+
+  # `lea rsp, [rax]` followed by `ret` (`48 8D 20 C3`).
+  flex lea-rsp, make list
+
+  lea-rsp.push(72)
+  lea-rsp.push(141)
+  lea-rsp.push(32)
+  lea-rsp.push(195)
+
+  firm lea-rsp-report
+    verify-x86-64(from-byte-list(lea-rsp), default-verify-policy())
+
+  want not(lea-rsp-report.passed)
+  want has-finding-kind(lea-rsp-report, 'unbalanced-stack')
+
+  # `mov esp, ebp` followed by `ret` (`89 EC C3`).
+  flex mov-esp-ebp, make list
+
+  mov-esp-ebp.push(137)
+  mov-esp-ebp.push(236)
+  mov-esp-ebp.push(195)
+
+  firm mov-esp-ebp-report
+    verify-x86-64(from-byte-list(mov-esp-ebp), default-verify-policy())
+
+  want not(mov-esp-ebp-report.passed)
+  want has-finding-kind(mov-esp-ebp-report, 'unbalanced-stack')
+
+  # `xchg rsp, rax` followed by `ret` (`48 87 E0 C3`).
+  flex xchg-modrm-rsp, make list
+
+  xchg-modrm-rsp.push(72)
+  xchg-modrm-rsp.push(135)
+  xchg-modrm-rsp.push(224)
+  xchg-modrm-rsp.push(195)
+
+  firm xchg-modrm-rsp-report
+    verify-x86-64(from-byte-list(xchg-modrm-rsp), default-verify-policy())
+
+  want not(xchg-modrm-rsp-report.passed)
+  want has-finding-kind(xchg-modrm-rsp-report, 'unbalanced-stack')
+
+  # `add rsp, rax` followed by `ret` (`48 01 C4 C3`).
+  flex add-rsp-rax, make list
+
+  add-rsp-rax.push(72)
+  add-rsp-rax.push(1)
+  add-rsp-rax.push(196)
+  add-rsp-rax.push(195)
+
+  firm add-rsp-rax-report
+    verify-x86-64(from-byte-list(add-rsp-rax), default-verify-policy())
+
+  want not(add-rsp-rax-report.passed)
+  want has-finding-kind(add-rsp-rax-report, 'unbalanced-stack')
+
+test 'AArch64 verifier rejects untracked SP writes and accepts ADD XZR'
+  # `MOV SP, X0` followed by `RET` (`0x9100001F`, `0xD65F03C0`).
+  flex mov-sp-x0, make list
+
+  mov-sp-x0.push(31)
+  mov-sp-x0.push(0)
+  mov-sp-x0.push(0)
+  mov-sp-x0.push(145)
+  mov-sp-x0.push(192)
+  mov-sp-x0.push(3)
+  mov-sp-x0.push(95)
+  mov-sp-x0.push(214)
+
+  firm mov-sp-x0-report
+    verify-aarch64(from-byte-list(mov-sp-x0), default-verify-policy())
+
+  want not(mov-sp-x0-report.passed)
+  want has-finding-kind(mov-sp-x0-report, 'unbalanced-stack')
+
+  # `SUB WSP, WSP, #16` followed by `RET` (`0x510043FF`,
+  # `0xD65F03C0`).
+  flex sub-wsp, make list
+
+  sub-wsp.push(255)
+  sub-wsp.push(67)
+  sub-wsp.push(0)
+  sub-wsp.push(81)
+  sub-wsp.push(192)
+  sub-wsp.push(3)
+  sub-wsp.push(95)
+  sub-wsp.push(214)
+
+  firm sub-wsp-report
+    verify-aarch64(from-byte-list(sub-wsp), default-verify-policy())
+
+  want not(sub-wsp-report.passed)
+  want has-finding-kind(sub-wsp-report, 'unbalanced-stack')
+
+  # `AND SP, SP, #-16` followed by `RET` (`0x927CEFFF`,
+  # `0xD65F03C0`).
+  flex and-sp-imm, make list
+
+  and-sp-imm.push(255)
+  and-sp-imm.push(239)
+  and-sp-imm.push(124)
+  and-sp-imm.push(146)
+  and-sp-imm.push(192)
+  and-sp-imm.push(3)
+  and-sp-imm.push(95)
+  and-sp-imm.push(214)
+
+  firm and-sp-imm-report
+    verify-aarch64(from-byte-list(and-sp-imm), default-verify-policy())
+
+  want not(and-sp-imm-report.passed)
+  want has-finding-kind(and-sp-imm-report, 'unbalanced-stack')
+
+  # `ADD XZR, X0, X1` followed by `RET` (`0x8B01001F`,
+  # `0xD65F03C0`) must pass with 0 findings.
+  flex add-xzr, make list
+
+  add-xzr.push(31)
+  add-xzr.push(0)
+  add-xzr.push(1)
+  add-xzr.push(139)
+  add-xzr.push(192)
+  add-xzr.push(3)
+  add-xzr.push(95)
+  add-xzr.push(214)
+
+  firm add-xzr-report
+    verify-aarch64(from-byte-list(add-xzr), default-verify-policy())
+
+  want add-xzr-report.passed
+  want is-equal(add-xzr-report.findings.length, 0)
+
+test 'x86-64 verifier rejects leave without saved FP and asymmetric FP merges'
+  # `push rax; leave; ret` (`50 C9 C3`) has no saved frame
+  # pointer and must be rejected as `unbalanced-stack`.
+  flex bare-leave, make list
+
+  bare-leave.push(80)
+  bare-leave.push(201)
+  bare-leave.push(195)
+
+  firm bare-leave-report
+    verify-x86-64(from-byte-list(bare-leave), default-verify-policy())
+
+  want not(bare-leave-report.passed)
+  want has-finding-kind(bare-leave-report, 'unbalanced-stack')
+
+  # Asymmetric CFG merge:
+  # `push rbp; jz L_a; nop; sub rsp, 16; jmp L_m;`
+  # `L_a: mov rbp, rsp; sub rsp, 16;`
+  # `L_m: mov rsp, rbp; pop rbp; ret`
+  # (`55 74 07 90 48 83 EC 10 EB 07 48 89 E5 48 83 EC 10 48 89 EC 5D C3`).
+  flex asym-merge, make list
+
+  asym-merge.push(85)
+  asym-merge.push(116)
+  asym-merge.push(7)
+  asym-merge.push(144)
+  asym-merge.push(72)
+  asym-merge.push(131)
+  asym-merge.push(236)
+  asym-merge.push(16)
+  asym-merge.push(235)
+  asym-merge.push(7)
+  asym-merge.push(72)
+  asym-merge.push(137)
+  asym-merge.push(229)
+  asym-merge.push(72)
+  asym-merge.push(131)
+  asym-merge.push(236)
+  asym-merge.push(16)
+  asym-merge.push(72)
+  asym-merge.push(137)
+  asym-merge.push(236)
+  asym-merge.push(93)
+  asym-merge.push(195)
+
+  firm asym-merge-report
+    verify-x86-64(from-byte-list(asym-merge), default-verify-policy())
+
+  want not(asym-merge-report.passed)
+  want has-finding-kind(asym-merge-report, 'stack-depth-mismatch')
+
+test 'x86-64 verifier rejects all remaining decoded rsp and esp writes'
+  # `push rax; pop rsp; ret` (`50 5C C3`).
+  flex pop-rsp, make list
+
+  pop-rsp.push(80)
+  pop-rsp.push(92)
+  pop-rsp.push(195)
+
+  firm pop-rsp-report
+    verify-x86-64(from-byte-list(pop-rsp), default-verify-policy())
+
+  want not(pop-rsp-report.passed)
+  want has-finding-kind(pop-rsp-report, 'unbalanced-stack')
+
+  # `mov esp, 0; ret` (`BC 00 00 00 00 C3`).
+  flex mov-esp-imm, make list
+
+  mov-esp-imm.push(188)
+  mov-esp-imm.push(0)
+  mov-esp-imm.push(0)
+  mov-esp-imm.push(0)
+  mov-esp-imm.push(0)
+  mov-esp-imm.push(195)
+
+  firm mov-esp-imm-report
+    verify-x86-64(from-byte-list(mov-esp-imm), default-verify-policy())
+
+  want not(mov-esp-imm-report.passed)
+  want has-finding-kind(mov-esp-imm-report, 'unbalanced-stack')
+
+  # `mov rsp, 0; ret` (`48 C7 C4 00 00 00 00 C3`).
+  flex mov-rsp-imm, make list
+
+  mov-rsp-imm.push(72)
+  mov-rsp-imm.push(199)
+  mov-rsp-imm.push(196)
+  mov-rsp-imm.push(0)
+  mov-rsp-imm.push(0)
+  mov-rsp-imm.push(0)
+  mov-rsp-imm.push(0)
+  mov-rsp-imm.push(195)
+
+  firm mov-rsp-imm-report
+    verify-x86-64(from-byte-list(mov-rsp-imm), default-verify-policy())
+
+  want not(mov-rsp-imm-report.passed)
+  want has-finding-kind(mov-rsp-imm-report, 'unbalanced-stack')
+
+  # `shl rsp, 1; ret` (`48 C1 E4 01 C3`).
+  flex shl-rsp, make list
+
+  shl-rsp.push(72)
+  shl-rsp.push(193)
+  shl-rsp.push(228)
+  shl-rsp.push(1)
+  shl-rsp.push(195)
+
+  firm shl-rsp-report
+    verify-x86-64(from-byte-list(shl-rsp), default-verify-policy())
+
+  want not(shl-rsp-report.passed)
+  want has-finding-kind(shl-rsp-report, 'unbalanced-stack')
+
+  # `not rsp; ret` (`48 F7 D4 C3`).
+  flex not-rsp, make list
+
+  not-rsp.push(72)
+  not-rsp.push(247)
+  not-rsp.push(212)
+  not-rsp.push(195)
+
+  firm not-rsp-report
+    verify-x86-64(from-byte-list(not-rsp), default-verify-policy())
+
+  want not(not-rsp-report.passed)
+  want has-finding-kind(not-rsp-report, 'unbalanced-stack')
+
+  # `inc rsp; ret` (`48 FF C4 C3`).
+  flex inc-rsp, make list
+
+  inc-rsp.push(72)
+  inc-rsp.push(255)
+  inc-rsp.push(196)
+  inc-rsp.push(195)
+
+  firm inc-rsp-report
+    verify-x86-64(from-byte-list(inc-rsp), default-verify-policy())
+
+  want not(inc-rsp-report.passed)
+  want has-finding-kind(inc-rsp-report, 'unbalanced-stack')
+
+  # `imul rsp, rax, 2; ret` (`48 6B E0 02 C3`).
+  flex imul-rsp, make list
+
+  imul-rsp.push(72)
+  imul-rsp.push(107)
+  imul-rsp.push(224)
+  imul-rsp.push(2)
+  imul-rsp.push(195)
+
+  firm imul-rsp-report
+    verify-x86-64(from-byte-list(imul-rsp), default-verify-policy())
+
+  want not(imul-rsp-report.passed)
+  want has-finding-kind(imul-rsp-report, 'unbalanced-stack')
+
+  # `cmove rsp, rax; ret` (`48 0F 44 E0 C3`).
+  flex cmove-rsp, make list
+
+  cmove-rsp.push(72)
+  cmove-rsp.push(15)
+  cmove-rsp.push(68)
+  cmove-rsp.push(224)
+  cmove-rsp.push(195)
+
+  firm cmove-rsp-report
+    verify-x86-64(from-byte-list(cmove-rsp), default-verify-policy())
+
+  want not(cmove-rsp-report.passed)
+  want has-finding-kind(cmove-rsp-report, 'unbalanced-stack')
+
+test 'verifier rejects 0x0F 0x7E RSP writes, o16 leave, and clobbered FP'
+  # `movq rsp, xmm0; ret` (`66 48 0F 7E C4 C3`) rejected.
+  flex movq-rsp, make list
+
+  movq-rsp.push(102)
+  movq-rsp.push(72)
+  movq-rsp.push(15)
+  movq-rsp.push(126)
+  movq-rsp.push(196)
+  movq-rsp.push(195)
+
+  firm movq-rsp-report
+    verify-x86-64(from-byte-list(movq-rsp), default-verify-policy())
+
+  want not(movq-rsp-report.passed)
+  want has-finding-kind(movq-rsp-report, 'unbalanced-stack')
+
+  # `movd esp, xmm0; ret` (`66 0F 7E C4 C3`) rejected.
+  flex movd-esp, make list
+
+  movd-esp.push(102)
+  movd-esp.push(15)
+  movd-esp.push(126)
+  movd-esp.push(196)
+  movd-esp.push(195)
+
+  firm movd-esp-report
+    verify-x86-64(from-byte-list(movd-esp), default-verify-policy())
+
+  want not(movd-esp-report.passed)
+  want has-finding-kind(movd-esp-report, 'unbalanced-stack')
+
+  # `movq r12, xmm0; ret` (`66 49 0F 7E C4 C3`, `rex-b == 1`)
+  # accepted with 0 findings.
+  flex movq-r12, make list
+
+  movq-r12.push(102)
+  movq-r12.push(73)
+  movq-r12.push(15)
+  movq-r12.push(126)
+  movq-r12.push(196)
+  movq-r12.push(195)
+
+  firm movq-r12-report
+    verify-x86-64(from-byte-list(movq-r12), default-verify-policy())
+
+  want movq-r12-report.passed
+  want is-equal(movq-r12-report.findings.length, 0)
+
+  # `movq xmm0, xmm4; ret` (`F3 0F 7E C4 C3`,
+  # `has-f3 && !has-66`) accepted with 0 findings.
+  flex movq-xmm, make list
+
+  movq-xmm.push(243)
+  movq-xmm.push(15)
+  movq-xmm.push(126)
+  movq-xmm.push(196)
+  movq-xmm.push(195)
+
+  firm movq-xmm-report
+    verify-x86-64(from-byte-list(movq-xmm), default-verify-policy())
+
+  want movq-xmm-report.passed
+  want is-equal(movq-xmm-report.findings.length, 0)
+
+  # 16-bit `o16 leave`: `push rbp; mov rbp, rsp; o16 leave; ret`
+  # (`55 48 89 E5 66 C9 C3`) rejected.
+  flex leave16, make list
+
+  leave16.push(85)
+  leave16.push(72)
+  leave16.push(137)
+  leave16.push(229)
+  leave16.push(102)
+  leave16.push(201)
+  leave16.push(195)
+
+  firm leave16-report
+    verify-x86-64(from-byte-list(leave16), default-verify-policy())
+
+  want not(leave16-report.passed)
+  want has-finding-kind(leave16-report, 'unbalanced-stack')
+
+  # Clobbered x86-64 frame pointer before `leave`:
+  # `push rbp; mov rbp, rsp; xor rbp, rbp; leave; ret`
+  # (`55 48 89 E5 48 31 ED C9 C3`) rejected.
+  flex clobber-rbp, make list
+
+  clobber-rbp.push(85)
+  clobber-rbp.push(72)
+  clobber-rbp.push(137)
+  clobber-rbp.push(229)
+  clobber-rbp.push(72)
+  clobber-rbp.push(49)
+  clobber-rbp.push(237)
+  clobber-rbp.push(201)
+  clobber-rbp.push(195)
+
+  firm clobber-rbp-report
+    verify-x86-64(from-byte-list(clobber-rbp), default-verify-policy())
+
+  want not(clobber-rbp-report.passed)
+  want has-finding-kind(clobber-rbp-report, 'unbalanced-stack')
+
+  # Clobbered AArch64 frame pointer before `mov sp, x29`:
+  # `stp x29, x30, [sp, #-16]!; mov x29, sp; movz x29, #0;`
+  # `mov sp, x29; ldp x29, x30, [sp], #16; ret`.
+  flex clobber-x29, make list
+
+  clobber-x29.push(253)
+  clobber-x29.push(123)
+  clobber-x29.push(191)
+  clobber-x29.push(169)
+  clobber-x29.push(253)
+  clobber-x29.push(3)
+  clobber-x29.push(0)
+  clobber-x29.push(145)
+  clobber-x29.push(29)
+  clobber-x29.push(0)
+  clobber-x29.push(128)
+  clobber-x29.push(210)
+  clobber-x29.push(191)
+  clobber-x29.push(3)
+  clobber-x29.push(0)
+  clobber-x29.push(145)
+  clobber-x29.push(253)
+  clobber-x29.push(123)
+  clobber-x29.push(193)
+  clobber-x29.push(168)
+  clobber-x29.push(192)
+  clobber-x29.push(3)
+  clobber-x29.push(95)
+  clobber-x29.push(214)
+
+  firm clobber-x29-report
+    verify-aarch64(from-byte-list(clobber-x29), default-verify-policy())
+
+  want not(clobber-x29-report.passed)
+  want has-finding-kind(clobber-x29-report, 'unbalanced-stack')
+
+# Build an AArch64 frame-pointer save/restore sequence wrapping
+# a single 32-bit instruction word (`byte-0..byte-3`
+# little-endian):
+# `stp x29, x30, [sp, #-16]!; mov x29, sp; <word>;`
+# `mov sp, x29; ldp x29, x30, [sp], #16; ret`.
+task make-a64-fp-frame, mark private
+  take byte-0, like number
+  take byte-1, like number
+  take byte-2, like number
+  take byte-3, like number
+  like bytes
+
+  flex octets, make list
+
+  octets.push(253)
+  octets.push(123)
+  octets.push(191)
+  octets.push(169)
+  octets.push(253)
+  octets.push(3)
+  octets.push(0)
+  octets.push(145)
+  octets.push(byte-0)
+  octets.push(byte-1)
+  octets.push(byte-2)
+  octets.push(byte-3)
+  octets.push(191)
+  octets.push(3)
+  octets.push(0)
+  octets.push(145)
+  octets.push(253)
+  octets.push(123)
+  octets.push(193)
+  octets.push(168)
+  octets.push(192)
+  octets.push(3)
+  octets.push(95)
+  octets.push(214)
+
+  back from-byte-list(octets)
+
+test 'AArch64 verifier rejects LSE CAS and NEON writeback and FCVTZS FP clobbers'
+  # `casa x29, x0, [x1]` (`0xC8FD7C20`) writes `x29` despite
+  # `L == 1`.
+  firm casa-code
+    make-a64-fp-frame
+      bind byte-0, 32
+      bind byte-1, 124
+      bind byte-2, 253
+      bind byte-3, 200
+
+  firm casa-report, verify-aarch64(casa-code, default-verify-policy())
+
+  want not(casa-report.passed)
+  want has-finding-kind(casa-report, 'unbalanced-stack')
+
+  # `casp x28, x29, x0, x1, [x2]` (`0x483C7C40`) writes `x28`
+  # and `x29`.
+  firm casp-code
+    make-a64-fp-frame
+      bind byte-0, 64
+      bind byte-1, 124
+      bind byte-2, 60
+      bind byte-3, 72
+
+  firm casp-report, verify-aarch64(casp-code, default-verify-policy())
+
+  want not(casp-report.passed)
+  want has-finding-kind(casp-report, 'unbalanced-stack')
+
+  # `ld1 {v0.16b}, [x29], #16` (`0x4CDF73A0`) post-index writes
+  # `x29`.
+  firm ld1-post-code
+    make-a64-fp-frame
+      bind byte-0, 160
+      bind byte-1, 115
+      bind byte-2, 223
+      bind byte-3, 76
+
+  firm ld1-post-report
+    verify-aarch64(ld1-post-code, default-verify-policy())
+
+  want not(ld1-post-report.passed)
+  want has-finding-kind(ld1-post-report, 'unbalanced-stack')
+
+  # `st1 {v0.16b}, [x29], #16` (`0x4C9F73A0`) post-index writes
+  # `x29`.
+  firm st1-post-code
+    make-a64-fp-frame
+      bind byte-0, 160
+      bind byte-1, 115
+      bind byte-2, 159
+      bind byte-3, 76
+
+  firm st1-post-report
+    verify-aarch64(st1-post-code, default-verify-policy())
+
+  want not(st1-post-report.passed)
+  want has-finding-kind(st1-post-report, 'unbalanced-stack')
+
+  # `fcvtzs x29, d0, #1` (`0x9E58FC1D`) writes `x29`
+  # (FP-to-fixed-point).
+  firm fcvtzs-code
+    make-a64-fp-frame
+      bind byte-0, 29
+      bind byte-1, 252
+      bind byte-2, 88
+      bind byte-3, 158
+
+  firm fcvtzs-report, verify-aarch64(fcvtzs-code, default-verify-policy())
+
+  want not(fcvtzs-report.passed)
+  want has-finding-kind(fcvtzs-report, 'unbalanced-stack')

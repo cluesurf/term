@@ -1,0 +1,266 @@
+# Explicit opt-in deterministic binary-tree and Neumaier
+# compensated floating-point reductions for `@term/math`.
+#
+# Implements Neumaier (1974) compensated summation, Higham
+# (1993) pairwise/tree summation, and canonical left-balanced
+# binary tree reductions (`largest-power-of-two-below` split
+# topology) so callers who explicitly invoke these APIs obtain
+# bit-for-bit reproducible IEEE-754 `f64` sums and associative
+# folds independent of chunking schedule.
+mark unstable
+
+load @term/base/float
+  find absolute
+  find is-finite
+
+load @term/base/list
+  find list
+
+# Return the largest power of two strictly below `count` (`2^k <
+# count <= 2^(k+1)`) for `count >= 2`, or `0` when `count <= 1`.
+# Defines the canonical left-subtree split point for
+# deterministic binary-tree reductions.
+task largest-power-of-two-below
+  take count, like number
+  like number
+
+  case is-maximum(count, 1)
+    back 0
+
+  flex power, 1
+  flex step, 0
+
+  walk case, is-below(step, 53)
+    fork
+      case is-below(power, subtract(count, power))
+        save power, multiply(power, 2)
+      miss back power
+
+    save step, add(step, 1)
+
+  back power
+
+# Neumaier (1974) compensated summation over
+# `values[start..stop)`. Preserves low-order bits across both
+# large-then-small and small-then-large magnitude transitions
+# while avoiding `NaN` poisoning on non-finite inputs.
+task neumaier-sum-range, mark private
+  take values, like list, like float
+  take start, like number
+  take stop, like number
+  like float
+
+  case is-minimum(start, stop)
+    back 0.0
+
+  flex total, values.get(start)
+  flex compensation, 0.0
+  flex index, add(start, 1)
+
+  walk case, is-below(index, stop)
+    firm item, values.get(index)
+    firm next-total, add(total, item)
+
+    fork
+      case is-finite(next-total)
+        fork
+          case is-minimum(absolute(total), absolute(item))
+            save compensation
+              add(compensation, add(subtract(total, next-total), item))
+          miss
+            save compensation
+              add(compensation, add(subtract(item, next-total), total))
+      miss
+        save compensation, 0.0
+
+    save total, next-total
+    save index, add(index, 1)
+
+  back add(total, compensation)
+
+# Explicit opt-in Neumaier (1974) compensated summation over all
+# elements of `values`.
+task neumaier-sum
+  take values, like list, like float
+  like float
+
+  back
+    neumaier-sum-range
+      bind values, values
+      bind start, 0
+      bind stop, values.length
+
+# Explicit opt-in deterministic binary-tree `f64` summation with
+# canonical left-balanced power-of-two splits and Neumaier
+# leaves (`<= 16` elements). Uses an O(log N) binary carry-chain
+# stack whose reduction tree is identical to recursively
+# splitting each span `[lo..hi)` at
+# `lo + largest-power-of-two-below(hi - lo)`.
+task canonical-tree-sum
+  take values, like list, like float
+  like float
+
+  firm total, values.length
+
+  case is-equal(total, 0)
+    back 0.0
+
+  case is-maximum(total, 16)
+    back
+      neumaier-sum-range
+        bind values, values
+        bind start, 0
+        bind stop, total
+
+  firm remainder, modulo(total, 16)
+  firm full-chunks, divide(subtract(total, remainder), 16)
+
+  flex stack-values, like list, like float
+    make list
+
+  flex stack-levels, like list, like number
+    make list
+
+  flex stack-depth, 0
+  flex chunk-index, 0
+
+  walk case, is-below(chunk-index, full-chunks)
+    firm chunk-start, multiply(chunk-index, 16)
+    firm chunk-stop, add(chunk-start, 16)
+
+    flex carry-value
+      neumaier-sum-range
+        bind values, values
+        bind start, chunk-start
+        bind stop, chunk-stop
+
+    flex carry-level, 0
+    flex merge-step, 0
+
+    walk case, is-below(merge-step, 64)
+      case is-equal(stack-depth, 0)
+        halt
+
+      firm top-index, subtract(stack-depth, 1)
+
+      case is-unequal(stack-levels.get(top-index), carry-level)
+        halt
+
+      firm left-value, stack-values.get(top-index)
+      save stack-depth, top-index
+      save carry-value, add(left-value, carry-value)
+      save carry-level, add(carry-level, 1)
+      save merge-step, add(merge-step, 1)
+
+    fork
+      case is-below(stack-depth, stack-values.length)
+        stack-values.set(stack-depth, carry-value)
+        stack-levels.set(stack-depth, carry-level)
+      miss
+        stack-values.push(carry-value)
+        stack-levels.push(carry-level)
+
+    save stack-depth, add(stack-depth, 1)
+    save chunk-index, add(chunk-index, 1)
+
+  # Fold any trailing partial leaf (< 16 elements) on top so
+  # right-to-left collapse matches the canonical split tree.
+  case is-above(remainder, 0)
+    firm tail-start, multiply(full-chunks, 16)
+
+    firm tail-value
+      neumaier-sum-range
+        bind values, values
+        bind start, tail-start
+        bind stop, total
+
+    fork
+      case is-below(stack-depth, stack-values.length)
+        stack-values.set(stack-depth, tail-value)
+      miss
+        stack-values.push(tail-value)
+
+    save stack-depth, add(stack-depth, 1)
+
+  # Collapse remaining power-of-two subtrees from right to left.
+  flex result, stack-values.get(subtract(stack-depth, 1))
+  flex collapse-step, 1
+
+  walk case, is-below(collapse-step, stack-depth)
+    firm left-index, subtract(subtract(stack-depth, 1), collapse-step)
+    save result, add(stack-values.get(left-index), result)
+    save collapse-step, add(collapse-step, 1)
+
+  back result
+
+# Explicit opt-in deterministic canonical binary-tree fold over
+# `values` for any associative `combine(left, right)` with
+# `identity`. Preserves strict left-to-right operand order and
+# matches the exact `largest-power-of-two-below` split tree.
+task canonical-tree-fold
+  suit item
+  take values, like list, like item
+  take identity, like item
+  take combine
+    like task
+      take left, like item
+      take right, like item
+      like item
+  like item
+
+  firm total, values.length
+
+  case is-equal(total, 0)
+    back identity
+  case is-equal(total, 1)
+    back values.get(0)
+
+  flex stack-values, like list, like item
+    make list
+
+  flex stack-levels, like list, like number
+    make list
+
+  flex stack-depth, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    flex carry-value, values.get(index)
+    flex carry-level, 0
+    flex merge-step, 0
+
+    walk case, is-below(merge-step, 64)
+      case is-equal(stack-depth, 0)
+        halt
+
+      firm top-index, subtract(stack-depth, 1)
+
+      case is-unequal(stack-levels.get(top-index), carry-level)
+        halt
+
+      firm left-value, stack-values.get(top-index)
+      save stack-depth, top-index
+      save carry-value, combine(left-value, carry-value)
+      save carry-level, add(carry-level, 1)
+      save merge-step, add(merge-step, 1)
+
+    fork
+      case is-below(stack-depth, stack-values.length)
+        stack-values.set(stack-depth, carry-value)
+        stack-levels.set(stack-depth, carry-level)
+      miss
+        stack-values.push(carry-value)
+        stack-levels.push(carry-level)
+
+    save stack-depth, add(stack-depth, 1)
+    save index, add(index, 1)
+
+  flex result, stack-values.get(subtract(stack-depth, 1))
+  flex collapse-step, 1
+
+  walk case, is-below(collapse-step, stack-depth)
+    firm left-index, subtract(subtract(stack-depth, 1), collapse-step)
+    save result, combine(stack-values.get(left-index), result)
+    save collapse-step, add(collapse-step, 1)
+
+  back result
