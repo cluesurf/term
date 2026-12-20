@@ -1,0 +1,2253 @@
+# Bitvector and Arithmetic Strength-Reduction Passes for
+# `@term/machine` Region-SSA TIR.
+#
+# Integer division, modulo, and bitvector strength-reduction
+# optimizations over `tir-module`:
+#
+# - Unsigned 32-bit constant division planning and evaluation
+#   (Granlund & Montgomery, PLDI 1994, and Warren, Hacker's Delight)
+# - Unsigned 32-bit direct constant modulo planning and
+#   evaluation (Lemire, Kaser & Kurz, SPE 2019 `fastmod`)
+# - Unsigned range-check fusion: `x >= lo && x <= hi` lowered
+#   to `(x - lo) <=u (hi - lo)` when `lo <= hi` and non-wrapping
+# - Interval-driven redundant bitmask elision: `x & mask` -> `x`
+#   when `0 <= x <= mask` and `mask = 2^k - 1`
+# - Constant-divisor unsigned `div`/`rem` strength reduction
+
+load @term/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./form
+  find tir-block
+  find tir-block-param
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-op-has-side-effects
+  find tir-op-uses
+  find tir-proof-fact
+  find tir-remap-op
+  find tir-remap-terminator
+  find tir-terminator
+  find tir-terminator-uses
+  find tir-type
+  find tir-type-is-integer
+  find tir-type-is-signed
+  find tir-type-maximum-int
+  find tir-type-minimum-int
+
+# ---- Public plans and optimization report forms ----
+
+# Strength-reduction plan for unsigned 32-bit division by a
+# non-zero constant divisor (`1 <= divisor <= 2^32 - 1`).
+form fast-udiv32-plan
+  link divisor, like number
+  link is-power-of-two, like boolean
+  link magic, like number
+  link shift, like number
+  link add-flag, like boolean
+
+# Direct constant-modulo plan for unsigned 32-bit remainder by a
+# non-zero constant divisor (`1 <= divisor <= 2^32 - 1`),
+# storing Lemire's 64-bit reciprocal `ceil(2^64 / divisor)` as
+# exact unsigned 32-bit `(reciprocal-high, reciprocal-low)`
+# limbs so calculations stay bit-exact across 53-bit JavaScript
+# and 64-bit native hosts.
+form fastmod32-plan
+  link divisor, like number
+  link is-power-of-two, like boolean
+  link shift, like number
+  link mask, like number
+  link reciprocal-high, like number
+  link reciprocal-low, like number
+
+# Fused unsigned range-check plan lowering `lo <= x <= hi` to
+# `(x - lo) <=u (hi - lo)`.
+form range-check-plan
+  link lower-bound, like number
+  link upper-bound, like number
+  link span, like number
+  link unsigned-type, like tir-type
+  link needs-subtract, like boolean
+
+# Telemetry counters returned by `optimize-tir-bitvec`.
+form bitvec-opt-report
+  link fused-range-checks, like number
+  link elided-masks, like number
+  link fast-divisions, like number
+  link fast-modulos, like number
+
+# Transformed `tir-module` paired with its `bitvec-opt-report`.
+form bitvec-opt-result
+  link module, like tir-module
+  link report, like bitvec-opt-report
+
+# ---- Exact 32-bit limb arithmetic (safe in 53-bit JS & 64-bit Rust) ----
+
+form u64-limbs, mark hide
+  link high, like number
+  link low, like number
+
+# Clamp a number to unsigned 32-bit range `[0, 2^32 - 1]`.
+task clamp-u32, mark private
+  take value, like number
+  like number
+
+  back bitwise-and(value, 4294967295)
+
+# Exact 32x32 -> 64-bit unsigned product split into unsigned
+# 32-bit `(high, low)` limbs. Every intermediate value stays
+# strictly below `2^33`.
+task multiply-u32-full, mark private
+  take left, like number
+  take right, like number
+  like u64-limbs
+
+  firm left-u32, clamp-u32(left)
+  firm right-u32, clamp-u32(right)
+  firm left-low, bitwise-and(left-u32, 65535)
+  firm left-high, unsigned-shift-right(left-u32, 16)
+  firm right-low, bitwise-and(right-u32, 65535)
+  firm right-high, unsigned-shift-right(right-u32, 16)
+  firm product-low, multiply(left-low, right-low)
+  firm product-mid-a, multiply(left-low, right-high)
+  firm product-mid-b, multiply(left-high, right-low)
+  firm product-high, multiply(left-high, right-high)
+
+  firm mid-sum
+    add unsigned-shift-right(product-low, 16)
+      add bitwise-and(product-mid-a, 65535), bitwise-and(product-mid-b, 65535)
+
+  firm low-result
+    add multiply(bitwise-and(mid-sum, 65535), 65536)
+      bitwise-and(product-low, 65535)
+
+  firm high-result
+    add product-high
+      add unsigned-shift-right(product-mid-a, 16)
+        add unsigned-shift-right(product-mid-b, 16)
+          unsigned-shift-right(mid-sum, 16)
+
+  back
+    make u64-limbs
+      bind high, high-result
+      bind low, low-result
+
+# High 32 bits of the exact 32x32 -> 64-bit unsigned product
+# `floor((left * right) / 2^32)`.
+task multiply-high-u32, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  firm full, multiply-u32-full(left, right)
+  back full.high
+
+# Compute `floor(((high * 2^32 + low) * factor) / 2^64)` where
+# `high`, `low`, and `factor` are unsigned 32-bit integers.
+task multiply-high-u64-by-u32, mark private
+  take high, like number
+  take low, like number
+  take factor, like number
+  like number
+
+  firm low-product, multiply-u32-full(low, factor)
+  firm high-product, multiply-u32-full(high, factor)
+  firm middle-sum, add(high-product.low, low-product.high)
+  flex carry, 0
+
+  case is-minimum(middle-sum, 4294967296)
+    save carry, 1
+
+  back add(high-product.high, carry)
+
+# Return true when `value` is a positive power of two
+# (`1, 2, 4, 8, ...`).
+task is-power-of-two, mark private
+  take value, like number
+  like boolean
+
+  case is-maximum(value, 0)
+    back false
+
+  back is-equal(bitwise-and(value, subtract(value, 1)), 0)
+
+# Return `k` such that `2^k == value` for a positive power of
+# two `value`.
+task power-of-two-shift, mark private
+  take value, like number
+  like number
+
+  flex remaining, value
+  flex shift-count, 0
+  flex step, 0
+
+  walk case, is-below(step, 64)
+    case is-above(remaining, 1)
+      save remaining, unsigned-shift-right(remaining, 1)
+      save shift-count, add(shift-count, 1)
+
+    save step, add(step, 1)
+
+  back shift-count
+
+# Return true when `value` is a contiguous low-bit mask
+# `2^k - 1` (`0, 1, 3, 7, 15, ...`) without overflowing 53-bit
+# safe integers or truncating values above 32 bits.
+task is-low-bit-mask, mark private
+  take value, like number
+  like boolean
+
+  case is-below(value, 0)
+    back false
+  case is-maximum(value, 2147483647)
+    back is-equal(bitwise-and(value, add(value, 1)), 0)
+
+  flex remaining, value
+  flex step, 0
+
+  walk case, and(is-above(remaining, 0), is-below(step, 64))
+    case is-unequal(modulo(remaining, 2), 1)
+      back false
+
+    save remaining, divide(remaining, 2)
+    save step, add(step, 1)
+
+  back is-equal(remaining, 0)
+
+# ---- Granlund-Montgomery unsigned 32-bit constant division ----
+
+# Compute the exact Granlund-Montgomery unsigned 32-bit constant
+# division plan for `divisor` in `[1, 2^32 - 1]`. Returns `none`
+# when `divisor` is out of range.
+task compute-fast-udiv32
+  take divisor, like number
+  like maybe, like fast-udiv32-plan
+
+  case
+    or
+      is-below(divisor, 1)
+      is-above(divisor, 4294967295)
+
+    back make none
+
+  case is-power-of-two(divisor)
+    firm plan
+      make fast-udiv32-plan
+        bind divisor, divisor
+        bind is-power-of-two, true
+        bind magic, 0
+        bind shift, power-of-two-shift(divisor)
+        bind add-flag, false
+
+    back make some, bind value, plan
+
+  # Non-power-of-two divisor `d >= 3`: Warren /
+  # Granlund-Montgomery shift-and-subtract iteration. Every
+  # variable stays below `2^33`, so all steps are exact in
+  # 53-bit JS and 64-bit Rust.
+  firm init-remainder, modulo(4294967296, divisor)
+  firm ceiling-dividend, subtract(subtract(4294967296, init-remainder), 1)
+
+  flex power, 31
+  flex quotient-one, divide(2147483648, ceiling-dividend)
+
+  flex remainder-one
+    subtract(2147483648, multiply(quotient-one, ceiling-dividend))
+
+  flex quotient-two, divide(2147483647, divisor)
+
+  flex remainder-two
+    subtract(2147483647, multiply(quotient-two, divisor))
+
+  flex converged, false
+
+  walk case, and(not(converged), is-below(power, 64))
+    save power, add(power, 1)
+    firm doubled-one, multiply(remainder-one, 2)
+
+    fork
+      case is-minimum(doubled-one, ceiling-dividend)
+        save quotient-one, add(multiply(quotient-one, 2), 1)
+        save remainder-one, subtract(doubled-one, ceiling-dividend)
+      miss
+        save quotient-one, multiply(quotient-one, 2)
+        save remainder-one, doubled-one
+
+    firm doubled-two-plus, add(multiply(remainder-two, 2), 1)
+
+    fork
+      case is-minimum(doubled-two-plus, divisor)
+        save quotient-two, add(multiply(quotient-two, 2), 1)
+        save remainder-two, subtract(doubled-two-plus, divisor)
+      miss
+        save quotient-two, multiply(quotient-two, 2)
+        save remainder-two, doubled-two-plus
+
+    firm delta, subtract(subtract(divisor, 1), remainder-two)
+
+    case
+      or
+        is-above(quotient-one, delta)
+        and
+          is-equal(quotient-one, delta)
+          is-above(remainder-one, 0)
+
+      save converged, true
+
+  firm multiplier, add(quotient-two, 1)
+  firm shift-amount, subtract(power, 32)
+
+  case is-minimum(multiplier, 4294967296)
+    firm plan
+      make fast-udiv32-plan
+        bind divisor, divisor
+        bind is-power-of-two, false
+        bind magic, subtract(multiplier, 4294967296)
+        bind shift, shift-amount
+        bind add-flag, true
+
+    back make some, bind value, plan
+
+  firm plan
+    make fast-udiv32-plan
+      bind divisor, divisor
+      bind is-power-of-two, false
+      bind magic, multiplier
+      bind shift, shift-amount
+      bind add-flag, false
+
+  back make some, bind value, plan
+
+# Evaluate a `fast-udiv32-plan` on unsigned 32-bit `dividend`
+# using only bit-shifts, unsigned 32-bit multiply-high, and
+# overflow-free averaging.
+task eval-fast-udiv32
+  take plan, like fast-udiv32-plan
+  take dividend, like number
+  like number
+
+  firm value, clamp-u32(dividend)
+
+  case plan.is-power-of-two
+    back unsigned-shift-right(value, plan.shift)
+
+  firm high-part, multiply-high-u32(value, plan.magic)
+
+  case plan.add-flag
+    firm difference, subtract(value, high-part)
+    firm half-diff, unsigned-shift-right(difference, 1)
+    firm averaged, add(high-part, half-diff)
+
+    back unsigned-shift-right(averaged, subtract(plan.shift, 1))
+
+  back unsigned-shift-right(high-part, plan.shift)
+
+# ---- Lemire `fastmod` unsigned 32-bit constant modulo ----
+
+# Compute
+# `floor((2^64 - 1) / divisor) + 1 = ceil(2^64 / divisor)` for
+# `2 <= divisor <= 2^32 - 1` using four exact 16-bit limb steps
+# (every intermediate value `< 2^48`, exact in 53-bit JS and
+# 64-bit Rust).
+task compute-lemire-reciprocal, mark private
+  take divisor, like number
+  like u64-limbs
+
+  flex remainder, 0
+  firm step-three, add(multiply(remainder, 65536), 65535)
+  firm digit-three, divide(step-three, divisor)
+  save remainder, subtract(step-three, multiply(digit-three, divisor))
+  firm step-two, add(multiply(remainder, 65536), 65535)
+  firm digit-two, divide(step-two, divisor)
+  save remainder, subtract(step-two, multiply(digit-two, divisor))
+  firm step-one, add(multiply(remainder, 65536), 65535)
+  firm digit-one, divide(step-one, divisor)
+  save remainder, subtract(step-one, multiply(digit-one, divisor))
+  firm step-zero, add(multiply(remainder, 65536), 65535)
+  firm digit-zero, divide(step-zero, divisor)
+  firm base-low, add(multiply(digit-one, 65536), digit-zero)
+  firm base-high, add(multiply(digit-three, 65536), digit-two)
+  firm incremented-low, add(base-low, 1)
+
+  case is-minimum(incremented-low, 4294967296)
+    back
+      make u64-limbs
+        bind high, add(base-high, 1)
+        bind low, subtract(incremented-low, 4294967296)
+
+  back
+    make u64-limbs
+      bind high, base-high
+      bind low, incremented-low
+
+# Compute the exact Lemire `fastmod` plan for unsigned 32-bit
+# `divisor` in `[1, 2^32 - 1]`. Returns `none` when `divisor` is
+# out of range.
+task compute-fastmod32
+  take divisor, like number
+  like maybe, like fastmod32-plan
+
+  case
+    or
+      is-below(divisor, 1)
+      is-above(divisor, 4294967295)
+
+    back make none
+
+  case is-equal(divisor, 1)
+    firm unit-plan
+      make fastmod32-plan
+        bind divisor, 1
+        bind is-power-of-two, true
+        bind shift, 0
+        bind mask, 0
+        bind reciprocal-high, 0
+        bind reciprocal-low, 0
+
+    back make some, bind value, unit-plan
+
+  firm reciprocal, compute-lemire-reciprocal(divisor)
+
+  case is-power-of-two(divisor)
+    firm power-plan
+      make fastmod32-plan
+        bind divisor, divisor
+        bind is-power-of-two, true
+        bind shift, power-of-two-shift(divisor)
+        bind mask, subtract(divisor, 1)
+        bind reciprocal-high, reciprocal.high
+        bind reciprocal-low, reciprocal.low
+
+    back make some, bind value, power-plan
+
+  firm general-plan
+    make fastmod32-plan
+      bind divisor, divisor
+      bind is-power-of-two, false
+      bind shift, 0
+      bind mask, 0
+      bind reciprocal-high, reciprocal.high
+      bind reciprocal-low, reciprocal.low
+
+  back make some, bind value, general-plan
+
+# Evaluate a `fastmod32-plan` on unsigned 32-bit `dividend`.
+# Uses bitwise masking for powers of two and Lemire's direct
+# `mul128_u32((c * n) mod 2^64, d)` computation otherwise.
+task eval-fastmod32
+  take plan, like fastmod32-plan
+  take dividend, like number
+  like number
+
+  firm value, clamp-u32(dividend)
+
+  case plan.is-power-of-two
+    back bitwise-and(value, plan.mask)
+
+  firm low-product, multiply-u32-full(plan.reciprocal-low, value)
+  firm high-product, multiply-u32-full(plan.reciprocal-high, value)
+  firm lowbits-low, low-product.low
+  firm lowbits-high, clamp-u32(add(low-product.high, high-product.low))
+
+  back
+    multiply-high-u64-by-u32
+      bind high, lowbits-high
+      bind low, lowbits-low
+      bind factor, plan.divisor
+
+# Evaluate Lemire's direct quotient `floor(c * dividend / 2^64)`
+# from a `fastmod32-plan` (`divisor >= 1`).
+task eval-fastmod-div32
+  take plan, like fastmod32-plan
+  take dividend, like number
+  like number
+
+  firm value, clamp-u32(dividend)
+
+  case plan.is-power-of-two
+    back unsigned-shift-right(value, plan.shift)
+
+  back
+    multiply-high-u64-by-u32
+      bind high, plan.reciprocal-high
+      bind low, plan.reciprocal-low
+      bind factor, value
+
+# ---- Unsigned range-check fusion planner ----
+
+# Map a width `<= 32` integer `tir-type` to the matching
+# unsigned `tir-type` of the same bit width. Excludes `i64` and
+# `u64` because TIR evaluation only wraps unsigned subtraction
+# at widths up to 32 bits.
+task unsigned-counterpart, mark private
+  take value-type, like tir-type
+  like maybe, like tir-type
+
+  sift value-type
+    case i8
+      back make some, bind value, make tir-type.u8
+    case u8
+      back make some, bind value, make tir-type.u8
+    case i16
+      back make some, bind value, make tir-type.u16
+    case u16
+      back make some, bind value, make tir-type.u16
+    case i32
+      back make some, bind value, make tir-type.u32
+    case u32
+      back make some, bind value, make tir-type.u32
+    miss back make none
+
+# Return `2^width` for an unsigned `tir-type` of width `<= 32`,
+# or `0` otherwise.
+task unsigned-width-modulus, mark private
+  take value-type, like tir-type
+  like number
+
+  sift value-type
+    case u8
+      back 256
+    case u16
+      back 65536
+    case u32
+      back 4294967296
+    miss back 0
+
+# Convert a lower-bound constant to its non-negative two's
+# complement unsigned representation modulo `2^width` so emitted
+# unsigned `const-int` values always lie in `[0, 2^width - 1]`.
+task mask-unsigned-bound, mark private
+  take value, like number
+  take unsigned-type, like tir-type
+  like number
+
+  case is-below(value, 0)
+    firm modulus, unsigned-width-modulus(unsigned-type)
+
+    case is-above(modulus, 0)
+      back add(value, modulus)
+
+  back value
+
+# Plan fusion of `lower-bound <= x <= upper-bound` into a single
+# unsigned comparison `(x - lower-bound) <=u span` for integer
+# widths up to 32 bits (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`).
+# Returns `none` for 64-bit or non-integer types, if
+# `lower-bound > upper-bound`, if either bound lies outside
+# `value-type`'s representable range, or if `upper-bound -
+# lower-bound` would overflow the unsigned width.
+task fuse-unsigned-range-check
+  take value-type, like tir-type
+  take lower-bound, like number
+  take upper-bound, like number
+  like maybe, like range-check-plan
+
+  case not(tir-type-is-integer(value-type))
+    back make none
+  case is-above(lower-bound, upper-bound)
+    back make none
+
+  firm type-min, tir-type-minimum-int(value-type)
+  firm type-max, tir-type-maximum-int(value-type)
+
+  case
+    or
+      is-below(lower-bound, type-min)
+      is-above(upper-bound, type-max)
+
+    back make none
+
+  firm maybe-unsigned, unsigned-counterpart(value-type)
+
+  sift maybe-unsigned
+    case none
+      back make none
+
+    case some
+      take value, name target-unsigned
+
+      firm unsigned-max, tir-type-maximum-int(target-unsigned)
+
+      # Guard against signed subtraction overflowing 53-bit safe
+      # integer range before forming `span = upper - lower`.
+      case
+        and
+          is-below(lower-bound, 0)
+          is-above(upper-bound, add(unsigned-max, lower-bound))
+
+        back make none
+
+      firm span, subtract(upper-bound, lower-bound)
+
+      case
+        or
+          is-below(span, 0)
+          is-above(span, unsigned-max)
+
+        back make none
+
+      firm is-signed-input, tir-type-is-signed(value-type)
+      firm needs-subtract, or(is-unequal(lower-bound, 0), is-signed-input)
+
+      firm plan
+        make range-check-plan
+          bind lower-bound, lower-bound
+          bind upper-bound, upper-bound
+          bind span, span
+          bind unsigned-type, target-unsigned
+          bind needs-subtract, needs-subtract
+
+      back make some, bind value, plan
+
+# ---- TIR bitvector optimization pass ----
+
+form bitvec-interval, mark hide
+  link has-minimum, like boolean
+  link minimum-value, like number
+  link has-maximum, like boolean
+  link maximum-value, like number
+
+form bound-constraint, mark hide
+  link subject-id, like number
+  link subject-type, like tir-type
+  link is-lower, like boolean
+  link is-unsigned, like boolean
+  link bound-value, like number
+
+form bitvec-counters
+  mark hide
+  mark shared
+  link fused-range-checks, like number
+  link elided-masks, like number
+  link fast-divisions, like number
+  link fast-modulos, like number
+
+task unknown-bitvec-interval, mark private
+  like bitvec-interval
+
+  back
+    make bitvec-interval
+      bind has-minimum, false
+      bind minimum-value, 0
+      bind has-maximum, false
+      bind maximum-value, 0
+
+task interval-from-type, mark private
+  take value-type, like tir-type
+  like bitvec-interval
+
+  sift value-type
+    case bool
+      back
+        make bitvec-interval
+          bind has-minimum, true
+          bind minimum-value, 0
+          bind has-maximum, true
+          bind maximum-value, 1
+
+    case u8
+      back
+        make bitvec-interval
+          bind has-minimum, true
+          bind minimum-value, 0
+          bind has-maximum, true
+          bind maximum-value, 255
+
+    case u16
+      back
+        make bitvec-interval
+          bind has-minimum, true
+          bind minimum-value, 0
+          bind has-maximum, true
+          bind maximum-value, 65535
+
+    case u32
+      back
+        make bitvec-interval
+          bind has-minimum, true
+          bind minimum-value, 0
+          bind has-maximum, true
+          bind maximum-value, 4294967295
+
+    case u64
+      back
+        make bitvec-interval
+          bind has-minimum, true
+          bind minimum-value, 0
+          bind has-maximum, false
+          bind maximum-value, 0
+
+    case i8
+      back
+        make bitvec-interval
+          bind has-minimum, true
+          bind minimum-value, subtract(0, 128)
+          bind has-maximum, true
+          bind maximum-value, 127
+
+    case i16
+      back
+        make bitvec-interval
+          bind has-minimum, true
+          bind minimum-value, subtract(0, 32768)
+          bind has-maximum, true
+          bind maximum-value, 32767
+
+    case i32
+      back
+        make bitvec-interval
+          bind has-minimum, true
+          bind minimum-value, subtract(0, 2147483648)
+          bind has-maximum, true
+          bind maximum-value, 2147483647
+
+    case i64
+      back unknown-bitvec-interval()
+    miss back unknown-bitvec-interval()
+
+task tighten-interval, mark private
+  take current, like bitvec-interval
+  take incoming, like bitvec-interval
+  like bitvec-interval
+
+  firm has-minimum, or(current.has-minimum, incoming.has-minimum)
+  flex minimum-value, current.minimum-value
+
+  fork
+    case and(current.has-minimum, incoming.has-minimum)
+      case is-above(incoming.minimum-value, current.minimum-value)
+        save minimum-value, incoming.minimum-value
+    case incoming.has-minimum
+      save minimum-value, incoming.minimum-value
+
+  firm has-maximum, or(current.has-maximum, incoming.has-maximum)
+  flex maximum-value, current.maximum-value
+
+  fork
+    case and(current.has-maximum, incoming.has-maximum)
+      case is-below(incoming.maximum-value, current.maximum-value)
+        save maximum-value, incoming.maximum-value
+    case incoming.has-maximum
+      save maximum-value, incoming.maximum-value
+
+  back
+    make bitvec-interval
+      bind has-minimum, has-minimum
+      bind minimum-value, minimum-value
+      bind has-maximum, has-maximum
+      bind maximum-value, maximum-value
+
+task is-unsigned-tir-type, mark private
+  take value-type, like tir-type
+  like boolean
+
+  sift value-type
+    case u8
+      back true
+    case u16
+      back true
+    case u32
+      back true
+    case u64
+      back true
+    miss back false
+
+task is-up-to-u32-unsigned, mark private
+  take value-type, like tir-type
+  like boolean
+
+  sift value-type
+    case u8
+      back true
+    case u16
+      back true
+    case u32
+      back true
+    miss back false
+
+# Resolve a chain of value substitutions.
+task resolve-substitution, mark private
+  take substitutions
+    like hash
+      like number
+      like number
+  take value-id, like number
+  like number
+
+  flex current, value-id
+  flex steps, 0
+
+  walk case
+    and
+      substitutions.has(current)
+      is-below(steps, 64)
+
+    firm next-id, substitutions.get-or(current, current)
+
+    case is-equal(next-id, current)
+      back current
+
+    save current, next-id
+    save steps, add(steps, 1)
+
+  back current
+
+# Extract a normalized inclusive bound constraint (`x >= bound`
+# or `x <= bound`) from a comparison instruction.
+task extract-range-bound, mark private
+  take instructions-by-id
+    like hash
+      like number
+      like tir-instruction
+  take constant-ints
+    like hash
+      like number
+      like number
+  take value-types
+    like hash
+      like number
+      like tir-type
+  take comparison-id, like number
+  like maybe, like bound-constraint
+
+  case not(instructions-by-id.has(comparison-id))
+    back make none
+
+  firm comparison, instructions-by-id.get(comparison-id)
+
+  sift comparison.op
+    case cmp-uge
+      take left
+      take right
+
+      back
+        classify-bound-pair
+          bind left, left
+          bind right, right
+          bind is-unsigned, true
+          bind is-strict, false
+          bind left-is-greater, true
+          bind constant-ints, constant-ints
+          bind value-types, value-types
+
+    case cmp-ule
+      take left
+      take right
+
+      back
+        classify-bound-pair
+          bind left, left
+          bind right, right
+          bind is-unsigned, true
+          bind is-strict, false
+          bind left-is-greater, false
+          bind constant-ints, constant-ints
+          bind value-types, value-types
+
+    case cmp-ugt
+      take left
+      take right
+
+      back
+        classify-bound-pair
+          bind left, left
+          bind right, right
+          bind is-unsigned, true
+          bind is-strict, true
+          bind left-is-greater, true
+          bind constant-ints, constant-ints
+          bind value-types, value-types
+
+    case cmp-ult
+      take left
+      take right
+
+      back
+        classify-bound-pair
+          bind left, left
+          bind right, right
+          bind is-unsigned, true
+          bind is-strict, true
+          bind left-is-greater, false
+          bind constant-ints, constant-ints
+          bind value-types, value-types
+
+    case cmp-ge
+      take left
+      take right
+
+      back
+        classify-bound-pair
+          bind left, left
+          bind right, right
+          bind is-unsigned, false
+          bind is-strict, false
+          bind left-is-greater, true
+          bind constant-ints, constant-ints
+          bind value-types, value-types
+
+    case cmp-le
+      take left
+      take right
+
+      back
+        classify-bound-pair
+          bind left, left
+          bind right, right
+          bind is-unsigned, false
+          bind is-strict, false
+          bind left-is-greater, false
+          bind constant-ints, constant-ints
+          bind value-types, value-types
+
+    case cmp-gt
+      take left
+      take right
+
+      back
+        classify-bound-pair
+          bind left, left
+          bind right, right
+          bind is-unsigned, false
+          bind is-strict, true
+          bind left-is-greater, true
+          bind constant-ints, constant-ints
+          bind value-types, value-types
+
+    case cmp-lt
+      take left
+      take right
+
+      back
+        classify-bound-pair
+          bind left, left
+          bind right, right
+          bind is-unsigned, false
+          bind is-strict, true
+          bind left-is-greater, false
+          bind constant-ints, constant-ints
+          bind value-types, value-types
+
+    miss back make none
+
+task classify-bound-pair, mark private
+  take left, like number
+  take right, like number
+  take is-unsigned, like boolean
+  take is-strict, like boolean
+  take left-is-greater, like boolean
+  take constant-ints
+    like hash
+      like number
+      like number
+  take value-types
+    like hash
+      like number
+      like tir-type
+  like maybe, like bound-constraint
+
+  firm left-is-const, constant-ints.has(left)
+  firm right-is-const, constant-ints.has(right)
+
+  # Require exactly one constant and one SSA subject.
+  case is-equal(left-is-const, right-is-const)
+    back make none
+
+  flex subject-id, left
+  flex raw-bound, 0
+  flex is-lower, left-is-greater
+
+  fork
+    case right-is-const
+      save subject-id, left
+      save raw-bound, constant-ints.get-or(right, 0)
+      save is-lower, left-is-greater
+    miss
+      save subject-id, right
+      save raw-bound, constant-ints.get-or(left, 0)
+      save is-lower, not(left-is-greater)
+
+  case not(value-types.has(subject-id))
+    back make none
+
+  firm subject-type, value-types.get(subject-id)
+
+  case not(tir-type-is-integer(subject-type))
+    back make none
+
+  firm type-is-unsigned, is-unsigned-tir-type(subject-type)
+
+  case is-unequal(type-is-unsigned, is-unsigned)
+    back make none
+
+  firm type-min, tir-type-minimum-int(subject-type)
+  firm type-max, tir-type-maximum-int(subject-type)
+  flex adjusted-bound, raw-bound
+
+  case is-strict
+    fork
+      case is-lower
+        case is-minimum(raw-bound, type-max)
+          back make none
+
+        save adjusted-bound, add(raw-bound, 1)
+      miss
+        case is-maximum(raw-bound, type-min)
+          back make none
+
+        save adjusted-bound, subtract(raw-bound, 1)
+
+  firm constraint
+    make bound-constraint
+      bind subject-id, subject-id
+      bind subject-type, subject-type
+      bind is-lower, is-lower
+      bind is-unsigned, is-unsigned
+      bind bound-value, adjusted-bound
+
+  back make some, bind value, constraint
+
+# Emit TIR instructions computing the Granlund-Montgomery
+# unsigned quotient `dividend / plan.divisor` into `result-id`,
+# returning the updated `next-value-id`.
+task emit-fast-udiv32-sequence, mark private
+  take target-list, like list, like tir-instruction
+  take dividend-id, like number
+  take result-id, like number
+  take result-type, like tir-type
+  take plan, like fast-udiv32-plan
+  take start-value-id, like number
+  take source-label, like text
+  like number
+
+  flex next-id, start-value-id
+  firm u64-type, make tir-type.u64
+  firm u32-type, make tir-type.u32
+  firm extended-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, extended-id
+      bind result-type, u64-type
+      bind op
+        make tir-op.zext
+          bind operand, dividend-id
+          bind target-type, u64-type
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm magic-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, magic-id
+      bind result-type, u64-type
+      bind op
+        make tir-op.const-int
+          bind value, plan.magic
+          bind result-type, u64-type
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm product-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, product-id
+      bind result-type, u64-type
+      bind op
+        make tir-op.mul-unchecked
+          bind left, extended-id
+          bind right, magic-id
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  case not(plan.add-flag)
+    firm total-shift-id, next-id
+    save next-id, add(next-id, 1)
+
+    target-list.push
+      make tir-instruction
+        bind result, total-shift-id
+        bind result-type, u64-type
+        bind op
+          make tir-op.const-int
+            bind value, add(32, plan.shift)
+            bind result-type, u64-type
+        bind proof-proven-safe, true
+        bind source-label, source-label
+
+    firm shifted-id, next-id
+    save next-id, add(next-id, 1)
+
+    target-list.push
+      make tir-instruction
+        bind result, shifted-id
+        bind result-type, u64-type
+        bind op
+          make tir-op.shr-unsigned
+            bind left, product-id
+            bind right, total-shift-id
+        bind proof-proven-safe, true
+        bind source-label, source-label
+
+    target-list.push
+      make tir-instruction
+        bind result, result-id
+        bind result-type, result-type
+        bind op
+          make tir-op.trunc
+            bind operand, shifted-id
+            bind target-type, result-type
+        bind proof-proven-safe, true
+        bind source-label, source-label
+
+    back next-id
+
+  # `add-flag == true`: `hi = prod >>> 32`,
+  # `q = (hi + ((n - hi) >>> 1)) >>> (shift - 1)`.
+  firm shift-32-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, shift-32-id
+      bind result-type, u64-type
+      bind op
+        make tir-op.const-int
+          bind value, 32
+          bind result-type, u64-type
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm high-64-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, high-64-id
+      bind result-type, u64-type
+      bind op
+        make tir-op.shr-unsigned
+          bind left, product-id
+          bind right, shift-32-id
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm high-32-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, high-32-id
+      bind result-type, u32-type
+      bind op
+        make tir-op.trunc
+          bind operand, high-64-id
+          bind target-type, u32-type
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm dividend-32-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, dividend-32-id
+      bind result-type, u32-type
+      bind op
+        make tir-op.zext
+          bind operand, dividend-id
+          bind target-type, u32-type
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm diff-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, diff-id
+      bind result-type, u32-type
+      bind op
+        make tir-op.sub-unchecked
+          bind left, dividend-32-id
+          bind right, high-32-id
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm one-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, one-id
+      bind result-type, u32-type
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, u32-type
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm half-diff-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, half-diff-id
+      bind result-type, u32-type
+      bind op
+        make tir-op.shr-unsigned
+          bind left, diff-id
+          bind right, one-id
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm sum-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, sum-id
+      bind result-type, u32-type
+      bind op
+        make tir-op.add-unchecked
+          bind left, high-32-id
+          bind right, half-diff-id
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm post-shift-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, post-shift-id
+      bind result-type, u32-type
+      bind op
+        make tir-op.const-int
+          bind value, subtract(plan.shift, 1)
+          bind result-type, u32-type
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  firm final-32-id, next-id
+  save next-id, add(next-id, 1)
+
+  target-list.push
+    make tir-instruction
+      bind result, final-32-id
+      bind result-type, u32-type
+      bind op
+        make tir-op.shr-unsigned
+          bind left, sum-id
+          bind right, post-shift-id
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  target-list.push
+    make tir-instruction
+      bind result, result-id
+      bind result-type, result-type
+      bind op
+        make tir-op.trunc
+          bind operand, final-32-id
+          bind target-type, result-type
+      bind proof-proven-safe, true
+      bind source-label, source-label
+
+  back next-id
+
+# Try strength-reducing an unsigned constant division
+# (`div-unchecked` or `div-checked`). Returns updated
+# `next-value-id` (`>= 0`) when rewritten, or `-1` if untouched.
+task try-reduce-unsigned-division, mark private
+  take target-list, like list, like tir-instruction
+  take instruction, like tir-instruction
+  take left, like number
+  take right, like number
+  take constant-ints
+    like hash
+      like number
+      like number
+  take substitutions
+    like hash
+      like number
+      like number
+  take start-value-id, like number
+  like number
+
+  case
+    or
+      not(is-unsigned-tir-type(instruction.result-type))
+      not(constant-ints.has(right))
+
+    back subtract(0, 1)
+
+  firm divisor-value, constant-ints.get-or(right, 0)
+
+  case is-equal(divisor-value, 1)
+    substitutions.set(instruction.result, left)
+    back start-value-id
+
+  case is-power-of-two(divisor-value)
+    firm shift-const-id, start-value-id
+
+    target-list.push
+      make tir-instruction
+        bind result, shift-const-id
+        bind result-type, instruction.result-type
+        bind op
+          make tir-op.const-int
+            bind value, power-of-two-shift(divisor-value)
+            bind result-type, instruction.result-type
+        bind proof-proven-safe, true
+        bind source-label, instruction.source-label
+
+    target-list.push
+      make tir-instruction
+        bind result, instruction.result
+        bind result-type, instruction.result-type
+        bind op
+          make tir-op.shr-unsigned
+            bind left, left
+            bind right, shift-const-id
+        bind proof-proven-safe, true
+        bind source-label, instruction.source-label
+
+    back add(start-value-id, 1)
+
+  case
+    and
+      is-up-to-u32-unsigned(instruction.result-type)
+      is-above(divisor-value, 2)
+      is-maximum(divisor-value, 4294967295)
+
+    sift compute-fast-udiv32(divisor-value)
+      case some
+        take value, name plan
+
+        back
+          emit-fast-udiv32-sequence
+            bind target-list, target-list
+            bind dividend-id, left
+            bind result-id, instruction.result
+            bind result-type, instruction.result-type
+            bind plan, plan
+            bind start-value-id, start-value-id
+            bind source-label, instruction.source-label
+
+      case none
+        back subtract(0, 1)
+
+  back subtract(0, 1)
+
+# Try strength-reducing an unsigned constant remainder
+# (`rem-unchecked` or `rem-checked`). Returns updated
+# `next-value-id` (`>= 0`) when rewritten, or `-1` if untouched.
+task try-reduce-unsigned-remainder, mark private
+  take target-list, like list, like tir-instruction
+  take instruction, like tir-instruction
+  take left, like number
+  take right, like number
+  take constant-ints
+    like hash
+      like number
+      like number
+  take start-value-id, like number
+  like number
+
+  case
+    or
+      not(is-unsigned-tir-type(instruction.result-type))
+      not(constant-ints.has(right))
+
+    back subtract(0, 1)
+
+  firm divisor-value, constant-ints.get-or(right, 0)
+
+  case is-equal(divisor-value, 1)
+    target-list.push
+      make tir-instruction
+        bind result, instruction.result
+        bind result-type, instruction.result-type
+        bind op
+          make tir-op.const-int
+            bind value, 0
+            bind result-type, instruction.result-type
+        bind proof-proven-safe, true
+        bind source-label, instruction.source-label
+
+    back start-value-id
+
+  case is-power-of-two(divisor-value)
+    firm mask-const-id, start-value-id
+
+    target-list.push
+      make tir-instruction
+        bind result, mask-const-id
+        bind result-type, instruction.result-type
+        bind op
+          make tir-op.const-int
+            bind value, subtract(divisor-value, 1)
+            bind result-type, instruction.result-type
+        bind proof-proven-safe, true
+        bind source-label, instruction.source-label
+
+    target-list.push
+      make tir-instruction
+        bind result, instruction.result
+        bind result-type, instruction.result-type
+        bind op
+          make tir-op.bit-and
+            bind left, left
+            bind right, mask-const-id
+        bind proof-proven-safe, true
+        bind source-label, instruction.source-label
+
+    back add(start-value-id, 1)
+
+  case
+    and
+      is-up-to-u32-unsigned(instruction.result-type)
+      is-above(divisor-value, 2)
+      is-maximum(divisor-value, 4294967295)
+
+    sift compute-fast-udiv32(divisor-value)
+      case some
+        take value, name plan
+
+        flex next-id, start-value-id
+        firm quotient-id, next-id
+        save next-id, add(next-id, 1)
+
+        save next-id
+          emit-fast-udiv32-sequence
+            bind target-list, target-list
+            bind dividend-id, left
+            bind result-id, quotient-id
+            bind result-type, instruction.result-type
+            bind plan, plan
+            bind start-value-id, next-id
+            bind source-label, instruction.source-label
+
+        firm divisor-const-id, next-id
+        save next-id, add(next-id, 1)
+
+        target-list.push
+          make tir-instruction
+            bind result, divisor-const-id
+            bind result-type, instruction.result-type
+            bind op
+              make tir-op.const-int
+                bind value, divisor-value
+                bind result-type, instruction.result-type
+            bind proof-proven-safe, true
+            bind source-label, instruction.source-label
+
+        firm multiple-id, next-id
+        save next-id, add(next-id, 1)
+
+        target-list.push
+          make tir-instruction
+            bind result, multiple-id
+            bind result-type, instruction.result-type
+            bind op
+              make tir-op.mul-unchecked
+                bind left, quotient-id
+                bind right, divisor-const-id
+            bind proof-proven-safe, true
+            bind source-label, instruction.source-label
+
+        target-list.push
+          make tir-instruction
+            bind result, instruction.result
+            bind result-type, instruction.result-type
+            bind op
+              make tir-op.sub-unchecked
+                bind left, left
+                bind right, multiple-id
+            bind proof-proven-safe, true
+            bind source-label, instruction.source-label
+
+        back next-id
+
+      case none
+        back subtract(0, 1)
+
+  back subtract(0, 1)
+
+# Remove dead pure instructions whose results are no longer
+# referenced anywhere in `function`.
+task prune-dead-pure-instructions, mark private
+  take function, like tir-function
+  like tir-function
+
+  flex live-values
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk tir-terminator-uses(block.terminator)
+      take used-id
+
+      live-values.set(used-id, true)
+
+    walk block.instructions
+      take instruction
+
+      case tir-op-has-side-effects(instruction.op)
+        walk tir-op-uses(instruction.op)
+          take used-id
+
+          live-values.set(used-id, true)
+
+  flex changed, true
+  flex iteration, 0
+
+  walk case, and(changed, is-below(iteration, 32))
+    save changed, false
+    save iteration, add(iteration, 1)
+
+    walk function.blocks
+      take block
+
+      walk block.instructions
+        take instruction
+
+        case
+          and
+            is-minimum(instruction.result, 0)
+            live-values.get-or(instruction.result, false)
+
+          walk tir-op-uses(instruction.op)
+            take used-id
+
+            case not(live-values.get-or(used-id, false))
+              live-values.set(used-id, true)
+
+              save changed, true
+
+  flex cleaned-blocks, make list
+
+  walk function.blocks
+    take block
+
+    flex kept-instructions, make list
+
+    walk block.instructions
+      take instruction
+
+      firm is-live
+        and
+          is-minimum(instruction.result, 0)
+          live-values.get-or(instruction.result, false)
+
+      firm must-keep
+        or
+          is-live
+          tir-op-has-side-effects(instruction.op)
+
+      case must-keep
+        kept-instructions.push(instruction)
+
+    cleaned-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, kept-instructions
+        bind terminator, block.terminator
+
+  back
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, cleaned-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+# Optimize a single `tir-function` for range-check fusion,
+# interval-driven mask elision, and constant-divisor unsigned
+# `div`/`rem` strength reduction.
+task optimize-bitvec-function, mark private
+  take function, like tir-function
+  take counters, like bitvec-counters
+  like tir-function
+
+  flex constant-ints
+    like hash
+      like number
+      like number
+    make hash
+
+  flex value-types
+    like hash
+      like number
+      like tir-type
+    make hash
+
+  flex instructions-by-id
+    like hash
+      like number
+      like tir-instruction
+    make hash
+
+  flex intervals
+    like hash
+      like number
+      like bitvec-interval
+    make hash
+
+  # 1. Seed types and type-derived intervals for function and
+  # block parameters.
+  walk function.parameters
+    take parameter
+
+    value-types.set(parameter.value-id, parameter.param-type)
+
+    intervals.set parameter.value-id
+      interval-from-type(parameter.param-type)
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take parameter
+
+      value-types.set(parameter.value-id, parameter.param-type)
+
+      intervals.set parameter.value-id
+        interval-from-type(parameter.param-type)
+
+  # 2. Seed explicit `proof-facts` intervals.
+  walk function.proof-facts
+    take fact
+
+    flex has-minimum, fact.has-minimum
+    flex minimum-value, fact.minimum-value
+
+    case and(fact.non-negative, not(has-minimum))
+      save has-minimum, true
+      save minimum-value, 0
+
+    case
+      and
+        fact.non-negative
+        is-below(minimum-value, 0)
+
+      save minimum-value, 0
+
+    firm incoming
+      make bitvec-interval
+        bind has-minimum, has-minimum
+        bind minimum-value, minimum-value
+        bind has-maximum, fact.has-maximum
+        bind maximum-value, fact.maximum-value
+
+    firm existing
+      intervals.get-or(fact.value-id, unknown-bitvec-interval())
+
+    intervals.set(fact.value-id, tighten-interval(existing, incoming))
+
+  # 3. Collect instruction index, constants, and propagated
+  # interval facts.
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      case is-minimum(instruction.result, 0)
+        value-types.set(instruction.result, instruction.result-type)
+        instructions-by-id.set(instruction.result, instruction)
+
+        firm type-interval, interval-from-type(instruction.result-type)
+
+        firm existing
+          intervals.get-or(instruction.result, unknown-bitvec-interval())
+
+        intervals.set instruction.result
+          tighten-interval(existing, type-interval)
+
+        sift instruction.op
+          case const-int
+            take value
+
+            constant-ints.set(instruction.result, value)
+
+            firm point-interval
+              make bitvec-interval
+                bind has-minimum, true
+                bind minimum-value, value
+                bind has-maximum, true
+                bind maximum-value, value
+
+            intervals.set(instruction.result, point-interval)
+
+          case copy
+            take source
+
+            firm source-interval
+              intervals.get-or(source, unknown-bitvec-interval())
+
+            firm current-interval
+              intervals.get-or(instruction.result, unknown-bitvec-interval())
+
+            intervals.set instruction.result
+              tighten-interval(current-interval, source-interval)
+
+          case zext
+            take operand
+
+            firm operand-interval
+              intervals.get-or(operand, unknown-bitvec-interval())
+
+            case
+              and
+                operand-interval.has-minimum
+                is-minimum(operand-interval.minimum-value, 0)
+
+              firm current-interval
+                intervals.get-or(instruction.result, unknown-bitvec-interval())
+
+              intervals.set instruction.result
+                tighten-interval(current-interval, operand-interval)
+
+          case bit-and
+            take left
+            take right
+
+            flex mask-bound, subtract(0, 1)
+
+            case
+              and
+                constant-ints.has(right)
+                is-minimum(constant-ints.get-or(right, subtract(0, 1)), 0)
+
+              save mask-bound, constant-ints.get-or(right, 0)
+
+            case
+              and
+                constant-ints.has(left)
+                is-minimum(constant-ints.get-or(left, subtract(0, 1)), 0)
+
+              firm left-mask, constant-ints.get-or(left, 0)
+
+              case
+                or
+                  is-below(mask-bound, 0)
+                  is-below(left-mask, mask-bound)
+
+                save mask-bound, left-mask
+
+            case is-minimum(mask-bound, 0)
+              firm masked-interval
+                make bitvec-interval
+                  bind has-minimum, true
+                  bind minimum-value, 0
+                  bind has-maximum, true
+                  bind maximum-value, mask-bound
+
+              firm current-interval
+                intervals.get-or(instruction.result, unknown-bitvec-interval())
+
+              intervals.set instruction.result
+                tighten-interval(current-interval, masked-interval)
+
+          case shr-unsigned
+            take left
+            take right
+
+            case constant-ints.has(right)
+              firm shift-amount, constant-ints.get-or(right, 0)
+              firm left-interval, intervals.get-or(left, unknown-bitvec-interval())
+
+              case
+                and
+                  is-minimum(shift-amount, 0)
+                  is-below(shift-amount, 53)
+                  left-interval.has-minimum
+                  is-minimum(left-interval.minimum-value, 0)
+                  left-interval.has-maximum
+
+                firm shifted-interval
+                  make bitvec-interval
+                    bind has-minimum, true
+                    bind minimum-value, 0
+                    bind has-maximum, true
+                    bind maximum-value
+                      unsigned-shift-right(left-interval.maximum-value, shift-amount)
+
+                firm current-interval
+                  intervals.get-or(instruction.result, unknown-bitvec-interval())
+
+                intervals.set instruction.result
+                  tighten-interval(current-interval, shifted-interval)
+
+          case rem-unchecked
+            take left
+            take right
+
+            case constant-ints.has(right)
+              firm divisor-value, constant-ints.get-or(right, 0)
+              firm left-interval, intervals.get-or(left, unknown-bitvec-interval())
+
+              case
+                and
+                  is-above(divisor-value, 0)
+                  left-interval.has-minimum
+                  is-minimum(left-interval.minimum-value, 0)
+
+                firm rem-interval
+                  make bitvec-interval
+                    bind has-minimum, true
+                    bind minimum-value, 0
+                    bind has-maximum, true
+                    bind maximum-value, subtract(divisor-value, 1)
+
+                firm current-interval
+                  intervals.get-or(instruction.result, unknown-bitvec-interval())
+
+                intervals.set instruction.result
+                  tighten-interval(current-interval, rem-interval)
+
+          case rem-checked
+            take left
+            take right
+
+            case constant-ints.has(right)
+              firm divisor-value, constant-ints.get-or(right, 0)
+              firm left-interval, intervals.get-or(left, unknown-bitvec-interval())
+
+              case
+                and
+                  is-above(divisor-value, 0)
+                  left-interval.has-minimum
+                  is-minimum(left-interval.minimum-value, 0)
+
+                firm rem-interval
+                  make bitvec-interval
+                    bind has-minimum, true
+                    bind minimum-value, 0
+                    bind has-maximum, true
+                    bind maximum-value, subtract(divisor-value, 1)
+
+                firm current-interval
+                  intervals.get-or(instruction.result, unknown-bitvec-interval())
+
+                intervals.set instruction.result
+                  tighten-interval(current-interval, rem-interval)
+
+          miss turn next
+
+  # 4. Rewrite blocks with range-check fusion, mask elision, and
+  # constant-divisor strength reduction.
+  flex next-value-id, function.next-value-id
+
+  flex substitutions
+    like hash
+      like number
+      like number
+    make hash
+
+  flex rewritten-blocks, make list
+  flex made-change, false
+
+  walk function.blocks
+    take block
+
+    flex next-instructions, make list
+
+    walk block.instructions
+      take instruction
+
+      flex handled, false
+
+      sift instruction.op
+        # 4a. Range-check fusion: `bool-and(x >= lo, x <= hi)`
+        # -> `(x - lo) <=u (hi - lo)`.
+        case bool-and
+          take left
+          take right
+
+          firm left-bound
+            extract-range-bound
+              bind instructions-by-id, instructions-by-id
+              bind constant-ints, constant-ints
+              bind value-types, value-types
+              bind comparison-id, left
+
+          firm right-bound
+            extract-range-bound
+              bind instructions-by-id, instructions-by-id
+              bind constant-ints, constant-ints
+              bind value-types, value-types
+              bind comparison-id, right
+
+          sift left-bound
+            case some
+              take value, name first-bound
+
+              sift right-bound
+                case some
+                  take value, name second-bound
+
+                  case
+                    and
+                      is-equal(first-bound.subject-id, second-bound.subject-id)
+                      is-unequal(first-bound.is-lower, second-bound.is-lower)
+                      is-equal(first-bound.is-unsigned, second-bound.is-unsigned)
+
+                    flex lower-value, first-bound.bound-value
+                    flex upper-value, second-bound.bound-value
+
+                    case not(first-bound.is-lower)
+                      save lower-value, second-bound.bound-value
+                      save upper-value, first-bound.bound-value
+
+                    firm plan-opt
+                      fuse-unsigned-range-check
+                        bind value-type, first-bound.subject-type
+                        bind lower-bound, lower-value
+                        bind upper-bound, upper-value
+
+                    sift plan-opt
+                      case some
+                        take value, name plan
+
+                        flex compared-id, first-bound.subject-id
+
+                        case plan.needs-subtract
+                          firm lower-const-id, next-value-id
+                          save next-value-id, add(next-value-id, 1)
+
+                          firm unsigned-lower
+                            mask-unsigned-bound(plan.lower-bound, plan.unsigned-type)
+
+                          next-instructions.push
+                            make tir-instruction
+                              bind result, lower-const-id
+                              bind result-type, plan.unsigned-type
+                              bind op
+                                make tir-op.const-int
+                                  bind value, unsigned-lower
+                                  bind result-type, plan.unsigned-type
+                              bind proof-proven-safe, true
+                              bind source-label, instruction.source-label
+
+                          firm diff-id, next-value-id
+                          save next-value-id, add(next-value-id, 1)
+
+                          next-instructions.push
+                            make tir-instruction
+                              bind result, diff-id
+                              bind result-type, plan.unsigned-type
+                              bind op
+                                make tir-op.sub-unchecked
+                                  bind left, first-bound.subject-id
+                                  bind right, lower-const-id
+                              bind proof-proven-safe, true
+                              bind source-label, instruction.source-label
+
+                          save compared-id, diff-id
+
+                        firm span-const-id, next-value-id
+                        save next-value-id, add(next-value-id, 1)
+
+                        next-instructions.push
+                          make tir-instruction
+                            bind result, span-const-id
+                            bind result-type, plan.unsigned-type
+                            bind op
+                              make tir-op.const-int
+                                bind value, plan.span
+                                bind result-type, plan.unsigned-type
+                            bind proof-proven-safe, true
+                            bind source-label, instruction.source-label
+
+                        next-instructions.push
+                          make tir-instruction
+                            bind result, instruction.result
+                            bind result-type, make tir-type.bool
+                            bind op
+                              make tir-op.cmp-ule
+                                bind left, compared-id
+                                bind right, span-const-id
+                            bind proof-proven-safe, true
+                            bind source-label, instruction.source-label
+
+                        save counters.fused-range-checks
+                          add(counters.fused-range-checks, 1)
+
+                        save handled, true
+                        save made-change, true
+
+                      case none
+                        save handled, false
+
+                case none
+                  save handled, false
+
+            case none
+              save handled, false
+
+        # 4b. Interval-driven redundant mask elision: `x & mask`
+        # -> `x` when `0 <= x <= mask` and `mask = 2^k - 1`.
+        case bit-and
+          take left
+          take right
+
+          case constant-ints.has(right)
+            firm mask-value, constant-ints.get-or(right, subtract(0, 1))
+            firm subject-interval, intervals.get-or(left, unknown-bitvec-interval())
+
+            case
+              and
+                is-low-bit-mask(mask-value)
+                subject-interval.has-minimum
+                is-minimum(subject-interval.minimum-value, 0)
+                subject-interval.has-maximum
+                is-maximum(subject-interval.maximum-value, mask-value)
+
+              substitutions.set(instruction.result, left)
+
+              save counters.elided-masks, add(counters.elided-masks, 1)
+              save handled, true
+              save made-change, true
+
+          case and(not(handled), constant-ints.has(left))
+            firm mask-value, constant-ints.get-or(left, subtract(0, 1))
+
+            firm subject-interval
+              intervals.get-or(right, unknown-bitvec-interval())
+
+            case
+              and
+                is-low-bit-mask(mask-value)
+                subject-interval.has-minimum
+                is-minimum(subject-interval.minimum-value, 0)
+                subject-interval.has-maximum
+                is-maximum(subject-interval.maximum-value, mask-value)
+
+              substitutions.set(instruction.result, right)
+
+              save counters.elided-masks, add(counters.elided-masks, 1)
+              save handled, true
+              save made-change, true
+
+        # 4c. Constant-divisor unsigned division strength
+        # reduction.
+        case div-unchecked
+          take left
+          take right
+
+          firm reduced-next
+            try-reduce-unsigned-division
+              bind target-list, next-instructions
+              bind instruction, instruction
+              bind left, left
+              bind right, right
+              bind constant-ints, constant-ints
+              bind substitutions, substitutions
+              bind start-value-id, next-value-id
+
+          case is-minimum(reduced-next, 0)
+            save next-value-id, reduced-next
+            save counters.fast-divisions, add(counters.fast-divisions, 1)
+            save handled, true
+            save made-change, true
+
+        case div-checked
+          take left
+          take right
+
+          firm reduced-next
+            try-reduce-unsigned-division
+              bind target-list, next-instructions
+              bind instruction, instruction
+              bind left, left
+              bind right, right
+              bind constant-ints, constant-ints
+              bind substitutions, substitutions
+              bind start-value-id, next-value-id
+
+          case is-minimum(reduced-next, 0)
+            save next-value-id, reduced-next
+            save counters.fast-divisions, add(counters.fast-divisions, 1)
+            save handled, true
+            save made-change, true
+
+        # 4d. Constant-divisor unsigned remainder strength
+        # reduction.
+        case rem-unchecked
+          take left
+          take right
+
+          firm reduced-next
+            try-reduce-unsigned-remainder
+              bind target-list, next-instructions
+              bind instruction, instruction
+              bind left, left
+              bind right, right
+              bind constant-ints, constant-ints
+              bind start-value-id, next-value-id
+
+          case is-minimum(reduced-next, 0)
+            save next-value-id, reduced-next
+            save counters.fast-modulos, add(counters.fast-modulos, 1)
+            save handled, true
+            save made-change, true
+
+        case rem-checked
+          take left
+          take right
+
+          firm reduced-next
+            try-reduce-unsigned-remainder
+              bind target-list, next-instructions
+              bind instruction, instruction
+              bind left, left
+              bind right, right
+              bind constant-ints, constant-ints
+              bind start-value-id, next-value-id
+
+          case is-minimum(reduced-next, 0)
+            save next-value-id, reduced-next
+            save counters.fast-modulos, add(counters.fast-modulos, 1)
+            save handled, true
+            save made-change, true
+
+        miss save handled, false
+
+      case not(handled)
+        next-instructions.push(instruction)
+
+    rewritten-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, next-instructions
+        bind terminator, block.terminator
+
+  case not(made-change)
+    back function
+
+  # 5. Apply recorded value substitutions and prune dead pure
+  # instructions left behind by fused comparisons or elided
+  # masks.
+  firm lookup
+    task resolve
+      take value-id, like number
+      like number
+
+      back resolve-substitution(substitutions, value-id)
+
+  flex remapped-blocks, make list
+
+  walk rewritten-blocks
+    take block
+
+    flex remapped-instructions, make list
+
+    walk block.instructions
+      take instruction
+
+      remapped-instructions.push
+        make tir-instruction
+          bind result, instruction.result
+          bind result-type, instruction.result-type
+          bind op, tir-remap-op(instruction.op, lookup)
+          bind proof-proven-safe, instruction.proof-proven-safe
+          bind source-label, instruction.source-label
+
+    remapped-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, remapped-instructions
+        bind terminator, tir-remap-terminator(block.terminator, lookup)
+
+  firm rebuilt
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, remapped-blocks
+      bind next-value-id, next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+  back prune-dead-pure-instructions(rebuilt)
+
+# Run bitvector and arithmetic strength-reduction passes across
+# every function in `module`, returning the transformed
+# `tir-module` and its `bitvec-opt-report`.
+task optimize-tir-bitvec
+  take module, like tir-module
+  like bitvec-opt-result
+
+  firm counters
+    make bitvec-counters
+      bind fused-range-checks, 0
+      bind elided-masks, 0
+      bind fast-divisions, 0
+      bind fast-modulos, 0
+
+  flex optimized-functions, make list
+  walk module.functions
+    take item
+
+    optimized-functions.push(optimize-bitvec-function(item, counters))
+
+  firm optimized-module
+    make tir-module
+      bind name, module.name
+      bind rodata, module.rodata
+      bind globals, module.globals
+      bind records, module.records
+      bind functions, optimized-functions
+      bind fragment-gaps, module.fragment-gaps
+      bind elided-checks, module.elided-checks
+
+  firm report
+    make bitvec-opt-report
+      bind fused-range-checks, counters.fused-range-checks
+      bind elided-masks, counters.elided-masks
+      bind fast-divisions, counters.fast-divisions
+      bind fast-modulos, counters.fast-modulos
+
+  back
+    make bitvec-opt-result
+      bind module, optimized-module
+      bind report, report
