@@ -62,6 +62,14 @@ load ../eliminate
   find at-most
   find proves-in
 
+load ../fast-relational
+  find exact-interval
+  find fast-relational-proves
+  find infer-variable-intervals
+  find interval-join
+  find interval-to-safe-float
+  find big-is-equal
+
 load ../nonlinear
   find monomial-vars
 
@@ -1159,6 +1167,24 @@ task exact-value
   like maybe, like float
 
   firm atom, atom-linear(key)
+
+  # Fast-path exact interval inference catches point values derived across
+  # LUF chains, DiffGraph shortest paths, UTVPI, and Kahn linear definitions.
+  firm inferred, infer-variable-intervals(known)
+
+  case and(inferred.valid, and(inferred.consistent, inferred.intervals.has(key)))
+    firm derived, inferred.intervals.get(key)
+
+    case and(and(derived.has-lower, derived.has-upper), big-is-equal(derived.lower, derived.upper))
+      sift interval-to-safe-float(derived.lower)
+        case some
+          take exact-number
+
+          case pinned(calls, known, atom, exact-number)
+            back make some, exact-number
+        case none
+          firm nothing, 0
+
   firm candidates, floats()
 
   push(candidates, 0.0)
@@ -1207,13 +1233,22 @@ task pinned, mark private
 
   fork test, not(whole-float(candidate))
     hold back false
-  fork test
-    not
-      proves-in(calls.provers.refine, known, at-most(atom, constant-linear(candidate)))
-    hold back false
 
-  back
-    proves-in(calls.provers.refine, known, at-least(atom, constant-linear(candidate)))
+  firm upper-goal, at-most(atom, constant-linear(candidate))
+  firm fast-upper, fast-relational-proves(known, upper-goal)
+
+  case not(fast-upper.proved)
+    fork test
+      not(proves-in(calls.provers.refine, known, upper-goal))
+      hold back false
+
+  firm lower-goal, at-least(atom, constant-linear(candidate))
+  firm fast-lower, fast-relational-proves(known, lower-goal)
+
+  case fast-lower.proved
+    back true
+
+  back proves-in(calls.provers.refine, known, lower-goal)
 
 task floats
   like list, like float
@@ -1278,8 +1313,11 @@ task every-path-proves, mark private
   walk paths
     take path
 
-    fork test, not(proves-in(calls.provers.refine, path, q))
-      hold back false
+    firm fast-check, fast-relational-proves(path, q)
+
+    case not(fast-check.proved)
+      fork test, not(proves-in(calls.provers.refine, path, q))
+        hold back false
 
   back true
 
@@ -1364,6 +1402,82 @@ task join-facts
 
   firm seen, texts()
   firm candidates, facts()
+
+  # Propagate exact `fast-relational` variable intervals across all reachable
+  # branch paths so derived non-literal bounds (e.g. `x = a + 1` on branch 1
+  # and `x = b + 2` on branch 2) survive the join without hitting constant caps.
+  flex joined-intervals, make hash
+  flex initialized-join, false
+  flex intervals-valid, true
+
+  walk paths
+    take path
+
+    firm path-inferred, infer-variable-intervals(path)
+
+    case not(path-inferred.valid)
+      save intervals-valid, false
+      halt
+
+    case path-inferred.consistent
+      fork
+        case not(initialized-join)
+          save initialized-join, true
+
+          walk path-inferred.intervals.keys()
+            take variable
+            save joined-intervals.{variable}, path-inferred.intervals.get(variable)
+        miss
+          flex next-joined, make hash
+
+          walk joined-intervals.keys()
+            take variable
+
+            case path-inferred.intervals.has(variable)
+              firm combined
+                interval-join joined-intervals.get(variable)
+                  path-inferred.intervals.get(variable)
+
+              case or(combined.has-lower, combined.has-upper)
+                save next-joined.{variable}, combined
+
+          save joined-intervals, next-joined
+
+  case and(intervals-valid, initialized-join)
+    walk written
+      take name
+
+      case and(is-unequal(name, everything()), joined-intervals.has(name))
+        firm bound, joined-intervals.get(name)
+        firm x-atom, atom-linear(name)
+
+        case bound.has-lower
+          sift interval-to-safe-float(bound.lower)
+            case some
+              take lower-value
+
+              firm lower-fact, at-least(x-atom, constant-linear(lower-value))
+              firm lower-id, row-key(lower-fact)
+
+              case not(has-text(seen, lower-id))
+                seen.push(lower-id)
+                candidates.push(lower-fact)
+            case none
+              firm nothing, 0
+
+        case bound.has-upper
+          sift interval-to-safe-float(bound.upper)
+            case some
+              take upper-value
+
+              firm upper-fact, at-most(x-atom, constant-linear(upper-value))
+              firm upper-id, row-key(upper-fact)
+
+              case not(has-text(seen, upper-id))
+                seen.push(upper-id)
+                candidates.push(upper-fact)
+            case none
+              firm nothing, 0
 
   walk paths
     take path

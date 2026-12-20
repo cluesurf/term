@@ -120,12 +120,51 @@ load @term/package/oci/routing
 load @term/package/oci/key-trust
   find ensure-publisher
 
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+
 load @term/base/environment
   find variable
+  find has-variable
   find directory
+  find variables
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find stat, name path-stat-of
+  find list, name list-dir
+  find path-kind
+  find read-bytes
+  find link-target
+  find make-folder-link
+
+load @term/base/file/copy
+  find copy-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/machine
+  find read-platform
 
 load @term/base/process
   find exit
+
+load @term/base/process/child
+  find start, name start-child
+  find read-any-line
+  find wait, name wait-child
+
+load @term/base/task
+  find handle
+  find spawn
+  find wait-all
 
 load @term/base/list
   find list
@@ -140,6 +179,9 @@ load @term/base/text
   find ends-with
   find substring
   find rune-count
+  find rune-code-at
+  find contains, name text-contains
+  find trim
 
 load ./release-pack
   find pack-payload
@@ -659,6 +701,69 @@ bind port-summary
         return { built: Number(summary_?.[1] ?? 0), unchanged: Number(summary_?.[2] ?? 0), failed: Number(summary_?.[3] ?? (ok_ ? 0 : 1)), lines: text_.split("\n").filter((line_) => line_.trim() !== "") }
       })({text}, {ok})
 
+form port-build-answer
+  link ok, like boolean
+  link text, like text
+
+task parse-non-negative-digits, mark private
+  take raw, like text
+  like number
+
+  firm length, rune-count(raw)
+
+  case is-equal(length, 0)
+    back -1
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, length)
+    firm code, rune-code-at(raw, index)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back -1
+
+    save total, add(multiply(total, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  back total
+
+task is-stripped-port-build-variable, mark private
+  take name, like text
+  like boolean
+
+  case or(starts-with(name, 'TERM_RELEASE_'), starts-with(name, 'TERM_CLEAN_PROOF_'))
+    back true
+
+  sift name
+    case 'NODE_ENV'
+      back true
+    case 'TERM_MACHINE_MODULE'
+      back true
+    case 'TERM_OCI_TOKEN'
+      back true
+    case 'TERM_RELEASE_REGISTRY'
+      back true
+    case 'TERM_STAGE0'
+      back true
+    miss
+      back false
+
+task port-build-stripped-variables, mark private
+  like list, like text
+
+  firm current, variables()
+  flex stripped, like list, like text
+    make list
+
+  walk current.keys()
+    take name
+
+    case is-stripped-port-build-variable(name)
+      stripped.push(name)
+
+  back stripped
+
 # the port build as a child the release watches while it runs.
 # It runs the `.tree` port-build through the stage0 launcher
 # (`node task/launch.mjs port-build --units --progress`),
@@ -675,34 +780,84 @@ bind port-summary
 # step shows no count while it runs). Every other line it writes
 # is kept, in order, for the quote under a failed item. Answers
 # whether it exited 0, and its stdout then those lines
-bind port-build-child
+task port-build-child, mark async
   take term, like text
-  take told, like dynamic
-  like dynamic
+  take told
+    like task
+      take done, like number
+      take total, like number
+      like void
+  like port-build-answer
 
-  case node
-    role typescript
-      new Promise((settle_) => {
-        const strippedNames_ = new Set(["NODE_ENV", "TERM_MACHINE_MODULE", "TERM_OCI_TOKEN", "TERM_RELEASE_REGISTRY", "TERM_STAGE0"]);
-        const childEnvironment_ = Object.fromEntries(Object.entries(process.env).filter(([name_]) => !strippedNames_.has(name_) && !name_.startsWith("TERM_RELEASE_") && !name_.startsWith("TERM_CLEAN_PROOF_")));
-        const child_ = require("node:child_process").spawn(process.execPath, ["task/launch.mjs", "port-build", "--units", "--progress"], { cwd: {term}, env: childEnvironment_, stdio: ["ignore", "pipe", "pipe"] });
-        const out_ = [];
-        const errors_ = [];
-        child_.stdout.on("data", (chunk_) => out_.push(chunk_.toString("utf8")));
-        const reading_ = (async () => {
-          for await (const line_ of require("node:readline").createInterface({ input: child_.stderr })) {
-            const said_ = /^progress (\d+) (\d+)$/.exec(line_);
-            if (said_) { {told}(Number(said_[1]), Number(said_[2])) } else { errors_.push(`${line_}\n`) }
-          }
-        })();
-        new Promise((resolve_) => {
-          child_.on("error", () => resolve_(null));
-          child_.on("close", (code_) => resolve_(code_))
-        }).then(async (status_) => {
-          await reading_;
-          settle_({ ok: status_ === 0, text: `${out_.join("")}${errors_.join("")}` })
-        })
-      })
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('task/launch.mjs')
+  arguments.push('port-build')
+  arguments.push('--units')
+  arguments.push('--progress')
+
+  firm stripped, port-build-stripped-variables()
+  flex empty-environment, make hash
+
+  flex output-lines, like list, like text
+    make list
+
+  flex error-lines, like list, like text
+    make list
+
+  flex ok, false
+
+  fork
+    mark unsafe
+    firm proc
+      start-child node-program()
+        arguments
+        term
+        empty-environment
+        0
+        false
+        false
+        stripped
+        false
+
+    flex reading, true
+
+    walk case, reading
+      firm entry, read-any-line(proc)
+
+      fork
+        case entry.ended
+          save reading, false
+        case is-equal(entry.kind, 'output')
+          output-lines.push('{entry.line}\n')
+        miss
+          firm parts, split(entry.line, ' ')
+          flex handled-progress, false
+
+          case and(is-equal(parts.length, 3), is-equal(parts.get(0), 'progress'))
+            firm done-count, parse-non-negative-digits(parts.get(1))
+            firm total-count, parse-non-negative-digits(parts.get(2))
+
+            case and(is-minimum(done-count, 0), is-minimum(total-count, 0))
+              told(done-count, total-count)
+              save handled-progress, true
+
+          case not(handled-progress)
+            error-lines.push('{entry.line}\n')
+
+    firm waited, wait-child(proc)
+
+    save ok, is-equal(waited.code, 0)
+
+  halt take
+    take _problem
+    save ok, false
+
+  back
+    make port-build-answer
+      bind ok, ok
+      bind text, '{output-lines.join('')}{error-lines.join('')}'
 
 bind answer-ok
   take answer, like dynamic
@@ -1156,99 +1311,259 @@ bind tar-options
     role typescript
       ({ env: { ...process.env, COPYFILE_DISABLE: "1" } })
 
+form native-build-answer
+  link ok, like boolean
+  link status, like number
+  link output, like text
+
+form darwin-build-result
+  link platform, like text
+  link triple, like text
+  link out-bin, like text
+  link duration-ms, like number
+  link ran, like native-build-answer
+
+task first-trimmed-environment-value, mark private
+  take names, like list, like text
+  take fallback, like text
+  like text
+
+  walk names
+    take name
+
+    case has-variable(name)
+      firm value, trim(variable(name))
+
+      case is-unequal(value, '')
+        back value
+
+  back fallback
+
+task should-use-native-runner, mark private
+  take native-binary-path, like text
+  take line-path, like text
+  like boolean
+
+  case and(has-variable('TERM_RELEASE_FORCE_NODE'), is-equal(trim(variable('TERM_RELEASE_FORCE_NODE')), '1'))
+    back false
+
+  flex usable, false
+
+  fork
+    mark unsafe
+    node-fs.access-sync(native-binary-path, node-fs.constants.x-ok)
+
+    fork
+      case not(path-exists(line-path))
+        save usable, true
+      miss
+        firm native-stat, path-stat-of(native-binary-path)
+        firm line-stat, path-stat-of(line-path)
+
+        save usable, is-minimum(native-stat.changed, line-stat.changed)
+
+  halt take
+    take _problem
+    save usable, false
+
+  back usable
+
 # Run task/native.term asynchronously, preferring fresh native
 # `host/native/term` over `node host/line.js` (unless
 # `TERM_RELEASE_FORCE_NODE=1`) so darwin-arm64 and darwin-x64
 # compile concurrently without blocking the Node event loop or
 # repeating cold JS compiles of `task/native.term`.
-bind run-native-build-async
+task run-native-build, mark async
   take term-root-path, like text
-  take arguments, like dynamic
+  take arguments, like list, like text
   take cargo-target-dir, like text
-  like dynamic
+  like native-build-answer
 
-  case node
-    role typescript
-      new Promise((resolvePromise) => {
-        const childProcess = require("node:child_process")
-        const fs = require("node:fs")
-        const path = require("node:path")
-        const rootDirectory = {term-root-path}
-        const targetDirectory = {cargo-target-dir}
-        const childEnvironment = { ...process.env }
-        if (!/max-old-space-size/.test(childEnvironment.NODE_OPTIONS ?? "")) {
-          childEnvironment.NODE_OPTIONS = `${childEnvironment.NODE_OPTIONS ?? ""} --max-old-space-size=16384`.trim()
-        }
-        for (const strippedName of ["TERM_LINE_NAME", "TERM_DEPTH"]) {
-          delete childEnvironment[strippedName]
-        }
-        const cargoLto = (childEnvironment.TERM_CARGO_LTO ?? childEnvironment.CARGO_PROFILE_RELEASE_LTO ?? "").trim() || "thin"
-        const cargoOptLevel = (childEnvironment.TERM_CARGO_OPT_LEVEL ?? childEnvironment.CARGO_PROFILE_RELEASE_OPT_LEVEL ?? "").trim() || "3"
-        const cargoCodegenUnits = (childEnvironment.TERM_RELEASE_CODEGEN_UNITS ?? childEnvironment.TERM_CARGO_CODEGEN_UNITS ?? childEnvironment.CARGO_PROFILE_RELEASE_CODEGEN_UNITS ?? "").trim() || "8"
-        const cargoStrip = (childEnvironment.TERM_CARGO_STRIP ?? childEnvironment.CARGO_PROFILE_RELEASE_STRIP ?? "").trim() || "symbols"
-        childEnvironment.CARGO_PROFILE_RELEASE_LTO = cargoLto
-        childEnvironment.CARGO_PROFILE_RELEASE_OPT_LEVEL = cargoOptLevel
-        childEnvironment.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = cargoCodegenUnits
-        childEnvironment.CARGO_PROFILE_RELEASE_STRIP = cargoStrip
-        if (targetDirectory !== "") {
-          childEnvironment.CARGO_TARGET_DIR = targetDirectory
-        }
-        const linePath = path.join(rootDirectory, "host", "line.js")
-        const nativeBinPath = path.join(rootDirectory, "host", "native", process.platform === "win32" ? "term.exe" : "term")
-        const taskPath = path.join(rootDirectory, "task", "native.term")
-        let useNativeRunner = false
-        if ((childEnvironment.TERM_RELEASE_FORCE_NODE ?? "").trim() !== "1") {
-          try {
-            fs.accessSync(nativeBinPath, fs.constants.X_OK)
-            const nativeStat = fs.statSync(nativeBinPath)
-            if (!fs.existsSync(linePath) || nativeStat.mtimeMs >= fs.statSync(linePath).mtimeMs) {
-              useNativeRunner = true
-            }
-          } catch {
-            useNativeRunner = false
-          }
-        }
-        if (useNativeRunner) {
-          childEnvironment.TERM_NEED = "local"
-        }
-        const executable = useNativeRunner ? nativeBinPath : process.execPath
-        const spawnArguments = useNativeRunner
-          ? ["run", taskPath, "--", "native", ...{arguments}]
-          : [linePath, "run", taskPath, "--", "native", ...{arguments}]
-        const child = childProcess.spawn(executable, spawnArguments, {
-          cwd: rootDirectory,
-          env: childEnvironment,
-          stdio: ["ignore", "pipe", "pipe"],
-        })
-        const maximumOutputBytes = 4 * 1024 * 1024
-        let collected = ""
-        const appendChunk = (chunk) => {
-          collected += chunk.toString("utf8")
-          if (collected.length > maximumOutputBytes) {
-            collected = collected.slice(collected.length - maximumOutputBytes)
-          }
-        }
-        child.stdout.on("data", appendChunk)
-        child.stderr.on("data", appendChunk)
-        let settled = false
-        const finish = (statusCode, errorMessage) => {
-          if (settled) {
-            return
-          }
-          settled = true
-          resolvePromise({
-            ok: statusCode === 0 && !errorMessage,
-            status: statusCode,
-            output: errorMessage ? `${collected}\n${errorMessage}` : collected,
-          })
-        }
-        child.on("error", (error) => {
-          finish(null, error instanceof Error ? error.message : String(error))
-        })
-        child.on("close", (statusCode) => {
-          finish(statusCode, "")
-        })
-      })
+  flex child-environment, make hash
+
+  flex current-node-options, ''
+
+  case has-variable('NODE_OPTIONS')
+    save current-node-options, variable('NODE_OPTIONS')
+
+  case not(text-contains(current-node-options, 'max-old-space-size'))
+    child-environment.set
+      'NODE_OPTIONS'
+      trim('{current-node-options} --max-old-space-size=16384')
+
+  flex lto-names, like list, like text
+    make list
+
+  lto-names.push('TERM_CARGO_LTO')
+  lto-names.push('CARGO_PROFILE_RELEASE_LTO')
+
+  flex opt-names, like list, like text
+    make list
+
+  opt-names.push('TERM_CARGO_OPT_LEVEL')
+  opt-names.push('CARGO_PROFILE_RELEASE_OPT_LEVEL')
+
+  flex codegen-names, like list, like text
+    make list
+
+  codegen-names.push('TERM_RELEASE_CODEGEN_UNITS')
+  codegen-names.push('TERM_CARGO_CODEGEN_UNITS')
+  codegen-names.push('CARGO_PROFILE_RELEASE_CODEGEN_UNITS')
+
+  flex strip-names, like list, like text
+    make list
+
+  strip-names.push('TERM_CARGO_STRIP')
+  strip-names.push('CARGO_PROFILE_RELEASE_STRIP')
+
+  child-environment.set
+    'CARGO_PROFILE_RELEASE_LTO'
+    first-trimmed-environment-value(lto-names, 'thin')
+  child-environment.set
+    'CARGO_PROFILE_RELEASE_OPT_LEVEL'
+    first-trimmed-environment-value(opt-names, '3')
+  child-environment.set
+    'CARGO_PROFILE_RELEASE_CODEGEN_UNITS'
+    first-trimmed-environment-value(codegen-names, '8')
+  child-environment.set
+    'CARGO_PROFILE_RELEASE_STRIP'
+    first-trimmed-environment-value(strip-names, 'symbols')
+
+  case is-unequal(cargo-target-dir, '')
+    child-environment.set('CARGO_TARGET_DIR', cargo-target-dir)
+
+  flex binary-name, 'term'
+
+  case is-equal(read-platform(), 'win32')
+    save binary-name, 'term.exe'
+
+  firm line-path, node-path.join(term-root-path, 'host', 'line.js')
+  firm native-binary-path
+    node-path.join(term-root-path, 'host', 'native', binary-name)
+  firm task-path, node-path.join(term-root-path, 'task', 'native.term')
+  firm use-native-runner, should-use-native-runner(native-binary-path, line-path)
+
+  flex executable, node-program()
+  flex spawn-arguments, like list, like text
+    make list
+
+  fork
+    case use-native-runner
+      child-environment.set('TERM_NEED', 'local')
+      save executable, native-binary-path
+    miss
+      spawn-arguments.push(line-path)
+
+  spawn-arguments.push('run')
+  spawn-arguments.push(task-path)
+  spawn-arguments.push('--')
+  spawn-arguments.push('native')
+
+  walk arguments
+    take argument
+
+    spawn-arguments.push(argument)
+
+  flex stripped, like list, like text
+    make list
+
+  stripped.push('TERM_LINE_NAME')
+  stripped.push('TERM_DEPTH')
+
+  firm maximum-output-length, 4194304
+  flex collected, ''
+  flex status-code, -1
+  flex run-ok, false
+
+  fork
+    mark unsafe
+    firm proc
+      start-child executable
+        spawn-arguments
+        term-root-path
+        child-environment
+        0
+        false
+        false
+        stripped
+        false
+
+    flex reading, true
+
+    walk case, reading
+      firm entry, read-any-line(proc)
+
+      fork
+        case entry.ended
+          save reading, false
+        miss
+          save collected, '{collected}{entry.line}\n'
+          firm current-length, rune-count(collected)
+
+          case is-above(current-length, maximum-output-length)
+            save collected
+              substring collected
+                subtract(current-length, maximum-output-length)
+                current-length
+
+    firm waited, wait-child(proc)
+
+    save status-code, waited.code
+    save run-ok, is-equal(waited.code, 0)
+
+  halt take
+    take problem
+    save run-ok, false
+    save status-code, -1
+    save collected, '{collected}\n{problem}'
+
+  back
+    make native-build-answer
+      bind ok, run-ok
+      bind status, status-code
+      bind output, collected
+
+task launch-darwin-build, mark private
+  take term-root-path, like text
+  take platform, like text
+  take triple, like text
+  take out-bin, like text
+  take build-arguments, like list, like text
+  take target-partition, like text
+  take started-ns, like dynamic
+  like handle darwin-build-result
+
+  back
+    spawn
+      task, mark async
+        like darwin-build-result
+
+        flex ran
+          make native-build-answer
+            bind ok, false
+            bind status, -1
+            bind output, ''
+
+        fork
+          mark unsafe
+          save ran
+            run-native-build(term-root-path, build-arguments, target-partition)
+
+        halt take
+          take problem
+          save ran
+            make native-build-answer
+              bind ok, false
+              bind status, -1
+              bind output, '{problem}'
+
+        back
+          make darwin-build-result
+            bind platform, platform
+            bind triple, triple
+            bind out-bin, out-bin
+            bind duration-ms, trace-elapsed-ms(started-ns)
+            bind ran, ran
 
 # Resolve the per-platform Cargo target directory, honoring
 # optional `TERM_RELEASE_CARGO_CACHE_DIR` for persistent shared
@@ -1281,6 +1596,131 @@ task resolve-private-crate-dir
 
   back node-path.join(out-dir, 'crate-{platform}')
 
+task safe-entry-kind, mark private
+  take target-path, like text
+  like text
+
+  flex kind-name, ''
+
+  fork
+    mark unsafe
+    firm kind, path-kind(target-path)
+
+    sift kind
+      case file
+        save kind-name, 'file'
+      case directory
+        save kind-name, 'directory'
+      case link
+        save kind-name, 'link'
+      case other
+        save kind-name, 'other'
+
+  halt take
+    take _problem
+    save kind-name, ''
+
+  back kind-name
+
+task files-byte-identical, mark private
+  take source-path, like text
+  take destination-path, like text
+  like boolean
+
+  case is-unequal(safe-entry-kind(destination-path), 'file')
+    back false
+
+  flex identical, false
+
+  fork
+    mark unsafe
+    firm source-stat, path-stat-of(source-path)
+    firm destination-stat, path-stat-of(destination-path)
+
+    case is-equal(source-stat.size, destination-stat.size)
+      firm source-bytes, read-bytes(source-path)
+      firm destination-bytes, read-bytes(destination-path)
+
+      save identical
+        is-equal
+          digest-sha256-bytes-text(source-bytes)
+          digest-sha256-bytes-text(destination-bytes)
+
+  halt take
+    take _problem
+    save identical, false
+
+  back identical
+
+task sync-crate-directory, mark private
+  take source-directory, like text
+  take destination-directory, like text
+  take is-root, like boolean
+  like void
+
+  make-folder(destination-directory)
+
+  flex kept-names, make hash
+
+  walk list-dir(source-directory)
+    take entry
+
+    case is-equal(entry.name, 'target')
+      turn next
+
+    case and(is-root, is-equal(entry.name, '.cargo'))
+      turn next
+
+    kept-names.set(entry.name, true)
+
+    firm source-path, node-path.join(source-directory, entry.name)
+    firm destination-path, node-path.join(destination-directory, entry.name)
+
+    sift entry.kind
+      case directory
+        firm existing-kind, safe-entry-kind(destination-path)
+
+        case and(is-unequal(existing-kind, ''), is-unequal(existing-kind, 'directory'))
+          remove-all(destination-path)
+
+        sync-crate-directory(source-path, destination-path, false)
+      case link
+        firm target, link-target(source-path)
+        firm existing-kind, safe-entry-kind(destination-path)
+        firm same-link
+          and
+            is-equal(existing-kind, 'link')
+            is-equal(link-target(destination-path), target)
+
+        case not(same-link)
+          case is-unequal(existing-kind, '')
+            remove-all(destination-path)
+
+          node-fs.symlink-sync(target, destination-path)
+      case file
+        case not(files-byte-identical(source-path, destination-path))
+          firm existing-kind, safe-entry-kind(destination-path)
+
+          case is-equal(existing-kind, 'directory')
+            remove-all(destination-path)
+
+          copy-path(source-path, destination-path)
+
+          firm source-mode, bitwise-and(node-fs.stat-sync(source-path).mode, 511)
+
+          node-fs.chmod-sync(destination-path, source-mode)
+      case other
+        turn next
+
+  walk list-dir(destination-directory)
+    take existing-entry
+
+    case and(is-root, or(is-equal(existing-entry.name, 'target'), is-equal(existing-entry.name, '.cargo')))
+      turn next
+
+    case not(kept-names.has(existing-entry.name))
+      remove-all(node-path.join(destination-directory, existing-entry.name))
+
 # Sync an isolated per-target crate view in place (copying the
 # full single- or multi-crate workspace without `target/` or
 # `.cargo/`, overwriting only changed files so mtimes and Cargo
@@ -1288,149 +1728,29 @@ task resolve-private-crate-dir
 # to a private persistent CARGO_TARGET_DIR partition so
 # concurrent darwin-arm64 and darwin-x64 builds never share
 # `.cargo/config.toml` or target locks.
-bind prepare-private-crate-view
+task prepare-private-crate-view
   take source-crate, like text
   take private-crate, like text
   take target-partition, like text
   like void
 
-  case node
-    role typescript
-      (() => {
-        const fs = require("node:fs")
-        const path = require("node:path")
-        const originCrate = {source-crate}
-        const destinationCrate = {private-crate}
-        const targetRoot = {target-partition}
-        const syncDirectory = (sourceDirectory, destinationDirectory, isRoot) => {
-          fs.mkdirSync(destinationDirectory, { recursive: true })
-          const sourceEntries = fs.readdirSync(sourceDirectory, { withFileTypes: true })
-          const keptNames = new Set()
-          for (const entry of sourceEntries) {
-            if (entry.name === "target") {
-              continue
-            }
-            if (isRoot && entry.name === ".cargo") {
-              continue
-            }
-            keptNames.add(entry.name)
-            const sourcePath = path.join(sourceDirectory, entry.name)
-            const destinationPath = path.join(destinationDirectory, entry.name)
-            if (entry.isDirectory()) {
-              if (fs.existsSync(destinationPath)) {
-                const destinationStat = fs.lstatSync(destinationPath)
-                if (!destinationStat.isDirectory()) {
-                  fs.rmSync(destinationPath, { recursive: true, force: true })
-                }
-              }
-              syncDirectory(sourcePath, destinationPath, false)
-            } else if (entry.isSymbolicLink()) {
-              const linkTarget = fs.readlinkSync(sourcePath)
-              let sameLink = false
-              try {
-                const destinationStat = fs.lstatSync(destinationPath)
-                sameLink = destinationStat.isSymbolicLink() && fs.readlinkSync(destinationPath) === linkTarget
-              } catch {
-                sameLink = false
-              }
-              if (!sameLink) {
-                fs.rmSync(destinationPath, { recursive: true, force: true })
-                fs.symlinkSync(linkTarget, destinationPath)
-              }
-            } else if (entry.isFile()) {
-              const sourceStat = fs.statSync(sourcePath)
-              let identical = false
-              try {
-                const destinationStat = fs.lstatSync(destinationPath)
-                if (destinationStat.isFile() && destinationStat.size === sourceStat.size) {
-                  const sourceBytes = fs.readFileSync(sourcePath)
-                  const destinationBytes = fs.readFileSync(destinationPath)
-                  identical = Buffer.compare(sourceBytes, destinationBytes) === 0
-                }
-              } catch {
-                identical = false
-              }
-              if (!identical) {
-                if (fs.existsSync(destinationPath) && fs.lstatSync(destinationPath).isDirectory()) {
-                  fs.rmSync(destinationPath, { recursive: true, force: true })
-                }
-                fs.copyFileSync(sourcePath, destinationPath)
-                fs.chmodSync(destinationPath, sourceStat.mode & 0o777)
-              }
-            }
-          }
-          for (const existingEntry of fs.readdirSync(destinationDirectory, { withFileTypes: true })) {
-            if (isRoot && (existingEntry.name === "target" || existingEntry.name === ".cargo")) {
-              continue
-            }
-            if (!keptNames.has(existingEntry.name)) {
-              fs.rmSync(path.join(destinationDirectory, existingEntry.name), { recursive: true, force: true })
-            }
-          }
-        }
-        syncDirectory(originCrate, destinationCrate, true)
-        if (targetRoot !== "") {
-          fs.mkdirSync(targetRoot, { recursive: true })
-          const linkedTarget = path.join(destinationCrate, "target")
-          let alreadyLinked = false
-          try {
-            const linkStat = fs.lstatSync(linkedTarget)
-            alreadyLinked = linkStat.isSymbolicLink() && fs.readlinkSync(linkedTarget) === targetRoot
-          } catch {
-            alreadyLinked = false
-          }
-          if (!alreadyLinked) {
-            fs.rmSync(linkedTarget, { recursive: true, force: true })
-            fs.symlinkSync(targetRoot, linkedTarget, "dir")
-          }
-        }
-      })()
+  sync-crate-directory(source-crate, private-crate, true)
 
-bind promise-all-list
-  take items, like dynamic
-  like dynamic
+  case is-unequal(target-partition, '')
+    make-folder(target-partition)
 
-  case node
-    role typescript
-      Promise.all({items})
+    firm linked-target, node-path.join(private-crate, 'target')
+    firm existing-kind, safe-entry-kind(linked-target)
+    firm already-linked
+      and
+        is-equal(existing-kind, 'link')
+        is-equal(link-target(linked-target), target-partition)
 
-bind make-darwin-pending
-  take platform, like text
-  take triple, like text
-  take out-bin, like text
-  take started-ns, like dynamic
-  take build-promise, like dynamic
-  like dynamic
+    case not(already-linked)
+      case is-unequal(existing-kind, '')
+        remove-all(linked-target)
 
-  case node
-    role typescript
-      ({
-        platform: {platform},
-        triple: {triple},
-        outBin: {out-bin},
-        startedNs: {started-ns},
-        buildPromise: {build-promise},
-      })
-
-bind await-darwin-builds
-  take pending-items, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      Promise.all(
-        {pending-items}.map(async (entry) => {
-          const ran = await entry.buildPromise
-          const durationMs = Number(((process.hrtime.bigint() - entry.startedNs) * 1000n) / 1000000n) / 1000
-          return {
-            platform: entry.platform,
-            triple: entry.triple,
-            outBin: entry.outBin,
-            durationMs,
-            ran,
-          }
-        }),
-      )
+      make-folder-link(target-partition, linked-target)
 
 bind await-remote-jobs
   take remote-jobs, like dynamic
@@ -2572,9 +2892,9 @@ task port-build-live, mark async
   take term, like text
   like port-result
 
-  firm ran, port-build-child(read(term), told-progress, wait true)
-  firm ok, answer-ok(ran)
-  firm summary, port-summary(answer-text(ran), ok)
+  firm ran, port-build-child(read(term), told-progress)
+  firm ok, ran.ok
+  firm summary, port-summary(ran.text, ok)
 
   back
     make port-result
@@ -2861,10 +3181,10 @@ task emit-rust-crate, mark async
   arguments.push('--out')
   arguments.push(crate-dir)
 
-  firm ran, run-native-build-async(read(term), arguments, '', wait true)
+  firm ran, run-native-build(read(term), arguments, '')
 
   fork test
-    hook test, not(answer-ok(ran))
+    hook test, not(ran.ok)
     hold
       raise-expected 'native-build --emit-only failed:\n{trimmed(ran.output)}'
 
@@ -2909,16 +3229,15 @@ task build-native-binary, mark async
   arguments.push(out-bin)
 
   firm ran
-    run-native-build-async
+    run-native-build
       read(term)
       arguments
       target-partition
-      wait true
 
   fork test
     hook test
       or
-        not(answer-ok(ran))
+        not(ran.ok)
         not(node-fs.exists-sync(out-bin))
     hold
       raise-expected 'native-build for {triple} failed:\n{trimmed(ran.output)}'
@@ -4757,7 +5076,9 @@ task build-and-release, mark async
   # views and isolated persistent CARGO_TARGET_DIR partitions, so
   # Cargo compiles in the background while the main thread runs
   # bundling, common staging, and source-tarball packing.
-  flex darwin-pending, make list
+  flex darwin-pending, like list, like handle darwin-build-result
+    make list
+
   firm darwin-group-mark, trace-mark-ns()
   flex warm-producer-platform, ''
 
@@ -4803,11 +5124,14 @@ task build-and-release, mark async
           'ok'
           detail-pair('platform', one.name)
 
-        firm build-promise
-          run-native-build-async(read(term), build-arguments, target-partition)
-
         darwin-pending.push
-          make-darwin-pending(one.name, one.triple, out-bin, trace-mark-ns(), build-promise)
+          launch-darwin-build read(term)
+            one.name
+            one.triple
+            out-bin
+            build-arguments
+            target-partition
+            trace-mark-ns()
 
   # Overlap bundling, common staging, and "From nothing" source
   # tarballs on the main thread while Cargo compiles macOS
@@ -4967,21 +5291,21 @@ task build-and-release, mark async
       show-step
         step-of('build', 'macOS native binaries', 0, list-size(darwin-pending), 'targets', 'target')
 
-      firm darwin-results, await-darwin-builds(darwin-pending, wait true)
+      firm darwin-results, wait-all(darwin-pending)
 
       walk darwin-results
         take site, name done-item
 
         firm item-ran, done-item.ran
-        firm item-bin, text-of(done-item.outBin)
-        firm item-platform, text-of(done-item.platform)
-        firm item-triple, text-of(done-item.triple)
-        firm item-ms, number-of(done-item.durationMs)
+        firm item-bin, done-item.out-bin
+        firm item-platform, done-item.platform
+        firm item-triple, done-item.triple
+        firm item-ms, done-item.duration-ms
 
         fork test
           hook test
             or
-              not(answer-ok(item-ran))
+              not(item-ran.ok)
               not(node-fs.exists-sync(item-bin))
           hold
             record-trace trace
