@@ -664,10 +664,10 @@ bind port-summary
 # (`node task/launch.mjs port-build --units --progress`),
 # matching make:port's units layout. It runs without the
 # variables only the release has: NODE_ENV, which `term run`
-# writes into this process, and the release's own
-# TERM_MACHINE_MODULE, TERM_OCI_TOKEN and TERM_RELEASE_REGISTRY.
-# No compile reads one, and port-build's print hashes every
-# TERM_ and NODE_ variable, so with them the release missed
+# writes into this process, TERM_MACHINE_MODULE, TERM_OCI_TOKEN,
+# TERM_STAGE0, and every TERM_RELEASE_* or TERM_CLEAN_PROOF_*
+# variable. No compile reads them, and port-build's print hashes
+# every TERM_ and NODE_ variable, so with them the release missed
 # make:line's units, built all entries cold and dropped
 # make:line's namespace. `--progress` asks for
 # `progress <done> <total>` on stderr per module, handed to
@@ -683,7 +683,9 @@ bind port-build-child
   case node
     role typescript
       new Promise((settle_) => {
-        const child_ = require("node:child_process").spawn(process.execPath, ["task/launch.mjs", "port-build", "--units", "--progress"], { cwd: {term}, env: Object.fromEntries(Object.entries(process.env).filter(([name_]) => !["NODE_ENV", "TERM_MACHINE_MODULE", "TERM_OCI_TOKEN", "TERM_RELEASE_REGISTRY"].includes(name_))), stdio: ["ignore", "pipe", "pipe"] });
+        const strippedNames_ = new Set(["NODE_ENV", "TERM_MACHINE_MODULE", "TERM_OCI_TOKEN", "TERM_RELEASE_REGISTRY", "TERM_STAGE0"]);
+        const childEnvironment_ = Object.fromEntries(Object.entries(process.env).filter(([name_]) => !strippedNames_.has(name_) && !name_.startsWith("TERM_RELEASE_") && !name_.startsWith("TERM_CLEAN_PROOF_")));
+        const child_ = require("node:child_process").spawn(process.execPath, ["task/launch.mjs", "port-build", "--units", "--progress"], { cwd: {term}, env: childEnvironment_, stdio: ["ignore", "pipe", "pipe"] });
         const out_ = [];
         const errors_ = [];
         child_.stdout.on("data", (chunk_) => out_.push(chunk_.toString("utf8")));
@@ -1154,9 +1156,11 @@ bind tar-options
     role typescript
       ({ env: { ...process.env, COPYFILE_DISABLE: "1" } })
 
-# Run task/native.term asynchronously via host/line.js so
-# darwin-arm64 and darwin-x64 compile concurrently without
-# blocking the Node event loop.
+# Run task/native.term asynchronously, preferring fresh native
+# `host/native/term` over `node host/line.js` (unless
+# `TERM_RELEASE_FORCE_NODE=1`) so darwin-arm64 and darwin-x64
+# compile concurrently without blocking the Node event loop or
+# repeating cold JS compiles of `task/native.term`.
 bind run-native-build-async
   take term-root-path, like text
   take arguments, like dynamic
@@ -1167,6 +1171,7 @@ bind run-native-build-async
     role typescript
       new Promise((resolvePromise) => {
         const childProcess = require("node:child_process")
+        const fs = require("node:fs")
         const path = require("node:path")
         const rootDirectory = {term-root-path}
         const targetDirectory = {cargo-target-dir}
@@ -1179,7 +1184,7 @@ bind run-native-build-async
         }
         const cargoLto = (childEnvironment.TERM_CARGO_LTO ?? childEnvironment.CARGO_PROFILE_RELEASE_LTO ?? "").trim() || "thin"
         const cargoOptLevel = (childEnvironment.TERM_CARGO_OPT_LEVEL ?? childEnvironment.CARGO_PROFILE_RELEASE_OPT_LEVEL ?? "").trim() || "3"
-        const cargoCodegenUnits = (childEnvironment.TERM_CARGO_CODEGEN_UNITS ?? childEnvironment.CARGO_PROFILE_RELEASE_CODEGEN_UNITS ?? "").trim() || "1"
+        const cargoCodegenUnits = (childEnvironment.TERM_RELEASE_CODEGEN_UNITS ?? childEnvironment.TERM_CARGO_CODEGEN_UNITS ?? childEnvironment.CARGO_PROFILE_RELEASE_CODEGEN_UNITS ?? "").trim() || "8"
         const cargoStrip = (childEnvironment.TERM_CARGO_STRIP ?? childEnvironment.CARGO_PROFILE_RELEASE_STRIP ?? "").trim() || "symbols"
         childEnvironment.CARGO_PROFILE_RELEASE_LTO = cargoLto
         childEnvironment.CARGO_PROFILE_RELEASE_OPT_LEVEL = cargoOptLevel
@@ -1189,8 +1194,28 @@ bind run-native-build-async
           childEnvironment.CARGO_TARGET_DIR = targetDirectory
         }
         const linePath = path.join(rootDirectory, "host", "line.js")
+        const nativeBinPath = path.join(rootDirectory, "host", "native", process.platform === "win32" ? "term.exe" : "term")
         const taskPath = path.join(rootDirectory, "task", "native.term")
-        const child = childProcess.spawn(process.execPath, [linePath, "run", taskPath, "--", "native", ...{arguments}], {
+        let useNativeRunner = false
+        if ((childEnvironment.TERM_RELEASE_FORCE_NODE ?? "").trim() !== "1") {
+          try {
+            fs.accessSync(nativeBinPath, fs.constants.X_OK)
+            const nativeStat = fs.statSync(nativeBinPath)
+            if (!fs.existsSync(linePath) || nativeStat.mtimeMs >= fs.statSync(linePath).mtimeMs) {
+              useNativeRunner = true
+            }
+          } catch {
+            useNativeRunner = false
+          }
+        }
+        if (useNativeRunner) {
+          childEnvironment.TERM_NEED = "local"
+        }
+        const executable = useNativeRunner ? nativeBinPath : process.execPath
+        const spawnArguments = useNativeRunner
+          ? ["run", taskPath, "--", "native", ...{arguments}]
+          : [linePath, "run", taskPath, "--", "native", ...{arguments}]
+        const child = childProcess.spawn(executable, spawnArguments, {
           cwd: rootDirectory,
           env: childEnvironment,
           stdio: ["ignore", "pipe", "pipe"],
@@ -1225,10 +1250,51 @@ bind run-native-build-async
         })
       })
 
-# Create an isolated per-target crate view (copying the emitted
-# crate without target/) and link its `target` to a private
-# persistent CARGO_TARGET_DIR partition so concurrent
-# darwin-arm64 and darwin-x64 builds never share
+# Resolve the per-platform Cargo target directory, honoring
+# optional `TERM_RELEASE_CARGO_CACHE_DIR` for persistent shared
+# builds across release runs.
+bind resolve-cargo-target-partition
+  take term-root-path, like text
+  take platform, like text
+  like text
+
+  case node
+    role typescript
+      (() => {
+        const path = require("node:path")
+        const configured = (process.env.TERM_RELEASE_CARGO_CACHE_DIR ?? "").trim()
+        if (configured !== "") {
+          return path.join(path.resolve(configured), `target-${{platform}}`)
+        }
+        return path.join({term-root-path}, ".base", "@term", "code", "native", `target-${{platform}}`)
+      })()
+
+# Resolve the per-platform private crate view directory,
+# honoring optional `TERM_RELEASE_STABLE_CRATE_DIR` so
+# `write-cargo-config` remapping flags and Cargo fingerprints
+# stay byte-identical across release runs.
+bind resolve-private-crate-dir
+  take out-dir, like text
+  take platform, like text
+  like text
+
+  case node
+    role typescript
+      (() => {
+        const path = require("node:path")
+        const configured = (process.env.TERM_RELEASE_STABLE_CRATE_DIR ?? "").trim()
+        if (configured !== "") {
+          return path.join(path.resolve(configured), `crate-${{platform}}`)
+        }
+        return path.join({out-dir}, `crate-${{platform}}`)
+      })()
+
+# Sync an isolated per-target crate view in place (copying the
+# full single- or multi-crate workspace without `target/` or
+# `.cargo/`, overwriting only changed files so mtimes and Cargo
+# incremental fingerprints are preserved) and link its `target`
+# to a private persistent CARGO_TARGET_DIR partition so
+# concurrent darwin-arm64 and darwin-x64 builds never share
 # `.cargo/config.toml` or target locks.
 bind prepare-private-crate-view
   take source-crate, like text
@@ -1244,27 +1310,87 @@ bind prepare-private-crate-view
         const originCrate = {source-crate}
         const destinationCrate = {private-crate}
         const targetRoot = {target-partition}
-        fs.rmSync(destinationCrate, { recursive: true, force: true })
-        fs.mkdirSync(destinationCrate, { recursive: true })
-        fs.cpSync(originCrate, destinationCrate, {
-          recursive: true,
-          filter: (entryPath) => {
-            const relative = path.relative(originCrate, entryPath).split(path.sep).join("/")
-            if (relative === "") {
-              return true
+        const syncDirectory = (sourceDirectory, destinationDirectory, isRoot) => {
+          fs.mkdirSync(destinationDirectory, { recursive: true })
+          const sourceEntries = fs.readdirSync(sourceDirectory, { withFileTypes: true })
+          const keptNames = new Set()
+          for (const entry of sourceEntries) {
+            if (entry.name === "target") {
+              continue
             }
-            const segments = relative.split("/")
-            if (segments.includes("target")) {
-              return false
+            if (isRoot && entry.name === ".cargo") {
+              continue
             }
-            return true
-          },
-        })
+            keptNames.add(entry.name)
+            const sourcePath = path.join(sourceDirectory, entry.name)
+            const destinationPath = path.join(destinationDirectory, entry.name)
+            if (entry.isDirectory()) {
+              if (fs.existsSync(destinationPath)) {
+                const destinationStat = fs.lstatSync(destinationPath)
+                if (!destinationStat.isDirectory()) {
+                  fs.rmSync(destinationPath, { recursive: true, force: true })
+                }
+              }
+              syncDirectory(sourcePath, destinationPath, false)
+            } else if (entry.isSymbolicLink()) {
+              const linkTarget = fs.readlinkSync(sourcePath)
+              let sameLink = false
+              try {
+                const destinationStat = fs.lstatSync(destinationPath)
+                sameLink = destinationStat.isSymbolicLink() && fs.readlinkSync(destinationPath) === linkTarget
+              } catch {
+                sameLink = false
+              }
+              if (!sameLink) {
+                fs.rmSync(destinationPath, { recursive: true, force: true })
+                fs.symlinkSync(linkTarget, destinationPath)
+              }
+            } else if (entry.isFile()) {
+              const sourceStat = fs.statSync(sourcePath)
+              let identical = false
+              try {
+                const destinationStat = fs.lstatSync(destinationPath)
+                if (destinationStat.isFile() && destinationStat.size === sourceStat.size) {
+                  const sourceBytes = fs.readFileSync(sourcePath)
+                  const destinationBytes = fs.readFileSync(destinationPath)
+                  identical = Buffer.compare(sourceBytes, destinationBytes) === 0
+                }
+              } catch {
+                identical = false
+              }
+              if (!identical) {
+                if (fs.existsSync(destinationPath) && fs.lstatSync(destinationPath).isDirectory()) {
+                  fs.rmSync(destinationPath, { recursive: true, force: true })
+                }
+                fs.copyFileSync(sourcePath, destinationPath)
+                fs.chmodSync(destinationPath, sourceStat.mode & 0o777)
+              }
+            }
+          }
+          for (const existingEntry of fs.readdirSync(destinationDirectory, { withFileTypes: true })) {
+            if (isRoot && (existingEntry.name === "target" || existingEntry.name === ".cargo")) {
+              continue
+            }
+            if (!keptNames.has(existingEntry.name)) {
+              fs.rmSync(path.join(destinationDirectory, existingEntry.name), { recursive: true, force: true })
+            }
+          }
+        }
+        syncDirectory(originCrate, destinationCrate, true)
         if (targetRoot !== "") {
           fs.mkdirSync(targetRoot, { recursive: true })
           const linkedTarget = path.join(destinationCrate, "target")
-          fs.rmSync(linkedTarget, { recursive: true, force: true })
-          fs.symlinkSync(targetRoot, linkedTarget, "dir")
+          let alreadyLinked = false
+          try {
+            const linkStat = fs.lstatSync(linkedTarget)
+            alreadyLinked = linkStat.isSymbolicLink() && fs.readlinkSync(linkedTarget) === targetRoot
+          } catch {
+            alreadyLinked = false
+          }
+          if (!alreadyLinked) {
+            fs.rmSync(linkedTarget, { recursive: true, force: true })
+            fs.symlinkSync(targetRoot, linkedTarget, "dir")
+          }
         }
       })()
 
@@ -2776,16 +2902,8 @@ task build-native-binary, mark async
   take out-bin, like text
   like void
 
-  firm private-crate, node-path.join(out-dir, 'crate-{platform}')
-
-  firm target-partition
-    node-path.join
-      read(term)
-      '.base'
-      '@term'
-      'code'
-      'native'
-      'target-{platform}'
+  firm private-crate, resolve-private-crate-dir(out-dir, platform)
+  firm target-partition, resolve-cargo-target-partition(read(term), platform)
 
   prepare-private-crate-view(crate-dir, private-crate, target-partition)
 
@@ -3162,31 +3280,53 @@ task payload-leaks
   take name, like text
   like gate-answer
 
-  firm gate, node-path.join(read(term), 'task', 'self-contained.term')
+  firm fast-gate
+    node-path.join(read(term), 'task', 'term', 'self-contained.ts')
+  firm term-gate, node-path.join(read(term), 'task', 'self-contained.term')
 
   fork test
-    hook test, not(node-fs.exists-sync(gate))
+    hook test
+      and
+        not(node-fs.exists-sync(fast-gate))
+        not(node-fs.exists-sync(term-gate))
     hold
       back
         make gate-answer
           bind ok, false
           bind lines
-            one-text 'the payload gate {node-path.relative(term, gate)} is not there, so nothing can be released'
+            one-text 'the payload gate {node-path.relative(term, term-gate)} is not there, so nothing can be released'
 
-  firm runner, node-path.join(read(term), 'task', 'run.sh')
-  flex arguments, make list
+  flex ran, no-value()
 
-  arguments.push(runner)
-  arguments.push(gate)
-  arguments.push('--')
-  arguments.push('self-contained')
-  arguments.push('--payload')
-  arguments.push(stage)
-  arguments.push('--name')
-  arguments.push(read name)
+  fork test
+    hook test, node-fs.exists-sync(fast-gate)
+    hold
+      flex arguments, make list
 
-  firm ran
-    node-child.spawn-sync('sh', arguments, gate-options(read term))
+      arguments.push('--experimental-strip-types')
+      arguments.push(fast-gate)
+      arguments.push('--payload')
+      arguments.push(stage)
+      arguments.push('--name')
+      arguments.push(read name)
+
+      save ran
+        node-child.spawn-sync(node-program(), arguments, gate-options(read term))
+    miss
+      firm runner, node-path.join(read(term), 'task', 'run.sh')
+      flex arguments, make list
+
+      arguments.push(runner)
+      arguments.push(term-gate)
+      arguments.push('--')
+      arguments.push('self-contained')
+      arguments.push('--payload')
+      arguments.push(stage)
+      arguments.push('--name')
+      arguments.push(read name)
+
+      save ran
+        node-child.spawn-sync('sh', arguments, gate-options(read term))
 
   flex lines, make list
 
@@ -4620,6 +4760,66 @@ task build-and-release, mark async
         remote-jobs.push
           remote-start(read(term), one.name, crate-dir, node-path.join(out-dir, one.name), node-path.join(out-dir, 'term-{one.name}.tar.gz'))
 
+  # Phase 2 launch: Start all selected local macOS native builds
+  # CONCURRENTLY right after emitting the crate, in private crate
+  # views and isolated persistent CARGO_TARGET_DIR partitions, so
+  # Cargo compiles in the background while the main thread runs
+  # bundling, common staging, and source-tarball packing.
+  flex darwin-pending, make list
+  firm darwin-group-mark, trace-mark-ns()
+  flex warm-producer-platform, ''
+
+  walk chosen
+    take site, name one
+
+    fork test
+      hook test, starts-with(one.name, 'darwin-')
+      hold
+        fork test
+          hook test
+            or
+              is-equal(one.name, 'darwin-arm64')
+              is-equal(warm-producer-platform, '')
+          hold
+            save warm-producer-platform, one.name
+
+        firm stage, node-path.join(out-dir, one.name)
+        firm root, node-path.join(stage, 'term')
+        firm out-bin, node-path.join(root, 'call', 'term')
+
+        node-fs.mkdir-sync(node-path.join(root, 'call'), recursive-options())
+
+        firm private-crate, resolve-private-crate-dir(out-dir, one.name)
+        firm target-partition
+          resolve-cargo-target-partition(read(term), one.name)
+
+        prepare-private-crate-view(crate-dir, private-crate, target-partition)
+
+        flex build-arguments, make list
+
+        build-arguments.push('--crate')
+        build-arguments.push(private-crate)
+        build-arguments.push('--target')
+        build-arguments.push(one.triple)
+        build-arguments.push('--out-bin')
+        build-arguments.push(out-bin)
+
+        record-trace trace
+          'build_darwin'
+          'start'
+          0
+          'ok'
+          detail-pair('platform', one.name)
+
+        firm build-promise
+          run-native-build-async(read(term), build-arguments, target-partition)
+
+        darwin-pending.push
+          make-darwin-pending(one.name, one.triple, out-bin, trace-mark-ns(), build-promise)
+
+  # Overlap bundling, common staging, and "From nothing" source
+  # tarballs on the main thread while Cargo compiles macOS
+  # binaries and EC2 workers compile remote binaries.
   firm bundled, now-ms()
   firm bundle-common-mark, trace-mark-ns()
 
@@ -4640,8 +4840,52 @@ task build-and-release, mark async
       bind subject, bundle-subject()
       bind duration, subtract(now-ms(), bundled)
 
+  # Phase 1: Stage common payload files for every chosen
+  # platform
+  firm stage-common-mark, trace-mark-ns()
+
+  record-trace trace
+    'stage_common'
+    'start'
+    0
+    'ok'
+    detail-pair('platforms', list-size(chosen))
+
+  walk chosen
+    take site, name one
+
+    firm stage, node-path.join(out-dir, one.name)
+    firm root, node-path.join(stage, 'term')
+
+    node-fs.cp-sync node-path.join(common, 'host')
+      node-path.join(root, 'host')
+      recursive-options()
+
+    copy-stdlib(read(term), root)
+    copy-shipped-packages(read(term), root)
+
+    node-fs.write-file-sync node-path.join(root, 'package.json')
+      stage-manifest(version)
+
+    # the license and the notice travel with the code, in every
+    # package made from this stage (Apache-2.0 section 4)
+    node-fs.cp-sync node-path.join(read(term), 'LICENSE')
+      node-path.join(root, 'LICENSE')
+
+    node-fs.cp-sync node-path.join(read(term), 'NOTICE')
+      node-path.join(root, 'NOTICE')
+
+    node-fs.mkdir-sync(node-path.join(root, 'call'), recursive-options())
+
+  record-trace trace
+    'stage_common'
+    'end'
+    trace-elapsed-ms(stage-common-mark)
+    'ok'
+    empty-details()
+
   # Package the two "From nothing" source artifacts
-  # deterministically
+  # deterministically while macOS and remote Cargo builds run
   flex sources, make list
   firm rust-source-started, now-ms()
   firm rust-source-mark, trace-mark-ns()
@@ -4723,109 +4967,8 @@ task build-and-release, mark async
       bind bytes, ts-source-packed.bytes
       bind fields, one-field('digest', ts-source-packed.digest)
 
-  # Phase 1: Stage common payload files for every chosen
-  # platform
-  firm stage-common-mark, trace-mark-ns()
-
-  record-trace trace
-    'stage_common'
-    'start'
-    0
-    'ok'
-    detail-pair('platforms', list-size(chosen))
-
-  walk chosen
-    take site, name one
-
-    firm stage, node-path.join(out-dir, one.name)
-    firm root, node-path.join(stage, 'term')
-
-    node-fs.cp-sync node-path.join(common, 'host')
-      node-path.join(root, 'host')
-      recursive-options()
-
-    copy-stdlib(read(term), root)
-    copy-shipped-packages(read(term), root)
-
-    node-fs.write-file-sync node-path.join(root, 'package.json')
-      stage-manifest(version)
-
-    # the license and the notice travel with the code, in every
-    # package made from this stage (Apache-2.0 section 4)
-    node-fs.cp-sync node-path.join(read(term), 'LICENSE')
-      node-path.join(root, 'LICENSE')
-
-    node-fs.cp-sync node-path.join(read(term), 'NOTICE')
-      node-path.join(root, 'NOTICE')
-
-    node-fs.mkdir-sync(node-path.join(root, 'call'), recursive-options())
-
-  record-trace trace
-    'stage_common'
-    'end'
-    trace-elapsed-ms(stage-common-mark)
-    'ok'
-    empty-details()
-
-  # Phase 2: Launch all selected local macOS native builds
-  # CONCURRENTLY in private crate views and isolated persistent
-  # CARGO_TARGET_DIR partitions (non-blocking async spawn)
-  flex darwin-pending, make list
-  firm darwin-group-mark, trace-mark-ns()
-  flex warm-producer-platform, ''
-
-  walk chosen
-    take site, name one
-
-    fork test
-      hook test, starts-with(one.name, 'darwin-')
-      hold
-        fork test
-          hook test
-            or
-              is-equal(one.name, 'darwin-arm64')
-              is-equal(warm-producer-platform, '')
-          hold
-            save warm-producer-platform, one.name
-
-        firm stage, node-path.join(out-dir, one.name)
-        firm root, node-path.join(stage, 'term')
-        firm out-bin, node-path.join(root, 'call', 'term')
-        firm private-crate, node-path.join(out-dir, 'crate-{one.name}')
-
-        firm target-partition
-          node-path.join
-            read(term)
-            '.base'
-            '@term'
-            'code'
-            'native'
-            'target-{one.name}'
-
-        prepare-private-crate-view(crate-dir, private-crate, target-partition)
-
-        flex build-arguments, make list
-
-        build-arguments.push('--crate')
-        build-arguments.push(private-crate)
-        build-arguments.push('--target')
-        build-arguments.push(one.triple)
-        build-arguments.push('--out-bin')
-        build-arguments.push(out-bin)
-
-        record-trace trace
-          'build_darwin'
-          'start'
-          0
-          'ok'
-          detail-pair('platform', one.name)
-
-        firm build-promise
-          run-native-build-async(read(term), build-arguments, target-partition)
-
-        darwin-pending.push
-          make-darwin-pending(one.name, one.triple, out-bin, trace-mark-ns(), build-promise)
-
+  # Phase 2 join: Await the already-launched local macOS native
+  # builds
   fork test
     hook test, is-above(list-size(darwin-pending), 0)
     hold
@@ -4902,8 +5045,10 @@ task build-and-release, mark async
         detail-pair('entries', stdlib-entries)
 
   # Copy the verified atomic stdlib cache into every chosen
-  # platform stage and run the pre-pack payload gate on every
-  # stage
+  # platform stage and run the single post-binary payload gate
+  # on local macOS stages (remote stages run their single
+  # post-binary gate inside pack-payload after inserting the
+  # compiled binary)
   walk chosen
     take site, name one
 
@@ -4917,46 +5062,49 @@ task build-and-release, mark async
           node-path.join(root, 'cache', 'stdlib')
           recursive-options()
 
-    firm gate-mark, trace-mark-ns()
-    firm gate, payload-leaks(read(term), stage, 'oci')
-
-    record-trace trace
-      'payload_gate'
-      'end'
-      trace-elapsed-ms(gate-mark)
-      port-glyph(gate.ok)
-      detail-pair('platform', one.name)
-
     fork test
-      hook test, not(gate.ok)
+      hook test, starts-with(one.name, 'darwin-')
       hold
-        save quote, make list
+        firm gate-mark, trace-mark-ns()
+        firm gate, payload-leaks(read(term), stage, 'oci')
 
-        walk gate.lines
-          take site, name line
+        record-trace trace
+          'payload_gate'
+          'end'
+          trace-elapsed-ms(gate-mark)
+          port-glyph(gate.ok)
+          detail-pair('platform', one.name)
 
-          fork test
-            hook test, is-below(list-size(quote), 40)
-            hold
-              quote.push(line)
+        fork test
+          hook test, not(gate.ok)
+          hold
+            save quote, make list
 
-        report
-          make kind-quote-item
-            bind glyph, 'failed'
-            bind kind, 'problem'
-            bind verb, 'check'
-            bind subject
-              'the {one.name} payload names a path of this machine or of the repository it was built in'
-            bind quote, quote
+            walk gate.lines
+              take site, name line
 
-        firm code
-          close-run
-            make next-close
-              bind verdict, 'Nothing released'
-              bind next
-                'sh task/run.sh task/self-contained.term -- self-contained --payload {stage} --name oci'
+              fork test
+                hook test, is-below(list-size(quote), 40)
+                hold
+                  quote.push(line)
 
-        exit(read code)
+            report
+              make kind-quote-item
+                bind glyph, 'failed'
+                bind kind, 'problem'
+                bind verb, 'check'
+                bind subject
+                  'the {one.name} payload names a path of this machine or of the repository it was built in'
+                bind quote, quote
+
+            firm code
+              close-run
+                make next-close
+                  bind verdict, 'Nothing released'
+                  bind next
+                    'sh task/run.sh task/self-contained.term -- self-contained --payload {stage} --name oci'
+
+            exit(read code)
 
   # Phase 4: Non-blocking fan-out: signal `go` to ALL remote EC2
   # workers BEFORE joining any of them, so remote
@@ -4994,7 +5142,7 @@ task build-and-release, mark async
 
         firm stage, node-path.join(out-dir, one.name)
         firm file, node-path.join(out-dir, 'term-{one.name}.tar.gz')
-        firm sealed, pack-payload(stage, file)
+        firm sealed, pack-payload(stage, file, true)
 
         record-trace trace
           'pack_payload'
