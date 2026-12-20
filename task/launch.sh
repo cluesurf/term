@@ -15,6 +15,9 @@ export TERM_ROOT="${TERM_ROOT:-$ROOT}"
 export TERM_STDLIB="${TERM_STDLIB:-$ROOT/deck/base}"
 
 FORCE_NODE=0
+PREFER_NATIVE=0
+NO_CACHE=0
+CPU_PROF=0
 if [ "${TERM_LAUNCH_ENGINE:-}" = "node" ]; then
   FORCE_NODE=1
 fi
@@ -29,7 +32,18 @@ SKIP_FLAGS=0
 # Parse leading launcher flags without mutating remaining task args
 while [ $# -gt 0 ]; do
   case "$1" in
-    --no-cache|--native|--cpu-prof)
+    --no-cache)
+      NO_CACHE=1
+      SKIP_FLAGS=$((SKIP_FLAGS + 1))
+      shift
+      ;;
+    --native)
+      PREFER_NATIVE=1
+      SKIP_FLAGS=$((SKIP_FLAGS + 1))
+      shift
+      ;;
+    --cpu-prof)
+      CPU_PROF=1
       SKIP_FLAGS=$((SKIP_FLAGS + 1))
       shift
       ;;
@@ -51,6 +65,16 @@ fi
 
 NAME=$1
 shift
+
+# Node-hosted bootstrap tasks (`case node` / `role typescript` binds using stage0 `compile.mjs`, `esbuild`, and `tsx`)
+# must use the JS stage0 launcher even when `task/stage0.json` carries a hybrid `native_platforms` pin.
+if [ "$PREFER_NATIVE" != "1" ] && [ "$REQUIRE_NATIVE" != "1" ]; then
+  case "$NAME" in
+    port-build|stage0|port-trace/probe)
+      FORCE_NODE=1
+      ;;
+  esac
+fi
 
 TARGET="$ROOT/task/$NAME.term"
 if [ ! -f "$TARGET" ] && [ -f "$ROOT/task/$NAME.tree" ]; then
@@ -192,9 +216,19 @@ if [ "$REQUIRE_NATIVE" = "1" ]; then
   exit 3
 fi
 
-# 4. Optional last-resort bootstrap fallback (only when no native binary exists on the machine yet)
+# 4. Optional last-resort bootstrap fallback (or explicit/required Node bootstrap tasks)
 if [ -f "$ROOT/task/launch.mjs" ] && command -v node >/dev/null 2>&1; then
-  exec node "$ROOT/task/launch.mjs" "$NAME" "$@"
+  set -- "$NAME" "$@"
+  if [ "$CPU_PROF" = "1" ]; then
+    set -- --cpu-prof "$@"
+  fi
+  if [ "$NO_CACHE" = "1" ]; then
+    set -- --no-cache "$@"
+  fi
+  if [ "$FORCE_NODE" = "1" ]; then
+    set -- --node "$@"
+  fi
+  exec node "$ROOT/task/launch.mjs" "$@"
 fi
 
 echo "task/launch.sh: no native term binary, native stage0 pin, or bootstrap node runtime found for task/$NAME.term" >&2

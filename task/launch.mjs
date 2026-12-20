@@ -475,7 +475,11 @@ const stage0CheckStartMs = performance.now()
 const pin = JSON.parse(readFileSync(join(ROOT, 'task', 'stage0.json'), 'utf8'))
 let jsId = pin.id
 
-const nativeStage0 = forceNode ? undefined : resolveVerifiedNativeStage0(pin)
+// Node-hosted bootstrap tasks (`case node` / `role typescript` binds using stage0 `compile.mjs`, `esbuild`, and `tsx`)
+// must run on the JS stage0 bundle even when `task/stage0.json` also carries a hybrid `native_platforms` pin.
+const NODE_BOOTSTRAP_TASKS = new Set(['port-build', 'stage0', 'port-trace/probe'])
+const skipNativeStage0 = forceNode || (NODE_BOOTSTRAP_TASKS.has(name) && !preferNative)
+const nativeStage0 = skipNativeStage0 ? undefined : resolveVerifiedNativeStage0(pin)
 if (nativeStage0 && !nativeStage0.missing) {
   const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
   const file = resolveTaskFile(name)
