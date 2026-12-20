@@ -58,6 +58,16 @@ load ./release-pack
 load @term/base/environment
   find variable
 
+load @term/base/text
+  find contains, name text-contains
+  find rune-count
+  find split
+  find substring
+  find to-lower-case
+
+load @term/base/list
+  find join, name list-join
+
 bind node-fs, name 'node:fs'
 
 bind node-path, name 'node:path'
@@ -499,13 +509,54 @@ bind trimmed
     role typescript
       {text}.trim()
 
-bind tail-text
-  take text, like text
+# Keep the opening context, key compiler error lines, and tail
+# when build output is long so giant archiver/linker invocations
+# never slice off the actual failure headline.
+task tail-text
+  take input, like text
   like text
 
-  case node
-    role typescript
-      ({text}.length > 4000 ? {text}.slice(-4000) : {text})
+  firm total, rune-count(input)
+
+  fork test, is-maximum(total, 6000)
+    hold back input
+
+  flex error-lines, like list, like text
+    make list
+
+  walk split(input, '\n')
+    take line, like text
+
+    fork test, is-maximum(error-lines.length, 24)
+      hold
+        firm lowered, to-lower-case(line)
+
+        fork test
+          or
+            text-contains(lowered, 'error:')
+            text-contains(lowered, 'error[')
+            text-contains(lowered, 'fatal error')
+            text-contains(lowered, 'failed to run custom build command')
+            text-contains(lowered, 'could not compile')
+          hold
+            error-lines.push(line)
+
+  firm head-part, substring(input, 0, 1600)
+  firm tail-part, substring(input, subtract(total, 2400), total)
+  flex sections, like list, like text
+    make list
+
+  sections.push(head-part)
+
+  fork test, is-above(error-lines.length, 0)
+    hold
+      sections.push('--- error lines ---')
+      sections.push(list-join(error-lines, '\n'))
+
+  sections.push('--- tail ---')
+  sections.push(tail-part)
+
+  back list-join(sections, '\n')
 
 # ---- the step ----
 task fail-at
@@ -670,6 +721,11 @@ task build-command
   parts.push 'set "RUSTFLAGS=-Awarnings --remap-path-prefix=%USERPROFILE%=/term-build --remap-path-prefix=C:\\cargo=/cargo --remap-path-prefix=C:\\rustup=/rustup"'
 
   fork test
+    hook test, is-equal(target-triple, 'aarch64-pc-windows-msvc')
+    hold
+      parts.push 'set "PATH=C:\\Program Files\\LLVM\\bin;%PATH%"'
+
+  fork test
     hook test, is-unequal(tuning.opt-level, '')
     hold
       parts.push('set "CARGO_PROFILE_RELEASE_OPT_LEVEL={tuning.opt-level}"')
@@ -771,6 +827,28 @@ task smoke-script
 
   back lines.join('\n')
 
+# ring 0.17 requires `clang` (not MSVC cl.exe) when compiling C
+# and ARM64 assembly for `aarch64-pc-windows-msvc`. Ensure
+# `clang.exe` is present on the throwaway Windows machine before
+# running cargo for `windows-arm64`.
+task ensure-arm64-clang-script
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('$ErrorActionPreference = \'Stop\'')
+  lines.push('$clang = \'C:\\Program Files\\LLVM\\bin\\clang.exe\'')
+  lines.push 'if (-not (Test-Path $clang) -and -not (Get-Command clang -ErrorAction SilentlyContinue)) \{'
+  lines.push '  Invoke-WebRequest -UseBasicParsing -Uri \'https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-win64.exe\' -OutFile \'C:\\llvm-installer.exe\''
+  lines.push '  $p = Start-Process -FilePath \'C:\\llvm-installer.exe\' -ArgumentList \'/S\' -Wait -PassThru'
+  lines.push '  if ($p.ExitCode -ne 0) \{ Write-Output "LLVM installer exited $($p.ExitCode)"; exit 1 \}'
+  lines.push '\}'
+  lines.push 'if (Test-Path $clang) \{ & $clang --version \} else \{ clang --version \}'
+  lines.push 'if ($LASTEXITCODE -ne 0) \{ exit 1 \}'
+
+  back list-join(lines, '\n')
+
 # steps 2 to 5, on the machine the session rented
 task work-on-windows, mark async
   take machine, like dynamic
@@ -821,6 +899,17 @@ task work-on-windows, mark async
         hook test, not(is-exit-zero(added))
         hold
           raise-error 'rustup target aarch64-pc-windows-msvc is not ready on the Windows machine:\n{ran-stdout(added)}{ran-stderr(added)}'
+
+  fork test
+    hook test, is-arm64
+    hold
+      firm clang-ready
+        machine-power-shell(machines, machine, ensure-arm64-clang-script(), 600000)
+
+      fork test
+        hook test, not(is-exit-zero(clang-ready))
+        hold
+          raise-error 'clang for windows-arm64 (required by ring) is not ready on the Windows machine:\n{ran-stdout(clang-ready)}{ran-stderr(clang-ready)}'
 
   say-line(tools-said(context.platform, trimmed(ran-stdout(tools))))
   fail-at(context.fail-at, 'tools')
