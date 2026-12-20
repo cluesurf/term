@@ -1,0 +1,1456 @@
+# Tarjan SCC mutual tail-call contification tests with live
+# reference TIR interpreter equivalence checks.
+
+load @term/base/list
+  find list
+
+load ../../code/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-find-function
+  find tir-function
+  find tir-function-has-call
+  find tir-global
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-proof-fact
+  find tir-record-schema
+  find tir-rodata-blob
+  find tir-terminator
+  find tir-type
+  find tir-fragment-gap
+
+load ../../code/tir/eval
+  find eval-tir-module
+  find eval-tir-module-with-limits
+  find tir-runtime-value
+  find tir-runtime-value-equal
+
+load ../../code/tir/contify
+  find call-graph-scc
+  find contify-result
+  find contify-tir-sccs
+  find find-call-graph-sccs
+
+# ---- TIR builder helpers ----
+
+task make-param
+  take value-id, like number
+  take param-type, like tir-type
+  take name, like text
+  like tir-block-param
+
+  back
+    make tir-block-param
+      bind value-id, value-id
+      bind param-type, param-type
+      bind name, name
+
+task make-instruction
+  take result, like number
+  take result-type, like tir-type
+  take op, like tir-op
+  like tir-instruction
+
+  back
+    make tir-instruction
+      bind result, result
+      bind result-type, result-type
+      bind op, op
+      bind proof-proven-safe, false
+      bind source-label, ''
+
+task make-block
+  take id, like number
+  take label, like text
+  take instructions, like list, like tir-instruction
+  take terminator, like tir-terminator
+  like tir-block
+
+  flex empty-params, like list, like tir-block-param
+    make list
+
+  back
+    make tir-block
+      bind id, id
+      bind label, label
+      bind parameters, empty-params
+      bind instructions, instructions
+      bind terminator, terminator
+
+task make-function
+  take name, like text
+  take parameters, like list, like tir-block-param
+  take return-type, like tir-type
+  take blocks, like list, like tir-block
+  take next-value-id, like number
+  take is-exported, like boolean
+  like tir-function
+
+  flex empty-facts, like list, like tir-proof-fact
+    make list
+
+  back
+    make tir-function
+      bind name, name
+      bind parameters, parameters
+      bind return-type, return-type
+      bind blocks, blocks
+      bind next-value-id, next-value-id
+      bind alloc-zero, true
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, empty-facts
+      bind is-exported, is-exported
+
+task make-module
+  take name, like text
+  take functions, like list, like tir-function
+  like tir-module
+
+  flex empty-rodata, like list, like tir-rodata-blob
+    make list
+
+  flex empty-globals, like list, like tir-global
+    make list
+
+  flex empty-records, like list, like tir-record-schema
+    make list
+
+  flex empty-gaps, like list, like tir-fragment-gap
+    make list
+
+  back
+    make tir-module
+      bind name, name
+      bind rodata, empty-rodata
+      bind globals, empty-globals
+      bind records, empty-records
+      bind functions, functions
+      bind fragment-gaps, empty-gaps
+      bind elided-checks, 0
+
+# Build one half of the classic mutual parity pair:
+#   fn(n) = if n <= 0 then base-bool else partner(n - 1)
+task build-parity-function
+  take name, like text
+  take partner, like text
+  take base-bool, like boolean
+  take is-exported, like boolean
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'n'
+
+  flex entry-insts, like list, like tir-instruction
+    make list
+
+  entry-insts.push
+    make-instruction
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+
+  entry-insts.push
+    make-instruction
+      bind result, 2
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-le
+          bind left, 0
+          bind right, 1
+
+  flex empty-args, like list, like number
+    make list
+
+  firm entry-block
+    make-block
+      bind id, 0
+      bind label, 'entry'
+      bind instructions, entry-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 2
+          bind then-target, 1
+          bind then-arguments, empty-args
+          bind else-target, 2
+          bind else-arguments, empty-args
+
+  flex base-insts, like list, like tir-instruction
+    make list
+
+  base-insts.push
+    make-instruction
+      bind result, 3
+      bind result-type, make tir-type.bool
+      bind op, make tir-op.const-bool, bind value, base-bool
+
+  firm base-block
+    make-block
+      bind id, 1
+      bind label, 'base'
+      bind instructions, base-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 3
+
+  flex step-insts, like list, like tir-instruction
+    make list
+
+  step-insts.push
+    make-instruction
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+
+  step-insts.push
+    make-instruction
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.sub-checked
+          bind left, 0
+          bind right, 4
+
+  flex call-args, like list, like number
+    make list
+
+  call-args.push(5)
+
+  step-insts.push
+    make-instruction
+      bind result, 6
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.call
+          bind callee, partner
+          bind arguments, call-args
+
+  firm step-block
+    make-block
+      bind id, 2
+      bind label, 'step'
+      bind instructions, step-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 6
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push(entry-block)
+  blocks.push(base-block)
+  blocks.push(step-block)
+
+  back
+    make-function
+      bind name, name
+      bind parameters, params
+      bind return-type, make tir-type.bool
+      bind blocks, blocks
+      bind next-value-id, 7
+      bind is-exported, is-exported
+
+# Build one state in a 3-state mutual FSM:
+#   state(steps, accumulator) =
+#     if steps <= 0 then accumulator
+#     else next-state(steps - 1, accumulator + delta)
+task build-fsm-state
+  take name, like text
+  take next-state, like text
+  take delta, like number
+  take is-exported, like boolean
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'steps'
+
+  params.push
+    make-param
+      bind value-id, 1
+      bind param-type, make tir-type.i64
+      bind name, 'accumulator'
+
+  flex entry-insts, like list, like tir-instruction
+    make list
+
+  entry-insts.push
+    make-instruction
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+
+  entry-insts.push
+    make-instruction
+      bind result, 3
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-le
+          bind left, 0
+          bind right, 2
+
+  flex empty-args, like list, like number
+    make list
+
+  firm entry-block
+    make-block
+      bind id, 0
+      bind label, 'entry'
+      bind instructions, entry-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 3
+          bind then-target, 1
+          bind then-arguments, empty-args
+          bind else-target, 2
+          bind else-arguments, empty-args
+
+  flex done-insts, like list, like tir-instruction
+    make list
+
+  firm done-block
+    make-block
+      bind id, 1
+      bind label, 'done'
+      bind instructions, done-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 1
+
+  flex step-insts, like list, like tir-instruction
+    make list
+
+  step-insts.push
+    make-instruction
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+
+  step-insts.push
+    make-instruction
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.sub-checked
+          bind left, 0
+          bind right, 4
+
+  step-insts.push
+    make-instruction
+      bind result, 6
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, delta
+          bind result-type, make tir-type.i64
+
+  step-insts.push
+    make-instruction
+      bind result, 7
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-checked
+          bind left, 1
+          bind right, 6
+
+  flex call-args, like list, like number
+    make list
+
+  call-args.push(5)
+  call-args.push(7)
+
+  step-insts.push
+    make-instruction
+      bind result, 8
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.tail-call
+          bind callee, next-state
+          bind arguments, call-args
+
+  firm step-block
+    make-block
+      bind id, 2
+      bind label, 'transition'
+      bind instructions, step-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 8
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push(entry-block)
+  blocks.push(done-block)
+  blocks.push(step-block)
+
+  back
+    make-function
+      bind name, name
+      bind parameters, params
+      bind return-type, make tir-type.i64
+      bind blocks, blocks
+      bind next-value-id, 9
+      bind is-exported, is-exported
+
+# Build a simple forwarding function `name(n) = callee(n)` (or
+# returns `n` when `callee == ''`).
+task build-dag-function
+  take name, like text
+  take callee, like text
+  take is-exported, like boolean
+  like tir-function
+
+  flex params, like list, like tir-block-param
+    make list
+
+  params.push
+    make-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'x'
+
+  flex insts, like list, like tir-instruction
+    make list
+
+  flex return-id, 0
+
+  case is-unequal(callee, '')
+    flex call-args, like list, like number
+      make list
+
+    call-args.push(0)
+
+    insts.push
+      make-instruction
+        bind result, 1
+        bind result-type, make tir-type.i64
+        bind op
+          make tir-op.call
+            bind callee, callee
+            bind arguments, call-args
+
+    save return-id, 1
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make-block
+      bind id, 0
+      bind label, 'entry'
+      bind instructions, insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, return-id
+
+  back
+    make-function
+      bind name, name
+      bind parameters, params
+      bind return-type, make tir-type.i64
+      bind blocks, blocks
+      bind next-value-id, 2
+      bind is-exported, is-exported
+
+# ---- Test 1: Tarjan SCC on acyclic DAG ----
+test 'tarjan scc finds only trivial components on an acyclic call dag'
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push
+    build-dag-function
+      bind name, 'entry'
+      bind callee, 'middle'
+      bind is-exported, true
+
+  functions.push
+    build-dag-function
+      bind name, 'middle'
+      bind callee, 'leaf'
+      bind is-exported, false
+
+  functions.push
+    build-dag-function
+      bind name, 'leaf'
+      bind callee, ''
+      bind is-exported, false
+
+  firm module, make-module('dag-module', functions)
+  firm sccs, find-call-graph-sccs(module)
+  firm contified, contify-tir-sccs(module)
+
+  want is-equal(sccs.length, 3)
+
+  walk sccs
+    take component
+
+    want not(component.is-mutual)
+    want is-equal(component.members.length, 1)
+
+  want is-equal(contified.sccs-found, 0)
+  want is-equal(contified.sccs-contified, 0)
+  want is-equal(contified.functions-merged, 0)
+  want is-equal(contified.tail-calls-eliminated, 0)
+  want is-equal(contified.module.functions.length, 3)
+
+# ---- Test 2: 2-cycle even/odd contification + tir/eval 0..50 ----
+test 'contifies mutual tail-recursive even/odd and matches tir/eval across 0..50'
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push
+    build-parity-function
+      bind name, 'is-even'
+      bind partner, 'is-odd'
+      bind base-bool, true
+      bind is-exported, true
+
+  functions.push
+    build-parity-function
+      bind name, 'is-odd'
+      bind partner, 'is-even'
+      bind base-bool, false
+      bind is-exported, false
+
+  firm before-module, make-module('parity-module', functions)
+  firm sccs, find-call-graph-sccs(before-module)
+
+  want is-equal(sccs.length, 1)
+  want sccs.get(0).is-mutual
+  want is-equal(sccs.get(0).members.length, 2)
+
+  firm outcome, contify-tir-sccs(before-module)
+
+  want is-equal(outcome.sccs-found, 1)
+  want is-equal(outcome.sccs-contified, 1)
+  want is-equal(outcome.functions-merged, 1)
+  want is-equal(outcome.tail-calls-eliminated, 2)
+  want is-equal(outcome.module.functions.length, 1)
+
+  sift tir-find-function(outcome.module, 'is-even')
+    case some
+      take value, name merged-even
+
+      want merged-even.leaf
+      want not(tir-function-has-call(merged-even))
+
+    case none
+      want false
+
+  flex input-value, 0
+
+  walk case, is-maximum(input-value, 50)
+    flex call-args, like list, like tir-runtime-value
+      make list
+
+    call-args.push make tir-runtime-value.val-int, bind value, input-value
+
+    firm before-eval
+      eval-tir-module
+        bind module, before-module
+        bind entry-function, 'is-even'
+        bind call-arguments, call-args
+
+    firm after-eval
+      eval-tir-module
+        bind module, outcome.module
+        bind entry-function, 'is-even'
+        bind call-arguments, call-args
+
+    want before-eval.ok
+    want after-eval.ok
+    want tir-runtime-value-equal(before-eval.value, after-eval.value)
+    want is-equal(after-eval.max-call-depth, 1)
+    want is-equal(after-eval.call-count, 0)
+
+    firm expected-even, is-equal(modulo(input-value, 2), 0)
+
+    want
+      tir-runtime-value-equal after-eval.value
+        make tir-runtime-value.val-bool, bind value, expected-even
+
+    save input-value, add(input-value, 1)
+
+  # Verify deep iteration succeeds in O(1) stack depth after
+  # contification.
+  flex deep-args, like list, like tir-runtime-value
+    make list
+
+  deep-args.push make tir-runtime-value.val-int, bind value, 400
+
+  firm deep-eval
+    eval-tir-module-with-limits
+      bind module, outcome.module
+      bind entry-function, 'is-even'
+      bind call-arguments, deep-args
+      bind step-limit, 200000
+      bind depth-limit, 2
+
+  want deep-eval.ok
+  want is-equal(deep-eval.max-call-depth, 1)
+  want
+    tir-runtime-value-equal deep-eval.value
+      make tir-runtime-value.val-bool, bind value, true
+
+# ---- Test 3: 3-way state machine contification + tir/eval 0..50 ----
+test 'contifies 3-state mutual fsm into one leaf function with exact tir/eval parity'
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push
+    build-fsm-state
+      bind name, 'state-a'
+      bind next-state, 'state-b'
+      bind delta, 1
+      bind is-exported, true
+
+  functions.push
+    build-fsm-state
+      bind name, 'state-b'
+      bind next-state, 'state-c'
+      bind delta, 10
+      bind is-exported, false
+
+  functions.push
+    build-fsm-state
+      bind name, 'state-c'
+      bind next-state, 'state-a'
+      bind delta, 100
+      bind is-exported, false
+
+  firm before-module, make-module('fsm-module', functions)
+  firm sccs, find-call-graph-sccs(before-module)
+
+  want is-equal(sccs.length, 1)
+  want sccs.get(0).is-mutual
+  want is-equal(sccs.get(0).members.length, 3)
+
+  firm outcome, contify-tir-sccs(before-module)
+
+  want is-equal(outcome.sccs-found, 1)
+  want is-equal(outcome.sccs-contified, 1)
+  want is-equal(outcome.functions-merged, 2)
+  want is-equal(outcome.tail-calls-eliminated, 3)
+  want is-equal(outcome.module.functions.length, 1)
+
+  flex steps, 0
+
+  walk case, is-maximum(steps, 50)
+    flex call-args, like list, like tir-runtime-value
+      make list
+
+    call-args.push make tir-runtime-value.val-int, bind value, steps
+    call-args.push make tir-runtime-value.val-int, bind value, 7
+
+    firm before-eval
+      eval-tir-module
+        bind module, before-module
+        bind entry-function, 'state-a'
+        bind call-arguments, call-args
+
+    firm after-eval
+      eval-tir-module
+        bind module, outcome.module
+        bind entry-function, 'state-a'
+        bind call-arguments, call-args
+
+    want before-eval.ok
+    want after-eval.ok
+    want tir-runtime-value-equal(before-eval.value, after-eval.value)
+    want is-equal(after-eval.max-call-depth, 1)
+    want is-equal(after-eval.call-count, 0)
+
+    save steps, add(steps, 1)
+
+# ---- Test 4: Nested / adjacent SCCs under a shared driver ----
+test 'contifies multiple independent mutual sccs in one module cleanly'
+  flex driver-params, like list, like tir-block-param
+    make list
+
+  driver-params.push
+    make-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'n'
+
+  flex driver-insts, like list, like tir-instruction
+    make list
+
+  flex first-call-args, like list, like number
+    make list
+
+  first-call-args.push(0)
+
+  driver-insts.push
+    make-instruction
+      bind result, 1
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.call
+          bind callee, 'even-a'
+          bind arguments, first-call-args
+
+  driver-insts.push
+    make-instruction
+      bind result, 2
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 5
+          bind result-type, make tir-type.i64
+
+  flex second-call-args, like list, like number
+    make list
+
+  second-call-args.push(0)
+  second-call-args.push(2)
+
+  driver-insts.push
+    make-instruction
+      bind result, 3
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'step-x'
+          bind arguments, second-call-args
+
+  flex driver-blocks, like list, like tir-block
+    make list
+
+  driver-blocks.push
+    make-block
+      bind id, 0
+      bind label, 'entry'
+      bind instructions, driver-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 3
+
+  firm driver-fn
+    make-function
+      bind name, 'driver'
+      bind parameters, driver-params
+      bind return-type, make tir-type.i64
+      bind blocks, driver-blocks
+      bind next-value-id, 4
+      bind is-exported, true
+
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push(driver-fn)
+
+  functions.push
+    build-parity-function
+      bind name, 'even-a'
+      bind partner, 'odd-a'
+      bind base-bool, true
+      bind is-exported, false
+
+  functions.push
+    build-parity-function
+      bind name, 'odd-a'
+      bind partner, 'even-a'
+      bind base-bool, false
+      bind is-exported, false
+
+  functions.push
+    build-fsm-state
+      bind name, 'step-x'
+      bind next-state, 'step-y'
+      bind delta, 3
+      bind is-exported, false
+
+  functions.push
+    build-fsm-state
+      bind name, 'step-y'
+      bind next-state, 'step-x'
+      bind delta, 7
+      bind is-exported, false
+
+  firm before-module, make-module('multi-scc-module', functions)
+  firm outcome, contify-tir-sccs(before-module)
+
+  want is-equal(outcome.sccs-found, 2)
+  want is-equal(outcome.sccs-contified, 2)
+  want is-equal(outcome.functions-merged, 2)
+  want is-equal(outcome.tail-calls-eliminated, 4)
+  want is-equal(outcome.module.functions.length, 3)
+
+  flex call-args, like list, like tir-runtime-value
+    make list
+
+  call-args.push make tir-runtime-value.val-int, bind value, 12
+
+  firm before-eval
+    eval-tir-module
+      bind module, before-module
+      bind entry-function, 'driver'
+      bind call-arguments, call-args
+
+  firm after-eval
+    eval-tir-module
+      bind module, outcome.module
+      bind entry-function, 'driver'
+      bind call-arguments, call-args
+
+  want before-eval.ok
+  want after-eval.ok
+  want tir-runtime-value-equal(before-eval.value, after-eval.value)
+  want is-equal(after-eval.max-call-depth, 2)
+
+# ---- Test 5: Negative control - non-tail mutual recursion ----
+test 'negative control rejects non-tail mutual recursion without mutating semantics'
+  # ping(n) = if n <= 0 then 0 else 1 + pong(n - 1) (NOT tail
+  # position!) pong(n) = if n <= 0 then 0 else ping(n - 1)
+  flex ping-params, like list, like tir-block-param
+    make list
+
+  ping-params.push
+    make-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'n'
+
+  flex ping-entry-insts, like list, like tir-instruction
+    make list
+
+  ping-entry-insts.push
+    make-instruction
+      bind result, 1
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+
+  ping-entry-insts.push
+    make-instruction
+      bind result, 2
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-le
+          bind left, 0
+          bind right, 1
+
+  flex empty-args, like list, like number
+    make list
+
+  firm ping-entry
+    make-block
+      bind id, 0
+      bind label, 'entry'
+      bind instructions, ping-entry-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 2
+          bind then-target, 1
+          bind then-arguments, empty-args
+          bind else-target, 2
+          bind else-arguments, empty-args
+
+  flex ping-base-insts, like list, like tir-instruction
+    make list
+
+  firm ping-base
+    make-block
+      bind id, 1
+      bind label, 'base'
+      bind instructions, ping-base-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 1
+
+  flex ping-step-insts, like list, like tir-instruction
+    make list
+
+  ping-step-insts.push
+    make-instruction
+      bind result, 3
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+
+  ping-step-insts.push
+    make-instruction
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.sub-checked
+          bind left, 0
+          bind right, 3
+
+  flex pong-args, like list, like number
+    make list
+
+  pong-args.push(4)
+
+  ping-step-insts.push
+    make-instruction
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'pong'
+          bind arguments, pong-args
+
+  ping-step-insts.push
+    make-instruction
+      bind result, 6
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-checked
+          bind left, 5
+          bind right, 3
+
+  firm ping-step
+    make-block
+      bind id, 2
+      bind label, 'non-tail-step'
+      bind instructions, ping-step-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 6
+
+  flex ping-blocks, like list, like tir-block
+    make list
+
+  ping-blocks.push(ping-entry)
+  ping-blocks.push(ping-base)
+  ping-blocks.push(ping-step)
+
+  firm ping-fn
+    make-function
+      bind name, 'ping'
+      bind parameters, ping-params
+      bind return-type, make tir-type.i64
+      bind blocks, ping-blocks
+      bind next-value-id, 7
+      bind is-exported, true
+
+  # pong(n) = if n <= 0 then 0 else ping(n - 1)
+  flex pong-params, like list, like tir-block-param
+    make list
+
+  pong-params.push
+    make-param
+      bind value-id, 0
+      bind param-type, make tir-type.i64
+      bind name, 'n'
+
+  flex pong-step-insts, like list, like tir-instruction
+    make list
+
+  pong-step-insts.push
+    make-instruction
+      bind result, 3
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+
+  pong-step-insts.push
+    make-instruction
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.sub-checked
+          bind left, 0
+          bind right, 3
+
+  flex ping-args, like list, like number
+    make list
+
+  ping-args.push(4)
+
+  pong-step-insts.push
+    make-instruction
+      bind result, 5
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.call
+          bind callee, 'ping'
+          bind arguments, ping-args
+
+  firm pong-step
+    make-block
+      bind id, 2
+      bind label, 'step'
+      bind instructions, pong-step-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 5
+
+  flex pong-blocks, like list, like tir-block
+    make list
+
+  pong-blocks.push(ping-entry)
+  pong-blocks.push(ping-base)
+  pong-blocks.push(pong-step)
+
+  firm pong-fn
+    make-function
+      bind name, 'pong'
+      bind parameters, pong-params
+      bind return-type, make tir-type.i64
+      bind blocks, pong-blocks
+      bind next-value-id, 6
+      bind is-exported, false
+
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push(ping-fn)
+  functions.push(pong-fn)
+
+  firm before-module, make-module('non-tail-module', functions)
+  firm outcome, contify-tir-sccs(before-module)
+
+  want is-equal(outcome.sccs-found, 1)
+  want is-equal(outcome.sccs-contified, 0)
+  want is-equal(outcome.functions-merged, 0)
+  want is-equal(outcome.tail-calls-eliminated, 0)
+  want is-equal(outcome.module.functions.length, 2)
+
+  flex call-args, like list, like tir-runtime-value
+    make list
+
+  call-args.push make tir-runtime-value.val-int, bind value, 10
+
+  firm before-eval
+    eval-tir-module
+      bind module, before-module
+      bind entry-function, 'ping'
+      bind call-arguments, call-args
+
+  firm after-eval
+    eval-tir-module
+      bind module, outcome.module
+      bind entry-function, 'ping'
+      bind call-arguments, call-args
+
+  want before-eval.ok
+  want after-eval.ok
+  want tir-runtime-value-equal(before-eval.value, after-eval.value)
+  want
+    tir-runtime-value-equal after-eval.value
+      make tir-runtime-value.val-int, bind value, 5
+
+# ---- Test 6: Negative control - mismatched return types ----
+test 'negative control rejects mutual scc with mismatched return types'
+  firm even-bool
+    build-parity-function
+      bind name, 'even-bool'
+      bind partner, 'odd-int'
+      bind base-bool, true
+      bind is-exported, true
+
+  firm raw-odd
+    build-parity-function
+      bind name, 'odd-int'
+      bind partner, 'even-bool'
+      bind base-bool, false
+      bind is-exported, false
+
+  firm odd-i64
+    make-function
+      bind name, raw-odd.name
+      bind parameters, raw-odd.parameters
+      bind return-type, make tir-type.i64
+      bind blocks, raw-odd.blocks
+      bind next-value-id, raw-odd.next-value-id
+      bind is-exported, false
+
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push(even-bool)
+  functions.push(odd-i64)
+
+  firm module, make-module('mismatch-return-module', functions)
+  firm outcome, contify-tir-sccs(module)
+
+  want is-equal(outcome.sccs-found, 1)
+  want is-equal(outcome.sccs-contified, 0)
+  want is-equal(outcome.functions-merged, 0)
+  want is-equal(outcome.tail-calls-eliminated, 0)
+
+# ---- Test 7: Negative control - external multi-entry and indirect escape ----
+test 'negative control rejects external multi-entry escape and indirect table escape'
+  # Case A: Both members exported (two external entry points).
+  flex dual-export-fns, like list, like tir-function
+    make list
+
+  dual-export-fns.push
+    build-parity-function
+      bind name, 'is-even'
+      bind partner, 'is-odd'
+      bind base-bool, true
+      bind is-exported, true
+
+  dual-export-fns.push
+    build-parity-function
+      bind name, 'is-odd'
+      bind partner, 'is-even'
+      bind base-bool, false
+      bind is-exported, true
+
+  firm dual-module, make-module('dual-entry-module', dual-export-fns)
+  firm dual-outcome, contify-tir-sccs(dual-module)
+
+  want is-equal(dual-outcome.sccs-found, 1)
+  want is-equal(dual-outcome.sccs-contified, 0)
+  want is-equal(dual-outcome.functions-merged, 0)
+
+  # Case B: Private helper name referenced in rodata dispatch
+  # table.
+  flex rodata-fns, like list, like tir-function
+    make list
+
+  rodata-fns.push
+    build-parity-function
+      bind name, 'is-even'
+      bind partner, 'is-odd'
+      bind base-bool, true
+      bind is-exported, true
+
+  rodata-fns.push
+    build-parity-function
+      bind name, 'is-odd'
+      bind partner, 'is-even'
+      bind base-bool, false
+      bind is-exported, false
+
+  flex escape-rodata, like list, like tir-rodata-blob
+    make list
+
+  flex empty-octets, like list, like number
+    make list
+
+  escape-rodata.push
+    make tir-rodata-blob
+      bind id, 0
+      bind name, 'is-odd'
+      bind octets, empty-octets
+      bind alignment, 8
+      bind is-string, false
+      bind text-preview, 'is-odd'
+
+  flex empty-globals, like list, like tir-global
+    make list
+
+  flex empty-records, like list, like tir-record-schema
+    make list
+
+  flex empty-gaps, like list, like tir-fragment-gap
+    make list
+
+  firm escaped-module
+    make tir-module
+      bind name, 'indirect-escape-module'
+      bind rodata, escape-rodata
+      bind globals, empty-globals
+      bind records, empty-records
+      bind functions, rodata-fns
+      bind fragment-gaps, empty-gaps
+      bind elided-checks, 0
+
+  firm escaped-outcome, contify-tir-sccs(escaped-module)
+
+  want is-equal(escaped-outcome.sccs-found, 1)
+  want is-equal(escaped-outcome.sccs-contified, 0)
+  want is-equal(escaped-outcome.functions-merged, 0)
+
+# ---- Test 8: Negative control - helper executing alloca is rejected ----
+test 'negative control rejects mutual scc when a member executes alloca'
+  firm even-fn
+    build-parity-function
+      bind name, 'is-even'
+      bind partner, 'is-odd'
+      bind base-bool, true
+      bind is-exported, true
+
+  firm raw-odd
+    build-parity-function
+      bind name, 'is-odd'
+      bind partner, 'is-even'
+      bind base-bool, false
+      bind is-exported, false
+
+  firm raw-entry, raw-odd.blocks.get(0)
+
+  flex alloca-instructions, like list, like tir-instruction
+    make list
+
+  alloca-instructions.push
+    make-instruction
+      bind result, 7
+      bind result-type
+        make tir-type.ptr
+          bind pointee, make some, bind value, make tir-type.i64
+      bind op
+        make tir-op.alloca
+          bind allocated-type, make tir-type.i64
+          bind count, 1
+          bind byte-size, 8
+          bind alignment, 8
+
+  walk raw-entry.instructions
+    take existing
+
+    alloca-instructions.push(existing)
+
+  flex odd-blocks, like list, like tir-block
+    make list
+
+  odd-blocks.push
+    make-block
+      bind id, raw-entry.id
+      bind label, raw-entry.label
+      bind instructions, alloca-instructions
+      bind terminator, raw-entry.terminator
+
+  odd-blocks.push(raw-odd.blocks.get(1))
+  odd-blocks.push(raw-odd.blocks.get(2))
+
+  firm alloca-odd
+    make-function
+      bind name, raw-odd.name
+      bind parameters, raw-odd.parameters
+      bind return-type, raw-odd.return-type
+      bind blocks, odd-blocks
+      bind next-value-id, 8
+      bind is-exported, false
+
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push(even-fn)
+  functions.push(alloca-odd)
+
+  firm module, make-module('alloca-scc-module', functions)
+  firm outcome, contify-tir-sccs(module)
+
+  want is-equal(outcome.sccs-found, 1)
+  want is-equal(outcome.sccs-contified, 0)
+  want is-equal(outcome.functions-merged, 0)
+  want is-equal(outcome.tail-calls-eliminated, 0)
+  want is-equal(outcome.module.functions.length, 2)
+
+# ---- Test 9: Non-alloc-zero helper propagates alloc-zero = false ----
+test 'merging a non-alloc-zero helper clears alloc-zero on the contified entry'
+  firm even-fn
+    build-parity-function
+      bind name, 'is-even'
+      bind partner, 'is-odd'
+      bind base-bool, true
+      bind is-exported, true
+
+  firm raw-odd
+    build-parity-function
+      bind name, 'is-odd'
+      bind partner, 'is-even'
+      bind base-bool, false
+      bind is-exported, false
+
+  firm allocating-odd
+    make tir-function
+      bind name, raw-odd.name
+      bind parameters, raw-odd.parameters
+      bind return-type, raw-odd.return-type
+      bind blocks, raw-odd.blocks
+      bind next-value-id, raw-odd.next-value-id
+      bind alloc-zero, false
+      bind leaf, raw-odd.leaf
+      bind calling-convention, raw-odd.calling-convention
+      bind proof-facts, raw-odd.proof-facts
+      bind is-exported, false
+
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push(even-fn)
+  functions.push(allocating-odd)
+
+  firm before-module
+    make-module('alloc-zero-propagation-module', functions)
+
+  firm outcome, contify-tir-sccs(before-module)
+
+  want is-equal(outcome.sccs-found, 1)
+  want is-equal(outcome.sccs-contified, 1)
+  want is-equal(outcome.functions-merged, 1)
+  want is-equal(outcome.tail-calls-eliminated, 2)
+  want is-equal(outcome.module.functions.length, 1)
+
+  sift tir-find-function(outcome.module, 'is-even')
+    case some
+      take value, name merged-even
+
+      want not(merged-even.alloc-zero)
+      want merged-even.leaf
+
+    case none
+      want false
+
+  flex call-args, like list, like tir-runtime-value
+    make list
+
+  call-args.push make tir-runtime-value.val-int, bind value, 11
+
+  firm before-eval
+    eval-tir-module
+      bind module, before-module
+      bind entry-function, 'is-even'
+      bind call-arguments, call-args
+
+  firm after-eval
+    eval-tir-module
+      bind module, outcome.module
+      bind entry-function, 'is-even'
+      bind call-arguments, call-args
+
+  want before-eval.ok
+  want after-eval.ok
+  want tir-runtime-value-equal(before-eval.value, after-eval.value)
+  want
+    tir-runtime-value-equal after-eval.value
+      make tir-runtime-value.val-bool, bind value, false
+
+# ---- Test 10: Entry-only proof-facts are cleared on contified SCC ----
+test 'drops stale entry-only proof-facts on contified scc re-entry'
+  firm raw-even
+    build-parity-function
+      bind name, 'is-even'
+      bind partner, 'is-odd'
+      bind base-bool, true
+      bind is-exported, true
+
+  flex entry-facts, like list, like tir-proof-fact
+    make list
+
+  entry-facts.push
+    make tir-proof-fact
+      bind value-id, 0
+      bind has-minimum, true
+      bind minimum-value, 0
+      bind has-maximum, false
+      bind maximum-value, 0
+      bind non-zero, false
+      bind non-negative, true
+      bind bounded-by-value, subtract(0, 1)
+      bind has-walk-relation, false
+      bind walk-partner-value, subtract(0, 1)
+      bind walk-length-value, subtract(0, 1)
+      bind walk-offset-constant, 0
+
+  firm proven-even
+    make tir-function
+      bind name, raw-even.name
+      bind parameters, raw-even.parameters
+      bind return-type, raw-even.return-type
+      bind blocks, raw-even.blocks
+      bind next-value-id, raw-even.next-value-id
+      bind alloc-zero, raw-even.alloc-zero
+      bind leaf, raw-even.leaf
+      bind calling-convention, raw-even.calling-convention
+      bind proof-facts, entry-facts
+      bind is-exported, true
+
+  firm odd-fn
+    build-parity-function
+      bind name, 'is-odd'
+      bind partner, 'is-even'
+      bind base-bool, false
+      bind is-exported, false
+
+  want is-equal(proven-even.proof-facts.length, 1)
+
+  flex functions, like list, like tir-function
+    make list
+
+  functions.push(proven-even)
+  functions.push(odd-fn)
+
+  firm before-module, make-module('proof-fact-clear-module', functions)
+  firm outcome, contify-tir-sccs(before-module)
+
+  want is-equal(outcome.sccs-found, 1)
+  want is-equal(outcome.sccs-contified, 1)
+  want is-equal(outcome.functions-merged, 1)
+  want is-equal(outcome.tail-calls-eliminated, 2)
+  want is-equal(outcome.module.functions.length, 1)
+
+  sift tir-find-function(outcome.module, 'is-even')
+    case some
+      take value, name merged-even
+
+      want is-equal(merged-even.proof-facts.length, 0)
+      want merged-even.leaf
+      want not(tir-function-has-call(merged-even))
+
+    case none
+      want false
+
+  flex even-args, like list, like tir-runtime-value
+    make list
+
+  even-args.push make tir-runtime-value.val-int, bind value, 10
+
+  firm before-even
+    eval-tir-module
+      bind module, before-module
+      bind entry-function, 'is-even'
+      bind call-arguments, even-args
+
+  firm after-even
+    eval-tir-module
+      bind module, outcome.module
+      bind entry-function, 'is-even'
+      bind call-arguments, even-args
+
+  want before-even.ok
+  want after-even.ok
+  want tir-runtime-value-equal(before-even.value, after-even.value)
+  want
+    tir-runtime-value-equal after-even.value
+      make tir-runtime-value.val-bool, bind value, true

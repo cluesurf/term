@@ -90,25 +90,60 @@ form scaling-report
 
 # ---- host memory and anti-dead-code bindings ----
 
-# Live heap bytes on Node/browser; falls back to 0 on targets
-# without a heap counter.
+# Reads process memory in bytes across targets. Node, browser,
+# and Kotlin report live heap usage. Rust and Swift read
+# monotonic process peak RSS (`ru_maxrss`), a non-decreasing
+# high-water mark, so after larger warmup scales a per-trial
+# `after - before` delta may be 0.
 bind read-heap-bytes
   like number
 
   case node
-    text 'process.memoryUsage().heapUsed'
+    'process.memoryUsage().heapUsed'
   case browser
-    text '((typeof performance !== \'undefined\' && performance && (performance as any).memory) ? (performance as any).memory.usedJSHeapSize : 0)'
+    '((typeof performance !== \'undefined\' && performance && (performance as any).memory) ? (performance as any).memory.usedJSHeapSize : 0)'
   case rust
-    text '0'
+    role rust
+      {
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+          extern "C" {
+            fn getrusage(who: i32, usage: *mut i64) -> i32;
+          }
+          let mut usage = [0i64; 32];
+          let status = unsafe { getrusage(0, usage.as_mut_ptr()) };
+          if status == 0 && usage[4] > 0 {
+            if cfg!(target_os = "macos") {
+              usage[4]
+            } else {
+              usage[4].saturating_mul(1024)
+            }
+          } else {
+            0i64
+          }
+        }
+        #[cfg(not(all(unix, target_pointer_width = "64")))]
+        {
+          0i64
+        }
+      }
   case swift
-    text '0'
+    role swift
+      ({ () -> Int in
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        #if os(Linux)
+        return Int(usage.ru_maxrss) * 1024
+        #else
+        return Int(usage.ru_maxrss)
+        #endif
+      }())
   case kotlin
-    text '0'
+    '(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory())'
 
 # Keeps a workload return value live across heap measurement so
 # GC cannot reclaim it before the post-call heap reading, and
-# prevents dead-code elimination.
+# prevents dead-code elimination on every backend.
 bind retain-measurement-value
   take value, like dynamic
   like boolean
@@ -120,11 +155,11 @@ bind retain-measurement-value
     role typescript
       (globalThis.__term_scaling_sink = {value}, globalThis.__term_scaling_sink !== undefined)
   case rust
-    text 'true'
+    '\{ let _ = std::hint::black_box(&\{value\}); true \}'
   case swift
-    text 'true'
+    'withExtendedLifetime(\{value\}) \{ _ in true \}'
   case kotlin
-    text 'true'
+    'run \{ java.lang.ref.Reference.reachabilityFence(\{value\}); true \}'
 
 # Releases the retained value after measurement so subsequent
 # trials start clean.
@@ -132,15 +167,15 @@ bind clear-measurement-sink
   like void
 
   case node
-    text '(globalThis.__term_scaling_sink = undefined)'
+    '(globalThis.__term_scaling_sink = undefined)'
   case browser
-    text '(globalThis.__term_scaling_sink = undefined)'
+    '(globalThis.__term_scaling_sink = undefined)'
   case rust
-    text '()'
+    '()'
   case swift
-    text '()'
+    '()'
   case kotlin
-    text 'Unit'
+    'Unit'
 
 # ---- expectation constructors ----
 
@@ -306,6 +341,43 @@ task maximum-float, mark private
 # byte.
 firm heap-noise-floor-bytes, 4096.0
 
+# Minimum 1x -> 8x wall-time growth required for linear and
+# linear-logarithmic workloads so dead-code-eliminated or
+# constant-collapsed benchmarks cannot silently pass.
+firm minimum-linear-work-ratio, 1.8
+
+task minimum-work-ratio-for-class
+  take kind, like complexity-class
+  like float
+
+  sift kind
+    case linear
+      back minimum-linear-work-ratio
+    case linear-logarithmic
+      back minimum-linear-work-ratio
+    case constant
+      back 0.0
+
+task check-work-minimum-slope
+  take kind, like complexity-class
+  take baseline-nanoseconds, like float
+  take scaled-nanoseconds, like float
+  take minimum-ratio, like float
+  like boolean
+
+  sift kind
+    case constant
+      back true
+
+    miss
+      case is-maximum(minimum-ratio, 0.0)
+        back true
+      case is-maximum(scaled-nanoseconds, 0.0)
+        back false
+
+      firm ratio, compute-time-ratio(baseline-nanoseconds, scaled-nanoseconds)
+      back is-minimum(ratio, minimum-ratio)
+
 task compute-bytes-ratio, mark private
   take baseline-bytes, like float
   take scaled-bytes, like float
@@ -317,14 +389,17 @@ task compute-bytes-ratio, mark private
       is-maximum(scaled-bytes, heap-noise-floor-bytes)
     hold back 1.0
 
-  back divide(scaled-bytes, maximum-float(baseline-bytes, heap-noise-floor-bytes))
+  back
+    divide scaled-bytes
+      maximum-float(baseline-bytes, heap-noise-floor-bytes)
 
 task compute-time-ratio, mark private
   take baseline-nanoseconds, like float
   take scaled-nanoseconds, like float
   like float
 
-  back divide(scaled-nanoseconds, maximum-float(baseline-nanoseconds, 1.0))
+  back
+    divide(scaled-nanoseconds, maximum-float(baseline-nanoseconds, 1.0))
 
 # ---- measurement engine ----
 
@@ -361,7 +436,10 @@ task capture-trial-sample, mark private
   firm before-bytes, read-heap-bytes()
   firm started-nanoseconds, read-nanoseconds()
   firm produced, workload(size)
-  firm elapsed-nanoseconds, subtract(read-nanoseconds(), started-nanoseconds)
+
+  firm elapsed-nanoseconds
+    subtract(read-nanoseconds(), started-nanoseconds)
+
   firm kept, retain-measurement-value(produced)
   firm after-bytes, read-heap-bytes()
 
@@ -393,6 +471,7 @@ task fill-heap-retries, mark private
   firm collected, make list
   walk existing-bytes
     take entry
+
     collected.push(entry)
 
   # If V8 ran a minor GC during several trials, gather bounded
@@ -414,7 +493,10 @@ task fill-heap-retries, mark private
 
           firm delta-retry, subtract(after-retry, before-retry)
 
-          fork test, and(is-minimum(delta-retry, 0), or(kept-retry, true))
+          fork test
+            and
+              is-minimum(delta-retry, 0)
+              or(kept-retry, true)
             hold
               collected.push(to-decimal(delta-retry))
 
@@ -490,9 +572,13 @@ task evaluate-scaling-measurements
 
   firm work, configuration.work
   firm bytes, configuration.bytes
+
   firm time-ratio
-    compute-time-ratio(baseline.median-nanoseconds, scaled.median-nanoseconds)
-  firm bytes-ratio, compute-bytes-ratio(baseline.median-bytes, scaled.median-bytes)
+    compute-time-ratio baseline.median-nanoseconds
+      scaled.median-nanoseconds
+
+  firm bytes-ratio
+    compute-bytes-ratio(baseline.median-bytes, scaled.median-bytes)
 
   flex second-time-ratio, 0.0
   flex second-bytes-ratio, 0.0
@@ -506,13 +592,35 @@ task evaluate-scaling-measurements
       save third-size, third.size
       save third-nanoseconds, third.median-nanoseconds
       save third-bytes, third.median-bytes
+
       save second-time-ratio
         compute-time-ratio(scaled.median-nanoseconds, third.median-nanoseconds)
+
       save second-bytes-ratio
         compute-bytes-ratio(scaled.median-bytes, third.median-bytes)
-      save acceleration-ratio, divide(second-time-ratio, maximum-float(time-ratio, 1.0))
+
+      save acceleration-ratio
+        divide(second-time-ratio, maximum-float(time-ratio, 1.0))
 
   firm failures, make list
+  firm minimum-ratio, minimum-work-ratio-for-class(work.kind)
+
+  firm slope-ok
+    check-work-minimum-slope
+      bind kind, work.kind
+      bind baseline-nanoseconds, baseline.median-nanoseconds
+      bind scaled-nanoseconds, scaled.median-nanoseconds
+      bind minimum-ratio, minimum-ratio
+
+  case not(slope-ok)
+    firm ratio-text, to-fixed(time-ratio, 2)
+    firm minimum-text, to-fixed(minimum-ratio, 1)
+    firm kind-text, complexity-class-label(work.kind)
+
+    firm detail
+      'suspected-dce: {ratio-text}x below {minimum-text}x min for {kind-text}'
+
+    failures.push(detail)
 
   fork test, not(is-below(time-ratio, work.maximum-ratio))
     hold
@@ -524,6 +632,19 @@ task evaluate-scaling-measurements
 
   fork test, configuration.check-acceleration
     hold
+      firm second-slope-ok
+        check-work-minimum-slope
+          bind kind, work.kind
+          bind baseline-nanoseconds, scaled.median-nanoseconds
+          bind scaled-nanoseconds, third.median-nanoseconds
+          bind minimum-ratio, minimum-ratio
+
+      case not(second-slope-ok)
+        firm second-text, to-fixed(second-time-ratio, 2)
+        firm minimum-text, to-fixed(minimum-ratio, 1)
+
+        failures.push 'suspected-dce: 64n/8n {second-text}x below {minimum-text}x slope'
+
       fork test, not(is-below(second-time-ratio, work.maximum-ratio))
         hold
           failures.push '64n/8n time ratio {to-fixed(second-time-ratio, 2)}x exceeded {to-fixed(work.maximum-ratio, 1)}x limit'
@@ -533,7 +654,8 @@ task evaluate-scaling-measurements
           failures.push '64n/8n bytes ratio {to-fixed(second-bytes-ratio, 2)}x exceeded {to-fixed(bytes.maximum-ratio, 1)}x limit'
 
       firm allowed-second-ratio
-        multiply(maximum-float(time-ratio, 1.0), configuration.acceleration-threshold)
+        multiply maximum-float(time-ratio, 1.0)
+          configuration.acceleration-threshold
 
       fork test, is-above(second-time-ratio, allowed-second-ratio)
         hold
@@ -650,17 +772,22 @@ task measure-scaling
 
   firm completed-baseline-bytes
     fill-heap-retries(baseline-size, workload, baseline-bytes)
-  firm completed-scaled-bytes, fill-heap-retries(scaled-size, workload, scaled-bytes)
+
+  firm completed-scaled-bytes
+    fill-heap-retries(scaled-size, workload, scaled-bytes)
+
   firm baseline
     make scale-measurement
       bind size, baseline-size
       bind median-nanoseconds, median-float(baseline-times)
       bind median-bytes, median-float(completed-baseline-bytes)
+
   firm scaled
     make scale-measurement
       bind size, scaled-size
       bind median-nanoseconds, median-float(scaled-times)
       bind median-bytes, median-float(completed-scaled-bytes)
+
   flex third
     make scale-measurement
       bind size, 0
@@ -669,14 +796,17 @@ task measure-scaling
 
   fork test, configuration.check-acceleration
     hold
-      firm completed-third-bytes, fill-heap-retries(third-size, workload, third-bytes)
+      firm completed-third-bytes
+        fill-heap-retries(third-size, workload, third-bytes)
+
       save third
         make scale-measurement
           bind size, third-size
           bind median-nanoseconds, median-float(third-times)
           bind median-bytes, median-float(completed-third-bytes)
 
-  back evaluate-scaling-measurements(configuration, baseline, scaled, third)
+  back
+    evaluate-scaling-measurements(configuration, baseline, scaled, third)
 
 # ---- synthetic compiler workload generator ----
 
@@ -700,11 +830,11 @@ task generate-linear-program
       lines.push('task compute-{index}')
       lines.push('  take value, like number')
       lines.push('  like number')
-      lines.push('  save pair')
+      lines.push('  firm pair')
       lines.push('    make item-{index}')
-      lines.push('      bind first, read value')
-      lines.push('      bind second, call add, read(value), code {add(index, 1)}')
-      lines.push('  send back, call add, read(pair/first), read pair/second')
+      lines.push('      bind first, value')
+      lines.push('      bind second, add(value, {add(index, 1)})')
+      lines.push('  back add(pair.first, pair.second)')
       lines.push('')
 
       save index, add(index, 1)
@@ -722,6 +852,7 @@ task measure-compiler-scaling
   firm scaled-size, multiply(baseline-size, 8)
   firm baseline-source, generate-linear-program(baseline-size)
   firm scaled-source, generate-linear-program(scaled-size)
+
   firm compile-workload
     task
       take size, like number
@@ -737,11 +868,10 @@ task measure-compiler-scaling
       firm compiled, compile-text(request)
 
       fork test, not(compiled.ok)
-        hold
-          halt scaling-compile-defect
-            bind size, size
+        hold halt scaling-compile-defect, bind size, size
 
       back emit-typescript(compiled)
+
   firm configuration
     make scaling-configuration
       bind name, 'compiler:compile-text'
@@ -779,7 +909,7 @@ task format-scaling-report
 
   firm lines, make list
 
-  lines.push('[{status}] scaling-gate {report.name} ({report.expectation})')
+  lines.push '[{status}] scaling-gate {report.name} ({report.expectation})'
 
   fork test, is-above(report.third-size, 0)
     hold
