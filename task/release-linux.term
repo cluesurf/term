@@ -623,7 +623,36 @@ form linux-cargo-tuning
   link opt-level, like text
   link lto, like text
   link strip, like text
+  link fast-linker, like boolean
+  link cache-directory, like text
   link timings, like boolean
+
+# Map a canonical release platform to its optional high-core metal
+# EC2 machine platform when `TERM_EC2_METAL=1` is set in env,
+# while keeping the canonical release platform name everywhere else.
+task resolve-ec2-machine-platform
+  take platform, like text
+  like text
+
+  firm raw-metal, to-lower-case(trimmed(variable('TERM_EC2_METAL')))
+  firm use-metal
+    or
+      is-equal(raw-metal, '1')
+      is-equal(raw-metal, 'true')
+
+  fork test
+    hook test, not(use-metal)
+    hold back platform
+
+  sift platform
+    case 'linux-x64'
+      back 'linux-x64-metal'
+    case 'linux-arm64'
+      back 'linux-arm64-metal'
+    case 'windows-x64'
+      back 'windows-x64-metal'
+    miss
+      back platform
 
 task resolve-linux-cargo-tuning
   like linux-cargo-tuning
@@ -679,6 +708,19 @@ task resolve-linux-cargo-tuning
     hold
       save strip, 'symbols'
 
+  firm raw-fast-linker, to-lower-case(trimmed(variable('TERM_EC2_FAST_LINKER')))
+  firm fast-linker
+    and
+      is-unequal(raw-fast-linker, '0')
+      is-unequal(raw-fast-linker, 'false')
+
+  flex cache-directory, trimmed(variable('TERM_EC2_CARGO_CACHE_DIR'))
+
+  fork test
+    hook test, is-equal(cache-directory, '')
+    hold
+      save cache-directory, '/opt/term-cargo-target'
+
   firm raw-timings, trimmed(variable('TERM_EC2_CARGO_TIMINGS'))
   firm timings, and(is-unequal(raw-timings, '0'), is-unequal(raw-timings, 'false'))
 
@@ -689,17 +731,18 @@ task resolve-linux-cargo-tuning
       bind opt-level, opt-level
       bind lto, lto
       bind strip, strip
+      bind fast-linker, fast-linker
+      bind cache-directory, cache-directory
       bind timings, timings
 
 # compile the emitted Rust workspace in release mode inside
 # `rust:1-bookworm` (Debian 12, glibc <= 2.36) when Docker is
 # available, failing closed if any linked GLIBC symbol exceeds
 # 2.36; falls back cleanly to host cargo if Docker is off.
-# Release defaults follow T094 (`lto = "thin"`, `opt-level = 3`,
-# `strip = "symbols"`, `codegen-units = 1`) and honor
-# `TERM_CARGO_LTO`, `TERM_CARGO_CODEGEN_UNITS`,
-# `TERM_CARGO_OPT_LEVEL`, `TERM_CARGO_STRIP`, and `TERM_EC2_*`
-# overrides cleanly.
+# Auto-detects Rust's bundled `rust-lld` (`gcc-ld/ld.lld`),
+# `mold`, or system `lld` unless `TERM_EC2_FAST_LINKER=0`, and
+# seeds `$root/crate/target` from `/opt/term-cargo-target` (or
+# `TERM_EC2_CARGO_CACHE_DIR`) when present on baked AMIs.
 task build-script
   take bin-name, like text
   take tuning, like linux-cargo-tuning
@@ -762,10 +805,33 @@ task build-script
     miss
       lines.push('cargo_cgu="{tuning.codegen-units}"')
 
-  lines.push 'echo "cargo tuning: cpus=$host_cpus jobs=$cargo_jobs cgu=$cargo_cgu opt={tuning.opt-level} lto={tuning.lto} strip={tuning.strip} timings={tuning.timings}"'
+  fork test
+    hook test
+      and
+        is-unequal(tuning.cache-directory, '')
+        is-unequal(tuning.cache-directory, '/opt/term-cargo-target')
+    hold
+      lines.push('cache_dir=""')
+      lines.push 'if [ -d "{tuning.cache-directory}" ]; then cache_dir="{tuning.cache-directory}"; elif [ -d "/opt/term-cargo-target" ]; then cache_dir="/opt/term-cargo-target"; fi'
+    miss
+      lines.push('cache_dir="/opt/term-cargo-target"')
+
+  lines.push 'if [ -n "$cache_dir" ] && [ -d "$cache_dir" ] && [ ! -e "$root/crate/target" ]; then'
+  lines.push '  echo "cargo cache: seeding $root/crate/target from $cache_dir"'
+  lines.push '  cp -rp --reflink=auto "$cache_dir" "$root/crate/target" 2>/dev/null || cp -rp "$cache_dir" "$root/crate/target"'
+  lines.push('  chmod -R u+w "$root/crate/target" 2>/dev/null || true')
+  lines.push('fi')
+  lines.push 'echo "cargo tuning: cpus=$host_cpus jobs=$cargo_jobs cgu=$cargo_cgu opt={tuning.opt-level} lto={tuning.lto} strip={tuning.strip} fast_linker={tuning.fast-linker} timings={tuning.timings}"'
   lines.push 'if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then'
   lines.push('  mkdir -p "$root/cargo"')
-  lines.push '  docker run --rm -u "$(id -u):$(id -g)" -v "$root/crate:/term-build/crate" -v "$root/cargo:/term-build/cargo" -w /term-build/crate -e HOME=/term-build -e CARGO_HOME=/term-build/cargo -e RUSTFLAGS="-Awarnings --remap-path-prefix=/term-build=/term-build" -e CARGO_BUILD_JOBS="$cargo_jobs" -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{docker-profile-env} rust:1-bookworm cargo build --release --locked --quiet{timings-flag}'
+
+  fork test
+    hook test, tuning.fast-linker
+    hold
+      lines.push '  docker run --rm -u "$(id -u):$(id -g)" -v "$root/crate:/term-build/crate" -v "$root/cargo:/term-build/cargo" -w /term-build/crate -e HOME=/term-build -e CARGO_HOME=/term-build/cargo -e RUSTFLAGS="-Awarnings --remap-path-prefix=/term-build=/term-build" -e CARGO_BUILD_JOBS="$cargo_jobs" -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{docker-profile-env} rust:1-bookworm sh -eu -c \'sysroot=$(rustc --print sysroot 2>/dev/null || true); host=$(rustc -vV 2>/dev/null | sed -n "s/^host: //p" || true); gcc_ld="$sysroot/lib/rustlib/$host/bin/gcc-ld"; if [ -n "$sysroot" ] && [ -n "$host" ] && [ -x "$gcc_ld/ld.lld" ]; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-B$gcc_ld -C link-arg=-fuse-ld=lld"; echo "cargo linker: rust-lld ($gcc_ld/ld.lld)"; elif command -v mold >/dev/null 2>&1; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-fuse-ld=mold"; echo "cargo linker: mold"; elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-fuse-ld=lld"; echo "cargo linker: lld"; else echo "cargo linker: default ld"; fi; export RUSTFLAGS; exec cargo build --release --locked --quiet{timings-flag}\''
+    miss
+      lines.push '  docker run --rm -u "$(id -u):$(id -g)" -v "$root/crate:/term-build/crate" -v "$root/cargo:/term-build/cargo" -w /term-build/crate -e HOME=/term-build -e CARGO_HOME=/term-build/cargo -e RUSTFLAGS="-Awarnings --remap-path-prefix=/term-build=/term-build" -e CARGO_BUILD_JOBS="$cargo_jobs" -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{docker-profile-env} rust:1-bookworm cargo build --release --locked --quiet{timings-flag}'
+
   lines.push('  bin_path="$root/crate/target/release/{bin-name}"')
   lines.push '  if [ ! -f "$bin_path" ] && [ -f "$root/crate/target/release/term" ]; then bin_path="$root/crate/target/release/term"; fi'
   lines.push '  max_glibc=$(readelf -sW "$bin_path" 2>/dev/null | grep -oE \'GLIBC_[0-9]+\\.[0-9]+\' | sed \'s/^GLIBC_//\' | sort -Vu | tail -n 1 || true)'
@@ -774,7 +840,30 @@ task build-script
   lines.push('    exit 1')
   lines.push('  fi')
   lines.push('else')
-  lines.push '  cd "$root/crate" && RUSTFLAGS="-Awarnings --remap-path-prefix=$HOME=/term-build" CARGO_BUILD_JOBS="$cargo_jobs" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{host-profile-env} cargo build --release --locked --quiet{timings-flag}'
+
+  fork test
+    hook test, tuning.fast-linker
+    hold
+      lines.push('  rustflags="-Awarnings --remap-path-prefix=$HOME=/term-build"')
+      lines.push('  sysroot=$(rustc --print sysroot 2>/dev/null || true)')
+      lines.push '  host=$(rustc -vV 2>/dev/null | sed -n "s/^host: //p" || true)'
+      lines.push('  gcc_ld="$sysroot/lib/rustlib/$host/bin/gcc-ld"')
+      lines.push '  if [ -n "$sysroot" ] && [ -n "$host" ] && [ -x "$gcc_ld/ld.lld" ]; then'
+      lines.push '    rustflags="$rustflags -C link-arg=-B$gcc_ld -C link-arg=-fuse-ld=lld"'
+      lines.push('    echo "cargo linker: rust-lld ($gcc_ld/ld.lld)"')
+      lines.push('  elif command -v mold >/dev/null 2>&1; then')
+      lines.push('    rustflags="$rustflags -C link-arg=-fuse-ld=mold"')
+      lines.push('    echo "cargo linker: mold"')
+      lines.push '  elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then'
+      lines.push('    rustflags="$rustflags -C link-arg=-fuse-ld=lld"')
+      lines.push('    echo "cargo linker: lld"')
+      lines.push('  else')
+      lines.push('    echo "cargo linker: default ld"')
+      lines.push('  fi')
+      lines.push '  cd "$root/crate" && RUSTFLAGS="$rustflags" CARGO_BUILD_JOBS="$cargo_jobs" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{host-profile-env} cargo build --release --locked --quiet{timings-flag}'
+    miss
+      lines.push '  cd "$root/crate" && RUSTFLAGS="-Awarnings --remap-path-prefix=$HOME=/term-build" CARGO_BUILD_JOBS="$cargo_jobs" CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$cargo_cgu"{host-profile-env} cargo build --release --locked --quiet{timings-flag}'
+
   lines.push('fi')
 
   back lines.join('\n')
@@ -1024,8 +1113,9 @@ task release-on-linux, mark async
         bind fail-at, fail-at
         bind early, early
         bind machines, machines
+    firm machine-platform, resolve-ec2-machine-platform(platform)
     firm session
-      open-session(machines, platform, hours, work-on-linux, context, wait true)
+      open-session(machines, machine-platform, hours, work-on-linux, context, wait true)
     say-line(built-said(platform, out, session))
 
   halt take
