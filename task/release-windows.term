@@ -631,7 +631,73 @@ form windows-cargo-tuning
   link opt-level, like text
   link lto, like text
   link strip, like text
+  link fast-linker, like boolean
+  link cache-directory, like text
   link timings, like boolean
+
+form windows-session-options
+  link platform, like text
+  link use, like text
+  link needs, like list, like text
+  link hours, like number
+  link work, like dynamic
+
+# Map a canonical release platform to its optional high-core metal
+# EC2 machine platform when `TERM_EC2_METAL=1` is set in env,
+# while keeping the canonical release platform name everywhere else.
+task resolve-ec2-machine-platform
+  take platform, like text
+  like text
+
+  firm raw-metal, to-lower-case(trimmed(variable('TERM_EC2_METAL')))
+  firm use-metal
+    or
+      is-equal(raw-metal, '1')
+      is-equal(raw-metal, 'true')
+
+  fork test
+    hook test, not(use-metal)
+    hold back platform
+
+  sift platform
+    case 'linux-x64'
+      back 'linux-x64-metal'
+    case 'linux-arm64'
+      back 'linux-arm64-metal'
+    case 'windows-x64'
+      back 'windows-x64-metal'
+    miss
+      back platform
+
+task open-windows-session, mark async
+  take machines, like dynamic
+  take machine-platform, like text
+  take hours, like number
+  take context, like windows-context
+  like dynamic
+
+  flex needed, like list, like text
+    make list
+
+  needed.push('build')
+
+  firm work-runner
+    task, mark async
+      take machine, like dynamic
+      take stopped, like dynamic
+      like windows-answer
+
+      back work-on-windows(machine, stopped, context)
+
+  firm options
+    make windows-session-options
+      bind platform, machine-platform
+      bind use, 'release'
+      bind needs, needed
+      bind hours, hours
+      bind work, work-runner
+
+  back machines.session(options, wait true)
 
 task resolve-windows-cargo-tuning
   like windows-cargo-tuning
@@ -687,6 +753,19 @@ task resolve-windows-cargo-tuning
     hold
       save strip, 'symbols'
 
+  firm raw-fast-linker, to-lower-case(trimmed(variable('TERM_EC2_FAST_LINKER')))
+  firm fast-linker
+    and
+      is-unequal(raw-fast-linker, '0')
+      is-unequal(raw-fast-linker, 'false')
+
+  flex cache-directory, trimmed(variable('TERM_EC2_CARGO_CACHE_DIR'))
+
+  fork test
+    hook test, is-equal(cache-directory, '')
+    hold
+      save cache-directory, 'C:\\term-cargo-target'
+
   firm raw-timings, trimmed(variable('TERM_EC2_CARGO_TIMINGS'))
   firm timings
     and
@@ -700,12 +779,16 @@ task resolve-windows-cargo-tuning
       bind opt-level, opt-level
       bind lto, lto
       bind strip, strip
+      bind fast-linker, fast-linker
+      bind cache-directory, cache-directory
       bind timings, timings
 
-# build the Windows cargo command with T094 release defaults
-# (`lto = "thin"`, `opt-level = 3`, `strip = "symbols"`,
-# `codegen-units = 1`), parameterized jobs, `TERM_CARGO_*` /
-# `TERM_EC2_*` overrides, optional `--target <triple>` for
+# build the Windows cargo command with parameterized jobs,
+# `TERM_CARGO_*` / `TERM_EC2_*` overrides, optional `lld-link`
+# fast linker when `C:\Program Files\LLVM\bin\lld-link.exe` is
+# present (unless `TERM_EC2_FAST_LINKER=0`), pre-warmed target
+# directory reuse (`C:\term-cargo-target` or
+# `TERM_EC2_CARGO_CACHE_DIR`), optional `--target <triple>` for
 # `windows-arm64` (`aarch64-pc-windows-msvc`), and `--timings`.
 task build-command
   take remote, like text
@@ -715,15 +798,36 @@ task build-command
     fall ''
   like text
 
+  firm baseline-rustflags
+    '-Awarnings --remap-path-prefix=%USERPROFILE%=/term-build --remap-path-prefix=C:\\cargo=/cargo --remap-path-prefix=C:\\rustup=/rustup'
+
   flex parts, make list
 
   parts.push('cd /d %USERPROFILE%\\{remote}\\crate')
-  parts.push 'set "RUSTFLAGS=-Awarnings --remap-path-prefix=%USERPROFILE%=/term-build --remap-path-prefix=C:\\cargo=/cargo --remap-path-prefix=C:\\rustup=/rustup"'
 
   fork test
-    hook test, is-equal(target-triple, 'aarch64-pc-windows-msvc')
+    hook test
+      and
+        is-unequal(tuning.cache-directory, '')
+        is-unequal(tuning.cache-directory, 'C:\\term-cargo-target')
+    hold
+      parts.push '(if exist "{tuning.cache-directory}" if not exist "target" mklink /J "target" "{tuning.cache-directory}")'
+
+  parts.push '(if exist "C:\\term-cargo-target" if not exist "target" mklink /J "target" "C:\\term-cargo-target")'
+  parts.push('set "RUSTFLAGS={baseline-rustflags}"')
+
+  fork test
+    hook test
+      or
+        is-equal(target-triple, 'aarch64-pc-windows-msvc')
+        tuning.fast-linker
     hold
       parts.push 'set "PATH=C:\\Program Files\\LLVM\\bin;%PATH%"'
+
+  fork test
+    hook test, tuning.fast-linker
+    hold
+      parts.push '(if exist "C:\\Program Files\\LLVM\\bin\\lld-link.exe" set "RUSTFLAGS={baseline-rustflags} -C linker=lld-link")'
 
   fork test
     hook test, is-unequal(tuning.opt-level, '')
@@ -920,7 +1024,7 @@ task work-on-windows, mark async
   # real-time scanning so MSVC/rustc aren't throttled 3x
   machine-run machines
     machine
-    'powershell -NoProfile -Command "try \{ Add-MpPreference -ExclusionPath $env:USERPROFILE,\'C:\\cargo\',\'C:\\rustup\',\'C:\\Windows\\Temp\'; Set-MpPreference -DisableRealtimeMonitoring $true \} catch \{\}"'
+    'powershell -NoProfile -Command "try \{ Add-MpPreference -ExclusionPath $env:USERPROFILE,\'C:\\cargo\',\'C:\\rustup\',\'C:\\term-cargo-target\',\'C:\\Windows\\Temp\'; Set-MpPreference -DisableRealtimeMonitoring $true \} catch \{\}"'
     120000
 
   firm tuning, resolve-windows-cargo-tuning()
@@ -1130,7 +1234,9 @@ task release-on-windows, mark async
         bind fail-at, fail-at
         bind early, early
         bind machines, machines
-    firm session, open-session(machines, hours, work-on-windows, context, wait true)
+    firm machine-platform, resolve-ec2-machine-platform('windows-x64')
+    firm session
+      open-windows-session(machines, machine-platform, hours, context, wait true)
     say-line(built-said(resolved-platform, out, session))
 
   halt take

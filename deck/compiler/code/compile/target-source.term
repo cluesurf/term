@@ -52,9 +52,11 @@ load @term/base/maybe
   find maybe
 
 load @term/base/ordering
+  find ordering
   find from-texts
 
 load @term/base/text
+  find trim
   find starts-with
   find ends-with
   find split
@@ -1670,6 +1672,84 @@ task tarjan-condense-modules
 
   back state.components
 
+# Return true when a trimmed top-level Rust line starts a
+# compiler-emitted runtime helper (`__term_*`, `__Term*`,
+# `__TERM_*`, `IntrusiveDropQueue`, `TermIterativeDrop`,
+# `__term_at`) that can be extracted safely into `term_shims`
+# without blocking multi-crate workspace planning.
+task is-compiler-runtime-item-line
+  take trimmed, like text
+  like boolean
+
+  back
+    or
+      starts-with(trimmed, 'fn __term_')
+      starts-with(trimmed, 'pub fn __term_')
+      starts-with(trimmed, 'pub(crate) fn __term_')
+      starts-with(trimmed, 'async fn __term_')
+      starts-with(trimmed, 'pub async fn __term_')
+      starts-with(trimmed, 'struct __Term')
+      starts-with(trimmed, 'pub struct __Term')
+      starts-with(trimmed, 'enum __Term')
+      starts-with(trimmed, 'pub enum __Term')
+      starts-with(trimmed, 'static __TERM_')
+      starts-with(trimmed, 'pub static __TERM_')
+      starts-with(trimmed, 'const __TERM_')
+      starts-with(trimmed, 'pub const __TERM_')
+      starts-with(trimmed, 'trait TermIterativeDrop')
+      starts-with(trimmed, 'pub trait TermIterativeDrop')
+      starts-with(trimmed, 'struct IntrusiveDropQueue')
+      starts-with(trimmed, 'pub struct IntrusiveDropQueue')
+      starts-with(trimmed, 'macro_rules! __term_')
+      and(starts-with(trimmed, 'thread_local!'), contains(trimmed, '__TERM_'))
+      and
+        or(starts-with(trimmed, 'impl '), starts-with(trimmed, 'impl<'))
+        or
+          contains(trimmed, '__Term')
+          contains(trimmed, 'IntrusiveDropQueue')
+          contains(trimmed, 'TermIterativeDrop')
+
+# Return true when a docked Rust `mod <name> { ... }` shim
+# imports user-defined types from its enclosing module via
+# `use super::` (ignoring `//` comment lines), so it must stay
+# in `main.rs` rather than moving into `term_shims`.
+task shim-block-depends-on-user-types
+  take block-text, like text
+  like boolean
+
+  walk split(block-text, '\n')
+    take line, like text
+    firm trimmed, trim(line)
+
+    fork test
+      or
+        is-equal(trimmed, '')
+        starts-with(trimmed, '//')
+      hold turn next
+
+    fork test, contains(trimmed, 'use super::')
+      hold back true
+
+  back false
+
+# Bounded deterministic hash over UTF-16 code units (exact in
+# both 53-bit JS numbers and 64-bit native integers).
+task bounded-unit-hash
+  take value, like text
+  take seed, like number
+  take factor, like number
+  like number
+  mark private
+
+  flex hash-value, seed
+
+  walk units-of(value)
+    take unit
+    flex product, modulo(multiply(hash-value, factor), 4294967296)
+    save hash-value, bitwise-exclusive-or(product, unit)
+
+  back hash-value
+
 task scc-crate-name
   take modules, like list, like text
   like text
@@ -1678,7 +1758,489 @@ task scc-crate-name
   fork test, is-equal(modules.length, 1)
     hold back 'u_{ascii-lower-text(unit-name(get(modules, 0)))}'
 
-  back 'u_{ascii-lower-text(unit-name(join(modules, '|')))}'
+  flex first-stem, ''
+
+  fork test, is-above(modules.length, 0)
+    hold
+      save first-stem, ascii-lower-text(unit-name(get(modules, 0)))
+
+  fork test, is-above(first-stem.length, 24)
+    hold
+      save first-stem, substring(first-stem, 0, 24)
+
+  flex combined, join(modules, '|')
+  flex primary-hash, bounded-unit-hash(combined, 5381, 33)
+  flex secondary-hash, bounded-unit-hash(combined, 7919, 131)
+
+  back 'u_g{modules.length}_{first-stem}_{to-radix(primary-hash, 36)}_{to-radix(secondary-hash, 36)}'
+
+form weighted-component
+  link modules, like list, like text
+  link canonical-name, like text
+  link weight, like number
+  link level, like number
+
+form level-band
+  link components, like list, like weighted-component
+  link total-weight, like number
+  link is-single-level, like boolean
+
+form band-allocation
+  link band, like level-band
+  link bucket-count, like number
+  link maximum-buckets, like number
+
+form crate-bucket
+  link modules, like list, like text
+  link weight, like number
+
+task clamp-crate-target
+  take raw-target, like number
+  like number
+  mark private
+
+  fork test, is-below(raw-target, 1)
+    hold back 1
+  fork test, is-above(raw-target, 64)
+    hold back 64
+
+  back raw-target
+
+task compare-weighted-component-desc
+  take left, like weighted-component
+  take right, like weighted-component
+  like ordering
+  mark private
+
+  fork test, is-above(left.weight, right.weight)
+    hold back make less
+  fork test, is-below(left.weight, right.weight)
+    hold back make greater
+
+  back from-texts(left.canonical-name, right.canonical-name)
+
+task compare-module-lists
+  take left, like list, like text
+  take right, like list, like text
+  like ordering
+  mark private
+
+  flex left-head, ''
+  flex right-head, ''
+
+  fork test, is-above(left.length, 0)
+    hold
+      save left-head, get(left, 0)
+
+  fork test, is-above(right.length, 0)
+    hold
+      save right-head, get(right, 0)
+
+  back from-texts(left-head, right-head)
+
+# Coalesce raw Tarjan SCCs into at most `target-crate-count`
+# balanced, strictly acyclic Cargo workspace crates in O(V log V
+# + E).
+#
+# Acyclicity theorem:
+# 1. Every SCC receives its exact topological depth `level`
+#    (0 for leaves, `1 + max(level(dep))` for dependents).
+# 2. Adjacent levels are grouped into contiguous bands ONLY when
+#    the number of distinct levels exceeds `target-crate-count`;
+#    multi-level bands are NEVER split into multiple crates.
+# 3. Single-level bands may be split into multiple balanced
+#    crates via deterministic LPT bin-packing because no two SCCs
+#    at the exact same topological level can have a path between
+#    them.
+#
+# Therefore every inter-crate edge strictly decreases band index,
+# making cycles mathematically impossible.
+task coalesce-scc-components
+  take components, like list, like list, like text
+  take edges, like list, like module-edge
+  take unit-sources
+    like hash
+      like text
+      like text
+  take target-crate-count, like number
+  like list, like list, like text
+
+  firm budget, clamp-crate-target(target-crate-count)
+
+  fork test, is-maximum(components.length, budget)
+    hold back components
+
+  flex module-to-component
+    like hash
+      like text
+      like number
+    make hash
+  flex component-index, 0
+
+  walk components
+    take component
+
+    walk component
+      take module-file
+      module-to-component.set(module-file, component-index)
+
+    save component-index, add(component-index, 1)
+
+  flex raw-dependencies, make list
+  flex init-index, 0
+
+  walk test
+    hook test, is-below(init-index, components.length)
+    hook hold
+      raw-dependencies.push(make list)
+      save init-index, add(init-index, 1)
+
+  flex seen-pair
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk edges
+    take edge
+
+    fork test
+      and
+        module-to-component.has(edge.from)
+        module-to-component.has(edge.to)
+      hold
+        firm from-index, module-to-component.get(edge.from)
+        firm to-index, module-to-component.get(edge.to)
+
+        fork test, is-unequal(from-index, to-index)
+          hold
+            firm pair-key, '{from-index}->{to-index}'
+
+            fork test, not(seen-pair.has(pair-key))
+              hold
+                seen-pair.set(pair-key, true)
+                firm dependency-list, get(raw-dependencies, from-index)
+                dependency-list.push(to-index)
+
+  flex levels, make list
+  flex weighted-items, make list
+  flex maximum-level, 0
+  flex total-weight, 0
+  flex scan-index, 0
+
+  walk components
+    take component
+    flex level, 0
+    firm dependencies, get(raw-dependencies, scan-index)
+
+    walk dependencies
+      take dependency-index
+
+      fork test, is-below(dependency-index, levels.length)
+        hold
+          firm candidate-level, add(get(levels, dependency-index), 1)
+
+          fork test, is-above(candidate-level, level)
+            hold
+              save level, candidate-level
+
+    levels.push(level)
+
+    fork test, is-above(level, maximum-level)
+      hold
+        save maximum-level, level
+
+    flex component-weight, 0
+
+    walk component
+      take module-file
+
+      fork test, unit-sources.has(module-file)
+        hold
+          firm source-length, unit-sources.get(module-file).length
+
+          fork test, is-above(source-length, 0)
+            hold
+              save component-weight, add(component-weight, source-length)
+            miss
+              save component-weight, add(component-weight, 1)
+        miss
+          save component-weight, add(component-weight, 1)
+
+    fork test, is-below(component-weight, 1)
+      hold
+        save component-weight, 1
+
+    save total-weight, add(total-weight, component-weight)
+
+    flex canonical-name, ''
+
+    fork test, is-above(component.length, 0)
+      hold
+        save canonical-name, get(component, 0)
+
+    weighted-items.push
+      make weighted-component
+        bind modules, component
+        bind canonical-name, canonical-name
+        bind weight, component-weight
+        bind level, level
+
+    save scan-index, add(scan-index, 1)
+
+  flex level-groups, make list
+  flex level-cursor, 0
+
+  walk test
+    hook test, is-maximum(level-cursor, maximum-level)
+    hook hold
+      level-groups.push(make list)
+      save level-cursor, add(level-cursor, 1)
+
+  walk weighted-items
+    take item
+    firm group, get(level-groups, item.level)
+    group.push(item)
+
+  flex bands, make list
+  flex band-cursor, 0
+
+  walk test
+    hook test, is-maximum(band-cursor, maximum-level)
+    hook hold
+      firm group, get(level-groups, band-cursor)
+
+      fork test, is-above(group.length, 0)
+        hold
+          flex band-weight, 0
+
+          walk group
+            take item
+            save band-weight, add(band-weight, item.weight)
+
+          bands.push
+            make level-band
+              bind components, group
+              bind total-weight, band-weight
+              bind is-single-level, true
+
+      save band-cursor, add(band-cursor, 1)
+
+  flex active-bands, bands
+
+  fork test, is-above(bands.length, budget)
+    hold
+      flex merged-bands, make list
+      flex ideal-weight, divide(total-weight, budget)
+
+      fork test, is-below(ideal-weight, 1)
+        hold
+          save ideal-weight, 1
+
+      flex remaining-weight, total-weight
+      flex current-components, make list
+      flex current-weight, 0
+      flex current-level-count, 0
+      flex merge-cursor, 0
+
+      walk bands
+        take band
+        firm slots-left, subtract(budget, merged-bands.length)
+        firm remaining-bands, subtract(bands.length, merge-cursor)
+        flex fair-threshold, ideal-weight
+
+        fork test, is-above(slots-left, 0)
+          hold
+            firm dynamic-threshold, divide(remaining-weight, slots-left)
+
+            fork test, is-above(dynamic-threshold, fair-threshold)
+              hold
+                save fair-threshold, dynamic-threshold
+
+        firm can-isolate-heavy
+          and
+            is-minimum(band.total-weight, fair-threshold)
+            or
+              is-minimum(slots-left, 3)
+              and
+                is-equal(slots-left, 2)
+                or(is-equal(current-level-count, 0), is-equal(remaining-bands, 1))
+
+        fork test, can-isolate-heavy
+          hold
+            fork test, is-above(current-level-count, 0)
+              hold
+                merged-bands.push
+                  make level-band
+                    bind components, current-components
+                    bind total-weight, current-weight
+                    bind is-single-level, is-equal(current-level-count, 1)
+                save current-components, make list
+                save current-weight, 0
+                save current-level-count, 0
+
+            merged-bands.push(band)
+            save remaining-weight, subtract(remaining-weight, band.total-weight)
+          miss
+            walk band.components
+              take item
+              current-components.push(item)
+
+            save current-weight, add(current-weight, band.total-weight)
+            save current-level-count, add(current-level-count, 1)
+            save remaining-weight, subtract(remaining-weight, band.total-weight)
+
+            fork test
+              and
+                is-above(slots-left, 1)
+                is-minimum(current-weight, fair-threshold)
+              hold
+                merged-bands.push
+                  make level-band
+                    bind components, current-components
+                    bind total-weight, current-weight
+                    bind is-single-level, is-equal(current-level-count, 1)
+                save current-components, make list
+                save current-weight, 0
+                save current-level-count, 0
+
+        save merge-cursor, add(merge-cursor, 1)
+
+      fork test, is-above(current-level-count, 0)
+        hold
+          merged-bands.push
+            make level-band
+              bind components, current-components
+              bind total-weight, current-weight
+              bind is-single-level, is-equal(current-level-count, 1)
+
+      save active-bands, merged-bands
+
+  flex plans, make list
+
+  walk active-bands
+    take band
+    flex maximum-buckets, 1
+
+    fork test, band.is-single-level
+      hold
+        save maximum-buckets, band.components.length
+
+    plans.push
+      make band-allocation
+        bind band, band
+        bind bucket-count, 1
+        bind maximum-buckets, maximum-buckets
+
+  flex allocated, plans.length
+
+  walk test
+    hook test, is-below(allocated, budget)
+    hook hold
+      flex best-index, -1
+      flex best-weight, 0
+      flex best-count, 1
+      flex candidate-index, 0
+
+      walk plans
+        take plan
+
+        fork test, is-below(plan.bucket-count, plan.maximum-buckets)
+          hold
+            fork test
+              or
+                is-below(best-index, 0)
+                is-above
+                  multiply(plan.band.total-weight, best-count)
+                  multiply(best-weight, plan.bucket-count)
+              hold
+                save best-index, candidate-index
+                save best-weight, plan.band.total-weight
+                save best-count, plan.bucket-count
+
+        save candidate-index, add(candidate-index, 1)
+
+      fork test, is-below(best-index, 0)
+        hold halt
+
+      firm chosen, get(plans, best-index)
+      save chosen.bucket-count, add(chosen.bucket-count, 1)
+      save allocated, add(allocated, 1)
+
+  flex coalesced, make list
+
+  walk plans
+    take plan
+
+    fork test, is-maximum(plan.bucket-count, 1)
+      hold
+        flex combined-modules, make list
+
+        walk plan.band.components
+          take item
+
+          walk item.modules
+            take module-file
+            combined-modules.push(module-file)
+
+        fork test, is-above(combined-modules.length, 0)
+          hold
+            coalesced.push(sort(combined-modules, from-texts))
+      miss
+        firm sorted-items
+          sort(plan.band.components, compare-weighted-component-desc)
+        flex buckets, make list
+        flex bucket-init, 0
+
+        walk test
+          hook test, is-below(bucket-init, plan.bucket-count)
+          hook hold
+            buckets.push
+              make crate-bucket
+                bind modules, make list
+                bind weight, 0
+            save bucket-init, add(bucket-init, 1)
+
+        walk sorted-items
+          take item
+          flex lightest-index, 0
+          flex lightest-weight, get(buckets, 0).weight
+          flex probe-index, 1
+
+          walk test
+            hook test, is-below(probe-index, buckets.length)
+            hook hold
+              firm candidate-bucket, get(buckets, probe-index)
+
+              fork test, is-below(candidate-bucket.weight, lightest-weight)
+                hold
+                  save lightest-index, probe-index
+                  save lightest-weight, candidate-bucket.weight
+
+              save probe-index, add(probe-index, 1)
+
+          firm target-bucket, get(buckets, lightest-index)
+
+          walk item.modules
+            take module-file
+            target-bucket.modules.push(module-file)
+
+          save target-bucket.weight, add(target-bucket.weight, item.weight)
+
+        flex level-buckets, make list
+
+        walk buckets
+          take bucket
+
+          fork test, is-above(bucket.modules.length, 0)
+            hold
+              level-buckets.push(sort(bucket.modules, from-texts))
+
+        walk sort(level-buckets, compare-module-lists)
+          take bucket-modules
+          coalesced.push(bucket-modules)
+
+  back coalesced
 
 task count-braces-delta-lex
   take line, like text
@@ -2100,7 +2662,7 @@ task rust-scc-crate-source
   flex lines, make list
 
   push lines
-    '#!\[allow(dead_code, unused_imports, unused_variables, non_snake_case, non_camel_case_types, clippy::all)\]'
+    '#!\[allow(unused_imports, dead_code, unused_variables, unused_mut, non_snake_case, non_camel_case_types, clippy::all)\]'
 
   flex imports, make list
 
@@ -2247,6 +2809,8 @@ task rust-multi-crate-workspace
     fall ''
   take program, like list, like statement
     fall make list
+  take target-crate-count, like number
+    fall 24
   like rust-multi-crate-layout
 
   flex cut, split-units(marked-source)
@@ -2321,7 +2885,12 @@ task rust-multi-crate-workspace
             miss
               save edge-source, 'semantic'
 
-  flex components, tarjan-condense-modules(module-files, resolved-edges)
+  flex raw-components, tarjan-condense-modules(module-files, resolved-edges)
+  flex components
+    coalesce-scc-components raw-components
+      resolved-edges
+      unit-sources
+      target-crate-count
   flex module-to-crate, make hash
   flex component-names, make list
 
@@ -2343,6 +2912,8 @@ task rust-multi-crate-workspace
 
     crate-edges.set(crate-name, empty-deps)
 
+  flex seen-crate-edges, make hash
+
   walk resolved-edges
     take edge
 
@@ -2356,10 +2927,12 @@ task rust-multi-crate-workspace
 
         fork test, is-unequal(from-crate, to-crate)
           hold
-            flex deps, crate-edges.get(from-crate)
+            flex crate-edge-key, '{from-crate}->{to-crate}'
 
-            fork test, not(has-text-entry(deps, to-crate))
+            fork test, not(seen-crate-edges.has(crate-edge-key))
               hold
+                seen-crate-edges.set(crate-edge-key, true)
+                flex deps, crate-edges.get(from-crate)
                 push(deps, to-crate)
                 crate-edges.set(from-crate, deps)
 
@@ -2424,6 +2997,8 @@ task rust-multi-crate-workspace
 
   flex main-lines, make list
   flex trimmed-main, js-trim-end(main-body)
+
+  push(main-lines, '#![allow(unused_imports, dead_code, unused_variables, unused_mut)]')
 
   fork test, is-unequal(trimmed-main, '')
     hold

@@ -135,6 +135,8 @@ load @term/compiler/compile/target-source
   find rust-workspace-from-source
   find rust-workspace-from-units
   find rust-multi-crate-workspace
+  find is-compiler-runtime-item-line, name compiler-runtime-item-line
+  find shim-block-depends-on-user-types, name shim-uses-user-types
 
 # Kotlin's import hoist, where compile/kotlin.ts was docked
 # until term-self-host-001-0957
@@ -746,6 +748,60 @@ task cargo-target-triple, mark private
   like text
 
   back trim(variable-or('TERM_CARGO_TARGET', ''))
+
+# Parse a positive decimal integer in a single O(N) byte scan;
+# returns `fallback` when empty, non-digit, or non-positive.
+task parse-positive-integer, mark private
+  take raw, like text
+  take fallback, like number
+  like number
+
+  firm trimmed, trim(raw)
+
+  fork test, is-equal(trimmed, '')
+    hold back fallback
+
+  firm raw-bytes, bytes-from-text(trimmed)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+  flex accumulator, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, byte-at-or(raw-bytes, index, 0)
+
+      fork test
+        or
+          is-below(code, 48)
+          is-above(code, 57)
+        hold back fallback
+
+      fork test, is-below(accumulator, 10000)
+        hold
+          save accumulator
+            add(multiply(accumulator, 10), subtract(code, 48))
+
+      save index, add(index, 1)
+
+  fork test, is-below(accumulator, 1)
+    hold back fallback
+
+  back accumulator
+
+# Target coalesced Rust workspace crate count from
+# `TERM_RUST_CRATE_TARGET` (default 24, clamped to 1..64).
+task rust-crate-target
+  like number
+
+  firm parsed, parse-positive-integer(variable-or('TERM_RUST_CRATE_TARGET', ''), 24)
+
+  fork test, is-below(parsed, 1)
+    hold back 1
+  fork test, is-above(parsed, 64)
+    hold back 64
+
+  back parsed
 
 # Cargo.toml manifest for a generated Rust project. Release
 # builds optimize for fast execution and parallel LLVM codegen
@@ -1746,26 +1802,11 @@ task rust-line-brace-delta, mark private
 
   back delta
 
-task is-compiler-runtime-item-line, mark private
+task is-compiler-runtime-item-line
   take trimmed, like text
   like boolean
 
-  back
-    or
-      starts-with(trimmed, 'fn __term_')
-      starts-with(trimmed, 'pub fn __term_')
-      starts-with(trimmed, 'async fn __term_')
-      starts-with(trimmed, 'pub async fn __term_')
-      starts-with(trimmed, 'struct __Term')
-      starts-with(trimmed, 'pub struct __Term')
-      starts-with(trimmed, 'enum __Term')
-      starts-with(trimmed, 'pub enum __Term')
-      starts-with(trimmed, 'static __TERM_')
-      starts-with(trimmed, 'pub static __TERM_')
-      starts-with(trimmed, 'const __TERM_')
-      starts-with(trimmed, 'pub const __TERM_')
-      and(starts-with(trimmed, 'thread_local!'), text-holds(trimmed, '__TERM_'))
-      and(starts-with(trimmed, 'impl '), text-holds(trimmed, '__Term'))
+  back compiler-runtime-item-line(trimmed)
 
 task is-top-level-code-item-line, mark private
   take trimmed, like text
@@ -1801,6 +1842,8 @@ task promote-rust-visibility, mark private
     hold back replace-all(line, 'async fn ', 'pub async fn ')
   fork test, starts-with(trimmed, 'struct ')
     hold back replace-all(line, 'struct ', 'pub struct ')
+  fork test, starts-with(trimmed, 'trait ')
+    hold back replace-all(line, 'trait ', 'pub trait ')
   fork test, starts-with(trimmed, 'enum ')
     hold back replace-all(line, 'enum ', 'pub enum ')
   fork test, starts-with(trimmed, 'static ')
@@ -1813,14 +1856,11 @@ task promote-rust-visibility, mark private
 
   back line
 
-task shim-block-depends-on-user-types, mark private
+task shim-block-depends-on-user-types
   take block-text, like text
   like boolean
 
-  back
-    or
-      text-holds(block-text, 'use super::*;')
-      text-holds(block-text, 'use super::Datagram;')
+  back shim-uses-user-types(block-text)
 
 task worker-dispatch-shim-bridge, mark private
   like text
@@ -2089,7 +2129,7 @@ task rust-shims-crate-source, mark private
 
   flex parts, make list
 
-  parts.push('#![allow(dead_code, unused_imports, unused_variables, clippy::all)]')
+  parts.push('#![allow(unused_imports, dead_code, unused_variables, unused_mut, clippy::all)]')
 
   fork test, uses-runtime
     hold
@@ -2522,6 +2562,8 @@ task prepare-rust-multi-crate-plan
     fall ''
   take edges, like list, like module-edge
     fall make list
+  take target-crate-count, like number
+    fall 0
   like rust-multi-crate-layout
 
   firm ordered-units, sort-unit-files(units)
@@ -2532,7 +2574,19 @@ task prepare-rust-multi-crate-plan
     hold
       save resolved-edges, derive-unit-dependency-edges(ordered-units)
 
-  back rust-multi-crate-workspace(marked, resolved-edges, binary, main-suffix)
+  flex effective-crate-target, target-crate-count
+
+  fork test, is-maximum(effective-crate-target, 0)
+    hold
+      save effective-crate-target, rust-crate-target()
+
+  back
+    rust-multi-crate-workspace
+      bind marked-source, marked
+      bind edges, resolved-edges
+      bind package-name, binary
+      bind main-suffix, main-suffix
+      bind target-crate-count, effective-crate-target
 
 # build `source` (the emitted program, prelude and all, no main)
 # for `target` into `folder`, as `name`
@@ -2756,11 +2810,13 @@ task build-native-typed
                         hold
                           save multi-edges, derive-unit-dependency-edges(typed-units)
 
+                      firm crate-target, rust-crate-target()
                       firm multi-layout
                         prepare-rust-multi-crate-plan typed-units
                           binary
                           main
                           multi-edges
+                          crate-target
 
                       fork test, is-above(multi-layout.crates.length, 0)
                         hold
@@ -2866,6 +2922,8 @@ task build-native-typed
                             hold
                               flex main-rebuilt, make list
 
+                              main-rebuilt.push('#![allow(unused_imports, dead_code, unused_variables, unused_mut)]')
+
                               fork test, is-unequal(trim(shim-split.main-body), '')
                                 hold
                                   main-rebuilt.push(shim-split.main-body)
@@ -2875,7 +2933,7 @@ task build-native-typed
 
                               walk sorted-crates
                                 take component, like rust-scc-crate
-                                main-rebuilt.push('use {component.name}::*;')
+                                main-rebuilt.push('pub use {component.name}::*;')
 
                               flex main-entry-code, main
 

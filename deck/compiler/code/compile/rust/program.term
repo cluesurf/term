@@ -104,6 +104,7 @@ load ../tag
 load ../backend/shapes
   find string-call
   find is-text
+  find collection-call
   find escaping-params
   find pass-positions
   find slot-raising
@@ -248,7 +249,6 @@ load ./assemble
   find rust-module
   find rust-module-input
   find payload-entry
-  find shim-needs-map
 
 load ../unit/split
   find unmarked
@@ -3786,11 +3786,11 @@ task emit-rust-pass
             save reusable.{name}, true
       miss flex idle, 0
 
-  flex keyable-forms, make hash
-
-  fork test, program-uses-map(program, is-above(fills.keys().length, 0), has-parallel)
-    hold
-      save keyable-forms, flags-of(traits.keyable)
+  flex keyable-forms
+    needed-term-hash-forms program
+      traits.keyable
+      forms-by-name
+      key-index-table
 
   flex form-facts
     make rust-form-facts
@@ -4635,7 +4635,9 @@ task emit-rust-pass
       bind carries
         or
           st.carries
-          is-above(exception-names.length, 0)
+          or
+            st.term-at-used
+            is-above(exception-names.length, 0)
       bind fills, fills-forms
       bind budget-uses, st.budget-uses
       bind spawn-uses, st.spawn-uses
@@ -4653,60 +4655,164 @@ task emit-rust-pass
 
   back rust-module(input, program)
 
-# whether any type, map literal, docked Rust runtime shim,
-# `bind` target, fill/melt, or parallel walk in the program can
-# construct or key a `TermMap`. When false, forms omit dead
-# `impl TermHash` blocks so `trait TermHash` can also be pruned
-task program-uses-map
-  take program, like list, like statement
-  take has-fills, like boolean
-  take has-parallel, like boolean
-  like boolean
-  mark private
+# enqueue every named form appearing anywhere inside `given`
+# (used to collect map key types and transitive field types for
+# `impl TermHash` pruning)
+task enqueue-key-type-forms, mark private
+  take given, like type
+  take worklist, like list, like text
+  take seen
+    like hash
+      like text
+      like boolean
 
-  fork test
-    or
-      or(has-fills, has-parallel)
-      shim-needs-map(program)
-    hold back true
+  sift given
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      fork test, not(seen.has(type-name))
+        hold
+          seen.set(type-name, true)
+          worklist.push(type-name)
+
+      walk type-args
+        take argument
+        enqueue-key-type-forms(argument, worklist, seen)
+
+    case array
+      take element
+      enqueue-key-type-forms(element, worklist, seen)
+
+    case map
+      take key, name map-key
+      take value, name map-value
+      enqueue-key-type-forms(map-key, worklist, seen)
+      enqueue-key-type-forms(map-value, worklist, seen)
+
+    miss flex idle, 0
+
+task enqueue-maybe-key-type-forms, mark private
+  take given, like maybe, like type
+  take worklist, like list, like text
+  take seen
+    like hash
+      like text
+      like boolean
+
+  sift given
+    case some
+      take known
+      enqueue-key-type-forms(known, worklist, seen)
+    case none
+      flex idle, 0
+
+# whether `given` mentions a generic type variable or any name
+# in `generic-names`
+task type-mentions-generic-key, mark private
+  take given, like type
+  take generic-names
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift given
+    case variable
+      back true
+
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      fork test, generic-names.has(type-name)
+        hold back true
+
+      walk type-args
+        take argument
+
+        fork test, type-mentions-generic-key(argument, generic-names)
+          hold back true
+
+      back false
+
+    case array
+      take element
+      back type-mentions-generic-key(element, generic-names)
+
+    case map
+      take key, name map-key
+      take value, name map-value
+
+      fork test, type-mentions-generic-key(map-key, generic-names)
+        hold back true
+
+      back type-mentions-generic-key(map-value, generic-names)
+
+    case function
+      take params, name fn-params
+      take result, name fn-result
+
+      walk fn-params
+        take param
+
+        fork test, type-mentions-generic-key(param, generic-names)
+          hold back true
+
+      back type-mentions-generic-key(fn-result, generic-names)
+
+    miss back false
+
+task maybe-type-mentions-generic-key, mark private
+  take given, like maybe, like type
+  take generic-names
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift given
+    case some
+      take known
+      back type-mentions-generic-key(known, generic-names)
+    case none
+      back false
+
+# collect the exact minimal set of forms that need `impl TermHash`:
+# only forms actually used as `TermMap` / `hash` / `set` keys,
+# passed into generic key-parameter positions or generic tasks
+# that key maps on a type parameter, plus their transitive field
+# and variant dependencies. Forms never used as map keys omit
+# dead `impl TermHash` blocks.
+task needed-term-hash-forms, mark private
+  take program, like list, like statement
+  take traits-keyable, like list, like text
+  take forms-by-name
+    like hash
+      like text
+      like statement
+  take key-index-table
+    like hash
+      like text
+      like list, like number
+  like hash
+    like text
+    like boolean
+
+  flex keyable-set, flags-of(traits-keyable)
 
   flex skip, make list
-  push(skip, 'span')
+  skip.push('span')
 
   flex walked, reach-statements(program, skip)
 
-  walk walked.types
-    take one
-
-    sift one
-      case map
-        back true
-
-      case named
-        take name
-
-        fork test
-          or
-            is-equal(name, 'hash')
-            is-equal(name, 'set')
-          hold back true
-
-      miss flex idle, 0
-
-  walk walked.expressions
-    take one
-
-    sift one
-      case map
-        back true
-      miss flex idle, 0
-
+  # conservative fallback: if any custom Rust `bind` references
+  # `TermHash` directly, preserve every keyable form
   walk walked.statements
     take one
 
     sift one
-      case
-        bind
+      case bind
         take targets
 
         walk targets
@@ -4714,15 +4820,383 @@ task program-uses-map
 
           fork test, is-equal(target.env, 'rust')
             hold
-              fork test
-                or
-                  is-minimum(index-of(target.expression, 'TermMap', 0), 0)
-                  is-minimum(index-of(target.expression, 'TermHash', 0), 0)
-                hold back true
+              fork test, is-minimum(index-of(target.expression, 'TermHash', 0), 0)
+                hold back keyable-set
 
       miss flex idle, 0
 
-  back false
+  flex worklist, make list
+  flex seen-enqueued, make hash
+
+  # 1. Direct map/set/keyed-form key types anywhere in the AST
+  walk walked.types
+    take one
+
+    sift one
+      case map
+        take key, name map-key
+        enqueue-key-type-forms(map-key, worklist, seen-enqueued)
+
+      case named
+        take name, name type-name
+        take args, name type-args
+
+        fork test
+          or
+            is-equal(type-name, 'hash')
+            is-equal(type-name, 'set')
+          hold
+            fork test, is-above(type-args.length, 0)
+              hold
+                enqueue-key-type-forms(get(type-args, 0), worklist, seen-enqueued)
+
+        fork test, key-index-table.has(type-name)
+          hold
+            walk key-index-table.get(type-name)
+              take key-index
+
+              fork test, is-below(key-index, type-args.length)
+                hold
+                  enqueue-key-type-forms(get(type-args, key-index), worklist, seen-enqueued)
+
+      miss flex idle, 0
+
+  # 2. Map literal keys and map lookup/update operation keys
+  walk walked.expressions
+    take one
+
+    sift one
+      case map
+        take entries
+
+        walk entries
+          take entry
+          enqueue-maybe-key-type-forms(expression-type(entry.key), worklist, seen-enqueued)
+
+      case call
+        take callee, name call-callee
+        take args, name call-args
+
+        sift call-callee
+          case member
+            sift collection-call(call-callee)
+              case some
+                take op
+
+                fork test
+                  and
+                    and
+                      is-equal(op.kind, 'map')
+                      is-above(call-args.length, 0)
+                    or
+                      or(is-equal(op.op, 'has'), is-equal(op.op, 'get'))
+                      or(is-equal(op.op, 'set'), is-equal(op.op, 'delete'))
+                  hold
+                    enqueue-maybe-key-type-forms
+                      expression-type(get(call-args, 0))
+                      worklist
+                      seen-enqueued
+
+              case none
+                flex idle, 0
+
+          miss flex idle, 0
+
+      miss flex idle, 0
+
+  # 3. Generic functions whose type parameter sits in a map key
+  # (e.g. `dedup<T>`, `list_unique<T>`), propagated across
+  # generic-to-generic wrapper calls
+  flex generic-key-tasks, make hash
+  flex reverse-call-edges, make hash
+  flex task-queue, make list
+
+  walk walked.statements
+    take one
+
+    sift one
+      case function
+        take name, name task-name
+        take params, name task-params
+        take generics, name task-generics
+        take result, name task-result
+
+        flex generic-names, make hash
+
+        walk task-generics
+          take generic
+          generic-names.set(generic.name, true)
+
+        flex has-generic-signature, is-above(task-generics.length, 0)
+
+        fork test, not(has-generic-signature)
+          hold
+            walk task-params
+              take param
+
+              fork test, maybe-type-mentions-generic-key(param.type, generic-names)
+                hold
+                  save has-generic-signature, true
+                  halt
+
+        fork test, not(has-generic-signature)
+          hold
+            fork test, maybe-type-mentions-generic-key(task-result, generic-names)
+              hold
+                save has-generic-signature, true
+
+        fork test, not(has-generic-signature)
+          hold turn next
+
+        flex single-task, make list
+        single-task.push(one)
+
+        flex task-reached, reach-statements(single-task, skip)
+        flex uses-generic-key, false
+
+        walk task-reached.types
+          take item-type
+
+          sift item-type
+            case map
+              take key, name map-key
+
+              fork test, type-mentions-generic-key(map-key, generic-names)
+                hold
+                  save uses-generic-key, true
+                  halt
+
+            case named
+              take name, name type-name
+              take args, name type-args
+
+              fork test
+                or
+                  is-equal(type-name, 'hash')
+                  is-equal(type-name, 'set')
+                hold
+                  fork test
+                    and
+                      is-above(type-args.length, 0)
+                      type-mentions-generic-key(get(type-args, 0), generic-names)
+                    hold
+                      save uses-generic-key, true
+                      halt
+
+              fork test, key-index-table.has(type-name)
+                hold
+                  walk key-index-table.get(type-name)
+                    take key-index
+
+                    fork test
+                      and
+                        is-below(key-index, type-args.length)
+                        type-mentions-generic-key(get(type-args, key-index), generic-names)
+                      hold
+                        save uses-generic-key, true
+                        halt
+
+            miss flex idle, 0
+
+        walk task-reached.expressions
+          take item-expression
+
+          sift item-expression
+            case map
+              take entries
+
+              walk entries
+                take entry
+
+                fork test, maybe-type-mentions-generic-key(expression-type(entry.key), generic-names)
+                  hold
+                    save uses-generic-key, true
+
+            case call
+              take callee, name call-callee
+              take args, name call-args
+
+              sift call-callee
+                case variable
+                  take name, name callee-name
+
+                  flex passes-generic, false
+
+                  walk call-args
+                    take argument
+
+                    fork test, maybe-type-mentions-generic-key(expression-type(argument), generic-names)
+                      hold
+                        save passes-generic, true
+                        halt
+
+                  fork test
+                    and
+                      passes-generic
+                      is-unequal(callee-name, task-name)
+                    hold
+                      flex callers, make list
+
+                      fork test, reverse-call-edges.has(callee-name)
+                        hold
+                          save callers, reverse-call-edges.get(callee-name)
+                        miss
+                          reverse-call-edges.set(callee-name, callers)
+
+                      callers.push(task-name)
+
+                case member
+                  sift collection-call(call-callee)
+                    case some
+                      take op
+
+                      fork test
+                        and
+                          and
+                            is-equal(op.kind, 'map')
+                            is-above(call-args.length, 0)
+                          maybe-type-mentions-generic-key(expression-type(get(call-args, 0)), generic-names)
+                        hold
+                          save uses-generic-key, true
+
+                    case none
+                      flex idle, 0
+
+                miss flex idle, 0
+
+            miss flex idle, 0
+
+        fork test
+          and
+            uses-generic-key
+            not(generic-key-tasks.has(task-name))
+          hold
+            generic-key-tasks.set(task-name, true)
+            task-queue.push(task-name)
+
+      miss flex idle, 0
+
+  flex task-cursor, 0
+
+  walk test
+    hook test, is-below(task-cursor, task-queue.length)
+    hook hold
+      flex current-task, get(task-queue, task-cursor)
+      save task-cursor, add(task-cursor, 1)
+
+      fork test, reverse-call-edges.has(current-task)
+        hold
+          walk reverse-call-edges.get(current-task)
+            take caller-name
+
+            fork test, not(generic-key-tasks.has(caller-name))
+              hold
+                generic-key-tasks.set(caller-name, true)
+                task-queue.push(caller-name)
+
+  fork test, is-above(task-queue.length, 0)
+    hold
+      walk walked.expressions
+        take one
+
+        sift one
+          case call
+            take callee, name call-callee
+            take args, name call-args
+
+            sift call-callee
+              case variable
+                take name, name callee-name
+
+                fork test, generic-key-tasks.has(callee-name)
+                  hold
+                    walk call-args
+                      take argument
+                      enqueue-maybe-key-type-forms(expression-type(argument), worklist, seen-enqueued)
+
+                    enqueue-maybe-key-type-forms(expression-type(one), worklist, seen-enqueued)
+
+              miss flex idle, 0
+
+          case variable
+            take name, name variable-name
+
+            fork test, generic-key-tasks.has(variable-name)
+              hold
+                enqueue-maybe-key-type-forms(expression-type(one), worklist, seen-enqueued)
+
+          miss flex idle, 0
+
+  # 4. Transitive closure over form fields, variants, and aliases
+  flex needed, make hash
+  flex cursor, 0
+
+  walk test
+    hook test, is-below(cursor, worklist.length)
+    hook hold
+      flex form-name, get(worklist, cursor)
+      save cursor, add(cursor, 1)
+
+      fork test, needed.has(form-name)
+        hold turn next
+
+      fork test, forms-by-name.has(form-name)
+        hold
+          flex decl, forms-by-name.get(form-name)
+
+          sift decl
+            case record-type
+              take fields, name decl-fields
+              take variants, name decl-variants
+              take alias, name decl-alias
+
+              sift decl-alias
+                case some
+                  take base-type
+                  enqueue-key-type-forms(base-type, worklist, seen-enqueued)
+                case none
+                  flex idle, 0
+
+              fork test, not(keyable-set.has(form-name))
+                hold turn next
+
+              needed.set(form-name, true)
+
+              walk decl-fields
+                take field
+                enqueue-key-type-forms(field.type, worklist, seen-enqueued)
+
+              walk decl-variants
+                take variant
+
+                walk variant.fields
+                  take field
+                  enqueue-key-type-forms(field.type, worklist, seen-enqueued)
+
+            miss flex idle, 0
+
+  back needed
+
+# Emit the shared out-of-line `__term_at` frame-attaching helper
+# so raising call sites invoke `__term_at(expr, "site")?` instead
+# of generating a unique `.map_err(|e| e.at("site"))` closure
+# type and MIR body at every call site.
+task emit-term-at-helper-rust, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push('#[allow(dead_code)]')
+  lines.push('#[inline(never)]')
+  lines.push
+    'pub fn __term_at<T>(result: std::result::Result<T, TermException>, site: &\'static str) -> std::result::Result<T, TermException> \{'
+  lines.push('    match result \{')
+  lines.push('        std::result::Result::Ok(value) => std::result::Result::Ok(value),')
+  lines.push('        std::result::Result::Err(error) => std::result::Result::Err(error.at(site)),')
+  lines.push('    \}')
+  lines.push('\}')
+
+  back join-with(lines, '\n')
 
 task first-function
   take program, like list, like statement
