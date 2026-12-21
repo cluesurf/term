@@ -1,18 +1,11 @@
-// Structured exception inspection and cause-chain traversal over Rust.
+// Thin Rust exception downcast shim for `@term/base/error`.
+// Label formatting and cycle checks run in pure Term (`@term/base/error/inspect`).
 mod error {
     use std::any::Any;
     use std::rc::Rc;
 
     pub fn read_exception_flow(raised: super::TermException) -> Vec<String> {
-        raised
-            .flow
-            .iter()
-            .map(|entry| entry.as_ref().to_string())
-            .collect()
-    }
-
-    pub fn exception_site(_raised: super::TermException) -> Rc<dyn Any> {
-        Rc::new(()) as Rc<dyn Any>
+        raised.flow.iter().map(|entry| entry.as_ref().to_string()).collect()
     }
 
     pub fn exception_base(raised: super::TermException) -> Rc<dyn Any> {
@@ -21,10 +14,6 @@ mod error {
 
     pub fn cause_present(value: Rc<dyn Any>) -> bool {
         !value.is::<()>()
-    }
-
-    pub fn cause_is_some(_value: Rc<dyn Any>) -> bool {
-        false
     }
 
     pub fn cause_next(value: Rc<dyn Any>) -> Rc<dyn Any> {
@@ -38,19 +27,17 @@ mod error {
         Rc::ptr_eq(&left, &right)
     }
 
-    pub fn cause_label(value: Rc<dyn Any>) -> String {
+    pub fn cause_form(value: Rc<dyn Any>) -> String {
+        value
+            .downcast_ref::<super::TermException>()
+            .map(|entry| entry.form.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn cause_note(value: Rc<dyn Any>) -> String {
         if let Some(entry) = value.downcast_ref::<super::TermException>() {
-            if !entry.form.is_empty() && !entry.note.is_empty() {
-                return format!("{}: {}", entry.form, entry.note);
-            }
-            if !entry.note.is_empty() {
-                return entry.note.clone();
-            }
-            return entry.form.clone();
+            return entry.note.clone();
         }
-        if let Some(text) = value.downcast_ref::<String>() {
-            return text.clone();
-        }
-        String::new()
+        value.downcast_ref::<String>().cloned().unwrap_or_default()
     }
 }

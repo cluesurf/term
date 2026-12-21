@@ -1,6 +1,6 @@
 // Extended cryptographic primitives over RustCrypto crates (aes-gcm, chacha20poly1305,
-// aes, cbc, ctr, sha2, sha3, blake2, sha1, md5, hmac, scrypt, ed25519-dalek,
-// x25519-dalek, p256, p384). Reached only through @term/base/cryptography/*.
+// aes, cbc, ctr, sha2, sha3, blake2, sha1, md5, hmac, hkdf, pbkdf2, scrypt, zeroize,
+// ed25519-dalek, x25519-dalek, p256, p384). Reached only through @term/base/cryptography/*.
 mod cryptography {
     pub fn seal_aes_gcm(
         key: Vec<u8>,
@@ -185,36 +185,6 @@ mod cryptography {
         }
     }
 
-    fn hkdf_expand<D: sha2::Digest + hmac::digest::core_api::BlockSizeUser>(
-        secret: &[u8],
-        salt: &[u8],
-        info: &[u8],
-        out_len: usize,
-    ) -> Vec<u8> {
-        use hmac::Mac as _;
-        let hash_len = <D as sha2::Digest>::output_size();
-        assert!(out_len <= 255 * hash_len, "HKDF output length exceeds RFC 5869 maximum");
-        let zero_salt = vec![0u8; hash_len];
-        let effective_salt = if salt.is_empty() { zero_salt.as_slice() } else { salt };
-        let mut extract = <hmac::SimpleHmac<D> as hmac::digest::KeyInit>::new_from_slice(effective_salt).unwrap();
-        extract.update(secret);
-        let prk = extract.finalize().into_bytes();
-        let mut out = Vec::with_capacity(out_len);
-        let mut prev: Vec<u8> = Vec::new();
-        let mut counter: u8 = 1;
-        while out.len() < out_len {
-            let mut expand = <hmac::SimpleHmac<D> as hmac::digest::KeyInit>::new_from_slice(&prk).unwrap();
-            expand.update(&prev);
-            expand.update(info);
-            expand.update(&[counter]);
-            prev = expand.finalize().into_bytes().to_vec();
-            out.extend_from_slice(&prev);
-            counter = counter.wrapping_add(1);
-        }
-        out.truncate(out_len);
-        out
-    }
-
     pub fn hkdf_by_name(
         algorithm_name: String,
         secret: Vec<u8>,
@@ -222,42 +192,30 @@ mod cryptography {
         context: Vec<u8>,
         length: i64,
     ) -> Vec<u8> {
-        let out_len = length.max(0) as usize;
+        if length <= 0 {
+            return Vec::new();
+        }
+        let out_len = length as usize;
+        let salt_opt = if salt.is_empty() { None } else { Some(salt.as_slice()) };
+        let mut out = vec![0u8; out_len];
         match algorithm_name.as_str() {
-            "sha256" => hkdf_expand::<sha2::Sha256>(&secret, &salt, &context, out_len),
-            "sha384" => hkdf_expand::<sha2::Sha384>(&secret, &salt, &context, out_len),
-            "sha512" => hkdf_expand::<sha2::Sha512>(&secret, &salt, &context, out_len),
+            "sha256" => {
+                let hk = hkdf::Hkdf::<sha2::Sha256>::new(salt_opt, &secret);
+                hk.expand(&context, &mut out)
+                    .expect("HKDF output length exceeds RFC 5869 maximum");
+            }
+            "sha384" => {
+                let hk = hkdf::Hkdf::<sha2::Sha384>::new(salt_opt, &secret);
+                hk.expand(&context, &mut out)
+                    .expect("HKDF output length exceeds RFC 5869 maximum");
+            }
+            "sha512" => {
+                let hk = hkdf::Hkdf::<sha2::Sha512>::new(salt_opt, &secret);
+                hk.expand(&context, &mut out)
+                    .expect("HKDF output length exceeds RFC 5869 maximum");
+            }
             other => panic!("unsupported HKDF algorithm: {}", other),
         }
-    }
-
-    fn pbkdf2_expand<D: sha2::Digest + hmac::digest::core_api::BlockSizeUser>(
-        password: &[u8],
-        salt: &[u8],
-        rounds: u32,
-        out_len: usize,
-    ) -> Vec<u8> {
-        use hmac::Mac as _;
-        let mut out = Vec::with_capacity(out_len);
-        let mut block: u32 = 1;
-        while out.len() < out_len {
-            let mut mac = <hmac::SimpleHmac<D> as hmac::digest::KeyInit>::new_from_slice(password).unwrap();
-            mac.update(salt);
-            mac.update(&block.to_be_bytes());
-            let mut u = mac.finalize().into_bytes().to_vec();
-            let mut t = u.clone();
-            for _ in 1..rounds {
-                let mut next = <hmac::SimpleHmac<D> as hmac::digest::KeyInit>::new_from_slice(password).unwrap();
-                next.update(&u);
-                u = next.finalize().into_bytes().to_vec();
-                for (a, b) in t.iter_mut().zip(u.iter()) {
-                    *a ^= b;
-                }
-            }
-            out.extend_from_slice(&t);
-            block += 1;
-        }
-        out.truncate(out_len);
         out
     }
 
@@ -268,13 +226,17 @@ mod cryptography {
         iterations: i64,
         length: i64,
     ) -> Vec<u8> {
+        if length <= 0 {
+            return Vec::new();
+        }
         let rounds = iterations.max(1) as u32;
-        let out_len = length.max(0) as usize;
+        let mut out = vec![0u8; length as usize];
         match algorithm_name.as_str() {
-            "sha256" => pbkdf2_expand::<sha2::Sha256>(&password, &salt, rounds, out_len),
-            "sha512" => pbkdf2_expand::<sha2::Sha512>(&password, &salt, rounds, out_len),
+            "sha256" => pbkdf2::pbkdf2_hmac::<sha2::Sha256>(&password, &salt, rounds, &mut out),
+            "sha512" => pbkdf2::pbkdf2_hmac::<sha2::Sha512>(&password, &salt, rounds, &mut out),
             other => panic!("unsupported PBKDF2 algorithm: {}", other),
         }
+        out
     }
 
     pub fn scrypt_derive(
@@ -297,10 +259,8 @@ mod cryptography {
     }
 
     pub fn zeroize_bytes(mut buffer: Vec<u8>) {
-        for byte in buffer.iter_mut() {
-            unsafe { std::ptr::write_volatile(byte, 0u8) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        use zeroize::Zeroize as _;
+        buffer.zeroize();
     }
 
     pub fn derive_ed25519_public_key(seed: Vec<u8>) -> Vec<u8> {
