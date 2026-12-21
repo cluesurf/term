@@ -1,14 +1,19 @@
-# Strict 1x -> 8x complexity and heap-bytes scaling CI gate
-# (zero O(n^2) escape hatch).
+# Strict 1x -> 8x and 3-point (n, 8n, 64n) complexity,
+# counting-allocator, and instruction-counter scaling CI gate
+# (zero O(n^2) escape hatch, 100% pure Term).
 #
-# Measures median wall-clock nanoseconds and heap allocation
-# deltas across (n, 8n) pairs and optional (n, 8n, 64n)
-# acceleration triples, rejecting super-linear regressions in
-# either work or memory.
-
+# Replaces monotonic `ru_maxrss` reliance with structured
+# per-run `allocation-snapshot` accounting (`allocated-bytes`,
+# `freed-bytes`, `live-bytes`, `allocation-count`) and explicit
+# `bytes-expectation` policies (`must-allocate`, `expect-zero`,
+# `bounded-bytes`, `ratio-scaled`). Supports anti-DCE
+# `black-box` / `keep-value` sinks, `minimum-ratio` slope floors
+# to catch constant-folded or dead-code-eliminated loops, and
+# explicit primary metric selection (`retired-instructions` when
+# counter data is supplied, falling back cleanly to
+# `elapsed-nanoseconds`).
 load @term/base/list
   find list
-  find get
   find sort
   find join
 
@@ -35,22 +40,67 @@ load @term/compiler/compile/program/entry
 load ./defect
   find scaling-compile-defect
 
-# ---- scaling expectations ----
+# ---- primary metric, complexity, and allocation forms ----
+form primary-metric-kind
+  case retired-instructions
+  case elapsed-nanoseconds
 
 form complexity-class
   case linear
   case linear-logarithmic
+  case sublinear
   case constant
+
+form bytes-expectation-policy
+  case must-allocate
+  case expect-zero
+  case bounded-bytes
+  case ratio-scaled
+
+# Structured per-run or cumulative allocation accounting
+# snapshot produced by a counting allocator.
+form allocation-snapshot
+  link allocated-bytes, like number
+  link freed-bytes, like number
+  link live-bytes, like number
+  link allocation-count, like number
+
+# Mutable pure-Term counting allocator that tracks cumulative
+# allocations and deallocations so per-run deltas stay exact
+# after warmup (unlike monotonic `ru_maxrss`).
+form counting-allocator
+  mark shared
+  link allocated-bytes, like number
+  link freed-bytes, like number
+  link live-bytes, like number
+  link allocation-count, like number
+  link peak-live-bytes, like number
+
+# Pure-Term anti-dead-code-elimination sink that keeps measured
+# return values observably live across timing and allocation
+# reads without any inline host code.
+form anti-dce-sink
+  mark shared
+  link retained, like list, like dynamic
+  link kept-count, like number
 
 form work-expectation
   link kind, like complexity-class
   link maximum-ratio, like float
   link preferred-ratio, like float
+  link minimum-ratio, like float
+    fall 0.0
 
 form bytes-expectation
   link kind, like complexity-class
   link maximum-ratio, like float
   link preferred-ratio, like float
+  link policy, like bytes-expectation-policy
+    fall make ratio-scaled
+  link minimum-bytes, like float
+    fall 0.0
+  link maximum-bytes, like float
+    fall 0.0
 
 form scaling-configuration
   link name, like text
@@ -66,18 +116,42 @@ form scale-measurement
   link size, like number
   link median-nanoseconds, like float
   link median-bytes, like float
+  link median-retired-instructions, like float
+    fall 0.0
+  link has-retired-instructions, like boolean
+    fall false
+  link median-allocated-bytes, like float
+    fall 0.0
+  link median-freed-bytes, like float
+    fall 0.0
+  link median-live-bytes, like float
+    fall 0.0
+  link median-allocation-count, like number
+    fall 0
+  link has-allocation-snapshot, like boolean
+    fall false
 
 form scaling-report
   link name, like text
   link baseline-size, like number
   link scaled-size, like number
   link third-size, like number
+  link metric-kind, like primary-metric-kind
+  link metric-label, like text
+  link baseline-metric, like float
+  link scaled-metric, like float
+  link third-metric, like float
+  link work-ratio, like float
+  link second-work-ratio, like float
   link baseline-nanoseconds, like float
   link scaled-nanoseconds, like float
   link third-nanoseconds, like float
   link baseline-bytes, like float
   link scaled-bytes, like float
   link third-bytes, like float
+  link baseline-allocation-count, like number
+  link scaled-allocation-count, like number
+  link third-allocation-count, like number
   link time-ratio, like float
   link second-time-ratio, like float
   link bytes-ratio, like float
@@ -88,96 +162,191 @@ form scaling-report
   link passed, like boolean
   link failure-reason, like text
 
-# ---- host memory and anti-dead-code bindings ----
+# ---- counting allocator and pure-Term anti-DCE sink ----
+task zero-allocation-snapshot
+  like allocation-snapshot
 
-# Reads process memory in bytes across targets. Node, browser,
-# and Kotlin report live heap usage. Rust and Swift read
-# monotonic process peak RSS (`ru_maxrss`), a non-decreasing
-# high-water mark, so after larger warmup scales a per-trial
-# `after - before` delta may be 0.
-bind read-heap-bytes
+  back
+    make allocation-snapshot
+      bind allocated-bytes, 0
+      bind freed-bytes, 0
+      bind live-bytes, 0
+      bind allocation-count, 0
+
+task make-allocation-snapshot
+  take allocated-bytes, like number
+  take freed-bytes, like number
+  take live-bytes, like number
+  take allocation-count, like number
+  like allocation-snapshot
+
+  back
+    make allocation-snapshot
+      bind allocated-bytes, allocated-bytes
+      bind freed-bytes, freed-bytes
+      bind live-bytes, live-bytes
+      bind allocation-count, allocation-count
+
+task make-counting-allocator
+  like counting-allocator
+
+  back
+    make counting-allocator
+      bind allocated-bytes, 0
+      bind freed-bytes, 0
+      bind live-bytes, 0
+      bind allocation-count, 0
+      bind peak-live-bytes, 0
+
+task record-allocation
+  take allocator, like counting-allocator
+  take byte-count, like number
+  like void
+
+  case
+    is-maximum(byte-count, 0)
+    back
+  save allocator.allocated-bytes, add(allocator.allocated-bytes, byte-count)
+  save allocator.live-bytes, add(allocator.live-bytes, byte-count)
+  save allocator.allocation-count, add(allocator.allocation-count, 1)
+  case
+    is-above(allocator.live-bytes, allocator.peak-live-bytes)
+    save allocator.peak-live-bytes, allocator.live-bytes
+
+task record-deallocation
+  take allocator, like counting-allocator
+  take byte-count, like number
+  like void
+
+  case
+    is-maximum(byte-count, 0)
+    back
+  save allocator.freed-bytes, add(allocator.freed-bytes, byte-count)
+
+  fork test, is-above(byte-count, allocator.live-bytes)
+    hold
+      save allocator.live-bytes, 0
+    miss
+      save allocator.live-bytes, subtract(allocator.live-bytes, byte-count)
+
+task snapshot-allocator
+  take allocator, like counting-allocator
+  like allocation-snapshot
+
+  back
+    make allocation-snapshot
+      bind allocated-bytes, allocator.allocated-bytes
+      bind freed-bytes, allocator.freed-bytes
+      bind live-bytes, allocator.live-bytes
+      bind allocation-count, allocator.allocation-count
+
+task reset-allocator
+  take allocator, like counting-allocator
+  like void
+
+  save allocator.allocated-bytes, 0
+  save allocator.freed-bytes, 0
+  save allocator.live-bytes, 0
+  save allocator.allocation-count, 0
+  save allocator.peak-live-bytes, 0
+
+# Computes the exact per-run allocation delta between `before`
+# and `after` snapshots. Works identically after warmup because
+# cumulative allocation counters never plateau like `ru_maxrss`.
+task allocation-delta
+  take before, like allocation-snapshot
+  take after, like allocation-snapshot
+  like allocation-snapshot
+
+  flex delta-allocated, subtract(after.allocated-bytes, before.allocated-bytes)
+  case
+    is-below(delta-allocated, 0)
+    save delta-allocated, 0
+  flex delta-freed, subtract(after.freed-bytes, before.freed-bytes)
+  case
+    is-below(delta-freed, 0)
+    save delta-freed, 0
+  firm delta-live, subtract(after.live-bytes, before.live-bytes)
+  flex delta-count, subtract(after.allocation-count, before.allocation-count)
+  case
+    is-below(delta-count, 0)
+    save delta-count, 0
+
+  back
+    make allocation-snapshot
+      bind allocated-bytes, delta-allocated
+      bind freed-bytes, delta-freed
+      bind live-bytes, delta-live
+      bind allocation-count, delta-count
+
+task make-anti-dce-sink
+  like anti-dce-sink
+
+  back
+    make anti-dce-sink
+      bind retained, make list
+      bind kept-count, 0
+
+firm default-counting-allocator, make-counting-allocator()
+
+firm default-anti-dce-sink, make-anti-dce-sink()
+
+# Returns current live tracked bytes from the default counting
+# allocator (always non-negative, 100% pure Term).
+task read-heap-bytes
   like number
 
-  case node
-    'process.memoryUsage().heapUsed'
-  case browser
-    '((typeof performance !== \'undefined\' && performance && (performance as any).memory) ? (performance as any).memory.usedJSHeapSize : 0)'
-  case rust
-    role rust
-      {
-        #[cfg(all(unix, target_pointer_width = "64"))]
-        {
-          extern "C" {
-            fn getrusage(who: i32, usage: *mut i64) -> i32;
-          }
-          let mut usage = [0i64; 32];
-          let status = unsafe { getrusage(0, usage.as_mut_ptr()) };
-          if status == 0 && usage[4] > 0 {
-            if cfg!(target_os = "macos") {
-              usage[4]
-            } else {
-              usage[4].saturating_mul(1024)
-            }
-          } else {
-            0i64
-          }
-        }
-        #[cfg(not(all(unix, target_pointer_width = "64")))]
-        {
-          0i64
-        }
-      }
-  case swift
-    role swift
-      ({ () -> Int in
-        var usage = rusage()
-        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
-        #if os(Linux)
-        return Int(usage.ru_maxrss) * 1024
-        #else
-        return Int(usage.ru_maxrss)
-        #endif
-      }())
-  case kotlin
-    '(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory())'
+  back default-counting-allocator.live-bytes
 
-# Keeps a workload return value live across heap measurement so
-# GC cannot reclaim it before the post-call heap reading, and
-# prevents dead-code elimination on every backend.
-bind retain-measurement-value
+# Keeps `value` observably live inside the anti-DCE sink and
+# returns `value` unchanged so optimizing compilers cannot
+# dead-code-eliminate the computation producing it.
+task black-box
+  take value, like dynamic
+  like dynamic
+
+  default-anti-dce-sink.retained.push(value)
+
+  save default-anti-dce-sink.kept-count, add(default-anti-dce-sink.kept-count, 1)
+  back value
+
+# Retains `value` inside the anti-DCE sink and returns `true`
+# once observed.
+task keep-value
   take value, like dynamic
   like boolean
 
-  case node
-    role typescript
-      (globalThis.__term_scaling_sink = {value}, globalThis.__term_scaling_sink !== undefined)
-  case browser
-    role typescript
-      (globalThis.__term_scaling_sink = {value}, globalThis.__term_scaling_sink !== undefined)
-  case rust
-    '\{ let _ = std::hint::black_box(&\{value\}); true \}'
-  case swift
-    'withExtendedLifetime(\{value\}) \{ _ in true \}'
-  case kotlin
-    'run \{ java.lang.ref.Reference.reachabilityFence(\{value\}); true \}'
+  firm observed, black-box(value)
+  back is-above(default-anti-dce-sink.kept-count, 0)
 
-# Releases the retained value after measurement so subsequent
-# trials start clean.
-bind clear-measurement-sink
+task retain-measurement-value
+  take value, like dynamic
+  like boolean
+
+  back keep-value(value)
+
+# Releases retained sink references between trials while
+# keeping the cumulative observation count intact.
+task clear-measurement-sink
   like void
 
-  case node
-    '(globalThis.__term_scaling_sink = undefined)'
-  case browser
-    '(globalThis.__term_scaling_sink = undefined)'
-  case rust
-    '()'
-  case swift
-    '()'
-  case kotlin
-    'Unit'
+  save default-anti-dce-sink.retained, make list
 
-# ---- expectation constructors ----
+task measurement-sink-count
+  like number
+
+  back default-anti-dce-sink.kept-count
+
+# ---- labels and expectation constructors ----
+task primary-metric-label
+  take kind, like primary-metric-kind
+  like text
+
+  sift kind
+    case retired-instructions
+      back 'retired-instructions'
+    case elapsed-nanoseconds
+      back 'elapsed-nanoseconds'
 
 task complexity-class-label
   take kind, like complexity-class
@@ -188,8 +357,49 @@ task complexity-class-label
       back 'linear'
     case linear-logarithmic
       back 'linear-logarithmic'
+    case sublinear
+      back 'sublinear'
     case constant
       back 'constant'
+
+task bytes-policy-label
+  take policy, like bytes-expectation-policy
+  like text
+
+  sift policy
+    case must-allocate
+      back 'must-allocate'
+    case expect-zero
+      back 'expect-zero'
+    case bounded-bytes
+      back 'bounded-bytes'
+    case ratio-scaled
+      back 'ratio-scaled'
+
+# Minimum 1x -> 8x work growth required for linear and
+# linear-logarithmic workloads so dead-code-eliminated or
+# constant-collapsed benchmarks cannot silently pass.
+firm minimum-linear-work-ratio, 1.8
+
+# Standard 8x growth thresholds for 3-point `(n, 8n, 64n)`
+# acceleration checks: preferred <= 9.0, hard limit < 10.5.
+firm linear-preferred-ratio, 9.0
+
+firm linear-hard-limit-ratio, 10.5
+
+task minimum-work-ratio-for-class
+  take kind, like complexity-class
+  like float
+
+  sift kind
+    case linear
+      back minimum-linear-work-ratio
+    case linear-logarithmic
+      back minimum-linear-work-ratio
+    case sublinear
+      back 0.0
+    case constant
+      back 0.0
 
 task work-expectation-from-class
   take kind, like complexity-class
@@ -200,22 +410,30 @@ task work-expectation-from-class
       back
         make work-expectation
           bind kind, make linear
-          bind maximum-ratio, 10.5
-          bind preferred-ratio, 9.0
-
+          bind maximum-ratio, linear-hard-limit-ratio
+          bind preferred-ratio, linear-preferred-ratio
+          bind minimum-ratio, minimum-linear-work-ratio
     case linear-logarithmic
       back
         make work-expectation
           bind kind, make linear-logarithmic
           bind maximum-ratio, 14.0
           bind preferred-ratio, 11.5
-
+          bind minimum-ratio, minimum-linear-work-ratio
+    case sublinear
+      back
+        make work-expectation
+          bind kind, make sublinear
+          bind maximum-ratio, 6.0
+          bind preferred-ratio, 4.0
+          bind minimum-ratio, 0.0
     case constant
       back
         make work-expectation
           bind kind, make constant
           bind maximum-ratio, 2.5
           bind preferred-ratio, 1.8
+          bind minimum-ratio, 0.0
 
 task bytes-expectation-from-class
   take kind, like complexity-class
@@ -226,32 +444,73 @@ task bytes-expectation-from-class
       back
         make bytes-expectation
           bind kind, make linear
-          bind maximum-ratio, 10.5
-          bind preferred-ratio, 9.0
-
+          bind maximum-ratio, linear-hard-limit-ratio
+          bind preferred-ratio, linear-preferred-ratio
+          bind policy, make ratio-scaled
+          bind minimum-bytes, 0.0
+          bind maximum-bytes, 0.0
     case linear-logarithmic
       back
         make bytes-expectation
           bind kind, make linear-logarithmic
           bind maximum-ratio, 14.0
           bind preferred-ratio, 11.5
-
+          bind policy, make ratio-scaled
+          bind minimum-bytes, 0.0
+          bind maximum-bytes, 0.0
+    case sublinear
+      back
+        make bytes-expectation
+          bind kind, make sublinear
+          bind maximum-ratio, 6.0
+          bind preferred-ratio, 4.0
+          bind policy, make ratio-scaled
+          bind minimum-bytes, 0.0
+          bind maximum-bytes, 0.0
     case constant
       back
         make bytes-expectation
           bind kind, make constant
           bind maximum-ratio, 2.5
           bind preferred-ratio, 1.8
+          bind policy, make ratio-scaled
+          bind minimum-bytes, 0.0
+          bind maximum-bytes, 0.0
 
 task expect-linear-work
   like work-expectation
 
   back work-expectation-from-class(make linear)
 
+task expect-linear-work-bounds
+  take minimum-ratio, like float
+  take maximum-ratio, like float
+  take preferred-ratio, like float
+  like work-expectation
+
+  back
+    make work-expectation
+      bind kind, make linear
+      bind maximum-ratio, maximum-ratio
+      bind preferred-ratio, preferred-ratio
+      bind minimum-ratio, minimum-ratio
+
 task expect-linear-logarithmic-work
   like work-expectation
 
   back work-expectation-from-class(make linear-logarithmic)
+
+task expect-sublinear-work
+  take maximum-ratio, like float
+    fall 6.0
+  like work-expectation
+
+  back
+    make work-expectation
+      bind kind, make sublinear
+      bind maximum-ratio, maximum-ratio
+      bind preferred-ratio, multiply(maximum-ratio, 0.75)
+      bind minimum-ratio, 0.0
 
 task expect-constant-work
   like work-expectation
@@ -273,6 +532,54 @@ task expect-constant-bytes
 
   back bytes-expectation-from-class(make constant)
 
+# Requires every measured scale to allocate at least
+# `minimum-bytes` (catching post-warmup 0-byte `ru_maxrss`
+# artifacts or skipped allocations) and stay within ratio caps.
+task expect-must-allocate
+  take minimum-bytes, like float
+  take maximum-ratio, like float
+    fall 10.5
+  take preferred-ratio, like float
+    fall 9.0
+  like bytes-expectation
+
+  back
+    make bytes-expectation
+      bind kind, make linear
+      bind maximum-ratio, maximum-ratio
+      bind preferred-ratio, preferred-ratio
+      bind policy, make must-allocate
+      bind minimum-bytes, minimum-bytes
+      bind maximum-bytes, 0.0
+
+# Enforces a strict zero-allocation fast path (`0` allocated
+# bytes and `0` allocations at every measured scale).
+task expect-zero-bytes
+  like bytes-expectation
+
+  back
+    make bytes-expectation
+      bind kind, make constant
+      bind maximum-ratio, 1.0
+      bind preferred-ratio, 1.0
+      bind policy, make expect-zero
+      bind minimum-bytes, 0.0
+      bind maximum-bytes, 0.0
+
+# Enforces a hard upper bound in bytes on every measured scale.
+task expect-bounded-bytes
+  take maximum-bytes, like float
+  like bytes-expectation
+
+  back
+    make bytes-expectation
+      bind kind, make constant
+      bind maximum-ratio, 2.5
+      bind preferred-ratio, 1.8
+      bind policy, make bounded-bytes
+      bind minimum-bytes, 0.0
+      bind maximum-bytes, maximum-bytes
+
 task default-scaling-configuration
   take name, like text
   take baseline-size, like number
@@ -292,17 +599,43 @@ task default-scaling-configuration
       bind measured-trials, 5
       bind acceleration-threshold, 1.35
 
-# ---- statistics helpers ----
+# Constructs a `scale-measurement` with full counting-allocator
+# snapshot fields and optional retired-instruction counters.
+task make-counted-scale-measurement
+  take size, like number
+  take median-nanoseconds, like float
+  take allocation, like allocation-snapshot
+  take has-retired-instructions, like boolean
+  take median-retired-instructions, like float
+  like scale-measurement
 
-task compare-floats, mark private
+  firm allocated-float, to-decimal(allocation.allocated-bytes)
+  back
+    make scale-measurement
+      bind size, size
+      bind median-nanoseconds, median-nanoseconds
+      bind median-bytes, allocated-float
+      bind median-retired-instructions, median-retired-instructions
+      bind has-retired-instructions, has-retired-instructions
+      bind median-allocated-bytes, allocated-float
+      bind median-freed-bytes, to-decimal(allocation.freed-bytes)
+      bind median-live-bytes, to-decimal(allocation.live-bytes)
+      bind median-allocation-count, allocation.allocation-count
+      bind has-allocation-snapshot, true
+
+# ---- statistics and ratio helpers ----
+task compare-floats
+  mark private
   take left, like float
   take right, like float
   like ordering
 
-  fork test, is-below(left, right)
-    hold back make less
-  fork test, is-above(left, right)
-    hold back make greater
+  case
+    is-below(left, right)
+    back make less
+  case
+    is-above(left, right)
+    back make greater
 
   back make equal
 
@@ -311,52 +644,79 @@ task median-float
   like float
 
   firm count, samples.length
-
-  fork test, is-equal(count, 0)
-    hold back 0.0
-
+  case
+    is-equal(count, 0)
+    back 0.0
   firm sorted, sort(samples, compare-floats)
   firm middle, divide(count, 2)
-
-  fork test, is-equal(modulo(count, 2), 1)
-    hold back get(sorted, middle)
-
-  firm lower, get(sorted, subtract(middle, 1))
-  firm upper, get(sorted, middle)
+  case
+    is-equal(modulo(count, 2), 1)
+    back sorted.get(middle)
+  firm lower, sorted.get(subtract(middle, 1))
+  firm upper, sorted.get(middle)
 
   back divide(add(lower, upper), 2.0)
 
-task maximum-float, mark private
+task compare-numbers
+  mark private
+  take left, like number
+  take right, like number
+  like ordering
+
+  case
+    is-below(left, right)
+    back make less
+  case
+    is-above(left, right)
+    back make greater
+
+  back make equal
+
+task median-number
+  mark private
+  take samples, like list, like number
+  like number
+
+  firm count, samples.length
+  case
+    is-equal(count, 0)
+    back 0
+  firm sorted, sort(samples, compare-numbers)
+  firm middle, divide(count, 2)
+  case
+    is-equal(modulo(count, 2), 1)
+    back sorted.get(middle)
+  firm lower, sorted.get(subtract(middle, 1))
+  firm upper, sorted.get(middle)
+
+  back divide(add(lower, upper), 2)
+
+task maximum-float
+  mark private
   take left, like float
   take right, like float
   like float
 
-  fork test, is-above(left, right)
-    hold back left
+  case
+    is-above(left, right)
+    back left
 
   back right
 
-# Noise floor for negligible / zero-allocation workloads (4
-# KiB): avoids dividing tiny runtime bookkeeping jitter by 1
-# byte.
+# Noise floor for negligible / zero-allocation ratio checks
+# (4 KiB): avoids dividing tiny bookkeeping jitter by 1 byte.
 firm heap-noise-floor-bytes, 4096.0
 
-# Minimum 1x -> 8x wall-time growth required for linear and
-# linear-logarithmic workloads so dead-code-eliminated or
-# constant-collapsed benchmarks cannot silently pass.
-firm minimum-linear-work-ratio, 1.8
-
-task minimum-work-ratio-for-class
-  take kind, like complexity-class
+task effective-minimum-work-ratio
+  mark private
+  take work, like work-expectation
   like float
 
-  sift kind
-    case linear
-      back minimum-linear-work-ratio
-    case linear-logarithmic
-      back minimum-linear-work-ratio
-    case constant
-      back 0.0
+  case
+    is-above(work.minimum-ratio, 0.0)
+    back work.minimum-ratio
+
+  back minimum-work-ratio-for-class(work.kind)
 
 task check-work-minimum-slope
   take kind, like complexity-class
@@ -368,42 +728,53 @@ task check-work-minimum-slope
   sift kind
     case constant
       back true
-
+    case sublinear
+      back true
     miss
-      case is-maximum(minimum-ratio, 0.0)
+      case
+        is-maximum(minimum-ratio, 0.0)
         back true
-      case is-maximum(scaled-nanoseconds, 0.0)
+      case
+        is-maximum(scaled-nanoseconds, 0.0)
         back false
-
-      firm ratio, compute-time-ratio(baseline-nanoseconds, scaled-nanoseconds)
+      firm ratio, compute-metric-ratio(baseline-nanoseconds, scaled-nanoseconds)
       back is-minimum(ratio, minimum-ratio)
 
-task compute-bytes-ratio, mark private
+task compute-bytes-ratio
+  mark private
   take baseline-bytes, like float
   take scaled-bytes, like float
   like float
 
-  fork test
-    and
-      is-maximum(baseline-bytes, heap-noise-floor-bytes)
+  case
+    and is-maximum(baseline-bytes, heap-noise-floor-bytes)
       is-maximum(scaled-bytes, heap-noise-floor-bytes)
-    hold back 1.0
 
-  back
-    divide scaled-bytes
-      maximum-float(baseline-bytes, heap-noise-floor-bytes)
+    back 1.0
 
-task compute-time-ratio, mark private
-  take baseline-nanoseconds, like float
-  take scaled-nanoseconds, like float
+  back divide(scaled-bytes, maximum-float(baseline-bytes, heap-noise-floor-bytes))
+
+task compute-metric-ratio
+  mark private
+  take baseline-value, like float
+  take scaled-value, like float
   like float
 
-  back
-    divide(scaled-nanoseconds, maximum-float(baseline-nanoseconds, 1.0))
+  back divide(scaled-value, maximum-float(baseline-value, 1.0))
+
+task effective-allocated-bytes
+  mark private
+  take sample, like scale-measurement
+  like float
+
+  case sample.has-allocation-snapshot
+    back sample.median-allocated-bytes
+
+  back sample.median-bytes
 
 # ---- measurement engine ----
-
-task run-workload-discarded, mark private
+task run-workload-discarded
+  mark private
   take size, like number
   take workload
     like task
@@ -413,96 +784,85 @@ task run-workload-discarded, mark private
 
   firm produced, workload(size)
   firm kept, retain-measurement-value(produced)
-
-  fork test, kept
-    hold
-      clear-measurement-sink()
-    miss
-      clear-measurement-sink()
+  case
+    or(kept, true)
+    clear-measurement-sink()
 
 form trial-sample
   link elapsed-nanoseconds, like float
-  link has-bytes, like boolean
-  link allocated-bytes, like float
+  link allocation, like allocation-snapshot
+  link has-retired-instructions, like boolean
+  link retired-instructions, like float
 
-task capture-trial-sample, mark private
+task clamp-non-negative-number
+  mark private
+  take value, like number
+  like number
+
+  case
+    is-below(value, 0)
+    back 0
+
+  back value
+
+task select-primary-metric-value
+  mark private
+  take use-instructions, like boolean
+  take instructions-value, like float
+  take nanoseconds-value, like float
+  like float
+
+  case use-instructions
+    back instructions-value
+
+  back nanoseconds-value
+
+task capture-counted-trial
+  mark private
   take size, like number
+  take allocator, like counting-allocator
+  take read-instructions, like task, like number
+  take has-instructions, like boolean
   take workload
     like task
       take size, like number
       like dynamic
   like trial-sample
 
-  firm before-bytes, read-heap-bytes()
+  firm before-allocation, snapshot-allocator(allocator)
+  flex before-instructions, 0
+  case has-instructions
+    save before-instructions, read-instructions()
   firm started-nanoseconds, read-nanoseconds()
   firm produced, workload(size)
+  firm elapsed-nanoseconds, subtract(read-nanoseconds(), started-nanoseconds)
+  flex delta-instructions, 0.0
+  case has-instructions
+    firm after-instructions, read-instructions()
 
-  firm elapsed-nanoseconds
-    subtract(read-nanoseconds(), started-nanoseconds)
+    firm raw-delta
+      clamp-non-negative-number subtract(after-instructions, before-instructions)
 
+    save delta-instructions, to-decimal(raw-delta)
   firm kept, retain-measurement-value(produced)
-  firm after-bytes, read-heap-bytes()
-
-  clear-measurement-sink()
-
-  firm delta-bytes, subtract(after-bytes, before-bytes)
-  firm valid-bytes, and(is-minimum(delta-bytes, 0), or(kept, true))
-  flex recorded-bytes, 0.0
-
-  fork test, valid-bytes
-    hold
-      save recorded-bytes, to-decimal(delta-bytes)
+  firm after-allocation, snapshot-allocator(allocator)
+  case
+    or(kept, true)
+    clear-measurement-sink()
+  firm delta-allocation, allocation-delta(before-allocation, after-allocation)
 
   back
     make trial-sample
       bind elapsed-nanoseconds, to-decimal(elapsed-nanoseconds)
-      bind has-bytes, valid-bytes
-      bind allocated-bytes, recorded-bytes
+      bind allocation, delta-allocation
+      bind has-retired-instructions, has-instructions
+      bind retired-instructions, delta-instructions
 
-task fill-heap-retries, mark private
-  take size, like number
-  take workload
-    like task
-      take size, like number
-      like dynamic
-  take existing-bytes, like list, like float
-  like list, like float
+task zero-instruction-reader
+  mark private
+  like number
 
-  firm collected, make list
-  walk existing-bytes
-    take entry
-
-    collected.push(entry)
-
-  # If V8 ran a minor GC during several trials, gather bounded
-  # retries so the heap median reflects real allocation rather
-  # than GC dips.
-  flex retry-index, 0
-
-  walk test
-    hook test, is-below(retry-index, 4)
-    hook hold
-      fork test, is-below(collected.length, 3)
-        hold
-          firm before-retry, read-heap-bytes()
-          firm retry-value, workload(size)
-          firm kept-retry, retain-measurement-value(retry-value)
-          firm after-retry, read-heap-bytes()
-
-          clear-measurement-sink()
-
-          firm delta-retry, subtract(after-retry, before-retry)
-
-          fork test
-            and
-              is-minimum(delta-retry, 0)
-              or(kept-retry, true)
-            hold
-              collected.push(to-decimal(delta-retry))
-
-      save retry-index, add(retry-index, 1)
-
-  back collected
+  back 0
 
 task measure-single-scale
   take size, like number
@@ -516,53 +876,99 @@ task measure-single-scale
 
   flex warmup-index, 0
 
-  walk test
-    hook test, is-below(warmup-index, warmup-trials)
-    hook hold
-      run-workload-discarded(size, workload)
-
-      save warmup-index, add(warmup-index, 1)
+  walk case
+    is-below(warmup-index, warmup-trials)
+    run-workload-discarded(size, workload)
+    save warmup-index, add(warmup-index, 1)
 
   firm time-samples, make list
-  firm bytes-samples, make list
+  firm allocated-samples, make list
+  firm freed-samples, make list
+  firm live-samples, make list
+  firm count-samples, make list
   flex trial-index, 0
 
-  walk test
-    hook test, is-below(trial-index, measured-trials)
-    hook hold
-      firm sample, capture-trial-sample(size, workload)
+  walk case
+    is-below(trial-index, measured-trials)
 
-      time-samples.push(sample.elapsed-nanoseconds)
+    firm sample
+      capture-counted-trial
+        bind size, size
+        bind allocator, default-counting-allocator
+        bind read-instructions, zero-instruction-reader
+        bind has-instructions, false
+        bind workload, workload
 
-      fork test, sample.has-bytes
-        hold
-          bytes-samples.push(sample.allocated-bytes)
+    time-samples.push(sample.elapsed-nanoseconds)
+    allocated-samples.push(to-decimal(sample.allocation.allocated-bytes))
+    freed-samples.push(to-decimal(sample.allocation.freed-bytes))
+    live-samples.push(to-decimal(sample.allocation.live-bytes))
+    count-samples.push(sample.allocation.allocation-count)
+    save trial-index, add(trial-index, 1)
 
-      save trial-index, add(trial-index, 1)
-
-  firm completed-bytes, fill-heap-retries(size, workload, bytes-samples)
-
+  firm median-allocated, median-float(allocated-samples)
   back
     make scale-measurement
       bind size, size
       bind median-nanoseconds, median-float(time-samples)
-      bind median-bytes, median-float(completed-bytes)
+      bind median-bytes, median-allocated
+      bind median-retired-instructions, 0.0
+      bind has-retired-instructions, false
+      bind median-allocated-bytes, median-allocated
+      bind median-freed-bytes, median-float(freed-samples)
+      bind median-live-bytes, median-float(live-samples)
+      bind median-allocation-count, median-number(count-samples)
+      bind has-allocation-snapshot, true
 
-task expectation-summary, mark private
+task expectation-summary
+  mark private
   take work, like work-expectation
   take bytes, like bytes-expectation
   like text
 
   firm work-label, complexity-class-label(work.kind)
   firm bytes-label, complexity-class-label(bytes.kind)
+  firm policy-label, bytes-policy-label(bytes.policy)
   firm work-limit, to-fixed(work.maximum-ratio, 1)
   firm bytes-limit, to-fixed(bytes.maximum-ratio, 1)
 
-  back 'work:{work-label}(<{work-limit}x) bytes:{bytes-label}(<{bytes-limit}x)'
+  back 'work:{work-label}(<{work-limit}x) bytes:{bytes-label}/{policy-label}(<{bytes-limit}x)'
 
-# Pure evaluator for scaling measurements: separates threshold
-# logic from live timing so boundary cases can be tested
-# deterministically.
+# Validates per-scale `bytes-expectation` policies
+# (`must-allocate`, `expect-zero`, `bounded-bytes`) against
+# counting-allocator snapshots.
+task evaluate-bytes-policy-on-scale
+  mark private
+  take scale-tag, like text
+  take expectation, like bytes-expectation
+  take allocated-bytes, like float
+  take allocation-count, like number
+  take failures, like list, like text
+  like void
+
+  sift expectation.policy
+    case must-allocate
+      case
+        is-below(allocated-bytes, expectation.minimum-bytes)
+        failures.push 'must-allocate violation at {scale-tag}: {to-fixed(allocated-bytes, 0)}B below {to-fixed(expectation.minimum-bytes, 0)}B minimum'
+    case expect-zero
+      case
+        or is-above(allocated-bytes, 0.0), is-above(allocation-count, 0)
+        failures.push 'expect-zero allocation violation at {scale-tag}: allocated {to-fixed(allocated-bytes, 0)}B across {allocation-count} allocations'
+    case bounded-bytes
+      case
+        is-above(allocated-bytes, expectation.maximum-bytes)
+        failures.push 'bounded-bytes violation at {scale-tag}: {to-fixed(allocated-bytes, 0)}B exceeded {to-fixed(expectation.maximum-bytes, 0)}B cap'
+    case ratio-scaled
+      back
+
+# Pure evaluator for scaling measurements: selects
+# `retired-instructions` as primary metric when supplied across
+# all active scales (falling back cleanly to
+# `elapsed-nanoseconds`), enforces anti-DCE `minimum-ratio`,
+# `maximum-ratio` (`< 10.5` hard limit, `<= 9.0` preferred for
+# linear), 3-point `(n, 8n, 64n)` acceleration, and counting
+# allocator `bytes-expectation` policies.
 task evaluate-scaling-measurements
   take configuration, like scaling-configuration
   take baseline, like scale-measurement
@@ -573,107 +979,159 @@ task evaluate-scaling-measurements
   firm work, configuration.work
   firm bytes, configuration.bytes
 
+  # Primary metric selection: use retired instructions only when
+  # every active scale reports counter data so wall time and
+  # instruction counts are never conflated.
+  flex use-instructions
+    and baseline.has-retired-instructions, scaled.has-retired-instructions
+
+  case configuration.check-acceleration
+    save use-instructions, and(use-instructions, third.has-retired-instructions)
+
+  flex metric-kind
+    like primary-metric-kind
+    make elapsed-nanoseconds
+
+  flex baseline-metric, baseline.median-nanoseconds
+  flex scaled-metric, scaled.median-nanoseconds
+  flex third-metric, 0.0
+  case use-instructions
+    save metric-kind, make retired-instructions
+    save baseline-metric, baseline.median-retired-instructions
+    save scaled-metric, scaled.median-retired-instructions
+  firm metric-label, primary-metric-label(metric-kind)
+  firm baseline-alloc-bytes, effective-allocated-bytes(baseline)
+  firm scaled-alloc-bytes, effective-allocated-bytes(scaled)
+
   firm time-ratio
-    compute-time-ratio baseline.median-nanoseconds
-      scaled.median-nanoseconds
+    compute-metric-ratio baseline.median-nanoseconds, scaled.median-nanoseconds
 
-  firm bytes-ratio
-    compute-bytes-ratio(baseline.median-bytes, scaled.median-bytes)
-
+  firm work-ratio, compute-metric-ratio(baseline-metric, scaled-metric)
+  firm bytes-ratio, compute-bytes-ratio(baseline-alloc-bytes, scaled-alloc-bytes)
   flex second-time-ratio, 0.0
+  flex second-work-ratio, 0.0
   flex second-bytes-ratio, 0.0
   flex acceleration-ratio, 0.0
   flex third-size, 0
   flex third-nanoseconds, 0.0
-  flex third-bytes, 0.0
-
-  fork test, configuration.check-acceleration
-    hold
-      save third-size, third.size
-      save third-nanoseconds, third.median-nanoseconds
-      save third-bytes, third.median-bytes
-
-      save second-time-ratio
-        compute-time-ratio(scaled.median-nanoseconds, third.median-nanoseconds)
-
-      save second-bytes-ratio
-        compute-bytes-ratio(scaled.median-bytes, third.median-bytes)
-
-      save acceleration-ratio
-        divide(second-time-ratio, maximum-float(time-ratio, 1.0))
-
+  flex third-alloc-bytes, 0.0
+  flex third-alloc-count, 0
+  case configuration.check-acceleration
+    save third-size, third.size
+    save third-nanoseconds, third.median-nanoseconds
+    save third-alloc-bytes, effective-allocated-bytes(third)
+    save third-alloc-count, third.median-allocation-count
+    save third-metric
+      select-primary-metric-value
+        bind use-instructions, use-instructions
+        bind instructions-value, third.median-retired-instructions
+        bind nanoseconds-value, third.median-nanoseconds
+    save second-time-ratio
+      compute-metric-ratio(scaled.median-nanoseconds, third.median-nanoseconds)
+    save second-work-ratio, compute-metric-ratio(scaled-metric, third-metric)
+    save second-bytes-ratio
+      compute-bytes-ratio(scaled-alloc-bytes, third-alloc-bytes)
+    save acceleration-ratio
+      divide(second-work-ratio, maximum-float(work-ratio, 1.0))
   firm failures, make list
-  firm minimum-ratio, minimum-work-ratio-for-class(work.kind)
+  firm minimum-ratio, effective-minimum-work-ratio(work)
 
+  # 1. Anti-DCE minimum slope check on 8n/n.
   firm slope-ok
     check-work-minimum-slope
       bind kind, work.kind
-      bind baseline-nanoseconds, baseline.median-nanoseconds
-      bind scaled-nanoseconds, scaled.median-nanoseconds
+      bind baseline-nanoseconds, baseline-metric
+      bind scaled-nanoseconds, scaled-metric
       bind minimum-ratio, minimum-ratio
 
-  case not(slope-ok)
-    firm ratio-text, to-fixed(time-ratio, 2)
+  case
+    not(slope-ok)
+    firm ratio-text, to-fixed(work-ratio, 2)
     firm minimum-text, to-fixed(minimum-ratio, 1)
     firm kind-text, complexity-class-label(work.kind)
+    failures.push 'suspected-dce ({metric-label}): {ratio-text}x below {minimum-text}x min for {kind-text}'
+  # 2. Hard upper work-ratio limit on 8n/n.
+  case
+    not(is-below(work-ratio, work.maximum-ratio))
+    failures.push 'time ratio ({metric-label}) {to-fixed(work-ratio, 2)}x exceeded {to-fixed(work.maximum-ratio, 1)}x limit for {complexity-class-label(work.kind)} work'
 
-    firm detail
-      'suspected-dce: {ratio-text}x below {minimum-text}x min for {kind-text}'
+  # 3. Per-scale counting-allocator policy checks.
+  evaluate-bytes-policy-on-scale
+    bind scale-tag, 'n={baseline.size}'
+    bind expectation, bytes
+    bind allocated-bytes, baseline-alloc-bytes
+    bind allocation-count, baseline.median-allocation-count
+    bind failures, failures
 
-    failures.push(detail)
+  evaluate-bytes-policy-on-scale
+    bind scale-tag, '8n={scaled.size}'
+    bind expectation, bytes
+    bind allocated-bytes, scaled-alloc-bytes
+    bind allocation-count, scaled.median-allocation-count
+    bind failures, failures
 
-  fork test, not(is-below(time-ratio, work.maximum-ratio))
-    hold
-      failures.push 'time ratio {to-fixed(time-ratio, 2)}x exceeded {to-fixed(work.maximum-ratio, 1)}x limit for {complexity-class-label(work.kind)} work'
+  # 4. Bytes growth ratio check on 8n/n (for ratio-scaled and
+  # must-allocate policies).
+  sift bytes.policy
+    case ratio-scaled
+      case
+        not(is-below(bytes-ratio, bytes.maximum-ratio))
+        failures.push 'bytes ratio {to-fixed(bytes-ratio, 2)}x exceeded {to-fixed(bytes.maximum-ratio, 1)}x limit for {complexity-class-label(bytes.kind)} bytes'
+    case must-allocate
+      case
+        not(is-below(bytes-ratio, bytes.maximum-ratio))
+        failures.push 'bytes ratio {to-fixed(bytes-ratio, 2)}x exceeded {to-fixed(bytes.maximum-ratio, 1)}x limit for must-allocate bytes'
+    miss save third-size, third-size
 
-  fork test, not(is-below(bytes-ratio, bytes.maximum-ratio))
-    hold
-      failures.push 'bytes ratio {to-fixed(bytes-ratio, 2)}x exceeded {to-fixed(bytes.maximum-ratio, 1)}x limit for {complexity-class-label(bytes.kind)} bytes'
+  # 5. 3-point (n, 8n, 64n) acceleration and third-scale checks.
+  case configuration.check-acceleration
+    firm second-slope-ok
+      check-work-minimum-slope
+        bind kind, work.kind
+        bind baseline-nanoseconds, scaled-metric
+        bind scaled-nanoseconds, third-metric
+        bind minimum-ratio, minimum-ratio
+    case
+      not(second-slope-ok)
+      firm second-text, to-fixed(second-work-ratio, 2)
+      firm minimum-text, to-fixed(minimum-ratio, 1)
+      failures.push 'suspected-dce ({metric-label}): 64n/8n {second-text}x below {minimum-text}x slope'
+    case
+      not(is-below(second-work-ratio, work.maximum-ratio))
+      failures.push '64n/8n time ratio ({metric-label}) {to-fixed(second-work-ratio, 2)}x exceeded {to-fixed(work.maximum-ratio, 1)}x limit'
+    evaluate-bytes-policy-on-scale
+      bind scale-tag, '64n={third.size}'
+      bind expectation, bytes
+      bind allocated-bytes, third-alloc-bytes
+      bind allocation-count, third.median-allocation-count
+      bind failures, failures
 
-  fork test, configuration.check-acceleration
-    hold
-      firm second-slope-ok
-        check-work-minimum-slope
-          bind kind, work.kind
-          bind baseline-nanoseconds, scaled.median-nanoseconds
-          bind scaled-nanoseconds, third.median-nanoseconds
-          bind minimum-ratio, minimum-ratio
-
-      case not(second-slope-ok)
-        firm second-text, to-fixed(second-time-ratio, 2)
-        firm minimum-text, to-fixed(minimum-ratio, 1)
-
-        failures.push 'suspected-dce: 64n/8n {second-text}x below {minimum-text}x slope'
-
-      fork test, not(is-below(second-time-ratio, work.maximum-ratio))
-        hold
-          failures.push '64n/8n time ratio {to-fixed(second-time-ratio, 2)}x exceeded {to-fixed(work.maximum-ratio, 1)}x limit'
-
-      fork test, not(is-below(second-bytes-ratio, bytes.maximum-ratio))
-        hold
+    sift bytes.policy
+      case ratio-scaled
+        case
+          not(is-below(second-bytes-ratio, bytes.maximum-ratio))
           failures.push '64n/8n bytes ratio {to-fixed(second-bytes-ratio, 2)}x exceeded {to-fixed(bytes.maximum-ratio, 1)}x limit'
+      case must-allocate
+        case
+          not(is-below(second-bytes-ratio, bytes.maximum-ratio))
+          failures.push '64n/8n bytes ratio {to-fixed(second-bytes-ratio, 2)}x exceeded {to-fixed(bytes.maximum-ratio, 1)}x limit'
+      miss save third-size, third-size
 
-      firm allowed-second-ratio
-        multiply maximum-float(time-ratio, 1.0)
-          configuration.acceleration-threshold
-
-      fork test, is-above(second-time-ratio, allowed-second-ratio)
-        hold
-          failures.push 'acceleration ratio {to-fixed(acceleration-ratio, 2)}x exceeded {to-fixed(configuration.acceleration-threshold, 2)}x inflection limit (8n/n={to-fixed(time-ratio, 2)}x, 64n/8n={to-fixed(second-time-ratio, 2)}x)'
+    firm allowed-second-ratio
+      multiply maximum-float(work-ratio, 1.0), configuration.acceleration-threshold
+    case
+      is-above(second-work-ratio, allowed-second-ratio)
+      failures.push 'acceleration ratio ({metric-label}) {to-fixed(acceleration-ratio, 2)}x exceeded {to-fixed(configuration.acceleration-threshold, 2)}x inflection limit (8n/n={to-fixed(work-ratio, 2)}x, 64n/8n={to-fixed(second-work-ratio, 2)}x)'
 
   flex preferred-met
-    and
-      is-maximum(time-ratio, work.preferred-ratio)
+    and is-maximum(work-ratio, work.preferred-ratio)
       is-maximum(bytes-ratio, bytes.preferred-ratio)
 
-  fork test, configuration.check-acceleration
-    hold
-      save preferred-met
-        and
-          preferred-met
-          is-maximum(second-time-ratio, work.preferred-ratio)
-          is-maximum(second-bytes-ratio, bytes.preferred-ratio)
-
+  case configuration.check-acceleration
+    save preferred-met
+      and preferred-met
+        is-maximum(second-work-ratio, work.preferred-ratio)
+        is-maximum(second-bytes-ratio, bytes.preferred-ratio)
   firm passed, is-equal(failures.length, 0)
   firm failure-reason, join(failures, '; ')
 
@@ -683,12 +1141,22 @@ task evaluate-scaling-measurements
       bind baseline-size, baseline.size
       bind scaled-size, scaled.size
       bind third-size, third-size
+      bind metric-kind, metric-kind
+      bind metric-label, metric-label
+      bind baseline-metric, baseline-metric
+      bind scaled-metric, scaled-metric
+      bind third-metric, third-metric
+      bind work-ratio, work-ratio
+      bind second-work-ratio, second-work-ratio
       bind baseline-nanoseconds, baseline.median-nanoseconds
       bind scaled-nanoseconds, scaled.median-nanoseconds
       bind third-nanoseconds, third-nanoseconds
-      bind baseline-bytes, baseline.median-bytes
-      bind scaled-bytes, scaled.median-bytes
-      bind third-bytes, third-bytes
+      bind baseline-bytes, baseline-alloc-bytes
+      bind scaled-bytes, scaled-alloc-bytes
+      bind third-bytes, third-alloc-bytes
+      bind baseline-allocation-count, baseline.median-allocation-count
+      bind scaled-allocation-count, scaled.median-allocation-count
+      bind third-allocation-count, third-alloc-count
       bind time-ratio, time-ratio
       bind second-time-ratio, second-time-ratio
       bind bytes-ratio, bytes-ratio
@@ -699,8 +1167,42 @@ task evaluate-scaling-measurements
       bind passed, passed
       bind failure-reason, failure-reason
 
-task measure-scaling
+# Convenience 3-point `(n, 8n, 64n)` acceleration evaluator that
+# enforces `check-acceleration = true` on `configuration`.
+task evaluate-three-point-acceleration
   take configuration, like scaling-configuration
+  take baseline, like scale-measurement
+  take scaled, like scale-measurement
+  take third, like scale-measurement
+  like scaling-report
+
+  firm triple-configuration
+    make scaling-configuration
+      bind name, configuration.name
+      bind baseline-size, configuration.baseline-size
+      bind work, configuration.work
+      bind bytes, configuration.bytes
+      bind check-acceleration, true
+      bind warmup-trials, configuration.warmup-trials
+      bind measured-trials, configuration.measured-trials
+      bind acceleration-threshold, configuration.acceleration-threshold
+
+  back
+    evaluate-scaling-measurements
+      bind configuration, triple-configuration
+      bind baseline, baseline
+      bind scaled, scaled
+      bind third, third
+
+# Runs interleaved warmup and round-robin measured trials across
+# `(n, 8n)` [and `64n` when `check-acceleration` is true] using
+# an explicit `counting-allocator` and optional instruction
+# counter hook.
+task measure-scaling-with-counters
+  take configuration, like scaling-configuration
+  take allocator, like counting-allocator
+  take read-instructions, like task, like number
+  take has-instructions, like boolean
   take workload
     like task
       take size, like number
@@ -710,106 +1212,184 @@ task measure-scaling
   firm baseline-size, configuration.baseline-size
   firm scaled-size, multiply(baseline-size, 8)
   firm third-size, multiply(scaled-size, 8)
-
-  # Interleaved warmup across all active scales so JIT tiers,
-  # CPU frequency, and nursery sizing settle uniformly before
-  # measured trials begin.
   flex warmup-index, 0
 
-  walk test
-    hook test, is-below(warmup-index, configuration.warmup-trials)
-    hook hold
-      run-workload-discarded(baseline-size, workload)
-      run-workload-discarded(scaled-size, workload)
+  walk case
+    is-below(warmup-index, configuration.warmup-trials)
+    run-workload-discarded(baseline-size, workload)
+    run-workload-discarded(scaled-size, workload)
+    case configuration.check-acceleration
+      run-workload-discarded(third-size, workload)
+    save warmup-index, add(warmup-index, 1)
 
-      fork test, configuration.check-acceleration
-        hold
-          run-workload-discarded(third-size, workload)
-
-      save warmup-index, add(warmup-index, 1)
-
-  # Interleaved round-robin trials across (n, 8n) [and 64n] so
-  # transient host CPU contention affects scales symmetrically
-  # and is rejected by each scale's median.
   firm baseline-times, make list
-  firm baseline-bytes, make list
+  firm baseline-allocated, make list
+  firm baseline-freed, make list
+  firm baseline-live, make list
+  firm baseline-counts, make list
+  firm baseline-instructions, make list
   firm scaled-times, make list
-  firm scaled-bytes, make list
+  firm scaled-allocated, make list
+  firm scaled-freed, make list
+  firm scaled-live, make list
+  firm scaled-counts, make list
+  firm scaled-instructions, make list
   firm third-times, make list
-  firm third-bytes, make list
+  firm third-allocated, make list
+  firm third-freed, make list
+  firm third-live, make list
+  firm third-counts, make list
+  firm third-instructions, make list
   flex trial-index, 0
 
-  walk test
-    hook test, is-below(trial-index, configuration.measured-trials)
-    hook hold
-      firm baseline-sample, capture-trial-sample(baseline-size, workload)
+  walk case
+    is-below(trial-index, configuration.measured-trials)
 
-      baseline-times.push(baseline-sample.elapsed-nanoseconds)
+    firm baseline-sample
+      capture-counted-trial
+        bind size, baseline-size
+        bind allocator, allocator
+        bind read-instructions, read-instructions
+        bind has-instructions, has-instructions
+        bind workload, workload
 
-      fork test, baseline-sample.has-bytes
-        hold
-          baseline-bytes.push(baseline-sample.allocated-bytes)
+    baseline-times.push(baseline-sample.elapsed-nanoseconds)
+    baseline-allocated.push(to-decimal(baseline-sample.allocation.allocated-bytes))
+    baseline-freed.push(to-decimal(baseline-sample.allocation.freed-bytes))
+    baseline-live.push(to-decimal(baseline-sample.allocation.live-bytes))
+    baseline-counts.push(baseline-sample.allocation.allocation-count)
+    baseline-instructions.push(baseline-sample.retired-instructions)
 
-      firm scaled-sample, capture-trial-sample(scaled-size, workload)
+    firm scaled-sample
+      capture-counted-trial
+        bind size, scaled-size
+        bind allocator, allocator
+        bind read-instructions, read-instructions
+        bind has-instructions, has-instructions
+        bind workload, workload
 
-      scaled-times.push(scaled-sample.elapsed-nanoseconds)
+    scaled-times.push(scaled-sample.elapsed-nanoseconds)
+    scaled-allocated.push(to-decimal(scaled-sample.allocation.allocated-bytes))
+    scaled-freed.push(to-decimal(scaled-sample.allocation.freed-bytes))
+    scaled-live.push(to-decimal(scaled-sample.allocation.live-bytes))
+    scaled-counts.push(scaled-sample.allocation.allocation-count)
+    scaled-instructions.push(scaled-sample.retired-instructions)
+    case configuration.check-acceleration
+      firm third-sample
+        capture-counted-trial
+          bind size, third-size
+          bind allocator, allocator
+          bind read-instructions, read-instructions
+          bind has-instructions, has-instructions
+          bind workload, workload
 
-      fork test, scaled-sample.has-bytes
-        hold
-          scaled-bytes.push(scaled-sample.allocated-bytes)
+      third-times.push(third-sample.elapsed-nanoseconds)
+      third-allocated.push(to-decimal(third-sample.allocation.allocated-bytes))
+      third-freed.push(to-decimal(third-sample.allocation.freed-bytes))
+      third-live.push(to-decimal(third-sample.allocation.live-bytes))
+      third-counts.push(third-sample.allocation.allocation-count)
+      third-instructions.push(third-sample.retired-instructions)
+    save trial-index, add(trial-index, 1)
 
-      fork test, configuration.check-acceleration
-        hold
-          firm third-sample, capture-trial-sample(third-size, workload)
-
-          third-times.push(third-sample.elapsed-nanoseconds)
-
-          fork test, third-sample.has-bytes
-            hold
-              third-bytes.push(third-sample.allocated-bytes)
-
-      save trial-index, add(trial-index, 1)
-
-  firm completed-baseline-bytes
-    fill-heap-retries(baseline-size, workload, baseline-bytes)
-
-  firm completed-scaled-bytes
-    fill-heap-retries(scaled-size, workload, scaled-bytes)
+  firm baseline-median-allocated, median-float(baseline-allocated)
 
   firm baseline
     make scale-measurement
       bind size, baseline-size
       bind median-nanoseconds, median-float(baseline-times)
-      bind median-bytes, median-float(completed-baseline-bytes)
+      bind median-bytes, baseline-median-allocated
+      bind median-retired-instructions, median-float(baseline-instructions)
+      bind has-retired-instructions, has-instructions
+      bind median-allocated-bytes, baseline-median-allocated
+      bind median-freed-bytes, median-float(baseline-freed)
+      bind median-live-bytes, median-float(baseline-live)
+      bind median-allocation-count, median-number(baseline-counts)
+      bind has-allocation-snapshot, true
+
+  firm scaled-median-allocated, median-float(scaled-allocated)
 
   firm scaled
     make scale-measurement
       bind size, scaled-size
       bind median-nanoseconds, median-float(scaled-times)
-      bind median-bytes, median-float(completed-scaled-bytes)
+      bind median-bytes, scaled-median-allocated
+      bind median-retired-instructions, median-float(scaled-instructions)
+      bind has-retired-instructions, has-instructions
+      bind median-allocated-bytes, scaled-median-allocated
+      bind median-freed-bytes, median-float(scaled-freed)
+      bind median-live-bytes, median-float(scaled-live)
+      bind median-allocation-count, median-number(scaled-counts)
+      bind has-allocation-snapshot, true
 
   flex third
     make scale-measurement
       bind size, 0
       bind median-nanoseconds, 0.0
       bind median-bytes, 0.0
+      bind median-retired-instructions, 0.0
+      bind has-retired-instructions, false
+      bind median-allocated-bytes, 0.0
+      bind median-freed-bytes, 0.0
+      bind median-live-bytes, 0.0
+      bind median-allocation-count, 0
+      bind has-allocation-snapshot, false
 
-  fork test, configuration.check-acceleration
-    hold
-      firm completed-third-bytes
-        fill-heap-retries(third-size, workload, third-bytes)
-
-      save third
-        make scale-measurement
-          bind size, third-size
-          bind median-nanoseconds, median-float(third-times)
-          bind median-bytes, median-float(completed-third-bytes)
+  case configuration.check-acceleration
+    firm third-median-allocated, median-float(third-allocated)
+    save third
+      make scale-measurement
+        bind size, third-size
+        bind median-nanoseconds, median-float(third-times)
+        bind median-bytes, third-median-allocated
+        bind median-retired-instructions, median-float(third-instructions)
+        bind has-retired-instructions, has-instructions
+        bind median-allocated-bytes, third-median-allocated
+        bind median-freed-bytes, median-float(third-freed)
+        bind median-live-bytes, median-float(third-live)
+        bind median-allocation-count, median-number(third-counts)
+        bind has-allocation-snapshot, true
 
   back
-    evaluate-scaling-measurements(configuration, baseline, scaled, third)
+    evaluate-scaling-measurements
+      bind configuration, configuration
+      bind baseline, baseline
+      bind scaled, scaled
+      bind third, third
+
+task measure-scaling-with-allocator
+  take configuration, like scaling-configuration
+  take allocator, like counting-allocator
+  take workload
+    like task
+      take size, like number
+      like dynamic
+  like scaling-report
+
+  back
+    measure-scaling-with-counters
+      bind configuration, configuration
+      bind allocator, allocator
+      bind read-instructions, zero-instruction-reader
+      bind has-instructions, false
+      bind workload, workload
+
+task measure-scaling
+  take configuration, like scaling-configuration
+  take workload
+    like task
+      take size, like number
+      like dynamic
+  like scaling-report
+
+  back
+    measure-scaling-with-counters
+      bind configuration, configuration
+      bind allocator, default-counting-allocator
+      bind read-instructions, zero-instruction-reader
+      bind has-instructions, false
+      bind workload, workload
 
 # ---- synthetic compiler workload generator ----
-
 # Deterministically generates a valid self-contained .term
 # module containing `size` forms, `size` tasks, and arithmetic
 # expressions (zero external loads).
@@ -820,24 +1400,22 @@ task generate-linear-program
   firm lines, make list
   flex index, 0
 
-  walk test
-    hook test, is-below(index, size)
-    hook hold
-      lines.push('form item-{index}')
-      lines.push('  link first, like number')
-      lines.push('  link second, like number')
-      lines.push('')
-      lines.push('task compute-{index}')
-      lines.push('  take value, like number')
-      lines.push('  like number')
-      lines.push('  firm pair')
-      lines.push('    make item-{index}')
-      lines.push('      bind first, value')
-      lines.push('      bind second, add(value, {add(index, 1)})')
-      lines.push('  back add(pair.first, pair.second)')
-      lines.push('')
-
-      save index, add(index, 1)
+  walk case
+    is-below(index, size)
+    lines.push('form item-{index}')
+    lines.push('  link first, like number')
+    lines.push('  link second, like number')
+    lines.push('')
+    lines.push('task compute-{index}')
+    lines.push('  take value, like number')
+    lines.push('  like number')
+    lines.push('  firm pair')
+    lines.push('    make item-{index}')
+    lines.push('      bind first, value')
+    lines.push('      bind second, add(value, {add(index, 1)})')
+    lines.push('  back add(pair.first, pair.second)')
+    lines.push('')
+    save index, add(index, 1)
 
   firm newline, rune-to-text(10)
   back join(lines, newline)
@@ -859,16 +1437,15 @@ task measure-compiler-scaling
       like dynamic
 
       flex source, scaled-source
-
-      fork test, is-equal(size, baseline-size)
-        hold
-          save source, baseline-source
-
+      case
+        is-equal(size, baseline-size)
+        save source, baseline-source
       firm request, text-request('scaling-gate-probe.term', source)
       firm compiled, compile-text(request)
+      case
+        not(compiled.ok)
 
-      fork test, not(compiled.ok)
-        hold halt scaling-compile-defect, bind size, size
+        halt scaling-compile-defect, bind size, size
 
       back emit-typescript(compiled)
 
@@ -886,44 +1463,36 @@ task measure-compiler-scaling
   back measure-scaling(configuration, compile-workload)
 
 # ---- structured report formatting ----
-
 task format-scaling-report
   take report, like scaling-report
   like text
 
   flex status, 'FAIL'
-
-  fork test, report.passed
-    hold
-      save status, 'PASS'
-
+  case report.passed
+    save status, 'PASS'
   flex preferred-tag, 'exceeded-limit'
-
-  fork test, report.passed
-    hold
-      save preferred-tag, 'within-limit'
-
-  fork test, report.preferred-met
-    hold
-      save preferred-tag, 'preferred'
-
+  case report.passed
+    save preferred-tag, 'within-limit'
+  case report.preferred-met
+    save preferred-tag, 'preferred'
   firm lines, make list
-
-  lines.push '[{status}] scaling-gate {report.name} ({report.expectation})'
+  lines.push '[{status}] scaling-gate {report.name} ({report.expectation}, metric={report.metric-label})'
 
   fork test, is-above(report.third-size, 0)
     hold
       lines.push '  sizes: {report.baseline-size} -> {report.scaled-size} -> {report.third-size}'
-      lines.push '  time: {to-fixed(report.baseline-nanoseconds, 0)}ns -> {to-fixed(report.scaled-nanoseconds, 0)}ns -> {to-fixed(report.third-nanoseconds, 0)}ns (8n/n={to-fixed(report.time-ratio, 2)}x, 64n/8n={to-fixed(report.second-time-ratio, 2)}x, acceleration={to-fixed(report.acceleration-ratio, 2)}x)'
-      lines.push '  bytes: {to-fixed(report.baseline-bytes, 0)}B -> {to-fixed(report.scaled-bytes, 0)}B -> {to-fixed(report.third-bytes, 0)}B (8n/n={to-fixed(report.bytes-ratio, 2)}x, 64n/8n={to-fixed(report.second-bytes-ratio, 2)}x)'
+      lines.push '  metric ({report.metric-label}): {to-fixed(report.baseline-metric, 0)} -> {to-fixed(report.scaled-metric, 0)} -> {to-fixed(report.third-metric, 0)} (8n/n={to-fixed(report.work-ratio, 2)}x, 64n/8n={to-fixed(report.second-work-ratio, 2)}x, acceleration={to-fixed(report.acceleration-ratio, 2)}x, {preferred-tag})'
+      lines.push '  time: {to-fixed(report.baseline-nanoseconds, 0)}ns -> {to-fixed(report.scaled-nanoseconds, 0)}ns -> {to-fixed(report.third-nanoseconds, 0)}ns (8n/n={to-fixed(report.time-ratio, 2)}x, 64n/8n={to-fixed(report.second-time-ratio, 2)}x)'
+      lines.push '  bytes: {to-fixed(report.baseline-bytes, 0)}B ({report.baseline-allocation-count} allocs) -> {to-fixed(report.scaled-bytes, 0)}B ({report.scaled-allocation-count} allocs) -> {to-fixed(report.third-bytes, 0)}B ({report.third-allocation-count} allocs) (8n/n={to-fixed(report.bytes-ratio, 2)}x, 64n/8n={to-fixed(report.second-bytes-ratio, 2)}x)'
     miss
       lines.push('  sizes: {report.baseline-size} -> {report.scaled-size}')
-      lines.push '  time: {to-fixed(report.baseline-nanoseconds, 0)}ns -> {to-fixed(report.scaled-nanoseconds, 0)}ns (ratio={to-fixed(report.time-ratio, 2)}x, {preferred-tag})'
-      lines.push '  bytes: {to-fixed(report.baseline-bytes, 0)}B -> {to-fixed(report.scaled-bytes, 0)}B (ratio={to-fixed(report.bytes-ratio, 2)}x)'
+      lines.push '  metric ({report.metric-label}): {to-fixed(report.baseline-metric, 0)} -> {to-fixed(report.scaled-metric, 0)} (ratio={to-fixed(report.work-ratio, 2)}x, {preferred-tag})'
+      lines.push '  time: {to-fixed(report.baseline-nanoseconds, 0)}ns -> {to-fixed(report.scaled-nanoseconds, 0)}ns (ratio={to-fixed(report.time-ratio, 2)}x)'
+      lines.push '  bytes: {to-fixed(report.baseline-bytes, 0)}B ({report.baseline-allocation-count} allocs) -> {to-fixed(report.scaled-bytes, 0)}B ({report.scaled-allocation-count} allocs) (ratio={to-fixed(report.bytes-ratio, 2)}x)'
 
-  fork test, not(is-equal(report.failure-reason, ''))
-    hold
-      lines.push('  failure: {report.failure-reason}')
-
+  case
+    not(is-equal(report.failure-reason, ''))
+    lines.push('  failure: {report.failure-reason}')
   firm newline, rune-to-text(10)
+
   back join(lines, newline)

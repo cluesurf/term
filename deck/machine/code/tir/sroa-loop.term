@@ -1,0 +1,2812 @@
+# Multi-Level Loop-Carried Record/Form SROA and Non-Escaping
+# Small-List (`length <= 8`) Register-Lane SROA for `@term/machine`
+# Region-SSA TIR.
+#
+# Provides two composable scalar-replacement passes guarded by an
+# atomic pre/post Region-SSA structural verification and rollback:
+#
+# 1. Multi-level loop-carried record/form SROA (bounded at
+#    `maximum-sroa-fields = 16`, `O(V + E)`): promotes non-escaping
+#    nested `struct` stack allocations across branch joins and
+#    multi-level loop back-edges by threading scalar field lanes
+#    through explicit Region-SSA block parameters.
+# 2. Non-escaping small fixed-length list SROA (`length <= 8`):
+#    unrolls counted `0..k` (`k <= 4`) element loops over small
+#    `array` stack allocations and promotes constant-indexed lanes
+#    directly into scalar SSA registers, eliminating dead list
+#    allocations and proven in-bounds checks.
+
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../optimize/check-reshape
+  find verify-tir-function
+
+load ./form
+  find tir-align-up
+  find tir-block
+  find tir-block-param
+  find tir-field-type
+  find tir-find-block
+  find tir-function
+  find tir-instruction
+  find tir-op
+  find tir-op-can-trap
+  find tir-op-has-side-effects
+  find tir-op-uses
+  find tir-remap-op
+  find tir-remap-terminator
+  find tir-switch-arm
+  find tir-terminator
+  find tir-terminator-targets
+  find tir-terminator-uses
+  find tir-type
+  find tir-type-alignment
+  find tir-type-byte-size
+  find tir-type-equal
+
+# ---- Public bounds and report forms ----
+
+task maximum-sroa-fields
+  like number
+
+  back 16
+
+task maximum-small-list-length
+  like number
+
+  back 8
+
+task maximum-unroll-trip-count
+  like number
+
+  back 4
+
+form sroa-loop-report
+  link promoted-loop-structs, like number
+  link promoted-small-lists, like number
+  link promoted-scalar-lanes, like number
+  link unrolled-small-loops, like number
+  link rollbacks, like number
+
+form sroa-loop-result
+  link function, like tir-function
+  link report, like sroa-loop-report
+
+# ---- Internal analysis records ----
+
+form sroa-slot-descriptor, mark hide
+  link owner-id, like number
+  link byte-offset, like number
+  link byte-size, like number
+  link value-type, like tir-type
+  link slot-key, like text
+
+form sroa-list-candidate, mark hide
+  link alloca-id, like number
+  link defining-block-id, like number
+  link element-type, like tir-type
+  link element-count, like number
+  link element-stride, like number
+
+form small-loop-unroll-outcome, mark hide
+  link function, like tir-function
+  link unrolled-count, like number
+
+form sroa-promotion-outcome, mark hide
+  link function, like tir-function
+  link promoted-structs, like number
+  link promoted-lists, like number
+  link promoted-lanes, like number
+
+form substitution-map
+  mark hide
+  mark shared
+  link entries
+    like hash
+      like number
+      like number
+
+# ---- Type and layout helpers ----
+
+task is-scalar-lane-type, mark private
+  take candidate-type, like tir-type
+  like boolean
+
+  sift candidate-type
+    case i8
+      back true
+    case i16
+      back true
+    case i32
+      back true
+    case i64
+      back true
+    case u8
+      back true
+    case u16
+      back true
+    case u32
+      back true
+    case u64
+      back true
+    case f32
+      back true
+    case f64
+      back true
+    case bool
+      back true
+    case ptr
+      back true
+    miss back false
+
+task count-scalar-leaf-fields
+  mark private
+  mark roam
+  take aggregate-type, like tir-type
+  take current-depth, like number
+  like number
+
+  case is-above(current-depth, 8)
+    back subtract(0, 1)
+
+  case is-scalar-lane-type(aggregate-type)
+    back 1
+
+  sift aggregate-type
+    case struct
+      take fields
+
+      flex total, 0
+
+      walk fields
+        take field
+
+        firm child-count
+          count-scalar-leaf-fields(field.field-type, add(current-depth, 1))
+
+        case is-below(child-count, 0)
+          back subtract(0, 1)
+
+        save total, add(total, child-count)
+
+        case is-above(total, maximum-sroa-fields())
+          back subtract(0, 1)
+
+      back total
+
+    case array
+      take element
+      take count
+
+      case
+        or
+          is-below(count, 1)
+          is-above(count, maximum-small-list-length())
+
+        back subtract(0, 1)
+
+      firm child-count
+        count-scalar-leaf-fields(element, add(current-depth, 1))
+
+      case is-below(child-count, 0)
+        back subtract(0, 1)
+
+      firm total, multiply(child-count, count)
+
+      case is-above(total, maximum-sroa-fields())
+        back subtract(0, 1)
+
+      back total
+
+    miss back subtract(0, 1)
+
+task is-struct-candidate-type, mark private
+  take allocated-type, like tir-type
+  take element-count, like number
+  like boolean
+
+  case is-unequal(element-count, 1)
+    back false
+
+  sift allocated-type
+    case struct
+      firm leaf-count, count-scalar-leaf-fields(allocated-type, 0)
+
+      back
+        and
+          is-above(leaf-count, 0)
+          is-maximum(leaf-count, maximum-sroa-fields())
+
+    miss back false
+
+task extract-small-list-candidate, mark private
+  take alloca-id, like number
+  take defining-block-id, like number
+  take allocated-type, like tir-type
+  take allocated-count, like number
+  like maybe, like sroa-list-candidate
+
+  sift allocated-type
+    case array
+      take element
+      take count
+
+      case
+        and
+          is-equal(allocated-count, 1)
+          is-scalar-lane-type(element)
+          is-minimum(count, 1)
+          is-maximum(count, maximum-small-list-length())
+
+        firm element-size, tir-type-byte-size(element)
+        firm element-align, tir-type-alignment(element)
+        firm stride, tir-align-up(element-size, element-align)
+
+        case is-above(stride, 0)
+          firm candidate
+            make sroa-list-candidate
+              bind alloca-id, alloca-id
+              bind defining-block-id, defining-block-id
+              bind element-type, element
+              bind element-count, count
+              bind element-stride, stride
+
+          back make some, bind value, candidate
+
+      back make none
+
+    miss
+      case
+        and
+          is-scalar-lane-type(allocated-type)
+          is-minimum(allocated-count, 2)
+          is-maximum(allocated-count, maximum-small-list-length())
+
+        firm element-size, tir-type-byte-size(allocated-type)
+        firm element-align, tir-type-alignment(allocated-type)
+        firm stride, tir-align-up(element-size, element-align)
+
+        case is-above(stride, 0)
+          firm candidate
+            make sroa-list-candidate
+              bind alloca-id, alloca-id
+              bind defining-block-id, defining-block-id
+              bind element-type, allocated-type
+              bind element-count, allocated-count
+              bind element-stride, stride
+
+          back make some, bind value, candidate
+
+      back make none
+
+task resolve-chained-substitution, mark private
+  take table, like substitution-map
+  take value-id, like number
+  like number
+
+  flex current, value-id
+  flex steps, 0
+
+  walk case
+    and
+      table.entries.has(current)
+      is-below(steps, 64)
+
+    firm next-id, table.entries.get-or(current, current)
+
+    case is-equal(next-id, current)
+      back current
+
+    save current, next-id
+    save steps, add(steps, 1)
+
+  back current
+
+task highest-value-id-in-function, mark private
+  take function, like tir-function
+  like number
+
+  flex highest, function.next-value-id
+
+  walk function.parameters
+    take parameter
+
+    case is-minimum(parameter.value-id, highest)
+      save highest, add(parameter.value-id, 1)
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take parameter
+
+      case is-minimum(parameter.value-id, highest)
+        save highest, add(parameter.value-id, 1)
+
+    walk block.instructions
+      take instruction
+
+      case is-minimum(instruction.result, highest)
+        save highest, add(instruction.result, 1)
+
+  back highest
+
+task list-contains-number, mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task apply-substitution-to-function, mark private
+  take function, like tir-function
+  take table, like substitution-map
+  like tir-function
+
+  firm lookup
+    task resolve
+      take value-id, like number
+      like number
+
+      back resolve-chained-substitution(table, value-id)
+
+  flex rewritten-blocks, like list, like tir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    flex rewritten-instructions, like list, like tir-instruction
+      make list
+
+    walk block.instructions
+      take instruction
+
+      rewritten-instructions.push
+        make tir-instruction
+          bind result, instruction.result
+          bind result-type, instruction.result-type
+          bind op, tir-remap-op(instruction.op, lookup)
+          bind proof-proven-safe, instruction.proof-proven-safe
+          bind source-label, instruction.source-label
+
+    rewritten-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, rewritten-instructions
+        bind terminator, tir-remap-terminator(block.terminator, lookup)
+
+  back
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, rewritten-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+# ---- Step A: Counted `0..k` (`k <= 4`) Small-List Loop Unrolling ----
+
+# Unroll a simple single-header, single-body counted loop
+# `for index in 0..k` (`1 <= k <= 4`) when the body indexes a
+# candidate small-list alloca (`length <= 8`) using `index`,
+# turning indexed list accesses into constant-offset accesses for
+# register-lane SROA.
+task unroll-small-list-loops, mark private
+  take function, like tir-function
+  like small-loop-unroll-outcome
+
+  # Collect small-list alloca IDs and integer constants.
+  flex small-list-lengths
+    like hash
+      like number
+      like number
+    make hash
+
+  flex constant-integers
+    like hash
+      like number
+      like number
+    make hash
+
+  flex instruction-by-id
+    like hash
+      like number
+      like tir-instruction
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      case is-minimum(instruction.result, 0)
+        instruction-by-id.set(instruction.result, instruction)
+
+      sift instruction.op
+        case alloca
+          take allocated-type
+          take count
+
+          sift extract-small-list-candidate(instruction.result, block.id, allocated-type, count)
+            case some
+              take value, name candidate
+              small-list-lengths.set(candidate.alloca-id, candidate.element-count)
+            case none
+              turn next
+
+        case const-int
+          take value
+          constant-integers.set(instruction.result, value)
+
+        miss turn next
+
+  case is-equal(small-list-lengths.keys().length, 0)
+    back
+      make small-loop-unroll-outcome
+        bind function, function
+        bind unrolled-count, 0
+
+  flex current-function, function
+  flex unrolled-total, 0
+  flex round, 0
+  flex keep-trying, true
+
+  walk case, and(keep-trying, is-below(round, 8))
+    save keep-trying, false
+    save round, add(round, 1)
+
+    # Rebuild constant map and predecessor edges on
+    # `current-function`.
+    flex current-constants
+      like hash
+        like number
+        like number
+      make hash
+
+    flex current-instructions
+      like hash
+        like number
+        like tir-instruction
+      make hash
+
+    flex predecessors
+      like hash
+        like number
+        like list, like number
+      make hash
+
+    walk current-function.blocks
+      take block
+
+      predecessors.set(block.id, make list)
+
+    walk current-function.blocks
+      take block
+
+      walk block.instructions
+        take instruction
+
+        case is-minimum(instruction.result, 0)
+          current-instructions.set(instruction.result, instruction)
+
+        sift instruction.op
+          case const-int
+            take value
+            current-constants.set(instruction.result, value)
+          miss turn next
+
+      walk tir-terminator-targets(block.terminator)
+        take target-id
+
+        case predecessors.has(target-id)
+          firm pred-list, predecessors.get-or(target-id, make list)
+
+          case not(list-contains-number(pred-list, block.id))
+            pred-list.push(block.id)
+
+    # Look for a single-header, single-body counted `0..k`
+    # (`1 <= k <= 4`) loop accessing a small-list alloca.
+    flex matched-preheader-id, subtract(0, 1)
+    flex matched-header-id, subtract(0, 1)
+    flex matched-body-id, subtract(0, 1)
+    flex matched-exit-id, subtract(0, 1)
+    flex matched-trip-count, 0
+    flex matched-iv-index, subtract(0, 1)
+    flex matched-iv-id, subtract(0, 1)
+    flex matched-step-id, subtract(0, 1)
+    flex matched-init-args, like list, like number
+      make list
+    flex matched-back-args, like list, like number
+      make list
+    flex matched-exit-args, like list, like number
+      make list
+
+    walk current-function.blocks
+      take header-block
+
+      case
+        and
+          is-below(matched-header-id, 0)
+          is-minimum(header-block.parameters.length, 1)
+
+        firm header-preds, predecessors.get-or(header-block.id, make list)
+
+        case is-equal(header-preds.length, 2)
+          sift header-block.terminator
+            case branch
+              take condition
+              take then-target
+              take then-arguments
+              take else-target
+              take else-arguments
+
+              case
+                and
+                  is-equal(then-arguments.length, 0)
+                  is-unequal(then-target, header-block.id)
+                  list-contains-number(header-preds, then-target)
+
+                firm body-id, then-target
+                firm exit-id, else-target
+
+                firm preheader-id
+                  fork
+                    case is-equal(header-preds.get(0), body-id)
+                      header-preds.get(1)
+                    miss
+                      header-preds.get(0)
+
+                sift tir-find-block(current-function, preheader-id)
+                  case some
+                    take value, name preheader-block
+
+                    sift tir-find-block(current-function, body-id)
+                      case some
+                        take value, name body-block
+
+                        firm body-preds, predecessors.get-or(body-id, make list)
+
+                        case is-equal(body-preds.length, 1)
+                          # Verify preheader jumps cleanly to header
+                          # and body jumps cleanly back to header.
+                          flex init-args-ok, false
+                          flex init-args, like list, like number
+                            make list
+
+                          sift preheader-block.terminator
+                            case jump
+                              take target
+                              take arguments
+
+                              case is-equal(target, header-block.id)
+                                save init-args-ok, true
+                                save init-args, arguments
+
+                            miss save init-args-ok, false
+
+                          flex back-args-ok, false
+                          flex back-args, like list, like number
+                            make list
+
+                          sift body-block.terminator
+                            case jump
+                              take target
+                              take arguments
+
+                              case is-equal(target, header-block.id)
+                                save back-args-ok, true
+                                save back-args, arguments
+
+                            miss save back-args-ok, false
+
+                          case
+                            and
+                              init-args-ok
+                              back-args-ok
+                              is-equal(init-args.length, header-block.parameters.length)
+                              is-equal(back-args.length, header-block.parameters.length)
+
+                            # Verify header condition is
+                            # `iv < const_k` with `1 <= k <= 4`.
+                            flex cond-iv-id, subtract(0, 1)
+                            flex cond-trip-count, subtract(0, 1)
+
+                            walk header-block.instructions
+                              take header-inst
+
+                              case is-equal(header-inst.result, condition)
+                                sift header-inst.op
+                                  case cmp-lt
+                                    take left
+                                    take right
+
+                                    case current-constants.has(right)
+                                      save cond-iv-id, left
+                                      save cond-trip-count, current-constants.get-or(right, subtract(0, 1))
+
+                                  case cmp-ult
+                                    take left
+                                    take right
+
+                                    case current-constants.has(right)
+                                      save cond-iv-id, left
+                                      save cond-trip-count, current-constants.get-or(right, subtract(0, 1))
+
+                                  miss turn next
+
+                            # Require header to contain only pure
+                            # comparison/constants.
+                            flex header-safe, true
+
+                            walk header-block.instructions
+                              take header-inst
+
+                              case tir-op-has-side-effects(header-inst.op)
+                                save header-safe, false
+
+                            case
+                              and
+                                header-safe
+                                is-minimum(cond-iv-id, 0)
+                                is-minimum(cond-trip-count, 1)
+                                is-maximum(cond-trip-count, maximum-unroll-trip-count())
+
+                              # Locate `cond-iv-id` in header
+                              # parameters and verify init == 0 and
+                              # back-edge == iv + 1.
+                              flex found-iv-idx, subtract(0, 1)
+                              flex param-position, 0
+
+                              walk header-block.parameters
+                                take param
+
+                                case is-equal(param.value-id, cond-iv-id)
+                                  save found-iv-idx, param-position
+
+                                save param-position, add(param-position, 1)
+
+                              case is-minimum(found-iv-idx, 0)
+                                firm iv-init-id, init-args.get(found-iv-idx)
+                                firm iv-back-id, back-args.get(found-iv-idx)
+
+                                firm init-is-zero
+                                  and
+                                    current-constants.has(iv-init-id)
+                                    is-equal(current-constants.get-or(iv-init-id, 1), 0)
+
+                                flex step-is-plus-one, false
+
+                                case current-instructions.has(iv-back-id)
+                                  firm step-inst
+                                    current-instructions.get(iv-back-id)
+
+                                  sift step-inst.op
+                                    case add-unchecked
+                                      take left
+                                      take right
+
+                                      case
+                                        and
+                                          is-equal(left, cond-iv-id)
+                                          current-constants.has(right)
+                                          is-equal(current-constants.get-or(right, 0), 1)
+
+                                        save step-is-plus-one, true
+
+                                    case add-checked
+                                      take left
+                                      take right
+
+                                      case
+                                        and
+                                          is-equal(left, cond-iv-id)
+                                          current-constants.has(right)
+                                          is-equal(current-constants.get-or(right, 0), 1)
+
+                                        save step-is-plus-one, true
+
+                                    miss save step-is-plus-one, false
+
+                                # Verify body indexes a candidate
+                                # small-list alloca using `cond-iv-id`
+                                # and has no calls or unsafe traps.
+                                flex touches-small-list, false
+                                flex body-unroll-safe, true
+
+                                walk body-block.instructions
+                                  take body-inst
+
+                                  sift body-inst.op
+                                    case gep
+                                      take base
+                                      take index
+
+                                      case
+                                        and
+                                          small-list-lengths.has(base)
+                                          is-equal(index, cond-iv-id)
+
+                                        firm list-length
+                                          small-list-lengths.get-or(base, 0)
+
+                                        case is-maximum(cond-trip-count, list-length)
+                                          save touches-small-list, true
+                                        case is-above(cond-trip-count, list-length)
+                                          save body-unroll-safe, false
+
+                                    case call
+                                      save body-unroll-safe, false
+                                    case call-indirect
+                                      save body-unroll-safe, false
+                                    case tail-call
+                                      save body-unroll-safe, false
+                                    case syscall
+                                      save body-unroll-safe, false
+                                    case trap
+                                      save body-unroll-safe, false
+                                    miss turn next
+
+                                case
+                                  and
+                                    init-is-zero
+                                    step-is-plus-one
+                                    touches-small-list
+                                    body-unroll-safe
+
+                                  save matched-preheader-id, preheader-id
+                                  save matched-header-id, header-block.id
+                                  save matched-body-id, body-id
+                                  save matched-exit-id, exit-id
+                                  save matched-trip-count, cond-trip-count
+                                  save matched-iv-index, found-iv-idx
+                                  save matched-iv-id, cond-iv-id
+                                  save matched-step-id, iv-back-id
+                                  save matched-init-args, init-args
+                                  save matched-back-args, back-args
+                                  save matched-exit-args, else-arguments
+
+                      case none
+                        turn next
+
+                  case none
+                    turn next
+
+            miss turn next
+
+    case is-minimum(matched-header-id, 0)
+      # Perform exact full unrolling of `0..matched-trip-count`
+      # into `matched-preheader-id` and jump straight to
+      # `matched-exit-id`.
+      sift tir-find-block(current-function, matched-header-id)
+        case some
+          take value, name header-block
+
+          sift tir-find-block(current-function, matched-body-id)
+            case some
+              take value, name body-block
+
+              flex next-value-id, highest-value-id-in-function(current-function)
+              flex unrolled-instructions, like list, like tir-instruction
+                make list
+
+              # Track current SSA value of each header block
+              # parameter across unrolled iterations.
+              flex carried-values, like list, like number
+                make list
+
+              walk matched-init-args
+                take initial-arg
+
+                carried-values.push(initial-arg)
+
+              firm iv-type
+                header-block.parameters.get(matched-iv-index).param-type
+
+              flex iteration, 0
+
+              walk case, is-below(iteration, matched-trip-count)
+                # Emit constant `iteration` for `matched-iv-id`.
+                firm iter-const-id, next-value-id
+                save next-value-id, add(next-value-id, 1)
+
+                unrolled-instructions.push
+                  make tir-instruction
+                    bind result, iter-const-id
+                    bind result-type, iv-type
+                    bind op
+                      make tir-op.const-int
+                        bind value, iteration
+                        bind result-type, iv-type
+                    bind proof-proven-safe, true
+                    bind source-label, 'sroa-unroll-iv-{iteration}'
+
+                flex clone-map
+                  like hash
+                    like number
+                    like number
+                  make hash
+
+                flex param-index, 0
+
+                walk header-block.parameters
+                  take param
+
+                  fork
+                    case is-equal(param-index, matched-iv-index)
+                      clone-map.set(param.value-id, iter-const-id)
+                    miss
+                      clone-map.set(param.value-id, carried-values.get(param-index))
+
+                  save param-index, add(param-index, 1)
+
+                firm remap-lookup
+                  task resolve
+                    take value-id, like number
+                    like number
+
+                    back clone-map.get-or(value-id, value-id)
+
+                walk body-block.instructions
+                  take body-inst
+
+                  # Skip dead induction-variable step instruction.
+                  case is-unequal(body-inst.result, matched-step-id)
+                    # Drop proven in-bounds `bounds-check(iv, len)`
+                    # when `iteration < len`.
+                    flex drop-bounds-check, false
+
+                    sift body-inst.op
+                      case bounds-check
+                        take index
+                        take length
+
+                        case
+                          and
+                            is-equal(index, matched-iv-id)
+                            current-constants.has(length)
+                            is-below(iteration, current-constants.get-or(length, 0))
+
+                          save drop-bounds-check, true
+
+                      miss save drop-bounds-check, false
+
+                    case not(drop-bounds-check)
+                      flex fresh-result, subtract(0, 1)
+
+                      case is-minimum(body-inst.result, 0)
+                        save fresh-result, next-value-id
+                        save next-value-id, add(next-value-id, 1)
+                        clone-map.set(body-inst.result, fresh-result)
+
+                      unrolled-instructions.push
+                        make tir-instruction
+                          bind result, fresh-result
+                          bind result-type, body-inst.result-type
+                          bind op, tir-remap-op(body-inst.op, remap-lookup)
+                          bind proof-proven-safe, body-inst.proof-proven-safe
+                          bind source-label, body-inst.source-label
+
+                # Advance carried values from `matched-back-args`.
+                flex next-carried, like list, like number
+                  make list
+
+                flex carry-index, 0
+
+                walk matched-back-args
+                  take back-arg
+
+                  fork
+                    case is-equal(carry-index, matched-iv-index)
+                      next-carried.push(iter-const-id)
+                    miss
+                      next-carried.push(clone-map.get-or(back-arg, back-arg))
+
+                  save carry-index, add(carry-index, 1)
+
+                save carried-values, next-carried
+                save iteration, add(iteration, 1)
+
+              # Compute final exit arguments and substitute any
+              # header parameter references inside exit/downstream
+              # blocks.
+              flex final-substitution-entries
+                like hash
+                  like number
+                  like number
+                make hash
+
+              # Emit final `iv = matched-trip-count` constant in case
+              # exit uses the final loop counter value.
+              firm final-iv-id, next-value-id
+              save next-value-id, add(next-value-id, 1)
+
+              unrolled-instructions.push
+                make tir-instruction
+                  bind result, final-iv-id
+                  bind result-type, iv-type
+                  bind op
+                    make tir-op.const-int
+                      bind value, matched-trip-count
+                      bind result-type, iv-type
+                  bind proof-proven-safe, true
+                  bind source-label, 'sroa-unroll-iv-end'
+
+              flex map-param-index, 0
+
+              walk header-block.parameters
+                take param
+
+                fork
+                  case is-equal(map-param-index, matched-iv-index)
+                    final-substitution-entries.set(param.value-id, final-iv-id)
+                  miss
+                    final-substitution-entries.set(param.value-id, carried-values.get(map-param-index))
+
+                save map-param-index, add(map-param-index, 1)
+
+              flex resolved-exit-args, like list, like number
+                make list
+
+              walk matched-exit-args
+                take exit-arg
+
+                resolved-exit-args.push
+                  final-substitution-entries.get-or(exit-arg, exit-arg)
+
+              # Rebuild blocks: append unrolled body to preheader,
+              # jump straight to exit, drop header and body blocks.
+              flex next-blocks, like list, like tir-block
+                make list
+
+              walk current-function.blocks
+                take block
+
+                case
+                  and
+                    is-unequal(block.id, matched-header-id)
+                    is-unequal(block.id, matched-body-id)
+
+                  fork
+                    case is-equal(block.id, matched-preheader-id)
+                      flex merged-instructions, like list, like tir-instruction
+                        make list
+
+                      walk block.instructions
+                        take existing
+
+                        merged-instructions.push(existing)
+
+                      walk unrolled-instructions
+                        take added
+
+                        merged-instructions.push(added)
+
+                      next-blocks.push
+                        make tir-block
+                          bind id, block.id
+                          bind label, block.label
+                          bind parameters, block.parameters
+                          bind instructions, merged-instructions
+                          bind terminator
+                            make tir-terminator.jump
+                              bind target, matched-exit-id
+                              bind arguments, resolved-exit-args
+                    miss
+                      next-blocks.push(block)
+
+              firm rebuilt-function
+                make tir-function
+                  bind name, current-function.name
+                  bind parameters, current-function.parameters
+                  bind return-type, current-function.return-type
+                  bind blocks, next-blocks
+                  bind next-value-id, next-value-id
+                  bind alloc-zero, current-function.alloc-zero
+                  bind leaf, current-function.leaf
+                  bind calling-convention, current-function.calling-convention
+                  bind proof-facts, current-function.proof-facts
+                  bind is-exported, current-function.is-exported
+
+              firm sub-table
+                make substitution-map
+                  bind entries, final-substitution-entries
+
+              save current-function
+                apply-substitution-to-function(rebuilt-function, sub-table)
+
+              save unrolled-total, add(unrolled-total, 1)
+              save keep-trying, true
+
+            case none
+              turn next
+
+        case none
+          turn next
+
+  back
+    make small-loop-unroll-outcome
+      bind function, current-function
+      bind unrolled-count, unrolled-total
+
+# ---- Step B: Multi-Level Loop-Carried Form & Small-List SSA Promotion ----
+
+task slots-overlap-unsafely, mark private
+  take existing-offset, like number
+  take existing-size, like number
+  take incoming-offset, like number
+  take incoming-size, like number
+  like boolean
+
+  case
+    and
+      is-equal(existing-offset, incoming-offset)
+      is-equal(existing-size, incoming-size)
+
+    back false
+
+  firm existing-end, add(existing-offset, existing-size)
+  firm incoming-end, add(incoming-offset, incoming-size)
+
+  back
+    and
+      is-below(existing-offset, incoming-end)
+      is-below(incoming-offset, existing-end)
+
+task append-edge-arguments-to-terminator, mark private
+  take terminator, like tir-terminator
+  take source-block-id, like number
+  take extra-block-phi-slots
+    like hash
+      like number
+      like list, like text
+  take block-exit-values
+    like hash
+      like text
+      like number
+  like tir-terminator
+
+  sift terminator
+    case jump
+      take target
+      take arguments
+
+      case not(extra-block-phi-slots.has(target))
+        back terminator
+
+      flex updated-args, like list, like number
+        make list
+
+      walk arguments
+        take item
+
+        updated-args.push(item)
+
+      walk extra-block-phi-slots.get-or(target, make list)
+        take slot-key
+
+        firm edge-key, '{source-block-id}|{slot-key}'
+        updated-args.push(block-exit-values.get-or(edge-key, subtract(0, 1)))
+
+      back
+        make tir-terminator.jump
+          bind target, target
+          bind arguments, updated-args
+
+    case branch
+      take condition
+      take then-target
+      take then-arguments
+      take else-target
+      take else-arguments
+
+      flex updated-then, like list, like number
+        make list
+
+      walk then-arguments
+        take item
+
+        updated-then.push(item)
+
+      case extra-block-phi-slots.has(then-target)
+        walk extra-block-phi-slots.get-or(then-target, make list)
+          take slot-key
+
+          firm edge-key, '{source-block-id}|{slot-key}'
+          updated-then.push(block-exit-values.get-or(edge-key, subtract(0, 1)))
+
+      flex updated-else, like list, like number
+        make list
+
+      walk else-arguments
+        take item
+
+        updated-else.push(item)
+
+      case extra-block-phi-slots.has(else-target)
+        walk extra-block-phi-slots.get-or(else-target, make list)
+          take slot-key
+
+          firm edge-key, '{source-block-id}|{slot-key}'
+          updated-else.push(block-exit-values.get-or(edge-key, subtract(0, 1)))
+
+      back
+        make tir-terminator.branch
+          bind condition, condition
+          bind then-target, then-target
+          bind then-arguments, updated-then
+          bind else-target, else-target
+          bind else-arguments, updated-else
+
+    case switch
+      take discriminant
+      take arms
+      take default-target
+      take default-arguments
+
+      flex updated-arms, like list, like tir-switch-arm
+        make list
+
+      walk arms
+        take arm
+
+        flex updated-arm-args, like list, like number
+          make list
+
+        walk arm.target-arguments
+          take item
+
+          updated-arm-args.push(item)
+
+        case extra-block-phi-slots.has(arm.target-block)
+          walk extra-block-phi-slots.get-or(arm.target-block, make list)
+            take slot-key
+
+            firm edge-key, '{source-block-id}|{slot-key}'
+            updated-arm-args.push(block-exit-values.get-or(edge-key, subtract(0, 1)))
+
+        updated-arms.push
+          make tir-switch-arm
+            bind case-value, arm.case-value
+            bind target-block, arm.target-block
+            bind target-arguments, updated-arm-args
+
+      flex updated-default, like list, like number
+        make list
+
+      walk default-arguments
+        take item
+
+        updated-default.push(item)
+
+      case extra-block-phi-slots.has(default-target)
+        walk extra-block-phi-slots.get-or(default-target, make list)
+          take slot-key
+
+          firm edge-key, '{source-block-id}|{slot-key}'
+          updated-default.push(block-exit-values.get-or(edge-key, subtract(0, 1)))
+
+      back
+        make tir-terminator.switch
+          bind discriminant, discriminant
+          bind arms, updated-arms
+          bind default-target, default-target
+          bind default-arguments, updated-default
+
+    miss back terminator
+
+task prune-unused-block-parameters, mark private
+  take function, like tir-function
+  take removable-param-ids
+    like hash
+      like number
+      like boolean
+  like tir-function
+
+  # Collect every SSA value transitively used by instructions,
+  # terminators, or non-removable parameters.
+  flex param-owner-block
+    like hash
+      like number
+      like number
+    make hash
+
+  flex param-position-in-block
+    like hash
+      like number
+      like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    flex position, 0
+
+    walk block.parameters
+      take parameter
+
+      param-owner-block.set(parameter.value-id, block.id)
+      param-position-in-block.set(parameter.value-id, position)
+      save position, add(position, 1)
+
+  # Map each block param to the list of incoming edge argument
+  # value IDs feeding it.
+  flex incoming-by-param
+    like hash
+      like number
+      like list, like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take parameter
+
+      incoming-by-param.set(parameter.value-id, make list)
+
+  walk function.blocks
+    take block
+
+    sift block.terminator
+      case jump
+        take target
+        take arguments
+
+        sift tir-find-block(function, target)
+          case some
+            take value, name target-block
+
+            flex index, 0
+
+            walk case
+              and
+                is-below(index, target-block.parameters.length)
+                is-below(index, arguments.length)
+
+              firm param-id, target-block.parameters.get(index).value-id
+              incoming-by-param.get-or(param-id, make list).push(arguments.get(index))
+              save index, add(index, 1)
+
+          case none
+            turn next
+
+      case branch
+        take then-target
+        take then-arguments
+        take else-target
+        take else-arguments
+
+        sift tir-find-block(function, then-target)
+          case some
+            take value, name target-block
+
+            flex index, 0
+
+            walk case
+              and
+                is-below(index, target-block.parameters.length)
+                is-below(index, then-arguments.length)
+
+              firm param-id, target-block.parameters.get(index).value-id
+              incoming-by-param.get-or(param-id, make list).push(then-arguments.get(index))
+              save index, add(index, 1)
+
+          case none
+            save incoming-by-param, incoming-by-param
+
+        sift tir-find-block(function, else-target)
+          case some
+            take value, name target-block
+
+            flex index, 0
+
+            walk case
+              and
+                is-below(index, target-block.parameters.length)
+                is-below(index, else-arguments.length)
+
+              firm param-id, target-block.parameters.get(index).value-id
+              incoming-by-param.get-or(param-id, make list).push(else-arguments.get(index))
+              save index, add(index, 1)
+
+          case none
+            save incoming-by-param, incoming-by-param
+
+      case switch
+        take arms
+        take default-target
+        take default-arguments
+
+        walk arms
+          take arm
+
+          sift tir-find-block(function, arm.target-block)
+            case some
+              take value, name target-block
+
+              flex index, 0
+
+              walk case
+                and
+                  is-below(index, target-block.parameters.length)
+                  is-below(index, arm.target-arguments.length)
+
+                firm param-id, target-block.parameters.get(index).value-id
+                incoming-by-param.get-or(param-id, make list).push(arm.target-arguments.get(index))
+                save index, add(index, 1)
+
+            case none
+              turn next
+
+        sift tir-find-block(function, default-target)
+          case some
+            take value, name target-block
+
+            flex index, 0
+
+            walk case
+              and
+                is-below(index, target-block.parameters.length)
+                is-below(index, default-arguments.length)
+
+              firm param-id, target-block.parameters.get(index).value-id
+              incoming-by-param.get-or(param-id, make list).push(default-arguments.get(index))
+              save index, add(index, 1)
+
+          case none
+            turn next
+
+      miss turn next
+
+  # Seed liveness from instructions and non-edge terminator uses
+  # (`ret`, `branch.condition`, `switch.discriminant`).
+  flex live-params
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      walk tir-op-uses(instruction.op)
+        take used-id
+
+        case param-owner-block.has(used-id)
+          live-params.set(used-id, true)
+
+    sift block.terminator
+      case ret
+        take has-value
+        take value
+
+        case and(has-value, param-owner-block.has(value))
+          live-params.set(value, true)
+
+      case branch
+        take condition
+
+        case param-owner-block.has(condition)
+          live-params.set(condition, true)
+
+      case switch
+        take discriminant
+
+        case param-owner-block.has(discriminant)
+          live-params.set(discriminant, true)
+
+      miss save live-params, live-params
+
+    # Keep all original (non-SROA) block parameters live.
+    walk block.parameters
+      take parameter
+
+      case not(removable-param-ids.get-or(parameter.value-id, false))
+        live-params.set(parameter.value-id, true)
+
+  # Propagate parameter liveness backward through edge arguments.
+  flex changed, true
+  flex rounds, 0
+
+  walk case, and(changed, is-below(rounds, 32))
+    save changed, false
+    save rounds, add(rounds, 1)
+
+    walk function.blocks
+      take block
+
+      walk block.parameters
+        take parameter
+
+        case live-params.get-or(parameter.value-id, false)
+          walk incoming-by-param.get-or(parameter.value-id, make list)
+            take arg-id
+
+            case
+              and
+                param-owner-block.has(arg-id)
+                not(live-params.get-or(arg-id, false))
+
+              live-params.set(arg-id, true)
+              save changed, true
+
+  # Build per-block kept parameter index lists.
+  flex kept-indices-by-block
+    like hash
+      like number
+      like list, like number
+    make hash
+
+  flex dropped-any, false
+
+  walk function.blocks
+    take block
+
+    flex kept-indices, like list, like number
+      make list
+
+    flex index, 0
+
+    walk block.parameters
+      take parameter
+
+      fork
+        case live-params.get-or(parameter.value-id, false)
+          kept-indices.push(index)
+        miss
+          save dropped-any, true
+
+      save index, add(index, 1)
+
+    kept-indices-by-block.set(block.id, kept-indices)
+
+  case not(dropped-any)
+    back function
+
+  # Filter block parameters and corresponding edge arguments.
+  flex next-blocks, like list, like tir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    flex next-params, like list, like tir-block-param
+      make list
+
+    walk kept-indices-by-block.get-or(block.id, make list)
+      take keep-index
+
+      next-params.push(block.parameters.get(keep-index))
+
+    firm filtered-terminator
+      sift block.terminator
+        case jump
+          take target
+          take arguments
+
+          flex next-args, like list, like number
+            make list
+
+          walk kept-indices-by-block.get-or(target, make list)
+            take keep-index
+
+            case is-below(keep-index, arguments.length)
+              next-args.push(arguments.get(keep-index))
+
+          make tir-terminator.jump
+            bind target, target
+            bind arguments, next-args
+
+        case branch
+          take condition
+          take then-target
+          take then-arguments
+          take else-target
+          take else-arguments
+
+          flex next-then, like list, like number
+            make list
+
+          walk kept-indices-by-block.get-or(then-target, make list)
+            take keep-index
+
+            case is-below(keep-index, then-arguments.length)
+              next-then.push(then-arguments.get(keep-index))
+
+          flex next-else, like list, like number
+            make list
+
+          walk kept-indices-by-block.get-or(else-target, make list)
+            take keep-index
+
+            case is-below(keep-index, else-arguments.length)
+              next-else.push(else-arguments.get(keep-index))
+
+          make tir-terminator.branch
+            bind condition, condition
+            bind then-target, then-target
+            bind then-arguments, next-then
+            bind else-target, else-target
+            bind else-arguments, next-else
+
+        case switch
+          take discriminant
+          take arms
+          take default-target
+          take default-arguments
+
+          flex next-arms, like list, like tir-switch-arm
+            make list
+
+          walk arms
+            take arm
+
+            flex next-arm-args, like list, like number
+              make list
+
+            walk kept-indices-by-block.get-or(arm.target-block, make list)
+              take keep-index
+
+              case is-below(keep-index, arm.target-arguments.length)
+                next-arm-args.push(arm.target-arguments.get(keep-index))
+
+            next-arms.push
+              make tir-switch-arm
+                bind case-value, arm.case-value
+                bind target-block, arm.target-block
+                bind target-arguments, next-arm-args
+
+          flex next-default, like list, like number
+            make list
+
+          walk kept-indices-by-block.get-or(default-target, make list)
+            take keep-index
+
+            case is-below(keep-index, default-arguments.length)
+              next-default.push(default-arguments.get(keep-index))
+
+          make tir-terminator.switch
+            bind discriminant, discriminant
+            bind arms, next-arms
+            bind default-target, default-target
+            bind default-arguments, next-default
+
+        miss block.terminator
+
+    next-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, next-params
+        bind instructions, block.instructions
+        bind terminator, filtered-terminator
+
+  back
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, next-blocks
+      bind next-value-id, function.next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+task promote-aggregates-and-small-lists, mark private
+  take function, like tir-function
+  like sroa-promotion-outcome
+
+  case is-equal(function.blocks.length, 0)
+    back
+      make sroa-promotion-outcome
+        bind function, function
+        bind promoted-structs, 0
+        bind promoted-lists, 0
+        bind promoted-lanes, 0
+
+  # Step 1: Discover candidate struct allocas, small-list allocas
+  # (`len <= 8`), and constant integers.
+  flex candidate-def-block
+    like hash
+      like number
+      like number
+    make hash
+
+  flex candidate-is-list
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex list-candidates
+    like hash
+      like number
+      like sroa-list-candidate
+    make hash
+
+  flex constant-integers
+    like hash
+      like number
+      like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      sift instruction.op
+        case const-int
+          take value
+          constant-integers.set(instruction.result, value)
+
+        case alloca
+          take allocated-type
+          take count
+
+          fork
+            case is-struct-candidate-type(allocated-type, count)
+              candidate-def-block.set(instruction.result, block.id)
+              candidate-is-list.set(instruction.result, false)
+            miss
+              sift extract-small-list-candidate(instruction.result, block.id, allocated-type, count)
+                case some
+                  take value, name list-cand
+                  candidate-def-block.set(instruction.result, block.id)
+                  candidate-is-list.set(instruction.result, true)
+                  list-candidates.set(instruction.result, list-cand)
+                case none
+                  turn next
+
+        miss turn next
+
+  case is-equal(candidate-def-block.keys().length, 0)
+    back
+      make sroa-promotion-outcome
+        bind function, function
+        bind promoted-structs, 0
+        bind promoted-lists, 0
+        bind promoted-lanes, 0
+
+  # Step 2: Build chained GEP and pointer-copy alias tables
+  # (supports arbitrary multi-level nested struct field GEPs and
+  # constant-index small-list GEPs).
+  flex escaped-allocas
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex pointer-owner
+    like hash
+      like number
+      like number
+    make hash
+
+  flex pointer-offset
+    like hash
+      like number
+      like number
+    make hash
+
+  # Seed every candidate alloca itself as offset 0.
+  walk candidate-def-block.keys()
+    take alloca-id
+
+    pointer-owner.set(alloca-id, alloca-id)
+    pointer-offset.set(alloca-id, 0)
+
+  # Propagate chained GEPs and pointer copies up to depth 8.
+  flex gep-round, 0
+  flex gep-changed, true
+
+  walk case, and(gep-changed, is-below(gep-round, 8))
+    save gep-changed, false
+    save gep-round, add(gep-round, 1)
+
+    walk function.blocks
+      take block
+
+      walk block.instructions
+        take instruction
+
+        case not(pointer-owner.has(instruction.result))
+          sift instruction.op
+            case copy
+              take source
+
+              case pointer-owner.has(source)
+                pointer-owner.set(instruction.result, pointer-owner.get-or(source, subtract(0, 1)))
+                pointer-offset.set(instruction.result, pointer-offset.get-or(source, 0))
+                save gep-changed, true
+
+            case gep
+              take base
+              take index
+              take stride
+              take field-offset
+
+              case pointer-owner.has(base)
+                firm owner-id, pointer-owner.get-or(base, subtract(0, 1))
+                firm base-offset, pointer-offset.get-or(base, 0)
+
+                fork
+                  case is-below(index, 0)
+                    # Constant field-offset GEP.
+                    firm combined-offset, add(base-offset, field-offset)
+
+                    fork
+                      case candidate-is-list.get-or(owner-id, false)
+                        firm list-info
+                          list-candidates.get(owner-id)
+
+                        firm max-byte
+                          multiply(list-info.element-count, list-info.element-stride)
+
+                        fork
+                          case
+                            and
+                              is-minimum(combined-offset, 0)
+                              is-below(combined-offset, max-byte)
+                              is-equal(modulo(combined-offset, list-info.element-stride), 0)
+
+                            pointer-owner.set(instruction.result, owner-id)
+                            pointer-offset.set(instruction.result, combined-offset)
+                            save gep-changed, true
+                          miss
+                            escaped-allocas.set(owner-id, true)
+                      miss
+                        case is-minimum(combined-offset, 0)
+                          pointer-owner.set(instruction.result, owner-id)
+                          pointer-offset.set(instruction.result, combined-offset)
+                          save gep-changed, true
+                        case is-below(combined-offset, 0)
+                          escaped-allocas.set(owner-id, true)
+                  miss
+                    # Indexed GEP: allowed only for constant in-bounds
+                    # index on a small-list candidate.
+                    fork
+                      case
+                        and
+                          candidate-is-list.get-or(owner-id, false)
+                          constant-integers.has(index)
+
+                        firm list-info
+                          list-candidates.get(owner-id)
+
+                        firm element-index, constant-integers.get-or(index, subtract(0, 1))
+                        firm effective-stride
+                          fork
+                            case is-above(stride, 0)
+                              stride
+                            miss
+                              list-info.element-stride
+
+                        firm combined-offset
+                          add base-offset
+                            add(field-offset, multiply(element-index, effective-stride))
+
+                        firm max-byte
+                          multiply(list-info.element-count, list-info.element-stride)
+
+                        fork
+                          case
+                            and
+                              is-minimum(element-index, 0)
+                              is-below(element-index, list-info.element-count)
+                              is-equal(effective-stride, list-info.element-stride)
+                              is-minimum(combined-offset, 0)
+                              is-below(combined-offset, max-byte)
+
+                            pointer-owner.set(instruction.result, owner-id)
+                            pointer-offset.set(instruction.result, combined-offset)
+                            save gep-changed, true
+                          miss
+                            escaped-allocas.set(owner-id, true)
+                      miss
+                        escaped-allocas.set(owner-id, true)
+
+            miss turn next
+
+  # Step 3: Complete escape analysis and scalar slot discovery.
+  flex slots-by-owner
+    like hash
+      like number
+      like list, like sroa-slot-descriptor
+    make hash
+
+  flex slot-by-key
+    like hash
+      like text
+      like sroa-slot-descriptor
+    make hash
+
+  walk candidate-def-block.keys()
+    take alloca-id
+
+    slots-by-owner.set(alloca-id, make list)
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      sift instruction.op
+        case alloca
+          turn next
+
+        case copy
+          take source
+
+          case
+            and
+              pointer-owner.has(source)
+              not(pointer-owner.has(instruction.result))
+
+            escaped-allocas.set(pointer-owner.get-or(source, subtract(0, 1)), true)
+
+        case gep
+          take base
+
+          case
+            and
+              pointer-owner.has(base)
+              not(pointer-owner.has(instruction.result))
+
+            escaped-allocas.set(pointer-owner.get-or(base, subtract(0, 1)), true)
+
+        case load
+          take address
+          take value-type
+
+          case pointer-owner.has(address)
+            firm owner-id, pointer-owner.get-or(address, subtract(0, 1))
+            firm offset, pointer-offset.get-or(address, 0)
+
+            fork
+              case
+                and
+                  is-scalar-lane-type(value-type)
+                  not(escaped-allocas.get-or(owner-id, false))
+
+                firm slot-size, tir-type-byte-size(value-type)
+                firm slot-key, '{owner-id}:{offset}'
+
+                fork
+                  case slot-by-key.has(slot-key)
+                    firm existing-slot, slot-by-key.get(slot-key)
+
+                    case not(tir-type-equal(existing-slot.value-type, value-type))
+                      escaped-allocas.set(owner-id, true)
+                  miss
+                    # Reject overlapping byte accesses (type punning).
+                    flex overlaps, false
+
+                    walk slots-by-owner.get-or(owner-id, make list)
+                      take prior-slot
+
+                      case
+                        slots-overlap-unsafely
+                          bind existing-offset, prior-slot.byte-offset
+                          bind existing-size, prior-slot.byte-size
+                          bind incoming-offset, offset
+                          bind incoming-size, slot-size
+
+                        save overlaps, true
+
+                    fork
+                      case overlaps
+                        escaped-allocas.set(owner-id, true)
+                      miss
+                        firm descriptor
+                          make sroa-slot-descriptor
+                            bind owner-id, owner-id
+                            bind byte-offset, offset
+                            bind byte-size, slot-size
+                            bind value-type, value-type
+                            bind slot-key, slot-key
+
+                        slot-by-key.set(slot-key, descriptor)
+                        slots-by-owner.get-or(owner-id, make list).push(descriptor)
+              miss
+                escaped-allocas.set(owner-id, true)
+
+        case store
+          take address
+          take value
+          take value-type
+
+          # Storing a tracked pointer as a VALUE escapes its owner.
+          case pointer-owner.has(value)
+            escaped-allocas.set(pointer-owner.get-or(value, subtract(0, 1)), true)
+
+          case pointer-owner.has(address)
+            firm owner-id, pointer-owner.get-or(address, subtract(0, 1))
+            firm offset, pointer-offset.get-or(address, 0)
+
+            fork
+              case
+                and
+                  is-scalar-lane-type(value-type)
+                  not(escaped-allocas.get-or(owner-id, false))
+
+                firm slot-size, tir-type-byte-size(value-type)
+                firm slot-key, '{owner-id}:{offset}'
+
+                fork
+                  case slot-by-key.has(slot-key)
+                    firm existing-slot, slot-by-key.get(slot-key)
+
+                    case not(tir-type-equal(existing-slot.value-type, value-type))
+                      escaped-allocas.set(owner-id, true)
+                  miss
+                    flex overlaps, false
+
+                    walk slots-by-owner.get-or(owner-id, make list)
+                      take prior-slot
+
+                      case
+                        slots-overlap-unsafely
+                          bind existing-offset, prior-slot.byte-offset
+                          bind existing-size, prior-slot.byte-size
+                          bind incoming-offset, offset
+                          bind incoming-size, slot-size
+
+                        save overlaps, true
+
+                    fork
+                      case overlaps
+                        escaped-allocas.set(owner-id, true)
+                      miss
+                        firm descriptor
+                          make sroa-slot-descriptor
+                            bind owner-id, owner-id
+                            bind byte-offset, offset
+                            bind byte-size, slot-size
+                            bind value-type, value-type
+                            bind slot-key, slot-key
+
+                        slot-by-key.set(slot-key, descriptor)
+                        slots-by-owner.get-or(owner-id, make list).push(descriptor)
+              miss
+                escaped-allocas.set(owner-id, true)
+
+        miss
+          walk tir-op-uses(instruction.op)
+            take used-id
+
+            case pointer-owner.has(used-id)
+              escaped-allocas.set(pointer-owner.get-or(used-id, subtract(0, 1)), true)
+
+    walk tir-terminator-uses(block.terminator)
+      take used-id
+
+      case pointer-owner.has(used-id)
+        escaped-allocas.set(pointer-owner.get-or(used-id, subtract(0, 1)), true)
+
+  # Step 4: Build CFG predecessors and reachability from entry
+  # (`O(V + E)`).
+  flex predecessors
+    like hash
+      like number
+      like list, like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    predecessors.set(block.id, make list)
+
+  walk function.blocks
+    take block
+
+    walk tir-terminator-targets(block.terminator)
+      take target-id
+
+      case predecessors.has(target-id)
+        firm pred-list, predecessors.get-or(target-id, make list)
+
+        case not(list-contains-number(pred-list, block.id))
+          pred-list.push(block.id)
+
+  # Determine reachable blocks from entry via BFS.
+  flex reachable-from-entry
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex bfs-queue, like list, like number
+    make list
+
+  firm entry-block-id, function.blocks.get(0).id
+  reachable-from-entry.set(entry-block-id, true)
+  bfs-queue.push(entry-block-id)
+
+  flex bfs-cursor, 0
+
+  walk case, is-below(bfs-cursor, bfs-queue.length)
+    firm current-id, bfs-queue.get(bfs-cursor)
+    save bfs-cursor, add(bfs-cursor, 1)
+
+    sift tir-find-block(function, current-id)
+      case some
+        take value, name current-block
+
+        walk tir-terminator-targets(current-block.terminator)
+          take target-id
+
+          case not(reachable-from-entry.get-or(target-id, false))
+            reachable-from-entry.set(target-id, true)
+            bfs-queue.push(target-id)
+
+      case none
+        turn next
+
+  # Compute reachable predecessors per block (ignore dead blocks).
+  flex live-predecessors
+    like hash
+      like number
+      like list, like number
+    make hash
+
+  walk function.blocks
+    take block
+
+    flex filtered-preds, like list, like number
+      make list
+
+    walk predecessors.get-or(block.id, make list)
+      take pred-id
+
+      case reachable-from-entry.get-or(pred-id, false)
+        filtered-preds.push(pred-id)
+
+    live-predecessors.set(block.id, filtered-preds)
+
+  # Step 5: Filter promotable candidates:
+  # - Non-escaping
+  # - `1 <= slot-count <= maximum-sroa-fields` (or `<= 8` for lists)
+  # - Defining block is reachable and has no back-edge entering it
+  #   from its own dominated region (entry or acyclic preheader)
+  # - Every slot is initialized in `def-block` before exiting
+  #   `def-block` (ensures every loop header and branch join has a
+  #   valid dominating definition!)
+  flex promotable-owners
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex active-slots, like list, like sroa-slot-descriptor
+    make list
+
+  flex slot-written-outside-def
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk function.blocks
+    take block
+
+    case reachable-from-entry.get-or(block.id, false)
+      walk block.instructions
+        take instruction
+
+        sift instruction.op
+          case store
+            take address
+
+            case pointer-owner.has(address)
+              firm owner-id, pointer-owner.get-or(address, subtract(0, 1))
+              firm offset, pointer-offset.get-or(address, 0)
+              firm def-block-id, candidate-def-block.get-or(owner-id, subtract(0, 1))
+
+              case is-unequal(block.id, def-block-id)
+                slot-written-outside-def.set('{owner-id}:{offset}', true)
+
+          miss turn next
+
+  walk candidate-def-block.keys()
+    take alloca-id
+
+    firm def-block-id, candidate-def-block.get-or(alloca-id, subtract(0, 1))
+    firm owner-slots, slots-by-owner.get-or(alloca-id, make list)
+    firm is-list-cand, candidate-is-list.get-or(alloca-id, false)
+    firm max-allowed
+      fork
+        case is-list-cand
+          maximum-small-list-length()
+        miss
+          maximum-sroa-fields()
+
+    case
+      and
+        not(escaped-allocas.get-or(alloca-id, false))
+        reachable-from-entry.get-or(def-block-id, false)
+        is-above(owner-slots.length, 0)
+        is-maximum(owner-slots.length, max-allowed)
+
+      # Verify defining block is entry (0 preds) or single-pred
+      # non-header block that dominates all uses.
+      firm def-preds, live-predecessors.get-or(def-block-id, make list)
+      firm def-block-clean
+        or
+          is-equal(def-block-id, entry-block-id)
+          is-equal(def-preds.length, 1)
+
+      # Also verify no edge from a block reachable from `def-block`
+      # loops back into `def-block`.
+      flex sub-reachable
+        like hash
+          like number
+          like boolean
+        make hash
+
+      flex sub-queue, like list, like number
+        make list
+
+      sub-reachable.set(def-block-id, true)
+      sub-queue.push(def-block-id)
+
+      flex sub-cursor, 0
+      flex def-in-cycle, false
+
+      walk case, is-below(sub-cursor, sub-queue.length)
+        firm cur-id, sub-queue.get(sub-cursor)
+        save sub-cursor, add(sub-cursor, 1)
+
+        sift tir-find-block(function, cur-id)
+          case some
+            take value, name cur-block
+
+            walk tir-terminator-targets(cur-block.terminator)
+              take target-id
+
+              case is-equal(target-id, def-block-id)
+                save def-in-cycle, true
+
+              case not(sub-reachable.get-or(target-id, false))
+                sub-reachable.set(target-id, true)
+                sub-queue.push(target-id)
+
+          case none
+            turn next
+
+      # Verify every use of `alloca-id` lies inside `sub-reachable`
+      # and no block in `sub-reachable` (other than `def-block-id`)
+      # has a reachable predecessor outside `sub-reachable`.
+      flex strictly-dominated, and(def-block-clean, not(def-in-cycle))
+
+      walk function.blocks
+        take block
+
+        case
+          and
+            strictly-dominated
+            reachable-from-entry.get-or(block.id, false)
+
+          case
+            and
+              sub-reachable.get-or(block.id, false)
+              is-unequal(block.id, def-block-id)
+
+            walk live-predecessors.get-or(block.id, make list)
+              take pred-id
+
+              case not(sub-reachable.get-or(pred-id, false))
+                save strictly-dominated, false
+
+          case not(sub-reachable.get-or(block.id, false))
+            walk block.instructions
+              take instruction
+
+              walk tir-op-uses(instruction.op)
+                take used-id
+
+                case
+                  and
+                    pointer-owner.has(used-id)
+                    is-equal(pointer-owner.get-or(used-id, subtract(0, 1)), alloca-id)
+
+                  save strictly-dominated, false
+
+      # Verify every slot of `alloca-id` is stored in `def-block-id`
+      # before any read in `def-block-id` and before exiting
+      # `def-block-id`.
+      flex all-initialized, strictly-dominated
+
+      case all-initialized
+        sift tir-find-block(function, def-block-id)
+          case some
+            take value, name def-block
+
+            flex initialized-in-def
+              like hash
+                like text
+                like boolean
+              make hash
+
+            walk def-block.instructions
+              take instruction
+
+              sift instruction.op
+                case store
+                  take address
+
+                  case
+                    and
+                      pointer-owner.has(address)
+                      is-equal(pointer-owner.get-or(address, subtract(0, 1)), alloca-id)
+
+                    firm offset, pointer-offset.get-or(address, 0)
+                    initialized-in-def.set('{alloca-id}:{offset}', true)
+
+                case load
+                  take address
+
+                  case
+                    and
+                      pointer-owner.has(address)
+                      is-equal(pointer-owner.get-or(address, subtract(0, 1)), alloca-id)
+
+                    firm offset, pointer-offset.get-or(address, 0)
+
+                    case not(initialized-in-def.get-or('{alloca-id}:{offset}', false))
+                      save all-initialized, false
+
+                miss turn next
+
+            walk owner-slots
+              take slot
+
+              case not(initialized-in-def.get-or(slot.slot-key, false))
+                save all-initialized, false
+
+          case none
+            save all-initialized, false
+
+      case all-initialized
+        promotable-owners.set(alloca-id, true)
+
+        walk owner-slots
+          take slot
+
+          active-slots.push(slot)
+
+  case is-equal(active-slots.length, 0)
+    back
+      make sroa-promotion-outcome
+        bind function, function
+        bind promoted-structs, 0
+        bind promoted-lists, 0
+        bind promoted-lanes, 0
+
+  # Step 6: Allocate SSA block parameters on every multi-predecessor
+  # block reachable from each slot's `def-block` whenever the slot
+  # is written outside `def-block`.
+  flex next-value-id, highest-value-id-in-function(function)
+
+  flex extra-block-params
+    like hash
+      like number
+      like list, like tir-block-param
+    make hash
+
+  flex extra-block-phi-slots
+    like hash
+      like number
+      like list, like text
+    make hash
+
+  flex block-entry-phi
+    like hash
+      like text
+      like number
+    make hash
+
+  flex removable-param-ids
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk function.blocks
+    take block
+
+    extra-block-params.set(block.id, make list)
+    extra-block-phi-slots.set(block.id, make list)
+
+  # Precompute per-owner reachability from its defining block.
+  flex owner-scope-blocks
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk promotable-owners.keys()
+    take alloca-id
+
+    firm def-block-id, candidate-def-block.get-or(alloca-id, subtract(0, 1))
+
+    flex queue, like list, like number
+      make list
+
+    owner-scope-blocks.set('{alloca-id}|{def-block-id}', true)
+    queue.push(def-block-id)
+
+    flex cursor, 0
+
+    walk case, is-below(cursor, queue.length)
+      firm cur-id, queue.get(cursor)
+      save cursor, add(cursor, 1)
+
+      sift tir-find-block(function, cur-id)
+        case some
+          take value, name cur-block
+
+          walk tir-terminator-targets(cur-block.terminator)
+            take target-id
+
+            firm scope-key, '{alloca-id}|{target-id}'
+
+            case not(owner-scope-blocks.get-or(scope-key, false))
+              owner-scope-blocks.set(scope-key, true)
+              queue.push(target-id)
+
+        case none
+          turn next
+
+  walk active-slots
+    take slot
+
+    case slot-written-outside-def.get-or(slot.slot-key, false)
+      firm def-block-id, candidate-def-block.get-or(slot.owner-id, subtract(0, 1))
+
+      walk function.blocks
+        take block
+
+        firm in-scope, owner-scope-blocks.get-or('{slot.owner-id}|{block.id}', false)
+        firm preds, live-predecessors.get-or(block.id, make list)
+
+        case
+          and
+            in-scope
+            is-unequal(block.id, def-block-id)
+            is-minimum(preds.length, 2)
+
+          firm phi-id, next-value-id
+          save next-value-id, add(next-value-id, 1)
+
+          extra-block-params.get-or(block.id, make list).push
+            make tir-block-param
+              bind value-id, phi-id
+              bind param-type, slot.value-type
+              bind name, 'sroa-{slot.owner-id}-{slot.byte-offset}'
+
+          extra-block-phi-slots.get-or(block.id, make list).push(slot.slot-key)
+          block-entry-phi.set('{block.id}|{slot.slot-key}', phi-id)
+          removable-param-ids.set(phi-id, true)
+
+  # Step 7: Propagate exact scalar values through every block in
+  # `O(V + E)` (bounded by `blocks.length + 2` iterations over
+  # single-predecessor chains, since every multi-predecessor block
+  # starts from its fresh `phi-id`).
+  flex block-exit-values
+    like hash
+      like text
+      like number
+    make hash
+
+  flex load-substitutions, make substitution-map, bind entries, make hash
+  flex any-unresolved, false
+
+  # Compute `def-block` exits first and seed multi-pred blocks.
+  flex propagation-round, 0
+  firm max-propagation-rounds, add(function.blocks.length, 2)
+  flex propagation-changed, true
+
+  walk case
+    and
+      propagation-changed
+      is-below(propagation-round, max-propagation-rounds)
+
+    save propagation-changed, false
+    save propagation-round, add(propagation-round, 1)
+
+    walk function.blocks
+      take block
+
+      case reachable-from-entry.get-or(block.id, false)
+        firm preds, live-predecessors.get-or(block.id, make list)
+
+        # Initialize each in-scope slot's current value at block
+        # entry.
+        flex current-slot-value
+          like hash
+            like text
+            like number
+          make hash
+
+        walk active-slots
+          take slot
+
+          firm in-scope
+            owner-scope-blocks.get-or('{slot.owner-id}|{block.id}', false)
+
+          case in-scope
+            firm def-block-id
+              candidate-def-block.get-or(slot.owner-id, subtract(0, 1))
+
+            firm phi-key, '{block.id}|{slot.slot-key}'
+
+            fork
+              case is-equal(block.id, def-block-id)
+                turn next
+              case block-entry-phi.has(phi-key)
+                current-slot-value.set(slot.slot-key, block-entry-phi.get-or(phi-key, subtract(0, 1)))
+              case not(slot-written-outside-def.get-or(slot.slot-key, false))
+                firm def-exit-key, '{def-block-id}|{slot.slot-key}'
+
+                case block-exit-values.has(def-exit-key)
+                  current-slot-value.set
+                    slot.slot-key
+                    block-exit-values.get-or(def-exit-key, subtract(0, 1))
+              case is-equal(preds.length, 1)
+                firm pred-exit-key, '{preds.get(0)}|{slot.slot-key}'
+
+                case block-exit-values.has(pred-exit-key)
+                  current-slot-value.set
+                    slot.slot-key
+                    block-exit-values.get-or(pred-exit-key, subtract(0, 1))
+              miss turn next
+
+        # Walk instructions sequentially updating `current-slot-value`
+        # on stores and recording load substitutions.
+        walk block.instructions
+          take instruction
+
+          sift instruction.op
+            case store
+              take address
+              take value
+
+              case pointer-owner.has(address)
+                firm owner-id, pointer-owner.get-or(address, subtract(0, 1))
+
+                case promotable-owners.get-or(owner-id, false)
+                  firm offset, pointer-offset.get-or(address, 0)
+                  firm slot-key, '{owner-id}:{offset}'
+                  firm resolved-value
+                    resolve-chained-substitution(load-substitutions, value)
+
+                  current-slot-value.set(slot-key, resolved-value)
+
+            case load
+              take address
+
+              case pointer-owner.has(address)
+                firm owner-id, pointer-owner.get-or(address, subtract(0, 1))
+
+                case promotable-owners.get-or(owner-id, false)
+                  firm offset, pointer-offset.get-or(address, 0)
+                  firm slot-key, '{owner-id}:{offset}'
+
+                  case current-slot-value.has(slot-key)
+                    firm replacement
+                      resolve-chained-substitution
+                        load-substitutions
+                        current-slot-value.get-or(slot-key, subtract(0, 1))
+
+                    case
+                      or
+                        not(load-substitutions.entries.has(instruction.result))
+                        is-unequal(load-substitutions.entries.get-or(instruction.result, subtract(0, 1)), replacement)
+
+                      load-substitutions.entries.set(instruction.result, replacement)
+                      save propagation-changed, true
+
+            miss turn next
+
+        # Publish block exit values for all active in-scope slots.
+        walk active-slots
+          take slot
+
+          case current-slot-value.has(slot.slot-key)
+            firm exit-key, '{block.id}|{slot.slot-key}'
+            firm exit-val
+              resolve-chained-substitution
+                load-substitutions
+                current-slot-value.get-or(slot.slot-key, subtract(0, 1))
+
+            case
+              or
+                not(block-exit-values.has(exit-key))
+                is-unequal(block-exit-values.get-or(exit-key, subtract(0, 1)), exit-val)
+
+              block-exit-values.set(exit-key, exit-val)
+              save propagation-changed, true
+
+  # Verify every load from a promotable owner was resolved cleanly
+  # and every required edge argument has a valid SSA value.
+  walk function.blocks
+    take block
+
+    case reachable-from-entry.get-or(block.id, false)
+      walk block.instructions
+        take instruction
+
+        sift instruction.op
+          case load
+            take address
+
+            case pointer-owner.has(address)
+              firm owner-id, pointer-owner.get-or(address, subtract(0, 1))
+
+              case
+                and
+                  promotable-owners.get-or(owner-id, false)
+                  not(load-substitutions.entries.has(instruction.result))
+
+                save any-unresolved, true
+
+          miss turn next
+
+      walk tir-terminator-targets(block.terminator)
+        take target-id
+
+        walk extra-block-phi-slots.get-or(target-id, make list)
+          take slot-key
+
+          firm edge-key, '{block.id}|{slot-key}'
+
+          case
+            or
+              not(block-exit-values.has(edge-key))
+              is-below(block-exit-values.get-or(edge-key, subtract(0, 1)), 0)
+
+            save any-unresolved, true
+
+  case any-unresolved
+    back
+      make sroa-promotion-outcome
+        bind function, function
+        bind promoted-structs, 0
+        bind promoted-lists, 0
+        bind promoted-lanes, 0
+
+  # Step 8: Strip promoted allocas, GEPs, copies, stores, and
+  # loads, attach block parameters + edge arguments, apply
+  # substitutions, and prune any dead SROA block parameters.
+  flex struct-wins, 0
+  flex list-wins, 0
+
+  walk promotable-owners.keys()
+    take owner-id
+
+    fork
+      case candidate-is-list.get-or(owner-id, false)
+        save list-wins, add(list-wins, 1)
+      miss
+        save struct-wins, add(struct-wins, 1)
+
+  flex rebuilt-blocks, like list, like tir-block
+    make list
+
+  walk function.blocks
+    take block
+
+    flex merged-params, like list, like tir-block-param
+      make list
+
+    walk block.parameters
+      take existing-param
+
+      merged-params.push(existing-param)
+
+    walk extra-block-params.get-or(block.id, make list)
+      take added-param
+
+      merged-params.push(added-param)
+
+    flex kept-instructions, like list, like tir-instruction
+      make list
+
+    walk block.instructions
+      take instruction
+
+      flex drop-instruction, false
+
+      sift instruction.op
+        case alloca
+          case promotable-owners.get-or(instruction.result, false)
+            save drop-instruction, true
+
+        case gep
+          case pointer-owner.has(instruction.result)
+            firm owner-id, pointer-owner.get-or(instruction.result, subtract(0, 1))
+
+            case promotable-owners.get-or(owner-id, false)
+              save drop-instruction, true
+
+        case copy
+          case pointer-owner.has(instruction.result)
+            firm owner-id, pointer-owner.get-or(instruction.result, subtract(0, 1))
+
+            case promotable-owners.get-or(owner-id, false)
+              save drop-instruction, true
+
+        case store
+          take address
+
+          case pointer-owner.has(address)
+            firm owner-id, pointer-owner.get-or(address, subtract(0, 1))
+
+            case promotable-owners.get-or(owner-id, false)
+              save drop-instruction, true
+
+        case load
+          take address
+
+          case pointer-owner.has(address)
+            firm owner-id, pointer-owner.get-or(address, subtract(0, 1))
+
+            case promotable-owners.get-or(owner-id, false)
+              save drop-instruction, true
+
+        miss save drop-instruction, false
+
+      case not(drop-instruction)
+        kept-instructions.push(instruction)
+
+    firm updated-terminator
+      append-edge-arguments-to-terminator
+        bind terminator, block.terminator
+        bind source-block-id, block.id
+        bind extra-block-phi-slots, extra-block-phi-slots
+        bind block-exit-values, block-exit-values
+
+    rebuilt-blocks.push
+      make tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, merged-params
+        bind instructions, kept-instructions
+        bind terminator, updated-terminator
+
+  firm assembled-function
+    make tir-function
+      bind name, function.name
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, rebuilt-blocks
+      bind next-value-id, next-value-id
+      bind alloc-zero, function.alloc-zero
+      bind leaf, function.leaf
+      bind calling-convention, function.calling-convention
+      bind proof-facts, function.proof-facts
+      bind is-exported, function.is-exported
+
+  firm substituted-function
+    apply-substitution-to-function(assembled-function, load-substitutions)
+
+  firm pruned-function
+    prune-unused-block-parameters(substituted-function, removable-param-ids)
+
+  back
+    make sroa-promotion-outcome
+      bind function, pruned-function
+      bind promoted-structs, struct-wins
+      bind promoted-lists, list-wins
+      bind promoted-lanes, active-slots.length
+
+# ---- Public Entry Point with Atomic Pre/Post Verification + Rollback ----
+
+# Run bounded small-list loop unrolling (`0..k`, `k <= 4`) and
+# multi-level loop-carried record/form + small-list (`len <= 8`)
+# register-lane SROA with atomic pre/post TIR sanity verification
+# and rollback on any unexpected shape.
+task pass-sroa-loop-and-list-function
+  take function, like tir-function
+  like sroa-loop-result
+
+  firm pre-check, verify-tir-function(function)
+
+  # Step 1: Unroll counted `0..k` (`k <= 4`) loops indexing
+  # candidate small lists, with atomic rollback if invalid.
+  flex working-function, function
+  flex unrolled-loops, 0
+  flex rollback-count, 0
+
+  firm unroll-outcome, unroll-small-list-loops(working-function)
+
+  case is-above(unroll-outcome.unrolled-count, 0)
+    firm post-unroll-check, verify-tir-function(unroll-outcome.function)
+
+    fork
+      case or(not(pre-check.ok), post-unroll-check.ok)
+        save working-function, unroll-outcome.function
+        save unrolled-loops, unroll-outcome.unrolled-count
+      miss
+        save rollback-count, add(rollback-count, 1)
+
+  # Step 2: Run multi-level loop-carried form SROA and small-list
+  # register-lane SROA, with atomic post-pass verification and
+  # rollback if any Region-SSA invariant fails.
+  firm promotion-outcome, promote-aggregates-and-small-lists(working-function)
+
+  case
+    or
+      is-above(promotion-outcome.promoted-structs, 0)
+      is-above(promotion-outcome.promoted-lists, 0)
+
+    firm post-sroa-check, verify-tir-function(promotion-outcome.function)
+
+    fork
+      case or(not(pre-check.ok), post-sroa-check.ok)
+        back
+          make sroa-loop-result
+            bind function, promotion-outcome.function
+            bind report
+              make sroa-loop-report
+                bind promoted-loop-structs, promotion-outcome.promoted-structs
+                bind promoted-small-lists, promotion-outcome.promoted-lists
+                bind promoted-scalar-lanes, promotion-outcome.promoted-lanes
+                bind unrolled-small-loops, unrolled-loops
+                bind rollbacks, rollback-count
+      miss
+        # Atomic rollback to original input function.
+        back
+          make sroa-loop-result
+            bind function, function
+            bind report
+              make sroa-loop-report
+                bind promoted-loop-structs, 0
+                bind promoted-small-lists, 0
+                bind promoted-scalar-lanes, 0
+                bind unrolled-small-loops, 0
+                bind rollbacks, add(rollback-count, 1)
+
+  # If unrolling fired without promoting a list, roll back unroll
+  # so we never bloat code without an SROA win.
+  back
+    make sroa-loop-result
+      bind function, function
+      bind report
+        make sroa-loop-report
+          bind promoted-loop-structs, 0
+          bind promoted-small-lists, 0
+          bind promoted-scalar-lanes, 0
+          bind unrolled-small-loops, 0
+          bind rollbacks, rollback-count
