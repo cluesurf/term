@@ -999,6 +999,9 @@ form rust-state, mark shared
   # whether the most recent `emit-expr` result is already an
   # owned/cloned Rust value
   link last-expression-owned, like boolean
+  # whether any raising call emitted `__term_at(...)` so the
+  # shared helper is included once at module level
+  link term-at-used, like boolean
 
 # a shallow copy of an expression, at the same place: the
 # raising instance's call
@@ -1105,6 +1108,7 @@ task new-rust-state
       bind active-loops, make list
       bind let-closure, false
       bind last-expression-owned, false
+      bind term-at-used, false
 
 # ---- hardware floating-point state isolation for native `dock` FFI ----
 # Pure-Rust stdlib runtime shims never alter MXCSR/FPCR control
@@ -4650,8 +4654,10 @@ task raise-suffix
 # break to the guard label on Err instead of returning from the
 # enclosing function; inside a non-raising async closure (such
 # as a job's work), hand Err to `__term_unhandled_async` so jobs
-# catch raises cooperatively under `panic = "abort"`; otherwise
-# apply `raise-suffix`
+# catch raises cooperatively under `panic = "abort"`; inside a
+# raising task or guard with a call site, delegate to the shared
+# `__term_at` helper instead of emitting a per-site closure;
+# otherwise apply `raise-suffix`
 task unwrap-raising
   take expr, like text
   take st, like rust-state
@@ -4681,6 +4687,17 @@ task unwrap-raising
           back '(match ({expr}) \{ std::result::Result::Ok(__v) => __v, std::result::Result::Err(__e) => match __term_unhandled_async(__e).await \{\} \})'
 
       back '(match ({expr}) \{ std::result::Result::Ok(__v) => __v, std::result::Result::Err(__e) => match __term_unhandled_async(__e.at({json-text(site)})).await \{\} \})'
+
+  fork test
+    and
+      or
+        st.current-raising
+        is-above(st.guard-depth, 0)
+      is-unequal(site, '')
+    hold
+      save st.carries, true
+      save st.term-at-used, true
+      back '__term_at({expr}, {json-text(site)})?'
 
   back '{expr}{raise-suffix(st, site)}'
 
@@ -11521,6 +11538,138 @@ task pushed-onto
 
     miss back make none
 
+form push-statement-parts
+  link target, like expression
+  link item, like expression
+
+# extract target and pushed item from a discard-result push
+# statement (`list_push(xs, item)` or `xs.push(item)`)
+task push-statement-of
+  take node, like statement
+  like maybe, like push-statement-parts
+  mark private
+
+  sift node
+    case expression
+      take expr, name expression-expr
+
+      sift expression-expr
+        case call
+          take callee, name call-callee
+          take args, name call-args
+
+          sift call-callee
+            case variable
+              take name, name variable-name
+
+              fork test
+                and
+                  is-equal(variable-name, 'list_push')
+                  is-equal(call-args.length, 2)
+                hold
+                  firm found
+                    make push-statement-parts
+                      bind target, get(call-args, 0)
+                      bind item, get(call-args, 1)
+
+                  back make some, found
+
+              back make none
+
+            case member
+              sift collection-call(call-callee)
+                case some
+                  take op
+
+                  fork test
+                    and
+                      and
+                        is-equal(op.kind, 'array')
+                        is-equal(op.op, 'push')
+                      is-equal(call-args.length, 1)
+                    hold
+                      firm found
+                        make push-statement-parts
+                          bind target, op.target
+                          bind item, get(call-args, 0)
+
+                      back make some, found
+
+                  back make none
+
+                case none
+                  back make none
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+# return the raw text of a plain string literal expression, or
+# none for any template, call, variable, or non-string expression
+task plain-string-literal-of
+  take node, like expression
+  like maybe, like text
+  mark private
+
+  sift node
+    case string
+      take value, name string-value
+      back make some, string-value
+    miss back make none
+
+# whether a local list variable is held directly as `Vec<T>` or
+# `&mut Vec<T>` rather than `Rc<RefCell<Vec<T>>>`
+task is-direct-vec-var
+  take name, like text
+  take st, like rust-state
+  like boolean
+  mark private
+
+  fork test, or(is-equal(name, ''), st.cell-vars.has(name))
+    hold back false
+
+  fork test, st.owned-names.has(name)
+    hold back true
+
+  back
+    and
+      st.lent-names.has(name)
+      is-equal(st.lent-names.get(name), 'write')
+
+# whether evaluating `item` cannot borrow `list-name` or trigger
+# a re-entrant RefCell borrow panic
+task is-simple-non-borrowing-push-item
+  take item, like expression
+  take list-name, like text
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  sift item
+    case string
+      back true
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case unit
+      back true
+    case variable
+      take name, name variable-name
+
+      back
+        and
+          and
+            is-unequal(variable-name, list-name)
+            not(st.cell-vars.has(variable-name))
+          not(facts.module-slots.has(variable-name))
+    miss back false
+
 task emit-block
   take body, like list, like statement
   take depth, like number
@@ -11576,7 +11725,7 @@ task emit-block
                         hold
                           save going, false
                         miss
-                          push(items, item)
+                          items.push(item)
 
                           save next, add(next, 1)
 
@@ -11595,15 +11744,45 @@ task emit-block
                       save mutable, 'mut '
 
                   flex element, spell-element(let-type, facts)
-                  flex rendered, make list
-                  walk items
-                    take item
+                  flex collapsed-init, false
 
-                    push rendered
-                      bare(box-pushed(let-type, item, owned(item, st, facts), facts))
+                  fork test
+                    and
+                      is-minimum(items.length, 4)
+                      is-equal(element, 'String')
+                    hold
+                      flex string-literals, make list
+                      flex all-plain-strings, true
 
-                  push lines
-                    '{pad(depth)}let {mutable}{vname(let-name)}: Vec<{element}\> = vec![{join-texts(rendered, ', ')}];'
+                      walk items
+                        take item
+
+                        sift plain-string-literal-of(item)
+                          case some
+                            take literal-value
+                            string-literals.push(json-text(literal-value))
+                          case none
+                            save all-plain-strings, false
+                            halt
+
+                      fork test, all-plain-strings
+                        hold
+                          lines.push
+                            '{pad(depth)}let {mutable}{vname(let-name)}: Vec<String> = [{join-texts(string-literals, ', ')}].iter().map(|s| (*s).to_string()).collect();'
+
+                          save collapsed-init, true
+
+                  fork test, not(collapsed-init)
+                    hold
+                      flex rendered, make list
+                      walk items
+                        take item
+
+                        rendered.push
+                          bare(box-pushed(let-type, item, owned(item, st, facts), facts))
+
+                      lines.push
+                        '{pad(depth)}let {mutable}{vname(let-name)}: Vec<{element}\> = vec![{join-texts(rendered, ', ')}];'
 
                   save at, next
                   save made-vec, true
@@ -11612,43 +11791,125 @@ task emit-block
 
       fork test, not(made-vec)
         hold
-          # the three-statement swap of two slots is
-          # `slice::swap`, under one `borrow_mut` where it took
-          # four borrows
-          flex swapped, false
+          # collapse runs of >= 4 consecutive discard-result
+          # plain string-literal pushes onto the same list
+          # variable into a single compact `.extend([...])`
+          flex collapsed-pushes, false
 
-          sift swap-at(body, at)
+          sift push-statement-of(start)
             case some
-              take swap
+              take first-push
 
-              flex seen
-                view swap.list
-                  true
-                  st
-                  facts
+              fork test, not(needs-target-temp(first-push.target, st, facts))
+                hold
+                  flex target-name, variable-name-of(first-push.target)
+                  flex target-type, expression-type(first-push.target)
 
-              flex first, as-usize(emit-expr(swap.first, st, facts))
-              flex second, as-usize(emit-expr(swap.second, st, facts))
+                  fork test
+                    and
+                      and
+                        not(st.stack-names.has(target-name))
+                        not
+                          and
+                            st.lent-names.has(target-name)
+                            is-equal(st.lent-names.get(target-name), 'read')
+                      and
+                        is-equal(element-kind(target-type), 'string')
+                        is-equal(spell-element(target-type, facts), 'String')
+                    hold
+                      sift plain-string-literal-of(first-push.item)
+                        case some
+                          take first-literal
+                          flex literal-run, make list
 
-              push(lines, '{pad(depth)}{seen}.swap({first}, {second});')
+                          literal-run.push(json-text(first-literal))
 
-              save at, add(at, 3)
-              save swapped, true
+                          flex next, add(at, 1)
+                          flex scanning, true
+
+                          walk test
+                            hook test, and(scanning, is-below(next, body.length))
+                            hook hold
+                              sift push-statement-of(get(body, next))
+                                case some
+                                  take next-push
+
+                                  fork test
+                                    and
+                                      is-variable(next-push.target)
+                                      is-equal(variable-name-of(next-push.target), target-name)
+                                    hold
+                                      sift plain-string-literal-of(next-push.item)
+                                        case some
+                                          take next-literal
+                                          literal-run.push(json-text(next-literal))
+                                          save next, add(next, 1)
+                                        case none
+                                          save scanning, false
+                                    miss
+                                      save scanning, false
+
+                                case none
+                                  save scanning, false
+
+                          fork test, is-minimum(literal-run.length, 4)
+                            hold
+                              fork test, is-direct-vec-var(target-name, st)
+                                hold
+                                  lines.push
+                                    '{pad(depth)}{vname(target-name)}.extend([{join-texts(literal-run, ', ')}].iter().map(|s| (*s).to_string()));'
+                                miss
+                                  lines.push
+                                    '{pad(depth)}\{ let mut __b = {vname(target-name)}.borrow_mut(); __b.extend([{join-texts(literal-run, ', ')}].iter().map(|s| (*s).to_string())); \}'
+
+                              save at, next
+                              save collapsed-pushes, true
+
+                        case none
+                          flex nothing, 0
 
             case none
               flex nothing, 0
 
-          fork test, not(swapped)
+          fork test, not(collapsed-pushes)
             hold
-              # a statement that writes nothing (a slot alias
-              # read only once) leaves no line
-              flex line, emit-statement(get(body, at), depth, st, facts)
+              # the three-statement swap of two slots is
+              # `slice::swap`, under one `borrow_mut` where it took
+              # four borrows
+              flex swapped, false
 
-              fork test, is-unequal(line, '')
+              sift swap-at(body, at)
+                case some
+                  take swap
+
+                  flex seen
+                    view swap.list
+                      true
+                      st
+                      facts
+
+                  flex first, as-usize(emit-expr(swap.first, st, facts))
+                  flex second, as-usize(emit-expr(swap.second, st, facts))
+
+                  lines.push('{pad(depth)}{seen}.swap({first}, {second});')
+
+                  save at, add(at, 3)
+                  save swapped, true
+
+                case none
+                  flex nothing, 0
+
+              fork test, not(swapped)
                 hold
-                  push(lines, '{pad(depth)}{line}')
+                  # a statement that writes nothing (a slot alias
+                  # read only once) leaves no line
+                  flex line, emit-statement(get(body, at), depth, st, facts)
 
-              save at, add(at, 1)
+                  fork test, is-unequal(line, '')
+                    hold
+                      lines.push('{pad(depth)}{line}')
+
+                  save at, add(at, 1)
 
   save st.borrowed-names, outer-borrowed
   back join-texts(lines, '\n')
@@ -13026,55 +13287,57 @@ task emit-expression-statement
           st.erased-vars
         hold back ''
 
-      sift expression-expr
-        case call
-          take callee, name call-callee
-          take args, name call-args
+      # a statement-position push whose return length is unused
+      # avoids the 7-line return-length block for owned, lent,
+      # and shared local lists
+      sift push-statement-of(node)
+        case some
+          take pushed
 
-          # a push onto an owned list whose new length nothing
-          # reads is the Vec's `push`
-          sift call-callee
-            case variable
-              take name, name variable-name
+          fork test, not(needs-target-temp(pushed.target, st, facts))
+            hold
+              flex list-name, variable-name-of(pushed.target)
 
               fork test
                 and
-                  is-equal(variable-name, 'list_push')
-                  is-above(call-args.length, 0)
+                  not(st.stack-names.has(list-name))
+                  not
+                    and
+                      st.lent-names.has(list-name)
+                      is-equal(st.lent-names.get(list-name), 'read')
                 hold
-                  flex list, variable-name-of(get(call-args, 0))
+                  flex rendered-item
+                    emit-push-item expression-type(pushed.target)
+                      pushed.item
+                      st
+                      facts
+                  flex simple-item
+                    is-simple-non-borrowing-push-item pushed.item
+                      list-name
+                      st
+                      facts
 
-                  fork test
-                    and
-                      is-unequal(list, '')
-                      st.owned-names.has(list)
+                  fork test, is-direct-vec-var(list-name, st)
                     hold
-                      back '{vname(list)}.push({emit-push-item(expression-type(get(call-args, 0)), get(call-args, 1), st, facts)});'
+                      fork test
+                        or
+                          simple-item
+                          and
+                            st.owned-names.has(list-name)
+                            not(has-text(names-of-expression(pushed.item), list-name))
+                        hold
+                          back '{vname(list-name)}.push({rendered-item});'
 
-            case member
-              sift collection-call(call-callee)
-                case some
-                  take op
+                      back '\{ let __item = {rendered-item}; {vname(list-name)}.push(__item); \}'
 
-                  flex list, variable-name-of(op.target)
-
-                  fork test
-                    and
-                      and
-                        is-equal(op.kind, 'array')
-                        is-equal(op.op, 'push')
-                      and
-                        is-unequal(list, '')
-                        st.owned-names.has(list)
+                  fork test, simple-item
                     hold
-                      back '{vname(list)}.push({emit-push-item(expression-type(op.target), get(call-args, 0), st, facts)});'
+                      back '{vname(list-name)}.borrow_mut().push({rendered-item});'
 
-                case none
-                  flex nothing, 0
+                  back '\{ let __item = {rendered-item}; {vname(list-name)}.borrow_mut().push(__item); \}'
 
-            miss flex nothing, 0
-
-        miss flex nothing, 0
+        case none
+          flex nothing, 0
 
       # a map entry updated from its own value is one probe
       # through `upsert`
