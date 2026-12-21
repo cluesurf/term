@@ -231,6 +231,11 @@ firm rc-header-alignment-bytes, 16
 # `[+0: rc (i64), +8: size (i64), +16: tag (i64), +24: drop-fn-ptr (ptr)]`.
 firm rc-header-offset-rc, 0
 
+# When an object reaches `rc == 0`, the dead `+0: rc` slot is
+# repurposed in place as the intrusive drop-queue next pointer
+# (`0` extra header bytes, `0` auxiliary heap allocation).
+firm rc-header-offset-intrusive-next, 0
+
 firm rc-header-offset-size, 8
 
 firm rc-header-offset-tag, 16
@@ -254,6 +259,18 @@ firm heap-tag-closure-env, 4
 firm heap-tag-tagged-union, 5
 
 firm heap-tag-record, 6
+
+# Built-in acyclic leaf runtime tags eligible for immediate
+# zero-queue, zero-stack release when `rc` reaches `0`.
+firm heap-tag-big-integer, 7
+
+firm heap-tag-bytes, 8
+
+firm heap-tag-text, 9
+
+firm heap-tag-flat-number-list, 10
+
+firm heap-tag-flat-float-list, 11
 
 # Exact payload field offsets for immutable UTF-8 strings:
 # `[+0: ptr, +8: byte-len, +16: hash-cache]`.
@@ -1115,6 +1132,202 @@ task robin-hood-delete, mark roam
   save table.length, subtract(table.length, 1)
   back true
 
+# ---- compile-time static acyclic-leaf type graph ----
+
+# Static field-type classification used to determine whether a
+# user-defined `form` is a non-recursive acyclic leaf type.
+form form-field-type-ref
+  case primitive
+  case builtin-leaf
+  case heap-container
+  case named-form
+    link form-name, like text
+
+# Static definition of one user-defined `form` in
+# `form-type-graph`.
+form form-type-node
+  link name, like text
+  link field-types, like list, like form-field-type-ref
+
+# Compile-time type graph mapping `form` names to their field
+# type references for static acyclicity checking.
+form form-type-graph, mark shared
+  link nodes
+    like hash
+      like text
+      like form-type-node
+
+  link total-steps-bound, like number
+
+# Construct an empty `form-type-graph`.
+task make-form-type-graph
+  like form-type-graph
+
+  back
+    make form-type-graph
+      bind nodes, make hash
+      bind total-steps-bound, 0
+
+# Register a `form` type and its static field references in
+# `graph`.
+task register-form-type
+  take graph, like form-type-graph
+  take name, like text
+  take field-types, like list, like form-field-type-ref
+  like void
+
+  graph.nodes.set name
+    make form-type-node
+      bind name, name
+      bind field-types, field-types
+
+  save graph.total-steps-bound
+    add(graph.total-steps-bound, add(field-types.length, 1))
+
+# Return true iff `tag` is one of the built-in acyclic leaf
+# runtime tags (`string`, `big-integer`, `bytes`, `text`,
+# `flat-number-list`, `flat-float-list`).
+task is-builtin-acyclic-leaf-tag
+  take tag, like number
+  like boolean
+
+  back
+    or
+      is-equal(tag, heap-tag-string)
+      is-equal(tag, heap-tag-big-integer)
+      is-equal(tag, heap-tag-bytes)
+      is-equal(tag, heap-tag-text)
+      is-equal(tag, heap-tag-flat-number-list)
+      is-equal(tag, heap-tag-flat-float-list)
+
+# Internal traversal frame for iterative 3-color DFS acyclicity
+# checking.
+form type-dfs-frame, mark hide
+  link form-name, like text
+  link field-index, like number
+
+# Return true iff `form-name` in `graph` is statically a
+# non-recursive acyclic leaf `form` type (zero direct or mutual
+# cycles, zero dynamic heap containers, and all referenced forms
+# known and acyclic).
+task is-acyclic-form-type
+  take graph, like form-type-graph
+  take form-name, like text
+  like boolean
+
+  case not(graph.nodes.has(form-name))
+    back false
+
+  # Color table: 1 = visiting (active path), 2 = verified
+  # acyclic.
+  flex colors
+    like hash
+      like text
+      like number
+    make hash
+
+  flex stack, like list, like type-dfs-frame
+    make list
+
+  colors.set(form-name, 1)
+
+  stack.push
+    make type-dfs-frame
+      bind form-name, form-name
+      bind field-index, 0
+
+  flex steps, 0
+  firm step-limit, add(graph.total-steps-bound, 2)
+
+  walk case, is-below(steps, step-limit)
+    save steps, add(steps, 1)
+
+    case is-equal(stack.length, 0)
+      back true
+
+    firm top-index, subtract(stack.length, 1)
+    firm frame, stack.get(top-index)
+    firm node, graph.nodes.get(frame.form-name)
+
+    case is-minimum(frame.field-index, node.field-types.length)
+      colors.set(frame.form-name, 2)
+      stack.pop()
+
+      turn next
+
+    firm field-ref, node.field-types.get(frame.field-index)
+
+    stack.set top-index
+      make type-dfs-frame
+        bind form-name, frame.form-name
+        bind field-index, add(frame.field-index, 1)
+
+    sift field-ref
+      case primitive
+        turn next
+      case builtin-leaf
+        turn next
+      case heap-container
+        back false
+
+      case named-form
+        take form-name, name target-name
+
+        case not(graph.nodes.has(target-name))
+          back false
+
+        case colors.has(target-name)
+          firm target-color, colors.get(target-name)
+
+          case is-equal(target-color, 1)
+            back false
+
+          turn next
+
+        colors.set(target-name, 1)
+
+        stack.push
+          make type-dfs-frame
+            bind form-name, target-name
+            bind field-index, 0
+
+  back is-equal(stack.length, 0)
+
+# ---- OOM-safe constant-stack intrusive drop queue ----
+
+# Intrusive dead-header drop queue repurposing the dead `+0: rc`
+# word of zero-RC objects as a singly-linked queue node so
+# dropping arbitrarily deep recursive chains uses O(1) stack
+# depth and 0 bytes of auxiliary heap allocation.
+form intrusive-drop-queue, mark shared
+  link queue-head, like number
+  link queue-tail, like number
+  link queued-count, like number
+  link total-pushes, like number
+  link total-pops, like number
+  link max-queue-depth, like number
+  link max-stack-depth, like number
+  link auxiliary-heap-bytes, like number
+  link acyclic-bypass-count, like number
+  link draining, like boolean
+
+# Construct an empty `intrusive-drop-queue`.
+task make-intrusive-drop-queue
+  like intrusive-drop-queue
+
+  back
+    make intrusive-drop-queue
+      bind queue-head, 0
+      bind queue-tail, 0
+      bind queued-count, 0
+      bind total-pushes, 0
+      bind total-pops, 0
+      bind max-queue-depth, 0
+      bind max-stack-depth, 0
+      bind auxiliary-heap-bytes, 0
+      bind acyclic-bypass-count, 0
+      bind draining, false
+
 # ---- reference Perceus RC & FBIP heap simulator (`sim-heap`) ----
 
 # Single heap-allocated Perceus RC object tracked by `sim-heap`.
@@ -1129,6 +1342,15 @@ form sim-object, mark shared
   link child-addresses, like list, like number
   link reused-count, like number
 
+  link intrusive-next, like number
+    fall 0
+
+  link form-name, like text
+    fall ''
+
+  link is-acyclic-leaf, like boolean
+    fall false
+
 # Perceus FBIP in-place reuse token handed back when `rc == 1`.
 form sim-reuse-token
   link valid, like boolean
@@ -1137,7 +1359,8 @@ form sim-reuse-token
   link tag, like number
 
 # Reference Perceus RC simulator verifying zero leaks
-# (`live-allocs == 0`) and in-place reuse hits
+# (`live-allocs == 0`), O(1)-stack OOM-safe intrusive teardown,
+# static acyclic-leaf bypass, and in-place reuse hits
 # (`reuse-hits > 0`).
 form sim-heap, mark shared
   link next-address, like number
@@ -1155,6 +1378,8 @@ form sim-heap, mark shared
   link rc-inc-count, like number
   link rc-dec-count, like number
   link drop-calls, like number
+  link drop-queue, like intrusive-drop-queue
+  link type-graph, like form-type-graph
 
 # Round `value` upward to a 16-byte heap boundary.
 task heap-align-16, mark private
@@ -1187,16 +1412,18 @@ task make-sim-heap
       bind rc-inc-count, 0
       bind rc-dec-count, 0
       bind drop-calls, 0
+      bind drop-queue, make-intrusive-drop-queue()
+      bind type-graph, make-form-type-graph()
 
 # Allocate a new Perceus RC object (`rc = 1`) with 32-byte
-# header
-#
-# + 16-byte-aligned payload.
-task sim-alloc
+# header + 16-byte-aligned payload and optional static
+# `form-name` classification.
+task sim-alloc-typed
   take heap, like sim-heap
   take payload-size, like number
   take tag, like number
   take drop-fn-ptr, like number
+  take form-name, like text
   like number
 
   firm aligned-payload, heap-align-16(payload-size)
@@ -1219,6 +1446,13 @@ task sim-alloc
   flex children, like list, like number
     make list
 
+  firm leaf-status
+    or
+      is-builtin-acyclic-leaf-tag(tag)
+      and
+        is-unequal(form-name, '')
+        is-acyclic-form-type(heap.type-graph, form-name)
+
   heap.objects.set address
     make sim-object
       bind address, address
@@ -1230,11 +1464,31 @@ task sim-alloc
       bind payload-words, words
       bind child-addresses, children
       bind reused-count, 0
+      bind intrusive-next, 0
+      bind form-name, form-name
+      bind is-acyclic-leaf, leaf-status
 
   save heap.live-allocs, add(heap.live-allocs, 1)
   save heap.total-allocs, add(heap.total-allocs, 1)
 
   back address
+
+# Allocate a new Perceus RC object (`rc = 1`) with 32-byte
+# header + 16-byte-aligned payload.
+task sim-alloc
+  take heap, like sim-heap
+  take payload-size, like number
+  take tag, like number
+  take drop-fn-ptr, like number
+  like number
+
+  back
+    sim-alloc-typed
+      bind heap, heap
+      bind payload-size, payload-size
+      bind tag, tag
+      bind drop-fn-ptr, drop-fn-ptr
+      bind form-name, ''
 
 # Increment reference count of a live heap object (`rc += 1`).
 task rc-inc
@@ -1268,45 +1522,255 @@ task rc-is-unique
   firm obj, heap.objects.get(address)
   back and(obj.alive, is-equal(obj.rc, 1))
 
-# Decrement reference count; when `rc` reaches `0`, recursively
-# drop child references and free the object.
+# Determine whether `obj` qualifies for static acyclic-leaf
+# bypass (built-in leaf tag or statically verified non-recursive
+# `form`).
+task sim-object-is-acyclic-leaf, mark private
+  take heap, like sim-heap
+  take obj, like sim-object
+  like boolean
+
+  case obj.is-acyclic-leaf
+    back true
+  case is-builtin-acyclic-leaf-tag(obj.tag)
+    back true
+  case is-unequal(obj.form-name, '')
+    back is-acyclic-form-type(heap.type-graph, obj.form-name)
+
+  back false
+
+# Push a dead zero-RC object onto `heap.drop-queue` by
+# repurposing its dead header `intrusive-next` slot in place
+# (`0` auxiliary heap bytes).
+task intrusive-drop-queue-push
+  take heap, like sim-heap
+  take address, like number
+  like void
+
+  firm queue, heap.drop-queue
+  firm node, heap.objects.get(address)
+  save node.intrusive-next, 0
+
+  fork test, is-equal(queue.queue-tail, 0)
+    hold
+      save queue.queue-head, address
+      save queue.queue-tail, address
+    miss
+      firm tail-node, heap.objects.get(queue.queue-tail)
+      save tail-node.intrusive-next, address
+      save queue.queue-tail, address
+
+  save queue.queued-count, add(queue.queued-count, 1)
+  save queue.total-pushes, add(queue.total-pushes, 1)
+
+  fork test, is-above(queue.queued-count, queue.max-queue-depth)
+    hold
+      save queue.max-queue-depth, queue.queued-count
+
+# Pop the head dead object address from `heap.drop-queue`, or
+# `0` when empty.
+task intrusive-drop-queue-pop
+  take heap, like sim-heap
+  like number
+
+  firm queue, heap.drop-queue
+
+  fork test, is-equal(queue.queue-head, 0)
+    hold back 0
+
+  firm head-address, queue.queue-head
+  firm head-node, heap.objects.get(head-address)
+  firm next-address, head-node.intrusive-next
+
+  save head-node.intrusive-next, 0
+  save queue.queue-head, next-address
+
+  fork test, is-equal(next-address, 0)
+    hold
+      save queue.queue-tail, 0
+
+  save queue.queued-count, subtract(queue.queued-count, 1)
+  save queue.total-pops, add(queue.total-pops, 1)
+
+  back head-address
+
+# Drain `heap.drop-queue` iteratively in a flat `walk` loop with
+# O(1) stack depth and 0 bytes of auxiliary heap allocation.
+task drain-intrusive-drop-queue, mark roam
+  take heap, like sim-heap
+  like void
+
+  firm queue, heap.drop-queue
+
+  fork test, queue.draining
+    hold back
+
+  save queue.draining, true
+
+  fork test, is-below(queue.max-stack-depth, 1)
+    hold
+      save queue.max-stack-depth, 1
+
+  walk test
+    hook test, is-unequal(queue.queue-head, 0)
+    hook step
+      firm current-address, intrusive-drop-queue-pop(heap)
+      firm current-obj, heap.objects.get(current-address)
+      firm old-children, current-obj.child-addresses
+
+      flex empty-children, like list, like number
+        make list
+
+      save current-obj.child-addresses, empty-children
+
+      walk old-children
+        take child-address
+
+        fork test, not(heap.objects.has(child-address))
+          hold turn next
+
+        firm child-obj, heap.objects.get(child-address)
+
+        fork test
+          or
+            not(child-obj.alive)
+            is-below(child-obj.rc, 0)
+          hold turn next
+
+        save heap.rc-dec-count, add(heap.rc-dec-count, 1)
+        save child-obj.rc, subtract(child-obj.rc, 1)
+
+        fork test, is-above(child-obj.rc, 0)
+          hold turn next
+
+        save child-obj.alive, false
+        save heap.live-allocs, subtract(heap.live-allocs, 1)
+        save heap.total-frees, add(heap.total-frees, 1)
+
+        fork test, is-unequal(child-obj.drop-fn-ptr, 0)
+          hold
+            save heap.drop-calls, add(heap.drop-calls, 1)
+
+        firm child-is-leaf
+          and
+            sim-object-is-acyclic-leaf(heap, child-obj)
+            is-equal(child-obj.child-addresses.length, 0)
+
+        fork test, child-is-leaf
+          hold
+            save queue.acyclic-bypass-count, add(queue.acyclic-bypass-count, 1)
+          miss
+            intrusive-drop-queue-push(heap, child-address)
+
+  save queue.draining, false
+
+# Return the live intrusive drop-queue statistics for `heap`.
+task sim-drop-queue-stats
+  take heap, like sim-heap
+  like intrusive-drop-queue
+
+  back heap.drop-queue
+
+# Decrement reference count; when `rc` reaches `0`, either
+# release immediately via static acyclic-leaf bypass (0 queue
+# pushes, 0 stack frames) or push onto the OOM-safe
+# constant-stack intrusive dead-header drop queue and drain
+# iteratively.
 task rc-dec, mark roam
   take heap, like sim-heap
   take address, like number
   like boolean
 
-  case not(heap.objects.has(address))
-    back false
+  fork test, not(heap.objects.has(address))
+    hold back false
 
   firm obj, heap.objects.get(address)
 
-  case or(not(obj.alive), is-below(obj.rc, 0))
-    back false
+  fork test, or(not(obj.alive), is-below(obj.rc, 0))
+    hold back false
 
   save heap.rc-dec-count, add(heap.rc-dec-count, 1)
   save obj.rc, subtract(obj.rc, 1)
 
-  case is-above(obj.rc, 0)
-    back false
+  fork test, is-above(obj.rc, 0)
+    hold back false
 
   save obj.alive, false
   save heap.live-allocs, subtract(heap.live-allocs, 1)
   save heap.total-frees, add(heap.total-frees, 1)
 
-  case is-unequal(obj.drop-fn-ptr, 0)
-    save heap.drop-calls, add(heap.drop-calls, 1)
+  fork test, is-unequal(obj.drop-fn-ptr, 0)
+    hold
+      save heap.drop-calls, add(heap.drop-calls, 1)
 
-  firm old-children, obj.child-addresses
+  firm queue, heap.drop-queue
 
-  flex empty-children, like list, like number
-    make list
+  # Static acyclic-leaf bypass: built-in leaf tags and
+  # non-recursive leaf `form` types release immediately with 0
+  # queue pushes and 0 stack frames.
+  fork test, sim-object-is-acyclic-leaf(heap, obj)
+    hold
+      save queue.acyclic-bypass-count, add(queue.acyclic-bypass-count, 1)
+      firm leaf-children, obj.child-addresses
 
-  save obj.child-addresses, empty-children
+      fork test, is-equal(leaf-children.length, 0)
+        hold back true
 
-  walk old-children
-    take child-addr
+      flex cleared-children, like list, like number
+        make list
 
-    rc-dec(heap, child-addr)
+      save obj.child-addresses, cleared-children
+      flex needs-drain, false
+
+      walk leaf-children
+        take child-address
+
+        fork test, not(heap.objects.has(child-address))
+          hold turn next
+
+        firm child-obj, heap.objects.get(child-address)
+
+        fork test
+          or
+            not(child-obj.alive)
+            is-below(child-obj.rc, 0)
+          hold turn next
+
+        save heap.rc-dec-count, add(heap.rc-dec-count, 1)
+        save child-obj.rc, subtract(child-obj.rc, 1)
+
+        fork test, is-above(child-obj.rc, 0)
+          hold turn next
+
+        save child-obj.alive, false
+        save heap.live-allocs, subtract(heap.live-allocs, 1)
+        save heap.total-frees, add(heap.total-frees, 1)
+
+        fork test, is-unequal(child-obj.drop-fn-ptr, 0)
+          hold
+            save heap.drop-calls, add(heap.drop-calls, 1)
+
+        firm direct-leaf
+          and
+            sim-object-is-acyclic-leaf(heap, child-obj)
+            is-equal(child-obj.child-addresses.length, 0)
+
+        fork test, direct-leaf
+          hold
+            save queue.acyclic-bypass-count, add(queue.acyclic-bypass-count, 1)
+          miss
+            intrusive-drop-queue-push(heap, child-address)
+
+            save needs-drain, true
+
+      fork test, needs-drain
+        hold
+          drain-intrusive-drop-queue(heap)
+
+      back true
+
+  intrusive-drop-queue-push(heap, address)
+  drain-intrusive-drop-queue(heap)
 
   back true
 
@@ -1384,6 +1848,9 @@ task reuse-or-alloc
         save obj.tag, tag
         save obj.drop-fn-ptr, drop-fn-ptr
         save obj.alive, true
+        save obj.intrusive-next, 0
+        save obj.form-name, ''
+        save obj.is-acyclic-leaf, is-builtin-acyclic-leaf-tag(tag)
         save obj.reused-count, add(obj.reused-count, 1)
         save heap.live-allocs, add(heap.live-allocs, 1)
         save heap.reuse-hits, add(heap.reuse-hits, 1)

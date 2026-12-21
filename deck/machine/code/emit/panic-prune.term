@@ -1,0 +1,536 @@
+# Clean-Room Panic, Unwind, and Backtrace Archive and Binary
+# Root Pruning Planner plus Minimal Hardware Trap-Stub Emitter
+# for `@term/machine`.
+#
+# Under `panic = "abort"` standalone builds, identifies
+# diverging panic, stack-unwinding, and backtrace symbol roots
+# and unwind metadata sections across ELF64 and Mach-O
+# objects/archives, redirects panic roots to minimal 1-to-4-byte
+# hardware trap stubs (`ud2` on x86-64, `brk #0` on AArch64,
+# `unreachable` on WebAssembly), and emits exact linker
+# garbage-collection flags while preserving every non-panic user
+# symbol and required runtime entrypoint.
+#
+# Fails closed when `panic-mode` is `unwind`, refusing to prune
+# any symbol or unwind section.
+load @term/base/bytes
+  find bytes
+  find length, name bytes-length
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-u32-le
+  find write-u8
+
+load @term/base/list
+  find list
+
+# Panic handling mode governing whether unwind tables and panic
+# formatting machinery may be pruned.
+form panic-strategy
+  case abort
+  case unwind
+
+# Target binary container format for section pruning and linker
+# GC flags.
+form binary-container-kind
+  case elf64
+  case macho64
+  case wasm32
+
+# Hardware architecture for minimal trap-stub machine-code
+# emission.
+form trap-architecture
+  case x86-64
+  case aarch64
+  case wasm32
+
+# Minimal diverging trap stub replacing pruned panic/unwind
+# roots under `panic = "abort"`.
+form trap-stub
+  link architecture, like trap-architecture
+  link mnemonic, like text
+  link machine-bytes, like bytes
+  link byte-length, like number
+  link instruction-word, like number
+  link instruction-hex, like text
+
+# Single object or archive symbol entry inspected by the root
+# pruner.
+form object-symbol-entry
+  link name, like text
+  link section-name, like text
+  link byte-size, like number
+
+  link is-entrypoint, like boolean
+    fall false
+
+  link references, like list, like text
+    fall make list
+
+# Single object or archive section entry inspected by the unwind
+# metadata stripper.
+form object-section-entry
+  link name, like text
+  link byte-size, like number
+
+  link is-unwind-metadata, like boolean
+    fall false
+
+# Complete input describing an ELF64, Mach-O, or WebAssembly
+# object or archive to analyze for panic/unwind root pruning.
+form archive-prune-input
+  link container, like binary-container-kind
+  link architecture, like trap-architecture
+  link panic-mode, like panic-strategy
+  link entrypoints, like list, like text
+  link symbols, like list, like object-symbol-entry
+  link sections, like list, like object-section-entry
+
+# Deterministic pruning manifest, section strip list, linker GC
+# flags, and trap stub produced by `plan-panic-pruning`.
+form archive-prune-plan
+  link ok, like boolean
+  link pruned, like boolean
+  link container, like binary-container-kind
+  link panic-mode, like panic-strategy
+  link trap-stub, like trap-stub
+  link pruned-symbols, like list, like text
+  link kept-symbols, like list, like text
+  link stripped-sections, like list, like text
+  link kept-sections, like list, like text
+  link linker-flags, like list, like text
+  link bytes-reclaimed, like number
+  link diagnostics, like list, like text
+
+# Canonical 32-bit AArch64 `brk #0` instruction word
+# (`0xD4200000`).
+firm aarch64-brk-zero-word, 3558866944
+
+# Canonical 16-bit x86-64 `ud2` instruction bytes (`0x0F 0x0B`).
+firm x86-64-ud2-first-byte, 15
+
+firm x86-64-ud2-second-byte, 11
+
+firm x86-64-ud2-word, 3851
+
+# Canonical WebAssembly `unreachable` opcode (`0x00`).
+firm wasm-unreachable-byte, 0
+
+# Emit the minimal diverging hardware trap stub for
+# `architecture` using `@term/base/lace/bytes`:
+#
+# - `x86-64`: `ud2` (`0f 0b`, 2 bytes)
+# - `aarch64`: `brk #0` (`0xd4200000`, 4 bytes little-endian)
+# - `wasm32`: `unreachable` (`00`, 1 byte)
+task emit-trap-stub
+  take architecture, like trap-architecture
+  like trap-stub
+
+  firm sink, make-byte-sink()
+
+  sift architecture
+    case x86-64
+      write-u8(sink, x86-64-ud2-first-byte)
+      write-u8(sink, x86-64-ud2-second-byte)
+
+      firm encoded, finish-bytes(sink)
+
+      back
+        make trap-stub
+          bind architecture, architecture
+          bind mnemonic, 'ud2'
+          bind machine-bytes, encoded
+          bind byte-length, bytes-length(encoded)
+          bind instruction-word, x86-64-ud2-word
+          bind instruction-hex, '0f 0b'
+
+    case aarch64
+      write-u32-le(sink, aarch64-brk-zero-word)
+
+      firm encoded, finish-bytes(sink)
+
+      back
+        make trap-stub
+          bind architecture, architecture
+          bind mnemonic, 'brk #0'
+          bind machine-bytes, encoded
+          bind byte-length, bytes-length(encoded)
+          bind instruction-word, aarch64-brk-zero-word
+          bind instruction-hex, 'd4 20 00 00'
+
+    case wasm32
+      write-u8(sink, wasm-unreachable-byte)
+
+      firm encoded, finish-bytes(sink)
+
+      back
+        make trap-stub
+          bind architecture, architecture
+          bind mnemonic, 'unreachable'
+          bind machine-bytes, encoded
+          bind byte-length, bytes-length(encoded)
+          bind instruction-word, 0
+          bind instruction-hex, '00'
+
+# Return true iff `symbol-name` identifies a diverging panic,
+# unwinding, or backtrace formatting root safe to replace with a
+# trap stub under `panic = "abort"`.
+task is-panic-or-unwind-symbol
+  take symbol-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(symbol-name, 'rust_begin_unwind')
+      is-equal(symbol-name, '_rust_begin_unwind')
+      is-equal(symbol-name, 'rust_eh_personality')
+      is-equal(symbol-name, '_rust_eh_personality')
+      is-equal(symbol-name, '__rust_start_panic')
+      is-equal(symbol-name, '___rust_start_panic')
+      symbol-name.includes('rust_begin_unwind')
+      symbol-name.includes('rust_eh_personality')
+      symbol-name.includes('core::panicking::')
+      symbol-name.includes('std::panicking::')
+      symbol-name.includes('panicking9panic_fmt')
+      symbol-name.includes('std::backtrace')
+      symbol-name.includes('backtrace::')
+      symbol-name.includes('addr2line::')
+      symbol-name.includes('gimli::')
+      symbol-name.starts-with('_Unwind_')
+      symbol-name.starts-with('__Unwind_')
+
+# Return true iff `section-name` is a prunable unwind,
+# exception, or compiler-note metadata section for `container`.
+task is-prunable-unwind-section
+  take section-name, like text
+  take container, like binary-container-kind
+  like boolean
+
+  case
+    or
+      is-equal(section-name, '.eh_frame')
+      is-equal(section-name, '.eh_frame_hdr')
+      is-equal(section-name, '.gcc_except_table')
+      is-equal(section-name, '.note.rustc')
+      is-equal(section-name, '.debug_frame')
+      is-equal(section-name, '.ARM.exidx')
+      is-equal(section-name, '.ARM.extab')
+
+    back true
+
+  sift container
+    case macho64
+      back
+        or
+          is-equal(section-name, '__TEXT,__eh_frame')
+          is-equal(section-name, '__TEXT,__unwind_info')
+          is-equal(section-name, '__TEXT,__gcc_except_tab')
+          section-name.starts-with('__DWARF')
+
+    case elf64
+      back
+        or
+          section-name.starts-with('.eh_frame')
+          section-name.starts-with('.gcc_except_table')
+          section-name.starts-with('.debug_')
+
+    case wasm32
+      back
+        or
+          is-equal(section-name, 'name')
+          section-name.starts-with('.debug_')
+
+# Return the deterministic linker garbage-collection and section
+# stripping flags for `container`.
+task linker-gc-flags-for-container
+  take container, like binary-container-kind
+  like list, like text
+
+  flex flags, like list, like text
+    make list
+
+  sift container
+    case elf64
+      flags.push('--gc-sections')
+      flags.push('--strip-all')
+      flags.push('--build-id=none')
+
+    case macho64
+      flags.push('-dead_strip')
+      flags.push('-no_eh_labels')
+      flags.push('-x')
+
+    case wasm32
+      flags.push('--gc-sections')
+      flags.push('--strip-all')
+
+  back flags
+
+# Return true iff `symbol-name` is in the required entrypoint
+# set.
+task is-required-entrypoint, mark private
+  take symbol-name, like text
+  take entrypoint-map
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  back entrypoint-map.has(symbol-name)
+
+# Compute the set of symbols reachable from `seed-names` while
+# optionally halting traversal at direct panic/unwind roots.
+task collect-reachable-symbols
+  mark private
+  mark roam
+  take seed-names, like list, like text
+  take symbol-map
+    like hash
+      like text
+      like object-symbol-entry
+  take stop-at-panic-roots, like boolean
+  like hash
+    like text
+    like boolean
+
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex worklist, like list, like text
+    make list
+
+  walk seed-names
+    take seed
+
+    case not(visited.has(seed))
+      visited.set(seed, true)
+      worklist.push(seed)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, worklist.length)
+    firm current-name, worklist.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case not(symbol-map.has(current-name))
+      turn next
+
+    firm entry, symbol-map.get(current-name)
+
+    walk entry.references
+      take callee-name
+
+      case
+        and
+          stop-at-panic-roots
+          is-panic-or-unwind-symbol(callee-name)
+
+        turn next
+
+      case not(visited.has(callee-name))
+        visited.set(callee-name, true)
+        worklist.push(callee-name)
+
+  back visited
+
+# Plan panic, unwind, and backtrace root pruning for an ELF64,
+# Mach-O, or WebAssembly object/archive.
+#
+# Refuses pruning whenever `input.panic-mode` is `unwind`
+# (returning `ok: false`, `pruned: false`, and preserving every
+# symbol and section).
+task plan-panic-pruning, mark roam
+  take input, like archive-prune-input
+  like archive-prune-plan
+
+  firm stub, emit-trap-stub(input.architecture)
+
+  flex diagnostics, like list, like text
+    make list
+
+  flex pruned-symbols, like list, like text
+    make list
+
+  flex kept-symbols, like list, like text
+    make list
+
+  flex stripped-sections, like list, like text
+    make list
+
+  flex kept-sections, like list, like text
+    make list
+
+  flex empty-flags, like list, like text
+    make list
+
+  # Safety check: refuse to prune anything unless panic mode is
+  # strictly `abort`.
+  sift input.panic-mode
+    case unwind
+      walk input.symbols
+        take entry
+
+        kept-symbols.push(entry.name)
+
+      walk input.sections
+        take section
+
+        kept-sections.push(section.name)
+
+      firm refusal
+        'refusing panic pruning: panic-mode is unwind (requires abort)'
+
+      diagnostics.push(refusal)
+
+      back
+        make archive-prune-plan
+          bind ok, false
+          bind pruned, false
+          bind container, input.container
+          bind panic-mode, input.panic-mode
+          bind trap-stub, stub
+          bind pruned-symbols, pruned-symbols
+          bind kept-symbols, kept-symbols
+          bind stripped-sections, stripped-sections
+          bind kept-sections, kept-sections
+          bind linker-flags, empty-flags
+          bind bytes-reclaimed, 0
+          bind diagnostics, diagnostics
+
+    case abort
+      flex symbol-map
+        like hash
+          like text
+          like object-symbol-entry
+        make hash
+
+      flex entrypoint-map
+        like hash
+          like text
+          like boolean
+        make hash
+
+      flex entrypoint-seeds, like list, like text
+        make list
+
+      walk input.entrypoints
+        take entry-name
+
+        case not(entrypoint-map.has(entry-name))
+          entrypoint-map.set(entry-name, true)
+          entrypoint-seeds.push(entry-name)
+
+      walk input.symbols
+        take entry
+
+        symbol-map.set(entry.name, entry)
+
+        fork test
+          and
+            entry.is-entrypoint
+            not(entrypoint-map.has(entry.name))
+          hold
+            entrypoint-map.set(entry.name, true)
+            entrypoint-seeds.push(entry.name)
+
+      # Identify direct panic/unwind roots (excluding required
+      # runtime entrypoints).
+      flex panic-seeds, like list, like text
+        make list
+
+      walk input.symbols
+        take entry
+
+        fork test
+          and
+            not(is-required-entrypoint(entry.name, entrypoint-map))
+            is-panic-or-unwind-symbol(entry.name)
+          hold
+            panic-seeds.push(entry.name)
+
+      # Reachable non-panic user symbols from entrypoints (edges
+      # into panic roots are cut and redirected to `stub`).
+      firm live-from-entry
+        collect-reachable-symbols
+          bind seed-names, entrypoint-seeds
+          bind symbol-map, symbol-map
+          bind stop-at-panic-roots, true
+
+      # Transitive subgraph reachable from panic/unwind roots.
+      firm panic-subgraph
+        collect-reachable-symbols
+          bind seed-names, panic-seeds
+          bind symbol-map, symbol-map
+          bind stop-at-panic-roots, false
+
+      flex reclaimed, 0
+
+      walk input.symbols
+        take entry
+
+        firm required, is-required-entrypoint(entry.name, entrypoint-map)
+        firm direct-panic, is-panic-or-unwind-symbol(entry.name)
+
+        firm panic-only-helper
+          and
+            panic-subgraph.has(entry.name)
+            not(live-from-entry.has(entry.name))
+
+        firm should-prune
+          and
+            not(required)
+            or direct-panic, panic-only-helper
+
+        fork
+          case should-prune
+            pruned-symbols.push(entry.name)
+
+            save reclaimed, add(reclaimed, entry.byte-size)
+          miss
+            kept-symbols.push(entry.name)
+
+      walk input.sections
+        take section
+
+        firm should-strip
+          or
+            section.is-unwind-metadata
+            is-prunable-unwind-section(section.name, input.container)
+
+        fork
+          case should-strip
+            stripped-sections.push(section.name)
+
+            save reclaimed, add(reclaimed, section.byte-size)
+          miss
+            kept-sections.push(section.name)
+
+      firm flags, linker-gc-flags-for-container(input.container)
+
+      firm did-prune
+        or
+          is-above(pruned-symbols.length, 0)
+          is-above(stripped-sections.length, 0)
+
+      back
+        make archive-prune-plan
+          bind ok, true
+          bind pruned, did-prune
+          bind container, input.container
+          bind panic-mode, input.panic-mode
+          bind trap-stub, stub
+          bind pruned-symbols, pruned-symbols
+          bind kept-symbols, kept-symbols
+          bind stripped-sections, stripped-sections
+          bind kept-sections, kept-sections
+          bind linker-flags, flags
+          bind bytes-reclaimed, reclaimed
+          bind diagnostics, diagnostics
