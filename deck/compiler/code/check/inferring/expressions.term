@@ -5201,6 +5201,26 @@ task copy-text-hash
     save out.{key}, source.get(key)
   back out
 
+# a shallow copy of a text-to-type narrowing map
+task copy-type-hash
+  take source
+    like hash
+      like text
+      like type
+
+  like hash
+    like text
+    like type
+
+  mark private
+
+  flex out, make hash
+
+  walk source.keys()
+    take key
+    save out.{key}, source.get(key)
+  back out
+
 # drop any narrowing from `survived` that disappeared or changed during a branch
 task intersect-narrowing
   take st, like infer-state
@@ -5275,20 +5295,28 @@ task invalidate-narrowing-prefix
 
   mark private
 
-  fork test, is-equal(target-path, '')
-    hold
-      back
-  flex prefix, '{target-path}/'
+  case is-equal(target-path, '')
+    back
+  firm prefix, '{target-path}/'
   flex keys, make list
 
   walk st.narrowing.keys()
     take key
-    push(keys, key)
+    keys.push(key)
   walk keys
     take key
-    fork test, or(is-equal(key, target-path), starts-with(key, prefix))
-      hold
-        st.narrowing.remove(key)
+    case or(is-equal(key, target-path), starts-with(key, prefix))
+      st.narrowing.remove(key)
+
+  flex type-keys, make list
+
+  walk st.type-narrowing.keys()
+    take key
+    type-keys.push(key)
+  walk type-keys
+    take key
+    case or(is-equal(key, target-path), starts-with(key, prefix))
+      st.type-narrowing.remove(key)
 
 # pure lookup of the resolved type of a local or field path (`x`, `order/customer`),
 # respecting any active variant narrowings along the prefix
@@ -5317,6 +5345,9 @@ task held-path-type
         case some
           back make none
         case none
+          firm member-key, narrow-path-key(node)
+          case and(is-unequal(member-key, ''), st.type-narrowing.has(member-key))
+            back make some, st.type-narrowing.get(member-key)
           flex target-option, held-path-type(st, env, member-target)
           sift target-option
             case none
@@ -6240,13 +6271,23 @@ task invalidate-assigned-narrowings
 
   walk st.narrowing.keys()
     take key
-    push(keys, key)
+    keys.push(key)
   walk keys
     take key
-    flex root-name, path-root-name(key)
-    fork test, or(assigns-name(body, root-name), assigns-path(body, key))
-      hold
-        st.narrowing.remove(key)
+    firm root-name, path-root-name(key)
+    case or(assigns-name(body, root-name), assigns-path(body, key))
+      st.narrowing.remove(key)
+
+  flex type-keys, make list
+
+  walk st.type-narrowing.keys()
+    take key
+    type-keys.push(key)
+  walk type-keys
+    take key
+    firm root-name, path-root-name(key)
+    case or(assigns-name(body, root-name), assigns-path(body, key))
+      st.type-narrowing.remove(key)
 
 # whether a body contains an assignment targeting a member path equal to or prefixing `path`
 task assigns-path
@@ -7345,6 +7386,7 @@ task check-unknown-match
           take name, name match-subject-name
           save subject-name, match-subject-name
         miss flex nothing, 0
+      firm subject-path, narrow-path-key(match-subject)
       flex checked, make list
       walk cases-out
         take branch
@@ -7366,23 +7408,24 @@ task check-unknown-match
         flex bound-name, ''
         walk binds-of(branch)
           take one
-          fork test, is-equal(bound-name, '')
-            hold
-              save bound-name, one
+          case is-equal(bound-name, '')
+            save bound-name, one
         firm arm-local-mark, st.local-keys.length
-        fork test, is-unequal(bound-name, '')
-          hold
+        firm saved-type-narrowing, copy-type-hash(st.type-narrowing)
+        fork
+          case is-unequal(bound-name, '')
             scoped-env-set(env, arm-undo, bound-name, plain-scheme(st, arm-type))
             push-local-key(st, bound-name)
-          miss
-            fork test, is-unequal(subject-name, '')
-              hold
-                scoped-env-set(env, arm-undo, subject-name, plain-scheme(st, arm-type))
-                push-local-key(st, subject-name)
+          case is-unequal(subject-name, '')
+            scoped-env-set(env, arm-undo, subject-name, plain-scheme(st, arm-type))
+            push-local-key(st, subject-name)
+          case is-unequal(subject-path, '')
+            save st.type-narrowing.{subject-path}, arm-type
         save branch.body, check-body(st, branch.body, env, result)
+        save st.type-narrowing, saved-type-narrowing
         restore-env-undo(env, arm-undo)
         restore-local-keys(st, arm-local-mark)
-        push(checked, branch)
+        checked.push(branch)
       save node.cases, checked
       sift match-otherwise
         case some
@@ -11708,9 +11751,11 @@ task infer-closure-with
       flex outer-depth, st.loop-depth
       flex outer-labels, st.loop-labels
       flex outer-narrowing, st.narrowing
+      flex outer-type-narrowing, st.type-narrowing
       save st.loop-depth, 0
       save st.loop-labels, make list
       save st.narrowing, make hash
+      save st.type-narrowing, make hash
       flex body-result, fresh-variable(st)
       flex declared-result, false
       sift closure-result
@@ -11734,6 +11779,7 @@ task infer-closure-with
       save st.loop-depth, outer-depth
       save st.loop-labels, outer-labels
       save st.narrowing, outer-narrowing
+      save st.type-narrowing, outer-type-narrowing
       fork test, and(not(declared-result), not(closure-returns-or-throws(checked)))
         hold
           sift resolve-held(st, body-result)
@@ -12413,6 +12459,18 @@ task infer-member
       take tag, name member-tag
       take span, name member-span
       flex current-target, member-target
+      # type-arm narrowing on a member path (`sift obj.field` -> `case number`):
+      # when reading that exact narrowed path inside the arm, yield the narrowed type
+      firm member-path-key, narrow-path-key(node)
+      case
+        and
+          is-unequal(use, 'target')
+          is-unequal(member-path-key, '')
+          st.type-narrowing.has(member-path-key)
+        firm narrowed-target-found, infer-expression(st, member-target, env)
+        save node.target, narrowed-target-found.node
+        firm narrowed-type, st.type-narrowing.get(member-path-key)
+        back inferred-of(narrowed-type, with-type(node, narrowed-type))
       # variant-field access: inside a `case <v>` branch or narrowed guard the subject
       # (local variable or field path like `order/customer`) exposes that variant's fields,
       # the subject's type arguments put for the enum's generics
