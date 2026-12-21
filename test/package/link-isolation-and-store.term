@@ -1,0 +1,531 @@
+# Package manager isolation, content-addressed OCI store, archive
+# security, and format-preserving CST `term bump` verification suite.
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+
+load @term/base/file
+  find read, name read-file-text
+
+load @term/base/file/blocking
+  find exists, name file-path-exists
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find make-object
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+  find none
+  find some
+
+load @term/base/path
+  find join, name join-path
+
+load @term/base/rune
+  find rune-to-text
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains, name text-contains
+  find ends-with
+
+load @term/package/config-shape
+  find fetch-config
+
+load @term/package/content-hash
+  find hash-buffer
+
+load @term/package/file-store
+  find get-file-path
+  find init-store
+
+load @term/package/linking
+  find link-packages-into
+  find project-links
+  find project-store
+  find virtual-store-key
+
+load @term/package/manifest/reading
+  find default-test-root
+  find list-inert-manifest-fields
+  find parse-manifest-by-hand
+  find test-root
+
+load @term/package/manifest/text
+  find bump-manifest-file
+  find bump-manifest-version-text
+
+load @term/package/object/id-signing
+  find generate-keypair
+
+load @term/package/oci/archive
+  find archive-entry
+  find no-bytes
+
+load @term/package/oci/artifact-format
+  find build-artifact
+
+load @term/package/oci/image-layout
+  find init-layout
+  find layout-transport
+
+load @term/package/oci/registry/transport
+  find blob-upload
+  find manifest-media-type
+  find manifest-upload
+
+load @term/package/oci/version/installing
+  find install-oci-version
+  find max-archive-files
+  find read-oci-version
+  find validate-archive-entries
+
+load @term/package/resolution
+  find resolution
+  find resolved-deck
+
+load @term/package/version
+  find parse, name parse-version
+
+task newline-text, mark private
+  like text
+
+  back rune-to-text(10)
+
+task make-basic-fetch-config, mark private
+  like fetch-config
+
+  back
+    make fetch-config
+      bind registry, 'https://registry.term.surf'
+      bind concurrency, 2
+      bind offline, true
+
+task make-local-deck, mark private
+  take root, like text
+  take folder-name, like text
+  take package-name, like text
+  like text
+
+  firm deck-directory, join-path(root, folder-name)
+  firm code-directory, join-path(deck-directory, 'code')
+
+  make-folder(code-directory)
+
+  flex manifest-lines, like list, like text
+    make list
+  manifest-lines.push('deck {package-name}')
+  manifest-lines.push('  mark \'1.0.0\'')
+  write-path(join-path(deck-directory, 'deck.term'), manifest-lines.join(newline-text()))
+  write-path(join-path(code-directory, 'base.term'), 'firm marker, \'{package-name}\'')
+
+  back deck-directory
+
+# ---- 1. Direct-Only Top-Level `link/` Isolation ----
+
+test 'virtual store isolates transitive dependencies out of top-level link folder'
+  firm root, temp-folder('term-link-isolation-')
+  firm direct-folder, make-local-deck(root, 'local-direct', '@acme/direct')
+  firm transitive-folder, make-local-deck(root, 'local-transitive', '@acme/transitive')
+
+  flex root-manifest-lines, like list, like text
+    make list
+  root-manifest-lines.push('deck @acme/application')
+  root-manifest-lines.push('  mark \'1.0.0\'')
+  root-manifest-lines.push('  link @acme/direct, mark \'^1.0.0\'')
+  write-path(join-path(root, 'deck.term'), root-manifest-lines.join(newline-text()))
+
+  firm store-path, project-store(root)
+  want ends-with(store-path, '.store')
+  want is-equal(virtual-store-key('@acme/direct', '1.0.0'), 'acme+direct@1.0.0')
+  want is-equal(virtual-store-key('plain', '2.3.4'), 'plain@2.3.4')
+
+  flex direct-links
+    like hash
+      like text
+      like text
+    make hash
+  direct-links.set('@acme/transitive', '1.0.0')
+
+  flex empty-links
+    like hash
+      like text
+      like text
+    make hash
+
+  firm direct-version, parse-version('1.0.0')
+  firm direct-deck
+    make resolved-deck
+      bind name, '@acme/direct'
+      bind code, direct-version
+      bind hash, ''
+      bind site, ''
+      bind link, direct-links
+      bind local, direct-folder
+
+  firm transitive-version, parse-version('1.0.0')
+  firm transitive-deck
+    make resolved-deck
+      bind name, '@acme/transitive'
+      bind code, transitive-version
+      bind hash, ''
+      bind site, ''
+      bind link, empty-links
+      bind local, transitive-folder
+
+  flex decks
+    like hash
+      like text
+      like resolved-deck
+    make hash
+  decks.set('@acme/direct@1.0.0', direct-deck)
+  decks.set('@acme/transitive@1.0.0', transitive-deck)
+
+  firm resolved
+    make resolution
+      bind decks, decks
+
+  # 4-argument backward-compatible call reads direct deps from deck.term
+  link-packages-into
+    bind link-dir, project-links(root)
+    bind seed-dir, store-path
+    bind resolved, resolved
+    bind config, make-basic-fetch-config()
+
+  firm top-direct, join-path(join-path(project-links(root), '@acme'), 'direct')
+  firm top-transitive, join-path(join-path(project-links(root), '@acme'), 'transitive')
+  firm nested-transitive, join-path(join-path(join-path(direct-folder, 'link'), '@acme'), 'transitive')
+
+  want file-path-exists(top-direct)
+  want not(file-path-exists(top-transitive))
+  want file-path-exists(nested-transitive)
+
+test 'explicit direct-dependencies allowlist enforces strict top-level link isolation without manifest'
+  firm root, temp-folder('term-link-allowlist-')
+  firm direct-folder, make-local-deck(root, 'pkg-a', '@scope/alpha')
+  firm hidden-folder, make-local-deck(root, 'pkg-b', '@scope/beta')
+
+  flex alpha-links
+    like hash
+      like text
+      like text
+    make hash
+  alpha-links.set('@scope/beta', '1.0.0')
+
+  flex beta-links
+    like hash
+      like text
+      like text
+    make hash
+
+  firm alpha-version, parse-version('1.0.0')
+  firm beta-version, parse-version('1.0.0')
+  flex decks
+    like hash
+      like text
+      like resolved-deck
+    make hash
+  decks.set
+    '@scope/alpha@1.0.0'
+    make resolved-deck
+      bind name, '@scope/alpha'
+      bind code, alpha-version
+      bind hash, ''
+      bind site, ''
+      bind link, alpha-links
+      bind local, direct-folder
+  decks.set
+    '@scope/beta@1.0.0'
+    make resolved-deck
+      bind name, '@scope/beta'
+      bind code, beta-version
+      bind hash, ''
+      bind site, ''
+      bind link, beta-links
+      bind local, hidden-folder
+
+  flex direct-only, like list, like text
+    make list
+  direct-only.push('@scope/alpha')
+
+  link-packages-into
+    bind link-dir, project-links(root)
+    bind seed-dir, project-store(root)
+    bind resolved, make resolution, bind decks, decks
+    bind config, make-basic-fetch-config()
+    bind direct-dependencies, make some, bind value, direct-only
+
+  want file-path-exists(join-path(join-path(project-links(root), '@scope'), 'alpha'))
+  want not(file-path-exists(join-path(join-path(project-links(root), '@scope'), 'beta')))
+
+# ---- 2. Shared Content-Addressed Store Hard-Linking on OCI Unpack ----
+
+test 'OCI unpack deduplicates files through shared content-addressed hard-link store'
+  init-store()
+
+  firm workspace, temp-folder('term-oci-store-')
+  firm layout-directory, join-path(workspace, 'layout')
+  firm trust-directory, join-path(workspace, 'trust')
+  firm first-destination, join-path(workspace, 'install-one')
+  firm second-destination, join-path(workspace, 'install-two')
+
+  init-layout(layout-directory)
+  make-folder(trust-directory)
+
+  firm transport, layout-transport(layout-directory)
+  firm payload-text, 'firm greeting, \'shared-oci-store-payload\''
+  firm payload-bytes, bytes-from-text(payload-text)
+  firm deck-bytes, bytes-from-text('deck @acme/store-demo')
+
+  flex entries, like list, like archive-entry
+    make list
+  entries.push
+    make archive-entry
+      bind path, 'deck.term'
+      bind kind, 'file'
+      bind executable, false
+      bind bytes, deck-bytes
+  entries.push
+    make archive-entry
+      bind path, 'code/base.term'
+      bind kind, 'file'
+      bind executable, false
+      bind bytes, payload-bytes
+
+  firm keys, generate-keypair()
+  firm built
+    build-artifact
+      bind entries, entries
+      bind package-name, '@acme/store-demo'
+      bind version, '1.0.0'
+      bind tag, '1.0.0'
+      bind link, make-object()
+      bind keypair, keys
+      bind annotations, make-object()
+
+  walk built.blobs
+    take blob
+    transport.put-blob
+      make blob-upload
+        bind repository, 'acme/store-demo'
+        bind digest, blob.descriptor.digest
+        bind bytes, blob.bytes
+
+  transport.put-manifest
+    make manifest-upload
+      bind repository, 'acme/store-demo'
+      bind reference, '1.0.0'
+      bind bytes, built.manifest
+      bind media-type, manifest-media-type()
+
+  firm verified
+    read-oci-version
+      bind transport, transport
+      bind repository, 'acme/store-demo'
+      bind package-name, '@acme/store-demo'
+      bind reference, '1.0.0'
+      bind scope, '@acme'
+      bind keys-repository, 'acme/keys'
+      bind host, 'local.test'
+      bind trust-dir, trust-directory
+
+  firm first-outcome
+    install-oci-version
+      bind transport, transport
+      bind repository, 'acme/store-demo'
+      bind version, verified
+      bind dest, first-destination
+
+  want first-outcome.fetched
+  want is-equal(first-outcome.files, 2)
+  want is-equal(read-file-text(join-path(first-destination, 'code/base.term')), payload-text)
+
+  firm store-object-path, get-file-path(hash-buffer(payload-bytes))
+  want file-path-exists(store-object-path)
+
+  firm second-outcome
+    install-oci-version
+      bind transport, transport
+      bind repository, 'acme/store-demo'
+      bind version, verified
+      bind dest, second-destination
+
+  want second-outcome.fetched
+  want is-equal(read-file-text(join-path(second-destination, 'code/base.term')), payload-text)
+
+  # Marker hit skips re-fetching on repeat install
+  firm repeat-outcome
+    install-oci-version
+      bind transport, transport
+      bind repository, 'acme/store-demo'
+      bind version, verified
+      bind dest, first-destination
+
+  want not(repeat-outcome.fetched)
+
+# ---- 3. Tar-Slip, Symlink, and Bomb Budget Refusal ----
+
+test 'OCI archive validation refuses tar-slip, absolute paths, symlinks, and bomb caps'
+  want is-above(max-archive-files(), 100)
+
+  # Tar-slip `../escape`
+  flex traversal-entries, like list, like archive-entry
+    make list
+  traversal-entries.push
+    make archive-entry
+      bind path, '../escape.term'
+      bind kind, 'file'
+      bind executable, false
+      bind bytes, bytes-from-text('evil')
+
+  flex traversal-rejected, false
+  fork
+    mark unsafe
+    validate-archive-entries(traversal-entries, 100, 1024)
+  halt take
+    take problem
+    save traversal-rejected, true
+
+  want traversal-rejected
+
+  # Absolute path `/etc/passwd`
+  flex absolute-entries, like list, like archive-entry
+    make list
+  absolute-entries.push
+    make archive-entry
+      bind path, '/etc/passwd'
+      bind kind, 'file'
+      bind executable, false
+      bind bytes, bytes-from-text('evil')
+
+  flex absolute-rejected, false
+  fork
+    mark unsafe
+    validate-archive-entries(absolute-entries, 100, 1024)
+  halt take
+    take problem
+    save absolute-rejected, true
+
+  want absolute-rejected
+
+  # Symlink entry rejected
+  flex symlink-entries, like list, like archive-entry
+    make list
+  symlink-entries.push
+    make archive-entry
+      bind path, 'code/link.term'
+      bind kind, 'symlink'
+      bind executable, false
+      bind bytes, no-bytes()
+
+  flex symlink-rejected, false
+  fork
+    mark unsafe
+    validate-archive-entries(symlink-entries, 100, 1024)
+  halt take
+    take problem
+    save symlink-rejected, true
+
+  want symlink-rejected
+
+  # File-count cap exceeded
+  flex file-bomb-entries, like list, like archive-entry
+    make list
+  file-bomb-entries.push
+    make archive-entry
+      bind path, 'a.term'
+      bind kind, 'file'
+      bind executable, false
+      bind bytes, bytes-from-text('a')
+  file-bomb-entries.push
+    make archive-entry
+      bind path, 'b.term'
+      bind kind, 'file'
+      bind executable, false
+      bind bytes, bytes-from-text('b')
+
+  flex count-rejected, false
+  fork
+    mark unsafe
+    validate-archive-entries(file-bomb-entries, 1, 1024)
+  halt take
+    take problem
+    save count-rejected, true
+
+  want count-rejected
+
+  # Byte-size cap exceeded
+  flex byte-bomb-rejected, false
+  fork
+    mark unsafe
+    validate-archive-entries(file-bomb-entries, 10, 1)
+  halt take
+    take problem
+    save byte-bomb-rejected, true
+
+  want byte-bomb-rejected
+
+# ---- 4. Format-Preserving CST `term bump` ----
+
+test 'CST manifest bump preserves all comments, blank lines, trailing notes, and link ranges'
+  flex original-lines, like list, like text
+    make list
+  original-lines.push('# Header comment kept intact')
+  original-lines.push('')
+  original-lines.push('deck @acme/example')
+  original-lines.push('  # Version comment above mark')
+  original-lines.push('  mark \'1.2.3\' # inline release note')
+  original-lines.push('')
+  original-lines.push('  # Dependency section')
+  original-lines.push('  link @acme/dep, mark \'^1.0.0\'')
+  original-lines.push('  test ./checks')
+  original-lines.push('# Footer comment')
+
+  firm original, original-lines.join(newline-text())
+  firm bumped, bump-manifest-version-text(original, '1.3.0')
+
+  want text-contains(bumped, '# Header comment kept intact')
+  want text-contains(bumped, '# Version comment above mark')
+  want text-contains(bumped, '  mark \'1.3.0\' # inline release note')
+  want text-contains(bumped, '  link @acme/dep, mark \'^1.0.0\'')
+  want text-contains(bumped, '# Footer comment')
+  want not(text-contains(bumped, 'mark \'1.2.3\''))
+
+  # Preserves angle-bracket delimiters when present
+  flex angle-lines, like list, like text
+    make list
+  angle-lines.push('# Legacy angle manifest')
+  angle-lines.push('deck @acme/legacy')
+  angle-lines.push('  mark <0.4.0>')
+  firm angle-bumped, bump-manifest-version-text(angle-lines.join(newline-text()), '0.4.1')
+  want text-contains(angle-bumped, '  mark <0.4.1>')
+  want text-contains(angle-bumped, '# Legacy angle manifest')
+
+  # On-disk bump-manifest-file round-trip + test-root / inert-fields helpers
+  firm directory, temp-folder('term-bump-cst-')
+  write-path(join-path(directory, 'deck.term'), original)
+  firm disk-updated, bump-manifest-file(directory, '2.0.0')
+  want text-contains(disk-updated, '  mark \'2.0.0\' # inline release note')
+  want text-contains(read-file-text(join-path(directory, 'deck.term')), '# Footer comment')
+
+  firm parsed, parse-manifest-by-hand(disk-updated)
+  want is-equal(test-root(parsed), './checks')
+  want is-equal(default-test-root(), './test')
+  want is-equal(list-inert-manifest-fields(parsed).length, 0)

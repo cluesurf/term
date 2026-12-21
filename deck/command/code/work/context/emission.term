@@ -278,17 +278,25 @@ load @term/compiler/compile/hvm
   find fragment-gap
 
 load @term/compiler/compile/wgsl
-  find emit-wgsl
+  find emit-wgsl-from-shader-ir
 
 load @term/compiler/compile/glsl
   find emit-glsl
+  find glsl-stage-extension
+  find glsl-stage-output
+  find select-glsl-stage
+
+load @term/compiler/compile/llvm
+  find emit-llvm-ir
 
 load @term/compiler/compile/mobile-native
   find emit-swiftui-app
   find emit-compose-app
 
 load @term/compiler/ir/shader
+  find lower-to-shader-ir
   find shader-diagnostic
+  find shader-snake
 
 # ---- the shapes the emitters answer and the commands ask ----
 # a native program cut by module: the main file's path, and each
@@ -364,6 +372,7 @@ form program-emit
   link source-map, like boolean, fall false
   link output-file, like text, fall ''
   link skip-format, like boolean, fall false
+  link stage-filter, like text, fall ''
 
 # an option's text, the empty text when the line did not name it
 task given, mark private
@@ -1178,13 +1187,14 @@ task fragment-targets
 
   flex out, make list
 
-  push(out, 'wgsl')
-  push(out, 'glsl')
-  push(out, 'glsl-es300')
-  push(out, 'glsl-450')
-  push(out, 'swiftui')
-  push(out, 'compose')
-  push(out, 'hvm')
+  out.push('wgsl')
+  out.push('glsl')
+  out.push('glsl-es300')
+  out.push('glsl-450')
+  out.push('swiftui')
+  out.push('compose')
+  out.push('llvm-ir')
+  out.push('hvm')
 
   back out
 
@@ -1207,14 +1217,67 @@ task is-glsl-target, mark private
       is-equal(target, 'glsl-es300')
       is-equal(target, 'glsl-450')
 
+task is-direct-llvm-dispatch, mark private
+  take target, like text
+  take machine-target, like text
+  like boolean
+
+  case is-equal(target, 'llvm-ir')
+    back true
+
+  case
+    and
+      is-equal(target, 'llvm')
+      or
+        is-equal(machine-target, 'direct')
+        is-equal(machine-target, 'llvm-direct')
+        is-equal(machine-target, 'standalone')
+
+    back true
+
+  back false
+
+task is-direct-wasm-cli-dispatch, mark private
+  take target, like text
+  take machine-target, like text
+  like boolean
+
+  case is-direct-wasm-dispatch(target, machine-target)
+    back true
+
+  case
+    and
+      is-equal(target, 'wasm')
+      or
+        is-equal(machine-target, 'direct')
+        is-equal(machine-target, 'standalone')
+
+    back true
+
+  back false
+
 task glsl-profile-for, mark private
   take target, like text
   like text
 
-  fork test, is-equal(target, 'glsl-450')
-    hold back '450'
+  case is-equal(target, 'glsl-450')
+    back '450'
 
   back 'es300'
+
+task is-glsl-single-file-output, mark private
+  take output-path, like text
+  like boolean
+
+  case is-equal(output-path, '')
+    back true
+
+  back
+    or
+      ends-with(output-path, '.glsl')
+      ends-with(output-path, '.vert')
+      ends-with(output-path, '.frag')
+      ends-with(output-path, '.comp')
 
 task is-fragment-target, mark private
   take target, like text
@@ -1223,8 +1286,8 @@ task is-fragment-target, mark private
   walk fragment-targets()
     take one, like text
 
-    fork test, is-equal(one, target)
-      hold back true
+    case is-equal(one, target)
+      back true
 
   back false
 
@@ -1232,16 +1295,18 @@ task fragment-name, mark private
   take target, like text
   like text
 
-  fork test, is-equal(target, 'wgsl')
-    hold back 'WGSL'
-  fork test, is-equal(target, 'glsl-450')
-    hold back 'GLSL 450'
-  fork test, is-glsl-target(target)
-    hold back 'GLSL ES 3.00'
-  fork test, is-equal(target, 'swiftui')
-    hold back 'SwiftUI'
-  fork test, is-equal(target, 'compose')
-    hold back 'Jetpack Compose'
+  case is-equal(target, 'wgsl')
+    back 'WGSL'
+  case is-equal(target, 'glsl-450')
+    back 'GLSL 450'
+  case is-glsl-target(target)
+    back 'GLSL ES 3.00'
+  case is-equal(target, 'swiftui')
+    back 'SwiftUI'
+  case is-equal(target, 'compose')
+    back 'Jetpack Compose'
+  case or(is-equal(target, 'llvm-ir'), is-equal(target, 'llvm'))
+    back 'LLVM IR'
 
   back 'HVM'
 
@@ -1249,16 +1314,141 @@ task fragment-holds, mark private
   take target, like text
   like text
 
-  fork test
-    or
-      is-equal(target, 'wgsl')
-      is-glsl-target(target)
-    hold
-      back 'numbers, booleans, arithmetic, branches and loops over them, and calls'
-  fork test, is-mobile-native-target(target)
-    hold back 'views, reactive state, routes, and styles'
+  case or(is-equal(target, 'wgsl'), is-glsl-target(target))
+    back 'numbers, booleans, arithmetic, branches and loops over them, and calls'
+  case is-mobile-native-target(target)
+    back 'views, reactive state, routes, forms, bindings, tasks, and styles'
+  case or(is-equal(target, 'llvm-ir'), is-equal(target, 'llvm'))
+    back 'numeric scalars, control flow, recursion, and flat or tagged records'
 
   back 'numbers, booleans, arithmetic, branches and recursion, each task one returned value'
+
+task discover-look-source, mark private
+  take root, like text
+  take entry-file, like text
+  like text
+
+  firm entry-dir, directory(entry-file)
+  firm entry-stem, stem-of(entry-file)
+  flex candidates, make list
+
+  candidates.push(path-join(entry-dir, '{entry-stem}.look'))
+  candidates.push(path-join(entry-dir, '{entry-stem}.look.term'))
+  candidates.push(path-join(entry-dir, '{entry-stem}.look.tree'))
+  candidates.push(path-join(entry-dir, 'look.term'))
+  candidates.push(path-join(entry-dir, 'look.tree'))
+  candidates.push(path-join(entry-dir, 'style.term'))
+  candidates.push(path-join(root, path-join('code', path-join('style', 'look.term'))))
+  candidates.push(path-join(root, path-join('code', path-join('style', 'look.tree'))))
+  candidates.push(path-join(root, path-join('view', path-join('style', 'look.term'))))
+  candidates.push(path-join(root, path-join('view', path-join('style', 'look.tree'))))
+  candidates.push(path-join(root, path-join('code', 'look.term')))
+  candidates.push(path-join(root, path-join('code', 'look.tree')))
+  candidates.push(path-join(root, path-join('code', 'style.term')))
+  candidates.push(path-join(root, 'look.term'))
+  candidates.push(path-join(root, 'look.tree'))
+  candidates.push(path-join(root, 'style.term'))
+  candidates.push(path-join(root, 'style.look'))
+
+  walk candidates
+    take candidate
+    case path-exists(candidate)
+      back read-whole(candidate)
+
+  back ''
+
+task refuse-shader-diagnostics, mark private
+  take diagnostics, like list, like shader-diagnostic
+  take backend-label, like text
+  take input-file, like text
+  take file, like text
+  take text, like text
+  like emitted
+
+  flex refusals, like list, like diagnostic
+    make list
+
+  walk diagnostics
+    take diag, like shader-diagnostic
+    flex diag-file, file
+
+    sift diag.span.file
+      case some
+        take named
+        save diag-file, named
+      case none
+        save diag-file, file
+
+    flex hint-val, like maybe, like text
+      make none
+
+    case is-unequal(diag.hint, '')
+      save hint-val, make some, diag.hint
+
+    firm asked
+      make diagnostic-input
+        bind file, diag-file
+        bind span, diag.span
+        bind message, make some, diag.message
+        bind hint, hint-val
+
+    refusals.push
+      diagnose
+        make not-implemented
+        asked
+
+  case is-equal(refusals.length, 0)
+    back refused-with('{backend-label} emission failed for {input-file}')
+
+  back refused(refusals, file, text)
+
+task refuse-fragment-gaps, mark private
+  take gaps, like list, like fragment-gap
+  take target, like text
+  take file, like text
+  take text, like text
+  like emitted
+
+  firm name, fragment-name(target)
+  firm holds, fragment-holds(target)
+
+  # one refusal per construct and place
+  flex seen, make hash
+  flex refusals, like list, like diagnostic
+    make list
+
+  walk gaps
+    take gap, like fragment-gap
+    firm key, gap-key(gap)
+    case seen.has(key)
+      turn next
+
+    seen.set(key, true)
+
+    flex at, no-span()
+
+    sift gap.span
+      case some
+        take found
+        save at, found
+      case none
+        save at, no-span()
+
+    firm asked
+      make diagnostic-input
+        bind file, gap-file(gap, file)
+        bind span, at
+        bind message, make some, '{gap.form} is outside what {name} lowers: {holds}'
+        bind hint
+          make some
+            'keep the part that runs on {name} to that fragment, or emit this program for node, rust, swift or kotlin'
+
+    refusals.push
+      diagnose
+        make not-implemented
+        asked
+
+  back refused(refusals, file, text)
 
 task no-span, mark private
   like span
@@ -1310,150 +1500,124 @@ task gap-file, mark private
     case none
       back file
 
-# the program's source for WGSL, GLSL or HVM, or a refusal
-# naming each construct outside the fragment and where it is
+# the program's source for WGSL, GLSL, SwiftUI, Compose, direct
+# LLVM IR, or HVM, or a refusal naming each construct outside
+# the fragment and where it is
 task emit-fragment
   take input, like program-emit
   like emitted
 
   firm file, resolve-path(input.root, input.file)
 
-  fork test, not(path-exists(file))
-    hold back refused-with('no such file: {input.file}')
+  case not(path-exists(file))
+    back refused-with('no such file: {input.file}')
 
   firm text, read-whole(file)
   firm result, compile-entry(input.root, file, text, 'node')
 
-  fork test, not(result.ok)
-    hold back refused(result.diagnostics, file, text)
+  case not(result.ok)
+    back refused(result.diagnostics, file, text)
 
-  fork test, is-mobile-native-target(input.target)
-    hold
-      flex mobile-code, ''
+  case is-mobile-native-target(input.target)
+    firm look-source, discover-look-source(input.root, file)
+    flex mobile-out, emit-compose-app(result.program, look-source)
 
-      fork test, is-equal(input.target, 'swiftui')
-        hold
-          firm mobile-out, emit-swiftui-app(result.program, '')
-          save mobile-code, mobile-out.code
-        miss
-          firm mobile-out, emit-compose-app(result.program, '')
-          save mobile-code, mobile-out.code
+    case is-equal(input.target, 'swiftui')
+      save mobile-out, emit-swiftui-app(result.program, look-source)
 
-      firm made, emitted-text(mobile-code)
-      save made.warnings, entry-warnings(result.warnings, file, text)
+    case is-above(mobile-out.gaps.length, 0)
+      back refuse-fragment-gaps(mobile-out.gaps, input.target, file, text)
 
-      back made
+    firm made, emitted-text(mobile-out.code)
+    save made.warnings, entry-warnings(result.warnings, file, text)
 
-  fork test, is-glsl-target(input.target)
-    hold
-      firm profile, glsl-profile-for(input.target)
-      firm glsl-out, emit-glsl(result.program, profile)
+    back made
 
-      fork test, glsl-out.ok
-        hold
-          firm made, emitted-text(glsl-out.code)
-          save made.warnings, entry-warnings(result.warnings, file, text)
+  case is-glsl-target(input.target)
+    firm profile, glsl-profile-for(input.target)
+    flex glsl-out, emit-glsl(result.program, profile)
 
-          back made
+    case is-unequal(input.stage-filter, '')
+      save glsl-out, select-glsl-stage(glsl-out, input.stage-filter)
 
-      flex glsl-refusals, like list, like diagnostic
+    case not(glsl-out.ok)
+      back refuse-shader-diagnostics(glsl-out.diagnostics, fragment-name(input.target), input.file, file, text)
+
+    case
+      and
+        is-above(glsl-out.stages.length, 1)
+        not(is-glsl-single-file-output(input.output-file))
+
+      flex stage-files, like list, like list, like text
         make list
+      flex first-file, ''
 
-      walk glsl-out.diagnostics
-        take diag, like shader-diagnostic
-        flex diag-file, file
+      walk glsl-out.stages
+        take stage-entry, like glsl-stage-output
+        firm stage-file, '{shader-snake(stage-entry.name)}{glsl-stage-extension(stage-entry.stage)}'
 
-        sift diag.span.file
-          case some
-            take named
-            save diag-file, named
-          case none
-            save diag-file, file
+        case is-equal(first-file, '')
+          save first-file, stage-file
 
-        flex hint-val, like maybe, like text
-          make none
+        flex pair, make list
+        pair.push(stage-file)
+        pair.push(ended(stage-entry.code))
+        stage-files.push(pair)
 
-        fork test, is-unequal(diag.hint, '')
-          hold
-            save hint-val, make some, diag.hint
+      firm stage-units
+        make units-emitted
+          bind main, first-file
+          bind files, stage-files
 
-        firm asked
-          make diagnostic-input
-            bind file, diag-file
-            bind span, diag.span
-            bind message, make some, diag.message
-            bind hint, hint-val
+      back
+        make emitted
+          bind ok, true
+          bind source, glsl-out.code
+          bind files, make some, stage-units
+          bind errors, make list
+          bind warnings, entry-warnings(result.warnings, file, text)
 
-        push glsl-refusals
-          diagnose
-            make not-implemented
-            asked
+    firm made, emitted-text(glsl-out.code)
+    save made.warnings, entry-warnings(result.warnings, file, text)
 
-      fork test, is-equal(glsl-refusals.length, 0)
-        hold
-          back refused-with('GLSL emission failed for {input.file}')
+    back made
 
-      back refused(glsl-refusals, file, text)
+  case is-equal(input.target, 'wgsl')
+    firm shader-module, lower-to-shader-ir(result.program)
+    firm wgsl-out, emit-wgsl-from-shader-ir(shader-module)
+
+    case not(wgsl-out.ok)
+      back refuse-shader-diagnostics(wgsl-out.diagnostics, 'WGSL', input.file, file, text)
+
+    firm made, emitted-text(wgsl-out.code)
+    save made.warnings, entry-warnings(result.warnings, file, text)
+
+    back made
+
+  case or(is-equal(input.target, 'llvm-ir'), is-equal(input.target, 'llvm'))
+    flex llvm-gaps, like list, like fragment-gap
+      make list
+    firm llvm-source, emit-llvm-ir(result.program, llvm-gaps)
+
+    case is-above(llvm-gaps.length, 0)
+      back refuse-fragment-gaps(llvm-gaps, 'llvm-ir', file, text)
+
+    firm made, emitted-text(llvm-source)
+    save made.warnings, entry-warnings(result.warnings, file, text)
+
+    back made
 
   flex gaps, like list, like fragment-gap
     make list
-  flex source, ''
+  firm source, emit-hvm(result.program, gaps)
 
-  fork test, is-equal(input.target, 'wgsl')
-    hold
-      save source, emit-wgsl(result.program, gaps)
-    miss
-      save source, emit-hvm(result.program, gaps)
+  case is-above(gaps.length, 0)
+    back refuse-fragment-gaps(gaps, input.target, file, text)
 
-  fork test, is-equal(gaps.length, 0)
-    hold
-      firm made, emitted-text(source)
-      save made.warnings, entry-warnings(result.warnings, file, text)
+  firm made, emitted-text(source)
+  save made.warnings, entry-warnings(result.warnings, file, text)
 
-      back made
-
-  firm name, fragment-name(input.target)
-  firm holds, fragment-holds(input.target)
-
-  # one refusal per construct and place
-  flex seen, make hash
-  flex refusals, like list, like diagnostic
-    make list
-
-  walk gaps
-    take gap, like fragment-gap
-    firm key, gap-key(gap)
-    fork test, seen.has(key)
-      hold turn next
-
-    save seen.{key}, true
-
-    # the gap's span is a Term maybe: sifted here, never handed
-    # to a host `??` (decision 136)
-    flex at, no-span()
-
-    sift gap.span
-      case some
-        take found
-        save at, found
-      case none
-        save at, no-span()
-
-    firm asked
-      make diagnostic-input
-        bind file, gap-file(gap, file)
-        bind span, at
-        bind message, make some, '{gap.form} is outside what {name} lowers: {holds}'
-        bind hint
-          make some
-            'keep the part that runs on {name} to that fragment, or emit this program for node, rust, swift or kotlin'
-
-    push refusals
-      diagnose
-        make not-implemented
-        asked
-
-  back refused(refusals, file, text)
+  back made
 
 # ---- the command ----
 # an item as the run reports it, the clock now
@@ -1705,39 +1869,76 @@ task ended, mark private
 
   back '{source}\n'
 
-# a fragment target: the program's source for WGSL or HVM, or a
-# refusal naming each construct outside the fragment
+task write-stage-files, mark private
+  take units, like units-emitted
+  take input, like emit-call-ask
+  take started, like number
+  like void
+
+  firm folder, resolve-path(input.root, given(input.out))
+  make-folder(folder)
+
+  flex written-count, 0
+  flex total-bytes, 0
+
+  walk units.files
+    take pair, like list, like text
+    firm stage-path, path-join(folder, pair.get(0))
+    firm stage-text, pair.get(1)
+    save total-bytes, add(total-bytes, bytes-length(text-bytes(stage-text)))
+
+    case write-text-if-changed(stage-path, stage-text)
+      save written-count, add(written-count, 1)
+
+  flex counts, make list
+  counts.push(count(units.files.length, 'stages', 'stage'))
+  counts.push(count(written-count, 'written', 'written'))
+
+  flex fields, make list
+  fields.push(location(show-path(folder, input.root)))
+
+  firm item, item-of('done', 'step', 'emit', input.target, fields, no-facts())
+  save item.duration, subtract(now-instant().to-epoch-milliseconds(), started)
+  save item.bytes, total-bytes
+  save item.tallies, counts
+
+  report-typed(item)
+  close-typed-run
+    make run-closing
+      bind verdict, 'Emitted {input.target}'
+      bind counts, no-tallies()
+
+# a fragment target: the program's source for WGSL, GLSL,
+# SwiftUI, Compose, direct LLVM IR, or HVM, or a refusal naming
+# each construct outside the fragment
 task call-fragment, mark private
   take input, like emit-call-ask
   like void
 
   firm target, input.target
 
-  fork test
+  case
     or
       not(is-given(input.file))
       input.build
       input.run
       input.units
-    hold
-      flex subject, 'There is no file to emit'
 
-      fork test, is-given(input.file)
-        hold
-          flex flag, 'units'
+    flex subject, 'There is no file to emit'
 
-          fork test, input.run
-            hold
-              save flag, 'run'
+    case is-given(input.file)
+      flex flag, 'units'
 
-          fork test, input.build
-            hold
-              save flag, 'build'
+      case input.run
+        save flag, 'run'
 
-          save subject
-            '--{flag} is for node, rust, swift and kotlin: {target} is emitted as source'
+      case input.build
+        save flag, 'build'
 
-      fail-usage(subject, 'term make --emit {target} <file.term> [--out <path>]')
+      save subject
+        '--{flag} is for node, rust, swift and kotlin: {target} is emitted as source'
+
+    fail-usage(subject, 'term make --emit {target} <file.term> [--out <path>]')
 
   firm started, now-instant().to-epoch-milliseconds()
   firm emitted
@@ -1746,19 +1947,26 @@ task call-fragment, mark private
         bind root, input.root
         bind file, given(input.file)
         bind target, target
+        bind output-file, given(input.out)
+        bind stage-filter, input.machine-target
 
-  fork test, not(emitted.ok)
-    hold
-      fail-refused(emitted, input.root)
+  case not(emitted.ok)
+    fail-refused(emitted, input.root)
 
   report-warnings(emitted, input.root)
-  write-source
-    bind source, ended(emitted.source)
-    bind subject, target
-    bind out, input.out
-    bind root, input.root
-    bind started, started
-    bind source-map-json, make none
+
+  sift emitted.files
+    case some
+      take stage-units
+      write-stage-files(stage-units, input, started)
+    case none
+      write-source
+        bind source, ended(emitted.source)
+        bind subject, target
+        bind out, input.out
+        bind root, input.root
+        bind started, started
+        bind source-map-json, make none
 
 # LLVM IR and WebAssembly, through the program's Rust
 # (call/code/native-build.ts `buildThroughRust`)
@@ -2146,8 +2354,8 @@ task call-emit, mark async
       bind facts, facts
       bind counts, no-tallies()
 
-  fork test, is-machine-emit-mode(input.target)
-    hold
+  fork
+    case is-machine-emit-mode(input.target)
       call-emit-machine
         make machine-cli-ask
           bind root, input.root
@@ -2161,32 +2369,46 @@ task call-emit, mark async
           bind main, input.main
           bind profile, input.profile
         wait true
+
+    case is-direct-wasm-cli-dispatch(input.target, input.machine-target)
+      flex resolved-wasm-target, input.machine-target
+      case or(is-equal(resolved-wasm-target, 'direct'), is-equal(resolved-wasm-target, 'standalone'))
+        save resolved-wasm-target, 'wasm32-core'
+
+      call-emit-wasm
+        make wasm-cli-ask
+          bind root, input.root
+          bind file, input.file
+          bind mode, input.target
+          bind target-name, resolved-wasm-target
+          bind output-path, input.out
+          bind main-entry, input.main
+          bind padded-slots, false
+          bind slot-capacity, 256
+          bind include-math-leaves, false
+          bind run-after-build, input.run
+        wait true
+
+    case is-direct-llvm-dispatch(input.target, input.machine-target)
+      call-fragment
+        make emit-call-ask
+          bind root, input.root
+          bind file, input.file
+          bind target, 'llvm-ir'
+          bind out, input.out
+          bind units, input.units
+          bind build, input.build
+          bind run, input.run
+          bind main, input.main
+          bind profile, input.profile
+          bind source-map, input.source-map
+          bind machine-target, ''
+
+    case is-fragment-target(input.target)
+      call-fragment(input)
+
+    case or(is-equal(input.target, 'llvm'), is-equal(input.target, 'wasm'))
+      call-through-rust(input)
+
     miss
-      fork test, is-direct-wasm-dispatch(input.target, input.machine-target)
-        hold
-          call-emit-wasm
-            make wasm-cli-ask
-              bind root, input.root
-              bind file, input.file
-              bind mode, input.target
-              bind target-name, input.machine-target
-              bind output-path, input.out
-              bind main-entry, input.main
-              bind padded-slots, false
-              bind slot-capacity, 256
-              bind include-math-leaves, false
-              bind run-after-build, input.run
-            wait true
-        miss
-          fork test, is-fragment-target(input.target)
-            hold
-              call-fragment(input)
-            miss
-              fork test
-                or
-                  is-equal(input.target, 'llvm')
-                  is-equal(input.target, 'wasm')
-                hold
-                  call-through-rust(input)
-                miss
-                  call-native(input)
+      call-native(input)

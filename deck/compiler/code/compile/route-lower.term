@@ -90,8 +90,18 @@ load ./node
   find statement-branch
   find type
 
-load ./node/query
-  find variable-name-of
+# Read the identifier from a variable expression, or '' for any
+# other expression kind. Kept local so route lowering does not
+# drag reflective AST child-walkers into its closure.
+task variable-name-of, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      take name, name variable-name
+      back variable-name
+    miss back ''
 
 # Whether a route targets a ClueSurf single-verb `!` action
 # segment (`hook /notes/:id/edit!`,
@@ -2822,19 +2832,44 @@ task route-has-proxy
     case none
       back false
 
+# Preserve the enclosing statement's file path on synthesized
+# spans whenever `primary.file` is absent or empty.
+task span-with-file, mark private
+  take primary, like span
+  take fallback, like span
+  like span
+
+  sift primary.file
+    case some
+      take named
+
+      fork
+        case is-unequal(named, '')
+          back primary
+    case none
+      0
+
+  back
+    make span
+      bind start, primary.start
+      bind end, primary.end
+      bind file, fallback.file
+
 task collect-flattened-dock-routes
   take route, like dock-route
   take parent-path, like text
+  take parent-span, like span
   take all-docks, like list, like dock-route
   take dispatch-docks, like list, like dock-route
   like void
   mark private
   mark roam
 
-  flex full-path, join-dock-paths(parent-path, route.path)
+  firm full-path, join-dock-paths(parent-path, route.path)
+  firm route-located-span, span-with-file(route.span, parent-span)
   flex empty-children, like list, like dock-route
     make list
-  flex flattened
+  firm flattened
     make dock-route
       bind path, full-path
       bind aliases, route.aliases
@@ -2850,17 +2885,16 @@ task collect-flattened-dock-routes
       bind sends, route.sends
       bind hooks, route.hooks
       bind children, empty-children
-      bind span, route.span
+      bind span, route-located-span
 
   all-docks.push(flattened)
 
-  fork test, is-dispatchable-web-route(flattened)
-    hold
-      dispatch-docks.push(flattened)
+  case is-dispatchable-web-route(flattened)
+    dispatch-docks.push(flattened)
 
   walk route.children
     take child
-    collect-flattened-dock-routes(child, full-path, all-docks, dispatch-docks)
+    collect-flattened-dock-routes(child, full-path, route-located-span, all-docks, dispatch-docks)
 
 task lower-routes
   take program, like list, like statement
@@ -2895,30 +2929,30 @@ task lower-routes
 
   walk program
     take one
-    push(all-known, one)
+    all-known.push(one)
 
-    fork test, is-web-route(one)
-      hold
-        sift one
-          case dock
-            collect-flattened-dock-routes(route, '', all-dock-routes, dispatch-routes)
-          miss 0
+    case is-web-route(one)
+      sift one
+        case dock
+          collect-flattened-dock-routes(route, '', span, all-dock-routes, dispatch-routes)
+        miss 0
 
     sift one
       case function
-        fork test, async
-          hold
-            save async-fns.{name}, true
+        case async
+          save async-fns.{name}, true
       miss 0
 
-  fork test, is-equal(dispatch-routes.length, 0)
-    hold back program
+  case is-equal(dispatch-routes.length, 0)
+    back program
 
-  flex first-route, get(dispatch-routes, 0)
-  flex at, first-route.span
+  firm first-route, get(dispatch-routes, 0)
+  firm at, first-route.span
   flex branches, make list
   flex has-server-load, false
   flex has-client-load, false
+  flex has-any-load, false
+  flex needs-method, false
   flex has-nested-layouts, false
   flex needs-async, false
   flex has-wildcard, false
@@ -2990,45 +3024,41 @@ task lower-routes
       hold
         save has-wildcard, true
 
-    fork test, has-load-directive(route)
-      hold
-        fork test, server-env
-          hold
-            save has-server-load, true
+    case has-load-directive(route)
+      save has-any-load, true
 
-        fork test, not(browser-env)
-          hold
-            sift directive-named(route, 'load')
-              case some
-                take load-expr
-                flex load-fn, variable-name-of(load-expr)
+      case server-env
+        save has-server-load, true
 
-                fork test
-                  and
-                    is-unequal(load-fn, '')
-                    async-fns.has(load-fn)
-                  hold
-                    save needs-async, true
+      case not(browser-env)
+        sift directive-named(route, 'load')
+          case some
+            take load-expr
+            firm load-fn, variable-name-of(load-expr)
 
-              case none
-                0
+            case and(is-unequal(load-fn, ''), async-fns.has(load-fn))
+              save needs-async, true
 
-        fork test, browser-env
-          hold
-            save has-client-load, true
-            save needs-async, true
+          case none
+            0
 
-            sift directive-named(route, 'load')
-              case some
-                take load-expr
-                flex load-fn, variable-name-of(load-expr)
+      case is-browser-env(env)
+        save has-client-load, true
+        save needs-async, true
 
-                fork test, is-unequal(load-fn, '')
-                  hold
-                    save stripped-fns.{load-fn}, true
+        sift directive-named(route, 'load')
+          case some
+            take load-expr
+            firm load-fn, variable-name-of(load-expr)
 
-              case none
-                0
+            case is-unequal(load-fn, '')
+              save stripped-fns.{load-fn}, true
+
+          case none
+            0
+
+    case and(not(browser-env), not(is-api-route(route)))
+      save needs-method, true
 
     fork test, browser-env
       hold
@@ -3092,7 +3122,7 @@ task lower-routes
       hold
         save has-nested-layouts, true
 
-    push(branches, branch-of(route, at, env, async-fns, layout-chain))
+    branches.push(branch-of(route, route.span, env, async-fns, layout-chain))
 
   # the types the dispatcher and the boot are checked at, so
   # every backend emits them typed rather than inferred. Text
@@ -3126,12 +3156,16 @@ task lower-routes
   # merged program holds elsewhere
   flex guarded-body, make list
 
-  push guarded-body
+  guarded-body.push
     local('path', call-of('read-route-path', one-value(variable('request', at)), at), at)
-  push guarded-body
-    local('route-url', call-of('read-route-url', one-value(variable('request', at)), at), at)
-  push guarded-body
-    local('method', call-of('read-route-method', one-value(variable('request', at)), at), at)
+
+  case has-any-load
+    guarded-body.push
+      local('route-url', call-of('read-route-url', one-value(variable('request', at)), at), at)
+
+  case needs-method
+    guarded-body.push
+      local('method', call-of('read-route-method', one-value(variable('request', at)), at), at)
 
   fork test, is-above(branches.length, 0)
     hold
@@ -3262,12 +3296,13 @@ task lower-routes
   push(boot-params, parameter('port', number-type))
 
   flex boot-generics, make list
-  flex boot
+  firm boot
     make statement.function
       bind name, 'boot'
       bind params, boot-params
       bind body, boot-body
       bind generics, boot-generics
+      bind roam, true
       bind span, at
 
   # drop the route statements (and on browser, any stripped

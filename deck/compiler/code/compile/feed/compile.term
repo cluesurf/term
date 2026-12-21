@@ -89,6 +89,26 @@ load @term/base/float
 load ../../base/collection-helpers
   find add-text
 
+load @term/grammar/stream
+  find default-want-projection
+  find want-projection
+
+load ../mint/fused-stream
+  find compile-fused-streaming-tree
+  find default-fused-stream-configuration
+  find extract-top-level-want
+  find full, name parse-mode-full
+  find fused-stream-configuration
+  find has-fused-stream-directives
+  find parse-kind
+  find select, name parse-mode-select
+  find stream, name parse-mode-stream
+  find stream-select, name parse-mode-stream-select
+
+load ../mint/text-mint
+  find compile-text-mint-source
+  find default-text-mint-configuration
+
 # ---- the values ----
 form feed-rule
   mark tag, name kind
@@ -174,6 +194,16 @@ form feed-rule
     link base, like node
     link head, like node
     link children, like list, like feed-rule
+  # a fused streaming/selective grammar tree compiled through
+  # `compile/mint/fused-stream`
+  case stream-tree
+    link tree, like root-node
+    link has-want, like boolean
+    link want, like want-projection
+  # a text PEG `mint` source block compiled through
+  # `compile/mint/text-mint`
+  case text-mint-tree
+    link source-text, like text
 
 form feed-arg
   link name, like text
@@ -2098,21 +2128,67 @@ task read-feed-mine-grammar
   walk top-groups(expanded-tree)
     take group
 
-    fork test, not(headed(group, 'mine'))
-      hold turn next
+    case not(headed(group, 'mine'))
+      turn next
 
     sift word-in(kid-at(kids-in(group), 1))
       case some
         take name
 
-        fork test, is-equal(name, '')
-          hold turn next
+        case is-equal(name, '')
+          turn next
 
         firm rules, read-rules(groups-only(siblings-of(group)))
-        save grammar.{name}, merge-sends(rules)
+        grammar.set(name, merge-sends(rules))
 
       case none
-        firm nothing, 0
+        void
+
+  # Detect multi-mode streaming/selective directives (`mark stream`,
+  # `mark emit`, `mark seek`, `mark body`, `mark nested`, `want`)
+  # and inline `mint` text-PEG rules so `term build` dispatches them
+  # cleanly to `compile/mint/fused-stream` and `compile/mint/text-mint`.
+  case has-fused-stream-directives(expanded-tree)
+    flex found-want, false
+    flex resolved-want, default-want-projection()
+
+    sift extract-top-level-want(expanded-tree)
+      case some
+        take value, name parsed-want
+        save found-want, true
+        save resolved-want, parsed-want
+      case none
+        void
+
+    flex stream-entries, like list, like feed-rule
+      make list
+    firm stream-rule
+      make stream-tree
+        bind tree, expanded-tree
+        bind has-want, found-want
+        bind want, resolved-want
+
+    stream-entries.push(stream-rule)
+    grammar.set('__fused_stream__', stream-entries)
+
+  flex mint-blocks, like list, like text
+    make list
+
+  walk top-groups(expanded-tree)
+    take group
+
+    case headed(group, 'mint')
+      mint-blocks.push(print-node(group, 0))
+
+  case is-above(mint-blocks.length, 0)
+    flex mint-entries, like list, like feed-rule
+      make list
+    firm mint-rule
+      make text-mint-tree
+        bind source-text, mint-blocks.join('\n\n')
+
+    mint-entries.push(mint-rule)
+    grammar.set('__text_mint__', mint-entries)
 
   back grammar
 
@@ -2179,6 +2255,10 @@ task kind-word, mark private
       back 'start'
     case check
       back 'check'
+    case stream-tree
+      back 'stream-tree'
+    case text-mint-tree
+      back 'text-mint-tree'
 
 form substrate-seen, mark shared
   link byte, like boolean
@@ -2219,6 +2299,28 @@ task feed-mine-substrate
       like list, like feed-rule
   like text
 
+  case grammar.has('__fused_stream__')
+    firm stream-rules, grammar.get('__fused_stream__')
+
+    case is-above(stream-rules.length, 0)
+      firm first-stream, stream-rules.get(0)
+
+      sift first-stream
+        case stream-tree
+          take has-want
+
+          case has-want
+            back 'stream-select'
+
+          back 'stream'
+        miss
+          back 'stream'
+
+    back 'stream'
+
+  case and(grammar.has('__text_mint__'), is-equal(grammar.length(), 1))
+    back 'text-peg'
+
   firm seen
     make substrate-seen
       bind byte, false
@@ -2228,10 +2330,10 @@ task feed-mine-substrate
     take rules
     substrate-walk(rules, seen)
 
-  fork test, is-equal(seen.byte, seen.text)
-    hold back ''
-  fork test, seen.byte
-    hold back 'byte'
+  case is-equal(seen.byte, seen.text)
+    back ''
+  case seen.byte
+    back 'byte'
 
   back 'text'
 
@@ -2464,6 +2566,9 @@ task feed-mine-faults
   like list, like text
 
   flex out, make list
+
+  case has-fused-stream-directives(tree)
+    back out
 
   walk top-groups(tree)
     take group
@@ -2833,6 +2938,26 @@ task fresh-feed-state
       bind helper-count, 0
       bind conversions, make hash
 
+task parse-kind-for-substrate, mark private
+  take substrate, like text
+  take has-want, like boolean
+  like parse-kind
+
+  sift substrate
+    case 'full'
+      back make parse-mode-full
+    case 'select'
+      back make parse-mode-select
+    case 'stream-select'
+      back make parse-mode-stream-select
+    case 'stream'
+      back make parse-mode-stream
+    miss
+      case has-want
+        back make parse-mode-stream-select
+
+      back make parse-mode-stream
+
 task compile-feed-mine
   take grammar
     like hash
@@ -2843,50 +2968,130 @@ task compile-feed-mine
   take extra-imports, like list, like text
   like text
 
+  flex inline-mint-source, ''
+
+  case grammar.has('__text_mint__')
+    firm mint-rules, grammar.get('__text_mint__')
+
+    case is-above(mint-rules.length, 0)
+      firm first-mint, mint-rules.get(0)
+
+      sift first-mint
+        case text-mint-tree
+          take source-text
+          save inline-mint-source, source-text
+        miss
+          void
+
+  case grammar.has('__fused_stream__')
+    firm stream-rules, grammar.get('__fused_stream__')
+
+    case is-above(stream-rules.length, 0)
+      firm first-stream, stream-rules.get(0)
+
+      sift first-stream
+        case stream-tree
+          take tree, name stream-root
+          take has-want
+          take want, name parsed-want
+          firm selected-kind, parse-kind-for-substrate(substrate, has-want)
+          firm configuration
+            make fused-stream-configuration
+              bind module-name, 'stream'
+              bind entry-rule, ''
+              bind kind, selected-kind
+              bind want, parsed-want
+              bind emit-comments, true
+          firm fused-outcome
+            compile-fused-streaming-tree
+              bind tree, stream-root
+              bind mint-source, inline-mint-source
+              bind configuration, configuration
+
+          case not(fused-outcome.okay)
+            flex failure-message, 'fused streaming grammar compilation failed'
+
+            case is-above(fused-outcome.diagnostics.length, 0)
+              save failure-message, fused-outcome.diagnostics.get(0).message
+
+            halt '{failure-message}'
+
+          case is-above(extra-imports.length, 0)
+            firm imports-block, extra-imports.join('\n')
+            back '{imports-block}\n{fused-outcome.source-text}'
+
+          back fused-outcome.source-text
+
+        miss
+          void
+
+  case and(is-unequal(inline-mint-source, ''), is-equal(substrate, 'text-peg'))
+    firm mint-outcome
+      compile-text-mint-source
+        bind source, inline-mint-source
+        bind configuration, default-text-mint-configuration()
+
+    sift mint-outcome
+      case okay
+        take value, name generated-mint
+        back generated-mint
+      case error
+        take value, name mint-diagnostics
+        flex failure-message, 'text PEG mint compilation failed'
+
+        case is-above(mint-diagnostics.length, 0)
+          save failure-message, mint-diagnostics.get(0).message
+
+        halt '{failure-message}'
+
   firm state, fresh-feed-state()
   firm ops, ops-of(substrate)
   flex lines, make list
 
-  push(lines, 'load {cursor-import-path}')
+  lines.push('load {cursor-import-path}')
 
   walk ops.imports
     take line
-    push(lines, '  {line}')
+    lines.push('  {line}')
 
-  push(lines, '')
-  push(lines, 'load @term/base/code/list')
-  push(lines, '  find push')
-  push(lines, '  find size')
-  push(lines, '  find join')
-  push(lines, '')
-  push(lines, 'load @term/base/code/maybe')
-  push(lines, '  find unwrap-or')
-  push(lines, '')
-  push(lines, 'load @term/base/code/boolean')
-  push(lines, '  find and')
-  push(lines, '  find not')
-  push(lines, '')
+  lines.push('')
+  lines.push('load @term/base/code/list')
+  lines.push('  find push')
+  lines.push('  find size')
+  lines.push('  find join')
+  lines.push('')
+  lines.push('load @term/base/code/maybe')
+  lines.push('  find unwrap-or')
+  lines.push('')
+  lines.push('load @term/base/code/boolean')
+  lines.push('  find and')
+  lines.push('  find not')
+  lines.push('')
   push-all(lines, extra-imports)
 
   flex helpers, make list
 
   walk grammar.keys()
     take name
+
+    case or(is-equal(name, '__fused_stream__'), is-equal(name, '__text_mint__'))
+      turn next
+
     save state.helper-rule, name
     save state.helper-count, 0
     flex rule-lines, make list
 
     compile-named-rule name, grammar.get(name), ops, grammar, state, rule-lines, helpers
     push-all(lines, rule-lines)
-    push(lines, '')
+    lines.push('')
 
   flex all, make list
 
   push-all(all, helpers)
-  push(all, '')
+  all.push('')
   push-all(all, lines)
 
-  back join(all, '\n')
+  back all.join('\n')
 
 task next-helper, mark private
   take state, like feed-state

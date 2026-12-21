@@ -37,6 +37,9 @@ load @term/base/ordering
 load @term/base/text
   find substring
 
+load @term/base/text/unicode
+  find to-runes
+
 load @term/base/integer/big
   find big-integer
   find big-from-number
@@ -73,6 +76,11 @@ form sparse-row
 form farkas-multiplier
   link row-index, like number
   link weight, like big-integer
+
+form rational-farkas-multiplier
+  link row-index, like number
+  link numerator, like big-integer
+  link denominator, like big-integer
 
 form cutting-plane-step
   mark tag, name kind
@@ -135,6 +143,87 @@ task big-is-one, mark private
   like boolean
 
   back is-equal(big-compare(value, big-one-value()), 0)
+
+# Validate and parse a strict arbitrary-precision decimal integer
+# (`^-?[0-9]+$`) without passing through IEEE-754 `number`.
+task parse-exact-big-integer
+  take raw, like text
+  like maybe, like big-integer
+
+  firm codes, to-runes(raw)
+
+  case is-equal(codes.length, 0)
+    back make none
+
+  flex saw-digit, false
+  flex position, 0
+
+  walk codes
+    take code
+
+    case and(is-equal(position, 0), is-equal(code, 45))
+      save position, add(position, 1)
+      turn next
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back make none
+
+    save saw-digit, true
+    save position, add(position, 1)
+
+  case not(saw-digit)
+    back make none
+
+  back make some, make-big-integer(raw)
+
+# Build a sparse entry directly from exact decimal text so
+# `i64`/`u64`/arbitrary-width coefficients never lose precision.
+task make-exact-sparse-entry
+  take variable, like text
+  take decimal-coefficient, like text
+  like maybe, like sparse-entry
+
+  case is-equal(variable, '')
+    back make none
+
+  sift parse-exact-big-integer(decimal-coefficient)
+    case none
+      back make none
+
+    case some
+      take parsed-coefficient
+      back
+        make some
+          make sparse-entry
+            bind variable, variable
+            bind coefficient, parsed-coefficient
+
+# Exact signed 64-bit integer range check (`-2^63 <= value <= 2^63 - 1`)
+# without IEEE-754 `2^53` rounding.
+task verify-exact-i64-bounds
+  take value, like big-integer
+  like boolean
+
+  firm minimum-i64, make-big-integer('-9223372036854775808')
+  firm maximum-i64, make-big-integer('9223372036854775807')
+
+  back
+    and
+      is-minimum(big-compare(value, minimum-i64), 0)
+      is-maximum(big-compare(value, maximum-i64), 0)
+
+# Exact unsigned 64-bit integer range check (`0 <= value <= 2^64 - 1`)
+# without IEEE-754 `2^53` rounding.
+task verify-exact-u64-bounds
+  take value, like big-integer
+  like boolean
+
+  firm maximum-u64, make-big-integer('18446744073709551615')
+
+  back
+    and
+      is-minimum(big-compare(value, big-zero-value()), 0)
+      is-maximum(big-compare(value, maximum-u64), 0)
 
 task big-absolute
   take value, like big-integer
@@ -457,6 +546,46 @@ task verify-sparse-farkas-exact
       back is-contradiction-row(derived)
     case none
       back false
+
+# verify an exact rational-weighted Farkas refutation over `inputs`
+# by clearing all positive denominators via exact arbitrary-precision
+# least common multiple in `big-integer` arithmetic (never IEEE-754 float64)
+task verify-rational-farkas-exact
+  take inputs, like list, like sparse-row
+  take multipliers, like list, like rational-farkas-multiplier
+  like boolean
+
+  firm zero, big-zero-value()
+  flex common-denominator, big-one-value()
+
+  walk multipliers
+    take multiplier
+
+    case is-maximum(big-compare(multiplier.denominator, zero), 0)
+      back false
+
+    case is-below(big-compare(multiplier.numerator, zero), 0)
+      back false
+
+    firm divisor, big-gcd-exact(common-denominator, multiplier.denominator)
+    firm scaled-step, big-divide(multiplier.denominator, divisor)
+
+    save common-denominator, big-multiply(common-denominator, scaled-step)
+
+  flex integer-multipliers, like list, like farkas-multiplier
+    make list
+
+  walk multipliers
+    take multiplier
+    firm scale-factor, big-divide(common-denominator, multiplier.denominator)
+    firm scaled-weight, big-multiply(multiplier.numerator, scale-factor)
+
+    integer-multipliers.push
+      make farkas-multiplier
+        bind row-index, multiplier.row-index
+        bind weight, scaled-weight
+
+  back verify-sparse-farkas-exact(inputs, integer-multipliers)
 
 # exact Chvatal-Gomory cut: divide all coefficients by
 # `divisor > 0` and round bound down. Refused on rational-domain
@@ -978,11 +1107,12 @@ task normalize-factor-list, mark private
   walk raw-factors
     take item
 
-    fork test
+    case
       or
         is-equal(item.variable, '')
         is-below(item.power, 0)
-      hold back make none
+        is-unequal(modulo(item.power, 1), 0)
+      back make none
     fork test, is-equal(item.power, 0)
       hold turn next
 
@@ -1878,11 +2008,13 @@ task verify-sturm-sign-exact
     hold back not(certificate.strict)
   fork test, is-maximum(big-sign-value(certificate.scale), 0)
     hold back false
-  fork test
+  case
     or
       is-below(certificate.left-multiplicity, 0)
       is-below(certificate.right-multiplicity, 0)
-    hold back false
+      is-unequal(modulo(certificate.left-multiplicity, 1), 0)
+      is-unequal(modulo(certificate.right-multiplicity, 1), 0)
+    back false
   fork test
     and
       not(certificate.bounded)

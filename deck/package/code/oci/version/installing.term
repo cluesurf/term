@@ -13,13 +13,16 @@
 # before a byte of it is inflated (step 4, check-archive-layer),
 # unpacks it under the unpacked limit (archive.tree's
 # unpack-archive, which refuses a `..` path, a link and a
-# `.term-digest` entry), writes the files into a staging folder
-# beside the destination, writes the marker `.term-digest` there
-# LAST, and renames the staging folder into place (decision 154
+# `.term-digest` entry), validates file-count and byte caps
+# against tar/zip bombs, deduplicates every file through the
+# shared content-addressed hard-link store (with atomic temp
+# staging and EXDEV copy fallback) into a staging folder beside
+# the destination, writes the marker `.term-digest` there LAST,
+# and renames the staging folder into place (decision 154
 # section 3). A folder carries a marker only when it was
 # unpacked whole, so a destination whose marker reads the
 # version's manifest digest exactly is installed already, and
-# nothing is fetched. No object store is on the install path.
+# nothing is fetched.
 #
 # What a lockfile pins, and what each pin defends against:
 #
@@ -87,11 +90,34 @@ load ../artifact-format
 load ../archive
   find archive-marker
   find archive-entry
+  find check-archive-path
   find unpack-archive
   find no-bytes
 
+load ../../file-store
+  find get-file-path
+  find init-store
+
+load ../../content-hash
+  find hash-buffer
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
 load @term/base/bytes
   find length, name length-of
+
+load @term/base/hash
+  find hash
+
+load @term/base/rune
+  find rune-to-text
+
+load @term/base/text
+  find contains
+  find starts-with
 
 load ../key-trust
   find trusted-keys
@@ -123,12 +149,23 @@ load @term/base/uuid
 load @term/base/path
   find join, name path-join
   find directory, name path-directory
+  find resolve-path
 
 load @term/base/file
   find read, name read-text
   find write, name write-text
   find write-bytes
   find move, name move-path
+
+load @term/base/file/blocking
+  find exists, name oci-path-exists
+  find list, name oci-list-directory
+  find path-entry
+  find read-bytes, name oci-read-file-bytes
+  find rename-path
+
+load @term/base/file/link
+  find make, name create-hard-link
 
 load @term/base/file/create
   find make-folder
@@ -404,38 +441,262 @@ task read-oci-version
       bind config-bytes, config-bytes
       bind trust, trust
 
-# every unpacked entry written under `root`: a directory made, a
-# file written then given 0755 when it is executable and 0644
-# otherwise, its parent folders made first. The archive's path
-# rules already refused anything that leaves `root`
+# Hard cap on the number of archive entries accepted per package
+# against inode/file-count tar bombs.
+task max-archive-files
+  like number
+
+  back 10000
+
+task is-oci-folder-entry, mark private
+  take entry, like path-entry
+  like boolean
+
+  sift entry.kind
+    case directory
+      back true
+    miss
+      back false
+
+task is-oci-file-entry, mark private
+  take entry, like path-entry
+  like boolean
+
+  sift entry.kind
+    case file
+      back true
+    miss
+      back false
+
+task remove-quietly, mark private
+  take place, like text
+  like void
+
+  fork
+    mark unsafe
+    remove-all(place)
+
+  halt take
+    take ignored
+    void
+
+task copy-folder-recursive, mark private
+  mark roam
+  take source, like text
+  take destination, like text
+  like void
+
+  make-folder(destination)
+
+  walk oci-list-directory(source)
+    take entry
+    firm from-path, path-join(source, entry.name)
+    firm to-path, path-join(destination, entry.name)
+
+    fork
+      case is-oci-folder-entry(entry)
+        copy-folder-recursive(from-path, to-path)
+      case is-oci-file-entry(entry)
+        write-bytes(to-path, oci-read-file-bytes(from-path))
+      miss
+        void
+
+# Atomically write `data` into the shared content-addressed store
+# under `~/.base/@term/code/tree/<prefix>/<sha512>` using a
+# temporary sibling file + rename, returning its store path.
+task store-bytes-atomically, mark private
+  take data, like bytes
+  like text
+
+  firm digest-hex, hash-buffer(data)
+  firm store-path, get-file-path(digest-hex)
+
+  case oci-path-exists(store-path)
+    back store-path
+
+  make-folder(path-directory(store-path))
+
+  firm temporary-path, '{store-path}.{version4()}.tmp'
+
+  fork
+    mark unsafe
+    write-bytes(temporary-path, data)
+    firm moved, rename-path(temporary-path, store-path)
+
+    case not(moved)
+      remove-quietly(temporary-path)
+
+      case not(oci-path-exists(store-path))
+        write-bytes(store-path, data)
+
+  halt take
+    take store-error
+    remove-quietly(temporary-path)
+
+    case not(oci-path-exists(store-path))
+      halt kink, store-error
+
+  back store-path
+
+# Hard-link `target-path` to the shared content-addressed store
+# copy of `data`, falling back to a direct write on EXDEV or EPERM.
+task link-file-from-store, mark private
+  take target-path, like text
+  take data, like bytes
+  take executable, like boolean
+  like void
+
+  firm store-path, store-bytes-atomically(data)
+
+  remove-quietly(target-path)
+
+  flex linked, false
+
+  fork
+    mark unsafe
+    create-hard-link
+      bind from, store-path
+      bind to, target-path
+      bind hard, true
+    save linked, true
+
+  halt take
+    take link-error
+    save linked, false
+
+  case not(linked)
+    write-bytes(target-path, data)
+
+  flex mode, 420
+
+  case executable
+    save mode, 493
+
+  write-mode(target-path, mode)
+
+# Deduplicate every file under `directory` into the shared
+# content-addressed store and replace it with a hard link,
+# falling back to a regular copy on EXDEV or EPERM.
+task link-to-store, mark roam
+  take directory, like text
+  like void
+
+  init-store()
+
+  walk oci-list-directory(directory)
+    take entry
+    firm full-path, path-join(directory, entry.name)
+
+    fork
+      case is-oci-folder-entry(entry)
+        link-to-store(full-path)
+      case is-oci-file-entry(entry)
+        firm data, oci-read-file-bytes(full-path)
+        firm store-path, store-bytes-atomically(data)
+
+        remove-quietly(full-path)
+
+        fork
+          mark unsafe
+          create-hard-link
+            bind from, store-path
+            bind to, full-path
+            bind hard, true
+
+        halt take
+          take link-error
+          write-bytes(full-path, data)
+      miss
+        void
+
+# Validate unpacked archive entries against path traversal (`..`,
+# leading `/`, `\`, `:`, NUL bytes, `.term-digest`), disallowed
+# entry kinds (symlinks, hard links, devices), duplicate paths,
+# file-count bombs, and unpacked byte-size bombs.
+task validate-archive-entries
+  take entries, like list, like archive-entry
+  take maximum-files, like number
+  take maximum-bytes, like number
+  like void
+
+  halt oci-failure
+
+  case is-above(entries.length, maximum-files)
+    halt oci-failure
+      bind thing, 'archive contains {entries.length} entries, over the limit of {maximum-files}'
+
+  firm nul-character, rune-to-text(0)
+  flex seen-paths
+    like hash
+      like text
+      like boolean
+    make hash
+  flex total-bytes, 0
+
+  walk entries
+    take entry, like archive-entry
+
+    case contains(entry.path, nul-character)
+      halt oci-failure
+        bind thing, 'archive path contains a NUL byte'
+
+    check-archive-path(entry.path)
+
+    case seen-paths.has(entry.path)
+      halt oci-failure
+        bind thing, 'archive path {entry.path} appears twice'
+
+    seen-paths.set(entry.path, true)
+
+    case and(is-unequal(entry.kind, 'file'), is-unequal(entry.kind, 'directory'))
+      halt oci-failure
+        bind thing, 'archive entry {entry.path} has disallowed kind {entry.kind}'
+
+    case is-equal(entry.kind, 'file')
+      firm entry-size, length-of(entry.bytes)
+
+      case is-above(entry-size, subtract(maximum-bytes, total-bytes))
+        halt oci-failure
+          bind thing, 'archive unpacked bytes exceed the limit of {maximum-bytes}'
+
+      save total-bytes, add(total-bytes, entry-size)
+
+# every unpacked entry written under `root`: validated against
+# path traversal and limits first, deduplicated through the
+# shared content-addressed hard-link store (with EXDEV copy
+# fallback), and confined strictly inside `root`.
 task write-entries, mark private
   take root, like text
   take entries, like list, like archive-entry
   like void
 
+  validate-archive-entries(entries, max-archive-files(), unpacked-limit())
+  init-store()
   make-folder(root)
+
+  firm resolved-root, resolve-path(root, '.')
+  firm root-prefix, '{resolved-root}/'
 
   walk entries
     take entry, like archive-entry
     firm place, path-join(root, entry.path)
-    fork test, is-equal(entry.kind, 'directory')
-      hold
+    firm resolved-place, resolve-path(resolved-root, entry.path)
+
+    case not(starts-with(resolved-place, root-prefix))
+      halt oci-failure
+        bind thing, 'archive path {entry.path} escapes install root'
+
+    fork
+      case is-equal(entry.kind, 'directory')
         make-folder(place)
       miss
         make-folder(path-directory(place))
-        write-bytes(place, entry.bytes)
-
-        flex mode, 420
-
-        fork test, entry.executable
-          hold
-            save mode, 493
-
-        write-mode(place, mode)
+        link-file-from-store(place, entry.bytes, entry.executable)
 
 # the unpacked files written into `staging`, the marker last,
-# then `staging` renamed onto `dest`. On a failure the staging
-# folder is removed before the failure is raised again
+# then `staging` renamed onto `dest` (with EXDEV recursive copy
+# fallback). On a failure the staging folder is removed before
+# the failure is raised again.
 task try-install, mark private
   take entries, like list, like archive-entry
   take digest, like text
@@ -449,7 +710,21 @@ task try-install, mark private
     write-text(path-join(staging, archive-marker()), '{digest}\n')
     make-folder(path-directory(dest))
     remove-all(dest)
-    move-path(staging, dest)
+
+    flex moved, false
+
+    fork
+      mark unsafe
+      move-path(staging, dest)
+      save moved, true
+
+    halt take
+      take move-error
+      save moved, false
+
+    case not(moved)
+      copy-folder-recursive(staging, dest)
+      remove-all(staging)
 
   halt take
     take problem
@@ -460,7 +735,7 @@ task try-install, mark private
 
     halt take
       take left
-      firm kept, 0
+      void
 
     halt kink, problem
 
