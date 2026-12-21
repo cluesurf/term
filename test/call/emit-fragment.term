@@ -49,7 +49,8 @@ task the-project
       mark '0.0.2'
       link @term/base, mark '0.0.x'
 
-  # inside both fragments: numbers, a branch, recursion
+  # inside HVM and direct LLVM IR fragments: numbers, a branch,
+  # recursion (refused by GPU shaders wgsl/glsl)
   write-file '{root}/code/fib.tree'
     role term
       task fib
@@ -61,7 +62,72 @@ task the-project
           miss
             back add(fib(subtract(n, 1)), fib(subtract(n, 2)))
 
-  # text, outside both
+  # real non-recursive GPU shader program (vertex + fragment)
+  write-file '{root}/code/shader.term'
+    role term
+      form vec4
+        link x, like float
+        link y, like float
+        link z, like float
+        link w, like float
+
+      task shade-gain
+        take level, like float
+        like float
+
+        back multiply(level, 0.5)
+
+      task vertex-main
+        take x, like float
+        like vec4
+
+        back make vec4
+          bind x, x
+          bind y, shade-gain(x)
+          bind z, 0.0
+          bind w, 1.0
+
+      task fragment-main
+        take level, like float
+        like vec4
+
+        firm scaled, shade-gain(level)
+
+        back make vec4
+          bind x, scaled
+          bind y, scaled
+          bind z, scaled
+          bind w, 1.0
+
+  # real single-stage vertex shader (pure compilable GLSL with no divider)
+  write-file '{root}/code/vertex-only.term'
+    role term
+      form vec4
+        link x, like float
+        link y, like float
+        link z, like float
+        link w, like float
+
+      task vertex-main
+        take x, like float
+        like vec4
+
+        back make vec4
+          bind x, x
+          bind y, 0.0
+          bind z, 0.0
+          bind w, 1.0
+
+  # real compute shader (WGSL and GLSL 450; refused by GLSL ES 300)
+  write-file '{root}/code/compute.term'
+    role term
+      task compute-main
+        take x, like float
+        like float
+
+        back add(x, 1.0)
+
+  # text, outside WGSL, GLSL, HVM, and direct LLVM IR
   write-file '{root}/code/greet.tree'
     role term
       task greet
@@ -101,6 +167,57 @@ task emits-fib, mark async
         fib.output
       not(marked)
 
+task emits-shader, mark async
+  take target, like text
+  take source-file, like text
+  take expected-pattern, like text
+  like boolean
+
+  firm root, the-project()
+  firm emitted
+    run-self
+      make list
+        'build'
+        '--emit'
+        target
+        source-file
+      root
+      600000
+  firm marked
+    matches
+      make pattern, '0 /\\*|SEED-UNSUPPORTED on'
+      emitted.output
+
+  back
+    and
+      is-equal(emitted.code, 0)
+      matches
+        make pattern, expected-pattern
+        emitted.output
+      not(marked)
+
+task refuses-recursion-on-gpu, mark async
+  take target, like text
+  like boolean
+
+  firm root, the-project()
+  firm fib
+    run-self
+      make list
+        'build'
+        '--emit'
+        target
+        'code/fib.tree'
+      root
+      600000
+
+  back
+    and
+      is-equal(fib.code, 1)
+      matches
+        make pattern, 'recursion'
+        fib.error
+
 task refuses-greet, mark async
   take target, like text
   like boolean
@@ -119,7 +236,7 @@ task refuses-greet, mark async
       600000
   firm outside
     matches
-      make pattern, 'outside what (WGSL|HVM) lowers'
+      make pattern, 'outside what (WGSL|GLSL|HVM|LLVM IR) lowers|not allowed inside GPU shaders'
       greet.error
   firm placed
     matches
@@ -135,6 +252,7 @@ task refuses-greet, mark async
 
 task refuses-run, mark async
   take target, like text
+  take source-file, like text
   like boolean
 
   firm root, the-project()
@@ -144,7 +262,7 @@ task refuses-run, mark async
         'build'
         '--emit'
         target
-        'code/fib.tree'
+        source-file
         '--run'
       root
       600000
@@ -156,20 +274,116 @@ task refuses-run, mark async
         make pattern, 'emitted as source'
         ran.error
 
-test 'wgsl: a numeric, recursive program emits'
-  want hold, emits-fib('wgsl')
+test 'wgsl: a real .term vertex + fragment shader emits clean Typed Shader IR WGSL'
+  want emits-shader('wgsl', 'code/shader.term', '@vertex')
+
+test 'wgsl: recursion is refused on the GPU'
+  want refuses-recursion-on-gpu('wgsl')
 
 test 'wgsl: text is refused, naming the construct and its line, and nothing is written'
-  want hold, refuses-greet('wgsl')
+  want refuses-greet('wgsl')
 
 test 'wgsl: --run is refused as usage, the target is emitted as source'
-  want hold, refuses-run('wgsl')
+  want refuses-run('wgsl', 'code/shader.term')
+
+test 'glsl: single-stage real .term shader emits pure compilable GLSL with no stage divider'
+  firm root, the-project()
+  firm emitted
+    run-self
+      make list
+        'build'
+        '--emit'
+        'glsl'
+        'code/vertex-only.term'
+      root
+      600000
+
+  want is-equal(emitted.code, 0)
+  want matches(make(pattern, '#version 300 es'), emitted.output)
+  want matches(make(pattern, 'void main\\(\\)'), emitted.output)
+  want not(matches(make(pattern, '// ---- stage:'), emitted.output))
+
+test 'glsl: multi-stage real .term shader supports --target stage selection and directory splitting'
+  firm root, the-project()
+  firm vertex-only
+    run-self
+      make list
+        'build'
+        '--emit'
+        'glsl'
+        '--target'
+        'vertex'
+        'code/shader.term'
+      root
+      600000
+
+  want is-equal(vertex-only.code, 0)
+  want matches(make(pattern, 'gl_Position'), vertex-only.output)
+  want not(matches(make(pattern, '// ---- stage:'), vertex-only.output))
+
+  firm split-run
+    run-self
+      make list
+        'build'
+        '--emit'
+        'glsl'
+        'code/shader.term'
+        '--output'
+        'out-glsl-stages'
+      root
+      600000
+
+  want is-equal(split-run.code, 0)
+  want file-exists('{root}/out-glsl-stages/vertex_main.vert')
+  want file-exists('{root}/out-glsl-stages/fragment_main.frag')
+
+test 'glsl: glsl-450 emits compute shader while glsl es300 refuses compute'
+  want emits-shader('glsl-450', 'code/compute.term', '#version 450')
+
+  firm root, the-project()
+  firm refused
+    run-self
+      make list
+        'build'
+        '--emit'
+        'glsl'
+        'code/compute.term'
+      root
+      600000
+
+  want is-equal(refused.code, 1)
+
+test 'glsl: text is refused and nothing is written'
+  want refuses-greet('glsl')
+
+test 'glsl: --run is refused as usage, the target is emitted as source'
+  want refuses-run('glsl', 'code/vertex-only.term')
+
+test 'llvm-ir: direct standalone LLVM IR emits without rustc and refuses text'
+  want emits-fib('llvm-ir')
+  want refuses-greet('llvm-ir')
+
+  firm root, the-project()
+  firm direct
+    run-self
+      make list
+        'build'
+        '--emit'
+        'llvm'
+        '--target'
+        'direct'
+        'code/fib.tree'
+      root
+      600000
+
+  want is-equal(direct.code, 0)
+  want matches(make(pattern, 'define i64 @fib'), direct.output)
 
 test 'hvm: a numeric, recursive program emits'
-  want hold, emits-fib('hvm')
+  want emits-fib('hvm')
 
 test 'hvm: text is refused, naming the construct and its line, and nothing is written'
-  want hold, refuses-greet('hvm')
+  want refuses-greet('hvm')
 
 test 'hvm: --run is refused as usage, the target is emitted as source'
-  want hold, refuses-run('hvm')
+  want refuses-run('hvm', 'code/fib.tree')

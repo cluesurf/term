@@ -2,6 +2,16 @@
 # AArch64 instructions, built on `@term/base/lace/sink` so
 # `--emit asm` produces clean, directly assemblable output.
 
+load @term/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+
 load @term/base/lace/sink
   find finish-text
   find make-text-sink
@@ -11,6 +21,9 @@ load @term/base/lace/sink
 
 load @term/base/list
   find list
+
+load @term/base/text
+  find starts-with
 
 load ./encode
   find decode-bitmask-hex
@@ -31,6 +44,159 @@ load ./form
   find reg-is-zero
   find shift-name
   find vec-lane-suffix
+
+# ---- Symbol and string escaping helpers ----
+
+task a64-hex-nibble, mark private
+  take nibble, like number
+  like text
+
+  sift nibble
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'a'
+    case 11
+      back 'b'
+    case 12
+      back 'c'
+    case 13
+      back 'd'
+    case 14
+      back 'e'
+    miss back 'f'
+
+task is-a64-symbol-byte, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(octet, 65), is-maximum(octet, 90))
+      and(is-minimum(octet, 97), is-maximum(octet, 122))
+      and(is-minimum(octet, 48), is-maximum(octet, 57))
+      is-equal(octet, 95)
+      is-equal(octet, 46)
+      is-equal(octet, 36)
+
+# Sanitize a symbol or label name for GAS/Clang AArch64 assembly
+# so hyphens and unsafe characters never break assembler parsing.
+task sanitize-a64-symbol
+  take raw-name, like text
+  like text
+
+  firm raw, from-text(raw-name)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back '_empty'
+
+  firm sink, make-text-sink()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+
+    case
+      and
+        is-equal(index, 0)
+        is-minimum(octet, 48)
+        is-maximum(octet, 57)
+
+      write-text(sink, '_')
+
+    fork
+      case is-a64-symbol-byte(octet)
+        write-text(sink, raw-name.slice(index, add(index, 1)))
+      miss
+        write-text(sink, '_')
+
+    save index, add(index, 1)
+
+  back finish-text(sink)
+
+# Escape arbitrary bytes into a GAS/Clang `.ascii` double-quoted
+# string literal with octal/hex escapes for quotes, backslashes,
+# control bytes, and non-ASCII bytes.
+task escape-a64-asm-bytes
+  take data, like bytes
+  like text
+
+  firm sink, make-text-sink()
+  firm total, bytes-length(data)
+
+  write-text(sink, '"')
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(data, index, 0)
+    firm high, bitwise-and(unsigned-shift-right(octet, 4), 15)
+    firm low, bitwise-and(octet, 15)
+
+    write-text(sink, '\\x{a64-hex-nibble(high)}{a64-hex-nibble(low)}')
+
+    save index, add(index, 1)
+
+  write-text(sink, '"')
+  back finish-text(sink)
+
+# Format raw bytes as comma-separated `.byte 0xHH` lines (up to
+# 16 bytes per line) safe for every GAS/Clang assembler.
+task write-a64-byte-directives, mark private
+  take sink, like text-sink
+  take data, like bytes
+  take start-offset, like number
+  take byte-count, like number
+  like text-sink
+
+  flex offset, 0
+
+  walk case, is-below(offset, byte-count)
+    firm line-end-raw, add(offset, 16)
+    flex line-end, line-end-raw
+
+    case is-above(line-end, byte-count)
+      save line-end, byte-count
+
+    write-text(sink, '  .byte ')
+
+    flex cursor, offset
+
+    walk case, is-below(cursor, line-end)
+      case is-above(cursor, offset)
+        write-text(sink, ', ')
+
+      firm octet, byte-at-or(data, add(start-offset, cursor), 0)
+      firm high, bitwise-and(unsigned-shift-right(octet, 4), 15)
+      firm low, bitwise-and(octet, 15)
+
+      write-text(sink, '0x{a64-hex-nibble(high)}{a64-hex-nibble(low)}')
+
+      save cursor, add(cursor, 1)
+
+    write-line(sink)
+    save offset, line-end
+
+  back sink
 
 # ---- Operand formatting helpers ----
 
@@ -284,7 +450,7 @@ task write-a64-instruction
   sift instruction
     case label
       take name
-      back write-text(sink, '{name}:')
+      back write-text(sink, '{sanitize-a64-symbol(name)}:')
 
     case add-imm
       take destination
@@ -379,8 +545,9 @@ task write-a64-instruction
       take destination
       take target
       firm dst, format-a64-reg(destination)
+      firm safe-target, sanitize-a64-symbol(target)
 
-      back write-text(sink, 'adr {dst}, {target}')
+      back write-text(sink, 'adr {dst}, {safe-target}')
 
     case adr-imm
       take destination
@@ -394,10 +561,13 @@ task write-a64-instruction
       take destination
       take symbol
       firm dst, format-a64-reg(destination)
+      firm safe-symbol, sanitize-a64-symbol(symbol)
 
-      fork test, is-macos
-        hold back write-text(sink, 'adrp {dst}, {symbol}@PAGE')
-        miss back write-text(sink, 'adrp {dst}, {symbol}')
+      fork
+        case is-macos
+          back write-text(sink, 'adrp {dst}, {safe-symbol}@PAGE')
+        miss
+          back write-text(sink, 'adrp {dst}, {safe-symbol}')
 
     case adrp-imm
       take destination
@@ -414,12 +584,13 @@ task write-a64-instruction
       take symbol
       firm dst, format-a64-reg(destination)
       firm src, format-a64-reg(source)
+      firm safe-symbol, sanitize-a64-symbol(symbol)
 
-      fork test, is-macos
-        hold
-          back write-text(sink, 'add {dst}, {src}, {symbol}@PAGEOFF')
+      fork
+        case is-macos
+          back write-text(sink, 'add {dst}, {src}, {safe-symbol}@PAGEOFF')
         miss
-          back write-text(sink, 'add {dst}, {src}, :lo12:{symbol}')
+          back write-text(sink, 'add {dst}, {src}, :lo12:{safe-symbol}')
 
     case ldr-symbol-pageoff
       take target
@@ -427,12 +598,13 @@ task write-a64-instruction
       take symbol
       firm dst, format-a64-reg(target)
       firm src, format-a64-reg(base)
+      firm safe-symbol, sanitize-a64-symbol(symbol)
 
-      fork test, is-macos
-        hold
-          back write-text(sink, 'ldr {dst}, [{src}, {symbol}@PAGEOFF]')
+      fork
+        case is-macos
+          back write-text(sink, 'ldr {dst}, [{src}, {safe-symbol}@PAGEOFF]')
         miss
-          back write-text(sink, 'ldr {dst}, [{src}, :lo12:{symbol}]')
+          back write-text(sink, 'ldr {dst}, [{src}, :lo12:{safe-symbol}]')
 
     case and-imm
       take destination
@@ -1069,7 +1241,7 @@ task write-a64-instruction
 
     case b
       take target
-      back write-text(sink, 'b {target}')
+      back write-text(sink, 'b {sanitize-a64-symbol(target)}')
     case b-imm
       take offset
       firm off, format-pc-offset(offset)
@@ -1077,7 +1249,7 @@ task write-a64-instruction
       back write-text(sink, 'b {off}')
     case bl
       take target
-      back write-text(sink, 'bl {target}')
+      back write-text(sink, 'bl {sanitize-a64-symbol(target)}')
     case bl-imm
       take offset
       firm off, format-pc-offset(offset)
@@ -1097,8 +1269,8 @@ task write-a64-instruction
     case ret
       take target
 
-      fork test, is-equal(reg-code(target), 30)
-        hold back write-text(sink, 'ret')
+      case is-equal(reg-code(target), 30)
+        back write-text(sink, 'ret')
 
       firm dst, format-a64-reg(target)
       back write-text(sink, 'ret {dst}')
@@ -1108,7 +1280,7 @@ task write-a64-instruction
       take target
       firm cond, cond-name(condition)
 
-      back write-text(sink, 'b.{cond} {target}')
+      back write-text(sink, 'b.{cond} {sanitize-a64-symbol(target)}')
 
     case b-cond-imm
       take condition
@@ -1123,7 +1295,7 @@ task write-a64-instruction
       take target
       firm src, format-a64-reg(source)
 
-      back write-text(sink, 'cbz {src}, {target}')
+      back write-text(sink, 'cbz {src}, {sanitize-a64-symbol(target)}')
 
     case cbz-imm
       take source
@@ -1138,7 +1310,7 @@ task write-a64-instruction
       take target
       firm src, format-a64-reg(source)
 
-      back write-text(sink, 'cbnz {src}, {target}')
+      back write-text(sink, 'cbnz {src}, {sanitize-a64-symbol(target)}')
 
     case cbnz-imm
       take source
@@ -1154,7 +1326,7 @@ task write-a64-instruction
       take target
       firm src, format-a64-reg(source)
 
-      back write-text(sink, 'tbz {src}, #{bit}, {target}')
+      back write-text(sink, 'tbz {src}, #{bit}, {sanitize-a64-symbol(target)}')
 
     case tbz-imm
       take source
@@ -1171,7 +1343,7 @@ task write-a64-instruction
       take target
       firm src, format-a64-reg(source)
 
-      back write-text(sink, 'tbnz {src}, #{bit}, {target}')
+      back write-text(sink, 'tbnz {src}, #{bit}, {sanitize-a64-symbol(target)}')
 
     case tbnz-imm
       take source
@@ -1553,12 +1725,13 @@ task print-a64-function
   like text
 
   firm sink, make-text-sink()
+  firm safe-name, sanitize-a64-symbol(symbol-name)
   firm exported-name
-    fork test, is-macos
-      hold
-        '_{symbol-name}'
+    fork
+      case and(is-macos, not(starts-with(safe-name, '_')))
+        '_{safe-name}'
       miss
-        symbol-name
+        safe-name
 
   write-text(sink, '.text')
   write-line(sink)
@@ -1587,5 +1760,106 @@ task print-a64-function
           bind instruction, instruction
           bind is-macos, is-macos
         write-line(sink)
+
+  back finish-text(sink)
+
+# Format a complete assemblable AArch64 module `.s` file with
+# `.text` functions, optional `.rodata`/`.data`/`.bss` symbol
+# sections, and non-executable stack note on Linux ELF targets.
+task print-a64-module-assembly
+  take function-assemblies, like list, like text
+  take rodata-names, like list, like text
+  take rodata-offsets, like list, like number
+  take rodata-sizes, like list, like number
+  take rodata-bytes, like bytes
+  take data-names, like list, like text
+  take data-offsets, like list, like number
+  take data-sizes, like list, like number
+  take data-bytes, like bytes
+  take bss-names, like list, like text
+  take bss-sizes, like list, like number
+  take is-macos, like boolean
+  like text
+
+  firm sink, make-text-sink()
+  flex index, 0
+
+  walk case, is-below(index, function-assemblies.length)
+    case is-above(index, 0)
+      write-line(sink)
+
+    write-text(sink, function-assemblies.get(index))
+    save index, add(index, 1)
+
+  case is-above(rodata-names.length, 0)
+    write-line(sink)
+
+    fork
+      case is-macos
+        write-text(sink, '.section __TEXT,__const')
+      miss
+        write-text(sink, '.section .rodata')
+
+    write-line(sink)
+    write-text(sink, '.p2align 3')
+    write-line(sink)
+
+    flex ro-idx, 0
+
+    walk case, is-below(ro-idx, rodata-names.length)
+      firm sym, sanitize-a64-symbol(rodata-names.get(ro-idx))
+      firm off, rodata-offsets.get(ro-idx)
+      firm sz, rodata-sizes.get(ro-idx)
+
+      write-text(sink, '{sym}:')
+      write-line(sink)
+      write-a64-byte-directives(sink, rodata-bytes, off, sz)
+
+      save ro-idx, add(ro-idx, 1)
+
+  case is-above(data-names.length, 0)
+    write-line(sink)
+    write-text(sink, '.data')
+    write-line(sink)
+    write-text(sink, '.p2align 3')
+    write-line(sink)
+
+    flex data-idx, 0
+
+    walk case, is-below(data-idx, data-names.length)
+      firm sym, sanitize-a64-symbol(data-names.get(data-idx))
+      firm off, data-offsets.get(data-idx)
+      firm sz, data-sizes.get(data-idx)
+
+      write-text(sink, '{sym}:')
+      write-line(sink)
+      write-a64-byte-directives(sink, data-bytes, off, sz)
+
+      save data-idx, add(data-idx, 1)
+
+  case is-above(bss-names.length, 0)
+    write-line(sink)
+    write-text(sink, '.bss')
+    write-line(sink)
+    write-text(sink, '.p2align 3')
+    write-line(sink)
+
+    flex bss-idx, 0
+
+    walk case, is-below(bss-idx, bss-names.length)
+      firm sym, sanitize-a64-symbol(bss-names.get(bss-idx))
+      firm sz, bss-sizes.get(bss-idx)
+
+      write-text(sink, '{sym}:')
+      write-line(sink)
+      write-text(sink, '  .zero {sz}')
+      write-line(sink)
+
+      save bss-idx, add(bss-idx, 1)
+
+  case not(is-macos)
+    write-line(sink)
+    write-text(sink, '.section .note.GNU-stack,"",@progbits')
+    write-line(sink)
 
   back finish-text(sink)

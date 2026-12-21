@@ -47,6 +47,7 @@ load @term/base/text
   find substring
   find rune-count
   find index-of
+  find replace-all
   find trim
 
 load @term/base/maybe
@@ -112,6 +113,7 @@ load ./grammar-reading
 
 load ./manifest/reading
   find load-manifest
+  find parse-manifest-by-hand
 
 load ./config-shape
   find fetch-config
@@ -136,6 +138,7 @@ load ./oci/routing
 load ./oci/version/installing
   find read-oci-version
   find install-oci-version
+  find link-to-store
   find version-expect
 
 load ./oci/registry/transport
@@ -231,10 +234,27 @@ task unlink-quietly, mark private
     take missing
     firm nothing, 0
 
-# where a deck is installed in the store: `<name>@<version>` in
-# a project's, and by name in the user folder, each release
-# under `code/<version>` inside the deck's own folder, as term
-# keeps its own under `@term/code/code/<version>` (decision
+# Virtual store key for a resolved deck under `link/.store/`:
+# `@scope/name` at `1.0.0` becomes `scope+name@1.0.0`, and an
+# unscoped `name` at `1.0.0` becomes `name@1.0.0`.
+task virtual-store-key
+  take name, like text
+  take code-text, like text
+  like text
+
+  flex normalized, name
+
+  case starts-with(normalized, '@')
+    save normalized, substring(normalized, 1)
+
+  save normalized, replace-all(normalized, '/', '+')
+  back '{normalized}@{code-text}'
+
+# where a deck is installed in the store:
+# `<seed-dir>/<scope>+<name>@<version>` in a project's virtual
+# store (`link/.store/`), and by name in the user folder, each
+# release under `code/<version>` inside the deck's own folder, as
+# term keeps its own under `@term/code/code/<version>` (decision
 # term/package-manager/002). `@term/code` is never put there:
 # that folder is term's own
 task deck-folder, mark private
@@ -244,15 +264,13 @@ task deck-folder, mark private
   take by-name, like boolean
   like text
 
-  fork test, by-name
-    hold
-      fork test, is-equal(name, '@term/code')
-        hold
-          halt '@term/code is term itself, so it is not installed into the user folder'
+  case by-name
+    case is-equal(name, '@term/code')
+      halt '@term/code is term itself, so it is not installed into the user folder'
 
-      back path-join(path-join(path-join(seed-dir, name), 'code'), code-text)
+    back path-join(path-join(path-join(seed-dir, name), 'code'), code-text)
 
-  back path-join(seed-dir, '{name}@{code-text}')
+  back path-join(seed-dir, virtual-store-key(name, code-text))
 
 # where an OCI install records the digest it unpacked: beside
 # the project store's folders, or inside the release folder in
@@ -265,10 +283,10 @@ task digest-marker, mark private
   take by-name, like boolean
   like text
 
-  fork test, by-name
-    hold back path-join(deck-dir, '.digest')
+  case by-name
+    back path-join(deck-dir, '.digest')
 
-  back path-join(path-join(seed-dir, '.digest'), '{name}@{code-text}')
+  back path-join(path-join(seed-dir, '.digest'), virtual-store-key(name, code-text))
 
 # the link for a deck's name inside a `link/` folder:
 # `@scope/name` under its scope's folder, made first, and
@@ -534,48 +552,10 @@ task link-folder-or-copy, mark private
     take problem
     back false
 
-# every file under a folder moved into the content-addressed
-# store and hard-linked back where it was, falling back to a
-# regular copy on EXDEV (cross-filesystem) or EPERM
-task link-to-store, mark private
-  take dir, like text
-  like void
-
-  walk list-dir(dir)
-    take entry
-    firm full-path, path-join(dir, entry.name)
-    fork test, is-folder-entry(entry)
-      hold
-        link-to-store(full-path)
-      miss
-        fork test, is-file-entry(entry)
-          hold
-            firm data, read-file-bytes(full-path)
-            firm hash-text, hash-buffer(data)
-            firm store-path, get-file-path(hash-text)
-
-            make-folder(path-directory(store-path))
-
-            fork test, not(can-reach(store-path))
-              hold
-                # not in the store yet: put it there
-                write-bytes(store-path, data)
-
-            # the original replaced by a hard link, with copy
-            # fallback when store and project live on different
-            # filesystems (EXDEV)
-            remove-all(full-path)
-
-            fork
-              mark unsafe
-              make-link
-                bind from, store-path
-                bind to, full-path
-                bind hard, true
-
-            halt take
-              take link-error
-              write-bytes(full-path, data)
+# Shared content-addressed store linking (`link-to-store`) is
+# imported from `./oci/version/installing` so tarball and OCI
+# installs share the exact same atomic hard-link + EXDEV copy
+# fallback implementation.
 
 # Verify tarball bytes against a declared `sha256-...` or
 # `sha512-...` integrity digest (hex or base64)
@@ -861,10 +841,115 @@ task link-dependencies, mark private
           case none
             firm nothing, 0
 
+# Determine the root project's direct manifest dependency names
+# so top-level `link/` exposes ONLY direct dependencies and never
+# leaks transitive dependencies flat into top-level `link/`.
+task resolve-direct-dependency-set, mark private
+  take link-dir, like text
+  take resolved, like resolution
+  take direct-dependencies, like maybe, like list, like text
+  like hash
+    like text
+    like boolean
+
+  flex allowed
+    like hash
+      like text
+      like boolean
+    make hash
+
+  sift direct-dependencies
+    case some
+      take names
+
+      walk names
+        take name
+        allowed.set(name, true)
+
+      back allowed
+
+    case none
+      void
+
+  # Fallback 1: read direct manifest dependencies from `deck.term`
+  # or `deck.tree` beside `link-dir` when present.
+  firm project-root, path-directory(link-dir)
+  flex manifest-source, ''
+  flex has-manifest, false
+  firm term-manifest-path, path-join(project-root, 'deck.term')
+  firm tree-manifest-path, path-join(project-root, 'deck.tree')
+
+  fork
+    case path-exists(term-manifest-path)
+      save manifest-source, read-whole(term-manifest-path)
+      save has-manifest, true
+    case path-exists(tree-manifest-path)
+      save manifest-source, read-whole(tree-manifest-path)
+      save has-manifest, true
+    miss
+      void
+
+  case has-manifest
+    fork
+      mark unsafe
+      firm parsed, parse-manifest-by-hand(manifest-source)
+
+      walk parsed.link
+        take dependency
+        allowed.set(dependency.name, true)
+
+      walk parsed.dev-link
+        take dependency
+        allowed.set(dependency.name, true)
+
+      walk parsed.host-link
+        take group
+
+        walk group.link
+          take dependency
+          allowed.set(dependency.name, true)
+
+      back allowed
+
+    halt take
+      take parse-error
+      void
+
+  # Fallback 2: when no manifest file exists on disk (e.g.
+  # synthetic resolution tests), expose only graph roots (decks not
+  # referenced as a dependency of any other resolved deck).
+  flex transitive-targets
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk values(resolved.decks)
+    take deck
+
+    walk keys(deck.link)
+      take child-name
+      transitive-targets.set(child-name, true)
+
+  walk values(resolved.decks)
+    take deck
+
+    case not(transitive-targets.has(deck.name))
+      allowed.set(deck.name, true)
+
+  case is-equal(allowed.length(), 0)
+    walk values(resolved.decks)
+      take deck
+      allowed.set(deck.name, true)
+
+  back allowed
+
 task link-packages
   take root, like text
   take resolved, like resolution
   take config, like fetch-config
+  take direct-dependencies, like maybe, like list, like text
+    fall make none
   like void
 
   link-packages-into
@@ -872,36 +957,37 @@ task link-packages
     bind seed-dir, project-store(root)
     bind resolved, resolved
     bind config, config
+    bind direct-dependencies, direct-dependencies
 
-# a project's `link/` folder, where `term load` links each deck
-# by its name
+# a project's `link/` folder, where `term load` links only the
+# root project's direct dependencies by name
 task project-links
   take root, like text
   like text
 
   back link-folder(root)
 
-# where a project's versions are unpacked,
-# `link/.base/@term/code`
+# where a project's resolved versions are unpacked in the
+# isolated virtual store: `link/.store/`
 task project-store
   take root, like text
   like text
 
-  back path-join(link-folder(root), term-folder())
+  back path-join(link-folder(root), '.store')
 
-# Every resolved deck installed under `seed-dir` and linked by
-# its name in `link-dir`: a project's `link/` and
-# `link/.base/@term/code`. With NO link folder (the empty text)
-# it is the user folder's layout, `term save --global` (decision
-# term/package-manager/002): `seed-dir` is `~/.base`, each deck
-# is unpacked at `<seed-dir>/<scope>/<name>/
-# code/<version>`, inside a folder that stays real and keeps the user's own files,
-# and nothing is linked at the top
+# Every resolved deck installed under `seed-dir` (the virtual
+# store `link/.store/<scope>+<name>@<version>/`) with each
+# package's own `link/` containing ONLY its direct dependencies,
+# and ONLY the root project's direct manifest dependencies
+# exposed in top-level `link-dir`. With NO link folder (the empty
+# text) it is the user folder's layout, `term save --global`.
 task link-packages-into
   take link-dir, like text
   take seed-dir, like text
   take resolved, like resolution
   take config, like fetch-config
+  take direct-dependencies, like maybe, like list, like text
+    fall make none
   like void
 
   firm by-name, is-equal(link-dir, '')
@@ -1008,11 +1094,20 @@ task link-packages-into
 
       save start, add(start, size)
 
-  # the top-level links of the project, none in the user folder
-  fork test, not(by-name)
-    hold
-      walk decks
-        take deck
+  # Top-level links of the project: expose ONLY the root project's
+  # direct manifest dependencies so transitive decks stay isolated
+  # inside `link/.store/<scope>+<name>@<version>/`.
+  case not(by-name)
+    firm direct-set
+      resolve-direct-dependency-set
+        bind link-dir, link-dir
+        bind resolved, resolved
+        bind direct-dependencies, direct-dependencies
+
+    walk decks
+      take deck
+
+      case direct-set.has(deck.name)
         link-deck(link-dir, deck.name, linked-folder(seed-dir, deck, by-name))
 
   # each deck's own links

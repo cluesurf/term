@@ -10,6 +10,10 @@
 load @term/base/boolean
   find and
   find not
+  find or
+
+load @term/base/float/bits
+  find float-from-words
 
 load @term/base/list
   find push
@@ -93,6 +97,7 @@ form integer-sign
 form feed-cursor
   link bytes, like list, like list, like u8
   link position, like list, like number
+  link bit-offset, like list, like number
   link pull, like maybe, like task, like maybe, like list, like u8
   link exhausted, like list, like boolean
 
@@ -100,43 +105,87 @@ task get-cursor-bytes, mark private
   take cursor, like feed-cursor
   like list, like u8
 
-  back get(cursor.bytes, 0)
+  back cursor.bytes.get(0)
 
 task set-cursor-bytes, mark private
   take cursor, like feed-cursor
   take value, like list, like u8
 
-  set(cursor.bytes, 0, value)
+  cursor.bytes.set(0, value)
 
 task get-cursor-position
   take cursor, like feed-cursor
   like number
 
-  back get(cursor.position, 0)
+  back cursor.position.get(0)
 
 task set-cursor-position, mark private
   take cursor, like feed-cursor
   take value, like number
 
-  set(cursor.position, 0, value)
+  cursor.position.set(0, value)
+
+task get-cursor-bit-offset
+  take cursor, like feed-cursor
+  like number
+
+  back cursor.bit-offset.get(0)
+
+task set-cursor-bit-offset, mark private
+  take cursor, like feed-cursor
+  take value, like number
+
+  cursor.bit-offset.set(0, value)
+
+# Overflow-safe bounds check proving `0 <= offset`, `0 <= needed`,
+# and `offset + needed <= total` without ever overflowing `offset + needed`.
+task check-cursor-bounds, mark private
+  take offset, like number
+  take needed, like number
+  take total, like number
+  like boolean
+
+  case is-below(offset, 0)
+    back false
+
+  case is-below(needed, 0)
+    back false
+
+  case is-below(total, 0)
+    back false
+
+  case is-above(offset, total)
+    back false
+
+  firm available, subtract(total, offset)
+
+  back not(is-above(needed, available))
 
 task make-cursor
   take bytes, like list, like u8
   like feed-cursor
 
-  flex position, make list
-  push(position, 0)
+  flex position, like list, like number
+    make list
+  position.push(0)
 
-  flex bytes-cell, make list
-  push(bytes-cell, bytes)
+  flex bit-offset, like list, like number
+    make list
+  bit-offset.push(0)
 
-  flex exhausted, make list
-  push(exhausted, true)
+  flex bytes-cell, like list, like list, like u8
+    make list
+  bytes-cell.push(bytes)
+
+  flex exhausted, like list, like boolean
+    make list
+  exhausted.push(true)
 
   back
     make feed-cursor
       bind bytes, bytes-cell
       bind position, position
+      bind bit-offset, bit-offset
       bind pull, make none
       bind exhausted, exhausted
 
@@ -154,19 +203,29 @@ task make-streaming-cursor
   take pull, like task, like maybe, like list, like u8
   like feed-cursor
 
-  flex position, make list
-  push(position, 0)
+  flex position, like list, like number
+    make list
+  position.push(0)
 
-  flex bytes-cell, make list
-  push(bytes-cell, make list)
+  flex bit-offset, like list, like number
+    make list
+  bit-offset.push(0)
 
-  flex exhausted, make list
-  push(exhausted, false)
+  flex bytes-cell, like list, like list, like u8
+    make list
+  flex initial-bytes, like list, like u8
+    make list
+  bytes-cell.push(initial-bytes)
+
+  flex exhausted, like list, like boolean
+    make list
+  exhausted.push(false)
 
   back
     make feed-cursor
       bind bytes, bytes-cell
       bind position, position
+      bind bit-offset, bit-offset
       bind pull, make some, bind value, pull
       bind exhausted, exhausted
 
@@ -332,7 +391,19 @@ task seek
   firm prior, get-cursor-position(cursor)
 
   set-cursor-position(cursor, add(read(base), offset))
+  set-cursor-bit-offset(cursor, 0)
   back prior
+
+# Advance to the next byte boundary if `bit-offset` is mid-byte.
+task align-byte
+  take cursor, like feed-cursor
+  like void
+
+  firm current-bit, get-cursor-bit-offset(cursor)
+
+  case is-above(current-bit, 0)
+    set-cursor-position(cursor, add(get-cursor-position(cursor), 1))
+    set-cursor-bit-offset(cursor, 0)
 
 # a block of `width` bytes, taken in ONE native slice rather
 # than pushed one at a time. The loop this replaced cost about
@@ -350,20 +421,334 @@ task read-bytes
   take width, like number
   like list, like u8
 
-  fork test, is-below(width, 0)
-    hold halt 'cannot read a negative byte width'
+  case is-below(width, 0)
+    halt 'cannot read a negative byte width'
 
   ensure-feed-cursor-width(cursor, width)
 
   firm current-bytes, get-cursor-bytes(cursor)
   firm start, get-cursor-position(cursor)
-  firm end, add(start, width)
+  firm total, current-bytes.length
 
-  fork test, is-above(end, length(current-bytes))
-    hold halt 'unexpected end of byte cursor while reading {width} bytes'
+  case not(check-cursor-bounds(start, width, total))
+    halt 'unexpected end of byte cursor while reading {width} bytes'
+
+  firm end, add(start, width)
 
   set-cursor-position(cursor, end)
   back slice(current-bytes, start, end)
+
+# Read `bit-count` bits (0..53) from `cursor` starting at the
+# current `(position, bit-offset)`, MSB-first for `big` and
+# LSB-first for `little`. Performs an overflow-checked bounds
+# guard before mutating cursor state.
+task read-bits
+  mark roam
+  take cursor, like feed-cursor
+  take bit-count, like number
+  take order, like byte-order
+    fall make big
+  like number
+
+  case or(is-below(bit-count, 0), is-above(bit-count, 53))
+    halt 'invalid bit width {bit-count}: expected 0..53'
+
+  case is-equal(bit-count, 0)
+    back 0
+
+  firm initial-bit, get-cursor-bit-offset(cursor)
+  firm total-bits, add(initial-bit, bit-count)
+  firm bytes-needed, divide(add(total-bits, 7), 8)
+
+  ensure-feed-cursor-width(cursor, bytes-needed)
+
+  firm current-bytes, get-cursor-bytes(cursor)
+  firm start-position, get-cursor-position(cursor)
+  firm total-bytes, current-bytes.length
+
+  case not(check-cursor-bounds(start-position, bytes-needed, total-bytes))
+    halt 'unexpected end of byte cursor while reading {bit-count} bits'
+
+  flex byte-index, start-position
+  flex bit-index, initial-bit
+  flex result, 0
+  flex place, 1
+  flex step, 0
+
+  walk case, is-below(step, bit-count)
+    firm octet, current-bytes.get(byte-index)
+    flex extracted-bit, 0
+
+    sift order
+      case big
+        firm shift-down, subtract(7, bit-index)
+        flex divisor, 1
+        flex shift-step, 0
+
+        walk case, is-below(shift-step, shift-down)
+          save divisor, multiply(divisor, 2)
+          save shift-step, add(shift-step, 1)
+
+        save extracted-bit, modulo(divide(octet, divisor), 2)
+        save result, add(multiply(result, 2), extracted-bit)
+
+      case little
+        flex divisor, 1
+        flex shift-step, 0
+
+        walk case, is-below(shift-step, bit-index)
+          save divisor, multiply(divisor, 2)
+          save shift-step, add(shift-step, 1)
+
+        save extracted-bit, modulo(divide(octet, divisor), 2)
+        save result, add(result, multiply(extracted-bit, place))
+        save place, multiply(place, 2)
+
+    save bit-index, add(bit-index, 1)
+
+    case is-equal(bit-index, 8)
+      save bit-index, 0
+      save byte-index, add(byte-index, 1)
+
+    save step, add(step, 1)
+
+  set-cursor-position(cursor, byte-index)
+  set-cursor-bit-offset(cursor, bit-index)
+  back result
+
+# Decode one RFC 3629 UTF-8 Unicode scalar value from `cursor`
+# with overflow-checked bounds guards and strict validation
+# (rejecting overlong sequences, UTF-16 surrogates, > U+10FFFF,
+# stray continuation bytes, and truncated sequences).
+task read-rune
+  mark roam
+  take cursor, like feed-cursor
+  like text
+
+  ensure-feed-cursor-width(cursor, 1)
+
+  firm first-bytes, get-cursor-bytes(cursor)
+  firm start, get-cursor-position(cursor)
+
+  case not(check-cursor-bounds(start, 1, first-bytes.length))
+    halt 'unexpected end of byte cursor while reading UTF-8 character'
+
+  firm lead, first-bytes.get(start)
+
+  case is-below(lead, 128)
+    set-cursor-position(cursor, add(start, 1))
+    back rune-to-text(lead)
+
+  flex byte-width, 0
+  flex second-low, 128
+  flex second-high, 191
+
+  fork
+    case and(is-minimum(lead, 194), is-maximum(lead, 223))
+      save byte-width, 2
+    case and(is-minimum(lead, 224), is-maximum(lead, 239))
+      save byte-width, 3
+
+      case is-equal(lead, 224)
+        save second-low, 160
+
+      case is-equal(lead, 237)
+        save second-high, 159
+    case and(is-minimum(lead, 240), is-maximum(lead, 244))
+      save byte-width, 4
+
+      case is-equal(lead, 240)
+        save second-low, 144
+
+      case is-equal(lead, 244)
+        save second-high, 143
+    miss
+      halt 'invalid UTF-8 lead byte {lead}'
+
+  ensure-feed-cursor-width(cursor, byte-width)
+
+  firm current-bytes, get-cursor-bytes(cursor)
+  firm current-start, get-cursor-position(cursor)
+
+  case not(check-cursor-bounds(current-start, byte-width, current-bytes.length))
+    halt 'unexpected end of byte cursor while reading {byte-width}-byte UTF-8 character'
+
+  firm second, current-bytes.get(add(current-start, 1))
+
+  case or(is-below(second, second-low), is-above(second, second-high))
+    halt 'invalid UTF-8 continuation byte {second} after lead byte {lead}'
+
+  flex code-point, 0
+
+  fork
+    case is-equal(byte-width, 2)
+      save code-point
+        add
+          multiply(subtract(lead, 192), 64)
+          subtract(second, 128)
+    case is-equal(byte-width, 3)
+      firm third, current-bytes.get(add(current-start, 2))
+
+      case or(is-below(third, 128), is-above(third, 191))
+        halt 'invalid UTF-8 continuation byte {third} in 3-byte sequence'
+
+      save code-point
+        add
+          add
+            multiply(subtract(lead, 224), 4096)
+            multiply(subtract(second, 128), 64)
+          subtract(third, 128)
+    miss
+      firm third, current-bytes.get(add(current-start, 2))
+      firm fourth, current-bytes.get(add(current-start, 3))
+
+      case or(is-below(third, 128), is-above(third, 191))
+        halt 'invalid UTF-8 continuation byte {third} in 4-byte sequence'
+
+      case or(is-below(fourth, 128), is-above(fourth, 191))
+        halt 'invalid UTF-8 continuation byte {fourth} in 4-byte sequence'
+
+      save code-point
+        add
+          add
+            multiply(subtract(lead, 240), 262144)
+            multiply(subtract(second, 128), 4096)
+          add
+            multiply(subtract(third, 128), 64)
+            subtract(fourth, 128)
+
+  set-cursor-position(cursor, add(current-start, byte-width))
+  back rune-to-text(code-point)
+
+# Convert a 32-bit unsigned IEEE-754 binary32 pattern into its
+# bit-exact IEEE-754 binary64 float value via `float-from-words`.
+task decode-float-32-word, mark private
+  take word, like number
+  like float
+
+  firm sign, divide(word, 2147483648)
+  firm exponent-32, modulo(divide(word, 8388608), 256)
+  firm mantissa-32, modulo(word, 8388608)
+  firm sign-high, multiply(sign, 2147483648)
+
+  case is-equal(exponent-32, 0)
+    case is-equal(mantissa-32, 0)
+      back float-from-words(sign-high, 0)
+
+    # Subnormal binary32: normalize to binary64 normal form.
+    flex normalized, mantissa-32
+    flex exponent-64, 897
+    flex guard, 0
+
+    walk case, and(is-below(normalized, 8388608), is-below(guard, 24))
+      save normalized, multiply(normalized, 2)
+      save exponent-64, subtract(exponent-64, 1)
+      save guard, add(guard, 1)
+
+    firm fraction, subtract(normalized, 8388608)
+    firm high-word
+      add
+        add(sign-high, multiply(exponent-64, 1048576))
+        divide(fraction, 8)
+    firm low-word, multiply(modulo(fraction, 8), 536870912)
+
+    back float-from-words(high-word, low-word)
+
+  case is-equal(exponent-32, 255)
+    case is-equal(mantissa-32, 0)
+      back float-from-words(add(sign-high, 2146435072), 0)
+
+    back float-from-words(add(sign-high, 2146959360), 0)
+
+  firm exponent-64, add(exponent-32, 896)
+  firm high-word
+    add
+      add(sign-high, multiply(exponent-64, 1048576))
+      divide(mantissa-32, 8)
+  firm low-word, multiply(modulo(mantissa-32, 8), 536870912)
+
+  back float-from-words(high-word, low-word)
+
+# Read an IEEE-754 floating-point value (4-byte binary32 or
+# 8-byte binary64) in `big` or `little` byte order with
+# overflow-checked bounds guards.
+task read-float
+  mark roam
+  take cursor, like feed-cursor
+  take width, like number
+  take order, like byte-order
+    fall make big
+  like float
+
+  case and(is-unequal(width, 4), is-unequal(width, 8))
+    halt 'invalid IEEE-754 float byte width {width}: expected 4 or 8'
+
+  ensure-feed-cursor-width(cursor, width)
+
+  firm current-bytes, get-cursor-bytes(cursor)
+  firm start, get-cursor-position(cursor)
+
+  case not(check-cursor-bounds(start, width, current-bytes.length))
+    halt 'unexpected end of byte cursor while reading {width}-byte float'
+
+  set-cursor-position(cursor, add(start, width))
+
+  case is-equal(width, 4)
+    firm octet-0, current-bytes.get(start)
+    firm octet-1, current-bytes.get(add(start, 1))
+    firm octet-2, current-bytes.get(add(start, 2))
+    firm octet-3, current-bytes.get(add(start, 3))
+
+    sift order
+      case big
+        firm word
+          add
+            add(multiply(octet-0, 16777216), multiply(octet-1, 65536))
+            add(multiply(octet-2, 256), octet-3)
+
+        back decode-float-32-word(word)
+
+      case little
+        firm word
+          add
+            add(multiply(octet-3, 16777216), multiply(octet-2, 65536))
+            add(multiply(octet-1, 256), octet-0)
+
+        back decode-float-32-word(word)
+
+  firm octet-0, current-bytes.get(start)
+  firm octet-1, current-bytes.get(add(start, 1))
+  firm octet-2, current-bytes.get(add(start, 2))
+  firm octet-3, current-bytes.get(add(start, 3))
+  firm octet-4, current-bytes.get(add(start, 4))
+  firm octet-5, current-bytes.get(add(start, 5))
+  firm octet-6, current-bytes.get(add(start, 6))
+  firm octet-7, current-bytes.get(add(start, 7))
+
+  sift order
+    case big
+      firm high-word
+        add
+          add(multiply(octet-0, 16777216), multiply(octet-1, 65536))
+          add(multiply(octet-2, 256), octet-3)
+      firm low-word
+        add
+          add(multiply(octet-4, 16777216), multiply(octet-5, 65536))
+          add(multiply(octet-6, 256), octet-7)
+
+      back float-from-words(high-word, low-word)
+
+    case little
+      firm high-word
+        add
+          add(multiply(octet-7, 16777216), multiply(octet-6, 65536))
+          add(multiply(octet-5, 256), octet-4)
+      firm low-word
+        add
+          add(multiply(octet-3, 16777216), multiply(octet-2, 65536))
+          add(multiply(octet-1, 256), octet-0)
+
+      back float-from-words(high-word, low-word)
 
 task sign-extend-byte, mark private
   take raw, like number

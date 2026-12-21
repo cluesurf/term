@@ -17,6 +17,15 @@
 # Constructs outside this fragment (strings, dynamic lists/maps,
 # closures, exceptions, native FFI, async/await, and IO calls)
 # record structured `fragment-gap` diagnostics.
+load @term/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+
 load @term/base/list
   find list
   find get
@@ -29,6 +38,7 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
+  find contains, name text-contains
   find replace-all
 
 load ../parser/diagnostic
@@ -138,6 +148,10 @@ form llvm-module-state, mark shared
       like llvm-function-signature
 
   link uses-division-trap, like boolean
+  link uses-overflow-trap, like boolean
+  link uses-sadd-overflow, like boolean
+  link uses-ssub-overflow, like boolean
+  link uses-smul-overflow, like boolean
 
 form llvm-function-context, mark shared
   link module-state, like llvm-module-state
@@ -158,11 +172,186 @@ form llvm-function-context, mark shared
   link terminated, like boolean
   link loops, like list, like llvm-loop-labels
 
-task llvm-identifier, mark private
+task llvm-hex-nibble, mark private
+  take nibble, like number
+  like text
+
+  sift nibble
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'A'
+    case 11
+      back 'B'
+    case 12
+      back 'C'
+    case 13
+      back 'D'
+    case 14
+      back 'E'
+    miss back 'F'
+
+task llvm-hex-byte, mark private
+  take octet, like number
+  like text
+
+  firm high, bitwise-and(unsigned-shift-right(octet, 4), 15)
+  firm low, bitwise-and(octet, 15)
+
+  back '{llvm-hex-nibble(high)}{llvm-hex-nibble(low)}'
+
+task is-ascii-letter-or-underscore, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(octet, 65), is-maximum(octet, 90))
+      and(is-minimum(octet, 97), is-maximum(octet, 122))
+      is-equal(octet, 95)
+
+task is-ascii-digit, mark private
+  take octet, like number
+  like boolean
+
+  back and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+# Escape an arbitrary Term symbol into a safe LLVM IR identifier
+# that composes cleanly inside `@name`, `%name`, `%struct.name`,
+# and `%name.addr`.
+task llvm-identifier
   take name, like text
   like text
 
-  back replace-all(name, '-', '_')
+  firm normalized, replace-all(name, '-', '_')
+  firm raw, from-text(normalized)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back '_empty'
+
+  flex pieces, like list, like text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+    firm allowed
+      or
+        is-ascii-letter-or-underscore(octet)
+        and(is-above(index, 0), is-ascii-digit(octet))
+
+    fork
+      case allowed
+        pieces.push(normalized.slice(index, add(index, 1)))
+      case and(is-equal(index, 0), is-ascii-digit(octet))
+        pieces.push('_')
+        pieces.push(normalized.slice(index, add(index, 1)))
+      miss
+        pieces.push('_x{llvm-hex-byte(octet)}_')
+
+    save index, add(index, 1)
+
+  back join(pieces, '')
+
+# Escape raw UTF-8 text into a valid LLVM IR `c"..."` byte
+# constant with `\\XX` escapes for quotes, backslashes, and
+# non-printable or non-ASCII bytes.
+task escape-llvm-byte-constant
+  take content, like text
+  like text
+
+  firm raw, from-text(content)
+  firm total, bytes-length(raw)
+
+  flex pieces, like list, like text
+    make list
+
+  pieces.push('c"')
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+    firm printable
+      and
+        is-minimum(octet, 32)
+        is-maximum(octet, 126)
+        is-unequal(octet, 34)
+        is-unequal(octet, 92)
+
+    fork
+      case printable
+        pieces.push(content.slice(index, add(index, 1)))
+      miss
+        pieces.push('\\{llvm-hex-byte(octet)}')
+
+    save index, add(index, 1)
+
+  pieces.push('"')
+  back join(pieces, '')
+
+# Canonical LLVM `target triple` string for a supported host or
+# cross-compilation target name.
+task llvm-target-triple
+  take target-name, like text
+  like text
+
+  sift target-name
+    case 'aarch64-apple-macosx'
+      back 'aarch64-apple-macosx'
+    case 'aarch64-darwin'
+      back 'aarch64-apple-macosx'
+    case 'aarch64-apple-darwin'
+      back 'aarch64-apple-macosx'
+    case 'x86_64-unknown-linux-gnu'
+      back 'x86_64-unknown-linux-gnu'
+    case 'x86-64-linux'
+      back 'x86_64-unknown-linux-gnu'
+    case 'aarch64-unknown-linux-gnu'
+      back 'aarch64-unknown-linux-gnu'
+    case 'aarch64-linux'
+      back 'aarch64-unknown-linux-gnu'
+    case 'x86_64-pc-windows-msvc'
+      back 'x86_64-pc-windows-msvc'
+    case 'x86-64-windows'
+      back 'x86_64-pc-windows-msvc'
+    miss back 'aarch64-apple-macosx'
+
+# Canonical LLVM `target datalayout` string matching `triple`.
+task llvm-target-datalayout
+  take target-name, like text
+  like text
+
+  sift llvm-target-triple(target-name)
+    case 'aarch64-apple-macosx'
+      back 'e-m:o-i64:64-i128:128-n32:64-S128'
+    case 'x86_64-unknown-linux-gnu'
+      back 'e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128'
+    case 'aarch64-unknown-linux-gnu'
+      back 'e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128'
+    case 'x86_64-pc-windows-msvc'
+      back 'e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128'
+    miss back 'e-m:o-i64:64-i128:128-n32:64-S128'
 
 task record-llvm-gap, mark private
   take state, like llvm-module-state
@@ -1232,6 +1421,55 @@ task emit-guarded-signed-division, mark private
       bind register, result-register
       bind ir-type, 'i64'
 
+task emit-checked-signed-arithmetic, mark private
+  take context, like llvm-function-context
+  take intrinsic-stem, like text
+  take left, like llvm-operand
+  take right, like llvm-operand
+  like llvm-operand
+
+  save context.module-state.uses-overflow-trap, true
+
+  sift intrinsic-stem
+    case 'sadd'
+      save context.module-state.uses-sadd-overflow, true
+    case 'ssub'
+      save context.module-state.uses-ssub-overflow, true
+    case 'smul'
+      save context.module-state.uses-smul-overflow, true
+    miss save context.module-state.uses-overflow-trap, true
+
+  firm pair-register, fresh-register(context, 'ovf.pair')
+  firm value-register, fresh-register(context, 'ovf.val')
+  firm overflow-bit, fresh-register(context, 'ovf.bit')
+  firm trap-label, fresh-label(context, 'ovf.trap')
+  firm safe-label, fresh-label(context, 'ovf.ok')
+
+  emit-line context
+    '  {pair-register} = call \{ i64, i1 \} @llvm.{intrinsic-stem}.with.overflow.i64(i64 {left.register}, i64 {right.register})'
+
+  emit-line context
+    '  {value-register} = extractvalue \{ i64, i1 \} {pair-register}, 0'
+
+  emit-line context
+    '  {overflow-bit} = extractvalue \{ i64, i1 \} {pair-register}, 1'
+
+  emit-line context
+    '  br i1 {overflow-bit}, label %{trap-label}, label %{safe-label}'
+
+  start-block(context, trap-label)
+  emit-line(context, '  call void @term_trap_overflow()')
+  emit-line(context, '  unreachable')
+
+  save context.terminated, true
+
+  start-block(context, safe-label)
+
+  back
+    make llvm-operand
+      bind register, value-register
+      bind ir-type, 'i64'
+
 task emit-binary-instruction, mark private
   take context, like llvm-function-context
   take operator, like binary-op
@@ -1378,6 +1616,14 @@ task emit-binary-instruction, mark private
           bind right, right
 
     case plus
+      case is-equal(operand-type, 'i64')
+        back
+          emit-checked-signed-arithmetic
+            bind context, context
+            bind intrinsic-stem, 'sadd'
+            bind left, left
+            bind right, right
+
       firm result-register, fresh-register(context, 'bin')
 
       emit-line context
@@ -1389,6 +1635,14 @@ task emit-binary-instruction, mark private
           bind ir-type, operand-type
 
     case minus
+      case is-equal(operand-type, 'i64')
+        back
+          emit-checked-signed-arithmetic
+            bind context, context
+            bind intrinsic-stem, 'ssub'
+            bind left, left
+            bind right, right
+
       firm result-register, fresh-register(context, 'bin')
 
       emit-line context
@@ -1400,6 +1654,14 @@ task emit-binary-instruction, mark private
           bind ir-type, operand-type
 
     case times
+      case is-equal(operand-type, 'i64')
+        back
+          emit-checked-signed-arithmetic
+            bind context, context
+            bind intrinsic-stem, 'smul'
+            bind left, left
+            bind right, right
+
       firm result-register, fresh-register(context, 'bin')
 
       emit-line context
@@ -1626,9 +1888,17 @@ task emit-llvm-expression
           bind ir-type, 'i64'
 
     case float
+      firm raw-float, '{value}'
+      firm formatted-float
+        fork
+          case or(text-contains(raw-float, '.'), text-contains(raw-float, 'e'), text-contains(raw-float, 'E'))
+            raw-float
+          miss
+            '{raw-float}.0'
+
       back
         make llvm-operand
-          bind register, '{value}'
+          bind register, formatted-float
           bind ir-type, 'double'
 
     case boolean
@@ -1701,13 +1971,17 @@ task emit-llvm-expression
                   bind register, result-register
                   bind ir-type, 'double'
             miss
-              emit-line context
-                '  {result-register} = sub i64 0, {operand-value.register}'
+              firm zero-operand
+                make llvm-operand
+                  bind register, '0'
+                  bind ir-type, 'i64'
 
               back
-                make llvm-operand
-                  bind register, result-register
-                  bind ir-type, 'i64'
+                emit-checked-signed-arithmetic
+                  bind context, context
+                  bind intrinsic-stem, 'ssub'
+                  bind left, zero-operand
+                  bind right, operand-value
 
         case not
           emit-line context
@@ -2714,11 +2988,16 @@ task emit-llvm-statements, mark private
 
     emit-llvm-statement(context, current)
 
-# Emit standalone SSA LLVM IR (`.ll`) for `input`.
-task emit-llvm-ir
+# Emit standalone SSA LLVM IR (`.ll`) for `input` targeting
+# `target-name` (`aarch64-apple-macosx`,
+# `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, or
+# `x86_64-pc-windows-msvc`).
+task emit-llvm-ir-for-target
   take input, like list, like statement
   take gaps, like list, like fragment-gap
     fall make list
+  take target-name, like text
+    fall 'aarch64-apple-macosx'
   like text
 
   firm program, monomorphize(input)
@@ -2734,6 +3013,10 @@ task emit-llvm-ir
       bind variants, make hash
       bind functions, make hash
       bind uses-division-trap, false
+      bind uses-overflow-trap, false
+      bind uses-sadd-overflow, false
+      bind uses-ssub-overflow, false
+      bind uses-smul-overflow, false
 
   register-llvm-records(program, state)
   register-llvm-functions(program, state)
@@ -2877,9 +3160,21 @@ task emit-llvm-ir
           bind construct, current.form
           bind at, make some, at
 
-  case state.uses-division-trap
+  firm needs-trap, or(state.uses-division-trap, state.uses-overflow-trap)
+
+  case needs-trap
     definitions.push('declare void @llvm.trap() #0')
 
+  case state.uses-sadd-overflow
+    definitions.push('declare \{ i64, i1 \} @llvm.sadd.with.overflow.i64(i64, i64)')
+
+  case state.uses-ssub-overflow
+    definitions.push('declare \{ i64, i1 \} @llvm.ssub.with.overflow.i64(i64, i64)')
+
+  case state.uses-smul-overflow
+    definitions.push('declare \{ i64, i1 \} @llvm.smul.with.overflow.i64(i64, i64)')
+
+  case state.uses-division-trap
     flex trap-lines, make list
 
     trap-lines.push('define private void @term_trap_division() #0 \{')
@@ -2889,22 +3184,45 @@ task emit-llvm-ir
     trap-lines.push('\}')
     definitions.push(join(trap-lines, '\n'))
 
+  case state.uses-overflow-trap
+    flex overflow-lines, make list
+
+    overflow-lines.push('define private void @term_trap_overflow() #0 \{')
+    overflow-lines.push('entry:')
+    overflow-lines.push('  call void @llvm.trap()')
+    overflow-lines.push('  unreachable')
+    overflow-lines.push('\}')
+    definitions.push(join(overflow-lines, '\n'))
+
   walk function-definitions
     take definition
 
     definitions.push(definition)
 
-  case state.uses-division-trap
+  case needs-trap
     definitions.push('attributes #0 = \{ noreturn nounwind \}')
 
+  firm resolved-triple, llvm-target-triple(target-name)
+  firm resolved-layout, llvm-target-datalayout(target-name)
   firm banner, experimental-banner('llvm', ';')
-  flex header, '; ModuleID = \'term_module\'\n'
+  flex header
+    '; ModuleID = \'term_module\'\ntarget datalayout = "{resolved-layout}"\ntarget triple = "{resolved-triple}"\n'
 
   case is-above(state.unsupported.length, 0)
     firm listed, join(state.unsupported, ', ')
 
     save header
-      '; ModuleID = \'term_module\'\n; SEED-UNSUPPORTED on LLVM IR (outside the numeric/ADT fragment): {listed}\n'
+      '; ModuleID = \'term_module\'\ntarget datalayout = "{resolved-layout}"\ntarget triple = "{resolved-triple}"\n; SEED-UNSUPPORTED on LLVM IR (outside the numeric/ADT fragment): {listed}\n'
 
   firm body-text, join(definitions, '\n\n')
   back '{banner}{header}\n{body-text}\n'
+
+# Emit standalone SSA LLVM IR (`.ll`) for `input` using the
+# default `aarch64-apple-macosx` target header.
+task emit-llvm-ir
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+  like text
+
+  back emit-llvm-ir-for-target(input, gaps, 'aarch64-apple-macosx')
