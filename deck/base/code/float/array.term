@@ -1,10 +1,23 @@
 # Unboxed contiguous primitive arrays (`float-64-array` and
-# `int-32-array`) and slice-level BLAS/FFT kernels backed by
+# `int-32-array`) and pure-Term slice-level BLAS/FFT kernels.
+# Contiguous buffer allocation and indexing delegate to minimal
 # typed native runtime shims on every target:
 # `Float64Array`/`Int32Array` on Node and Browser,
 # `Rc<RefCell<Vec<f64/i32>>>` on Rust, `SeedList<Double/Int32>`
 # on Swift, and `DoubleArray`/`IntArray` on Kotlin/JVM.
 mark unstable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/float
+  find cosine
+  find pi
+  find sine
+  find to-decimal
 
 load @term/base/list
   find list
@@ -22,10 +35,16 @@ load @term/base/native/{platform}/float-array
   find native-int-32-array-length
   find native-int-32-array-get
   find native-int-32-array-set
-  find native-float-64-dot
-  find native-float-64-gemm
-  find native-float-64-gemv
-  find native-float-64-fft-radix-2
+
+task minimum-index, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  fork
+    case is-below(left, right)
+      back left
+    miss back right
 
 # Contiguous mutable buffer of IEEE-754 64-bit floats.
 form float-64-array
@@ -119,13 +138,42 @@ task int-32-array-from-list
 
   back make int-32-array, bind dock, native-int-32-array-from-list(values)
 
-# Slice-level 4-way FMA dot product over two float lists.
+# Slice-level 4-way unrolled dot product over two float lists.
 task float-64-dot
   take left, like list, like float
   take right, like list, like float
   like float
 
-  back native-float-64-dot(left, right)
+  firm count, minimum-index(left.length, right.length)
+  firm limit, subtract(count, 3)
+
+  flex sum-0, 0.0
+  flex sum-1, 0.0
+  flex sum-2, 0.0
+  flex sum-3, 0.0
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    save sum-0, add(sum-0, multiply(left.get(index), right.get(index)))
+
+    save sum-1
+      add(sum-1, multiply(left.get(add(index, 1)), right.get(add(index, 1))))
+
+    save sum-2
+      add(sum-2, multiply(left.get(add(index, 2)), right.get(add(index, 2))))
+
+    save sum-3
+      add(sum-3, multiply(left.get(add(index, 3)), right.get(add(index, 3))))
+
+    save index, add(index, 4)
+
+  flex total, add(add(sum-0, sum-1), add(sum-2, sum-3))
+
+  walk case, is-below(index, count)
+    save total, add(total, multiply(left.get(index), right.get(index)))
+    save index, add(index, 1)
+
+  back total
 
 # Slice-level 32x32 cache-blocked dense matrix multiply
 # (`A * B`).
@@ -137,10 +185,70 @@ task float-64-gemm
   take right-columns, like number
   like list, like float
 
-  back
-    native-float-64-gemm(left, right, left-rows, inner-size, right-columns)
+  firm empty-shape
+    or
+      is-maximum(left-rows, 0)
+      is-maximum(right-columns, 0)
 
-# Slice-level 4-way FMA dense matrix-vector product (`A * x`).
+  case empty-shape
+    flex empty, like list, like float
+      make list
+
+    back empty
+
+  firm matrix-a, float-64-array-from-list(left)
+  firm matrix-b, float-64-array-from-list(right)
+  firm matrix-c, make-float-64-array(multiply(left-rows, right-columns))
+  flex row-block, 0
+
+  walk case, is-below(row-block, left-rows)
+    firm row-end, minimum-index(add(row-block, 32), left-rows)
+    flex inner-block, 0
+
+    walk case, is-below(inner-block, inner-size)
+      firm inner-end, minimum-index(add(inner-block, 32), inner-size)
+      flex column-block, 0
+
+      walk case, is-below(column-block, right-columns)
+        firm column-end, minimum-index(add(column-block, 32), right-columns)
+        flex row, row-block
+
+        walk case, is-below(row, row-end)
+          firm a-row, multiply(row, inner-size)
+          firm c-row, multiply(row, right-columns)
+          flex inner, inner-block
+
+          walk case, is-below(inner, inner-end)
+            firm a-value, matrix-a.get(add(a-row, inner))
+
+            case is-unequal(a-value, 0.0)
+              firm b-row, multiply(inner, right-columns)
+              flex column, column-block
+
+              walk case, is-below(column, column-end)
+                firm c-index, add(c-row, column)
+                firm b-value, matrix-b.get(add(b-row, column))
+
+                matrix-c.set
+                  bind index, c-index
+                  bind value, add(matrix-c.get(c-index), multiply(a-value, b-value))
+
+                save column, add(column, 1)
+
+            save inner, add(inner, 1)
+
+          save row, add(row, 1)
+
+        save column-block, add(column-block, 32)
+
+      save inner-block, add(inner-block, 32)
+
+    save row-block, add(row-block, 32)
+
+  back matrix-c.to-list()
+
+# Slice-level 4-way unrolled dense matrix-vector product
+# (`A * x`).
 task float-64-gemv
   take values, like list, like float
   take vector, like list, like float
@@ -148,7 +256,54 @@ task float-64-gemv
   take columns, like number
   like list, like float
 
-  back native-float-64-gemv(values, vector, rows, columns)
+  flex output, like list, like float
+    make list
+
+  firm limit, subtract(columns, 3)
+  flex row, 0
+
+  walk case, is-below(row, rows)
+    firm row-offset, multiply(row, columns)
+    flex sum-0, 0.0
+    flex sum-1, 0.0
+    flex sum-2, 0.0
+    flex sum-3, 0.0
+    flex column, 0
+
+    walk case, is-below(column, limit)
+      firm base-index, add(row-offset, column)
+
+      save sum-0
+        add(sum-0, multiply(values.get(base-index), vector.get(column)))
+
+      save sum-1
+        add sum-1
+          multiply values.get(add(base-index, 1)), vector.get(add(column, 1))
+
+      save sum-2
+        add sum-2
+          multiply values.get(add(base-index, 2)), vector.get(add(column, 2))
+
+      save sum-3
+        add sum-3
+          multiply values.get(add(base-index, 3)), vector.get(add(column, 3))
+
+      save column, add(column, 4)
+
+    flex total, add(add(sum-0, sum-1), add(sum-2, sum-3))
+
+    walk case, is-below(column, columns)
+      save total
+        add total
+          multiply values.get(add(row-offset, column)), vector.get(column)
+
+      save column, add(column, 1)
+
+    output.push(total)
+
+    save row, add(row, 1)
+
+  back output
 
 # Slice-level in-place radix-2 Cooley-Tukey FFT on two
 # `float-64-array` buffers.
@@ -158,4 +313,119 @@ task float-64-fft-radix-2
   take is-inverse, like boolean
   like void
 
-  native-float-64-fft-radix-2(real.dock, imaginary.dock, is-inverse)
+  firm count, minimum-index(real.length(), imaginary.length())
+
+  flex index, 1
+  flex reversed, 0
+
+  walk case, is-below(index, count)
+    flex bit, unsigned-shift-right(count, 1)
+    flex bit-step, 0
+
+    walk case, is-below(bit-step, 64)
+      firm bit-unset
+        or
+          is-maximum(bit, 0)
+          is-equal(bitwise-and(reversed, bit), 0)
+
+      case bit-unset
+        halt
+
+      save reversed, bitwise-exclusive-or(reversed, bit)
+      save bit, unsigned-shift-right(bit, 1)
+      save bit-step, add(bit-step, 1)
+
+    save reversed, bitwise-exclusive-or(reversed, bit)
+
+    case is-below(index, reversed)
+      firm temp-real, real.get(index)
+
+      real.set(index, real.get(reversed))
+      real.set(reversed, temp-real)
+
+      firm temp-imaginary, imaginary.get(index)
+
+      imaginary.set(index, imaginary.get(reversed))
+      imaginary.set(reversed, temp-imaginary)
+
+    save index, add(index, 1)
+
+  flex sign, -1.0
+
+  case is-inverse
+    save sign, 1.0
+
+  flex stage, 0
+
+  walk case, is-below(stage, 62)
+    firm size, shift-left(2, stage)
+
+    case is-above(size, count)
+      halt
+
+    firm half, unsigned-shift-right(size, 1)
+
+    firm angle
+      multiply(sign, divide(multiply(2.0, pi()), to-decimal(size)))
+
+    firm step-real, cosine(angle)
+    firm step-imaginary, sine(angle)
+    firm group-count, divide(count, size)
+    flex group-index, 0
+
+    walk case, is-below(group-index, group-count)
+      firm start, multiply(group-index, size)
+      flex twiddle-real, 1.0
+      flex twiddle-imaginary, 0.0
+      flex offset, 0
+
+      walk case, is-below(offset, half)
+        firm even, add(start, offset)
+        firm odd, add(even, half)
+        firm even-real, real.get(even)
+        firm even-imaginary, imaginary.get(even)
+        firm odd-real, real.get(odd)
+        firm odd-imaginary, imaginary.get(odd)
+
+        firm product-real
+          subtract multiply(odd-real, twiddle-real)
+            multiply(odd-imaginary, twiddle-imaginary)
+
+        firm product-imaginary
+          add multiply(odd-real, twiddle-imaginary)
+            multiply(odd-imaginary, twiddle-real)
+
+        real.set(odd, subtract(even-real, product-real))
+        imaginary.set(odd, subtract(even-imaginary, product-imaginary))
+        real.set(even, add(even-real, product-real))
+        imaginary.set(even, add(even-imaginary, product-imaginary))
+
+        firm next-real
+          subtract multiply(twiddle-real, step-real)
+            multiply(twiddle-imaginary, step-imaginary)
+
+        save twiddle-imaginary
+          add multiply(twiddle-real, step-imaginary)
+            multiply(twiddle-imaginary, step-real)
+
+        save twiddle-real, next-real
+        save offset, add(offset, 1)
+
+      save group-index, add(group-index, 1)
+
+    save stage, add(stage, 1)
+
+  firm should-scale, and(is-inverse, is-above(count, 0))
+
+  case should-scale
+    firm scale, divide(1.0, to-decimal(count))
+    flex scale-index, 0
+
+    walk case, is-below(scale-index, count)
+      real.set(scale-index, multiply(real.get(scale-index), scale))
+
+      imaginary.set
+        bind index, scale-index
+        bind value, multiply(imaginary.get(scale-index), scale)
+
+      save scale-index, add(scale-index, 1)

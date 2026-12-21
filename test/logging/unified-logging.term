@@ -52,6 +52,18 @@ load @term/base/log/event
 load @term/base/log/redact
   find redact-event
 
+load @term/base/json
+  find format, name json-format
+  find from-text, name json-text
+  find make-array, name json-make-array
+  find make-object, name json-make-object
+  find push-item, name json-push
+  find set-field, name json-set
+
+load @term/base/log/browser-format
+  find browser-console-op
+  find build-browser-console-ops
+
 load @term/base/log/render
   find render-browser-payload
 
@@ -467,110 +479,10 @@ task ensure-probe-project
   save probe-state.ready, true
   back root
 
-task browser-sandbox-script
+task resolve-browser-sandbox-path
   like text
 
-  firm script
-    role typescript
-      import fs from 'node:fs'
-      import vm from 'node:vm'
-
-      const runtimePath = process.argv[2]
-      const payloadsPath = process.argv[3]
-      const rawSource = fs.readFileSync(runtimePath, 'utf8')
-      const payloads = fs.readFileSync(payloadsPath, 'utf8').trim().split('\n').filter(Boolean)
-
-      function stripTypes(source) {
-        const mod = process.getBuiltinModule('node:module')
-        if (typeof mod?.stripTypeScriptTypes === 'function') {
-          return mod.stripTypeScriptTypes(source)
-        }
-        throw new Error('node:module stripTypeScriptTypes unavailable')
-      }
-
-      const jsSource = stripTypes(rawSource) + '\n;globalThis.__exportedLog = log;\n'
-
-      function runInSandbox(withDom) {
-        const calls = []
-        const mockConsole = {
-          debug: (...items) => calls.push({ method: 'debug', args: items }),
-          info: (...items) => calls.push({ method: 'info', args: items }),
-          warn: (...items) => calls.push({ method: 'warn', args: items }),
-          error: (...items) => calls.push({ method: 'error', args: items }),
-          log: (...items) => calls.push({ method: 'log', args: items }),
-          groupCollapsed: (...items) => calls.push({ method: 'groupCollapsed', args: items }),
-          groupEnd: () => calls.push({ method: 'groupEnd', args: [] }),
-        }
-        const sandbox = { console: mockConsole, JSON, Object, Array, String, Number, Boolean, Math }
-        sandbox.globalThis = sandbox
-        if (withDom) {
-          sandbox.window = {}
-          sandbox.document = {}
-        }
-        vm.runInNewContext(jsSource, sandbox)
-        const runtime = sandbox.__exportedLog
-
-        const isBrowser = runtime.isBrowserEnvironment()
-        const defaultMode = runtime.defaultLogMode()
-
-        // Exercise context stack
-        const prev1 = runtime.contextPush(10)
-        const slot1 = runtime.contextSlot()
-        const prev2 = runtime.contextPush(20)
-        const slot2 = runtime.contextSlot()
-        runtime.contextPop(prev2)
-        const afterPop1 = runtime.contextSlot()
-        runtime.contextPop(prev1)
-        const afterPop2 = runtime.contextSlot()
-
-        for (const payloadJson of payloads) {
-          runtime.writeBrowserEvent(payloadJson)
-        }
-
-        return {
-          isBrowser,
-          defaultMode,
-          context: [prev1, slot1, prev2, slot2, afterPop1, afterPop2],
-          calls,
-        }
-      }
-
-      const domResult = runInSandbox(true)
-      const workerResult = runInSandbox(false)
-
-      const domSerialized = JSON.stringify(domResult)
-      const workerSerialized = JSON.stringify(workerResult)
-
-      const checks = {
-        domIsBrowser: domResult.isBrowser === true,
-        domDefaultMode: domResult.defaultMode === 'browser',
-        domContext: JSON.stringify(domResult.context) === '[0,10,10,20,10,0]',
-        domHasDebug: domResult.calls.some(c => c.method === 'debug' && String(c.args[0]).includes('%c')),
-        domHasInfo: domResult.calls.some(c => c.method === 'info' && String(c.args[0]).includes('GET /users 200')),
-        domHasWarn: domResult.calls.some(c => c.method === 'warn' && String(c.args[0]).includes('WARN ')),
-        domHasError: domResult.calls.some(c => c.method === 'error' && String(c.args[0]).includes('Query failed')),
-        domHasNestedGroup: domResult.calls.some(c => c.method === 'groupCollapsed' && String(c.args[0]).includes('Session loaded')),
-        domHasErrorDetailsGroup: domResult.calls.some(c => c.method === 'groupCollapsed' && String(c.args[0]).includes('details')),
-        domHasStdlibCollapsed: domResult.calls.some(c => c.method === 'groupCollapsed' && String(c.args[0]).includes('stdlib frames (1)')),
-        domHasCauseChain: domResult.calls.some(c => c.method === 'log' && String(c.args[0]).includes('caused by: timeout: socket timed out')),
-        domHasSourceCaret: domResult.calls.some(c => c.method === 'log' && String(c.args[0]).includes('^^^^^^^^^^^^')),
-        domZeroLeaks: !domSerialized.includes('hunter2') && !domSerialized.includes('tok-secret-999'),
-        workerNotBrowser: workerResult.isBrowser === false,
-        workerDefaultJson: workerResult.defaultMode === 'json',
-        workerContext: JSON.stringify(workerResult.context) === '[0,10,10,20,10,0]',
-        workerHasJsonInfo: workerResult.calls.some(c => c.method === 'info' && String(c.args[0]).includes('"message":"GET /users 200"')),
-        workerHasJsonError: workerResult.calls.some(c => c.method === 'error' && String(c.args[0]).includes('"message":"Query failed"')),
-        workerNoPercentC: workerResult.calls.every(c => !String(c.args[0] ?? '').includes('%c')),
-        workerZeroLeaks: !workerSerialized.includes('hunter2') && !workerSerialized.includes('tok-secret-999'),
-      }
-
-      const failed = Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => name)
-      if (failed.length > 0) {
-        process.stderr.write('FAILED: ' + failed.join(', ') + '\n')
-        process.exit(1)
-      }
-      process.stdout.write('SANDBOX_OK:' + Object.keys(checks).length + '\n')
-  back script
+  back '{working-directory()}/test/logging/browser-log-sandbox.mjs'
 
 task missing-toolchain-name
   take tools, like list, like text
@@ -790,10 +702,73 @@ test 'Kotlin runtime executes identical unified logging semantics byte-for-byte 
   want hold, is-equal(trim(kotlin-run.output), baseline)
 
 # ---- 3. Browser DevTools and Cloudflare Workers runtime sandbox verification ----
+
+task serialize-browser-ops, mark private
+  take payloads, like list, like text
+  take is-dom, like boolean
+  like text
+
+  firm out, json-make-array()
+
+  walk payloads
+    take payload
+    firm operations, build-browser-console-ops(payload, is-dom)
+
+    walk operations
+      take operation
+      firm entry, json-make-object()
+
+      sift operation
+        case raw
+          take level
+          take message
+          json-set(entry, 'kind', json-text('raw'))
+          json-set(entry, 'level', json-text(level))
+          json-set(entry, 'message', json-text(message))
+        case styled
+          take level
+          take pattern
+          take styles
+          take inspectable-json
+          firm styles-json, json-make-array()
+
+          walk styles
+            take style-item
+            json-push(styles-json, json-text(style-item))
+
+          json-set(entry, 'kind', json-text('styled'))
+          json-set(entry, 'level', json-text(level))
+          json-set(entry, 'pattern', json-text(pattern))
+          json-set(entry, 'styles', styles-json)
+          json-set(entry, 'inspectableJson', json-text(inspectable-json))
+        case group-open
+          take pattern
+          take styles
+          firm styles-json, json-make-array()
+
+          walk styles
+            take style-item
+            json-push(styles-json, json-text(style-item))
+
+          json-set(entry, 'kind', json-text('group-open'))
+          json-set(entry, 'pattern', json-text(pattern))
+          json-set(entry, 'styles', styles-json)
+        case group-close
+          json-set(entry, 'kind', json-text('group-close'))
+        case inspect
+          take payload-json
+          json-set(entry, 'kind', json-text('inspect'))
+          json-set(entry, 'payloadJson', json-text(payload-json))
+
+      json-push(out, entry)
+
+  back json-format(out)
+
 test 'Browser and Cloudflare Workers runtime shim formats DevTools %c groups in DOM and clean JSON without %c on edge'
   flex folder, temp-folder('term-browser-log-sandbox-')
   flex script-path, '{folder}/verify-browser-log.mjs'
-  flex payloads-path, '{folder}/payloads.json'
+  flex dom-ops-path, '{folder}/dom-ops.json'
+  flex worker-ops-path, '{folder}/worker-ops.json'
   # Generate real browser payloads via @term/base/log/render + @term/base/log/redact
   flex debug-fields, like list, like log-field
     make list
@@ -939,11 +914,12 @@ test 'Browser and Cloudflare Workers runtime shim formats DevTools %c groups in 
   payload-list.push(render-browser-payload(warn-event))
   payload-list.push(render-browser-payload(nested-event))
   payload-list.push(render-browser-payload(error-event))
-  write-file(payloads-path, payload-list.join(rune-to-text(10)))
-  write-file(script-path, browser-sandbox-script())
+  write-file(dom-ops-path, serialize-browser-ops(payload-list, true))
+  write-file(worker-ops-path, serialize-browser-ops(payload-list, false))
 
+  flex script-path, resolve-browser-sandbox-path()
   flex runtime-path, resolve-browser-runtime-path()
   flex sandbox-result
-    run-process 'node', make list, script-path, runtime-path, payloads-path
-  want hold, is-equal(sandbox-result.code, 0)
-  want hold, contains(sandbox-result.output, 'SANDBOX_OK:20')
+    run-process 'node', make list, script-path, runtime-path, dom-ops-path, worker-ops-path
+  want is-equal(sandbox-result.code, 0)
+  want contains(sandbox-result.output, 'SANDBOX_OK:20')

@@ -160,6 +160,23 @@ object cryptography {
         return out.toByteArray().copyOf(outLen)
     }
 
+    private fun decodeUtf8PasswordChars(password: ByteArray): CharArray {
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        val decoded = try {
+            decoder.decode(java.nio.ByteBuffer.wrap(password))
+        } catch (cause: java.nio.charset.CharacterCodingException) {
+            throw UnsupportedOperationException(
+                "Standard JDK PBKDF2 (PBEKeySpec) requires valid UTF-8 password bytes; link BouncyCastle/Tink for arbitrary binary PBKDF2 keys",
+                cause,
+            )
+        }
+        val chars = CharArray(decoded.remaining())
+        decoded.get(chars)
+        return chars
+    }
+
     fun pbkdf2ByName(
         algorithmName: String,
         password: ByteArray,
@@ -168,150 +185,25 @@ object cryptography {
         length: Long,
     ): ByteArray {
         val jcaName = when (algorithmName) {
-            "sha256" -> "HmacSHA256"
-            "sha512" -> "HmacSHA512"
+            "sha256" -> "PBKDF2WithHmacSHA256"
+            "sha512" -> "PBKDF2WithHmacSHA512"
+            "sha1" -> "PBKDF2WithHmacSHA1"
             else -> throw IllegalArgumentException("unsupported PBKDF2 algorithm: $algorithmName")
         }
-        val keySpec = javax.crypto.spec.SecretKeySpec(if (password.isEmpty()) ByteArray(1) else password, jcaName)
-        fun mac(vararg parts: ByteArray): ByteArray {
-            val m = javax.crypto.Mac.getInstance(jcaName)
-            m.init(keySpec)
-            for (p in parts) m.update(p)
-            return m.doFinal()
-        }
         val outLen = length.toInt()
-        val rounds = iterations.toInt()
-        val out = java.io.ByteArrayOutputStream()
-        var block = 1
-        while (out.size() < outLen) {
-            val idx = kotlin.byteArrayOf(
-                (block ushr 24).toByte(),
-                (block ushr 16).toByte(),
-                (block ushr 8).toByte(),
-                block.toByte(),
-            )
-            var u = mac(salt, idx)
-            val t = u.copyOf()
-            for (r in 1 until rounds) {
-                u = mac(u)
-                for (k in t.indices) t[k] = (t[k].toInt() xor u[k].toInt()).toByte()
-            }
-            out.write(t)
-            block += 1
+        if (outLen <= 0) {
+            return ByteArray(0)
         }
-        return out.toByteArray().copyOf(outLen)
-    }
-
-    private fun rotl32(value: Int, shift: Int): Int =
-        (value shl shift) or (value ushr (32 - shift))
-
-    private fun salsa208Core(block: IntArray) {
-        val x = block.copyOf()
-        for (round in 0 until 4) {
-            x[4] = x[4] xor rotl32(x[0] + x[12], 7)
-            x[8] = x[8] xor rotl32(x[4] + x[0], 9)
-            x[12] = x[12] xor rotl32(x[8] + x[4], 13)
-            x[0] = x[0] xor rotl32(x[12] + x[8], 18)
-
-            x[9] = x[9] xor rotl32(x[5] + x[1], 7)
-            x[13] = x[13] xor rotl32(x[9] + x[5], 9)
-            x[1] = x[1] xor rotl32(x[13] + x[9], 13)
-            x[5] = x[5] xor rotl32(x[1] + x[13], 18)
-
-            x[14] = x[14] xor rotl32(x[10] + x[6], 7)
-            x[2] = x[2] xor rotl32(x[14] + x[10], 9)
-            x[6] = x[6] xor rotl32(x[2] + x[14], 13)
-            x[10] = x[10] xor rotl32(x[6] + x[2], 18)
-
-            x[3] = x[3] xor rotl32(x[15] + x[11], 7)
-            x[7] = x[7] xor rotl32(x[3] + x[15], 9)
-            x[11] = x[11] xor rotl32(x[7] + x[3], 13)
-            x[15] = x[15] xor rotl32(x[11] + x[7], 18)
-
-            x[1] = x[1] xor rotl32(x[0] + x[3], 7)
-            x[2] = x[2] xor rotl32(x[1] + x[0], 9)
-            x[3] = x[3] xor rotl32(x[2] + x[1], 13)
-            x[0] = x[0] xor rotl32(x[3] + x[2], 18)
-
-            x[6] = x[6] xor rotl32(x[5] + x[4], 7)
-            x[7] = x[7] xor rotl32(x[6] + x[5], 9)
-            x[4] = x[4] xor rotl32(x[7] + x[6], 13)
-            x[5] = x[5] xor rotl32(x[4] + x[7], 18)
-
-            x[11] = x[11] xor rotl32(x[10] + x[9], 7)
-            x[8] = x[8] xor rotl32(x[11] + x[10], 9)
-            x[9] = x[9] xor rotl32(x[8] + x[11], 13)
-            x[10] = x[10] xor rotl32(x[9] + x[8], 18)
-
-            x[12] = x[12] xor rotl32(x[15] + x[14], 7)
-            x[13] = x[13] xor rotl32(x[12] + x[15], 9)
-            x[14] = x[14] xor rotl32(x[13] + x[12], 13)
-            x[15] = x[15] xor rotl32(x[14] + x[13], 18)
+        val rounds = kotlin.comparisons.maxOf(iterations, 1L).toInt()
+        val chars = decodeUtf8PasswordChars(password)
+        val spec = javax.crypto.spec.PBEKeySpec(chars, salt, rounds, outLen * 8)
+        try {
+            val factory = javax.crypto.SecretKeyFactory.getInstance(jcaName)
+            return factory.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            java.util.Arrays.fill(chars, '\u0000')
         }
-        for (i in 0 until 16) {
-            block[i] = block[i] + x[i]
-        }
-    }
-
-    private fun scryptBlockMix(input: IntArray, output: IntArray, r: Int, scratch: IntArray) {
-        val lastOffset = (2 * r - 1) * 16
-        java.lang.System.arraycopy(input, lastOffset, scratch, 0, 16)
-        for (i in 0 until 2 * r) {
-            val blockOffset = i * 16
-            for (k in 0 until 16) {
-                scratch[k] = scratch[k] xor input[blockOffset + k]
-            }
-            salsa208Core(scratch)
-            val destOffset = if ((i and 1) == 0) (i ushr 1) * 16 else (r + (i ushr 1)) * 16
-            java.lang.System.arraycopy(scratch, 0, output, destOffset, 16)
-        }
-    }
-
-    private fun scryptRoMix(buffer: ByteArray, offset: Int, n: Int, r: Int) {
-        val wordsPerBlock = 32 * r
-        var x = IntArray(wordsPerBlock)
-        var y = IntArray(wordsPerBlock)
-        val scratch = IntArray(16)
-        for (i in 0 until wordsPerBlock) {
-            val bi = offset + i * 4
-            x[i] = (buffer[bi].toInt() and 0xff) or
-                ((buffer[bi + 1].toInt() and 0xff) shl 8) or
-                ((buffer[bi + 2].toInt() and 0xff) shl 16) or
-                ((buffer[bi + 3].toInt() and 0xff) shl 24)
-        }
-        val v = IntArray(n * wordsPerBlock)
-        for (i in 0 until n) {
-            java.lang.System.arraycopy(x, 0, v, i * wordsPerBlock, wordsPerBlock)
-            scryptBlockMix(x, y, r, scratch)
-            val swap = x
-            x = y
-            y = swap
-        }
-        val mask = n - 1
-        val integerifyIndex = (2 * r - 1) * 16
-        for (i in 0 until n) {
-            val j = x[integerifyIndex] and mask
-            val vOffset = j * wordsPerBlock
-            for (k in 0 until wordsPerBlock) {
-                x[k] = x[k] xor v[vOffset + k]
-            }
-            scryptBlockMix(x, y, r, scratch)
-            val swap = x
-            x = y
-            y = swap
-        }
-        for (i in 0 until wordsPerBlock) {
-            val bi = offset + i * 4
-            val w = x[i]
-            buffer[bi] = (w and 0xff).toByte()
-            buffer[bi + 1] = ((w ushr 8) and 0xff).toByte()
-            buffer[bi + 2] = ((w ushr 16) and 0xff).toByte()
-            buffer[bi + 3] = ((w ushr 24) and 0xff).toByte()
-        }
-        java.util.Arrays.fill(v, 0)
-        java.util.Arrays.fill(x, 0)
-        java.util.Arrays.fill(y, 0)
-        java.util.Arrays.fill(scratch, 0)
     }
 
     fun scryptDerive(
@@ -322,31 +214,9 @@ object cryptography {
         parallelism: Long,
         length: Long,
     ): ByteArray {
-        if (cost <= 1L || (cost and (cost - 1L)) != 0L || cost > Int.MAX_VALUE.toLong()) {
-            throw IllegalArgumentException("scrypt cost N must be a power of 2 greater than 1")
-        }
-        if (blockSize <= 0L || parallelism <= 0L || length <= 0L) {
-            throw IllegalArgumentException("scrypt blockSize, parallelism, and length must be positive")
-        }
-        if (blockSize > Int.MAX_VALUE.toLong() / 128L || parallelism > Int.MAX_VALUE.toLong() / (128L * blockSize)) {
-            throw IllegalArgumentException("scrypt parameters overflow buffer bounds")
-        }
-        if (cost > Int.MAX_VALUE.toLong() / (32L * blockSize)) {
-            throw IllegalArgumentException("scrypt memory allocation exceeds JVM array bounds")
-        }
-        val n = cost.toInt()
-        val r = blockSize.toInt()
-        val p = parallelism.toInt()
-        val blockBytes = 128 * r
-        val b = pbkdf2ByName("sha256", password, salt, 1L, p.toLong() * blockBytes.toLong())
-        try {
-            for (i in 0 until p) {
-                scryptRoMix(b, i * blockBytes, n, r)
-            }
-            return pbkdf2ByName("sha256", password, b, 1L, length)
-        } finally {
-            java.util.Arrays.fill(b, 0.toByte())
-        }
+        throw UnsupportedOperationException(
+            "scrypt is not provided by the standard JDK; use PBKDF2 or link BouncyCastle/Tink"
+        )
     }
 
     fun zeroizeBytes(buffer: ByteArray) {
@@ -354,70 +224,9 @@ object cryptography {
     }
 
     fun deriveEd25519PublicKey(seed: ByteArray): ByteArray {
-        if (seed.size != 32) {
-            throw IllegalArgumentException("Ed25519 seed must be 32 bytes")
-        }
-        val hash = java.security.MessageDigest.getInstance("SHA-512").digest(seed)
-        val clamped = hash.copyOf(32)
-        clamped[0] = (clamped[0].toInt() and 248).toByte()
-        clamped[31] = (clamped[31].toInt() and 127).toByte()
-        clamped[31] = (clamped[31].toInt() or 64).toByte()
-        val reversed = ByteArray(32) { clamped[31 - it] }
-        var scalar = java.math.BigInteger(1, reversed)
-
-        val p = java.math.BigInteger.ONE.shiftLeft(255).subtract(java.math.BigInteger.valueOf(19L))
-        val d = java.math.BigInteger.valueOf(-121665L)
-            .multiply(java.math.BigInteger.valueOf(121666L).modInverse(p))
-            .mod(p)
-        val baseX = java.math.BigInteger(
-            "15112221349535400772501151409588531511454012693041857206046113283949847762202"
+        throw UnsupportedOperationException(
+            "Deriving an Ed25519 public key from a raw seed is not provided by the standard JDK; use KeyPairGenerator or link BouncyCastle/Tink"
         )
-        val baseY = java.math.BigInteger.valueOf(4L)
-            .multiply(java.math.BigInteger.valueOf(5L).modInverse(p))
-            .mod(p)
-
-        fun edAdd(
-            a: Pair<java.math.BigInteger, java.math.BigInteger>,
-            b: Pair<java.math.BigInteger, java.math.BigInteger>,
-        ): Pair<java.math.BigInteger, java.math.BigInteger> {
-            val x1 = a.first
-            val y1 = a.second
-            val x2 = b.first
-            val y2 = b.second
-            val dxy = d.multiply(x1).mod(p).multiply(x2).mod(p).multiply(y1).mod(p).multiply(y2).mod(p)
-            val xNum = x1.multiply(y2).add(x2.multiply(y1)).mod(p)
-            val xDen = java.math.BigInteger.ONE.add(dxy).mod(p).modInverse(p)
-            val yNum = y1.multiply(y2).add(x1.multiply(x2)).mod(p)
-            val yDen = java.math.BigInteger.ONE.subtract(dxy).mod(p).modInverse(p)
-            return Pair(xNum.multiply(xDen).mod(p), yNum.multiply(yDen).mod(p))
-        }
-
-        var acc = Pair(java.math.BigInteger.ZERO, java.math.BigInteger.ONE)
-        var addend = Pair(baseX, baseY)
-        while (scalar.signum() > 0) {
-            if (scalar.testBit(0)) {
-                acc = edAdd(acc, addend)
-            }
-            addend = edAdd(addend, addend)
-            scalar = scalar.shiftRight(1)
-        }
-
-        val yBig = acc.second.toByteArray()
-        val out = ByteArray(32)
-        var dst = 0
-        var src = yBig.size - 1
-        while (src >= 0 && dst < 32) {
-            out[dst] = yBig[src]
-            dst += 1
-            src -= 1
-        }
-        if (acc.first.testBit(0)) {
-            out[31] = (out[31].toInt() or 0x80).toByte()
-        }
-        java.util.Arrays.fill(hash, 0.toByte())
-        java.util.Arrays.fill(clamped, 0.toByte())
-        java.util.Arrays.fill(reversed, 0.toByte())
-        return out
     }
 
     fun deriveX25519PublicKey(privateKey: ByteArray): ByteArray {
@@ -445,54 +254,9 @@ object cryptography {
     }
 
     fun ecdhDerivePublicPem(privateKeyPem: String): String {
-        val body = privateKeyPem.lines().filter { !it.startsWith("-----") && it.isNotBlank() }.joinToString("")
-        val der = java.util.Base64.getDecoder().decode(body)
-        val factory = java.security.KeyFactory.getInstance("EC")
-        val privateKey = factory.generatePrivate(
-            java.security.spec.PKCS8EncodedKeySpec(der)
-        ) as java.security.interfaces.ECPrivateKey
-        val params = privateKey.params
-        val curve = params.curve
-        val field = curve.field as java.security.spec.ECFieldFp
-        val p = field.p
-        val a = curve.a
-        val three = java.math.BigInteger.valueOf(3)
-        val two = java.math.BigInteger.valueOf(2)
-
-        fun addPoints(
-            p1: java.security.spec.ECPoint,
-            p2: java.security.spec.ECPoint,
-        ): java.security.spec.ECPoint {
-            if (p1 == java.security.spec.ECPoint.POINT_INFINITY) return p2
-            if (p2 == java.security.spec.ECPoint.POINT_INFINITY) return p1
-            if (p1.affineX == p2.affineX) {
-                if (p1.affineY != p2.affineY || p1.affineY == java.math.BigInteger.ZERO) {
-                    return java.security.spec.ECPoint.POINT_INFINITY
-                }
-                val lam = three.multiply(p1.affineX.multiply(p1.affineX)).add(a).mod(p)
-                    .multiply(two.multiply(p1.affineY).modInverse(p)).mod(p)
-                val xr = lam.multiply(lam).subtract(two.multiply(p1.affineX)).mod(p)
-                val yr = lam.multiply(p1.affineX.subtract(xr)).subtract(p1.affineY).mod(p)
-                return java.security.spec.ECPoint(xr, yr)
-            }
-            val lam = p2.affineY.subtract(p1.affineY).mod(p)
-                .multiply(p2.affineX.subtract(p1.affineX).mod(p).modInverse(p)).mod(p)
-            val xr = lam.multiply(lam).subtract(p1.affineX).subtract(p2.affineX).mod(p)
-            val yr = lam.multiply(p1.affineX.subtract(xr)).subtract(p1.affineY).mod(p)
-            return java.security.spec.ECPoint(xr, yr)
-        }
-
-        var result = java.security.spec.ECPoint.POINT_INFINITY
-        var addend = params.generator
-        var k = privateKey.s
-        while (k.signum() > 0) {
-            if (k.testBit(0)) result = addPoints(result, addend)
-            addend = addPoints(addend, addend)
-            k = k.shiftRight(1)
-        }
-        val publicKey = factory.generatePublic(java.security.spec.ECPublicKeySpec(result, params))
-        val encoded = java.util.Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(publicKey.encoded)
-        return "-----BEGIN PUBLIC KEY-----\n$encoded\n-----END PUBLIC KEY-----\n"
+        throw UnsupportedOperationException(
+            "Deriving an EC public key from a private key PEM is not provided by the standard JDK; keep the PublicKey from generateKeyPair or link BouncyCastle/Tink"
+        )
     }
 
     fun ecdhComputeSharedSecret(privateKeyPem: String, peerPublicKeyPem: String): ByteArray {

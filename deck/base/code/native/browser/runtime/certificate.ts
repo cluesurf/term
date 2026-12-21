@@ -1,9 +1,8 @@
-// Browser X.509 certificate inspection runtime shim matching
+// Browser X.509 certificate metadata inspection runtime shim matching
 // `@term/base/native/node/cryptography/certificate`.
 // Decodes PEM blocks and parses ASN.1 DER X.509 TBSCertificate fields
-// synchronously (subject, issuer, serial number, validity timestamps,
-// BasicConstraints CA flag, SubjectAltName entries, raw DER, and
-// issuer-chain matching). Reached only through `@term/base/cryptography/certificate`.
+// synchronously for read-only metadata inspection WITHOUT verifying
+// cryptographic signatures. Reached only through `@term/base/cryptography/certificate`.
 const certificate = (() => {
   type DerTlv = {
     tag: number
@@ -265,16 +264,10 @@ const certificate = (() => {
       parsePem(pemText)?.sans ?? [],
     rawDer: (pemText: string): Uint8Array =>
       parsePem(pemText)?.rawDer ?? new Uint8Array(0),
-    verifyIssuedBy: (subjectPem: string, issuerPem: string): boolean => {
-      const subjectRecord = parsePem(subjectPem)
-      const issuerRecord = parsePem(issuerPem)
-      if (!subjectRecord || !issuerRecord) {
-        return false
-      }
-      if (!subjectRecord.issuer || !issuerRecord.subject) {
-        return false
-      }
-      return subjectRecord.issuer === issuerRecord.subject
+    verifyIssuedBy: (_subjectPem: string, _issuerPem: string): boolean => {
+      throw new Error(
+        'Synchronous X.509 cryptographic signature verification is not supported in the browser; verify certificate chains asynchronously via Web Crypto or on the server',
+      )
     },
   }
 })()
