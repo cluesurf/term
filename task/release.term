@@ -123,6 +123,9 @@ load @term/package/oci/key-trust
 load @term/base/bit
   find bitwise-and
 
+load @term/base/bytes
+  find to-text, name release-bytes-to-text
+
 load @term/base/cryptography/digest
   find digest-sha256-bytes-text
 
@@ -161,6 +164,9 @@ load @term/base/process/child
   find read-any-line
   find wait, name wait-child
 
+load @term/base/process/run-wait
+  find run-wait
+
 load @term/base/task
   find handle
   find spawn
@@ -194,6 +200,13 @@ load ./release-windows
 
 load ./release-linux
   find release-on-linux
+
+load ./release-cross
+  find plan-cross-target
+  find probe-cross-toolchain
+  find run-cross-build
+  find verify-linux-docker-smoke-args, name docker-smoke-arguments
+  find cross-build-result
 
 load ./stage0/closure
   find stage0-bundle
@@ -1323,6 +1336,14 @@ form darwin-build-result
   link duration-ms, like number
   link ran, like native-build-answer
 
+form cross-launched-result
+  link platform, like text
+  link triple, like text
+  link out-bin, like text
+  link is-linux, like boolean
+  link result, like cross-build-result
+  link duration-ms, like number
+
 task first-trimmed-environment-value, mark private
   take names, like list, like text
   take fallback, like text
@@ -1579,6 +1600,65 @@ task launch-darwin-build, mark private
             bind duration-ms, trace-elapsed-ms(started-ns)
             bind ran, ran
 
+task launch-cross-build, mark private
+  take platform, like text
+  take triple, like text
+  take private-crate, like text
+  take out-bin, like text
+  take cross-cache-directory, like text
+  take xwin-cache-directory, like text
+  take started-ns, like dynamic
+  like handle cross-launched-result
+
+  firm plan, plan-cross-target(platform, 'term')
+
+  back
+    spawn
+      task, mark async
+        like cross-launched-result
+
+        flex empty-lines, like list, like text
+          make list
+
+        flex built
+          make cross-build-result
+            bind ok, false
+            bind code, -1
+            bind binary-path, ''
+            bind tail-lines, empty-lines
+            bind total-lines, 0
+            bind reason, ''
+
+        fork
+          mark unsafe
+          save built
+            run-cross-build
+              bind plan, plan
+              bind crate-directory, private-crate
+              bind out-binary, out-bin
+              bind target-cache-dir, cross-cache-directory
+              bind xwin-cache-dir, xwin-cache-directory
+
+        halt take
+          take problem
+          save built
+            make cross-build-result
+              bind ok, false
+              bind code, -1
+              bind binary-path, ''
+              bind tail-lines, empty-lines
+              bind total-lines, 0
+              bind reason, '{problem}'
+
+        back
+          make cross-launched-result
+            bind platform, platform
+            bind triple, triple
+            bind out-bin, out-bin
+            bind is-linux, plan.is-linux
+            bind result, built
+            bind duration-ms, trace-elapsed-ms(started-ns)
+
 # Resolve the per-platform Cargo target directory, honoring
 # optional `TERM_RELEASE_CARGO_CACHE_DIR` for persistent shared
 # builds across release runs.
@@ -1610,6 +1690,52 @@ task resolve-private-crate-dir
     back node-path.join(node-path.resolve(configured), 'crate-{platform}')
 
   back node-path.join(term-root-path, '.base', '@term', 'code', 'native', 'crate-{platform}')
+
+# Resolve whether local 6-platform cross-compilation is enabled
+# via `--cross` or `TERM_RELEASE_CROSS=1` / `TERM_RELEASE_CROSS=true`.
+task resolve-cross-enabled
+  take cross, like boolean
+  like boolean
+
+  fork test
+    hook test, cross
+    hold back true
+
+  firm configured, trim(variable('TERM_RELEASE_CROSS'))
+
+  back
+    or
+      is-equal(configured, '1')
+      is-equal(configured, 'true')
+
+# Resolve the persistent per-platform Cargo target cache base
+# directory for local cross-compilation, honoring
+# `TERM_RELEASE_CARGO_CACHE_DIR` when non-empty.
+task resolve-cross-cache-dir
+  take term-root-path, like text
+  like text
+
+  firm configured, trim(variable('TERM_RELEASE_CARGO_CACHE_DIR'))
+
+  fork test
+    hook test, is-unequal(configured, '')
+    hold back node-path.resolve(configured)
+
+  back node-path.join(term-root-path, '.base', '@term', 'code', 'native', 'cross-target')
+
+# Resolve the persistent Windows MSVC CRT/SDK cache directory
+# used by cargo-xwin, honoring `TERM_XWIN_CACHE_DIR` when non-empty.
+task resolve-xwin-cache-dir
+  take term-root-path, like text
+  like text
+
+  firm configured, trim(variable('TERM_XWIN_CACHE_DIR'))
+
+  fork test
+    hook test, is-unequal(configured, '')
+    hold back node-path.resolve(configured)
+
+  back node-path.join(term-root-path, '.base', '@term', 'code', 'native', 'xwin')
 
 task safe-entry-kind, mark private
   take target-path, like text
@@ -3577,6 +3703,51 @@ task smoke-local-darwin
       bind subject, '{platform} locally: {trimmed(ver.output)}'
       bind fields, fields
 
+# Smoke-test a locally cross-compiled Linux tarball inside a
+# clean zero-Node Debian 12 Docker container.
+task smoke-local-linux-docker, mark private
+  take platform, like text
+  take tarball, like text
+  like void
+
+  firm resolved-tarball, node-path.resolve(tarball)
+  firm smoke-arguments, docker-smoke-arguments(platform, resolved-tarball)
+
+  flex exit-code, 1
+  flex combined-output, ''
+  flex spawn-problem, ''
+
+  fork
+    mark unsafe
+    firm ran, run-wait('docker', smoke-arguments)
+    save exit-code, ran.code
+
+    firm standard-output, release-bytes-to-text(ran.output)
+    firm standard-error, release-bytes-to-text(ran.error)
+
+    save combined-output, trimmed('{standard-output}\n{standard-error}')
+
+  halt take
+    take problem
+    save spawn-problem, '{problem}'
+    save exit-code, 1
+
+  fork test
+    hook test, is-unequal(spawn-problem, '')
+    hold
+      raise-expected '{platform} local Docker Bookworm smoke could not start: {spawn-problem}'
+
+  fork test
+    hook test, is-unequal(exit-code, 0)
+    hold
+      raise-expected '{platform} local Docker Bookworm smoke failed (exit {exit-code}):\n{combined-output}'
+
+  report
+    make plain-item
+      bind glyph, 'done'
+      bind verb, 'run'
+      bind subject, '{platform} Docker Bookworm zero-Node smoke passed'
+
 # THE PAYLOAD GATE (decision term/004): no staged payload may
 # carry an absolute path of the machine that built it, a path
 # that climbs out of it, or a name of the repository it was
@@ -4734,11 +4905,18 @@ task build-and-release, mark async
   take term, like text
   take dry, like boolean
   take local-only, like boolean
+  take cross, like boolean
   take platform, like text
   take out, like text
   like void
 
   firm driver-mark, trace-mark-ns()
+  firm use-cross, resolve-cross-enabled(cross)
+
+  fork test
+    hook test, and(use-cross, local-only)
+    hold
+      raise-error '--cross and --local-only cannot be combined'
 
   # `--local-only`: a $0 dry run on macOS building only
   # darwin-arm64 and darwin-x64 (zero EC2 VMs)
@@ -4924,6 +5102,22 @@ task build-and-release, mark async
       hold
         chosen.push(one)
 
+  fork test
+    hook test, use-cross
+    hold
+      walk chosen
+        take site, name one
+
+        fork test
+          hook test, not(starts-with(one.name, 'darwin-'))
+          hold
+            firm probe, probe-cross-toolchain(one.name)
+
+            fork test
+              hook test, not(probe.ready)
+              hold
+                raise-error 'missing cross-compile tools for {one.name}: {probe.reason}'
+
   # the run opens BEFORE the port build, so it shows as a
   # running step
   flex facts, make list
@@ -4940,6 +5134,11 @@ task build-and-release, mark async
     hook test, local-only
     hold
       facts.push('--local-only')
+
+  fork test
+    hook test, use-cross
+    hold
+      facts.push('--cross')
 
   open-run
     make opening-item
@@ -5053,24 +5252,29 @@ task build-and-release, mark async
   # THE EARLY START: rent EC2 machines for every selected remote
   # platform (linux-x64, linux-arm64, windows-x64) right now in
   # parallel so their boots and cargo builds overlap with
-  # bundling, source packaging and concurrent macOS builds
+  # bundling, source packaging and concurrent macOS builds.
+  # When `--cross` / `TERM_RELEASE_CROSS=1` is active, skip EC2
+  # and cross-compile non-Darwin platforms locally instead.
   flex remote-jobs, make list
 
-  walk chosen
-    take site, name one
+  fork test
+    hook test, not(use-cross)
+    hold
+      walk chosen
+        take site, name one
 
-    fork test
-      hook test, not(starts-with(one.name, 'darwin-'))
-      hold
-        record-trace trace
-          'remote_start'
-          'event'
-          0
-          'ok'
-          detail-pair('platform', one.name)
+        fork test
+          hook test, not(starts-with(one.name, 'darwin-'))
+          hold
+            record-trace trace
+              'remote_start'
+              'event'
+              0
+              'ok'
+              detail-pair('platform', one.name)
 
-        remote-jobs.push
-          remote-start(read(term), one.name, crate-dir, node-path.join(out-dir, one.name), node-path.join(out-dir, 'term-{one.name}.tar.gz'))
+            remote-jobs.push
+              remote-start(read(term), one.name, crate-dir, node-path.join(out-dir, one.name), node-path.join(out-dir, 'term-{one.name}.tar.gz'))
 
   # Phase 2 launch: Start all selected local macOS native builds
   # CONCURRENTLY right after emitting the crate, in private crate
@@ -5133,6 +5337,52 @@ task build-and-release, mark async
             build-arguments
             target-partition
             trace-mark-ns()
+
+  flex cross-pending, like list, like handle cross-launched-result
+    make list
+
+  fork test
+    hook test, use-cross
+    hold
+      firm cross-cache-directory, resolve-cross-cache-dir(read(term))
+      firm xwin-cache-directory, resolve-xwin-cache-dir(read(term))
+
+      walk chosen
+        take site, name one
+
+        fork test
+          hook test, not(starts-with(one.name, 'darwin-'))
+          hold
+            firm cross-plan, plan-cross-target(one.name, 'term')
+            firm stage, node-path.join(out-dir, one.name)
+            firm root, node-path.join(stage, 'term')
+            firm out-bin
+              node-path.join(root, 'call', 'term{cross-plan.binary-extension}')
+
+            node-fs.mkdir-sync(node-path.join(root, 'call'), recursive-options())
+
+            firm private-crate, resolve-private-crate-dir(read(term), one.name)
+            firm target-partition
+              node-path.join(cross-cache-directory, 'target-{one.name}')
+
+            prepare-private-crate-view(crate-dir, private-crate, target-partition)
+
+            record-trace trace
+              'build_cross'
+              'start'
+              0
+              'ok'
+              detail-pair('platform', one.name)
+
+            cross-pending.push
+              launch-cross-build
+                bind platform, one.name
+                bind triple, one.triple
+                bind private-crate, private-crate
+                bind out-bin, out-bin
+                bind cross-cache-directory, cross-cache-directory
+                bind xwin-cache-directory, xwin-cache-directory
+                bind started-ns, trace-mark-ns()
 
   # Overlap bundling, common staging, and "From nothing" source
   # tarballs on the main thread while Cargo compiles macOS
@@ -5327,6 +5577,59 @@ task build-and-release, mark async
           'ok'
           detail-pair('platform', item-platform)
 
+  # Phase 2b join: Await locally cross-compiled Linux and
+  # Windows native builds when `--cross` is active
+  fork test
+    hook test, is-above(list-size(cross-pending), 0)
+    hold
+      show-step
+        step-of('build', 'cross-compiled native binaries', 0, list-size(cross-pending), 'targets', 'target')
+
+      firm cross-results, wait-all(cross-pending)
+
+      walk cross-results
+        take site, name cross-item
+
+        firm item-result, cross-item.result
+        firm item-bin, cross-item.out-bin
+        firm item-platform, cross-item.platform
+        firm item-triple, cross-item.triple
+        firm item-ms, cross-item.duration-ms
+
+        fork test
+          hook test
+            or
+              not(item-result.ok)
+              not(node-fs.exists-sync(item-bin))
+          hold
+            record-trace trace
+              'build_cross'
+              'end'
+              item-ms
+              'failed'
+              detail-pair('platform', item-platform)
+
+            firm tail-output, trimmed(joined(item-result.tail-lines, '\n'))
+
+            fork test
+              hook test, is-unequal(tail-output, '')
+              hold
+                raise-expected 'cross-build for {item-triple} failed ({item-result.reason}):\n{tail-output}'
+
+            raise-expected 'cross-build for {item-triple} failed: {item-result.reason}'
+
+        fork test
+          hook test, cross-item.is-linux
+          hold
+            node-fs.chmod-sync(item-bin, 493)
+
+        record-trace trace
+          'build_cross'
+          'end'
+          item-ms
+          'ok'
+          detail-pair('platform', item-platform)
+
   # Phase 3: Single atomic producer for shared portable stdlib
   # cache (`darwin-arm64` whenever present), eliminating
   # concurrent `existsSync` races
@@ -5380,7 +5683,10 @@ task build-and-release, mark async
           recursive-options()
 
     fork test
-      hook test, starts-with(one.name, 'darwin-')
+      hook test
+        or
+          starts-with(one.name, 'darwin-')
+          use-cross
       hold
         firm gate-mark, trace-mark-ns()
         firm gate, payload-leaks(read(term), stage, 'oci')
@@ -5478,6 +5784,74 @@ task build-and-release, mark async
           trace-elapsed-ms(smoke-mark)
           'ok'
           detail-pair('platform', one.name)
+
+        firm made
+          make built-payload
+            bind platform, one.name
+            bind file, file
+            bind digest, sealed.digest
+            bind bytes, sealed.bytes
+
+        built-unordered.push(made)
+
+        report
+          make pack-item
+            bind glyph, 'done'
+            bind verb, 'pack'
+            bind subject, one.name
+            bind duration, subtract(now-ms(), packed)
+            bind bytes, made.bytes
+            bind fields, one-field('digest', made.digest)
+
+        save at, add(at, 1)
+
+      hook test
+        and
+          use-cross
+          not(starts-with(one.name, 'darwin-'))
+      hold
+        firm packed, now-ms()
+        firm pack-mark, trace-mark-ns()
+
+        show-step
+          step-of('pack', one.name, at, list-size(chosen), 'platforms', 'platform')
+
+        firm stage, node-path.join(out-dir, one.name)
+        firm file, node-path.join(out-dir, 'term-{one.name}.tar.gz')
+        firm sealed, pack-payload(stage, file, true)
+
+        record-trace trace
+          'pack_payload'
+          'end'
+          trace-elapsed-ms(pack-mark)
+          'ok'
+          detail-pair('platform', one.name)
+
+        fork test
+          hook test, starts-with(one.name, 'linux-')
+          hold
+            firm skip-docker-smoke
+              is-equal(trim(variable('TERM_SKIP_DOCKER_SMOKE')), '1')
+
+            fork test
+              hook test, skip-docker-smoke
+              hold
+                report
+                  make plain-item
+                    bind glyph, 'info'
+                    bind verb, 'run'
+                    bind subject, '{one.name} Docker Bookworm smoke skipped (TERM_SKIP_DOCKER_SMOKE=1)'
+              miss
+                firm smoke-mark, trace-mark-ns()
+
+                smoke-local-linux-docker(one.name, file)
+
+                record-trace trace
+                  'smoke_docker'
+                  'end'
+                  trace-elapsed-ms(smoke-mark)
+                  'ok'
+                  detail-pair('platform', one.name)
 
         firm made
           make built-payload
@@ -5655,6 +6029,7 @@ task port-glyph
 task release-command, mark async
   take dry, like boolean
   take local-only, like boolean
+  take cross, like boolean
   take platform, like text
   take out, like text
   take ping, like boolean
@@ -5669,7 +6044,7 @@ task release-command, mark async
       hold
         ping-released(read term)
       miss
-        build-and-release(read(term), dry, local-only, platform, out)
+        build-and-release(read(term), dry, local-only, cross, platform, out)
 
   halt take
     take problem
@@ -5695,6 +6070,12 @@ hook release
   # build only local macOS platforms (darwin-arm64, darwin-x64)
   # with zero EC2 VMs, in a dry run
   take local-only
+    like boolean
+    bind code false
+
+  # build all non-macOS platforms locally via cargo-zigbuild and
+  # cargo-xwin instead of renting EC2 machines
+  take cross
     like boolean
     bind code false
 
