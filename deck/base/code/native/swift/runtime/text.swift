@@ -1,11 +1,8 @@
-// Runtime text helpers for Swift. Reached only through the public text API.
+// Minimal Swift locale text formatting and casing shim.
+// Code-point counting runs in pure Term (`@term/base/text/unicode`).
 import Foundation
 
 enum text {
-    static func codePointCount(_ input: String) -> Int {
-        return input.unicodeScalars.count
-    }
-
     static func formatNumber(
         _ value: Double,
         _ language: String,

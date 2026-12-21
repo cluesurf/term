@@ -1,11 +1,48 @@
-# Browser advisory lock bindings matching the exact signature
-# surface of `@term/base/native/node/system/lock`. Forwards to
-# the linked `system-lock` runtime shim
-# (`runtime/system-lock.ts`). Internal: reached only through
-# `@term/base/system/lock`.
+# Browser advisory lock table in pure Term, matching the exact
+# signature surface of `@term/base/native/node/system/lock`.
+# Supports exclusive and shared lock modes, contention tracking,
+# owner metadata inspection, and stale lock cleanup over an
+# in-context lock registry with zero host runtime shim.
+# Internal: reached only through `@term/base/system/lock`.
 mark stable
 
-bind system-lock, name 'global:system-lock'
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+form lock-handle-entry
+  mark hide
+  link path, like text
+  link exclusive, like boolean
+
+form lock-path-state
+  mark hide
+  link exclusive, like boolean
+  link count, like number
+  link metadata, like text
+
+form lock-registry
+  mark shared
+  mark hide
+  link next-id, like number
+  link process-id, like number
+  link handles
+    like hash
+      like number
+      like lock-handle-entry
+  link active-by-path
+    like hash
+      like text
+      like lock-path-state
+
+firm registry
+  make lock-registry
+    bind next-id, 1
+    bind process-id, 1001
+    bind handles, make hash
+    bind active-by-path, make hash
 
 task native-try-acquire-lock
   take path, like text
@@ -13,33 +50,131 @@ task native-try-acquire-lock
   take owner-metadata, like text
   like number
 
-  back system-lock.try-acquire-lock(path, exclusive, owner-metadata)
+  firm existing, registry.active-by-path.get(path)
+
+  fork
+    case exclusive
+      sift existing
+        case some
+          take value, name active
+
+          case is-above(active.count, 0)
+            back 0
+        case none
+          save registry.next-id, registry.next-id
+
+      firm id, registry.next-id
+      save registry.next-id, add(id, 1)
+
+      registry.handles.set
+        id
+        make lock-handle-entry
+          bind path, path
+          bind exclusive, true
+
+      registry.active-by-path.set
+        path
+        make lock-path-state
+          bind exclusive, true
+          bind count, 1
+          bind metadata, owner-metadata
+
+      back id
+
+    miss
+      flex next-count, 1
+      flex kept-metadata, owner-metadata
+
+      sift existing
+        case some
+          take value, name active
+
+          case and(active.exclusive, is-above(active.count, 0))
+            back 0
+
+          save next-count, add(active.count, 1)
+          save kept-metadata, active.metadata
+        case none
+          save registry.next-id, registry.next-id
+
+      firm id, registry.next-id
+      save registry.next-id, add(id, 1)
+
+      registry.handles.set
+        id
+        make lock-handle-entry
+          bind path, path
+          bind exclusive, false
+
+      registry.active-by-path.set
+        path
+        make lock-path-state
+          bind exclusive, false
+          bind count, next-count
+          bind metadata, kept-metadata
+
+      back id
 
 task native-release-lock
   take handle-id, like number
   like boolean
 
-  back system-lock.release-lock(handle-id)
+  sift registry.handles.get(handle-id)
+    case none
+      back false
+
+    case some
+      take value, name entry
+      registry.handles.remove(handle-id)
+
+      sift registry.active-by-path.get(entry.path)
+        case some
+          take value, name active
+          firm remaining, subtract(active.count, 1)
+
+          fork
+            case is-maximum(remaining, 0)
+              registry.active-by-path.remove(entry.path)
+            miss
+              registry.active-by-path.set
+                entry.path
+                make lock-path-state
+                  bind exclusive, active.exclusive
+                  bind count, remaining
+                  bind metadata, active.metadata
+        case none
+          save registry.next-id, registry.next-id
+
+      back true
+
+  back false
 
 task native-current-process-id
   like number
 
-  back system-lock.current-process-id()
+  back registry.process-id
 
 task native-is-process-alive
   take process-id, like number
   like boolean
 
-  back system-lock.is-process-alive(process-id)
+  back is-equal(process-id, registry.process-id)
 
 task native-read-lock-metadata
   take path, like text
   like text
 
-  back system-lock.read-lock-metadata(path)
+  sift registry.active-by-path.get(path)
+    case some
+      take value, name active
+      back active.metadata
+    case none
+      back ''
+
+  back ''
 
 task native-remove-stale-lock-file
   take path, like text
   like boolean
 
-  back system-lock.remove-stale-lock-file(path)
+  back registry.active-by-path.remove(path)

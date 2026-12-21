@@ -1,209 +1,55 @@
-// Browser ECDSA runtime shim matching `@term/base/native/node/cryptography/ecdsa`
-// plus async Web Crypto (`globalThis.crypto.subtle`) helpers for NIST P-256,
-// P-384, and P-521 with PKCS#8 and SPKI PEM encoding.
+// Thin Web Crypto (`globalThis.crypto.subtle`) DER wrapper for browser ECDSA.
+// PEM/DER armor encoding, decoding, and curve mapping live in pure Term
+// (`@term/base/encoding/pem` and `native/browser/cryptography/ecdsa.term`).
 // Reached only through `@term/base/cryptography/ecdsa`.
 const ecdsa = (() => {
   type BrowserEcdsaBridge = {
     generatePrivatePem?: (curve: string) => string
     derivePublicPem?: (pem: string) => string
     signBytes?: (curve: string, pem: string, message: Uint8Array) => Uint8Array
-    verifyBytes?: (
-      curve: string,
-      pem: string,
-      message: Uint8Array,
-      signature: Uint8Array,
-    ) => boolean
+    verifyBytes?: (curve: string, pem: string, message: Uint8Array, signature: Uint8Array) => boolean
   }
 
-  const getBridge = (): BrowserEcdsaBridge | undefined =>
-    (globalThis as Record<string, unknown>).__termBrowserEcdsa as
-      | BrowserEcdsaBridge
-      | undefined
+  const bridge = (): BrowserEcdsaBridge | undefined =>
+    (globalThis as Record<string, unknown>).__termBrowserEcdsa as BrowserEcdsaBridge | undefined
 
-  const namedCurveFor = (curveName: string): string =>
-    curveName === 'p384' ? 'P-384' : curveName === 'p521' ? 'P-521' : 'P-256'
+  const subtle = () => globalThis.crypto.subtle
 
-  const hashFor = (curveName: string): string =>
-    curveName === 'p384'
-      ? 'SHA-384'
-      : curveName === 'p521'
-        ? 'SHA-512'
-        : 'SHA-256'
-
-  const decodePemToDer = (pemText: string): Uint8Array => {
-    const body = pemText
-      .replace(/-----BEGIN [^-]+-----/g, '')
-      .replace(/-----END [^-]+-----/g, '')
-      .replace(/\s+/g, '')
-    const raw = atob(body)
-    const der = new Uint8Array(raw.length)
-    for (let index = 0; index < raw.length; index++) {
-      der[index] = raw.charCodeAt(index)
-    }
-    return der
-  }
-
-  const encodeDerToPem = (label: string, der: Uint8Array): string => {
-    let binary = ''
-    for (let index = 0; index < der.length; index++) {
-      binary += String.fromCharCode(der[index] ?? 0)
-    }
-    const encoded = btoa(binary)
-    const lines: Array<string> = []
-    for (let offset = 0; offset < encoded.length; offset += 64) {
-      lines.push(encoded.slice(offset, offset + 64))
-    }
-    return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----\n`
+  const noSync = (op: string): never => {
+    throw new Error(`Synchronous ECDSA ${op} is unavailable in browser; use the async Web Crypto helper`)
   }
 
   return {
-    generatePrivatePem: (curveName: string): string => {
-      const bridge = getBridge()
-      if (bridge?.generatePrivatePem) {
-        return bridge.generatePrivatePem(curveName)
-      }
-      throw new Error(
-        `Synchronous ECDSA key generation for ${curveName} is unavailable in browser; use ecdsa-generate-private-pem-async with Web Crypto`,
-      )
+    generatePrivatePem: (curve: string): string =>
+      bridge()?.generatePrivatePem?.(curve) ?? noSync(`key generation (${curve})`),
+    derivePublicPem: (pem: string): string =>
+      bridge()?.derivePublicPem?.(pem) ?? noSync('public key derivation'),
+    signBytes: (curve: string, pem: string, message: Uint8Array): Uint8Array =>
+      bridge()?.signBytes?.(curve, pem, message) ?? noSync(`signing (${curve})`),
+    verifyBytes: (curve: string, pem: string, message: Uint8Array, signature: Uint8Array): boolean =>
+      Boolean(bridge()?.verifyBytes?.(curve, pem, message, signature)),
+
+    generatePrivateDerAsync: async (namedCurve: string): Promise<Uint8Array> => {
+      const pair = await subtle().generateKey({ name: 'ECDSA', namedCurve }, true, ['sign', 'verify'])
+      return new Uint8Array(await subtle().exportKey('pkcs8', pair.privateKey))
     },
 
-    derivePublicPem: (privateKeyPem: string): string => {
-      const bridge = getBridge()
-      if (bridge?.derivePublicPem) {
-        return bridge.derivePublicPem(privateKeyPem)
-      }
-      throw new Error(
-        'Synchronous ECDSA public key derivation is unavailable in browser; use ecdsa-derive-public-pem-async with Web Crypto',
-      )
+    derivePublicDerAsync: async (namedCurve: string, privateDer: Uint8Array): Promise<Uint8Array> => {
+      const priv = await subtle().importKey('pkcs8', privateDer as BufferSource, { name: 'ECDSA', namedCurve }, true, ['sign'])
+      const { kty, crv, x, y } = await subtle().exportKey('jwk', priv)
+      const pub = await subtle().importKey('jwk', { kty, crv, x, y, ext: true }, { name: 'ECDSA', namedCurve }, true, ['verify'])
+      return new Uint8Array(await subtle().exportKey('spki', pub))
     },
 
-    signBytes: (
-      curveName: string,
-      privateKeyPem: string,
-      messageBytes: Uint8Array,
-    ): Uint8Array => {
-      const bridge = getBridge()
-      if (bridge?.signBytes) {
-        return bridge.signBytes(curveName, privateKeyPem, messageBytes)
-      }
-      throw new Error(
-        `Synchronous ECDSA signing for ${curveName} is unavailable in browser; use ecdsa-sign-bytes-async with Web Crypto`,
-      )
+    signDerAsync: async (namedCurve: string, hash: string, privateDer: Uint8Array, message: Uint8Array): Promise<Uint8Array> => {
+      const key = await subtle().importKey('pkcs8', privateDer as BufferSource, { name: 'ECDSA', namedCurve }, false, ['sign'])
+      return new Uint8Array(await subtle().sign({ name: 'ECDSA', hash }, key, message as BufferSource))
     },
 
-    verifyBytes: (
-      curveName: string,
-      publicKeyPem: string,
-      messageBytes: Uint8Array,
-      signatureBytes: Uint8Array,
-    ): boolean => {
-      const bridge = getBridge()
-      if (bridge?.verifyBytes) {
-        return Boolean(
-          bridge.verifyBytes(
-            curveName,
-            publicKeyPem,
-            messageBytes,
-            signatureBytes,
-          ),
-        )
-      }
-      return false
-    },
-
-    generatePrivatePemAsync: async (curveName: string): Promise<string> => {
-      const namedCurve = namedCurveFor(curveName)
-      const pair = await globalThis.crypto.subtle.generateKey(
-        { name: 'ECDSA', namedCurve },
-        true,
-        ['sign', 'verify'],
-      )
-      const pkcs8 = new Uint8Array(
-        await globalThis.crypto.subtle.exportKey('pkcs8', pair.privateKey),
-      )
-      return encodeDerToPem('PRIVATE KEY', pkcs8)
-    },
-
-    derivePublicPemAsync: async (
-      curveName: string,
-      privateKeyPem: string,
-    ): Promise<string> => {
-      const namedCurve = namedCurveFor(curveName)
-      const der = decodePemToDer(privateKeyPem)
-      const privateKey = await globalThis.crypto.subtle.importKey(
-        'pkcs8',
-        der as BufferSource,
-        { name: 'ECDSA', namedCurve },
-        true,
-        ['sign'],
-      )
-      const jwk = await globalThis.crypto.subtle.exportKey('jwk', privateKey)
-      const publicJwk: JsonWebKey = {
-        kty: jwk.kty,
-        crv: jwk.crv,
-        x: jwk.x,
-        y: jwk.y,
-        ext: true,
-      }
-      const publicKey = await globalThis.crypto.subtle.importKey(
-        'jwk',
-        publicJwk,
-        { name: 'ECDSA', namedCurve },
-        true,
-        ['verify'],
-      )
-      const spki = new Uint8Array(
-        await globalThis.crypto.subtle.exportKey('spki', publicKey),
-      )
-      return encodeDerToPem('PUBLIC KEY', spki)
-    },
-
-    signBytesAsync: async (
-      curveName: string,
-      privateKeyPem: string,
-      messageBytes: Uint8Array,
-    ): Promise<Uint8Array> => {
-      const namedCurve = namedCurveFor(curveName)
-      const hash = hashFor(curveName)
-      const der = decodePemToDer(privateKeyPem)
-      const privateKey = await globalThis.crypto.subtle.importKey(
-        'pkcs8',
-        der as BufferSource,
-        { name: 'ECDSA', namedCurve },
-        false,
-        ['sign'],
-      )
-      const signed = await globalThis.crypto.subtle.sign(
-        { name: 'ECDSA', hash },
-        privateKey,
-        messageBytes as BufferSource,
-      )
-      return new Uint8Array(signed)
-    },
-
-    verifyBytesAsync: async (
-      curveName: string,
-      publicKeyPem: string,
-      messageBytes: Uint8Array,
-      signatureBytes: Uint8Array,
-    ): Promise<boolean> => {
+    verifyDerAsync: async (namedCurve: string, hash: string, publicDer: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean> => {
       try {
-        const namedCurve = namedCurveFor(curveName)
-        const hash = hashFor(curveName)
-        const der = decodePemToDer(publicKeyPem)
-        const publicKey = await globalThis.crypto.subtle.importKey(
-          'spki',
-          der as BufferSource,
-          { name: 'ECDSA', namedCurve },
-          false,
-          ['verify'],
-        )
-        return await globalThis.crypto.subtle.verify(
-          { name: 'ECDSA', hash },
-          publicKey,
-          signatureBytes as BufferSource,
-          messageBytes as BufferSource,
-        )
+        const key = await subtle().importKey('spki', publicDer as BufferSource, { name: 'ECDSA', namedCurve }, false, ['verify'])
+        return await subtle().verify({ name: 'ECDSA', hash }, key, signature as BufferSource, message as BufferSource)
       } catch {
         return false
       }
