@@ -58,36 +58,55 @@ object crypto {
         return instance.doFinal()
     }
 
-    // PBKDF2 over HMAC-SHA256 (RFC 8018), written out rather than through PBEKeySpec, which takes the password as
-    // chars and so cannot hold arbitrary bytes
+    // PBKDF2 over HMAC-SHA256 via standard JDK SecretKeyFactory ("PBKDF2WithHmacSHA256").
+    // Fails closed if password bytes are not valid UTF-8, since PBEKeySpec accepts CharArray.
     fun pbkdf2Sha256(password: ByteArray, salt: ByteArray, iterations: Long, length: Long): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        var block = 1
-        while (out.size() < length) {
-            val index = kotlin.byteArrayOf((block ushr 24).toByte(), (block ushr 16).toByte(), (block ushr 8).toByte(), block.toByte())
-            var u = hmac256(password, salt, index)
-            val t = u.copyOf()
-            for (round in 1 until kotlin.comparisons.maxOf(iterations, 1L)) {
-                u = hmac256(password, u)
-                for (k in t.indices) t[k] = (t[k].toInt() xor u[k].toInt()).toByte()
-            }
-            out.write(t)
-            block += 1
+        val outLen = length.toInt()
+        if (outLen <= 0) {
+            return ByteArray(0)
         }
-        return out.toByteArray().copyOf(kotlin.comparisons.maxOf(length, 0L).toInt())
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        val decoded = try {
+            decoder.decode(java.nio.ByteBuffer.wrap(password))
+        } catch (cause: java.nio.charset.CharacterCodingException) {
+            throw UnsupportedOperationException(
+                "Standard JDK PBKDF2 (PBEKeySpec) requires valid UTF-8 password bytes; link BouncyCastle/Tink for arbitrary binary PBKDF2 keys",
+                cause,
+            )
+        }
+        val chars = CharArray(decoded.remaining())
+        decoded.get(chars)
+        val rounds = kotlin.comparisons.maxOf(iterations, 1L).toInt()
+        val spec = javax.crypto.spec.PBEKeySpec(chars, salt, rounds, outLen * 8)
+        try {
+            val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            return factory.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            java.util.Arrays.fill(chars, '\u0000')
+        }
     }
 
-    // HKDF over HMAC-SHA256 (RFC 5869): extract with the salt (32 zero bytes when empty), then expand with the info
+    // HKDF over HMAC-SHA256 (RFC 5869) delegating to JDK javax.crypto.Mac (JDK 21 has no javax.crypto.KDF)
     fun hkdfSha256(key: ByteArray, salt: ByteArray, info: ByteArray, length: Long): ByteArray {
+        val outLen = length.toInt()
+        if (outLen <= 0) {
+            return ByteArray(0)
+        }
+        if (outLen > 255 * 32) {
+            throw IllegalArgumentException("HKDF output length out of RFC 5869 bounds")
+        }
         val prk = hmac256(if (salt.isEmpty()) ByteArray(32) else salt, key)
         val out = java.io.ByteArrayOutputStream()
         var t = ByteArray(0)
         var i = 1
-        while (out.size() < length) {
+        while (out.size() < outLen) {
             t = hmac256(prk, t, info, kotlin.byteArrayOf(i.toByte()))
             out.write(t)
             i += 1
         }
-        return out.toByteArray().copyOf(kotlin.comparisons.maxOf(length, 0L).toInt())
+        return out.toByteArray().copyOf(outLen)
     }
 }
