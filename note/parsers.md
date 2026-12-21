@@ -221,7 +221,7 @@ firm subtable, read-otf-cmap-subtable(cursor)
 seek(cursor, prior)
 ```
 
-`@term/grammar/feed` does not expose sub-byte bitfields (`read-bits`), UTF-8 decoding (`read-char`), or `read-float` yet.
+`@term/grammar/feed` exposes sub-byte bitfields (`read-bits`), UTF-8 rune decoding (`read-rune`), byte alignment (`align-byte`), and IEEE-754 floats (`read-float`) over streaming cursors.
 
 ## Structured Data, `tree/code`, and `term convert`
 
