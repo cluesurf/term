@@ -1,0 +1,411 @@
+# Unified grammar build dispatcher (`@term/compiler/compile/feed/dispatch`).
+#
+# Routes declarative `.term` grammar modules across:
+#   - Fused zero-CST multi-mode parsing (`full`, `stream`, `select`,
+#     `stream-select`) via `compile/mint/fused-stream`
+#   - Static text PEG AST builders (`mint <rule>`) via
+#     `compile/mint/text-mint`
+#   - Classic byte/text cursor feed grammars via `compile/feed/compile`
+mark stable
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+  find none
+  find some
+
+load @term/grammar/stream
+  find default-want-projection
+  find want-projection
+
+load ../../parser/token
+  find token-source
+
+load ../../parser/tree
+  find parse
+
+load ../mint/fused-stream
+  find compile-fused-streaming-tree
+  find extract-top-level-want
+  find fused-stream-configuration
+  find fused-stream-output
+  find has-fused-stream-directives
+  find parse-kind
+  find parse-kind-label
+  find stream, name dispatch-mode-stream
+  find stream-select, name dispatch-mode-stream-select
+
+load ../mint/text-mint
+  find compile-text-mint-with-metrics
+  find default-text-mint-configuration
+  find has-text-mint-declarations
+  find text-mint-configuration
+  find text-mint-output
+
+load ./compile
+  find compile-feed-mine
+  find feed-mine-faults
+  find feed-mine-substrate
+  find read-feed-mine-grammar
+
+form feed-dispatch-kind
+  case dispatch-feed-cursor
+  case dispatch-fused-stream
+  case dispatch-text-mint
+  case dispatch-fused-and-mint
+
+form feed-dispatch-options
+  link module-name, like text
+    fall 'grammar'
+  link entry-rule, like text
+    fall ''
+  link mode, like maybe, like parse-kind
+    fall make none
+  link want, like maybe, like want-projection
+    fall make none
+  link cursor-import-path, like text
+    fall '@term/grammar/feed'
+  link extra-imports, like list, like text
+  link text-mint-configuration, like maybe, like text-mint-configuration
+    fall make none
+
+form feed-dispatch-result
+  link okay, like boolean
+  link kind, like feed-dispatch-kind
+  link mode-label, like text
+  link source-text, like text
+  link mint-source-text, like text
+  link fused-output, like maybe, like fused-stream-output
+  link mint-output, like maybe, like text-mint-output
+  link diagnostics, like list, like text
+
+task default-feed-dispatch-options
+  take module-name, like text, fall 'grammar'
+  like feed-dispatch-options
+
+  flex empty-imports, like list, like text
+    make list
+  firm no-mode, like maybe, like parse-kind
+    make none
+  firm no-want, like maybe, like want-projection
+    make none
+  firm no-mint-configuration, like maybe, like text-mint-configuration
+    make none
+
+  back
+    make feed-dispatch-options
+      bind module-name, module-name
+      bind entry-rule, ''
+      bind mode, no-mode
+      bind want, no-want
+      bind cursor-import-path, '@term/grammar/feed'
+      bind extra-imports, empty-imports
+      bind text-mint-configuration, no-mint-configuration
+
+task make-dispatch-failure, mark private
+  take kind, like feed-dispatch-kind
+  take mode-label, like text
+  take diagnostics, like list, like text
+  like feed-dispatch-result
+
+  firm no-fused, like maybe, like fused-stream-output
+    make none
+  firm no-mint, like maybe, like text-mint-output
+    make none
+
+  back
+    make feed-dispatch-result
+      bind okay, false
+      bind kind, kind
+      bind mode-label, mode-label
+      bind source-text, ''
+      bind mint-source-text, ''
+      bind fused-output, no-fused
+      bind mint-output, no-mint
+      bind diagnostics, diagnostics
+
+# Compile any declarative grammar module (`mine.term`, `mint.term`,
+# or paired `mine.term` + `mint.term`) through the active feed build
+# pipeline, automatically selecting fused zero-CST multi-mode,
+# static text PEG `mint`, or classic feed cursor codegen.
+task compile-feed-module, mark roam
+  take mine-source, like text
+  take mint-source, like text, fall ''
+  take options, like feed-dispatch-options
+    fall default-feed-dispatch-options()
+  like feed-dispatch-result
+
+  firm trimmed-mine, mine-source.trim()
+  firm trimmed-mint, mint-source.trim()
+  firm has-mint-argument, is-unequal(trimmed-mint, '')
+  firm mine-is-pure-mint
+    and
+      is-unequal(trimmed-mine, '')
+      has-text-mint-declarations(trimmed-mine)
+      not(has-mint-argument)
+
+  flex mint-configuration, default-text-mint-configuration()
+
+  sift options.text-mint-configuration
+    case some
+      take value, name given-configuration
+      save mint-configuration, given-configuration
+    case none
+      void
+
+  # Path 1: Standalone text PEG `mint.term` module.
+  case or(is-equal(trimmed-mine, ''), mine-is-pure-mint)
+    flex peg-source, trimmed-mint
+
+    case is-equal(peg-source, '')
+      save peg-source, trimmed-mine
+
+    case is-equal(peg-source, '')
+      flex empty-diagnostics, like list, like text
+        make list
+      empty-diagnostics.push('grammar source is empty')
+
+      back
+        make-dispatch-failure
+          bind kind, make dispatch-text-mint
+          bind mode-label, 'text-peg'
+          bind diagnostics, empty-diagnostics
+
+    firm compiled-mint, compile-text-mint-with-metrics(peg-source, mint-configuration)
+
+    sift compiled-mint
+      case okay
+        take value, name mint-output
+        firm no-fused, like maybe, like fused-stream-output
+          make none
+        flex empty-diagnostics, like list, like text
+          make list
+
+        back
+          make feed-dispatch-result
+            bind okay, true
+            bind kind, make dispatch-text-mint
+            bind mode-label, 'text-peg'
+            bind source-text, mint-output.source
+            bind mint-source-text, mint-output.source
+            bind fused-output, no-fused
+            bind mint-output, make some, bind value, mint-output
+            bind diagnostics, empty-diagnostics
+
+      case error
+        take value, name parse-diagnostics
+        flex messages, like list, like text
+          make list
+
+        walk parse-diagnostics
+          take diagnostic
+          messages.push(diagnostic.message)
+
+        back
+          make-dispatch-failure
+            bind kind, make dispatch-text-mint
+            bind mode-label, 'text-peg'
+            bind diagnostics, messages
+
+  firm parsed
+    parse
+      make token-source
+        bind file, '{options.module-name}/mine.term'
+        bind text, mine-source
+
+  case not(parsed.ok)
+    flex parse-messages, like list, like text
+      make list
+    parse-messages.push('failed to parse grammar source')
+
+    back
+      make-dispatch-failure
+        bind kind, make dispatch-feed-cursor
+        bind mode-label, 'error'
+        bind diagnostics, parse-messages
+
+  firm wants-fused-directive, has-fused-stream-directives(parsed.tree)
+  flex explicit-mode, false
+  flex selected-mode, like parse-kind
+    make dispatch-mode-stream
+
+  sift options.mode
+    case some
+      take value, name requested-mode
+      save explicit-mode, true
+      save selected-mode, requested-mode
+    case none
+      sift extract-top-level-want(parsed.tree)
+        case some
+          save selected-mode, make dispatch-mode-stream-select
+        case none
+          save selected-mode, make dispatch-mode-stream
+
+  # Path 2: Fused multi-mode (`full`, `stream`, `select`, `stream-select`),
+  # optionally paired with static text PEG `mint.term` lowering.
+  case or(explicit-mode, wants-fused-directive)
+    flex effective-want, default-want-projection()
+
+    sift options.want
+      case some
+        take value, name given-want
+        save effective-want, given-want
+      case none
+        sift extract-top-level-want(parsed.tree)
+          case some
+            take value, name source-want
+            save effective-want, source-want
+          case none
+            void
+
+    firm configuration
+      make fused-stream-configuration
+        bind module-name, options.module-name
+        bind entry-rule, options.entry-rule
+        bind kind, selected-mode
+        bind want, effective-want
+        bind emit-comments, true
+    firm fused
+      compile-fused-streaming-tree
+        bind tree, parsed.tree
+        bind mint-source, trimmed-mint
+        bind configuration, configuration
+    firm mode-label, parse-kind-label(selected-mode)
+
+    case not(fused.okay)
+      flex fused-messages, like list, like text
+        make list
+
+      walk fused.diagnostics
+        take diagnostic
+        fused-messages.push(diagnostic.message)
+
+      back
+        make-dispatch-failure
+          bind kind, make dispatch-fused-stream
+          bind mode-label, mode-label
+          bind diagnostics, fused-messages
+
+    flex maybe-mint-output, like maybe, like text-mint-output
+      make none
+    flex mint-generated, ''
+    flex result-kind, like feed-dispatch-kind
+      make dispatch-fused-stream
+
+    case has-mint-argument
+      firm compiled-mint, compile-text-mint-with-metrics(trimmed-mint, mint-configuration)
+
+      sift compiled-mint
+        case okay
+          take value, name mint-output
+          save maybe-mint-output, make some, bind value, mint-output
+          save mint-generated, mint-output.source
+          save result-kind, make dispatch-fused-and-mint
+        case error
+          take value, name mint-diagnostics
+          flex messages, like list, like text
+            make list
+
+          walk mint-diagnostics
+            take diagnostic
+            messages.push(diagnostic.message)
+
+          back
+            make-dispatch-failure
+              bind kind, make dispatch-fused-and-mint
+              bind mode-label, mode-label
+              bind diagnostics, messages
+
+    flex ok-diagnostics, like list, like text
+      make list
+
+    back
+      make feed-dispatch-result
+        bind okay, true
+        bind kind, result-kind
+        bind mode-label, mode-label
+        bind source-text, fused.source-text
+        bind mint-source-text, mint-generated
+        bind fused-output, make some, bind value, fused
+        bind mint-output, maybe-mint-output
+        bind diagnostics, ok-diagnostics
+
+  # Path 3: Classic byte/text cursor feed grammar.
+  firm faults, feed-mine-faults(parsed.tree)
+
+  case is-above(faults.length, 0)
+    back
+      make-dispatch-failure
+        bind kind, make dispatch-feed-cursor
+        bind mode-label, 'feed-cursor'
+        bind diagnostics, faults
+
+  firm grammar, read-feed-mine-grammar(parsed.tree)
+  firm substrate, feed-mine-substrate(grammar)
+
+  case is-equal(substrate, '')
+    flex substrate-messages, like list, like text
+      make list
+    substrate-messages.push('cannot infer byte or text substrate for feed grammar')
+
+    back
+      make-dispatch-failure
+        bind kind, make dispatch-feed-cursor
+        bind mode-label, 'feed-cursor'
+        bind diagnostics, substrate-messages
+
+  firm generated
+    compile-feed-mine
+      bind grammar, grammar
+      bind substrate, substrate
+      bind cursor-import-path, options.cursor-import-path
+      bind extra-imports, options.extra-imports
+  firm no-fused, like maybe, like fused-stream-output
+    make none
+  flex maybe-mint, like maybe, like text-mint-output
+    make none
+  flex mint-generated, ''
+
+  case has-mint-argument
+    firm compiled-mint, compile-text-mint-with-metrics(trimmed-mint, mint-configuration)
+
+    sift compiled-mint
+      case okay
+        take value, name mint-output
+        save maybe-mint, make some, bind value, mint-output
+        save mint-generated, mint-output.source
+      case error
+        take value, name mint-diagnostics
+        flex messages, like list, like text
+          make list
+
+        walk mint-diagnostics
+          take diagnostic
+          messages.push(diagnostic.message)
+
+        back
+          make-dispatch-failure
+            bind kind, make dispatch-feed-cursor
+            bind mode-label, substrate
+            bind diagnostics, messages
+
+  flex empty-diagnostics, like list, like text
+    make list
+
+  back
+    make feed-dispatch-result
+      bind okay, true
+      bind kind, make dispatch-feed-cursor
+      bind mode-label, substrate
+      bind source-text, generated
+      bind mint-source-text, mint-generated
+      bind fused-output, no-fused
+      bind mint-output, maybe-mint
+      bind diagnostics, empty-diagnostics

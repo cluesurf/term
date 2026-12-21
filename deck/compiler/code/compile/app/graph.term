@@ -36,6 +36,10 @@ load @term/base/text
   find to-upper-case
   find replace-all
 
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
+
 load @term/base/json
   find format, name json-stringify
   find from-text, name json-from-text
@@ -268,43 +272,127 @@ task http-method-upper, mark private
 
   back to-upper-case(lowered)
 
+task is-ascii-identifier-letter, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+      and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+
+task is-ascii-identifier-digit, mark private
+  take code-point, like number
+  like boolean
+
+  back and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+
+# Sanitize one route path segment into a syntactically safe
+# kebab-case identifier across TypeScript and Rust: strips `:`,
+# turns trailing `!` into `-action`, turns `*` into `wildcard`,
+# replaces dots and punctuation (e.g. `/robots.txt`,
+# `/sitemap.xml`, `/.well-known/security.txt`) with collapsed
+# hyphens, and prefixes `r-` if the result starts with a digit.
+task sanitize-route-identifier-segment
+  take segment, like text
+  like text
+
+  flex raw, segment
+
+  case starts-with(raw, ':')
+    save raw, substring(raw, 1)
+
+  case ends-with(raw, '!')
+    save raw, '{substring(raw, 0, subtract(rune-count(raw), 1))}-action'
+
+  save raw, replace-all(raw, '*', 'wildcard')
+  save raw, to-lower-case(raw)
+
+  firm runes, to-runes(raw)
+  flex output-parts, like list, like text
+    make list
+  flex last-was-hyphen, false
+
+  walk runes
+    take code-point
+
+    fork
+      case or(is-ascii-identifier-letter(code-point), is-ascii-identifier-digit(code-point))
+        output-parts.push(rune-to-text(code-point))
+        save last-was-hyphen, false
+      miss
+        case and(not(last-was-hyphen), is-above(output-parts.length, 0))
+          output-parts.push('-')
+          save last-was-hyphen, true
+
+  flex output, join(output-parts, '')
+
+  case ends-with(output, '-')
+    save output, substring(output, 0, subtract(rune-count(output), 1))
+
+  case is-equal(output, '')
+    back 'segment'
+
+  firm output-runes, to-runes(output)
+
+  case and(is-above(output-runes.length, 0), is-ascii-identifier-digit(output-runes.get(0)))
+    back 'r-{output}'
+
+  back output
+
 task sanitize-identifier-segment, mark private
   take segment, like text
   like text
 
-  flex cleaned, segment
+  back sanitize-route-identifier-segment(segment)
 
-  fork test, starts-with(cleaned, ':')
-    hold
-      save cleaned, substring(cleaned, 1)
+# Syntactically safe lifted route handler name for `(method, path)`
+# that sanitizes dots and punctuation so TypeScript and Rust
+# handler identifiers are always valid (e.g. `/robots.txt` ->
+# `answer-get-robots-txt`).
+task safe-route-handler-name
+  take method-name, like text
+  take route-path, like text
+  like text
 
-  fork test, ends-with(cleaned, '!')
-    hold
-      save cleaned, '{substring(cleaned, 0, subtract(rune-count(cleaned), 1))}-action'
+  flex segments, like list, like text
+    make list
 
-  save cleaned, replace-all(cleaned, '*', 'wildcard')
-  back cleaned
+  segments.push('answer')
+  segments.push(to-lower-case(method-name))
+
+  walk split(route-path, '/')
+    take segment
+
+    case is-equal(segment, '')
+      turn next
+
+    segments.push(sanitize-route-identifier-segment(segment))
+
+  back join(segments, '-')
 
 task endpoint-identifier-for, mark private
   take method-name, like text
   take route-path, like text
   like text
 
-  flex identifier, to-lower-case(method-name)
+  flex segments, like list, like text
+    make list
+
+  segments.push(to-lower-case(method-name))
 
   walk split(route-path, '/')
     take segment
 
-    fork test, is-equal(segment, '')
-      hold turn next
+    case is-equal(segment, '')
+      turn next
 
-    save identifier, '{identifier}-{sanitize-identifier-segment(segment)}'
+    segments.push(sanitize-identifier-segment(segment))
 
-  fork test, is-equal(identifier, to-lower-case(method-name))
-    hold
-      save identifier, '{identifier}-index'
+  case is-equal(segments.length, 1)
+    segments.push('index')
 
-  back identifier
+  back join(segments, '-')
 
 task join-route-path, mark private
   take parent-path, like text
@@ -1166,10 +1254,24 @@ task extract-application-graph
 
     # 2a. Explicit HTTP methods declared on the route
     # (`task get`/`post`/`patch`/`delete`/`put`/`act`).
+    flex declared-methods
+      like hash
+        like text
+        like boolean
+      make hash
+
     walk route.methods
       take route-method
       firm http-method, http-method-upper(route-method.name)
-      firm lifted-name, handler-name(route-method.name, route.path)
+      save declared-methods.{http-method}, true
+      firm safe-lifted-name, safe-route-handler-name(route-method.name, route.path)
+      firm legacy-lifted-name, handler-name(route-method.name, route.path)
+      flex lifted-name, safe-lifted-name
+      flex lookup-name, safe-lifted-name
+
+      case and(not(functions.has(safe-lifted-name)), functions.has(legacy-lifted-name))
+        save lookup-name, legacy-lifted-name
+
       flex parameters, like list, like endpoint-parameter
         make list
 
@@ -1180,23 +1282,22 @@ task extract-application-graph
       walk route-method.takes
         take route-take
 
-        fork test, not(has-parameter-named(parameters, route-take.name))
-          hold
-            flex take-type-key, 'string'
+        case not(has-parameter-named(parameters, route-take.name))
+          flex take-type-key, 'string'
 
-            sift route-take.type
-              case some
-                take declared-type
-                save take-type-key, type-key(declared-type)
-              case none
-                firm ignored, 0
+          sift route-take.type
+            case some
+              take declared-type
+              save take-type-key, type-key(declared-type)
+            case none
+              firm ignored, 0
 
-            parameters.push
-              make endpoint-parameter
-                bind name, route-take.name
-                bind location, 'query'
-                bind type-key, take-type-key
-                bind required, route-take.required
+          parameters.push
+            make endpoint-parameter
+              bind name, route-take.name
+              bind location, 'query'
+              bind type-key, take-type-key
+              bind required, route-take.required
 
       flex request-model, ''
       flex request-type-key, ''
@@ -1205,97 +1306,77 @@ task extract-application-graph
       flex requires-revision, false
       flex tenant-scoped, false
 
-      fork test, functions.has(lifted-name)
-        hold
-          firm handler-statement, functions.get(lifted-name)
+      case functions.has(lookup-name)
+        firm handler-statement, functions.get(lookup-name)
 
-          sift handler-statement
-            case function
-              walk params
-                take handler-parameter
+        sift handler-statement
+          case function
+            walk params
+              take handler-parameter
 
-                sift handler-parameter.type
-                  case some
-                    take parameter-type
-                    firm named, named-type-of(parameter-type)
-                    firm key, type-key(parameter-type)
+              sift handler-parameter.type
+                case some
+                  take parameter-type
+                  firm named, named-type-of(parameter-type)
+                  firm key, type-key(parameter-type)
 
-                    fork test
+                  fork
+                    case
                       and
                         is-unequal(named, '')
                         not(is-request-like-type(named))
                         model-map.has(named)
-                      hold
-                        fork test, is-equal(request-model, '')
-                          hold
-                            save request-model, named
-                            save request-type-key, key
+                      case is-equal(request-model, '')
+                        save request-model, named
+                        save request-type-key, key
 
-                        firm target-model, model-map.get(named)
+                      firm target-model, model-map.get(named)
 
-                        fork test, target-model.tenant-scoped
-                          hold
-                            save tenant-scoped, true
+                      case target-model.tenant-scoped
+                        save tenant-scoped, true
 
-                        fork test
-                          and
-                            is-mutating-method(http-method)
-                            target-model.versioned
-                          hold
-                            save requires-revision, true
-                      miss
-                        fork test
-                          and
-                            not(has-parameter-named(parameters, handler-parameter.name))
-                            not(is-request-like-type(named))
-                            not(is-equal(handler-parameter.name, 'request'))
-                          hold
-                            fork test
-                              and
-                                is-mutating-method(http-method)
-                                is-equal(request-type-key, '')
-                              hold
-                                save request-type-key, key
-                              miss
-                                parameters.push
-                                  make endpoint-parameter
-                                    bind name, handler-parameter.name
-                                    bind location, 'query'
-                                    bind type-key, key
-                                    bind required, not(handler-parameter.optional)
-
-                  case none
-                    firm ignored, 0
-
-              sift result
-                case some
-                  take result-type
-                  save response-type-key, type-key(result-type)
-                  firm named-result, named-type-of(result-type)
-
-                  fork test
-                    and
-                      is-unequal(named-result, '')
-                      model-map.has(named-result)
-                    hold
-                      save response-model, named-result
-                      firm response-record, model-map.get(named-result)
-
-                      fork test, response-record.tenant-scoped
-                        hold
-                          save tenant-scoped, true
-
-                      fork test
+                      case and(is-mutating-method(http-method), target-model.versioned)
+                        save requires-revision, true
+                    miss
+                      case
                         and
-                          is-mutating-method(http-method)
-                          response-record.versioned
-                        hold
-                          save requires-revision, true
+                          not(has-parameter-named(parameters, handler-parameter.name))
+                          not(is-request-like-type(named))
+                          not(is-equal(handler-parameter.name, 'request'))
+                        fork
+                          case and(is-mutating-method(http-method), is-equal(request-type-key, ''))
+                            save request-type-key, key
+                          miss
+                            parameters.push
+                              make endpoint-parameter
+                                bind name, handler-parameter.name
+                                bind location, 'query'
+                                bind type-key, key
+                                bind required, not(handler-parameter.optional)
 
                 case none
                   firm ignored, 0
 
-            miss firm ignored, 0
+            sift result
+              case some
+                take result-type
+                save response-type-key, type-key(result-type)
+                firm named-result, named-type-of(result-type)
+
+                case and(is-unequal(named-result, ''), model-map.has(named-result))
+                  save response-model, named-result
+                  firm response-record, model-map.get(named-result)
+
+                  case response-record.tenant-scoped
+                    save tenant-scoped, true
+
+                  case and(is-mutating-method(http-method), response-record.versioned)
+                    save requires-revision, true
+
+              case none
+                firm ignored, 0
+
+          miss firm ignored, 0
 
       flex default-status, 200
 
@@ -1452,6 +1533,52 @@ task extract-application-graph
 
       case none
         firm ignored, 0
+
+    # 2b-methods. Method-only directive handlers (`seed get`/`post`/`put`/`patch`/`delete`, read <handler>)
+    # so `hook /api/...` routes work cleanly without requiring a `view` block.
+    walk route.directives
+      take route-directive
+      firm lowered-directive, to-lower-case(route-directive.name)
+
+      case
+        or
+          is-equal(lowered-directive, 'get')
+          is-equal(lowered-directive, 'post')
+          is-equal(lowered-directive, 'put')
+          is-equal(lowered-directive, 'patch')
+          is-equal(lowered-directive, 'delete')
+        firm directive-method, http-method-upper(lowered-directive)
+
+        case not(declared-methods.has(directive-method))
+          sift route-directive.value
+            case some
+              take handler-expression
+              firm directive-handler, variable-name-of(handler-expression)
+
+              case is-unequal(directive-handler, '')
+                save declared-methods.{directive-method}, true
+                endpoints.push
+                  make endpoint-node
+                    bind identifier, endpoint-identifier-for(directive-method, route.path)
+                    bind method, directive-method
+                    bind path, route.path
+                    bind handler-name, directive-handler
+                    bind action-route, action-flag
+                    bind mutating, or(is-mutating-method(directive-method), action-flag)
+                    bind parameters, sort(base-parameters, compare-endpoint-parameters)
+                    bind request-model, ''
+                    bind request-type-key, ''
+                    bind response-model, ''
+                    bind response-type-key, ''
+                    bind status-code, directive-number-of(route, 'status', 200)
+                    bind requires-revision, false
+                    bind tenant-scoped, text-contains(route.path, ':workspace')
+                    bind public-access, public-flag
+                    bind source-file, route-file
+                    bind source-line, route-line
+
+            case none
+              firm ignored, 0
 
     # 2c. Page nodes (any route rendering a component).
     sift route.component

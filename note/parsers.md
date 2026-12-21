@@ -1,6 +1,6 @@
-# Term Parsers, Dialects, and Cursors
+# Term Parsers, Dialects, Serializers, and Cursors
 
-Choose between compiler dialects (`role.term` and built-in mills over `.term` ASTs), `@term/grammar` runtime parsers (compiled `mine.term` grammars or interpreted PEG `note` / `latex`), hand-written `@term/grammar/feed` text/byte cursors, and structured data serialization (`tree/code` and `term convert`).
+Choose between compiler dialects (`role.term` and built-in mills over `.term` ASTs), single-grammar multi-mode `mine`/`mint` parsers (`full`, `stream`, `select`), declarative `lace` text and binary serializers, `@term/grammar` runtime parsers, hand-written `@term/grammar/feed` cursors, and structured data serialization (`tree/code` and `term convert`).
 
 ## Dialect Routing (`role.term`)
 
@@ -39,11 +39,62 @@ load @term/grammar/text/note
 task check-rate
   take x, like number
   like boolean
-  save q, note 20MB/s
+  firm q, note 20MB/s
   back note 0 < x < 10 and x != 5
 ```
 
 Unregistered unit symbols (such as `20mb/s`) fail at compile time with `` `mb` is not a registered unit ``.
+
+## Single-Grammar Multi-Mode `mine` / `mint` (`mark stream`, `mark emit`, `mark seek`, `want`)
+
+One `mine`/`mint` grammar compiles into three execution modes without duplicating rules:
+
+1. **Full AST mode (default)**: parses the full input into typed AST forms.
+2. **Streaming mode (`mark stream` and `mark emit`)**: annotate a grammar rule with `mark stream` to compile a bounded-memory chunked state machine that yields matched records incrementally via `mark emit` without materializing the whole document.
+3. **Selective extraction mode (`want` and `mark seek`)**: annotate rules with `want <field-path>` to parse only requested subtrees and skip untouched branches in O(1) via `mark seek` frame offsets (ideal for binary container headers, table directories, and large structured logs).
+
+```term
+mine log-record
+  mark stream
+  mark emit
+  mine form, form timestamp
+    send timestamp
+  mine text, ' '
+  mine form, form payload
+    mark seek
+    send payload
+
+mine log-header-only
+  want timestamp
+  mine form, form log-record
+```
+
+- `mark stream`: compiles the rule as a resumable chunked pull/push parser with bounded prefix compaction.
+- `mark emit`: emits each completed record from the streaming loop instead of accumulating a top-level list.
+- `mark seek`: marks a length-prefixed or offset-addressed region as skippable during selective scans.
+- `want <path>`: narrows parsing to the named fields/subtrees and skips non-requested siblings cleanly.
+
+## Declarative Serializers (`lace`)
+
+Use the `lace` DSL (`lace <name>` backed by `@term/base/lace/sink`, `@term/base/lace/layout`, and `@term/base/lace/bytes`) for all code emitters, document formatters, SQL/GLSL/HTML/PDF renderers, and binary container writers instead of hand-rolled string concatenation loops or ad-hoc byte builders:
+
+```term
+lace render-pair
+  mark layout
+  take left, like text
+  take right, like text
+  text '{left} = {right}'
+
+lace write-header
+  mark bytes
+  take magic, like number
+  take version, like number
+  emit u32-big, magic
+  emit u16-big, version
+```
+
+- `lace <name>` with `mark layout`: compiles into Wadler-Lindig pretty-printing over `@term/base/lace/layout` (`group`, `nest`, `line`, `soft-line`) streaming directly to a `@term/base/lace/sink` buffer.
+- `lace <name>` with `mark bytes`: compiles into big/little-endian binary emission over `@term/base/lace/bytes` with automatic length patching and zero intermediate string allocations.
 
 ## Build-Time Mills (`mine.term`, `mint.term`, `base.term` under `role mill`)
 
@@ -128,7 +179,7 @@ Critical execution rules for `@term/grammar` grammars:
 - Compiled `mine.term` parsers dispatch `mine any` deterministically on **1-character `first-of` lookahead without backtracking**. By contrast, the interpreted packrat PEG engine (`mine-text.term`, used by `@term/grammar/text/note/read`) tries ordered choices with memoization.
 - Compiled `mine.term` grammars accept **only `mine byte`** inside `mine until`.
 - Runtime feed grammars invoke other rules with `mine form, form <rule>` (not `like`) and bind captures with `send <name>` (not `site`).
-- Additional feed-grammar constructs include `mine value` (Term expression, defaulting to the last `send`), `mine list` (optional `bind count, read <n>`), `mine mark` (`bind width`), `mine maybe` (optional `test` guard), `mine not` (zero-width negative lookahead), `mine char` / `mine text` / `mine range` (`bind base`, `bind head`), `bind <name>` over bare `mine text` (span capture), `check <op>` (`bind start`, `bind front` -> `maybe`), `mine let, name <v>`, and `start <param>`.
+- Additional feed-grammar constructs include `mine value` (Term expression, defaulting to the last `send`), `mine list` (optional `bind count, read <n>`), `mine mark` (`bind width`), `mine maybe` (optional `test` guard), `mine not` (zero-width negative lookahead), `mine char` / `mine text` / `mine range` (`bind base`, `bind head`), `bind <name>` over bare `mine text` (span capture), `check <op>` (`bind start`, `bind front` -> `maybe`), `mine let, name <v>`, `start <param>`, `mark stream`, `mark emit`, `mark seek`, and `want`.
 - Compiled `mine.term` outputs directly into `host/<path>.ts`, and Term modules cannot import `read-*` from a `mine.term` directly yet (call from host code or write cursor tasks directly). No `mine case`, `mine skip`, `mine bits`, or `mint` writer codegen exists yet, and `mine at` is dropped.
 
 ## Hand-Written Text and Binary Cursors (`@term/grammar/feed`)
@@ -140,19 +191,17 @@ All `@term/grammar` readers share mutable cursor structs storing their position 
 Construct text cursors with `make-text-cursor(input: text)` or `make-streaming-text-cursor(pull: task () -> maybe text)` (which drops consumed prefixes past `65536` characters). Read and inspect via `peek-text-cursor(c) -> text` (`''` at EOF), `peek-text-cursor-code(c) -> number` (Unicode code point, `-1` at EOF), `read-text-cursor(c) -> text`, `is-text-cursor-at-end(c) -> boolean`, and `get-text-cursor-position(c) -> number` (Unicode code-point offset on every backend).
 
 ```term
-save start, get-text-cursor-position(cursor)
-save value, 0
-walk test
-  hook test
-    and is-minimum(peek-text-cursor-code(cursor), 48)
-      is-maximum(peek-text-cursor-code(cursor), 57)
-  hold
-    save digit, subtract(peek-text-cursor-code(cursor), 48)
-    read-text-cursor cursor
-    save value, add(multiply(value, 10), digit)
-fork test, is-equal get-text-cursor-position(cursor), start
-  hold
-    halt 'expected a digit at {start}'
+firm start, get-text-cursor-position(cursor)
+flex value, 0
+
+walk case, and(is-minimum(peek-text-cursor-code(cursor), 48), is-maximum(peek-text-cursor-code(cursor), 57))
+  firm digit, subtract(peek-text-cursor-code(cursor), 48)
+  read-text-cursor(cursor)
+  save value, add(multiply(value, 10), digit)
+
+case is-equal(get-text-cursor-position(cursor), start)
+  halt expected-digit
+    bind position, start
 ```
 
 ### Binary Cursors and Writers (`list u8`)
@@ -161,15 +210,15 @@ Create byte cursors with `make-cursor(bytes: list u8)` or `make-streaming-cursor
 
 Read fixed-width integers via `read-int(cursor, width, make big|little, make signed|unsigned) -> number`, which folds bytes by `256` multiplication instead of 32-bit JS bit shifts so wide integers match across all backends. Build raw byte buffers with `make-writer()`, `write-byte(w, b)`, `write-bytes(w, bs)`, `write-int(w, value, width, make big|little)` (using floored `/ 256` division to preserve two's complement), and `to-bytes(w) -> list u8`.
 
-Format switches use `fork test` + `is-equal` (never `sift` on raw numbers, because `sift` matches `form` cases only). Unknown binary layouts should return explicit fallback variants (such as `otf-cmap-format-unsupported`) rather than halting.
+Format switches use `fork` + `case is-equal(...)` (never `sift` on raw numbers, because `sift` matches `form` cases only). Unknown binary layouts should return explicit fallback variants (such as `otf-cmap-format-unsupported`) rather than halting.
 
 ```term
-save platform-id, read-u16(cursor)
-save encoding-id, read-u16(cursor)
-save offset, read-u32(cursor)
-save prior, seek cursor, offset, table-start
-save subtable, read-otf-cmap-subtable(cursor)
-seek cursor, prior
+firm platform-id, read-u16(cursor)
+firm encoding-id, read-u16(cursor)
+firm offset, read-u32(cursor)
+firm prior, seek(cursor, offset, table-start)
+firm subtable, read-otf-cmap-subtable(cursor)
+seek(cursor, prior)
 ```
 
 `@term/grammar/feed` does not expose sub-byte bitfields (`read-bits`), UTF-8 decoding (`read-char`), or `read-float` yet.

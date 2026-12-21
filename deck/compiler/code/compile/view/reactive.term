@@ -1,0 +1,187 @@
+# Pure-Term fine-grained reactive signal cells with strict
+# equality cutoff on `write-signal` so writing an identical value
+# skips notifying subscribers and avoids redundant DOM updates.
+load @term/base/list
+  find list
+
+# One reactive subscriber callback attached to a signal cell.
+form signal-subscriber, mark shared
+  link identifier, like number
+  link active, like boolean
+  link notify, like task
+
+# One reactive signal cell holding a value, revision counter,
+# notification counter, and subscriber list.
+form signal-cell, mark shared
+  head value-type
+  link value, like value-type
+  link version, like number
+  link notification-count, like number
+  link next-subscriber-identifier, like number
+  link subscribers, like list, like signal-subscriber
+
+# Shared batch state controlling deferred flush depth.
+form reactive-batch-state, mark shared
+  link depth, like number
+  link queued, like list, like signal-subscriber
+
+firm batch-state
+  make reactive-batch-state
+    bind depth, 0
+    bind queued, make list
+
+# Create a new reactive signal initialized with `initial-value`.
+task make-signal
+  head value-type
+  take initial-value, like value-type
+  like signal-cell, like value-type
+
+  back
+    make signal-cell
+      bind value, initial-value
+      bind version, 0
+      bind notification-count, 0
+      bind next-subscriber-identifier, 1
+      bind subscribers, make list
+
+# Read the current value held inside `cell`.
+task read-signal
+  head value-type
+  take cell, like signal-cell, like value-type
+  like value-type
+
+  back cell.value
+
+# Subscribe `listener` to changes on `cell`, returning its
+# subscriber identifier for deterministic disposal.
+task subscribe-signal
+  head value-type
+  take cell, like signal-cell, like value-type
+  take listener, like task
+  like number
+
+  firm subscriber-identifier, cell.next-subscriber-identifier
+
+  save cell.next-subscriber-identifier, add(subscriber-identifier, 1)
+  cell.subscribers.push
+    make signal-subscriber
+      bind identifier, subscriber-identifier
+      bind active, true
+      bind notify, listener
+
+  back subscriber-identifier
+
+# Unsubscribe `subscriber-identifier` from `cell`.
+task unsubscribe-signal
+  head value-type
+  take cell, like signal-cell, like value-type
+  take subscriber-identifier, like number
+  like void
+
+  walk cell.subscribers
+    take entry
+
+    case is-equal(entry.identifier, subscriber-identifier)
+      save entry.active, false
+
+# Check whether `subscriber-identifier` is already queued in the
+# active batch.
+task batch-contains-subscriber, mark private
+  take candidate-identifier, like number
+  like boolean
+
+  walk batch-state.queued
+    take queued-entry
+
+    case is-equal(queued-entry.identifier, candidate-identifier)
+      back true
+
+  back false
+
+# Flush all queued subscribers once the outermost batch exits.
+task flush-signal-batch, mark private
+  like void
+
+  flex pending, like list, like signal-subscriber
+    make list
+
+  walk batch-state.queued
+    take entry
+    pending.push(entry)
+
+  save batch-state.queued, make list
+
+  walk pending
+    take entry
+
+    case entry.active
+      entry.notify()
+
+# Write `next-value` into `cell` with strict equality cutoff:
+# when `next-value` equals the current value, returns `false`
+# without incrementing `version` or notifying any subscriber.
+task write-signal
+  head value-type
+  take cell, like signal-cell, like value-type
+  take next-value, like value-type
+  like boolean
+
+  case is-equal(cell.value, next-value)
+    back false
+
+  save cell.value, next-value
+  save cell.version, add(cell.version, 1)
+
+  flex snapshot, like list, like signal-subscriber
+    make list
+
+  walk cell.subscribers
+    take entry
+
+    case entry.active
+      snapshot.push(entry)
+
+  fork
+    case is-above(batch-state.depth, 0)
+      walk snapshot
+        take entry
+
+        case not(batch-contains-subscriber(entry.identifier))
+          batch-state.queued.push(entry)
+          save cell.notification-count, add(cell.notification-count, 1)
+    miss
+      walk snapshot
+        take entry
+        save cell.notification-count, add(cell.notification-count, 1)
+        entry.notify()
+
+  back true
+
+# Group multiple signal writes so subscribers run once after
+# `action` completes.
+task batch-signals
+  take action, like task
+  like void
+
+  save batch-state.depth, add(batch-state.depth, 1)
+  action()
+  save batch-state.depth, subtract(batch-state.depth, 1)
+
+  case is-equal(batch-state.depth, 0)
+    flush-signal-batch()
+
+# Current revision count of `cell` (incremented only on changed writes).
+task signal-version
+  head value-type
+  take cell, like signal-cell, like value-type
+  like number
+
+  back cell.version
+
+# Total subscriber notifications dispatched by `cell`.
+task signal-notification-count
+  head value-type
+  take cell, like signal-cell, like value-type
+  like number
+
+  back cell.notification-count

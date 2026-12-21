@@ -45,12 +45,14 @@ load @term/grammar/mint
   find parse-mint-module
 
 load @term/grammar/stream
+  find buffer
   find build-byte-class-table
   find byte-class-definition
   find byte-class-mask
   find byte-class-table
   find byte-range
   find default-want-projection
+  find skip
   find step-body
   find step-class-run
   find step-done
@@ -60,6 +62,8 @@ load @term/grammar/stream
   find step-prefix-switch
   find step-seek
   find step-until
+  find stream, name body-mode-stream
+  find stream-body-mode
   find stream-program
   find stream-step
   find want-includes-rule
@@ -2664,8 +2668,174 @@ task emit-stream-loads, mark private
 
   back true
 
-task compile-fused-streaming-parser, mark roam
-  take mine-source, like text
+# Recursively check whether any CST group carries a streaming or
+# selective directive (`mark stream`, `mark emit`, `mark seek`,
+# `mark body`, `mark nested`, or top-level `want`).
+task tree-group-has-stream-directive
+  mark private
+  mark roam
+  take current, like node
+  like boolean
+
+  firm kids, children-of(current)
+
+  case is-equal(kids.length, 0)
+    back false
+
+  firm head-name, word-at(kids, 0)
+
+  case is-equal(head-name, 'mark')
+    firm mark-kind, word-at(kids, 1)
+    firm is-stream-mark
+      or
+        is-equal(mark-kind, 'stream')
+        is-equal(mark-kind, 'emit')
+        is-equal(mark-kind, 'seek')
+        is-equal(mark-kind, 'body')
+        is-equal(mark-kind, 'nested')
+
+    case is-stream-mark
+      back true
+
+  walk kids
+    take child
+
+    case tree-group-has-stream-directive(child)
+      back true
+
+  back false
+
+task has-fused-stream-directives
+  mark roam
+  take tree, like root-node
+  like boolean
+
+  sift tree
+    case root
+      take nodes
+
+      walk nodes
+        take top-node
+        firm kids, children-of(top-node)
+        firm head-name, word-at(kids, 0)
+
+        case is-equal(head-name, 'want')
+          back true
+
+        case and(is-equal(head-name, 'mine'), tree-group-has-stream-directive(top-node))
+          back true
+
+  back false
+
+# Extract an optional top-level `want` projection block from a
+# parsed `mine.term` CST so grammars can declare selective
+# projections directly in source.
+task extract-top-level-want
+  mark roam
+  take tree, like root-node
+  like maybe, like want-projection
+
+  flex found-want, false
+  flex emit-rules, like list, like text
+    make list
+  flex selected-keys, like list, like text
+    make list
+  flex skip-validate-others, true
+  flex early-stop, false
+  flex body-mode, like stream-body-mode
+    make body-mode-stream
+
+  sift tree
+    case root
+      take nodes
+
+      walk nodes
+        take top-node
+        firm kids, children-of(top-node)
+
+        case is-unequal(word-at(kids, 0), 'want')
+          turn next
+
+        save found-want, true
+
+        firm inline-target, word-at(kids, 1)
+
+        case is-unequal(inline-target, '')
+          emit-rules.push(inline-target)
+
+        flex index, 1
+        firm total, kids.length
+
+        walk case, is-below(index, total)
+          firm child, kids.get(index)
+          firm child-kids, children-of(child)
+          firm child-head, word-at(child-kids, 0)
+
+          sift child-head
+            case 'emit'
+              firm rule-target, string-of-node(child)
+
+              case is-unequal(rule-target, '')
+                emit-rules.push(rule-target)
+
+            case 'need'
+              firm rule-target, word-at(child-kids, 1)
+
+              case is-unequal(rule-target, '')
+                emit-rules.push(rule-target)
+
+            case 'rule'
+              firm rule-target, word-at(child-kids, 1)
+
+              case is-unequal(rule-target, '')
+                emit-rules.push(rule-target)
+
+            case 'key'
+              firm key-target, word-at(child-kids, 1)
+
+              case is-unequal(key-target, '')
+                selected-keys.push(key-target)
+
+            case 'early-stop'
+              firm flag-word, word-at(child-kids, 1)
+
+              case is-equal(flag-word, 'true')
+                save early-stop, true
+
+            case 'body-mode'
+              firm mode-word, word-at(child-kids, 1)
+
+              sift mode-word
+                case 'skip'
+                  save body-mode, make skip
+                case 'buffer'
+                  save body-mode, make buffer
+                miss
+                  save body-mode, make body-mode-stream
+
+            miss
+              void
+
+          save index, add(index, 1)
+
+  case not(found-want)
+    back make none
+
+  firm projection
+    make want-projection
+      bind emit-rules, emit-rules
+      bind selected-keys, selected-keys
+      bind skip-validate-others, skip-validate-others
+      bind early-stop, early-stop
+      bind body-mode, body-mode
+
+  back make some, bind value, projection
+
+# Compile an already-parsed `mine.term` CST (plus optional
+# `mint.term` source) into a fused zero-CST streaming/selective
+# parser program and standalone `.term` source.
+task compile-fused-streaming-tree, mark roam
+  take tree, like root-node
   take mint-source, like text, fall ''
   take configuration, like fused-stream-configuration
     fall default-fused-stream-configuration()
@@ -2673,40 +2843,40 @@ task compile-fused-streaming-parser, mark roam
 
   flex diagnostics, like list, like fused-stream-diagnostic
     make list
-  firm parsed-mine
-    parse
-      make token-source
-        bind file, '{configuration.module-name}/mine.term'
-        bind text, mine-source
-
-  fork test, not(parsed-mine.ok)
-    hold
-      back
-        make-failed-fused-output
-          bind configuration, configuration
-          bind code, 'fused-mine-parse-error'
-          bind message, 'failed to parse declarative mine.term source'
-
   flex parsed-mint, like maybe, like mint-module
     make none
 
-  fork test, is-unequal(mint-source.trim(), '')
-    hold
-      firm mint-outcome, parse-mint-module(mint-source)
+  case is-unequal(mint-source.trim(), '')
+    firm mint-outcome, parse-mint-module(mint-source)
 
-      sift mint-outcome.value
-        case some
-          take value, name module
-          save parsed-mint, make some, bind value, module
+    sift mint-outcome.value
+      case some
+        take value, name module
+        save parsed-mint, make some, bind value, module
 
-        case none
-          back
-            make-failed-fused-output
-              bind configuration, configuration
-              bind code, 'fused-mint-parse-error'
-              bind message, 'failed to parse declarative mint.term source'
+      case none
+        back
+          make-failed-fused-output
+            bind configuration, configuration
+            bind code, 'fused-mint-parse-error'
+            bind message, 'failed to parse declarative mint.term source'
 
-  firm module, parse-fused-mine-tree(configuration.module-name, parsed-mine.tree)
+  flex effective-want, configuration.want
+  firm needs-extracted-want
+    and
+      is-equal(effective-want.emit-rules.length, 0)
+      is-equal(effective-want.selected-keys.length, 0)
+      not(effective-want.early-stop)
+
+  case needs-extracted-want
+    sift extract-top-level-want(tree)
+      case some
+        take value, name parsed-want
+        save effective-want, parsed-want
+      case none
+        void
+
+  firm module, parse-fused-mine-tree(configuration.module-name, tree)
   firm entry-rule, resolve-entry-rule(module, configuration.entry-rule)
 
   # Pass 1: Leaf rule fusion (zero CST allocation)
@@ -2729,7 +2899,7 @@ task compile-fused-streaming-parser, mark roam
       bind module, module
       bind entry-rule, entry-rule
       bind byte-table, byte-table
-      bind want, configuration.want
+      bind want, effective-want
       bind kind, configuration.kind
   firm compiled-program
     make stream-program
@@ -2745,38 +2915,29 @@ task compile-fused-streaming-parser, mark roam
   walk lowered.states
     take state
 
-    fork test, state.is-skip-validated
-      hold
-        save skip-validate-count, add(skip-validate-count, 1)
+    case state.is-skip-validated
+      save skip-validate-count, add(skip-validate-count, 1)
 
-    fork test, state.is-emit
-      hold
-        save emit-boundary-count, add(emit-boundary-count, 1)
+    case state.is-emit
+      save emit-boundary-count, add(emit-boundary-count, 1)
 
-    fork test, state.is-seek
-      hold
-        save seek-rule-count, add(seek-rule-count, 1)
+    case state.is-seek
+      save seek-rule-count, add(seek-rule-count, 1)
 
   walk module.rules
     take rule
 
-    fork test, rule.is-seek
-      hold
-        flex already-counted, false
+    case rule.is-seek
+      flex already-counted, false
 
-        walk lowered.states
-          take state
+      walk lowered.states
+        take state
 
-          fork test
-            and
-              state.is-seek
-              is-equal(state.rule-name, rule.name)
-            hold
-              save already-counted, true
+        case and(state.is-seek, is-equal(state.rule-name, rule.name))
+          save already-counted, true
 
-        fork test, not(already-counted)
-          hold
-            save seek-rule-count, add(seek-rule-count, 1)
+      case not(already-counted)
+        save seek-rule-count, add(seek-rule-count, 1)
 
   firm metrics
     make fused-stream-metrics
@@ -2836,3 +2997,29 @@ task compile-fused-streaming-parser, mark roam
       bind hoisted-runs, hoisted-runs
       bind states, lowered.states
       bind diagnostics, diagnostics
+
+task compile-fused-streaming-parser, mark roam
+  take mine-source, like text
+  take mint-source, like text, fall ''
+  take configuration, like fused-stream-configuration
+    fall default-fused-stream-configuration()
+  like fused-stream-output
+
+  firm parsed-mine
+    parse
+      make token-source
+        bind file, '{configuration.module-name}/mine.term'
+        bind text, mine-source
+
+  case not(parsed-mine.ok)
+    back
+      make-failed-fused-output
+        bind configuration, configuration
+        bind code, 'fused-mine-parse-error'
+        bind message, 'failed to parse declarative mine.term source'
+
+  back
+    compile-fused-streaming-tree
+      bind tree, parsed-mine.tree
+      bind mint-source, mint-source
+      bind configuration, configuration

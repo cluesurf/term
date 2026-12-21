@@ -33,7 +33,32 @@ load @term/base/text
   find rune-count
   find contains, name text-contains
   find to-lower-case
+  find to-upper-case
   find replace-all
+
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load @term/base/path
+  find join, name bundle-path-join
+  find file-name, name bundle-file-name
+
+load @term/base/file/blocking
+  find exists, name bundle-path-exists
+  find write-path, name bundle-write-path
+
+load @term/base/file/temporary
+  find make, name bundle-make-temp
+
+load @term/base/file/directory
+  find remove, name bundle-remove-folder
+
+load @term/base/process/run
+  find run, name run-process
+
+load @term/base/process/current
+  find read, name bundle-read-process
 
 load @term/base/json
   find parse, name json-parse
@@ -68,6 +93,21 @@ load @term/compiler/parser/tree
   find node
   find root-node
   find parse-tolerant
+
+load @term/compiler/compile/node
+  find statement
+  find function-param
+  find type
+
+load @term/compiler/compile/app/graph
+  find application-graph
+  find endpoint-node
+  find page-node
+  find sanitize-route-identifier-segment
+  find safe-route-handler-name
+
+load @term/compiler/compile/rust/names
+  find snake, name rust-snake-name
 
 # One build-time violation refusing static HTML export for a
 # route.
@@ -673,9 +713,232 @@ task audit-static-routes-source, mark roam
       bind static-routes, static-routes
       bind violations, collector.violations
 
-# Extract static prerenderable HTML content from a parsed `hook`
-# AST block (returning the first static literal returned by
-# `back` or rendered view content).
+# ---- Compiled static SSR execution (Node runner) + fallback ----
+# Locate the Node executable for deterministic build-time SSR
+# prerendering of compiled static bundles.
+task bundle-node-command, mark private
+  like text
+
+  firm executable, bundle-read-process().executable
+  firm executable-name, bundle-file-name(executable)
+
+  case or(is-equal(executable-name, 'node'), is-equal(executable-name, 'node.exe'))
+    back executable
+
+  back 'node'
+
+task static-prerender-runner-script, mark private
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('// GENERATED build-time static SSR runner for `term bundle --target static`.')
+  lines.push('import \{ pathToFileURL \} from "node:url"')
+  lines.push('')
+  lines.push('function escapeHtml(text) \{')
+  lines.push('  return String(text)')
+  lines.push('    .replace(/&/g, "&amp;")')
+  lines.push('    .replace(/</g, "&lt;")')
+  lines.push('    .replace(/>/g, "&gt;")')
+  lines.push('    .replace(/"/g, "&quot;")')
+  lines.push('\}')
+  lines.push('')
+  lines.push('function serializeHostNode(node) \{')
+  lines.push('  if (!node) return ""')
+  lines.push('  if (typeof node === "string") return node')
+  lines.push('  if (node.handle) return serializeHostNode(node.handle)')
+  lines.push('  if (typeof node.text === "string" && !node.tag) return escapeHtml(node.text)')
+  lines.push('  const tag = node.tag || ""')
+  lines.push('  const children = Array.isArray(node.children) ? node.children.map(serializeHostNode).join("") : ""')
+  lines.push('  if (!tag || tag === "root" || tag === "seed-fragment" || tag === "seed-part") return children')
+  lines.push('  const attrs = Array.isArray(node.attributes)')
+  lines.push('    ? node.attributes.map((entry) => ` $\{entry.name\}="$\{escapeHtml(entry.value)\}"`).join("")')
+  lines.push('    : ""')
+  lines.push('  return `<$\{tag\}$\{attrs\}>$\{children\}</$\{tag\}>`')
+  lines.push('\}')
+  lines.push('')
+  lines.push('function camelRouteHandler(routePath) \{')
+  lines.push('  const parts = routePath.split("/").filter(Boolean).map((segment) => \{')
+  lines.push('    let cleaned = segment.replace(/^:/, "").replace(/!$/, "-action").replace(/\*/g, "wildcard")')
+  lines.push('    cleaned = cleaned.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")')
+  lines.push('    if (!cleaned) cleaned = "segment"')
+  lines.push('    if (/^[0-9]/.test(cleaned)) cleaned = "r-" + cleaned')
+  lines.push('    return cleaned')
+  lines.push('  \})')
+  lines.push('  const kebab = parts.length > 0 ? `answer-get-$\{parts.join("-")\}` : "answer-get"')
+  lines.push('  return kebab.replace(/-([a-z0-9])/g, (_, ch) => ch.toUpperCase())')
+  lines.push('\}')
+  lines.push('')
+  lines.push('async function main() \{')
+  lines.push('  const modulePath = process.argv[2] || ""')
+  lines.push('  const routesJson = process.argv[3] || "[]"')
+  lines.push('  const routes = JSON.parse(routesJson)')
+  lines.push('  const loaded = await import(pathToFileURL(modulePath).href)')
+  lines.push('  const pages = \{\}')
+  lines.push('  let worker = null')
+  lines.push('  if (typeof loaded.boot === "function") \{')
+  lines.push('    const booted = await loaded.boot("", 0)')
+  lines.push('    if (booted && typeof booted.fetch === "function") \{')
+  lines.push('      worker = booted')
+  lines.push('    \}')
+  lines.push('  \}')
+  lines.push('  for (const routePath of routes) \{')
+  lines.push('    let rendered = null')
+  lines.push('    if (worker) \{')
+  lines.push('      const request = new Request(`http://static.term.local$\{routePath\}`, \{')
+  lines.push('        method: "GET",')
+  lines.push('        headers: \{ accept: "text/html, text/plain, */*" \},')
+  lines.push('      \})')
+  lines.push('      const response = await worker.fetch(request)')
+  lines.push('      if (response && response.status < 400) \{')
+  lines.push('        rendered = await response.text()')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    if (rendered === null) \{')
+  lines.push('      const handlerName = camelRouteHandler(routePath)')
+  lines.push('      if (typeof loaded[handlerName] === "function") \{')
+  lines.push('        const output = await loaded[handlerName]()')
+  lines.push('        if (typeof output === "string") \{')
+  lines.push('          rendered = output')
+  lines.push('        \} else if (output && typeof output.body === "string") \{')
+  lines.push('          rendered = output.body')
+  lines.push('        \} else if (output !== undefined && output !== null) \{')
+  lines.push('          rendered = String(output)')
+  lines.push('        \}')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    if (rendered === null && typeof loaded.route === "function") \{')
+  lines.push('      const host = \{ tag: "root", attributes: [], children: [], text: "" \}')
+  lines.push('      const answer = await loaded.route(host, \{ method: "GET", path: routePath, url: routePath, query: "", headers: \{\}, body: "" \})')
+  lines.push('      if (answer && typeof answer.body === "string") \{')
+  lines.push('        rendered = answer.body')
+  lines.push('      \} else if (answer && answer.value && typeof answer.value.body === "string") \{')
+  lines.push('        rendered = answer.value.body')
+  lines.push('      \} else \{')
+  lines.push('        const html = serializeHostNode(host)')
+  lines.push('        if (html.length > 0) rendered = html')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    if (rendered !== null) \{')
+  lines.push('      pages[routePath] = rendered')
+  lines.push('    \}')
+  lines.push('  \}')
+  lines.push('  process.stdout.write(JSON.stringify(\{ ok: true, pages \}))')
+  lines.push('\}')
+  lines.push('')
+  lines.push('main().catch((error) => \{')
+  lines.push('  const detail = error instanceof Error ? error.message : String(error)')
+  lines.push('  process.stdout.write(JSON.stringify(\{ ok: false, error: detail, pages: \{\} \}))')
+  lines.push('  process.exit(1)')
+  lines.push('\})')
+  lines.push('')
+
+  back list-join(lines, '\n')
+
+# Execute a compiled ESM bundle (`module-path`) under Node to
+# prerender real HTML/text responses for every route in
+# `static-routes`.
+task prerender-static-routes-from-module
+  mark async
+  mark roam
+  take module-path, like text
+  take static-routes, like list, like text
+  take working-directory, like text, fall ''
+  like hash
+    like text
+    like text
+
+  flex rendered
+    like hash
+      like text
+      like text
+    make hash
+
+  case or(is-equal(trim(module-path), ''), not(bundle-path-exists(module-path)))
+    back rendered
+
+  firm routes-array, json-array()
+
+  walk static-routes
+    take route-path
+    json-push(routes-array, json-text(normalize-request-path(route-path)))
+
+  firm routes-json, json-stringify(routes-array)
+  firm scratch-directory, bundle-make-temp('directory', 'term-static-ssr-')
+  firm runner-file, bundle-path-join(scratch-directory, 'prerender-runner.mjs')
+  firm wrote-runner, bundle-write-path(runner-file, static-prerender-runner-script())
+
+  case not(wrote-runner)
+    bundle-remove-folder(scratch-directory)
+    back rendered
+
+  flex run-directory, scratch-directory
+
+  case is-unequal(trim(working-directory), '')
+    save run-directory, working-directory
+
+  flex command-arguments, like list, like text
+    make list
+
+  command-arguments.push(runner-file)
+  command-arguments.push(module-path)
+  command-arguments.push(routes-json)
+
+  firm executed, run-process(bundle-node-command(), command-arguments, run-directory)
+
+  bundle-remove-folder(scratch-directory)
+
+  case is-unequal(executed.code, 0)
+    back rendered
+
+  fork
+    mark unsafe
+    firm parsed-output, json-parse(trim(executed.output))
+
+    case json-is-object(parsed-output)
+      firm pages-field, json-field(parsed-output, 'pages')
+
+      case json-is-object(pages-field)
+        walk json-keys(pages-field)
+          take route-key
+          firm page-value, json-field(pages-field, route-key)
+
+          case json-is-text(page-value)
+            hash-set(rendered, route-key, json-as-text(page-value))
+
+  halt take
+    take ignored-error
+    void
+
+  back rendered
+
+# Execute compiled JavaScript/ESM module text directly under Node
+# to prerender `static-routes` into real rendered HTML/text.
+task prerender-static-routes-from-javascript
+  mark async
+  mark roam
+  take javascript-source, like text
+  take static-routes, like list, like text
+  like hash
+    like text
+    like text
+
+  firm scratch-directory, bundle-make-temp('directory', 'term-static-mod-')
+  firm module-file, bundle-path-join(scratch-directory, 'app.mjs')
+  firm wrote-module, bundle-write-path(module-file, javascript-source)
+
+  case not(wrote-module)
+    bundle-remove-folder(scratch-directory)
+    back make hash
+
+  firm rendered, prerender-static-routes-from-module(module-file, static-routes, scratch-directory)
+
+  bundle-remove-folder(scratch-directory)
+  back rendered
+
+# Extract fallback static literal HTML content from a parsed
+# `hook` AST block ONLY when no compiled module is available.
 task extract-ast-return-html
   mark private
   mark roam
@@ -686,29 +949,27 @@ task extract-ast-return-html
     case group
       take nodes
 
-      fork test, is-above(nodes.length, 1)
-        hold
-          firm head-name, to-lower-case(ast-node-name-text(list-get(nodes, 0)))
+      case is-above(nodes.length, 1)
+        firm head-name, to-lower-case(ast-node-name-text(list-get(nodes, 0)))
 
-          fork test, is-equal(head-name, 'back')
-            hold
-              firm lit, ast-node-literal-text(list-get(nodes, 1))
+        case is-equal(head-name, 'back')
+          firm literal-text, ast-node-literal-text(list-get(nodes, 1))
 
-              fork test, is-unequal(lit, '')
-                hold back lit
+          case is-unequal(literal-text, '')
+            back literal-text
 
       walk nodes
         take child
         firm nested, extract-ast-return-html(child)
 
-        fork test, is-unequal(nested, '')
-          hold back nested
+        case is-unequal(nested, '')
+          back nested
     miss void
 
   back ''
 
-# Prerender every static `hook /...` route in `source-text` from
-# its parsed AST into a map of `route-path -> SSR HTML fragment`.
+# Fallback prerender from raw source AST when no compiled JS
+# bundle was provided.
 task prerender-static-routes-from-source, mark roam
   take source-text, like text
   like hash
@@ -737,22 +998,648 @@ task prerender-static-routes-from-source, mark roam
           case group
             take nodes, name children
 
-            fork test, is-above(children.length, 1)
-              hold
-                firm head-name, to-lower-case(ast-node-name-text(list-get(children, 0)))
-                firm second-raw, ast-node-name-text(list-get(children, 1))
+            case is-above(children.length, 1)
+              firm head-name, to-lower-case(ast-node-name-text(list-get(children, 0)))
+              firm second-raw, ast-node-name-text(list-get(children, 1))
 
-                fork test, and(is-equal(head-name, 'hook'), starts-with(second-raw, '/'))
-                  hold
-                    firm normalized, normalize-request-path(second-raw)
-                    firm fragment, extract-ast-return-html(top)
+              case and(is-equal(head-name, 'hook'), starts-with(second-raw, '/'))
+                firm normalized, normalize-request-path(second-raw)
+                firm fragment, extract-ast-return-html(top)
 
-                    fork test, is-unequal(fragment, '')
-                      hold
-                        hash-set(rendered, normalized, fragment)
+                case is-unequal(fragment, '')
+                  hash-set(rendered, normalized, fragment)
           miss void
 
   back rendered
+
+# ---- Compiled Rust route dispatcher codegen (`--target rust`) ----
+task is-ascii-letter-rune, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+      and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+
+task is-ascii-digit-rune, mark private
+  take code-point, like number
+  like boolean
+
+  back and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+
+# Convert any Term handler/function name (including dotted or
+# punctuated route names) into a syntactically valid Rust
+# snake_case identifier.
+task sanitize-rust-handler-identifier
+  take raw-name, like text
+  like text
+
+  firm lowered, to-lower-case(trim(raw-name))
+  firm runes, to-runes(lowered)
+  flex cleaned-parts, like list, like text
+    make list
+  flex last-was-underscore, false
+
+  walk runes
+    take code-point
+
+    fork
+      case or(is-ascii-letter-rune(code-point), is-ascii-digit-rune(code-point))
+        cleaned-parts.push(rune-to-text(code-point))
+        save last-was-underscore, false
+      miss
+        case and(not(last-was-underscore), is-above(cleaned-parts.length, 0))
+          cleaned-parts.push('_')
+          save last-was-underscore, true
+
+  flex cleaned, list-join(cleaned-parts, '')
+
+  case ends-with(cleaned, '_')
+    save cleaned, substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+
+  case is-equal(cleaned, '')
+    back 'route_handler'
+
+  firm cleaned-runes, to-runes(cleaned)
+
+  case and(is-above(cleaned-runes.length, 0), is-ascii-digit-rune(cleaned-runes.get(0)))
+    save cleaned, 'r_{cleaned}'
+
+  back rust-snake-name(cleaned)
+
+task escape-rust-literal, mark private
+  take value, like text
+  like text
+
+  flex escaped, replace-all(value, '\\', '\\\\')
+  save escaped, replace-all(escaped, '"', '\\"')
+  save escaped, replace-all(escaped, '\n', '\\n')
+  save escaped, replace-all(escaped, '\r', '\\r')
+  save escaped, replace-all(escaped, '\t', '\\t')
+
+  back escaped
+
+task content-type-for-route-path, mark private
+  take route-path, like text
+  take is-page, like boolean
+  like text
+
+  firm lowered, to-lower-case(route-path)
+
+  case ends-with(lowered, '.txt')
+    back 'text/plain; charset=UTF-8'
+
+  case ends-with(lowered, '.xml')
+    back 'application/xml; charset=UTF-8'
+
+  case ends-with(lowered, '.json')
+    back 'application/json; charset=UTF-8'
+
+  case ends-with(lowered, '.css')
+    back 'text/css; charset=UTF-8'
+
+  case ends-with(lowered, '.js')
+    back 'text/javascript; charset=UTF-8'
+
+  case is-page
+    back 'text/html; charset=UTF-8'
+
+  back 'application/json; charset=UTF-8'
+
+task rust-param-binding-expression, mark private
+  take parameter, like function-param
+  take http-method, like text
+  like text
+
+  firm escaped-name, escape-rust-literal(parameter.name)
+  firm is-body-method
+    or
+      is-equal(http-method, 'POST')
+      is-equal(http-method, 'PUT')
+      is-equal(http-method, 'PATCH')
+  firm raw-expr
+    fork
+      case and(is-body-method, or(is-equal(parameter.name, 'body'), is-equal(parameter.name, 'payload')))
+        'body_text.clone()'
+      miss
+        'lookup_route_param(&path_params, &query_params, "{escaped-name}")'
+
+  sift parameter.type
+    case some
+      take declared-type
+
+      sift declared-type
+        case number
+          back '{raw-expr}.parse::<i64>().unwrap_or(0)'
+        case float
+          back '{raw-expr}.parse::<f64>().unwrap_or(0.0)'
+        case boolean
+          back '{raw-expr} == "true"'
+        miss back raw-expr
+
+    case none
+      back raw-expr
+
+task is-string-return-type, mark private
+  take return-type, like maybe, like type
+  like boolean
+
+  sift return-type
+    case some
+      take declared-type
+
+      sift declared-type
+        case string
+          back true
+        miss back false
+
+    case none
+      back false
+
+task is-unit-return-type, mark private
+  take return-type, like maybe, like type
+  like boolean
+
+  sift return-type
+    case some
+      take declared-type
+
+      sift declared-type
+        case unit
+          back true
+        miss back false
+
+    case none
+      back false
+
+# Generate real compiled Rust route/handler dispatch code
+# (`dispatch_compiled_route`) from `program` and `graph` so
+# `--target rust` executes actual compiled Term route handlers,
+# HTTP methods (`GET`/`HEAD`/`POST`/`PUT`/`PATCH`/`DELETE`),
+# path/query parameters, 405 Method Not Allowed, and 404 Not Found
+# (replacing the legacy SPA-only stub).
+task emit-rust-route-dispatch, mark roam
+  take program, like list, like statement
+  take graph, like application-graph
+  like text
+
+  flex function-map
+    like hash
+      like text
+      like statement
+    make hash
+
+  walk program
+    take statement-item
+
+    sift statement-item
+      case function
+        save function-map.{name}, statement-item
+        firm sanitized-fn, sanitize-rust-handler-identifier(name)
+        save function-map.{sanitized-fn}, statement-item
+      miss void
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('')
+  lines.push('fn decode_percent_component(raw: &str) -> String \{')
+  lines.push('    let bytes = raw.as_bytes();')
+  lines.push('    let mut out = Vec::with_capacity(bytes.len());')
+  lines.push('    let mut index = 0usize;')
+  lines.push('    while index < bytes.len() \{')
+  lines.push('        if bytes[index] == b\'%\' && index + 2 < bytes.len() \{')
+  lines.push('            if let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3]) \{')
+  lines.push('                if let Ok(value) = u8::from_str_radix(hex, 16) \{')
+  lines.push('                    out.push(value);')
+  lines.push('                    index += 3;')
+  lines.push('                    continue;')
+  lines.push('                \}')
+  lines.push('            \}')
+  lines.push('        \}')
+  lines.push('        if bytes[index] == b\'+\' \{')
+  lines.push('            out.push(b\' \');')
+  lines.push('        \} else \{')
+  lines.push('            out.push(bytes[index]);')
+  lines.push('        \}')
+  lines.push('        index += 1;')
+  lines.push('    \}')
+  lines.push('    String::from_utf8_lossy(&out).to_string()')
+  lines.push('\}')
+  lines.push('')
+  lines.push('fn match_route_pattern(pattern: &str, actual: &str) -> Option<Vec<(String, String)>> \{')
+  lines.push('    if pattern == actual \{')
+  lines.push('        return Some(Vec::new());')
+  lines.push('    \}')
+  lines.push('    let pattern_parts: Vec<&str> = pattern.split(\'/\').filter(|segment| !segment.is_empty()).collect();')
+  lines.push('    let actual_parts: Vec<&str> = actual.split(\'/\').filter(|segment| !segment.is_empty()).collect();')
+  lines.push('    let mut extracted: Vec<(String, String)> = Vec::new();')
+  lines.push('    let mut index = 0usize;')
+  lines.push('    while index < pattern_parts.len() \{')
+  lines.push('        let expected = pattern_parts[index];')
+  lines.push('        if expected == "*" || expected == "**" \{')
+  lines.push('            let rest = if index < actual_parts.len() \{ actual_parts[index..].join("/") \} else \{ String::new() \};')
+  lines.push('            extracted.push(("wildcard".to_string(), decode_percent_component(&rest)));')
+  lines.push('            return Some(extracted);')
+  lines.push('        \}')
+  lines.push('        if index >= actual_parts.len() \{')
+  lines.push('            return None;')
+  lines.push('        \}')
+  lines.push('        let got = actual_parts[index];')
+  lines.push('        if let Some(param_name) = expected.strip_prefix(\':\') \{')
+  lines.push('            extracted.push((param_name.to_string(), decode_percent_component(got)));')
+  lines.push('        \} else if expected != got \{')
+  lines.push('            return None;')
+  lines.push('        \}')
+  lines.push('        index += 1;')
+  lines.push('    \}')
+  lines.push('    if actual_parts.len() == pattern_parts.len() \{')
+  lines.push('        Some(extracted)')
+  lines.push('    \} else \{')
+  lines.push('        None')
+  lines.push('    \}')
+  lines.push('\}')
+  lines.push('')
+  lines.push('fn parse_query_params(query: &str) -> Vec<(String, String)> \{')
+  lines.push('    let mut pairs = Vec::new();')
+  lines.push('    for entry in query.split(\'&\') \{')
+  lines.push('        if entry.is_empty() \{')
+  lines.push('            continue;')
+  lines.push('        \}')
+  lines.push('        if let Some((raw_key, raw_value)) = entry.split_once(\'=\') \{')
+  lines.push('            pairs.push((decode_percent_component(raw_key), decode_percent_component(raw_value)));')
+  lines.push('        \} else \{')
+  lines.push('            pairs.push((decode_percent_component(entry), String::new()));')
+  lines.push('        \}')
+  lines.push('    \}')
+  lines.push('    pairs')
+  lines.push('\}')
+  lines.push('')
+  lines.push('fn lookup_route_param(path_params: &[(String, String)], query_params: &[(String, String)], key: &str) -> String \{')
+  lines.push('    for (name, value) in path_params \{')
+  lines.push('        if name == key \{')
+  lines.push('            return value.clone();')
+  lines.push('        \}')
+  lines.push('    \}')
+  lines.push('    for (name, value) in query_params \{')
+  lines.push('        if name == key \{')
+  lines.push('            return value.clone();')
+  lines.push('        \}')
+  lines.push('    \}')
+  lines.push('    String::new()')
+  lines.push('\}')
+  lines.push('')
+  lines.push('fn escape_json_for_script(raw: &str) -> String \{')
+  lines.push('    raw.replace("</", "<\\\\/")')
+  lines.push('\}')
+  lines.push('')
+  lines.push('pub fn dispatch_compiled_route(method: &str, path: &str, query: &str, body: &[u8]) -> (u16, &\'static str, Vec<u8>) \{')
+  lines.push('    let query_params = parse_query_params(query);')
+  lines.push('    let body_text = String::from_utf8_lossy(body).to_string();')
+  lines.push('    let mut matched_path = false;')
+
+  flex has-explicit-health, false
+
+  walk graph.endpoints
+    take endpoint, like endpoint-node
+    firm normalized-path, normalize-request-path(endpoint.path)
+
+    case is-equal(normalized-path, '/health')
+      save has-explicit-health, true
+
+    firm escaped-path, escape-rust-literal(normalized-path)
+    firm upper-method, to-upper-case(endpoint.method)
+    firm method-condition
+      fork
+        case is-equal(upper-method, 'GET')
+          '(method == "GET" || method == "HEAD")'
+        miss
+          'method == "{upper-method}"'
+    firm content-type, content-type-for-route-path(normalized-path, false)
+    firm status-code, endpoint.status-code
+    firm rust-handler, sanitize-rust-handler-identifier(endpoint.handler-name)
+
+    lines.push('    if let Some(path_params) = match_route_pattern("{escaped-path}", path) \{')
+    lines.push('        matched_path = true;')
+    lines.push('        if {method-condition} \{')
+
+    flex matched-fn-key, ''
+
+    case function-map.has(endpoint.handler-name)
+      save matched-fn-key, endpoint.handler-name
+
+    case and(is-equal(matched-fn-key, ''), function-map.has(rust-handler))
+      save matched-fn-key, rust-handler
+
+    fork
+      case is-unequal(matched-fn-key, '')
+        firm handler-statement, function-map.get(matched-fn-key)
+
+        sift handler-statement
+          case function
+            flex call-arguments, like list, like text
+              make list
+
+            walk params
+              take handler-parameter
+              call-arguments.push(rust-param-binding-expression(handler-parameter, upper-method))
+
+            firm joined-arguments, list-join(call-arguments, ', ')
+            firm actual-rust-fn, sanitize-rust-handler-identifier(name)
+
+            fork
+              case is-unit-return-type(result)
+                lines.push('            {actual-rust-fn}({joined-arguments});')
+                lines.push('            return ({status-code}, "{content-type}", Vec::new());')
+              case is-string-return-type(result)
+                lines.push('            let rendered = {actual-rust-fn}({joined-arguments});')
+                lines.push('            return ({status-code}, "{content-type}", rendered.into_bytes());')
+              miss
+                lines.push('            let rendered = format!("\{:?\}", {actual-rust-fn}({joined-arguments}));')
+                lines.push('            return ({status-code}, "{content-type}", rendered.into_bytes());')
+
+          miss
+            lines.push('            let payload = format!("\{\{\\"route\\":\\"{escaped-path}\\",\\"method\\":\\"{upper-method}\\",\\"handler\\":\\"{rust-handler}\\"\}\}");')
+            lines.push('            return ({status-code}, "{content-type}", payload.into_bytes());')
+      miss
+        lines.push('            let payload = format!("\{\{\\"route\\":\\"{escaped-path}\\",\\"method\\":\\"{upper-method}\\",\\"handler\\":\\"{rust-handler}\\"\}\}");')
+        lines.push('            return ({status-code}, "{content-type}", payload.into_bytes());')
+
+    lines.push('        \}')
+    lines.push('    \}')
+
+  walk graph.pages
+    take page, like page-node
+    firm normalized-page-path, normalize-request-path(page.path)
+
+    case is-equal(normalized-page-path, '/health')
+      save has-explicit-health, true
+
+    firm escaped-page-path, escape-rust-literal(normalized-page-path)
+    firm escaped-component, escape-rust-literal(page.component)
+    firm page-content-type, content-type-for-route-path(normalized-page-path, true)
+
+    lines.push('    if let Some(path_params) = match_route_pattern("{escaped-page-path}", path) \{')
+    lines.push('        matched_path = true;')
+    lines.push('        if method == "GET" || method == "HEAD" \{')
+
+    flex loader-key, ''
+
+    case and(is-unequal(page.loader-name, ''), function-map.has(page.loader-name))
+      save loader-key, page.loader-name
+
+    fork
+      case is-unequal(loader-key, '')
+        firm loader-statement, function-map.get(loader-key)
+
+        sift loader-statement
+          case function
+            flex loader-arguments, like list, like text
+              make list
+
+            walk params
+              take loader-parameter
+              loader-arguments.push(rust-param-binding-expression(loader-parameter, 'GET'))
+
+            firm joined-loader-arguments, list-join(loader-arguments, ', ')
+            firm rust-loader-fn, sanitize-rust-handler-identifier(name)
+
+            lines.push('            let loader_data = format!("\{:?\}", {rust-loader-fn}({joined-loader-arguments}));')
+            lines.push('            let safe_data = escape_json_for_script(&loader_data);')
+            lines.push('            let html = format!("<!doctype html><html><head><meta charset=\\"utf-8\\" /></head><body><div id=\\"app\\" data-term-route=\\"{escaped-page-path}\\" data-term-page=\\"{escaped-component}\\"></div><script id=\\"__term_data__\\" type=\\"application/json\\">\{\}</script><script type=\\"module\\" src=\\"/base/boot.js\\"></script></body></html>", safe_data);')
+            lines.push('            return (200, "{page-content-type}", html.into_bytes());')
+
+          miss
+            lines.push('            let html = "<!doctype html><html><head><meta charset=\\"utf-8\\" /></head><body><div id=\\"app\\" data-term-route=\\"{escaped-page-path}\\" data-term-page=\\"{escaped-component}\\"></div><script type=\\"module\\" src=\\"/base/boot.js\\"></script></body></html>".to_string();')
+            lines.push('            return (200, "{page-content-type}", html.into_bytes());')
+      miss
+        lines.push('            let html = "<!doctype html><html><head><meta charset=\\"utf-8\\" /></head><body><div id=\\"app\\" data-term-route=\\"{escaped-page-path}\\" data-term-page=\\"{escaped-component}\\"></div><script type=\\"module\\" src=\\"/base/boot.js\\"></script></body></html>".to_string();')
+        lines.push('            return (200, "{page-content-type}", html.into_bytes());')
+
+    lines.push('        \}')
+    lines.push('    \}')
+
+  lines.push('    if matched_path \{')
+  lines.push('        return (405, "text/plain; charset=UTF-8", b"Method Not Allowed".to_vec());')
+  lines.push('    \}')
+
+  case not(has-explicit-health)
+    lines.push('    if (method == "GET" || method == "HEAD") && path == "/health" \{')
+    lines.push('        return (200, "text/plain; charset=UTF-8", b"ok".to_vec());')
+    lines.push('    \}')
+
+  lines.push('    (404, "text/plain; charset=UTF-8", b"Not Found".to_vec())')
+  lines.push('\}')
+  lines.push('')
+
+  back list-join(lines, '\n')
+
+form cst-route-collector, mark shared
+  link endpoints, like list, like endpoint-node
+  link pages, like list, like page-node
+
+task collect-cst-hook-routes
+  mark private
+  mark roam
+  take hook-node, like node
+  take route-path, like text
+  take collector, like cst-route-collector
+  like void
+
+  sift hook-node
+    case group
+      take nodes
+      flex page-component, ''
+      flex page-loader, ''
+
+      walk nodes
+        take child
+
+        sift child
+          case group
+            take nodes, name child-nodes
+
+            case is-above(child-nodes.length, 1)
+              firm head-word, to-lower-case(ast-node-name-text(list-get(child-nodes, 0)))
+              firm second-word, ast-node-name-text(list-get(child-nodes, 1))
+              firm second-lower, to-lower-case(second-word)
+
+              case
+                and
+                  is-equal(head-word, 'task')
+                  or
+                    is-equal(second-lower, 'get')
+                    is-equal(second-lower, 'post')
+                    is-equal(second-lower, 'put')
+                    is-equal(second-lower, 'patch')
+                    is-equal(second-lower, 'delete')
+                    is-equal(second-lower, 'act')
+                firm http-method
+                  fork
+                    case is-equal(second-lower, 'act')
+                      'POST'
+                    miss
+                      to-upper-case(second-lower)
+                firm handler-symbol, safe-route-handler-name(second-lower, route-path)
+
+                collector.endpoints.push
+                  make endpoint-node
+                    bind identifier, '{to-lower-case(http-method)}-{sanitize-route-identifier-segment(route-path)}'
+                    bind method, http-method
+                    bind path, route-path
+                    bind handler-name, handler-symbol
+                    bind action-route, ends-with(route-path, '!')
+                    bind mutating, is-unequal(http-method, 'GET')
+                    bind parameters, make list
+                    bind request-model, ''
+                    bind request-type-key, ''
+                    bind response-model, ''
+                    bind response-type-key, ''
+                    bind status-code, 200
+                    bind requires-revision, false
+                    bind tenant-scoped, false
+                    bind public-access, true
+                    bind source-file, ''
+                    bind source-line, 1
+
+              case
+                and
+                  is-equal(head-word, 'seed')
+                  or
+                    is-equal(second-lower, 'get')
+                    is-equal(second-lower, 'post')
+                    is-equal(second-lower, 'put')
+                    is-equal(second-lower, 'patch')
+                    is-equal(second-lower, 'delete')
+                firm http-method, to-upper-case(second-lower)
+                flex handler-symbol, safe-route-handler-name(second-lower, route-path)
+
+                case is-above(child-nodes.length, 2)
+                  firm third-node, like node
+                    list-get(child-nodes, 2)
+
+                  sift third-node
+                    case group
+                      take nodes, name third-children
+
+                      case is-above(third-children.length, 1)
+                        firm candidate, ast-node-name-text(list-get(third-children, 1))
+
+                        case is-unequal(candidate, '')
+                          save handler-symbol, candidate
+                    miss
+                      firm direct-candidate, ast-node-name-text(third-node)
+
+                      case is-unequal(direct-candidate, '')
+                        save handler-symbol, direct-candidate
+
+                collector.endpoints.push
+                  make endpoint-node
+                    bind identifier, '{to-lower-case(http-method)}-{sanitize-route-identifier-segment(route-path)}'
+                    bind method, http-method
+                    bind path, route-path
+                    bind handler-name, handler-symbol
+                    bind action-route, ends-with(route-path, '!')
+                    bind mutating, is-unequal(http-method, 'GET')
+                    bind parameters, make list
+                    bind request-model, ''
+                    bind request-type-key, ''
+                    bind response-model, ''
+                    bind response-type-key, ''
+                    bind status-code, 200
+                    bind requires-revision, false
+                    bind tenant-scoped, false
+                    bind public-access, true
+                    bind source-file, ''
+                    bind source-line, 1
+
+              case and(is-equal(head-word, 'seed'), is-equal(second-lower, 'load'))
+                case is-above(child-nodes.length, 2)
+                  firm third-node, like node
+                    list-get(child-nodes, 2)
+
+                  sift third-node
+                    case group
+                      take nodes, name third-children
+
+                      case is-above(third-children.length, 1)
+                        save page-loader, ast-node-name-text(list-get(third-children, 1))
+                    miss
+                      save page-loader, ast-node-name-text(third-node)
+
+              case is-equal(head-word, 'view')
+                save page-component, second-word
+
+          miss void
+
+      case is-unequal(page-component, '')
+        collector.pages.push
+          make page-node
+            bind path, route-path
+            bind component, page-component
+            bind layouts, make list
+            bind loader-name, page-loader
+            bind loader-output-type, ''
+            bind component-data-type, ''
+            bind render-mode, 'dynamic'
+            bind prefetch-targets, make list
+            bind source-file, ''
+            bind source-line, 1
+    miss void
+
+# Build a compiled Rust `src/app.rs` dispatcher directly from Term
+# source text by parsing its `hook /...` declarations into an
+# `application-graph` and emitting `dispatch_compiled_route`.
+task build-rust-route-dispatch-from-source, mark roam
+  take source-text, like text
+  take application-name, like text, fall 'term-app'
+  like text
+
+  firm parsed
+    parse-tolerant
+      make token-source
+        bind file, 'rust-dispatch.term'
+        bind text, source-text
+  firm collector
+    make cst-route-collector
+      bind endpoints, make list
+      bind pages, make list
+
+  sift parsed.tree
+    case root
+      take nodes
+
+      walk nodes
+        take top
+
+        sift top
+          case group
+            take nodes, name children
+
+            case is-above(children.length, 1)
+              firm head-name, to-lower-case(ast-node-name-text(list-get(children, 0)))
+              firm second-raw, ast-node-name-text(list-get(children, 1))
+
+              case and(is-equal(head-name, 'hook'), starts-with(second-raw, '/'))
+                firm normalized, normalize-request-path(second-raw)
+                collect-cst-hook-routes(top, normalized, collector)
+          miss void
+
+  firm graph
+    make application-graph
+      bind application-name, application-name
+      bind schema-version, '1'
+      bind models, make list
+      bind endpoints, collector.endpoints
+      bind pages, collector.pages
+      bind services, make list
+      bind events, make list
+      bind fingerprint, ''
+  flex empty-program, like list, like statement
+    make list
+
+  back emit-rust-route-dispatch(empty-program, graph)
 
 task sanitize-rust-crate-name, mark private
   take app-name, like text
@@ -763,10 +1650,23 @@ task sanitize-rust-crate-name, mark private
   save cleaned, replace-all(cleaned, '-', '_')
   save cleaned, replace-all(cleaned, '/', '_')
 
-  fork test, is-equal(cleaned, '')
-    hold back 'term_site'
+  case is-equal(cleaned, '')
+    back 'term_site'
 
   back cleaned
+
+task route-has-file-extension, mark private
+  take normalized-path, like text
+  like boolean
+
+  firm segments, split(normalized-path, '/')
+
+  case is-equal(segments.length, 0)
+    back false
+
+  firm last-segment, list-get(segments, subtract(segments.length, 1))
+
+  back and(is-unequal(last-segment, ''), text-contains(last-segment, '.'))
 
 task static-html-relative-path
   take route-path, like text
@@ -774,10 +1674,14 @@ task static-html-relative-path
 
   firm normalized, normalize-request-path(route-path)
 
-  fork test, is-equal(normalized, '/')
-    hold back 'index.html'
+  case is-equal(normalized, '/')
+    back 'index.html'
 
   firm without-slash, substring(normalized, 1)
+
+  case route-has-file-extension(normalized)
+    back without-slash
+
   back '{without-slash}/index.html'
 
 # Resolve a logical asset path against `asset-manifest.json` so
@@ -947,6 +1851,9 @@ task plan-node-bundle
   server-lines.push '  const response = await worker.fetch(new Request(url, requestInit))'
   server-lines.push('  const headers = \{\}')
   server-lines.push '  response.headers.forEach((value, key) => \{ if (key.toLowerCase() !== "set-cookie") headers[key] = value \})'
+  server-lines.push('  if (!headers["x-content-type-options"]) headers["x-content-type-options"] = "nosniff"')
+  server-lines.push('  if (!headers["referrer-policy"]) headers["referrer-policy"] = "strict-origin-when-cross-origin"')
+  server-lines.push('  if (!headers["x-frame-options"]) headers["x-frame-options"] = "DENY"')
   server-lines.push('  const setCookies = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : []')
   server-lines.push('  if (setCookies.length > 0) headers["set-cookie"] = setCookies')
   server-lines.push('  outgoing.writeHead(response.status, headers)')
@@ -1108,15 +2015,22 @@ task plan-rust-bundle
   main-lines.push('    Some(TlsAcceptor::from(Arc::new(config)))')
   main-lines.push('\}')
   main-lines.push('')
+  main-lines.push('fn apply_security_headers(builder: hyper::http::response::Builder) -> hyper::http::response::Builder \{')
+  main-lines.push('    builder')
+  main-lines.push('        .header("x-content-type-options", "nosniff")')
+  main-lines.push('        .header("referrer-policy", "strict-origin-when-cross-origin")')
+  main-lines.push('        .header("x-frame-options", "DENY")')
+  main-lines.push('\}')
+  main-lines.push('')
   main-lines.push('async fn handle_request(req: Request<hyper::body::Incoming>) -> Result<Response<Full<Bytes>>, Infallible> \{')
   main-lines.push('    let method = req.method().as_str().to_string();')
   main-lines.push('    let path = req.uri().path().to_string();')
   main-lines.push('    let query = req.uri().query().unwrap_or("").to_string();')
   main-lines.push('')
-  main-lines.push('    if (method == "GET" || method == "HEAD") && path.starts_with("/base/") \{')
+  main-lines.push('    if (method == "GET" || method == "HEAD") && path.starts_with("/base/") && !path.contains("..") && !path.contains(\'\\\\\') && !path.contains(\'\\0\') \{')
   main-lines.push('        if let Some(asset) = assets::lookup_asset(&path) \{')
   main-lines.push('            let payload = if method == "HEAD" \{ Bytes::new() \} else \{ Bytes::from_static(asset.bytes) \};')
-  main-lines.push('            let reply = Response::builder()')
+  main-lines.push('            let reply = apply_security_headers(Response::builder())')
   main-lines.push('                .status(StatusCode::OK)')
   main-lines.push('                .header(CONTENT_TYPE, asset.content_type)')
   main-lines.push('                .header(CACHE_CONTROL, "public, max-age=31536000, immutable")')
@@ -1126,15 +2040,6 @@ task plan-rust-bundle
   main-lines.push('        \}')
   main-lines.push('    \}')
   main-lines.push('')
-  main-lines.push('    if path == "/health" \{')
-  main-lines.push('        let reply = Response::builder()')
-  main-lines.push('            .status(StatusCode::OK)')
-  main-lines.push('            .header(CONTENT_TYPE, "text/plain; charset=UTF-8")')
-  main-lines.push('            .body(Full::new(Bytes::from_static(b"ok")))')
-  main-lines.push('            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));')
-  main-lines.push('        return Ok(reply);')
-  main-lines.push('    \}')
-  main-lines.push('')
   main-lines.push('    let body_bytes = match req.into_body().collect().await \{')
   main-lines.push('        Ok(collected) => collected.to_bytes(),')
   main-lines.push('        Err(_) => Bytes::new(),')
@@ -1142,7 +2047,7 @@ task plan-rust-bundle
   main-lines.push('    let (status_code, content_type, response_bytes) = app::dispatch_compiled_route(&method, &path, &query, &body_bytes);')
   main-lines.push('    let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);')
   main-lines.push('    let payload = if method == "HEAD" \{ Bytes::new() \} else \{ Bytes::from(response_bytes) \};')
-  main-lines.push('    let reply = Response::builder()')
+  main-lines.push('    let reply = apply_security_headers(Response::builder())')
   main-lines.push('        .status(status)')
   main-lines.push('        .header(CONTENT_TYPE, content_type)')
   main-lines.push('        .body(Full::new(payload))')
@@ -1220,34 +2125,51 @@ task plan-static-bundle
     json-push(routes-json, route-entry)
 
     firm prerendered-body, hash-get-or(rendered-pages, route-path, '')
+    firm trimmed-lower, to-lower-case(trim(prerendered-body))
+    firm is-full-document
+      or
+        starts-with(trimmed-lower, '<!doctype html')
+        starts-with(trimmed-lower, '<html')
 
-    flex html-lines, like list, like text
-      make list
+    fork
+      case not(ends-with(html-rel, '.html'))
+        artifacts.push
+          make bundle-artifact
+            bind relative-path, html-rel
+            bind content, prerendered-body
+      case is-full-document
+        artifacts.push
+          make bundle-artifact
+            bind relative-path, html-rel
+            bind content, prerendered-body
+      miss
+        flex html-lines, like list, like text
+          make list
 
-    html-lines.push('\<!doctype html>')
-    html-lines.push('\<html>')
-    html-lines.push('  <head>')
-    html-lines.push('    <meta charset="utf-8" />')
-    html-lines.push('    <title>{app-name}</title>')
+        html-lines.push('\<!doctype html>')
+        html-lines.push('\<html>')
+        html-lines.push('  <head>')
+        html-lines.push('    <meta charset="utf-8" />')
+        html-lines.push('    <title>{app-name}</title>')
 
-    walk stylesheets
-      take sheet-logical, like text
-      firm sheet-href, manifest-asset-url(asset-manifest-json, sheet-logical)
+        walk stylesheets
+          take sheet-logical, like text
+          firm sheet-href, manifest-asset-url(asset-manifest-json, sheet-logical)
 
-      html-lines.push('    <link rel="stylesheet" href="{sheet-href}" />')
+          html-lines.push('    <link rel="stylesheet" href="{sheet-href}" />')
 
-    html-lines.push('  </head>')
-    html-lines.push('  <body>')
-    html-lines.push
-      '    <div id="app" data-term-static="true" data-term-route="{route-path}">{prerendered-body}</div>'
-    html-lines.push('    <script type="module" src="{boot-url}"></script>')
-    html-lines.push('  </body>')
-    html-lines.push('\</html>')
-    html-lines.push('')
-    artifacts.push
-      make bundle-artifact
-        bind relative-path, html-rel
-        bind content, list-join(html-lines, '\n')
+        html-lines.push('  </head>')
+        html-lines.push('  <body>')
+        html-lines.push
+          '    <div id="app" data-term-static="true" data-term-route="{route-path}">{prerendered-body}</div>'
+        html-lines.push('    <script type="module" src="{boot-url}"></script>')
+        html-lines.push('  </body>')
+        html-lines.push('\</html>')
+        html-lines.push('')
+        artifacts.push
+          make bundle-artifact
+            bind relative-path, html-rel
+            bind content, list-join(html-lines, '\n')
 
   firm manifest-doc, json-object()
 
@@ -1382,6 +2304,9 @@ task plan-vercel-bundle
   fn-lines.push('  const response = await worker.fetch(new Request(url, requestInit))')
   fn-lines.push('  const headers = \{\}')
   fn-lines.push '  response.headers.forEach((value, key) => \{ if (key.toLowerCase() !== "set-cookie") headers[key] = value \})'
+  fn-lines.push('  if (!headers["x-content-type-options"]) headers["x-content-type-options"] = "nosniff"')
+  fn-lines.push('  if (!headers["referrer-policy"]) headers["referrer-policy"] = "strict-origin-when-cross-origin"')
+  fn-lines.push('  if (!headers["x-frame-options"]) headers["x-frame-options"] = "DENY"')
   fn-lines.push('  const setCookies = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : []')
   fn-lines.push('  if (setCookies.length > 0) headers["set-cookie"] = setCookies')
   fn-lines.push('  outgoing.writeHead(response.status, headers)')
@@ -1451,56 +2376,80 @@ task dispatch-bundle-plan, mark roam
   take stylesheets, like list, like text
   take has-source-map, like boolean, fall true
   take compiled-app-rust, like text, fall ''
+  take compiled-rendered-pages
+    like hash
+      like text
+      like text
+    fall make hash
   like bundle-dispatch-result
 
   firm normalized, normalize-bundle-target(target)
   flex empty-violations, like list, like static-route-violation
     make list
 
-  fork test, not(is-supported-bundle-target(normalized))
-    hold
-      back
-        make dispatch-refused
-          bind reason
-            'unsupported bundle target `{normalized}` (expected one of: cloudflare, node, rust, static, vercel)'
-          bind violations, empty-violations
-  fork test, is-equal(normalized, 'cloudflare')
-    hold
-      back make dispatch-ok, bind plan, plan-cloudflare-bundle(app-name)
-  fork test, is-equal(normalized, 'node')
-    hold
-      back
-        make dispatch-ok
-          bind plan
-            plan-node-bundle app-name
-              asset-manifest-json
-              import-map-json
-              has-source-map
-  fork test, is-equal(normalized, 'rust')
-    hold
-      back
-        make dispatch-ok
-          bind plan, plan-rust-bundle(app-name, asset-entries, compiled-app-rust)
-  fork test, is-equal(normalized, 'vercel')
-    hold
-      back
-        make dispatch-ok
-          bind plan, plan-vercel-bundle(app-name, asset-manifest-json, has-source-map)
+  case not(is-supported-bundle-target(normalized))
+    back
+      make dispatch-refused
+        bind reason
+          'unsupported bundle target `{normalized}` (expected one of: cloudflare, node, rust, static, vercel)'
+        bind violations, empty-violations
+
+  case is-equal(normalized, 'cloudflare')
+    back make dispatch-ok, bind plan, plan-cloudflare-bundle(app-name)
+
+  case is-equal(normalized, 'node')
+    back
+      make dispatch-ok
+        bind plan
+          plan-node-bundle app-name
+            asset-manifest-json
+            import-map-json
+            has-source-map
+
+  case is-equal(normalized, 'rust')
+    flex rust-app-source, compiled-app-rust
+
+    case and(is-equal(trim(rust-app-source), ''), is-unequal(trim(source-text), ''))
+      save rust-app-source, build-rust-route-dispatch-from-source(source-text, app-name)
+
+    back
+      make dispatch-ok
+        bind plan, plan-rust-bundle(app-name, asset-entries, rust-app-source)
+
+  case is-equal(normalized, 'vercel')
+    back
+      make dispatch-ok
+        bind plan, plan-vercel-bundle(app-name, asset-manifest-json, has-source-map)
 
   # `static`: fail closed via AST privacy audit if any route
   # depends on private/session/request-scoped loaders, mutating
   # handlers, or unenumerated dynamic route patterns.
   firm audit, audit-static-routes-source(source-text)
 
-  fork test, not(audit.ok)
-    hold
-      back
-        make dispatch-refused
-          bind reason
-            'static export refused: one or more routes depend on private, session, request-scoped, or dynamic server loaders'
-          bind violations, audit.violations
+  case not(audit.ok)
+    back
+      make dispatch-refused
+        bind reason
+          'static export refused: one or more routes depend on private, session, request-scoped, or dynamic server loaders'
+        bind violations, audit.violations
 
-  firm rendered-pages, prerender-static-routes-from-source(source-text)
+  flex rendered-pages
+    like hash
+      like text
+      like text
+    make hash
+
+  firm fallback-pages, prerender-static-routes-from-source(source-text)
+
+  walk audit.static-routes
+    take static-route
+
+    fork
+      case hash-has(compiled-rendered-pages, static-route)
+        hash-set(rendered-pages, static-route, hash-get-or(compiled-rendered-pages, static-route, ''))
+      case hash-has(fallback-pages, static-route)
+        hash-set(rendered-pages, static-route, hash-get-or(fallback-pages, static-route, ''))
+      miss void
 
   back
     make dispatch-ok

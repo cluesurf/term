@@ -246,6 +246,7 @@ form module-lower-context
 
   link fragment-gaps, like list, like tir-fragment-gap
   link elided-checks, like number
+  link module-has-guard, like boolean
 
 form function-lower-context
   mark hide
@@ -3619,6 +3620,14 @@ task lower-expression
                   context.value-record-names.set call-id
                     context.module-context.function-return-records.get-or(name, '')
 
+              case
+                and
+                  context.module-context.module-has-guard
+                  context.module-context.function-return-types.has(name)
+                  not(starts-with(name, '__term_'))
+
+                emit-post-call-unwind-check(context)
+
               back call-id
 
         case member
@@ -5633,9 +5642,21 @@ task lower-statement
       take iterable
       take body
       take label
+      take parallel
       take span
 
       firm line, span.start.line
+
+      case
+        and
+          parallel
+          not(statement-list-is-parallel-safe(body))
+
+        record-fragment-gap context.module-context
+          context.function-name
+          'parallel-for-each'
+          'parallel walk body contains break, continue, return, throw, or shared mutation that cannot lower safely'
+          line
       firm span-id, lower-expression(context, iterable)
       firm span-type, value-type-of(context, span-id)
       firm iterable-is-span, is-span-type(span-type)
@@ -6307,35 +6328,38 @@ task lower-statement
                 case variable
                   take name
 
-                  fork test, is-equal(name, context.function-name)
-                    hold
-                      flex arg-ids, make list
-                      walk args
-                        take arg-expr
+                  case
+                    and
+                      is-equal(name, context.function-name)
+                      not(and(context.module-context.module-has-guard, is-above(context.guard-stack.length, 0)))
 
-                        arg-ids.push(lower-expression(context, arg-expr))
+                    flex arg-ids, make list
+                    walk args
+                      take arg-expr
 
-                      save context.is-leaf, false
+                      arg-ids.push(lower-expression(context, arg-expr))
 
-                      firm tail-id
-                        emit-instruction
-                          bind context, context
-                          bind op
-                            make tir-op.tail-call
-                              bind callee, name
-                              bind arguments, arg-ids
-                          bind result-type, context.return-type
-                          bind proven-safe, false
-                          bind label, 'tail-call-{name}'
+                    save context.is-leaf, false
 
-                      set-terminator
+                    firm tail-id
+                      emit-instruction
                         bind context, context
-                        bind term-node
-                          make tir-terminator.ret
-                            bind has-value, true
-                            bind value, tail-id
+                        bind op
+                          make tir-op.tail-call
+                            bind callee, name
+                            bind arguments, arg-ids
+                        bind result-type, context.return-type
+                        bind proven-safe, false
+                        bind label, 'tail-call-{name}'
 
-                      save handled-tail, true
+                    set-terminator
+                      bind context, context
+                      bind term-node
+                        make tir-terminator.ret
+                          bind has-value, true
+                          bind value, tail-id
+
+                    save handled-tail, true
 
                 miss save handled-tail, false
 
@@ -6573,6 +6597,36 @@ task lower-statement
 
               back
 
+      case context.module-context.module-has-guard
+        save context.is-leaf, false
+
+        firm raise-code
+          emit-instruction
+            bind context, context
+            bind op
+              make tir-op.const-int
+                bind value, 1
+                bind result-type, make tir-type.i64
+            bind result-type, make tir-type.i64
+            bind proven-safe, true
+            bind label, 'unwind-code'
+
+        flex raise-args, make list
+        raise-args.push(raise-code)
+        raise-args.push(err-val)
+
+        emit-void-instruction
+          bind context, context
+          bind op
+            make tir-op.call
+              bind callee, '__term_unwind_raise'
+              bind arguments, raise-args
+          bind proven-safe, false
+          bind label, 'throw-unwind-raise'
+
+        emit-unwind-default-return(context)
+        back
+
       flex panic-args, make list
       panic-args.push(err-val)
 
@@ -6599,6 +6653,330 @@ task lower-statement
       set-terminator(context, make tir-terminator.unreachable)
 
     miss back
+
+# ---- Cross-function unwind and parallel-loop safety helpers ----
+
+task emit-unwind-default-return, mark private
+  take context, like function-lower-context
+
+  sift context.return-type
+    case void
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.ret
+            bind has-value, false
+            bind value, subtract(0, 1)
+
+    case f32
+      firm zero-f32
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-float
+              bind value, 0.0
+              bind result-type, make tir-type.f32
+          bind result-type, make tir-type.f32
+          bind proven-safe, true
+          bind label, 'unwind-zero'
+
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.ret
+            bind has-value, true
+            bind value, zero-f32
+
+    case f64
+      firm zero-f64
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-float
+              bind value, 0.0
+              bind result-type, make tir-type.f64
+          bind result-type, make tir-type.f64
+          bind proven-safe, true
+          bind label, 'unwind-zero'
+
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.ret
+            bind has-value, true
+            bind value, zero-f64
+
+    miss
+      firm zero-int
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.const-int
+              bind value, 0
+              bind result-type, context.return-type
+          bind result-type, context.return-type
+          bind proven-safe, true
+          bind label, 'unwind-zero'
+
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.ret
+            bind has-value, true
+            bind value, zero-int
+
+task emit-post-call-unwind-check, mark private
+  take context, like function-lower-context
+
+  flex no-args, make list
+  save context.is-leaf, false
+
+  firm status-id
+    emit-instruction
+      bind context, context
+      bind op
+        make tir-op.call
+          bind callee, '__term_unwind_status'
+          bind arguments, no-args
+      bind result-type, make tir-type.i64
+      bind proven-safe, false
+      bind label, 'unwind-status'
+
+  firm zero-id
+    emit-instruction
+      bind context, context
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind result-type, make tir-type.i64
+      bind proven-safe, true
+      bind label, 'unwind-zero-cmp'
+
+  firm raised-id
+    emit-instruction
+      bind context, context
+      bind op
+        make tir-op.cmp-ne
+          bind left, status-id
+          bind right, zero-id
+      bind result-type, make tir-type.bool
+      bind proven-safe, true
+      bind label, 'unwind-raised'
+
+  firm unwind-block, create-block(context, 'call-unwind')
+  firm continue-block, create-block(context, 'call-continue')
+  flex empty-args, make list
+
+  set-terminator
+    bind context, context
+    bind term-node
+      make tir-terminator.branch
+        bind condition, raised-id
+        bind then-target, unwind-block
+        bind then-arguments, empty-args
+        bind else-target, continue-block
+        bind else-arguments, empty-args
+
+  switch-block(context, unwind-block)
+
+  fork
+    case is-above(context.guard-stack.length, 0)
+      firm top-frame
+        context.guard-stack.get(subtract(context.guard-stack.length, 1))
+
+      fork
+        case top-frame.has-catch
+          firm caught-value
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.call
+                  bind callee, '__term_unwind_value'
+                  bind arguments, no-args
+              bind result-type, make tir-type.i64
+              bind proven-safe, false
+              bind label, 'unwind-value'
+
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.call
+                bind callee, '__term_unwind_clear'
+                bind arguments, no-args
+            bind proven-safe, false
+            bind label, 'unwind-clear'
+
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.store
+                bind address, top-frame.error-slot
+                bind value, caught-value
+                bind value-type, make tir-type.i64
+                bind alignment, 8
+            bind proven-safe, true
+            bind label, 'unwind-catch-store'
+
+          set-terminator
+            bind context, context
+            bind term-node
+              make tir-terminator.jump
+                bind target, top-frame.catch-block
+                bind arguments, empty-args
+        miss
+          emit-unwind-default-return(context)
+    miss
+      emit-unwind-default-return(context)
+
+  switch-block(context, continue-block)
+
+task statement-has-guard
+  mark private
+  mark roam
+  take node, like statement
+  like boolean
+
+  sift node
+    case guard
+      back true
+
+    case function
+      take body
+      back statements-have-guard(body)
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case statements-have-guard(branch.body)
+          back true
+
+      sift otherwise
+        case some
+          take else-body
+          back statements-have-guard(else-body)
+        case none
+          back false
+
+    case while
+      take body
+      back statements-have-guard(body)
+
+    case for-each
+      take body
+      back statements-have-guard(body)
+
+    case match
+      take cases
+      take otherwise
+
+      walk cases
+        take arm
+
+        case statements-have-guard(arm.body)
+          back true
+
+      sift otherwise
+        case some
+          take else-body
+          back statements-have-guard(else-body)
+        case none
+          back false
+
+    miss back false
+
+task statements-have-guard
+  mark private
+  mark roam
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take stmt
+
+    case statement-has-guard(stmt)
+      back true
+
+  back false
+
+task statement-is-parallel-safe
+  mark private
+  mark roam
+  take node, like statement
+  like boolean
+
+  sift node
+    case break
+      back false
+    case continue
+      back false
+    case return
+      back false
+    case throw
+      back false
+    case assign
+      back false
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case not(statement-list-is-parallel-safe(branch.body))
+          back false
+
+      sift otherwise
+        case some
+          take else-body
+          back statement-list-is-parallel-safe(else-body)
+        case none
+          back true
+
+    case while
+      take body
+      back statement-list-is-parallel-safe(body)
+
+    case for-each
+      take body
+      back statement-list-is-parallel-safe(body)
+
+    case match
+      take cases
+      take otherwise
+
+      walk cases
+        take arm
+
+        case not(statement-list-is-parallel-safe(arm.body))
+          back false
+
+      sift otherwise
+        case some
+          take else-body
+          back statement-list-is-parallel-safe(else-body)
+        case none
+          back true
+
+    miss back true
+
+task statement-list-is-parallel-safe
+  mark private
+  mark roam
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take stmt
+
+    case not(statement-is-parallel-safe(stmt))
+      back false
+
+  back true
 
 # ---- leaf-sync async & module-let initializer helpers ----
 
@@ -7460,6 +7838,7 @@ task lower-program-with-hints, mark roam
       bind function-return-records, make hash
       bind fragment-gaps, gaps
       bind elided-checks, 0
+      bind module-has-guard, statements-have-guard(program)
 
   # Pre-register built-in `@term/base/maybe` variants (`some` /
   # `none`) in the variant lookup table so standalone files

@@ -72,6 +72,9 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/text
+  find starts-with
+
 load @term/compiler/compile/node
   find expression
   find function-param
@@ -82,6 +85,9 @@ load @term/compiler/compile/node
 load @term/compiler/parser/diagnostic
   find position
   find span
+
+load @term/platform/ffi/abi
+  find c-type
 
 load ../emit/elf
   find elf-file-kind
@@ -135,6 +141,7 @@ load ../isa/aarch64/form
 
 load ../isa/aarch64/print
   find print-a64-function
+  find print-a64-module-assembly
 
 load ../isa/x86-64/encode
   find encode-x64-function
@@ -152,6 +159,7 @@ load ../isa/x86-64/form
 
 load ../isa/x86-64/print
   find print-x64-function
+  find print-x64-module-assembly
 
 load ../lir/abi
   find lower-abi-prologue-epilogue
@@ -177,21 +185,54 @@ load ../regalloc/schedule
   find microarch-x86-64-zen4
   find schedule-lir-function
 
+load ../runtime/async
+  find describe-event-reactor
+  find reactor-kind
+
+load ../runtime/ffi
+  find build-ffi-import-table
+  find emit-aarch64-ffi-trampoline
+  find emit-x86-64-ffi-trampoline
+  find ffi-abi-kind
+  find ffi-parameter
+  find ffi-signature
+  find marshal-ffi-call
+
 load ../runtime/freestanding-leaves
   find build-a64-freestanding-leaf
   find build-x64-freestanding-leaf
+  find build-x64-win64-freestanding-leaf
   find freestanding-leaf-spec
   find list-freestanding-leaf-specs
 
+load ../runtime/parallel
+  find describe-thread-runtime
+  find thread-os-kind
+
+load ../runtime/unwind
+  find build-unwind-table
+  find catch-clause, name unwind-catch-clause
+  find describe-unwind-abi
+  find emit-compact-unwind-table
+  find guard-action
+  find unwind-abi-kind
+  find unwind-frame
+
 load ../tir/form
+  find tir-block
   find tir-find-function
   find tir-function
   find tir-global
+  find tir-instruction
   find tir-module
+  find tir-op
   find tir-rodata-blob
   find tir-type
+  find tir-type-alignment
   find tir-type-byte-size
+  find tir-type-is-float
   find tir-type-name
+  find tir-typed-ptr
 
 load ../tir/loop-opt
   find optimize-loops-module
@@ -206,6 +247,10 @@ load ../tir/pass
 load ../tir/vectorize
   find pass-vectorize-function
   find vector-config-from-target
+  find vector-tir-block
+  find vector-tir-function
+  find vector-tir-inst
+  find vector-tir-op
   find vectorize-result
 
 load ./emit-aarch64
@@ -282,6 +327,9 @@ form program-compile-options
   link emit-assembly, like boolean
     fall true
 
+  link emit-binary, like boolean
+    fall true
+
 # Detailed timing, size, optimization, vectorization, and
 # scheduling metrics for one multi-module compilation.
 form program-compile-metrics
@@ -356,6 +404,7 @@ task default-program-compile-options
       bind tiny-elf, false
       bind hot-patch-slots, false
       bind emit-assembly, true
+      bind emit-binary, true
 
 # Build a `program-source-unit` from raw Term 4.0 source text.
 task make-source-unit
@@ -1871,6 +1920,7 @@ task patch-program-a64-b26, mark private
 
 form emitted-a64-program-bundle, mark hide
   link module, like emitted-a64-module
+  link function-assemblies, like list, like text
   link need-process-args, like boolean
   link need-heap-state, like boolean
   link need-global-slots, like boolean
@@ -2349,6 +2399,9 @@ task emit-a64-program-image
 
   flex assembly-text, ''
 
+  flex function-assemblies, like list, like text
+    make list
+
   case emit-assembly
     firm asm-sink, make-text-sink()
     flex asm-idx, 0
@@ -2357,7 +2410,9 @@ task emit-a64-program-image
       case is-above(asm-idx, 0)
         write-line(asm-sink)
 
-      write-text(asm-sink, all-emitted.get(asm-idx).assembly)
+      firm fn-asm, all-emitted.get(asm-idx).assembly
+      function-assemblies.push(fn-asm)
+      write-text(asm-sink, fn-asm)
 
       save asm-idx, add(asm-idx, 1)
 
@@ -2375,6 +2430,7 @@ task emit-a64-program-image
   back
     make emitted-a64-program-bundle
       bind module, mod-out
+      bind function-assemblies, function-assemblies
       bind need-process-args, need-process-args
       bind need-heap-state, need-heap-state
       bind need-global-slots, need-global-slots
@@ -2977,8 +3033,480 @@ task build-x64-sys-close-fd, mark private
   insts.push make x64-inst.ret
   back encode-x64-leaf(sym, insts)
 
+# ---- Win64 PE32+ kernel32.dll IAT Syscall Prelude Leaves ----
+
+task build-x64-win64-sys-write-byte, mark private
+  like emitted-x64-function
+
+  firm sym, x64-function-symbol('sys-write-byte')
+  firm reg-rsp, make x64-reg.rsp
+
+  flex insts, like list, like x64-inst
+    make list
+
+  insts.push make x64-inst.label, bind name, sym
+
+  # Entry RSP % 16 == 8. Subtract 56B -> RSP % 16 == 0:
+  # [rsp+0..31] shadow, [rsp+32] 5th arg, [rsp+40] written dword, [rsp+48] byte
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 56
+
+  insts.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w8
+      bind memory, mem-base-disp(reg-rsp, 48)
+      bind source, make x64-reg.rcx
+
+  insts.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rcx
+      bind immediate, subtract(0, 11)
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-rip-symbol('GetStdHandle', 0)
+
+  insts.push make x64-inst.call-r, bind target, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-rsp, 32)
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(reg-rsp, 48)
+
+  insts.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.r8
+      bind immediate, 1
+
+  insts.push
+    make x64-inst.lea
+      bind destination, make x64-reg.r9
+      bind memory, mem-base-disp(reg-rsp, 40)
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-rip-symbol('WriteFile', 0)
+
+  insts.push make x64-inst.call-r, bind target, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-rsp, 40)
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 56
+
+  insts.push make x64-inst.ret
+  back encode-x64-leaf(sym, insts)
+
+task build-x64-win64-sys-write-i64, mark private
+  take with-newline, like boolean
+  like emitted-x64-function
+
+  firm sym
+    fork
+      case with-newline
+        x64-function-symbol('sys-write-i64-line')
+      miss
+        x64-function-symbol('sys-write-i64')
+
+  firm reg-rsp, make x64-reg.rsp
+
+  flex insts, like list, like x64-inst
+    make list
+
+  insts.push make x64-inst.label, bind name, sym
+
+  # Preserve Win64 non-volatile rbx, rdi, rsi (3 pushes = 24B + 8B ret = 32B aligned).
+  # Subtract 96B: [rsp+0..31] shadow, [rsp+32] 5th arg, [rsp+40] written dword, [rsp+48..87] dec buffer.
+  insts.push make x64-inst.push-r, bind register, make x64-reg.rbx
+  insts.push make x64-inst.push-r, bind register, make x64-reg.rdi
+  insts.push make x64-inst.push-r, bind register, make x64-reg.rsi
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 96
+
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind source, make x64-reg.rcx
+
+  insts.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rsi
+      bind memory, mem-base-disp(reg-rsp, 48)
+
+  insts.push make x64-inst.call-label, bind target, '__term_i64_to_dec'
+
+  case with-newline
+    insts.push
+      make x64-inst.lea
+        bind destination, make x64-reg.rcx
+        bind memory, mem-base-disp(reg-rsp, 48)
+
+    insts.push
+      make x64-inst.alu-rr
+        bind operation, make x64-alu-op.op-add
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rcx
+        bind source, make x64-reg.rax
+
+    firm reg-rcx, make x64-reg.rcx
+
+    insts.push
+      make x64-inst.mov-mi
+        bind width, make x64-width.w8
+        bind memory, mem-base-disp(reg-rcx, 0)
+        bind immediate, 10
+
+    insts.push
+      make x64-inst.alu-ri
+        bind operation, make x64-alu-op.op-add
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rax
+        bind immediate, 1
+
+  # Save byte length in rbx across GetStdHandle
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rcx
+      bind immediate, subtract(0, 11)
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-rip-symbol('GetStdHandle', 0)
+
+  insts.push make x64-inst.call-r, bind target, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-rsp, 32)
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(reg-rsp, 48)
+
+  insts.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind source, make x64-reg.rbx
+
+  insts.push
+    make x64-inst.lea
+      bind destination, make x64-reg.r9
+      bind memory, mem-base-disp(reg-rsp, 40)
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-rip-symbol('WriteFile', 0)
+
+  insts.push make x64-inst.call-r, bind target, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-rsp, 40)
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 96
+
+  insts.push make x64-inst.pop-r, bind register, make x64-reg.rsi
+  insts.push make x64-inst.pop-r, bind register, make x64-reg.rdi
+  insts.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  insts.push make x64-inst.ret
+  back encode-x64-leaf(sym, insts)
+
+task build-x64-win64-sys-read-byte, mark private
+  take from-stdin, like boolean
+  like emitted-x64-function
+
+  firm sym
+    fork
+      case from-stdin
+        x64-function-symbol('sys-read-byte')
+      miss
+        x64-function-symbol('sys-read-fd-byte')
+
+  firm reg-rsp, make x64-reg.rsp
+
+  flex insts, like list, like x64-inst
+    make list
+
+  insts.push make x64-inst.label, bind name, sym
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 56
+
+  case from-stdin
+    insts.push
+      make x64-inst.mov-ri
+        bind width, make x64-width.w32
+        bind destination, make x64-reg.rcx
+        bind immediate, subtract(0, 10)
+
+    insts.push
+      make x64-inst.mov-rm
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rax
+        bind memory, mem-rip-symbol('GetStdHandle', 0)
+
+    insts.push make x64-inst.call-r, bind target, make x64-reg.rax
+
+    insts.push
+      make x64-inst.mov-rr
+        bind width, make x64-width.w64
+        bind destination, make x64-reg.rcx
+        bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-mi
+      bind width, make x64-width.w32
+      bind memory, mem-base-disp(reg-rsp, 40)
+      bind immediate, 0
+
+  insts.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-rsp, 32)
+      bind source, make x64-reg.rax
+
+  insts.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(reg-rsp, 48)
+
+  insts.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.r8
+      bind immediate, 1
+
+  insts.push
+    make x64-inst.lea
+      bind destination, make x64-reg.r9
+      bind memory, mem-base-disp(reg-rsp, 40)
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-rip-symbol('ReadFile', 0)
+
+  insts.push make x64-inst.call-r, bind target, make x64-reg.rax
+
+  insts.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w32
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  insts.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_w64_read_eof'
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-rsp, 40)
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  insts.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ne
+      bind target, '.L_w64_read_eof'
+
+  insts.push
+    make x64-inst.movzx-rm
+      bind source-width, make x64-width.w8
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-rsp, 48)
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 56
+
+  insts.push make x64-inst.ret
+  insts.push make x64-inst.label, bind name, '.L_w64_read_eof'
+
+  insts.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind immediate, subtract(0, 1)
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 56
+
+  insts.push make x64-inst.ret
+  back encode-x64-leaf(sym, insts)
+
+task build-x64-win64-sys-close-fd, mark private
+  like emitted-x64-function
+
+  firm sym, x64-function-symbol('sys-close-fd')
+
+  flex insts, like list, like x64-inst
+    make list
+
+  insts.push make x64-inst.label, bind name, sym
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 40
+
+  insts.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-rip-symbol('CloseHandle', 0)
+
+  insts.push make x64-inst.call-r, bind target, make x64-reg.rax
+
+  insts.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w32
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  insts.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_w64_closefd_err'
+
+  insts.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  insts.push make x64-inst.jmp-label, bind target, '.L_w64_closefd_ret'
+  insts.push make x64-inst.label, bind name, '.L_w64_closefd_err'
+
+  insts.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind immediate, subtract(0, 1)
+
+  insts.push make x64-inst.label, bind name, '.L_w64_closefd_ret'
+
+  insts.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 40
+
+  insts.push make x64-inst.ret
+  back encode-x64-leaf(sym, insts)
+
 form emitted-x64-program-bundle, mark hide
   link module, like emitted-x64-module
+  link function-assemblies, like list, like text
+  link function-symbols, like list, like text
   link need-process-args, like boolean
   link need-heap-state, like boolean
   link need-global-slots, like boolean
@@ -3156,22 +3684,34 @@ task emit-x64-program-image
     fork
       case is-windows
         case need-write-byte
-          bundle-diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for sys-write-byte'
+          all-emitted.push(build-x64-win64-sys-write-byte())
+          extra-symbol-aliases.push(empty-aliases)
 
         case need-write-i64
-          bundle-diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for sys-write-i64'
+          all-emitted.push(build-x64-win64-sys-write-i64(false))
+          extra-symbol-aliases.push(empty-aliases)
 
         case need-write-line
-          bundle-diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for sys-write-i64-line'
+          all-emitted.push(build-x64-win64-sys-write-i64(true))
+          extra-symbol-aliases.push(empty-aliases)
+
+        case or(need-write-i64, need-write-line)
+          all-emitted.push
+            encode-x64-leaf('__term_i64_to_dec', build-x64-i64-to-dec())
+
+          extra-symbol-aliases.push(empty-aliases)
 
         case need-read-byte
-          bundle-diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for sys-read-byte'
+          all-emitted.push(build-x64-win64-sys-read-byte(true))
+          extra-symbol-aliases.push(empty-aliases)
 
         case need-read-fd
-          bundle-diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for sys-read-fd-byte'
+          all-emitted.push(build-x64-win64-sys-read-byte(false))
+          extra-symbol-aliases.push(empty-aliases)
 
         case need-close-fd
-          bundle-diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for sys-close-fd'
+          all-emitted.push(build-x64-win64-sys-close-fd())
+          extra-symbol-aliases.push(empty-aliases)
       miss
         case need-write-byte
           all-emitted.push(build-x64-sys-write-byte(is-macos))
@@ -3207,14 +3747,30 @@ task emit-x64-program-image
       take spec
 
       fork
-        case and(is-windows, spec.uses-os-syscall)
-          bundle-diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for {spec.canonical-symbol}'
-        case
-          and
-            is-windows
-            is-win64-unsupported-sysv-leaf(spec.canonical-symbol)
+        case is-windows
+          sift build-x64-win64-freestanding-leaf(spec.canonical-symbol)
+            case some
+              take leaf-insts
 
-          bundle-diagnostics.push 'Win64 register convention not yet implemented for {spec.canonical-symbol}'
+              all-emitted.push encode-x64-leaf(spec.canonical-symbol, leaf-insts)
+
+              flex leaf-aliases, like list, like text
+                make list
+
+              walk leaf-callable-symbols(spec)
+                take alias-sym
+
+                case
+                  and
+                    is-unequal(alias-sym, spec.canonical-symbol)
+                    referenced.has(alias-sym)
+
+                  leaf-aliases.push(alias-sym)
+
+              extra-symbol-aliases.push(leaf-aliases)
+
+            case none
+              bundle-diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for {spec.canonical-symbol}'
         miss
           firm leaf-insts
             build-x64-freestanding-leaf
@@ -3335,6 +3891,12 @@ task emit-x64-program-image
 
   flex assembly-text, ''
 
+  flex function-assemblies, like list, like text
+    make list
+
+  flex function-symbols, like list, like text
+    make list
+
   case emit-assembly
     firm asm-sink, make-text-sink()
     flex asm-idx, 0
@@ -3343,7 +3905,10 @@ task emit-x64-program-image
       case is-above(asm-idx, 0)
         write-line(asm-sink)
 
-      write-text(asm-sink, all-emitted.get(asm-idx).assembly)
+      firm fn-emitted, all-emitted.get(asm-idx)
+      function-assemblies.push(fn-emitted.assembly)
+      function-symbols.push(fn-emitted.symbol-name)
+      write-text(asm-sink, fn-emitted.assembly)
 
       save asm-idx, add(asm-idx, 1)
 
@@ -3361,6 +3926,8 @@ task emit-x64-program-image
   back
     make emitted-x64-program-bundle
       bind module, mod-out
+      bind function-assemblies, function-assemblies
+      bind function-symbols, function-symbols
       bind need-process-args, need-process-args
       bind need-heap-state, need-heap-state
       bind need-global-slots, need-global-slots
@@ -4102,6 +4669,51 @@ task wrap-x64-pe-image
   flex default-imports, like list, like text
     make list
 
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('main')
+
+  flex seen-win32-imports
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex known-win32-imports, like list, like text
+    make list
+
+  known-win32-imports.push('ExitProcess')
+  known-win32-imports.push('WriteFile')
+  known-win32-imports.push('GetStdHandle')
+  known-win32-imports.push('VirtualAlloc')
+  known-win32-imports.push('ReadFile')
+  known-win32-imports.push('CloseHandle')
+  known-win32-imports.push('QueryPerformanceCounter')
+
+  flex win32-reloc-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk relocations
+    take rel
+
+    win32-reloc-names.set(rel.target-symbol, true)
+
+  walk known-win32-imports
+    take import-name
+
+    case
+      and
+        win32-reloc-names.has(import-name)
+        not(seen-win32-imports.has(import-name))
+
+      seen-win32-imports.set(import-name, true)
+      default-imports.push(import-name)
+      allowed.push(import-name)
+
   firm pe-res
     emit-pe-executable
       make pe-image-input
@@ -4126,11 +4738,6 @@ task wrap-x64-pe-image
 
   case and(pe-res.ok, not(headers-ok))
     diagnostics.push('PE32+ header verification failed')
-
-  flex allowed, like list, like text
-    make list
-
-  allowed.push('main')
 
   firm audit, audit-native-binary(pe-res.binary, allowed)
 
@@ -4173,26 +4780,840 @@ task wrap-x64-pe-image
 
 # ---- Public End-to-End Multi-Module Program Compiler ----
 
-task is-win64-unsupported-sysv-leaf, mark private
-  take symbol-name, like text
+# Lower a vectorized `vectorize-result` back into canonical
+# scalar-selectable `tir-function` form preserving the widened
+# stride-4/8 loop structure, scalar remainder epilogue, and SLP
+# packing while expanding each explicit `simd-*` op into exact
+# per-lane TIR instructions so `select-tir-module-to-lir` never
+# drops SIMD operations. Falls back cleanly to `original-fn` when
+# `vec-res.vectorized` is false or any lane value is unavailable.
+task lower-vectorized-tir-function, mark roam
+  take original-fn, like tir-function
+  take vec-res, like vectorize-result
+  like tir-function
+
+  case not(vec-res.vectorized)
+    back original-fn
+
+  firm vec-fn, vec-res.function
+  flex next-id, vec-fn.next-value-id
+
+  flex vector-lanes
+    like hash
+      like number
+      like list, like number
+    make hash
+
+  flex lowered-blocks, like list, like tir-block
+    make list
+
+  flex failed, false
+
+  walk vec-fn.blocks
+    take vec-block
+
+    flex block-insts, like list, like tir-instruction
+      make list
+
+    walk vec-block.instructions
+      take vinst
+
+      sift vinst.op
+        case scalar
+          take op
+
+          block-insts.push
+            make tir-instruction
+              bind result, vinst.result
+              bind result-type, vinst.result-type
+              bind op, op
+              bind proof-proven-safe, true
+              bind source-label, vinst.source-label
+
+        case simd-load
+          take address
+          take lanes
+          take element-type
+
+          firm elem-size, tir-type-byte-size(element-type)
+          firm elem-align, tir-type-alignment(element-type)
+
+          flex loaded-lanes, like list, like number
+            make list
+
+          flex lane-idx, 0
+
+          walk case, is-below(lane-idx, lanes)
+            firm addr-id, next-id
+            save next-id, add(next-id, 1)
+
+            block-insts.push
+              make tir-instruction
+                bind result, addr-id
+                bind result-type, tir-typed-ptr(element-type)
+                bind op
+                  make tir-op.gep
+                    bind base, address
+                    bind index, subtract(0, 1)
+                    bind stride, 0
+                    bind field-offset, multiply(lane-idx, elem-size)
+                    bind field-name, ''
+                bind proof-proven-safe, true
+                bind source-label, '{vinst.source-label}-gep-{lane-idx}'
+
+            firm val-id, next-id
+            save next-id, add(next-id, 1)
+
+            block-insts.push
+              make tir-instruction
+                bind result, val-id
+                bind result-type, element-type
+                bind op
+                  make tir-op.load
+                    bind address, addr-id
+                    bind value-type, element-type
+                    bind alignment, elem-align
+                bind proof-proven-safe, true
+                bind source-label, '{vinst.source-label}-lane-{lane-idx}'
+
+            loaded-lanes.push(val-id)
+            save lane-idx, add(lane-idx, 1)
+
+          vector-lanes.set(vinst.result, loaded-lanes)
+
+        case simd-splat
+          take scalar-id
+          take lanes
+
+          flex splat-lanes, like list, like number
+            make list
+
+          flex lane-idx, 0
+
+          walk case, is-below(lane-idx, lanes)
+            splat-lanes.push(scalar-id)
+            save lane-idx, add(lane-idx, 1)
+
+          vector-lanes.set(vinst.result, splat-lanes)
+
+        case simd-add
+          take left
+          take right
+          take lanes
+          take element-type
+
+          fork
+            case and(vector-lanes.has(left), vector-lanes.has(right))
+              firm left-lanes, vector-lanes.get(left)
+              firm right-lanes, vector-lanes.get(right)
+              firm is-flt, tir-type-is-float(element-type)
+
+              flex out-lanes, like list, like number
+                make list
+
+              flex lane-idx, 0
+
+              walk case, is-below(lane-idx, lanes)
+                firm lid, left-lanes.get(lane-idx)
+                firm rid, right-lanes.get(lane-idx)
+                firm res-id, next-id
+                save next-id, add(next-id, 1)
+
+                firm add-op
+                  fork
+                    case is-flt
+                      make tir-op.fadd
+                        bind left, lid
+                        bind right, rid
+                    miss
+                      make tir-op.add-unchecked
+                        bind left, lid
+                        bind right, rid
+
+                block-insts.push
+                  make tir-instruction
+                    bind result, res-id
+                    bind result-type, element-type
+                    bind op, add-op
+                    bind proof-proven-safe, true
+                    bind source-label, '{vinst.source-label}-lane-{lane-idx}'
+
+                out-lanes.push(res-id)
+                save lane-idx, add(lane-idx, 1)
+
+              vector-lanes.set(vinst.result, out-lanes)
+            miss
+              save failed, true
+
+        case simd-sub
+          take left
+          take right
+          take lanes
+          take element-type
+
+          fork
+            case and(vector-lanes.has(left), vector-lanes.has(right))
+              firm left-lanes, vector-lanes.get(left)
+              firm right-lanes, vector-lanes.get(right)
+              firm is-flt, tir-type-is-float(element-type)
+
+              flex out-lanes, like list, like number
+                make list
+
+              flex lane-idx, 0
+
+              walk case, is-below(lane-idx, lanes)
+                firm lid, left-lanes.get(lane-idx)
+                firm rid, right-lanes.get(lane-idx)
+                firm res-id, next-id
+                save next-id, add(next-id, 1)
+
+                firm sub-op
+                  fork
+                    case is-flt
+                      make tir-op.fsub
+                        bind left, lid
+                        bind right, rid
+                    miss
+                      make tir-op.sub-unchecked
+                        bind left, lid
+                        bind right, rid
+
+                block-insts.push
+                  make tir-instruction
+                    bind result, res-id
+                    bind result-type, element-type
+                    bind op, sub-op
+                    bind proof-proven-safe, true
+                    bind source-label, '{vinst.source-label}-lane-{lane-idx}'
+
+                out-lanes.push(res-id)
+                save lane-idx, add(lane-idx, 1)
+
+              vector-lanes.set(vinst.result, out-lanes)
+            miss
+              save failed, true
+
+        case simd-mul
+          take left
+          take right
+          take lanes
+          take element-type
+
+          fork
+            case and(vector-lanes.has(left), vector-lanes.has(right))
+              firm left-lanes, vector-lanes.get(left)
+              firm right-lanes, vector-lanes.get(right)
+              firm is-flt, tir-type-is-float(element-type)
+
+              flex out-lanes, like list, like number
+                make list
+
+              flex lane-idx, 0
+
+              walk case, is-below(lane-idx, lanes)
+                firm lid, left-lanes.get(lane-idx)
+                firm rid, right-lanes.get(lane-idx)
+                firm res-id, next-id
+                save next-id, add(next-id, 1)
+
+                firm mul-op
+                  fork
+                    case is-flt
+                      make tir-op.fmul
+                        bind left, lid
+                        bind right, rid
+                    miss
+                      make tir-op.mul-unchecked
+                        bind left, lid
+                        bind right, rid
+
+                block-insts.push
+                  make tir-instruction
+                    bind result, res-id
+                    bind result-type, element-type
+                    bind op, mul-op
+                    bind proof-proven-safe, true
+                    bind source-label, '{vinst.source-label}-lane-{lane-idx}'
+
+                out-lanes.push(res-id)
+                save lane-idx, add(lane-idx, 1)
+
+              vector-lanes.set(vinst.result, out-lanes)
+            miss
+              save failed, true
+
+        case simd-fma
+          take first
+          take second
+          take third
+          take lanes
+          take element-type
+
+          fork
+            case
+              and
+                vector-lanes.has(first)
+                vector-lanes.has(second)
+                vector-lanes.has(third)
+
+              firm first-lanes, vector-lanes.get(first)
+              firm second-lanes, vector-lanes.get(second)
+              firm third-lanes, vector-lanes.get(third)
+              firm is-flt, tir-type-is-float(element-type)
+
+              flex out-lanes, like list, like number
+                make list
+
+              flex lane-idx, 0
+
+              walk case, is-below(lane-idx, lanes)
+                firm aid, first-lanes.get(lane-idx)
+                firm bid, second-lanes.get(lane-idx)
+                firm cid, third-lanes.get(lane-idx)
+                firm prod-id, next-id
+                save next-id, add(next-id, 1)
+
+                firm mul-op
+                  fork
+                    case is-flt
+                      make tir-op.fmul
+                        bind left, aid
+                        bind right, bid
+                    miss
+                      make tir-op.mul-unchecked
+                        bind left, aid
+                        bind right, bid
+
+                block-insts.push
+                  make tir-instruction
+                    bind result, prod-id
+                    bind result-type, element-type
+                    bind op, mul-op
+                    bind proof-proven-safe, true
+                    bind source-label, '{vinst.source-label}-mul-{lane-idx}'
+
+                firm acc-id, next-id
+                save next-id, add(next-id, 1)
+
+                firm add-op
+                  fork
+                    case is-flt
+                      make tir-op.fadd
+                        bind left, prod-id
+                        bind right, cid
+                    miss
+                      make tir-op.add-unchecked
+                        bind left, prod-id
+                        bind right, cid
+
+                block-insts.push
+                  make tir-instruction
+                    bind result, acc-id
+                    bind result-type, element-type
+                    bind op, add-op
+                    bind proof-proven-safe, true
+                    bind source-label, '{vinst.source-label}-fma-{lane-idx}'
+
+                out-lanes.push(acc-id)
+                save lane-idx, add(lane-idx, 1)
+
+              vector-lanes.set(vinst.result, out-lanes)
+            miss
+              save failed, true
+
+        case simd-store
+          take address
+          take value
+          take lanes
+          take element-type
+
+          fork
+            case vector-lanes.has(value)
+              firm val-lanes, vector-lanes.get(value)
+              firm elem-size, tir-type-byte-size(element-type)
+              firm elem-align, tir-type-alignment(element-type)
+              flex lane-idx, 0
+
+              walk case, is-below(lane-idx, lanes)
+                firm addr-id, next-id
+                save next-id, add(next-id, 1)
+
+                block-insts.push
+                  make tir-instruction
+                    bind result, addr-id
+                    bind result-type, tir-typed-ptr(element-type)
+                    bind op
+                      make tir-op.gep
+                        bind base, address
+                        bind index, subtract(0, 1)
+                        bind stride, 0
+                        bind field-offset, multiply(lane-idx, elem-size)
+                        bind field-name, ''
+                    bind proof-proven-safe, true
+                    bind source-label, '{vinst.source-label}-gep-{lane-idx}'
+
+                block-insts.push
+                  make tir-instruction
+                    bind result, subtract(0, 1)
+                    bind result-type, make tir-type.void
+                    bind op
+                      make tir-op.store
+                        bind address, addr-id
+                        bind value, val-lanes.get(lane-idx)
+                        bind value-type, element-type
+                        bind alignment, elem-align
+                    bind proof-proven-safe, true
+                    bind source-label, '{vinst.source-label}-store-{lane-idx}'
+
+                save lane-idx, add(lane-idx, 1)
+            miss
+              save failed, true
+
+    lowered-blocks.push
+      make tir-block
+        bind id, vec-block.id
+        bind label, vec-block.label
+        bind parameters, vec-block.parameters
+        bind instructions, block-insts
+        bind terminator, vec-block.terminator
+
+  case failed
+    back original-fn
+
+  back
+    make tir-function
+      bind name, original-fn.name
+      bind parameters, vec-fn.parameters
+      bind return-type, vec-fn.return-type
+      bind blocks, lowered-blocks
+      bind next-value-id, next-id
+      bind alloc-zero, original-fn.alloc-zero
+      bind leaf, original-fn.leaf
+      bind calling-convention, original-fn.calling-convention
+      bind proof-facts, original-fn.proof-facts
+      bind is-exported, original-fn.is-exported
+
+# Build compact unwind metadata via `runtime/unwind.term` for
+# every compiled function in the module and verify the encoded
+# compact unwind table header.
+task build-program-unwind-section, mark private
+  take target-name, like text
+  take opt-mod, like tir-module
+  take allocated, like list, like allocated-lir-function
+  like number
+
+  firm abi
+    sift target-name
+      case 'aarch64-darwin'
+        make unwind-abi-kind.aarch64-darwin
+      case 'aarch64-linux'
+        make unwind-abi-kind.aarch64-linux
+      case 'x86-64-linux'
+        make unwind-abi-kind.x86-64-linux
+      case 'x86-64-darwin'
+        make unwind-abi-kind.x86-64-darwin
+      case 'x86-64-windows'
+        make unwind-abi-kind.x86-64-windows
+      miss make unwind-abi-kind.riscv64
+
+  firm abi-desc, describe-unwind-abi(abi)
+
+  flex guarded-fns
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk opt-mod.functions
+    take tir-fn
+
+    walk tir-fn.blocks
+      take blk
+
+      walk blk.instructions
+        take inst
+
+        sift inst.op
+          case call
+            take callee
+
+            case
+              or
+                is-equal(callee, '__term_unwind_status')
+                is-equal(callee, '__term_unwind_raise')
+
+              guarded-fns.set(tir-fn.name, true)
+          miss turn next
+
+  flex frames, like list, like unwind-frame
+    make list
+
+  flex code-cursor, 0
+
+  walk allocated
+    take alloc-fn
+
+    flex guards, like list, like guard-action
+      make list
+
+    flex catches, like list, like unwind-catch-clause
+      make list
+
+    case guarded-fns.has(alloc-fn.function.name)
+      catches.push
+        make unwind-catch-clause
+          bind error-code, 1
+          bind catch-all, true
+          bind handler-label, 'guard_catch_{alloc-fn.function.name}'
+          bind recovery-value, 0
+
+    firm est-size, multiply(add(alloc-fn.spill-slot-count, 2), abi-desc.stack-alignment)
+
+    frames.push
+      make unwind-frame
+        bind function-name, alloc-fn.function.name
+        bind code-start-offset, code-cursor
+        bind code-length, 64
+        bind frame-size, est-size
+        bind saved-register-mask, alloc-fn.used-callee-saved.length
+        bind guards, guards
+        bind catches, catches
+        bind lsda-offset, 0
+
+    save code-cursor, add(code-cursor, 64)
+
+  firm table, build-unwind-table(abi, frames)
+  firm binary, emit-compact-unwind-table(table)
+  back binary.entry-count
+
+# Plan C-ABI FFI trampolines and import tables via
+# `runtime/ffi.term` for any `__term_ffi_*` calls in `opt-mod`.
+# Fails closed with an explicit `fragment-gap` diagnostic if a
+# foreign call exceeds register-only trampoline marshaling.
+task plan-program-ffi-trampolines
+  mark private
+  mark roam
+  take target-name, like text
+  take opt-mod, like tir-module
+  take diagnostics, like list, like text
+  like number
+
+  firm abi
+    sift target-name
+      case 'aarch64-darwin'
+        make ffi-abi-kind.aarch64-darwin
+      case 'x86-64-windows'
+        make ffi-abi-kind.x86-64-windows
+      case 'riscv64-linux'
+        make ffi-abi-kind.riscv64
+      miss make ffi-abi-kind.x86-64-linux
+
+  firm max-reg-args
+    sift target-name
+      case 'aarch64-darwin'
+        8
+      case 'aarch64-linux'
+        8
+      case 'x86-64-windows'
+        4
+      miss 6
+
+  flex seen-ffi
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex signatures, like list, like ffi-signature
+    make list
+
+  flex trampolines-built, 0
+
+  walk opt-mod.functions
+    take tir-fn
+
+    walk tir-fn.blocks
+      take blk
+
+      walk blk.instructions
+        take inst
+
+        sift inst.op
+          case call
+            take callee
+            take arguments
+
+            case and(starts-with(callee, '__term_ffi_'), not(seen-ffi.has(callee)))
+              seen-ffi.set(callee, true)
+
+              fork
+                case is-above(arguments.length, max-reg-args)
+                  diagnostics.push 'fragment gap in {tir-fn.name} (ffi-call): C-ABI FFI call "{callee}" has {arguments.length} arguments exceeding register-only trampoline limit ({max-reg-args}) on {target-name}'
+                miss
+                  flex params, like list, like ffi-parameter
+                    make list
+
+                  flex arg-idx, 0
+
+                  walk case, is-below(arg-idx, arguments.length)
+                    params.push
+                      make ffi-parameter
+                        bind name, 'arg_{arg-idx}'
+                        bind parameter-type, make c-type.int64
+                        bind is-variadic, false
+
+                    save arg-idx, add(arg-idx, 1)
+
+                  firm sig
+                    make ffi-signature
+                      bind symbol-name, callee
+                      bind library-name, ''
+                      bind parameters, params
+                      bind return-type, make c-type.int64
+                      bind is-variadic, false
+
+                  signatures.push(sig)
+
+                  firm plan, marshal-ffi-call(abi, sig)
+
+                  fork
+                    case or(is-equal(target-name, 'aarch64-darwin'), is-equal(target-name, 'aarch64-linux'))
+                      firm stub, emit-aarch64-ffi-trampoline(plan)
+
+                      case is-above(stub.code-size, 0)
+                        save trampolines-built, add(trampolines-built, 1)
+                    miss
+                      firm stub, emit-x86-64-ffi-trampoline(plan)
+
+                      case is-above(stub.code-size, 0)
+                        save trampolines-built, add(trampolines-built, 1)
+          miss save trampolines-built, trampolines-built
+
+  case is-above(signatures.length, 0)
+    firm import-table, build-ffi-import-table(abi, signatures)
+
+    case is-equal(import-table.entries.length, 0)
+      diagnostics.push('FFI import table planning produced zero entries')
+
+  back trampolines-built
+
+# Validate OS async reactor (`runtime/async.term`) and parallel
+# thread runtime (`runtime/parallel.term`) descriptors for
+# `target-name`.
+task verify-target-runtime-descriptors, mark private
+  take target-name, like text
   like boolean
 
-  sift symbol-name
-    case '__term_global_get'
-      back true
-    case '__term_global_set'
-      back true
-    case '__term_text_equals'
-      back true
-    case '__term_text_length'
-      back true
-    case '__term_list_get'
-      back true
-    case '__term_list_length'
-      back true
-    case '__term_parallel_for'
-      back true
-    miss back false
+  firm reactor-choice
+    sift target-name
+      case 'aarch64-darwin'
+        make reactor-kind.kqueue
+      case 'x86-64-darwin'
+        make reactor-kind.kqueue
+      case 'x86-64-windows'
+        make reactor-kind.iocp
+      miss make reactor-kind.epoll
+
+  firm thread-os
+    sift target-name
+      case 'aarch64-darwin'
+        make thread-os-kind.macos-posix
+      case 'x86-64-darwin'
+        make thread-os-kind.macos-posix
+      case 'x86-64-windows'
+        make thread-os-kind.windows-win32
+      miss make thread-os-kind.linux-clone-futex
+
+  firm reactor, describe-event-reactor(reactor-choice)
+  firm threads, describe-thread-runtime(thread-os, target-name)
+
+  back
+    and
+      is-above(reactor.max-batch-events, 0)
+      is-above(threads.cache-line-bytes, 0)
+
+# Render an assembler-complete AArch64 `.s` module including
+# `.text`, `.rodata` / `__TEXT,__const`, `.data`, `.bss`, and
+# Linux ELF `.section .note.GNU-stack,"",@progbits`.
+task assemble-a64-module-text
+  mark private
+  mark roam
+  take bundle, like emitted-a64-program-bundle
+  take packed, like packed-program-sections
+  take is-macos, like boolean
+  like text
+
+  flex rodata-names, like list, like text
+    make list
+
+  flex rodata-offsets, like list, like number
+    make list
+
+  flex rodata-sizes, like list, like number
+    make list
+
+  walk packed.rodata-symbols
+    take sym
+
+    rodata-names.push(sym.name)
+    rodata-offsets.push(sym.offset)
+    rodata-sizes.push(sym.size)
+
+  flex data-names, like list, like text
+    make list
+
+  flex data-offsets, like list, like number
+    make list
+
+  flex data-sizes, like list, like number
+    make list
+
+  walk packed.data-symbols
+    take sym
+
+    data-names.push(sym.name)
+    data-offsets.push(sym.offset)
+    data-sizes.push(sym.size)
+
+  flex bss-names, like list, like text
+    make list
+
+  flex bss-sizes, like list, like number
+    make list
+
+  walk packed.bss-symbols
+    take sym
+
+    bss-names.push(sym.name)
+    bss-sizes.push(sym.size)
+
+  back
+    print-a64-module-assembly
+      bind function-assemblies, bundle.function-assemblies
+      bind rodata-names, rodata-names
+      bind rodata-offsets, rodata-offsets
+      bind rodata-sizes, rodata-sizes
+      bind rodata-bytes, packed.rodata-bytes
+      bind data-names, data-names
+      bind data-offsets, data-offsets
+      bind data-sizes, data-sizes
+      bind data-bytes, packed.data-bytes
+      bind bss-names, bss-names
+      bind bss-sizes, bss-sizes
+      bind is-macos, is-macos
+
+# Render an assembler-complete x86-64 `.s` module including
+# `.intel_syntax noprefix`, `.text`, `.globl`, `.p2align 4`,
+# `.rodata`/`.data`/`.bss`, and Linux ELF GNU-stack note.
+task assemble-x64-module-text
+  mark private
+  mark roam
+  take bundle, like emitted-x64-program-bundle
+  take packed, like packed-program-sections
+  take is-macos, like boolean
+  take is-linux-elf, like boolean
+  like text
+
+  flex rodata-names, like list, like text
+    make list
+
+  flex rodata-offsets, like list, like number
+    make list
+
+  flex rodata-sizes, like list, like number
+    make list
+
+  walk packed.rodata-symbols
+    take sym
+
+    rodata-names.push(sym.name)
+    rodata-offsets.push(sym.offset)
+    rodata-sizes.push(sym.size)
+
+  flex data-names, like list, like text
+    make list
+
+  flex data-offsets, like list, like number
+    make list
+
+  flex data-sizes, like list, like number
+    make list
+
+  walk packed.data-symbols
+    take sym
+
+    data-names.push(sym.name)
+    data-offsets.push(sym.offset)
+    data-sizes.push(sym.size)
+
+  flex bss-names, like list, like text
+    make list
+
+  flex bss-sizes, like list, like number
+    make list
+
+  walk packed.bss-symbols
+    take sym
+
+    bss-names.push(sym.name)
+    bss-sizes.push(sym.size)
+
+  back
+    print-x64-module-assembly
+      bind entry-symbol, bundle.module.entry-symbol
+      bind function-assemblies, bundle.function-assemblies
+      bind function-symbols, bundle.function-symbols
+      bind rodata-names, rodata-names
+      bind rodata-offsets, rodata-offsets
+      bind rodata-sizes, rodata-sizes
+      bind rodata-bytes, packed.rodata-bytes
+      bind data-names, data-names
+      bind data-offsets, data-offsets
+      bind data-sizes, data-sizes
+      bind data-bytes, packed.data-bytes
+      bind bss-names, bss-names
+      bind bss-sizes, bss-sizes
+      bind is-macos, is-macos
+      bind is-linux-elf, is-linux-elf
+
+# Return an assembly-only `program-compile-result` short-circuiting
+# Mach-O/ELF/PE binary container linking and binary auditing when
+# `--emit asm` does not request a binary image.
+task make-assembly-only-result, mark private
+  take assembly-text, like text
+  take entry-symbol, like text
+  take code-bytes, like number
+  take diagnostics, like list, like text
+  take base-metrics, like program-compile-metrics
+  take start-nanoseconds, like number
+  take module-order, like list, like text
+  take vectorized-functions, like list, like vectorize-result
+  like program-compile-result
+
+  firm empty-binary, from-text('')
+
+  firm final-metrics
+    finalize-program-metrics
+      bind base-metrics, base-metrics
+      bind start-nanoseconds, start-nanoseconds
+      bind code-bytes, code-bytes
+      bind binary-bytes, 0
+
+  back
+    make program-compile-result
+      bind ok, is-equal(diagnostics.length, 0)
+      bind binary, empty-binary
+      bind assembly, assembly-text
+      bind entry-symbol, entry-symbol
+      bind binary-sha256, ''
+      bind audit-passed, false
+      bind signature-verified, false
+      bind wx-verified, false
+      bind diagnostics, diagnostics
+      bind metrics, final-metrics
+      bind module-order, module-order
+      bind vectorized-functions, vectorized-functions
 
 task global-type-fits-gpr-slot, mark private
   take given, like tir-type
@@ -4257,6 +5678,151 @@ task collect-runtime-init-global-labels, mark private
 
   back labels
 
+task statement-is-parallel-safe-ast
+  mark private
+  mark roam
+  take node, like statement
+  like boolean
+
+  sift node
+    case break
+      back false
+    case continue
+      back false
+    case return
+      back false
+    case throw
+      back false
+    case assign
+      back false
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case not(statement-list-is-parallel-safe-ast(branch.body))
+          back false
+
+      sift otherwise
+        case some
+          take else-body
+          back statement-list-is-parallel-safe-ast(else-body)
+        case none
+          back true
+
+    case while
+      take body
+      back statement-list-is-parallel-safe-ast(body)
+
+    case for-each
+      take body
+      back statement-list-is-parallel-safe-ast(body)
+
+    case match
+      take cases
+      take otherwise
+
+      walk cases
+        take arm
+
+        case not(statement-list-is-parallel-safe-ast(arm.body))
+          back false
+
+      sift otherwise
+        case some
+          take else-body
+          back statement-list-is-parallel-safe-ast(else-body)
+        case none
+          back true
+
+    miss back true
+
+task statement-list-is-parallel-safe-ast
+  mark private
+  mark roam
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take stmt
+
+    case not(statement-is-parallel-safe-ast(stmt))
+      back false
+
+  back true
+
+task validate-parallel-loops-in-body
+  mark private
+  mark roam
+  take fn-name, like text
+  take statements, like list, like statement
+  take diagnostics, like list, like text
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case for-each
+        take body
+        take parallel
+
+        case and(parallel, not(statement-list-is-parallel-safe-ast(body)))
+          diagnostics.push 'fragment gap in {fn-name} (parallel-for-each): parallel walk body contains break, continue, return, throw, or shared mutation that cannot lower safely'
+
+        validate-parallel-loops-in-body(fn-name, body, diagnostics)
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          validate-parallel-loops-in-body(fn-name, branch.body, diagnostics)
+
+        sift otherwise
+          case some
+            take else-body
+            validate-parallel-loops-in-body(fn-name, else-body, diagnostics)
+          case none
+            turn next
+
+      case while
+        take body
+        validate-parallel-loops-in-body(fn-name, body, diagnostics)
+
+      case guard
+        take body
+        take catch
+        validate-parallel-loops-in-body(fn-name, body, diagnostics)
+
+        sift catch
+          case some
+            take clause
+            validate-parallel-loops-in-body(fn-name, clause.body, diagnostics)
+          case none
+            turn next
+
+      miss turn next
+
+task validate-parallel-loops-in-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take diagnostics, like list, like text
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case function
+        take name
+        take body
+        validate-parallel-loops-in-body(name, body, diagnostics)
+      miss turn next
+
 # Compile a multi-module Term 4.0 program
 # (`list<program-source-unit>`) end to end through parsing,
 # closure/template lowering, Region-SSA TIR, loop optimization +
@@ -4294,6 +5860,11 @@ task compile-program-units, mark roam
 
   case is-equal(merged-statements.length, 0)
     diagnostics.push('no statements found across program units')
+    back make-program-error(diagnostics, units.length, sorted.module-order)
+
+  validate-parallel-loops-in-statements(merged-statements, diagnostics)
+
+  case is-above(diagnostics.length, 0)
     back make-program-error(diagnostics, units.length, sorted.module-order)
 
   firm closure-res, lower-closures-in-module(merged-statements)
@@ -4395,6 +5966,11 @@ task compile-program-units, mark roam
       case options.enable-vectorize
         firm vec-config, vector-config-from-target(target)
 
+        flex vec-functions, like list, like tir-function
+          make list
+
+        flex any-vectorized, false
+
         walk opt-mod.functions
           take tir-fn
 
@@ -4405,6 +5981,34 @@ task compile-program-units, mark roam
           save loops-vectorized, add(loops-vectorized, vec-res.loops-vectorized)
           save slp-packs, add(slp-packs, vec-res.slp-packs-formed)
           save simd-ops, add(simd-ops, vec-res.simd-ops-emitted)
+
+          fork
+            case vec-res.vectorized
+              vec-functions.push(lower-vectorized-tir-function(tir-fn, vec-res))
+              save any-vectorized, true
+            miss
+              vec-functions.push(tir-fn)
+
+        case any-vectorized
+          save opt-mod
+            make tir-module
+              bind name, opt-mod.name
+              bind rodata, opt-mod.rodata
+              bind globals, opt-mod.globals
+              bind records, opt-mod.records
+              bind functions, vec-functions
+              bind fragment-gaps, opt-mod.fragment-gaps
+              bind elided-checks, opt-mod.elided-checks
+
+      firm runtime-desc-ok, verify-target-runtime-descriptors(options.target-name)
+
+      case not(runtime-desc-ok)
+        diagnostics.push 'failed to resolve OS runtime descriptors for "{options.target-name}"'
+
+      plan-program-ffi-trampolines(options.target-name, opt-mod, diagnostics)
+
+      case is-above(diagnostics.length, 0)
+        back make-program-error(diagnostics, units.length, sorted.module-order)
 
       firm lir-mod, select-tir-module-to-lir(opt-mod, target)
 
@@ -4417,6 +6021,8 @@ task compile-program-units, mark roam
 
       case is-above(diagnostics.length, 0)
         back make-program-error(diagnostics, units.length, sorted.module-order)
+
+      build-program-unwind-section(options.target-name, opt-mod, alloc-res.allocated)
 
       firm base-metrics
         make program-compile-metrics
@@ -4442,6 +6048,8 @@ task compile-program-units, mark roam
 
       firm has-module-writable-data, is-above(opt-mod.globals.length, 0)
 
+      firm assembly-only, and(options.emit-assembly, not(options.emit-binary))
+
       sift options.target-name
         case 'aarch64-darwin'
           firm bundle
@@ -4462,9 +6070,37 @@ task compile-program-units, mark roam
               bind need-global-slots, bundle.need-global-slots
               bind use-data-for-bss, true
 
+          firm full-asm
+            fork
+              case options.emit-assembly
+                assemble-a64-module-text(bundle, packed, true)
+              miss
+                bundle.module.assembly
+
+          case assembly-only
+            back
+              make-assembly-only-result
+                bind assembly-text, full-asm
+                bind entry-symbol, bundle.module.entry-symbol
+                bind code-bytes, bytes-length(bundle.module.text-bytes)
+                bind diagnostics, diagnostics
+                bind base-metrics, base-metrics
+                bind start-nanoseconds, start-nanoseconds
+                bind module-order, sorted.module-order
+                bind vectorized-functions, vec-results
+
+          firm emitted-with-asm
+            make emitted-a64-module
+              bind text-bytes, bundle.module.text-bytes
+              bind entry-symbol, bundle.module.entry-symbol
+              bind entry-offset, bundle.module.entry-offset
+              bind symbols, bundle.module.symbols
+              bind relocations, bundle.module.relocations
+              bind assembly, full-asm
+
           back
             wrap-a64-macho-image
-              bind emitted, bundle.module
+              bind emitted, emitted-with-asm
               bind packed, packed
               bind diagnostics, diagnostics
               bind base-metrics, base-metrics
@@ -4491,9 +6127,37 @@ task compile-program-units, mark roam
               bind need-global-slots, bundle.need-global-slots
               bind use-data-for-bss, false
 
+          firm full-asm
+            fork
+              case options.emit-assembly
+                assemble-a64-module-text(bundle, packed, false)
+              miss
+                bundle.module.assembly
+
+          case assembly-only
+            back
+              make-assembly-only-result
+                bind assembly-text, full-asm
+                bind entry-symbol, bundle.module.entry-symbol
+                bind code-bytes, bytes-length(bundle.module.text-bytes)
+                bind diagnostics, diagnostics
+                bind base-metrics, base-metrics
+                bind start-nanoseconds, start-nanoseconds
+                bind module-order, sorted.module-order
+                bind vectorized-functions, vec-results
+
+          firm emitted-with-asm
+            make emitted-a64-module
+              bind text-bytes, bundle.module.text-bytes
+              bind entry-symbol, bundle.module.entry-symbol
+              bind entry-offset, bundle.module.entry-offset
+              bind symbols, bundle.module.symbols
+              bind relocations, bundle.module.relocations
+              bind assembly, full-asm
+
           back
             wrap-a64-elf-image
-              bind emitted, bundle.module
+              bind emitted, emitted-with-asm
               bind packed, packed
               bind tiny-elf, options.tiny-elf
               bind diagnostics, diagnostics
@@ -4522,9 +6186,37 @@ task compile-program-units, mark roam
               bind need-global-slots, bundle.need-global-slots
               bind use-data-for-bss, false
 
+          firm full-asm
+            fork
+              case options.emit-assembly
+                assemble-x64-module-text(bundle, packed, false, true)
+              miss
+                bundle.module.assembly
+
+          case assembly-only
+            back
+              make-assembly-only-result
+                bind assembly-text, full-asm
+                bind entry-symbol, bundle.module.entry-symbol
+                bind code-bytes, bytes-length(bundle.module.text-bytes)
+                bind diagnostics, diagnostics
+                bind base-metrics, base-metrics
+                bind start-nanoseconds, start-nanoseconds
+                bind module-order, sorted.module-order
+                bind vectorized-functions, vec-results
+
+          firm emitted-with-asm
+            make emitted-x64-module
+              bind text-bytes, bundle.module.text-bytes
+              bind entry-symbol, bundle.module.entry-symbol
+              bind entry-offset, bundle.module.entry-offset
+              bind symbols, bundle.module.symbols
+              bind relocations, bundle.module.relocations
+              bind assembly, full-asm
+
           back
             wrap-x64-elf-image
-              bind emitted, bundle.module
+              bind emitted, emitted-with-asm
               bind packed, packed
               bind tiny-elf, options.tiny-elf
               bind diagnostics, diagnostics
@@ -4553,9 +6245,37 @@ task compile-program-units, mark roam
               bind need-global-slots, bundle.need-global-slots
               bind use-data-for-bss, true
 
+          firm full-asm
+            fork
+              case options.emit-assembly
+                assemble-x64-module-text(bundle, packed, true, false)
+              miss
+                bundle.module.assembly
+
+          case assembly-only
+            back
+              make-assembly-only-result
+                bind assembly-text, full-asm
+                bind entry-symbol, bundle.module.entry-symbol
+                bind code-bytes, bytes-length(bundle.module.text-bytes)
+                bind diagnostics, diagnostics
+                bind base-metrics, base-metrics
+                bind start-nanoseconds, start-nanoseconds
+                bind module-order, sorted.module-order
+                bind vectorized-functions, vec-results
+
+          firm emitted-with-asm
+            make emitted-x64-module
+              bind text-bytes, bundle.module.text-bytes
+              bind entry-symbol, bundle.module.entry-symbol
+              bind entry-offset, bundle.module.entry-offset
+              bind symbols, bundle.module.symbols
+              bind relocations, bundle.module.relocations
+              bind assembly, full-asm
+
           back
             wrap-x64-macho-image
-              bind emitted, bundle.module
+              bind emitted, emitted-with-asm
               bind packed, packed
               bind diagnostics, diagnostics
               bind base-metrics, base-metrics
@@ -4591,9 +6311,37 @@ task compile-program-units, mark roam
               bind need-global-slots, bundle.need-global-slots
               bind use-data-for-bss, true
 
+          firm full-asm
+            fork
+              case options.emit-assembly
+                assemble-x64-module-text(bundle, packed, false, false)
+              miss
+                bundle.module.assembly
+
+          case assembly-only
+            back
+              make-assembly-only-result
+                bind assembly-text, full-asm
+                bind entry-symbol, bundle.module.entry-symbol
+                bind code-bytes, bytes-length(bundle.module.text-bytes)
+                bind diagnostics, diagnostics
+                bind base-metrics, base-metrics
+                bind start-nanoseconds, start-nanoseconds
+                bind module-order, sorted.module-order
+                bind vectorized-functions, vec-results
+
+          firm emitted-with-asm
+            make emitted-x64-module
+              bind text-bytes, bundle.module.text-bytes
+              bind entry-symbol, bundle.module.entry-symbol
+              bind entry-offset, bundle.module.entry-offset
+              bind symbols, bundle.module.symbols
+              bind relocations, bundle.module.relocations
+              bind assembly, full-asm
+
           back
             wrap-x64-pe-image
-              bind emitted, bundle.module
+              bind emitted, emitted-with-asm
               bind packed, packed
               bind diagnostics, diagnostics
               bind base-metrics, base-metrics
