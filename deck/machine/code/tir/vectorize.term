@@ -21,6 +21,10 @@
 
 mark stable
 
+load @term/base/bit
+  find bitwise-and
+  find shift-left
+
 load @term/base/float
   find to-decimal
   find to-number
@@ -66,6 +70,8 @@ form vector-isa-kind
   case avx2-f32x8
   case rvv-f32x4
   case wasm-v128
+  case strict-f64x2
+  case strict-f64x4
   case scalar-only
 
 form vector-target-config
@@ -74,6 +80,10 @@ form vector-target-config
   link lane-width, like number
   link has-simd, like boolean
   link has-fma, like boolean
+
+  link allow-approximate, like boolean
+    fall false
+
   link vector-load-cost, like number
   link vector-op-cost, like number
   link scalar-op-cost, like number
@@ -160,6 +170,13 @@ form vectorize-result
   link simd-ops-emitted, like number
   link fma-ops-emitted, like number
   link has-scalar-epilogue, like boolean
+
+  link epilogues-elided, like number
+    fall 0
+
+  link strict-ieee-non-contracting, like boolean
+    fall false
+
   link skipped-reason, like text
 
 # ---- Unified Element-Coherent Evaluator Types ----
@@ -202,11 +219,18 @@ form vector-eval-result
 
 form vector-loop-header-info, mark hide
   link iv-id, like number
+  link iv-init-id, like number
   link limit-id, like number
   link body-block-id, like number
   link exit-block-id, like number
+  link exit-arguments, like list, like number
   link is-unsigned, like boolean
   link step-inst-id, like number
+
+form loop-vectorize-outcome, mark hide
+  link vectorized, like boolean
+  link function, like vector-tir-function
+  link epilogue-elided, like boolean
 
 form slp-store-entry, mark hide
   link inst-index, like number
@@ -234,6 +258,7 @@ task vector-config-aarch64-neon
       bind lane-width, 4
       bind has-simd, true
       bind has-fma, true
+      bind allow-approximate, true
       bind vector-load-cost, 3
       bind vector-op-cost, 2
       bind scalar-op-cost, 2
@@ -250,6 +275,7 @@ task vector-config-x86-64-sse2
       bind lane-width, 4
       bind has-simd, true
       bind has-fma, false
+      bind allow-approximate, false
       bind vector-load-cost, 4
       bind vector-op-cost, 3
       bind scalar-op-cost, 2
@@ -266,6 +292,7 @@ task vector-config-x86-64-avx2
       bind lane-width, 8
       bind has-simd, true
       bind has-fma, true
+      bind allow-approximate, true
       bind vector-load-cost, 4
       bind vector-op-cost, 2
       bind scalar-op-cost, 2
@@ -282,6 +309,7 @@ task vector-config-riscv64-rvv
       bind lane-width, 4
       bind has-simd, true
       bind has-fma, true
+      bind allow-approximate, true
       bind vector-load-cost, 4
       bind vector-op-cost, 2
       bind scalar-op-cost, 2
@@ -298,10 +326,70 @@ task vector-config-wasm-v128
       bind lane-width, 4
       bind has-simd, true
       bind has-fma, false
+      bind allow-approximate, false
       bind vector-load-cost, 3
       bind vector-op-cost, 2
       bind scalar-op-cost, 2
       bind loop-overhead-cost, 3
+
+# Strict IEEE-754 non-contracting 2-wide `f64x2` (NEON/SSE2/Wasm
+# 128-bit double): forbids FMA contraction even when hardware
+# FMA exists so every lane is bit-identical to scalar IEEE-754.
+task vector-config-strict-f64x2
+  like vector-target-config
+
+  back
+    make vector-target-config
+      bind target-name, 'strict-ieee-f64x2'
+      bind isa-kind, make vector-isa-kind.strict-f64x2
+      bind lane-width, 2
+      bind has-simd, true
+      bind has-fma, true
+      bind allow-approximate, false
+      bind vector-load-cost, 3
+      bind vector-op-cost, 2
+      bind scalar-op-cost, 2
+      bind loop-overhead-cost, 3
+
+# Strict IEEE-754 non-contracting 4-wide `f64x4` (AVX2/256-bit
+# double): forbids FMA contraction even when hardware FMA exists
+# so every lane is bit-identical to scalar IEEE-754.
+task vector-config-strict-f64x4
+  like vector-target-config
+
+  back
+    make vector-target-config
+      bind target-name, 'strict-ieee-f64x4'
+      bind isa-kind, make vector-isa-kind.strict-f64x4
+      bind lane-width, 4
+      bind has-simd, true
+      bind has-fma, true
+      bind allow-approximate, false
+      bind vector-load-cost, 4
+      bind vector-op-cost, 2
+      bind scalar-op-cost, 2
+      bind loop-overhead-cost, 3
+
+# Clone `configuration` with an explicit `allow-approximate`
+# flag (`false` enforces strict non-contracting IEEE-754; `true`
+# allows FMA contraction on targets with hardware FMA).
+task vector-config-with-approximate
+  take configuration, like vector-target-config
+  take allow-approximate, like boolean
+  like vector-target-config
+
+  back
+    make vector-target-config
+      bind target-name, configuration.target-name
+      bind isa-kind, configuration.isa-kind
+      bind lane-width, configuration.lane-width
+      bind has-simd, configuration.has-simd
+      bind has-fma, configuration.has-fma
+      bind allow-approximate, allow-approximate
+      bind vector-load-cost, configuration.vector-load-cost
+      bind vector-op-cost, configuration.vector-op-cost
+      bind scalar-op-cost, configuration.scalar-op-cost
+      bind loop-overhead-cost, configuration.loop-overhead-cost
 
 # Scalar-only profile for retro 8/16-bit and FPU/SIMD-less
 # targets.
@@ -316,6 +404,7 @@ task vector-config-scalar
       bind lane-width, 1
       bind has-simd, false
       bind has-fma, false
+      bind allow-approximate, false
       bind vector-load-cost, 8
       bind vector-op-cost, 8
       bind scalar-op-cost, 2
@@ -402,6 +491,21 @@ task is-f32-type, mark private
       back true
     miss back false
 
+task is-f64-type, mark private
+  take given, like tir-type
+  like boolean
+
+  sift given
+    case f64
+      back true
+    miss back false
+
+task is-float-elem-type, mark private
+  take given, like tir-type
+  like boolean
+
+  back or(is-f32-type(given), is-f64-type(given))
+
 task is-i32-type, mark private
   take given, like tir-type
   like boolean
@@ -415,7 +519,11 @@ task is-vectorizable-elem-type, mark private
   take given, like tir-type
   like boolean
 
-  back or(is-f32-type(given), is-i32-type(given))
+  back
+    or
+      is-f32-type(given)
+      is-f64-type(given)
+      is-i32-type(given)
 
 task elem-types-match, mark private
   take left, like tir-type
@@ -425,7 +533,192 @@ task elem-types-match, mark private
   back
     or
       and(is-f32-type(left), is-f32-type(right))
+      and(is-f64-type(left), is-f64-type(right))
       and(is-i32-type(left), is-i32-type(right))
+
+task element-byte-stride, mark private
+  take given, like tir-type
+  like number
+
+  case is-f64-type(given)
+    back 8
+
+  back 4
+
+# Prove whether a loop's trip count `(limit - init)` (with unit
+# step `+1`) is strictly divisible by `vector-width`
+# (`N mod vector-width == 0`), allowing safe elision of the
+# scalar cleanup epilogue loop.
+task prove-trip-count-congruent-zero
+  take function, like tir-function
+  take init-id, like number
+  take limit-id, like number
+  take vector-width, like number
+  like boolean
+
+  case is-below(vector-width, 2)
+    back false
+
+  flex constant-integers
+    like hash
+      like number
+      like number
+    make hash
+
+  flex instruction-by-id
+    like hash
+      like number
+      like tir-instruction
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      case is-minimum(instruction.result, 0)
+        instruction-by-id.set(instruction.result, instruction)
+
+      sift instruction.op
+        case const-int
+          take value
+          constant-integers.set(instruction.result, value)
+        miss turn next
+
+  # Case 1: Both `init` and `limit` are compile-time constants
+  # with `limit >= init` and `(limit - init) mod width == 0`.
+  case
+    and
+      constant-integers.has(init-id)
+      constant-integers.has(limit-id)
+
+    firm init-value, constant-integers.get-or(init-id, 0)
+    firm limit-value, constant-integers.get-or(limit-id, 0)
+
+    case is-minimum(limit-value, init-value)
+      firm trip-count, subtract(limit-value, init-value)
+      back is-equal(modulo(trip-count, vector-width), 0)
+
+    back false
+
+  # Remaining congruence patterns require `init == 0`.
+  case
+    or
+      not(constant-integers.has(init-id))
+      is-unequal(constant-integers.get-or(init-id, 1), 0)
+
+    back false
+
+  # Case 2: Exact constant `proof-fact` on `limit-id`.
+  walk function.proof-facts
+    take fact
+
+    case
+      and
+        is-equal(fact.value-id, limit-id)
+        fact.has-minimum
+        fact.has-maximum
+        is-equal(fact.minimum-value, fact.maximum-value)
+        is-minimum(fact.minimum-value, 0)
+
+      back is-equal(modulo(fact.minimum-value, vector-width), 0)
+
+  # Case 3: Aligned `limit` expression (`bit-and`, `shl`, or
+  # `mul` producing a multiple of `vector-width`).
+  case instruction-by-id.has(limit-id)
+    firm limit-inst, instruction-by-id.get(limit-id)
+
+    firm width-is-power-of-two
+      is-equal(bitwise-and(vector-width, subtract(vector-width, 1)), 0)
+
+    sift limit-inst.op
+      case bit-and
+        take left
+        take right
+
+        case width-is-power-of-two
+          firm low-mask, subtract(vector-width, 1)
+
+          case constant-integers.has(right)
+            firm mask-val, constant-integers.get-or(right, 1)
+
+            case is-equal(bitwise-and(mask-val, low-mask), 0)
+              back true
+
+          case constant-integers.has(left)
+            firm mask-val, constant-integers.get-or(left, 1)
+
+            case is-equal(bitwise-and(mask-val, low-mask), 0)
+              back true
+
+      case shl
+        take right
+
+        case constant-integers.has(right)
+          firm shift-amount, constant-integers.get-or(right, 0)
+
+          case
+            and
+              is-minimum(shift-amount, 1)
+              is-below(shift-amount, 31)
+
+            firm factor, shift-left(1, shift-amount)
+
+            case is-equal(modulo(factor, vector-width), 0)
+              back true
+
+      case mul-unchecked
+        take left
+        take right
+
+        case constant-integers.has(right)
+          firm factor, constant-integers.get-or(right, 0)
+
+          case
+            and
+              is-above(factor, 0)
+              is-equal(modulo(factor, vector-width), 0)
+
+            back true
+
+        case constant-integers.has(left)
+          firm factor, constant-integers.get-or(left, 0)
+
+          case
+            and
+              is-above(factor, 0)
+              is-equal(modulo(factor, vector-width), 0)
+
+            back true
+
+      case mul-checked
+        take left
+        take right
+
+        case constant-integers.has(right)
+          firm factor, constant-integers.get-or(right, 0)
+
+          case
+            and
+              is-above(factor, 0)
+              is-equal(modulo(factor, vector-width), 0)
+
+            back true
+
+        case constant-integers.has(left)
+          firm factor, constant-integers.get-or(left, 0)
+
+          case
+            and
+              is-above(factor, 0)
+              is-equal(modulo(factor, vector-width), 0)
+
+            back true
+
+      miss back false
+
+  back false
 
 # Lift a standard scalar `tir-function` into
 # `vector-tir-function`.
@@ -684,6 +977,7 @@ task match-vectorizable-loop, mark private
           take then-target
           take then-arguments
           take else-target
+          take else-arguments
 
           case
             or
@@ -729,34 +1023,46 @@ task match-vectorizable-loop, mark private
               bind value
                 make vector-loop-header-info
                   bind iv-id, biv.value-id
+                  bind iv-init-id, biv.init-value-id
                   bind limit-id, limit-id
                   bind body-block-id, body-id
                   bind exit-block-id, else-target
+                  bind exit-arguments, else-arguments
                   bind is-unsigned, is-unsigned
                   bind step-inst-id, biv.next-value-id
 
         miss back make none
 
 # Verify every instruction inside `body-block` is a contiguous
-# data-parallel `f32`/`i32` load-compute-store kernel and emit
-# the widened vector loop + exact scalar remainder epilogue.
+# data-parallel `f32`/`f64`/`i32` load-compute-store kernel and
+# emit the widened vector loop plus scalar remainder epilogue
+# (eliding the epilogue cleanly when
+# `prove-trip-count-congruent-zero` proves `N mod width == 0`).
 task try-vectorize-single-loop, mark private
   take orig-function, like tir-function
   take current-vfn, like vector-tir-function
   take loop, like natural-loop
   take config, like vector-target-config
-  like maybe, like vector-tir-function
+  like loop-vectorize-outcome
 
   sift match-vectorizable-loop(orig-function, loop)
     case none
-      back make none
+      back
+        make loop-vectorize-outcome
+          bind vectorized, false
+          bind function, current-vfn
+          bind epilogue-elided, false
 
     case some
       take value, name info
 
       sift tir-find-block(orig-function, info.body-block-id)
         case none
-          back make none
+          back
+            make loop-vectorize-outcome
+              bind vectorized, false
+              bind function, current-vfn
+              bind epilogue-elided, false
 
         case some
           take value, name body-block
@@ -846,7 +1152,7 @@ task try-vectorize-single-loop, mark private
                       and
                         not(defined-in-loop.has(base))
                         is-equal(index, info.iv-id)
-                        is-equal(stride, 4)
+                        or(is-equal(stride, 4), is-equal(stride, 8))
                         is-equal(field-offset, 0)
 
                       gep-bases.set(inst.result, base)
@@ -940,16 +1246,28 @@ task try-vectorize-single-loop, mark private
               is-below(load-count, 1)
               is-below(store-count, 1)
 
-            back make none
+            back
+              make loop-vectorize-outcome
+                bind vectorized, false
+                bind function, current-vfn
+                bind epilogue-elided, false
 
           firm ops-per-iter, add(load-count, add(store-count, arith-count))
 
           case
             not(should-vectorize-for-target(config, ops-per-iter, subtract(0, 1)))
-            back make none
+
+            back
+              make loop-vectorize-outcome
+                bind vectorized, false
+                bind function, current-vfn
+                bind epilogue-elided, false
 
           # Identify FMA contraction pairs (`fmul` -> single-use
-          # `fadd`) when hardware FMA is available on `config`.
+          # `fadd`) ONLY when hardware FMA is available AND
+          # `config.allow-approximate` is true (strict IEEE-754
+          # forbids FMA contraction when
+          # `allow-approximate == false`).
           flex fused-mul-ids
             like hash
               like number
@@ -974,7 +1292,12 @@ task try-vectorize-single-loop, mark private
               like number
             make hash
 
-          case and(config.has-fma, is-f32-type(elem-type))
+          case
+            and
+              config.has-fma
+              config.allow-approximate
+              is-float-elem-type(elem-type)
+
             walk body-block.instructions
               take inst
 
@@ -1161,10 +1484,37 @@ task try-vectorize-single-loop, mark private
               bind lanes, 1
               bind source-label, 'vec-guard'
 
+          # Congruence Zero-Epilogue Check: when
+          # `prove-trip-count-congruent-zero` proves
+          # `N mod width == 0`, jump directly from `vec-header`
+          # to `info.exit-block-id` and omit the scalar epilogue
+          # loop.
+          firm elide-scalar-epilogue
+            prove-trip-count-congruent-zero
+              bind function, orig-function
+              bind init-id, info.iv-init-id
+              bind limit-id, info.limit-id
+              bind vector-width, width
+
           flex epilogue-args, like list, like number
             make list
 
-          epilogue-args.push(v-iv-id)
+          flex vec-exit-target, loop.header
+
+          fork
+            case elide-scalar-epilogue
+              save vec-exit-target, info.exit-block-id
+
+              walk info.exit-arguments
+                take exit-arg
+
+                fork
+                  case is-equal(exit-arg, info.iv-id)
+                    epilogue-args.push(v-iv-id)
+                  miss
+                    epilogue-args.push(exit-arg)
+            miss
+              epilogue-args.push(v-iv-id)
 
           firm vec-header-block
             make vector-tir-block
@@ -1177,7 +1527,7 @@ task try-vectorize-single-loop, mark private
                   bind condition, guard-cond-id
                   bind then-target, vec-body-id
                   bind then-arguments, make list
-                  bind else-target, loop.header
+                  bind else-target, vec-exit-target
                   bind else-arguments, epilogue-args
 
           # Emit `vec-body` translating scalar ops into explicit
@@ -1918,8 +2268,10 @@ task try-vectorize-single-loop, mark private
                   bind arguments, back-args
 
           # Splice `preheader-splats`, `vec-header`, and
-          # `vec-body` right before the scalar remainder
-          # epilogue `loop.header`.
+          # `vec-body` right before `loop.header`. When
+          # `elide-scalar-epilogue` is proven, omit the dead
+          # scalar `loop.header` and `info.body-block-id` blocks
+          # completely.
           flex updated-blocks, like list, like vector-tir-block
             make list
 
@@ -1930,43 +2282,53 @@ task try-vectorize-single-loop, mark private
               updated-blocks.push(vec-header-block)
               updated-blocks.push(vec-body-block)
 
-            fork
-              case is-equal(block.id, loop.preheader)
-                flex extended, like list, like vector-tir-inst
-                  make list
+            firm skip-epilogue-block
+              and
+                elide-scalar-epilogue
+                or
+                  is-equal(block.id, loop.header)
+                  is-equal(block.id, info.body-block-id)
 
-                walk block.instructions
-                  take existing
+            case not(skip-epilogue-block)
+              fork
+                case is-equal(block.id, loop.preheader)
+                  flex extended, like list, like vector-tir-inst
+                    make list
 
-                  extended.push(existing)
+                  walk block.instructions
+                    take existing
 
-                walk preheader-splats
-                  take sp-inst
+                    extended.push(existing)
 
-                  extended.push(sp-inst)
+                  walk preheader-splats
+                    take sp-inst
 
-                updated-blocks.push
-                  make vector-tir-block
-                    bind id, block.id
-                    bind label, block.label
-                    bind parameters, block.parameters
-                    bind instructions, extended
-                    bind terminator
-                      retarget-vfn-terminator block.terminator
-                        loop.header
-                        vec-header-id
-              miss
-                updated-blocks.push(block)
+                    extended.push(sp-inst)
+
+                  updated-blocks.push
+                    make vector-tir-block
+                      bind id, block.id
+                      bind label, block.label
+                      bind parameters, block.parameters
+                      bind instructions, extended
+                      bind terminator
+                        retarget-vfn-terminator block.terminator
+                          loop.header
+                          vec-header-id
+                miss
+                  updated-blocks.push(block)
 
           back
-            make some
-              bind value
+            make loop-vectorize-outcome
+              bind vectorized, true
+              bind function
                 make vector-tir-function
                   bind name, current-vfn.name
                   bind parameters, current-vfn.parameters
                   bind return-type, current-vfn.return-type
                   bind blocks, updated-blocks
                   bind next-value-id, next-val
+              bind epilogue-elided, elide-scalar-epilogue
 
 # ---- Straight-Line Superword-Level Parallelism (SLP) Vectorizer ----
 
@@ -2011,10 +2373,112 @@ task extract-const-gep-offset, mark private
 
     miss back subtract(0, 1)
 
+form slp-operand-group, mark hide
+  link valid, like boolean
+  link is-load, like boolean
+  link is-splat, like boolean
+  link base-address-id, like number
+  link scalar-id, like number
+  link load-indices, like list, like number
+
+task classify-slp-operand-group, mark private
+  take block, like vector-tir-block
+  take index-by-result
+    like hash
+      like number
+      like number
+  take operand-ids, like list, like number
+  take width, like number
+  take elem-stride, like number
+  like slp-operand-group
+
+  flex is-splat, true
+  flex is-load, true
+  flex load-base, subtract(0, 1)
+  flex load-offset-zero, subtract(0, 1)
+  flex load-address-zero, subtract(0, 1)
+
+  flex load-indices, like list, like number
+    make list
+
+  firm first-id, operand-ids.get(0)
+  flex lane, 0
+
+  walk case, is-below(lane, width)
+    firm operand-id, operand-ids.get(lane)
+
+    case is-unequal(operand-id, first-id)
+      save is-splat, false
+
+    firm inst-idx, index-by-result.get-or(operand-id, subtract(0, 1))
+
+    fork
+      case is-below(inst-idx, 0)
+        save is-load, false
+      miss
+        firm operand-inst, block.instructions.get(inst-idx)
+
+        sift operand-inst.op
+          case scalar
+            take op
+
+            sift op
+              case load
+                take address
+
+                firm gep-idx, index-by-result.get-or(address, subtract(0, 1))
+
+                fork
+                  case is-below(gep-idx, 0)
+                    save is-load, false
+                  miss
+                    firm gep-inst, block.instructions.get(gep-idx)
+                    firm gep-base, extract-const-gep-base(gep-inst)
+                    firm gep-offset, extract-const-gep-offset(gep-inst)
+
+                    fork
+                      case is-equal(lane, 0)
+                        save load-base, gep-base
+                        save load-offset-zero, gep-offset
+                        save load-address-zero, address
+
+                        case
+                          or
+                            is-below(gep-base, 0)
+                            is-below(gep-offset, 0)
+
+                          save is-load, false
+                      miss
+                        case
+                          or
+                            is-unequal(gep-base, load-base)
+                            is-unequal(gep-offset, add(load-offset-zero, multiply(lane, elem-stride)))
+
+                          save is-load, false
+
+                    load-indices.push(inst-idx)
+
+              miss save is-load, false
+
+          miss save is-load, false
+
+    save lane, add(lane, 1)
+
+  back
+    make slp-operand-group
+      bind valid, or(is-load, is-splat)
+      bind is-load, is-load
+      bind is-splat, is-splat
+      bind base-address-id, load-address-zero
+      bind scalar-id, first-id
+      bind load-indices, load-indices
+
 # Pack adjacent isomorphic `width`-lane scalar
-# `load -> op -> store` sequences inside one straight-line basic
-# block into `simd-load` / `simd-splat` / `simd-add` /
-# `simd-sub` / `simd-mul` / `simd-fma` / `simd-store`.
+# `load -> op -> store` and `load -> fmul -> fadd -> store`
+# sequences inside one straight-line basic block into
+# `simd-load` / `simd-splat` / `simd-add` / `simd-sub` /
+# `simd-mul` / `simd-fma` / `simd-store`. Strictly forbids FMA
+# contraction when `config.allow-approximate == false`.
 task slp-vectorize-block, mark private
   take block, like vector-tir-block
   take config, like vector-target-config
@@ -2031,9 +2495,15 @@ task slp-vectorize-block, mark private
         bind packs-formed, 0
         bind next-value-id, start-value-id
 
-  # Index result ID -> instruction index and build contiguous
-  # store list.
+  # Index result ID -> instruction index, use counts, and build
+  # contiguous store list.
   flex index-by-result
+    like hash
+      like number
+      like number
+    make hash
+
+  flex use-counts
     like hash
       like number
       like number
@@ -2054,6 +2524,11 @@ task slp-vectorize-block, mark private
     sift inst.op
       case scalar
         take op
+
+        walk tir-op-uses(op)
+          take used-id
+
+          use-counts.set(used-id, add(use-counts.get-or(used-id, 0), 1))
 
         sift op
           case store
@@ -2099,9 +2574,7 @@ task slp-vectorize-block, mark private
         bind next-value-id, start-value-id
 
   # Scan contiguous runs of `width` stores targeting
-  # `[out-base + off + k * 4]` for `k = 0..width-1` computing
-  # isomorphic `fadd`/`fsub`/`fmul` trees over contiguous loads
-  # or shared scalars.
+  # `[out-base + off + k * elem-stride]` for `k = 0..width-1`.
   flex dropped-indices
     like hash
       like number
@@ -2120,30 +2593,34 @@ task slp-vectorize-block, mark private
   flex store-pos, 0
 
   walk case, is-below(store-pos, store-count)
-    case is-maximum(add(store-pos, width), store-count)
-      firm first-st, stores.get(store-pos)
+    firm first-st, stores.get(store-pos)
+
+    case
+      and
+        is-maximum(add(store-pos, width), store-count)
+        not(dropped-indices.has(first-st.inst-index))
+
+      firm elem-type, first-st.value-type
+      firm elem-stride, element-byte-stride(elem-type)
       flex contiguous, true
       flex lane, 1
 
       walk case, is-below(lane, width)
         firm cur-st, stores.get(add(store-pos, lane))
-        firm expected-off, add(first-st.offset, multiply(lane, 4))
+        firm expected-off, add(first-st.offset, multiply(lane, elem-stride))
 
         case
           or
+            dropped-indices.has(cur-st.inst-index)
             is-unequal(cur-st.base-id, first-st.base-id)
             is-unequal(cur-st.offset, expected-off)
-            not(elem-types-match(cur-st.value-type, first-st.value-type))
+            not(elem-types-match(cur-st.value-type, elem-type))
 
           save contiguous, false
 
         save lane, add(lane, 1)
 
       case contiguous
-        # Verify all `width` stored values share the same binary
-        # op (`fadd`, `fsub`, `fmul`) with lane-coherent
-        # operands (either contiguous loads from same base or
-        # identical scalar).
         firm first-val-idx
           index-by-result.get-or(first-st.value-id, subtract(0, 1))
 
@@ -2233,286 +2710,507 @@ task slp-vectorize-block, mark private
               save check-lane, add(check-lane, 1)
 
             case all-match
-              # Helper check for left operand group: either
-              # contiguous loads or identical scalar.
-              flex left-is-splat, true
-              flex left-is-load, true
-              flex left-base, subtract(0, 1)
-              flex left-off-0, subtract(0, 1)
-              flex left-addr-0, subtract(0, 1)
+              flex packed-this-window, false
 
-              flex left-load-indices, like list, like number
-                make list
+              # Pattern 1: Two-level `fmul + fadd` SLP tree
+              # (`a[k] * b[k] + c[k]` or `c[k] + a[k] * b[k]`).
+              # When `config.allow-approximate == false`,
+              # strictly forbids FMA contraction and emits
+              # separate `simd-mul` followed by `simd-add`!
+              case is-equal(op-tag, 1)
+                flex mul-on-left, true
+                flex mul-on-right, true
 
-              firm left-0, left-ids.get(0)
-              flex l-lane, 0
-
-              walk case, is-below(l-lane, width)
-                firm lid, left-ids.get(l-lane)
-
-                case is-unequal(lid, left-0)
-                  save left-is-splat, false
-
-                firm l-idx, index-by-result.get-or(lid, subtract(0, 1))
-
-                fork
-                  case is-below(l-idx, 0)
-                    save left-is-load, false
-                  miss
-                    firm l-inst, block.instructions.get(l-idx)
-
-                    sift l-inst.op
-                      case scalar
-                        take op
-
-                        sift op
-                          case load
-                            take address
-
-                            firm g-idx, index-by-result.get-or(address, subtract(0, 1))
-
-                            fork
-                              case is-below(g-idx, 0)
-                                save left-is-load, false
-                              miss
-                                firm g-inst, block.instructions.get(g-idx)
-                                firm g-base, extract-const-gep-base(g-inst)
-                                firm g-off, extract-const-gep-offset(g-inst)
-
-                                fork
-                                  case is-equal(l-lane, 0)
-                                    save left-base, g-base
-                                    save left-off-0, g-off
-                                    save left-addr-0, address
-                                  miss
-                                    case
-                                      or
-                                        is-unequal(g-base, left-base)
-                                        is-unequal(g-off, add(left-off-0, multiply(l-lane, 4)))
-
-                                      save left-is-load, false
-
-                                left-load-indices.push(l-idx)
-
-                          miss save left-is-load, false
-
-                      miss save left-is-load, false
-
-                save l-lane, add(l-lane, 1)
-
-              # Check right operand group identically.
-              flex right-is-splat, true
-              flex right-is-load, true
-              flex right-base, subtract(0, 1)
-              flex right-off-0, subtract(0, 1)
-              flex right-addr-0, subtract(0, 1)
-
-              flex right-load-indices, like list, like number
-                make list
-
-              firm right-0, right-ids.get(0)
-              flex r-lane, 0
-
-              walk case, is-below(r-lane, width)
-                firm rid, right-ids.get(r-lane)
-
-                case is-unequal(rid, right-0)
-                  save right-is-splat, false
-
-                firm r-idx, index-by-result.get-or(rid, subtract(0, 1))
-
-                fork
-                  case is-below(r-idx, 0)
-                    save right-is-load, false
-                  miss
-                    firm r-inst, block.instructions.get(r-idx)
-
-                    sift r-inst.op
-                      case scalar
-                        take op
-
-                        sift op
-                          case load
-                            take address
-
-                            firm g-idx, index-by-result.get-or(address, subtract(0, 1))
-
-                            fork
-                              case is-below(g-idx, 0)
-                                save right-is-load, false
-                              miss
-                                firm g-inst, block.instructions.get(g-idx)
-                                firm g-base, extract-const-gep-base(g-inst)
-                                firm g-off, extract-const-gep-offset(g-inst)
-
-                                fork
-                                  case is-equal(r-lane, 0)
-                                    save right-base, g-base
-                                    save right-off-0, g-off
-                                    save right-addr-0, address
-                                  miss
-                                    case
-                                      or
-                                        is-unequal(g-base, right-base)
-                                        is-unequal(g-off, add(right-off-0, multiply(r-lane, 4)))
-
-                                      save right-is-load, false
-
-                                right-load-indices.push(r-idx)
-
-                          miss save right-is-load, false
-
-                      miss save right-is-load, false
-
-                save r-lane, add(r-lane, 1)
-
-              case
-                and
-                  or(left-is-load, left-is-splat)
-                  or(right-is-load, right-is-splat)
-
-                # Emit the packed SLP vector sequence right at
-                # the final store position and drop the scalar
-                # ops/stores.
-                flex pack-insts, like list, like vector-tir-inst
+                flex mul-a-ids, like list, like number
                   make list
 
-                firm elem-type, first-st.value-type
-                firm v-left-id, next-val
-                save next-val, add(next-val, 1)
+                flex mul-b-ids, like list, like number
+                  make list
 
-                fork
-                  case left-is-load
-                    pack-insts.push
-                      make vector-tir-inst
-                        bind result, v-left-id
-                        bind result-type, elem-type
-                        bind op
-                          make vector-tir-op.simd-load
-                            bind address, left-addr-0
-                            bind lanes, width
-                            bind element-type, elem-type
-                        bind lanes, width
-                        bind source-label, 'slp-load-left-w{width}'
+                flex addend-ids, like list, like number
+                  make list
 
-                    walk left-load-indices
-                      take drop-i
+                flex mul-indices, like list, like number
+                  make list
 
-                      dropped-indices.set(drop-i, true)
-                  miss
-                    pack-insts.push
-                      make vector-tir-inst
-                        bind result, v-left-id
-                        bind result-type, elem-type
-                        bind op
-                          make vector-tir-op.simd-splat
-                            bind scalar-id, left-0
-                            bind lanes, width
-                            bind element-type, elem-type
-                        bind lanes, width
-                        bind source-label, 'slp-splat-left-w{width}'
+                # Check `left-ids` all being single-use `fmul`.
+                flex ml-lane, 0
 
-                firm v-right-id, next-val
-                save next-val, add(next-val, 1)
+                walk case, is-below(ml-lane, width)
+                  firm lid, left-ids.get(ml-lane)
+                  firm m-idx, index-by-result.get-or(lid, subtract(0, 1))
 
-                fork
-                  case right-is-load
-                    pack-insts.push
-                      make vector-tir-inst
-                        bind result, v-right-id
-                        bind result-type, elem-type
-                        bind op
-                          make vector-tir-op.simd-load
-                            bind address, right-addr-0
-                            bind lanes, width
-                            bind element-type, elem-type
-                        bind lanes, width
-                        bind source-label, 'slp-load-right-w{width}'
-
-                    walk right-load-indices
-                      take drop-i
-
-                      dropped-indices.set(drop-i, true)
-                  miss
-                    pack-insts.push
-                      make vector-tir-inst
-                        bind result, v-right-id
-                        bind result-type, elem-type
-                        bind op
-                          make vector-tir-op.simd-splat
-                            bind scalar-id, right-0
-                            bind lanes, width
-                            bind element-type, elem-type
-                        bind lanes, width
-                        bind source-label, 'slp-splat-right-w{width}'
-
-                firm v-op-id, next-val
-                save next-val, add(next-val, 1)
-
-                firm vec-arith-op
                   fork
-                    case is-equal(op-tag, 1)
-                      make vector-tir-op.simd-add
-                        bind left, v-left-id
-                        bind right, v-right-id
-                        bind lanes, width
-                        bind element-type, elem-type
-                    case is-equal(op-tag, 2)
-                      make vector-tir-op.simd-sub
-                        bind left, v-left-id
-                        bind right, v-right-id
-                        bind lanes, width
-                        bind element-type, elem-type
+                    case
+                      and
+                        is-minimum(m-idx, 0)
+                        is-equal(use-counts.get-or(lid, 0), 1)
+
+                      firm m-inst, block.instructions.get(m-idx)
+
+                      sift m-inst.op
+                        case scalar
+                          take op, name mop
+
+                          sift mop
+                            case fmul
+                              take left, name ma
+                              take right, name mb
+
+                              mul-a-ids.push(ma)
+                              mul-b-ids.push(mb)
+                              addend-ids.push(right-ids.get(ml-lane))
+                              mul-indices.push(m-idx)
+
+                            miss save mul-on-left, false
+
+                        miss save mul-on-left, false
                     miss
-                      make vector-tir-op.simd-mul
-                        bind left, v-left-id
-                        bind right, v-right-id
+                      save mul-on-left, false
+
+                  save ml-lane, add(ml-lane, 1)
+
+                # If not on left, check `right-ids` all being
+                # single-use `fmul`.
+                case not(mul-on-left)
+                  save mul-a-ids, make list
+                  save mul-b-ids, make list
+                  save addend-ids, make list
+                  save mul-indices, make list
+                  flex mr-lane, 0
+
+                  walk case, is-below(mr-lane, width)
+                    firm rid, right-ids.get(mr-lane)
+                    firm m-idx, index-by-result.get-or(rid, subtract(0, 1))
+
+                    fork
+                      case
+                        and
+                          is-minimum(m-idx, 0)
+                          is-equal(use-counts.get-or(rid, 0), 1)
+
+                        firm m-inst, block.instructions.get(m-idx)
+
+                        sift m-inst.op
+                          case scalar
+                            take op, name mop
+
+                            sift mop
+                              case fmul
+                                take left, name ma
+                                take right, name mb
+
+                                mul-a-ids.push(ma)
+                                mul-b-ids.push(mb)
+                                addend-ids.push(left-ids.get(mr-lane))
+                                mul-indices.push(m-idx)
+
+                              miss save mul-on-right, false
+
+                          miss save mul-on-right, false
+                      miss
+                        save mul-on-right, false
+
+                    save mr-lane, add(mr-lane, 1)
+
+                case or(mul-on-left, mul-on-right)
+                  firm group-a
+                    classify-slp-operand-group
+                      bind block, block
+                      bind index-by-result, index-by-result
+                      bind operand-ids, mul-a-ids
+                      bind width, width
+                      bind elem-stride, elem-stride
+
+                  firm group-b
+                    classify-slp-operand-group
+                      bind block, block
+                      bind index-by-result, index-by-result
+                      bind operand-ids, mul-b-ids
+                      bind width, width
+                      bind elem-stride, elem-stride
+
+                  firm group-c
+                    classify-slp-operand-group
+                      bind block, block
+                      bind index-by-result, index-by-result
+                      bind operand-ids, addend-ids
+                      bind width, width
+                      bind elem-stride, elem-stride
+
+                  case
+                    and
+                      group-a.valid
+                      group-b.valid
+                      group-c.valid
+
+                    flex pack-insts, like list, like vector-tir-inst
+                      make list
+
+                    firm v-a-id, next-val
+                    save next-val, add(next-val, 1)
+
+                    fork
+                      case group-a.is-load
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-a-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-load
+                                bind address, group-a.base-address-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-load-a-w{width}'
+
+                        walk group-a.load-indices
+                          take drop-i
+
+                          dropped-indices.set(drop-i, true)
+                      miss
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-a-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-splat
+                                bind scalar-id, group-a.scalar-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-splat-a-w{width}'
+
+                    firm v-b-id, next-val
+                    save next-val, add(next-val, 1)
+
+                    fork
+                      case group-b.is-load
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-b-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-load
+                                bind address, group-b.base-address-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-load-b-w{width}'
+
+                        walk group-b.load-indices
+                          take drop-i
+
+                          dropped-indices.set(drop-i, true)
+                      miss
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-b-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-splat
+                                bind scalar-id, group-b.scalar-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-splat-b-w{width}'
+
+                    firm v-c-id, next-val
+                    save next-val, add(next-val, 1)
+
+                    fork
+                      case group-c.is-load
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-c-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-load
+                                bind address, group-c.base-address-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-load-c-w{width}'
+
+                        walk group-c.load-indices
+                          take drop-i
+
+                          dropped-indices.set(drop-i, true)
+                      miss
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-c-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-splat
+                                bind scalar-id, group-c.scalar-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-splat-c-w{width}'
+
+                    flex v-final-id, subtract(0, 1)
+
+                    fork
+                      case and(config.has-fma, config.allow-approximate)
+                        firm v-fma-id, next-val
+                        save next-val, add(next-val, 1)
+
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-fma-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-fma
+                                bind first, v-a-id
+                                bind second, v-b-id
+                                bind third, v-c-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-fma-w{width}'
+
+                        save v-final-id, v-fma-id
+                      miss
+                        # Strict IEEE-754 non-contracting: keep
+                        # `simd-mul` and `simd-add` strictly
+                        # separate.
+                        firm v-mul-id, next-val
+                        save next-val, add(next-val, 1)
+
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-mul-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-mul
+                                bind left, v-a-id
+                                bind right, v-b-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-strict-mul-w{width}'
+
+                        firm v-add-id, next-val
+                        save next-val, add(next-val, 1)
+
+                        pack-insts.push
+                          make vector-tir-inst
+                            bind result, v-add-id
+                            bind result-type, elem-type
+                            bind op
+                              make vector-tir-op.simd-add
+                                bind left, v-mul-id
+                                bind right, v-c-id
+                                bind lanes, width
+                                bind element-type, elem-type
+                            bind lanes, width
+                            bind source-label, 'slp-strict-add-w{width}'
+
+                        save v-final-id, v-add-id
+
+                    firm first-gep-result
+                      block.instructions.get(first-st.gep-index).result
+
+                    pack-insts.push
+                      make vector-tir-inst
+                        bind result, subtract(0, 1)
+                        bind result-type, make tir-type.void
+                        bind op
+                          make vector-tir-op.simd-store
+                            bind address, first-gep-result
+                            bind value, v-final-id
+                            bind lanes, width
+                            bind element-type, elem-type
                         bind lanes, width
-                        bind element-type, elem-type
+                        bind source-label, 'slp-store-w{width}'
 
-                pack-insts.push
-                  make vector-tir-inst
-                    bind result, v-op-id
-                    bind result-type, elem-type
-                    bind op, vec-arith-op
-                    bind lanes, width
-                    bind source-label, 'slp-arith-w{width}'
+                    walk mul-indices
+                      take drop-m
 
-                firm first-gep-result, block.instructions.get(first-st.gep-index).result
+                      dropped-indices.set(drop-m, true)
 
-                pack-insts.push
-                  make vector-tir-inst
-                    bind result, subtract(0, 1)
-                    bind result-type, make tir-type.void
-                    bind op
-                      make vector-tir-op.simd-store
-                        bind address, first-gep-result
-                        bind value, v-op-id
-                        bind lanes, width
-                        bind element-type, elem-type
-                    bind lanes, width
-                    bind source-label, 'slp-store-w{width}'
+                    walk val-indices
+                      take drop-v
 
-                walk val-indices
-                  take drop-v
+                      dropped-indices.set(drop-v, true)
 
-                  dropped-indices.set(drop-v, true)
+                    flex drop-lane, 0
 
-                flex drop-lane, 0
+                    walk case, is-below(drop-lane, width)
+                      firm st-drop, stores.get(add(store-pos, drop-lane))
 
-                walk case, is-below(drop-lane, width)
-                  firm st-drop, stores.get(add(store-pos, drop-lane))
+                      dropped-indices.set(st-drop.inst-index, true)
 
-                  dropped-indices.set(st-drop.inst-index, true)
+                      save drop-lane, add(drop-lane, 1)
 
-                  save drop-lane, add(drop-lane, 1)
+                    firm anchor-idx
+                      stores.get(add(store-pos, subtract(width, 1))).inst-index
 
-                firm anchor-idx
-                  stores.get(add(store-pos, subtract(width, 1))).inst-index
+                    injected-at.set(anchor-idx, pack-insts)
 
-                injected-at.set(anchor-idx, pack-insts)
+                    save packs-formed, add(packs-formed, 1)
+                    save packed-this-window, true
 
-                save packs-formed, add(packs-formed, 1)
+              # Pattern 2: Single-level binary op SLP pack
+              # (`fadd`, `fsub`, `fmul`).
+              case not(packed-this-window)
+                firm left-group
+                  classify-slp-operand-group
+                    bind block, block
+                    bind index-by-result, index-by-result
+                    bind operand-ids, left-ids
+                    bind width, width
+                    bind elem-stride, elem-stride
+
+                firm right-group
+                  classify-slp-operand-group
+                    bind block, block
+                    bind index-by-result, index-by-result
+                    bind operand-ids, right-ids
+                    bind width, width
+                    bind elem-stride, elem-stride
+
+                case and(left-group.valid, right-group.valid)
+                  flex pack-insts, like list, like vector-tir-inst
+                    make list
+
+                  firm v-left-id, next-val
+                  save next-val, add(next-val, 1)
+
+                  fork
+                    case left-group.is-load
+                      pack-insts.push
+                        make vector-tir-inst
+                          bind result, v-left-id
+                          bind result-type, elem-type
+                          bind op
+                            make vector-tir-op.simd-load
+                              bind address, left-group.base-address-id
+                              bind lanes, width
+                              bind element-type, elem-type
+                          bind lanes, width
+                          bind source-label, 'slp-load-left-w{width}'
+
+                      walk left-group.load-indices
+                        take drop-i
+
+                        dropped-indices.set(drop-i, true)
+                    miss
+                      pack-insts.push
+                        make vector-tir-inst
+                          bind result, v-left-id
+                          bind result-type, elem-type
+                          bind op
+                            make vector-tir-op.simd-splat
+                              bind scalar-id, left-group.scalar-id
+                              bind lanes, width
+                              bind element-type, elem-type
+                          bind lanes, width
+                          bind source-label, 'slp-splat-left-w{width}'
+
+                  firm v-right-id, next-val
+                  save next-val, add(next-val, 1)
+
+                  fork
+                    case right-group.is-load
+                      pack-insts.push
+                        make vector-tir-inst
+                          bind result, v-right-id
+                          bind result-type, elem-type
+                          bind op
+                            make vector-tir-op.simd-load
+                              bind address, right-group.base-address-id
+                              bind lanes, width
+                              bind element-type, elem-type
+                          bind lanes, width
+                          bind source-label, 'slp-load-right-w{width}'
+
+                      walk right-group.load-indices
+                        take drop-i
+
+                        dropped-indices.set(drop-i, true)
+                    miss
+                      pack-insts.push
+                        make vector-tir-inst
+                          bind result, v-right-id
+                          bind result-type, elem-type
+                          bind op
+                            make vector-tir-op.simd-splat
+                              bind scalar-id, right-group.scalar-id
+                              bind lanes, width
+                              bind element-type, elem-type
+                          bind lanes, width
+                          bind source-label, 'slp-splat-right-w{width}'
+
+                  firm v-op-id, next-val
+                  save next-val, add(next-val, 1)
+
+                  firm vec-arith-op
+                    fork
+                      case is-equal(op-tag, 1)
+                        make vector-tir-op.simd-add
+                          bind left, v-left-id
+                          bind right, v-right-id
+                          bind lanes, width
+                          bind element-type, elem-type
+                      case is-equal(op-tag, 2)
+                        make vector-tir-op.simd-sub
+                          bind left, v-left-id
+                          bind right, v-right-id
+                          bind lanes, width
+                          bind element-type, elem-type
+                      miss
+                        make vector-tir-op.simd-mul
+                          bind left, v-left-id
+                          bind right, v-right-id
+                          bind lanes, width
+                          bind element-type, elem-type
+
+                  pack-insts.push
+                    make vector-tir-inst
+                      bind result, v-op-id
+                      bind result-type, elem-type
+                      bind op, vec-arith-op
+                      bind lanes, width
+                      bind source-label, 'slp-arith-w{width}'
+
+                  firm first-gep-result
+                    block.instructions.get(first-st.gep-index).result
+
+                  pack-insts.push
+                    make vector-tir-inst
+                      bind result, subtract(0, 1)
+                      bind result-type, make tir-type.void
+                      bind op
+                        make vector-tir-op.simd-store
+                          bind address, first-gep-result
+                          bind value, v-op-id
+                          bind lanes, width
+                          bind element-type, elem-type
+                      bind lanes, width
+                      bind source-label, 'slp-store-w{width}'
+
+                  walk val-indices
+                    take drop-v
+
+                    dropped-indices.set(drop-v, true)
+
+                  flex drop-lane, 0
+
+                  walk case, is-below(drop-lane, width)
+                    firm st-drop, stores.get(add(store-pos, drop-lane))
+
+                    dropped-indices.set(st-drop.inst-index, true)
+
+                    save drop-lane, add(drop-lane, 1)
+
+                  firm anchor-idx
+                    stores.get(add(store-pos, subtract(width, 1))).inst-index
+
+                  injected-at.set(anchor-idx, pack-insts)
+
+                  save packs-formed, add(packs-formed, 1)
 
     save store-pos, add(store-pos, 1)
 
@@ -2576,27 +3274,34 @@ task pass-vectorize-function
         bind simd-ops-emitted, 0
         bind fma-ops-emitted, 0
         bind has-scalar-epilogue, false
+        bind epilogues-elided, 0
+        bind strict-ieee-non-contracting, not(config.allow-approximate)
         bind skipped-reason, 'target-cost-model-scalar'
 
   flex current-vfn, lifted
   flex loops-vectorized, 0
+  flex epilogues-elided, 0
+  flex scalar-epilogues-kept, 0
 
   # Step 1: Loop Auto-Vectorization on countable data-parallel
-  # loops.
+  # loops (with congruence zero-epilogue check).
   firm loops, find-natural-loops(function)
 
   walk loops
     take loop
 
-    sift try-vectorize-single-loop(function, current-vfn, loop, config)
-      case some
-        take value, name next-vfn
+    firm loop-outcome
+      try-vectorize-single-loop(function, current-vfn, loop, config)
 
-        save current-vfn, next-vfn
-        save loops-vectorized, add(loops-vectorized, 1)
+    case loop-outcome.vectorized
+      save current-vfn, loop-outcome.function
+      save loops-vectorized, add(loops-vectorized, 1)
 
-      case none
-        save loops-vectorized, loops-vectorized
+      fork
+        case loop-outcome.epilogue-elided
+          save epilogues-elided, add(epilogues-elided, 1)
+        miss
+          save scalar-epilogues-kept, add(scalar-epilogues-kept, 1)
 
   # Step 2: Straight-line SLP packing across basic blocks.
   flex slp-packs, 0
@@ -2646,7 +3351,9 @@ task pass-vectorize-function
       bind slp-packs-formed, slp-packs
       bind simd-ops-emitted, counts.total-simd-ops
       bind fma-ops-emitted, counts.simd-fma-count
-      bind has-scalar-epilogue, is-above(loops-vectorized, 0)
+      bind has-scalar-epilogue, is-above(scalar-epilogues-kept, 0)
+      bind epilogues-elided, epilogues-elided
+      bind strict-ieee-non-contracting, not(config.allow-approximate)
       bind skipped-reason, reason
 
 # ---- Unified Element-Coherent Reference Evaluator ----
@@ -3033,7 +3740,7 @@ task eval-vector-tir-function, mark roam
                           regs.get-or(address, make vector-runtime-value.r-void)
 
                       fork
-                        case is-f32-type(value-type)
+                        case is-float-elem-type(value-type)
                           regs.set inst.result
                             make vector-runtime-value.r-float
                               bind value, f32-mem.get-or(addr, 0.0)
@@ -3054,10 +3761,23 @@ task eval-vector-tir-function, mark roam
                       firm stored, regs.get-or(value, make vector-runtime-value.r-void)
 
                       fork
-                        case is-f32-type(value-type)
+                        case is-float-elem-type(value-type)
                           f32-mem.set(addr, vval-as-float(stored))
                         miss
                           i32-mem.set(addr, vval-as-int(stored))
+
+                    case bit-and
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-int(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rv
+                        vval-as-int regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-int, bind value, bitwise-and(lv, rv)
 
                     case copy
                       take source
@@ -3079,8 +3799,10 @@ task eval-vector-tir-function, mark roam
                   firm base-addr
                     vval-as-int(regs.get-or(address, make vector-runtime-value.r-void))
 
+                  firm lane-stride, element-byte-stride(element-type)
+
                   fork
-                    case is-f32-type(element-type)
+                    case is-float-elem-type(element-type)
                       flex vec-f, like list, like float
                         make list
 
@@ -3088,7 +3810,7 @@ task eval-vector-tir-function, mark roam
 
                       walk case, is-below(lane, lanes)
                         vec-f.push
-                          f32-mem.get-or(add(base-addr, multiply(lane, 4)), 0.0)
+                          f32-mem.get-or(add(base-addr, multiply(lane, lane-stride)), 0.0)
 
                         save lane, add(lane, 1)
 
@@ -3101,7 +3823,8 @@ task eval-vector-tir-function, mark roam
                       flex lane, 0
 
                       walk case, is-below(lane, lanes)
-                        vec-i.push(i32-mem.get-or(add(base-addr, multiply(lane, 4)), 0))
+                        vec-i.push
+                          i32-mem.get-or(add(base-addr, multiply(lane, lane-stride)), 0)
 
                         save lane, add(lane, 1)
 
@@ -3117,7 +3840,7 @@ task eval-vector-tir-function, mark roam
                   firm raw, regs.get-or(scalar-id, make vector-runtime-value.r-void)
 
                   fork
-                    case is-f32-type(element-type)
+                    case is-float-elem-type(element-type)
                       firm sv, vval-as-float(raw)
 
                       flex vec-f, like list, like float
@@ -3157,7 +3880,7 @@ task eval-vector-tir-function, mark roam
                   save simd-steps, add(simd-steps, 1)
 
                   fork
-                    case is-f32-type(element-type)
+                    case is-float-elem-type(element-type)
                       firm ls
                         vval-as-float-lanes
                           regs.get-or(left, make vector-runtime-value.r-void)
@@ -3209,7 +3932,7 @@ task eval-vector-tir-function, mark roam
                   save simd-steps, add(simd-steps, 1)
 
                   fork
-                    case is-f32-type(element-type)
+                    case is-float-elem-type(element-type)
                       firm ls
                         vval-as-float-lanes
                           regs.get-or(left, make vector-runtime-value.r-void)
@@ -3261,7 +3984,7 @@ task eval-vector-tir-function, mark roam
                   save simd-steps, add(simd-steps, 1)
 
                   fork
-                    case is-f32-type(element-type)
+                    case is-float-elem-type(element-type)
                       firm ls
                         vval-as-float-lanes
                           regs.get-or(left, make vector-runtime-value.r-void)
@@ -3314,7 +4037,7 @@ task eval-vector-tir-function, mark roam
                   save simd-steps, add(simd-steps, 1)
 
                   fork
-                    case is-f32-type(element-type)
+                    case is-float-elem-type(element-type)
                       firm a-lanes
                         vval-as-float-lanes
                           regs.get-or(first, make vector-runtime-value.r-void)
@@ -3378,8 +4101,10 @@ task eval-vector-tir-function, mark roam
                   firm base-addr
                     vval-as-int(regs.get-or(address, make vector-runtime-value.r-void))
 
+                  firm lane-stride, element-byte-stride(element-type)
+
                   fork
-                    case is-f32-type(element-type)
+                    case is-float-elem-type(element-type)
                       firm vec-f
                         vval-as-float-lanes
                           regs.get-or(value, make vector-runtime-value.r-void)
@@ -3387,7 +4112,8 @@ task eval-vector-tir-function, mark roam
                       flex lane, 0
 
                       walk case, is-below(lane, lanes)
-                        f32-mem.set(add(base-addr, multiply(lane, 4)), vec-f.get(lane))
+                        f32-mem.set add(base-addr, multiply(lane, lane-stride))
+                          vec-f.get(lane)
 
                         save lane, add(lane, 1)
                     miss
@@ -3398,7 +4124,8 @@ task eval-vector-tir-function, mark roam
                       flex lane, 0
 
                       walk case, is-below(lane, lanes)
-                        i32-mem.set(add(base-addr, multiply(lane, 4)), vec-i.get(lane))
+                        i32-mem.set add(base-addr, multiply(lane, lane-stride))
+                          vec-i.get(lane)
 
                         save lane, add(lane, 1)
 
@@ -3535,6 +4262,36 @@ task f32-arrays-bit-equal
 
   walk case, is-below(index, count)
     firm addr, add(base-address, multiply(index, 4))
+    firm lv, left-memory.get-or(addr, 0.0)
+    firm rv, right-memory.get-or(addr, 0.0)
+
+    case is-unequal(lv, rv)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Verify bit-exact equality of `count` contiguous `f64` elements
+# (8-byte stride) starting at `base-address` between two
+# evaluator memories.
+task f64-arrays-bit-equal
+  take base-address, like number
+  take count, like number
+  take left-memory
+    like hash
+      like number
+      like float
+  take right-memory
+    like hash
+      like number
+      like float
+  like boolean
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm addr, add(base-address, multiply(index, 8))
     firm lv, left-memory.get-or(addr, 0.0)
     firm rv, right-memory.get-or(addr, 0.0)
 

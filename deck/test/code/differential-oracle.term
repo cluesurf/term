@@ -1,0 +1,611 @@
+# Unified 6-way differential execution oracle across Term's
+# target backends (`node`, `rust`, `swift`, `kotlin`,
+# `machine-native`, `machine-wasm`).
+#
+# Canonicalizes line endings (`\r\n` -> `\n`), compares every
+# target's `stdout`, `stderr`, and `exit-code` bit-for-bit
+# against the reference target, enforces
+# `live-objects-after-exit` == 0 on native/RC targets, enforces
+# optional standalone binary size budgets, and pinpoints the
+# exact first diverging backend, byte offset, and mismatch kind.
+load @term/base/list
+  find join
+  find list
+
+load @term/base/text
+  find replace-all
+  find rune-code-at
+  find rune-count
+
+load @term/base/text/unicode
+  find rune-to-text
+
+# ---- target and mismatch forms ----
+form oracle-target
+  case target-node
+  case target-rust
+  case target-swift
+  case target-kotlin
+  case target-machine-native
+  case target-machine-wasm
+
+form oracle-mismatch-kind
+  case no-mismatch
+  case missing-reference-target
+  case missing-required-target
+  case stdout-divergence
+  case stderr-divergence
+  case exit-code-divergence
+  case rc-leak
+  case binary-size-budget-exceeded
+
+# Canonical execution record captured from running one target
+# backend on a differential oracle test case.
+form oracle-target-run
+  link target, like oracle-target
+  link stdout, like text
+  link stderr, like text
+  link exit-code, like number
+  link live-objects-after-exit, like number
+  link binary-bytes, like number
+  link elapsed-milliseconds, like float
+
+# Specification controlling reference target selection, required
+# backend coverage, reference-count leak enforcement, and
+# standalone binary size budgets.
+form oracle-specification
+  link name, like text
+  link reference-target, like oracle-target
+  link required-targets, like list, like oracle-target
+  link enforce-rc-zero, like boolean
+  link maximum-binary-bytes, like number
+
+# Single structured divergence or invariant violation pinpointing
+# the failing backend, mismatch kind, and exact byte offset.
+form oracle-finding
+  link target, like text
+  link kind, like oracle-mismatch-kind
+  link byte-offset, like number
+  link expected-summary, like text
+  link actual-summary, like text
+  link detail, like text
+
+# Full structured evaluation verdict across all compared backends.
+form oracle-report
+  link name, like text
+  link reference-target, like text
+  link compared-count, like number
+  link passed, like boolean
+  link first-diverging-target, like text
+  link first-byte-offset, like number
+  link first-mismatch-kind, like oracle-mismatch-kind
+  link findings, like list, like oracle-finding
+  link failure-reason, like text
+
+# ---- target constructors and label helpers ----
+task oracle-target-node
+  like oracle-target
+
+  back make target-node
+
+task oracle-target-rust
+  like oracle-target
+
+  back make target-rust
+
+task oracle-target-swift
+  like oracle-target
+
+  back make target-swift
+
+task oracle-target-kotlin
+  like oracle-target
+
+  back make target-kotlin
+
+task oracle-target-machine-native
+  like oracle-target
+
+  back make target-machine-native
+
+task oracle-target-machine-wasm
+  like oracle-target
+
+  back make target-machine-wasm
+
+task oracle-target-label
+  take target, like oracle-target
+  like text
+
+  sift target
+    case target-node
+      back 'node'
+    case target-rust
+      back 'rust'
+    case target-swift
+      back 'swift'
+    case target-kotlin
+      back 'kotlin'
+    case target-machine-native
+      back 'machine-native'
+    case target-machine-wasm
+      back 'machine-wasm'
+
+task oracle-target-equals
+  take left, like oracle-target
+  take right, like oracle-target
+  like boolean
+
+  back is-equal(oracle-target-label(left), oracle-target-label(right))
+
+# Returns true for native and reference-counted targets that must
+# report zero live RC objects after clean exit.
+task is-native-rc-target
+  take target, like oracle-target
+  like boolean
+
+  sift target
+    case target-node
+      back false
+    case target-rust
+      back true
+    case target-swift
+      back true
+    case target-kotlin
+      back true
+    case target-machine-native
+      back true
+    case target-machine-wasm
+      back true
+
+task oracle-mismatch-label
+  take kind, like oracle-mismatch-kind
+  like text
+
+  sift kind
+    case no-mismatch
+      back 'none'
+    case missing-reference-target
+      back 'missing-reference-target'
+    case missing-required-target
+      back 'missing-required-target'
+    case stdout-divergence
+      back 'stdout-divergence'
+    case stderr-divergence
+      back 'stderr-divergence'
+    case exit-code-divergence
+      back 'exit-code-divergence'
+    case rc-leak
+      back 'rc-leak'
+    case binary-size-budget-exceeded
+      back 'binary-size-budget-exceeded'
+
+task oracle-mismatch-equals
+  take left, like oracle-mismatch-kind
+  take right, like oracle-mismatch-kind
+  like boolean
+
+  back is-equal(oracle-mismatch-label(left), oracle-mismatch-label(right))
+
+# Returns the canonical list of all six Term execution backends.
+task all-six-oracle-targets
+  like list, like oracle-target
+
+  firm targets, make list
+  targets.push(make target-node)
+  targets.push(make target-rust)
+  targets.push(make target-swift)
+  targets.push(make target-kotlin)
+  targets.push(make target-machine-native)
+  targets.push(make target-machine-wasm)
+
+  back targets
+
+# ---- canonicalization and bit-for-bit byte comparison ----
+# Canonicalizes CRLF (`\r\n`) and bare CR (`\r`) line endings to
+# Unix LF (`\n`) without touching any other byte.
+task canonicalize-line-endings
+  take raw, like text
+  like text
+
+  firm carriage, rune-to-text(13)
+  firm newline, rune-to-text(10)
+  firm crlf, '{carriage}{newline}'
+  firm without-crlf, replace-all(raw, crlf, newline)
+
+  back replace-all(without-crlf, carriage, newline)
+
+# Encodes a text string into its canonical UTF-8 octet list
+# (RFC 3629) in pure Term so byte-offset divergence checks match
+# bit-for-bit across every backend.
+task text-to-utf8-octets
+  mark private
+  take value, like text
+  like list, like number
+
+  firm octets, make list
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case
+    is-below(index, total)
+    firm scalar, rune-code-at(value, index)
+
+    fork test, is-below(scalar, 128)
+      hold
+        octets.push(scalar)
+      miss
+        fork test, is-below(scalar, 2048)
+          hold
+            octets.push(add(192, divide(scalar, 64)))
+            octets.push(add(128, modulo(scalar, 64)))
+          miss
+            fork test, is-below(scalar, 65536)
+              hold
+                octets.push(add(224, divide(scalar, 4096)))
+                octets.push(add(128, modulo(divide(scalar, 64), 64)))
+                octets.push(add(128, modulo(scalar, 64)))
+              miss
+                octets.push(add(240, divide(scalar, 262144)))
+                octets.push(add(128, modulo(divide(scalar, 4096), 64)))
+                octets.push(add(128, modulo(divide(scalar, 64), 64)))
+                octets.push(add(128, modulo(scalar, 64)))
+
+    save index, add(index, 1)
+
+  back octets
+
+# Compares two UTF-8 strings byte-for-byte, returning the exact
+# zero-based byte offset of the first differing byte (or the
+# shorter byte length when one is a strict prefix), or `-1` when
+# both buffers are bit-for-bit identical.
+task find-first-byte-divergence
+  take expected, like text
+  take actual, like text
+  like number
+
+  firm expected-bytes, text-to-utf8-octets(expected)
+  firm actual-bytes, text-to-utf8-octets(actual)
+  firm expected-length, expected-bytes.length
+  firm actual-length, actual-bytes.length
+  flex shared-length, expected-length
+  case
+    is-below(actual-length, shared-length)
+    save shared-length, actual-length
+  flex index, 0
+
+  walk case
+    is-below(index, shared-length)
+    firm expected-octet, expected-bytes.get(index)
+    firm actual-octet, actual-bytes.get(index)
+    case
+      is-unequal(expected-octet, actual-octet)
+      back index
+    save index, add(index, 1)
+
+  case
+    is-unequal(expected-length, actual-length)
+    back shared-length
+
+  back -1
+
+# ---- record and specification constructors ----
+# Constructs a canonical `oracle-target-run`, normalizing `stdout`
+# and `stderr` line endings (`\r\n` -> `\n`) up front.
+task make-oracle-target-run
+  take target, like oracle-target
+  take stdout, like text
+  take stderr, like text
+  take exit-code, like number
+  take live-objects-after-exit, like number
+  take binary-bytes, like number
+  take elapsed-milliseconds, like float
+  like oracle-target-run
+
+  back
+    make oracle-target-run
+      bind target, target
+      bind stdout, canonicalize-line-endings(stdout)
+      bind stderr, canonicalize-line-endings(stderr)
+      bind exit-code, exit-code
+      bind live-objects-after-exit, live-objects-after-exit
+      bind binary-bytes, binary-bytes
+      bind elapsed-milliseconds, elapsed-milliseconds
+
+# Builds the default 6-way differential specification anchored on
+# `node`, enforcing zero live RC objects and an optional maximum
+# standalone binary budget (`0` disables the binary size cap).
+task default-oracle-specification
+  take name, like text
+  take maximum-binary-bytes, like number
+  like oracle-specification
+
+  back
+    make oracle-specification
+      bind name, name
+      bind reference-target, make target-node
+      bind required-targets, all-six-oracle-targets()
+      bind enforce-rc-zero, true
+      bind maximum-binary-bytes, maximum-binary-bytes
+
+# ---- internal lookup and finding builders ----
+task find-run-index-by-target
+  mark private
+  take runs, like list, like oracle-target-run
+  take target, like oracle-target
+  like number
+
+  firm wanted, oracle-target-label(target)
+  flex index, 0
+  firm count, runs.length
+
+  walk case
+    is-below(index, count)
+    firm entry, runs.get(index)
+    case
+      is-equal(oracle-target-label(entry.target), wanted)
+      back index
+    save index, add(index, 1)
+
+  back -1
+
+task make-finding
+  mark private
+  take target, like text
+  take kind, like oracle-mismatch-kind
+  take byte-offset, like number
+  take expected-summary, like text
+  take actual-summary, like text
+  take detail, like text
+  like oracle-finding
+
+  back
+    make oracle-finding
+      bind target, target
+      bind kind, kind
+      bind byte-offset, byte-offset
+      bind expected-summary, expected-summary
+      bind actual-summary, actual-summary
+      bind detail, detail
+
+# ---- unified 6-way differential evaluator ----
+# Evaluates `runs` against `specification`:
+#
+# - verifies the reference target and all required targets exist
+# - canonicalizes `\r\n` -> `\n` and checks `exit-code`, `stdout`,
+#   and `stderr` bit-for-bit against the reference target
+# - enforces `live-objects-after-exit == 0` on native/RC targets
+# - enforces `binary-bytes <= maximum-binary-bytes` when a budget
+#   is configured
+task evaluate-differential-oracle
+  take specification, like oracle-specification
+  take runs, like list, like oracle-target-run
+  like oracle-report
+
+  firm reference-label, oracle-target-label(specification.reference-target)
+  firm findings, make list
+  firm reasons, make list
+
+  firm reference-index
+    find-run-index-by-target(runs, specification.reference-target)
+
+  case
+    is-below(reference-index, 0)
+
+    firm detail
+      'reference target {reference-label} missing from differential oracle runs'
+
+    findings.push
+      make-finding
+        bind target, reference-label
+        bind kind, make missing-reference-target
+        bind byte-offset, -1
+        bind expected-summary, reference-label
+        bind actual-summary, 'missing'
+        bind detail, detail
+
+    reasons.push(detail)
+    back
+      make oracle-report
+        bind name, specification.name
+        bind reference-target, reference-label
+        bind compared-count, runs.length
+        bind passed, false
+        bind first-diverging-target, reference-label
+        bind first-byte-offset, -1
+        bind first-mismatch-kind, make missing-reference-target
+        bind findings, findings
+        bind failure-reason, detail
+  # Verify every required backend is present.
+  flex required-index, 0
+  firm required-count, specification.required-targets.length
+
+  walk case
+    is-below(required-index, required-count)
+    firm required-target, specification.required-targets.get(required-index)
+    firm found-index, find-run-index-by-target(runs, required-target)
+    case
+      is-below(found-index, 0)
+      firm missing-label, oracle-target-label(required-target)
+
+      firm detail
+        'required target {missing-label} missing from differential oracle runs'
+
+      findings.push
+        make-finding
+          bind target, missing-label
+          bind kind, make missing-required-target
+          bind byte-offset, -1
+          bind expected-summary, missing-label
+          bind actual-summary, 'missing'
+          bind detail, detail
+
+      reasons.push(detail)
+    save required-index, add(required-index, 1)
+
+  firm reference-run, runs.get(reference-index)
+  firm reference-stdout, canonicalize-line-endings(reference-run.stdout)
+  firm reference-stderr, canonicalize-line-endings(reference-run.stderr)
+  flex run-index, 0
+  firm run-count, runs.length
+
+  walk case
+    is-below(run-index, run-count)
+    firm candidate, runs.get(run-index)
+    firm target-label, oracle-target-label(candidate.target)
+    # 1. Exit code agreement against reference.
+    case
+      is-unequal(candidate.exit-code, reference-run.exit-code)
+
+      firm detail
+        '{target-label} exit-code-divergence: expected {reference-run.exit-code}, got {candidate.exit-code}'
+
+      findings.push
+        make-finding
+          bind target, target-label
+          bind kind, make exit-code-divergence
+          bind byte-offset, -1
+          bind expected-summary, '{reference-run.exit-code}'
+          bind actual-summary, '{candidate.exit-code}'
+          bind detail, detail
+
+      reasons.push(detail)
+    # 2. Canonicalized stdout bit-for-bit agreement.
+    firm candidate-stdout, canonicalize-line-endings(candidate.stdout)
+
+    firm stdout-offset
+      find-first-byte-divergence(reference-stdout, candidate-stdout)
+    case
+      is-minimum(stdout-offset, 0)
+      firm expected-byte-count, text-to-utf8-octets(reference-stdout).length
+      firm actual-byte-count, text-to-utf8-octets(candidate-stdout).length
+
+      firm detail
+        '{target-label} stdout-divergence at byte {stdout-offset} (expected {expected-byte-count}B, got {actual-byte-count}B)'
+
+      findings.push
+        make-finding
+          bind target, target-label
+          bind kind, make stdout-divergence
+          bind byte-offset, stdout-offset
+          bind expected-summary, '{expected-byte-count}B'
+          bind actual-summary, '{actual-byte-count}B'
+          bind detail, detail
+
+      reasons.push(detail)
+    # 3. Canonicalized stderr bit-for-bit agreement.
+    firm candidate-stderr, canonicalize-line-endings(candidate.stderr)
+
+    firm stderr-offset
+      find-first-byte-divergence(reference-stderr, candidate-stderr)
+    case
+      is-minimum(stderr-offset, 0)
+      firm expected-err-count, text-to-utf8-octets(reference-stderr).length
+      firm actual-err-count, text-to-utf8-octets(candidate-stderr).length
+
+      firm detail
+        '{target-label} stderr-divergence at byte {stderr-offset} (expected {expected-err-count}B, got {actual-err-count}B)'
+
+      findings.push
+        make-finding
+          bind target, target-label
+          bind kind, make stderr-divergence
+          bind byte-offset, stderr-offset
+          bind expected-summary, '{expected-err-count}B'
+          bind actual-summary, '{actual-err-count}B'
+          bind detail, detail
+
+      reasons.push(detail)
+    # 4. Reference-count leak check (`live-objects-after-exit == 0`)
+    # on native/RC targets.
+    case
+      and specification.enforce-rc-zero
+        is-native-rc-target(candidate.target)
+        is-above(candidate.live-objects-after-exit, 0)
+
+      firm detail
+        '{target-label} rc-leak: {candidate.live-objects-after-exit} live objects remaining after exit'
+
+      findings.push
+        make-finding
+          bind target, target-label
+          bind kind, make rc-leak
+          bind byte-offset, -1
+          bind expected-summary, '0 live objects'
+          bind actual-summary, '{candidate.live-objects-after-exit} live objects'
+          bind detail, detail
+
+      reasons.push(detail)
+    # 5. Standalone binary size budget check.
+    case
+      and is-above(specification.maximum-binary-bytes, 0)
+        is-above(candidate.binary-bytes, specification.maximum-binary-bytes)
+
+      firm detail
+        '{target-label} binary-size-budget-exceeded: {candidate.binary-bytes}B exceeded {specification.maximum-binary-bytes}B limit'
+
+      findings.push
+        make-finding
+          bind target, target-label
+          bind kind, make binary-size-budget-exceeded
+          bind byte-offset, -1
+          bind expected-summary, '<={specification.maximum-binary-bytes}B'
+          bind actual-summary, '{candidate.binary-bytes}B'
+          bind detail, detail
+
+      reasons.push(detail)
+    save run-index, add(run-index, 1)
+
+  firm passed, is-equal(findings.length, 0)
+  flex first-target, ''
+  flex first-offset, -1
+
+  flex first-kind
+    like oracle-mismatch-kind
+    make no-mismatch
+
+  case
+    is-above(findings.length, 0)
+    firm first-finding, findings.get(0)
+    save first-target, first-finding.target
+    save first-offset, first-finding.byte-offset
+    save first-kind, first-finding.kind
+
+  back
+    make oracle-report
+      bind name, specification.name
+      bind reference-target, reference-label
+      bind compared-count, runs.length
+      bind passed, passed
+      bind first-diverging-target, first-target
+      bind first-byte-offset, first-offset
+      bind first-mismatch-kind, first-kind
+      bind findings, findings
+      bind failure-reason, join(reasons, '; ')
+
+# ---- human-readable report formatting ----
+task format-oracle-report
+  take report, like oracle-report
+  like text
+
+  flex status, 'FAIL'
+  case report.passed
+    save status, 'PASS'
+  firm lines, make list
+  lines.push '[{status}] differential-oracle {report.name} (reference={report.reference-target}, targets={report.compared-count})'
+  case
+    not(report.passed)
+    firm kind-text, oracle-mismatch-label(report.first-mismatch-kind)
+
+    fork test, is-minimum(report.first-byte-offset, 0)
+      hold
+        lines.push '  first-divergence: {report.first-diverging-target} ({kind-text} at byte {report.first-byte-offset})'
+      miss
+        lines.push '  first-divergence: {report.first-diverging-target} ({kind-text})'
+
+    walk report.findings
+      take entry
+      lines.push('  finding: {entry.detail}')
+  firm newline, rune-to-text(10)
+
+  back join(lines, newline)

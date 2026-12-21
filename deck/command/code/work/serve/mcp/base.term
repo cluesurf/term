@@ -224,6 +224,11 @@ load ./tools
   find run-tool-context
   find run-tool-run
 
+load @term/language-server/mcp-bridge
+  find mcp-bridge
+  find make-mcp-bridge
+  find handle-mcp-request, name bridge-handle-mcp-request
+
 # ---- Public Forms ----
 
 # Wire framing style observed from the client: newline-delimited
@@ -3091,11 +3096,28 @@ task dispatch-tool-call
 
   back make invalid-params, bind message, 'Unknown tool: {tool-name}'
 
-# Handle one raw JSON-RPC 2.0 MCP message and return `none` for
-# notifications or `some` serialized JSON-RPC 2.0 response text.
-task handle-mcp-request, mark async
+task is-bridge-mcp-tool
+  take tool-name, like text
+  like boolean
+  mark private
+
+  back
+    or
+      is-equal(tool-name, 'term_check_file')
+      is-equal(tool-name, 'term_list_symbols')
+      is-equal(tool-name, 'term_hover_at')
+      is-equal(tool-name, 'term_complete_at')
+      is-equal(tool-name, 'term_update_buffer')
+
+# Handle one raw JSON-RPC 2.0 MCP message using a session-scoped
+# `@term/language-server/mcp-bridge` instance for stateful
+# language-server buffer tools (`term_check_file`,
+# `term_list_symbols`, `term_hover_at`, `term_complete_at`,
+# `term_update_buffer`) and in-process handlers for project tools.
+task handle-mcp-request-with-bridge, mark async
   take raw-json, like text
-  take workspace-root, like text, fall ''
+  take workspace-root, like text
+  take bridge, like mcp-bridge
   like maybe, like text
 
   flex parsed, json-null()
@@ -3234,25 +3256,30 @@ task handle-mcp-request, mark async
                                         -32602
                                         'Invalid params: arguments must be an object'
                                   miss
-                                    flex outcome
-                                      dispatch-tool-call effective-root
-                                        tool-name
-                                        tool-arguments
-
-                                    sift outcome
-                                      case invalid-params
-                                        take message
+                                    fork test, is-bridge-mcp-tool(tool-name)
+                                      hold
                                         save response-text
-                                          json-rpc-error request-id
-                                            -32602
-                                            'Invalid params: {message}'
+                                          bridge-handle-mcp-request(bridge, raw-json)
+                                      miss
+                                        flex outcome
+                                          dispatch-tool-call effective-root
+                                            tool-name
+                                            tool-arguments
 
-                                      case ok
-                                        take payload
-                                        take is-error
-                                        save response-text
-                                          json-rpc-result request-id
-                                            wrap-tool-result(payload, is-error)
+                                        sift outcome
+                                          case invalid-params
+                                            take message
+                                            save response-text
+                                              json-rpc-error request-id
+                                                -32602
+                                                'Invalid params: {message}'
+
+                                          case ok
+                                            take payload
+                                            take is-error
+                                            save response-text
+                                              json-rpc-result request-id
+                                                wrap-tool-result(payload, is-error)
                   miss
                     save response-text
                       json-rpc-error(request-id, -32601, 'Method not found: {method}')
@@ -3263,6 +3290,23 @@ task handle-mcp-request, mark async
       json-rpc-error(request-id, -32603, 'Internal error: {problem.note}')
 
   back make some, response-text
+
+# Handle one raw JSON-RPC 2.0 MCP message and return `none` for
+# notifications or `some` serialized JSON-RPC 2.0 response text.
+task handle-mcp-request, mark async
+  take raw-json, like text
+  take workspace-root, like text, fall ''
+  like maybe, like text
+
+  flex effective-root, workspace-root
+
+  fork test, is-equal(effective-root, '')
+    hold
+      save effective-root, project-root()
+
+  firm bridge, make-mcp-bridge(effective-root)
+
+  back handle-mcp-request-with-bridge(raw-json, effective-root, bridge)
 
 # ---- 7. Live Stdio Event Loop ----
 
@@ -3293,6 +3337,7 @@ task run-mcp-stdio
     hold
       save effective-root, project-root()
 
+  firm bridge, make-mcp-bridge(effective-root)
   flex reader, make-mcp-reader()
   flex running, true
 
@@ -3306,7 +3351,7 @@ task run-mcp-stdio
           walk flush-mcp-reader(reader)
             take frame
 
-            sift handle-mcp-request(frame.body, effective-root)
+            sift handle-mcp-request-with-bridge(frame.body, effective-root, bridge)
               case some
                 take reply
                 write-mcp-frame(reply, frame.mode)
@@ -3318,9 +3363,54 @@ task run-mcp-stdio
           walk feed-mcp-bytes(reader, chunk)
             take frame
 
-            sift handle-mcp-request(frame.body, effective-root)
+            sift handle-mcp-request-with-bridge(frame.body, effective-root, bridge)
               case some
                 take reply
                 write-mcp-frame(reply, frame.mode)
               case none
                 turn next
+
+# Run the dedicated stateful `@term/language-server/mcp-bridge`
+# JSON-RPC 2.0 stdio loop for `term serve mcp --bridge`.
+task run-mcp-bridge-stdio
+  mark async
+  mark roam
+  take workspace-root, like text, fall ''
+  like void
+
+  flex effective-root, workspace-root
+
+  fork test, is-equal(effective-root, '')
+    hold
+      save effective-root, project-root()
+
+  firm bridge, make-mcp-bridge(effective-root)
+  flex reader, make-mcp-reader()
+  flex running, true
+
+  walk test
+    hook test, running
+    hook hold
+      flex chunk, read-bytes()
+
+      fork test, is-equal(byte-count(chunk), 0)
+        hold
+          walk flush-mcp-reader(reader)
+            take frame
+
+            firm reply, bridge-handle-mcp-request(bridge, frame.body)
+
+            fork test, is-unequal(reply, '')
+              hold
+                write-mcp-frame(reply, frame.mode)
+
+          save running, false
+        miss
+          walk feed-mcp-bytes(reader, chunk)
+            take frame
+
+            firm reply, bridge-handle-mcp-request(bridge, frame.body)
+
+            fork test, is-unequal(reply, '')
+              hold
+                write-mcp-frame(reply, frame.mode)
