@@ -49,14 +49,20 @@ mod mutex {
         type Output = ();
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            let mut state = self.gate.0.borrow_mut();
-            if state.ready {
+            let ready = {
+                let mut state = self.gate.0.borrow_mut();
+                if state.ready {
+                    true
+                } else {
+                    state.waker = Some(cx.waker().clone());
+                    false
+                }
+            };
+            if ready {
                 self.completed = true;
-                drop(state);
                 crate::__term_progressed();
                 return Poll::Ready(());
             }
-            state.waker = Some(cx.waker().clone());
             Poll::Pending
         }
     }
