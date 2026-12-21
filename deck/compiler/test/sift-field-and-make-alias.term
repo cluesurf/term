@@ -1,0 +1,244 @@
+# End-to-end Rust codegen and runtime regression tests for:
+#
+# 1. `sift <obj>.<field>` narrowing on `like unknown` fields (both
+#    primitive `number` and non-Copy `text` arms, repeated reads, and
+#    nested `outer.inner.code` paths) compiles cleanly via `--emit rust`
+#    and `rustc` and produces the exact runtime results.
+# 2. `make some, <aliased-fn>(x)` with `load ... / find ..., name <alias>`
+#    passes type-checking and alias rewriting, compiles cleanly via
+#    `--emit rust` and `rustc`, and produces the exact runtime result.
+
+load ../code/compile/memory-sources
+  find memory-source
+
+load ../code/compile/program/entry
+  find compile-result
+  find text-request
+  find compile-text
+
+load ../code/compile/rust/program
+  find emit-rust
+
+load @term/base/bytes
+  find to-text
+
+load @term/base/exception
+  find failure
+
+load @term/base/file/blocking
+  find write-path
+
+load @term/base/list
+  find list
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains
+  find trim
+
+task fail-emit, mark private
+  take reason, like text
+  like boolean
+
+  halt failure
+    bind thing, reason
+
+task compile-to-rust, mark private
+  take file-name, like text
+  take lines, like list, like text
+  take extra-sources, like list, like memory-source
+  like text
+
+  firm source, lines.join('\n')
+  flex request, text-request(file-name, source)
+
+  case is-above(extra-sources.length, 0)
+    save request.sources, extra-sources
+
+  firm compiled, compile-text(request)
+
+  case not(compiled.ok)
+    flex summary, 'compile failed'
+
+    case is-above(compiled.diagnostics.length, 0)
+      save summary, compiled.diagnostics.get(0).message
+
+    back 'COMPILE_ERROR:{summary}'
+
+  back emit-rust(compiled.program, make list, false, fail-emit, false)
+
+task compile-and-run-rust, mark private
+  take label, like text
+  take rust-source, like text
+  take driver-lines, like list, like text
+  like text
+
+  firm scratch, temp-folder('sift-alias-{label}-')
+  firm source-path, '{scratch}/probe.rs'
+  firm binary-path, '{scratch}/probe-bin'
+  firm driver-tail, driver-lines.join('\n')
+  firm full-source, '{rust-source}\n{driver-tail}\n'
+
+  case not(write-path(source-path, full-source))
+    back 'WRITE_ERROR:{label}'
+
+  flex rustc-arguments, like list, like text
+    make list
+
+  rustc-arguments.push('--edition')
+  rustc-arguments.push('2021')
+  rustc-arguments.push('-A')
+  rustc-arguments.push('warnings')
+  rustc-arguments.push(source-path)
+  rustc-arguments.push('-o')
+  rustc-arguments.push(binary-path)
+
+  firm rustc-outcome, run-wait('rustc', rustc-arguments)
+
+  case is-unequal(rustc-outcome.code, 0)
+    back 'RUSTC_ERROR:{to-text(rustc-outcome.error)}'
+
+  flex run-arguments, like list, like text
+    make list
+
+  firm run-outcome, run-wait('./probe-bin', run-arguments, '', scratch)
+
+  case is-unequal(run-outcome.code, 0)
+    back 'RUN_ERROR:{to-text(run-outcome.error)}'
+
+  back trim(to-text(run-outcome.output))
+
+test 'sift obj.field narrows unknown member paths for number, text, and nested paths through rustc'
+  flex lines, like list, like text
+    make list
+
+  lines.push('form payload')
+  lines.push('  link code, like unknown')
+  lines.push('')
+  lines.push('form envelope')
+  lines.push('  link inner, like payload')
+  lines.push('')
+  lines.push('task describe-code')
+  lines.push('  take item, like payload')
+  lines.push('  like text')
+  lines.push('')
+  lines.push('  sift item.code')
+  lines.push('    case number')
+  lines.push('      firm doubled, add(item.code, item.code)')
+  lines.push('      back \'num:\{doubled\}\'')
+  lines.push('    case text')
+  lines.push('      firm first, item.code')
+  lines.push('      firm second, item.code')
+  lines.push('      back \'txt:\{first\}:\{second\}\'')
+  lines.push('    miss')
+  lines.push('      back \'other\'')
+  lines.push('')
+  lines.push('task describe-nested')
+  lines.push('  take wrapper, like envelope')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  sift wrapper.inner.code')
+  lines.push('    case number')
+  lines.push('      back add(wrapper.inner.code, 10)')
+  lines.push('    miss')
+  lines.push('      back -1')
+  lines.push('')
+  lines.push('task probe')
+  lines.push('  like text')
+  lines.push('')
+  lines.push('  firm num-item, make payload, bind code, 21')
+  lines.push('  firm txt-item, make payload, bind code, \'ok\'')
+  lines.push('  firm bool-item, make payload, bind code, true')
+  lines.push('  firm nested, make envelope, bind inner, num-item')
+  lines.push('  firm a, describe-code(num-item)')
+  lines.push('  firm b, describe-code(txt-item)')
+  lines.push('  firm c, describe-code(bool-item)')
+  lines.push('  firm d, describe-nested(nested)')
+  lines.push('  back \'\{a\}|\{b\}|\{c\}|\{d\}\'')
+
+  flex no-sources, like list, like memory-source
+    make list
+
+  firm rust-source, compile-to-rust('sift-field-probe.term', lines, no-sources)
+
+  want not(contains(rust-source, 'COMPILE_ERROR:'))
+  want contains(rust-source, 'let __narrow')
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('fn main() \{')
+  driver.push('  println!("\{\}", probe());')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('sift-field', rust-source, driver)
+
+  want is-equal(output, 'num:42|txt:ok:ok|other|31')
+
+test 'make some with aliased imported function call checks, resolves, compiles via rustc, and runs'
+  flex helper-lines, like list, like text
+    make list
+
+  helper-lines.push('task compute-answer')
+  helper-lines.push('  take value, like number')
+  helper-lines.push('  like number')
+  helper-lines.push('')
+  helper-lines.push('  back add(value, 5)')
+
+  flex main-lines, like list, like text
+    make list
+
+  main-lines.push('load ./helper')
+  main-lines.push('  find compute-answer, name aliased-fn')
+  main-lines.push('')
+  main-lines.push('form box-maybe')
+  main-lines.push('  case some')
+  main-lines.push('    link value, like number')
+  main-lines.push('  case none')
+  main-lines.push('')
+  main-lines.push('task wrap-value')
+  main-lines.push('  take seed, like number')
+  main-lines.push('  like box-maybe')
+  main-lines.push('')
+  main-lines.push('  back make some, aliased-fn(seed)')
+  main-lines.push('')
+  main-lines.push('task probe')
+  main-lines.push('  like number')
+  main-lines.push('')
+  main-lines.push('  firm wrapped, wrap-value(37)')
+  main-lines.push('')
+  main-lines.push('  sift wrapped')
+  main-lines.push('    case some')
+  main-lines.push('      take value')
+  main-lines.push('      back value')
+  main-lines.push('    case none')
+  main-lines.push('      back 0')
+
+  flex sources, like list, like memory-source
+    make list
+
+  sources.push
+    make memory-source
+      bind file, './helper'
+      bind text, helper-lines.join('\n')
+      bind answer, '/virtual/helper.term'
+
+  firm rust-source, compile-to-rust('/virtual/main.term', main-lines, sources)
+
+  want not(contains(rust-source, 'COMPILE_ERROR:'))
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('fn main() \{')
+  driver.push('  println!("\{\}", probe());')
+  driver.push('\}')
+
+  firm output, compile-and-run-rust('make-alias', rust-source, driver)
+
+  want is-equal(output, '42')

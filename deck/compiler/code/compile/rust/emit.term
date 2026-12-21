@@ -791,6 +791,11 @@ form rust-state, mark shared
       like text
       like text
 
+  link narrowed-type-paths
+    like hash
+      like text
+      like text
+
   link written-arm-fields
     like hash
       like text
@@ -1045,6 +1050,7 @@ task new-rust-state
       bind reuse-built, make list
       bind narrowing, make hash
       bind narrowed-fields, make hash
+      bind narrowed-type-paths, make hash
       bind written-arm-fields, make hash
       bind fn-returns-array, false
       bind current-raising, false
@@ -3403,6 +3409,58 @@ task arm-live-read
     case none
       back '(match &{vname(subject-name)} \{ {pascal(owner)}::{pascal(variant)} \{ {snake(field-name)}: __n, .. \} => __n.clone(), _ => unreachable!() \})'
 
+# canonical slashed key for a variable or plain unindexed member chain
+# (`item/code`, `order/customer/code`), empty for indexed or other expressions
+task plain-path-key
+  take node, like expression
+  like text
+  mark private
+  mark roam
+
+  sift node
+    case variable
+      take name, name variable-name
+      back variable-name
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case none
+          firm parent-key, plain-path-key(member-target)
+
+          case is-unequal(parent-key, '')
+            back '{parent-key}/{member-name}'
+
+          back ''
+        case some
+          back ''
+    miss back ''
+
+task invalidate-narrowed-type-prefix
+  take st, like rust-state
+  take target-path, like text
+  like void
+  mark private
+
+  case is-equal(target-path, '')
+    back
+
+  firm prefix, '{target-path}/'
+  flex keys, like list, like text
+    make list
+
+  walk st.narrowed-type-paths.keys()
+    take key
+    keys.push(key)
+
+  walk keys
+    take key
+
+    case or(is-equal(key, target-path), starts-with(key, prefix))
+      st.narrowed-type-paths.delete(key)
+
 # a member chain. A native module alias path
 # (`fs/read-to-string`) is a Rust `::` path, a value field
 # access is `.`
@@ -3418,6 +3476,14 @@ task member-path
       take target, name member-target
       take name, name member-name
       take index, name member-index
+
+      firm narrowed-key, plain-path-key(node)
+
+      case
+        and
+          is-unequal(narrowed-key, '')
+          st.narrowed-type-paths.has(narrowed-key)
+        back st.narrowed-type-paths.get(narrowed-key)
 
       # a `subject/field` read inside a match arm that narrowed
       # `subject` to a case resolves to the bound local (or
@@ -7791,6 +7857,14 @@ task emit-member
       take index, name member-index
       take nick, name member-nick
       take tag, name member-tag
+
+      firm narrowed-type-key, plain-path-key(node)
+
+      case
+        and
+          is-unequal(narrowed-type-key, '')
+          st.narrowed-type-paths.has(narrowed-type-key)
+        back finish-place-expression(st.narrowed-type-paths.get(narrowed-type-key), st)
 
       flex given, resolved-type(node, st, facts)
       flex target-type, resolved-type(member-target, st, facts)
@@ -12964,6 +13038,7 @@ task emit-assign
                 bare
                   box-unknown(expression-type(assign-target), assign-value, owned(assign-value, st, facts), facts)
 
+              invalidate-narrowed-type-prefix(st, plain-path-key(assign-target))
               back '\{ let __shared_value = {value}; {member-path(member-target, st, facts)}.borrow_mut().{snake(member-name)} {op} __shared_value; \}'
 
           # a field (or nested value subfield) of a match
@@ -13199,39 +13274,38 @@ task emit-assign
 
             miss flex nothing, 0
 
-      fork test, is-equal(op, '=')
-        hold
-          flex target, emit-expr(assign-target, st, facts)
+      case is-equal(op, '=')
+        save st.infer-free, is-form(assign-value, 'record')
+        flex assigned-text, owned(assign-value, st, facts)
+        save st.infer-free, false
 
-          # a local or a field that holds an `unknown` or
-          # `dynamic`, saved again with a typed value, takes it
-          # boxed, as a construction's field and a shared field
-          # do: bare, rustc refused it (E0308 expected
-          # `Rc<dyn Any>`, found `String`, worker-casting.tree's
-          # `save app-dir, project-root`,
-          # term-self-host-001-1431) a generic case saved again
-          # is read off the local's other saves too:
-          # `save summary, make none` after a `make(some, x)`
-          # was `Maybe::<()>::None` into a `Maybe<Rc<dyn Any>>`
-          # (knit/run-report.tree, item 1871)
-          save st.infer-free, is-form(assign-value, 'record')
-          flex assigned-text, owned(assign-value, st, facts)
-          save st.infer-free, false
+        invalidate-narrowed-type-prefix(st, plain-path-key(assign-target))
+        flex target, emit-expr(assign-target, st, facts)
 
-          flex value
-            bare
-              box-unknown(expression-type(assign-target), assign-value, assigned-text, facts)
+        # a local or a field that holds an `unknown` or
+        # `dynamic`, saved again with a typed value, takes it
+        # boxed, as a construction's field and a shared field
+        # do: bare, rustc refused it (E0308 expected
+        # `Rc<dyn Any>`, found `String`, worker-casting.tree's
+        # `save app-dir, project-root`,
+        # term-self-host-001-1431) a generic case saved again
+        # is read off the local's other saves too:
+        # `save summary, make none` after a `make(some, x)`
+        # was `Maybe::<()>::None` into a `Maybe<Rc<dyn Any>>`
+        # (knit/run-report.tree, item 1871)
+        flex value
+          bare
+            box-unknown(expression-type(assign-target), assign-value, assigned-text, facts)
 
-          # a list reassigned from a value that borrows it: the
-          # value computes first, in its own statement
-          fork test
-            and
-              is-variable(assign-target)
-              borrows-name(value, target)
-            hold
-              back '\{ let __assigned = {value}; {target} = __assigned; \}'
+        # a list reassigned from a value that borrows it: the
+        # value computes first, in its own statement
+        case
+          and
+            is-variable(assign-target)
+            borrows-name(value, target)
+          back '\{ let __assigned = {value}; {target} = __assigned; \}'
 
-          back '{target} = {value};'
+        back '{target} = {value};'
 
       flex target, emit-expr(assign-target, st, facts)
       back '{target} {op} {bare(emit-expr(assign-value, st, facts))};'
@@ -14321,6 +14395,7 @@ task emit-parallel-for-each
       flex prev-stack, st.stack-names
       flex prev-narrowing, st.narrowing
       flex prev-narrowed-fields, st.narrowed-fields
+      flex prev-narrowed-type-paths, st.narrowed-type-paths
       flex prev-written-arm, st.written-arm-fields
       flex prev-caught, st.caught-names
       flex prev-fast-loops, st.fast-loops
@@ -14380,6 +14455,7 @@ task emit-parallel-for-each
       save st.stack-names, make hash
       save st.narrowing, make hash
       save st.narrowed-fields, make hash
+      save st.narrowed-type-paths, make hash
       save st.written-arm-fields, make hash
       save st.caught-names, make hash
       save st.fast-loops, make list
@@ -14415,6 +14491,7 @@ task emit-parallel-for-each
       save st.stack-names, prev-stack
       save st.narrowing, prev-narrowing
       save st.narrowed-fields, prev-narrowed-fields
+      save st.narrowed-type-paths, prev-narrowed-type-paths
       save st.written-arm-fields, prev-written-arm
       save st.caught-names, prev-caught
       save st.fast-loops, prev-fast-loops
@@ -15349,6 +15426,11 @@ task emit-type-arms
 
   flex held, '__at{depth}'
   flex shadow, variable-name-of(subject)
+  firm subject-path, plain-path-key(subject)
+  firm narrow-member-path
+    and
+      is-equal(shadow, '')
+      is-unequal(subject-path, '')
   flex arms, make list
 
   walk cases
@@ -15357,9 +15439,8 @@ task emit-type-arms
     flex name, shadow
     flex binds, arm-binds(branch)
 
-    fork test, is-above(binds.length, 0)
-      hold
-        save name, get(binds, 0)
+    case is-above(binds.length, 0)
+      save name, binds.get(0)
 
     # a label that names no type has no downcast: the original
     # read a field of the missing entry and threw, the bind's
@@ -15383,35 +15464,44 @@ task emit-type-arms
       case none
         flex nothing, 0
 
-    fork test
+    case
       and
         not(typed)
         not(is-type-arm-label(branch.label))
-      hold
-        flex missing, 'type'
+      flex missing, 'type'
 
-        fork test, is-unequal(name, '')
-          hold
-            save missing, 'out'
+      case is-unequal(name, '')
+        save missing, 'out'
 
-        flex stopped
-          facts.fail 'Cannot read properties of undefined (reading \'{missing}\')'
+      flex stopped
+        facts.fail 'Cannot read properties of undefined (reading \'{missing}\')'
 
     flex binding, ''
     flex arm-shadow, make list
+    flex outer-narrowed-type-paths, st.narrowed-type-paths
 
-    fork test, is-unequal(name, '')
-      hold
-        push(arm-shadow, name)
+    fork
+      case is-unequal(name, '')
+        arm-shadow.push(name)
 
         save binding
           '{pad(add(depth, 2))}let {mut-of(name, st)}{vname(name)} = {out};\n'
+      case narrow-member-path
+        firm narrow-local, '__narrow{depth}'
+        flex next-narrowed-paths, copy-texts(st.narrowed-type-paths)
+
+        next-narrowed-paths.set(subject-path, narrow-local)
+        save st.narrowed-type-paths, next-narrowed-paths
+
+        save binding
+          '{pad(add(depth, 2))}let {narrow-local} = {out};\n'
 
     flex outer-cells, shadow-cells(arm-shadow, st)
     flex inner, emit-block(branch.body, add(depth, 2), st, facts)
     save st.cell-vars, outer-cells
+    save st.narrowed-type-paths, outer-narrowed-type-paths
 
-    push arms
+    arms.push
       'if let Some(__v) = {held}.downcast_ref::<{tested}\>() \{\n{binding}{inner}\n{pad(add(depth, 1))}\}'
 
   flex rest, ''
