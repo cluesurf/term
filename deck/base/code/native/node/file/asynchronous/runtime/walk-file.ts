@@ -1,10 +1,7 @@
-// Asynchronous directory reading for Node over `node:fs/promises` `readdir`.
-// Global name `walk-file` avoids shadowing stdlib `walk`. Reached only through
-// `@term/base/file/directory`.
+// Minimal single-level asynchronous directory wrapper for Node over `node:fs/promises`.
+// Recursive traversal, relative path joining, and depth limits live once in pure Term
+// (`@term/base/file/asynchronous/walk`).
 import * as walkFileFs from 'node:fs/promises'
-import * as walkFilePath from 'node:path'
-
-type WalkFileEntry = { path: string; kind: string; depth: number }
 
 const walkFile = {
   dirMake: async (at: string): Promise<void> => {
@@ -15,46 +12,11 @@ const walkFile = {
     }
   },
 
-  dirList: async (at: string, deep: boolean): Promise<Array<string>> => {
-    const out: Array<string> = []
-
-    const step = async (base: string, prefix: string): Promise<void> => {
-      let entries
-      try {
-        entries = await walkFileFs.readdir(base, { withFileTypes: true })
-      } catch {
-        return
-      }
-
+  dirEntries: async (at: string): Promise<Array<string>> => {
+    try {
+      const entries = await walkFileFs.readdir(at, { withFileTypes: true })
+      const out: Array<string> = []
       for (const entry of entries) {
-        const relative = prefix ? `${prefix}/${entry.name}` : entry.name
-        out.push(relative)
-        if (deep && entry.isDirectory()) {
-          await step(walkFilePath.join(base, entry.name), relative)
-        }
-      }
-    }
-
-    await step(at, '')
-    return out
-  },
-
-  dirWalk: async (
-    at: string,
-    depth: number,
-  ): Promise<Array<WalkFileEntry>> => {
-    const out: Array<WalkFileEntry> = []
-
-    const step = async (base: string, level: number): Promise<void> => {
-      let entries
-      try {
-        entries = await walkFileFs.readdir(base, { withFileTypes: true })
-      } catch {
-        return
-      }
-
-      for (const entry of entries) {
-        const whole = walkFilePath.join(base, entry.name)
         const kind = entry.isDirectory()
           ? 'directory'
           : entry.isSymbolicLink()
@@ -62,17 +24,11 @@ const walkFile = {
             : entry.isFile()
               ? 'file'
               : 'other'
-        out.push({ path: whole, kind, depth: level })
-        if (
-          kind === 'directory' &&
-          (depth === 0 || level + 1 < depth)
-        ) {
-          await step(whole, level + 1)
-        }
+        out.push(entry.name, kind)
       }
+      return out
+    } catch {
+      return []
     }
-
-    await step(at, 0)
-    return out
   },
 }

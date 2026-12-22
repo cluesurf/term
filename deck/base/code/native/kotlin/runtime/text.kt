@@ -1,8 +1,6 @@
-// Runtime text helpers for Kotlin. Reached only through the public text API.
+// Minimal Kotlin locale text formatting and casing shim.
+// Code-point counting runs in pure Term (`@term/base/text/unicode`).
 object text {
-    fun codePointCount(input: String): Long =
-        input.codePointCount(0, input.length).toLong()
-
     fun formatNumber(
         value: Double,
         language: String,

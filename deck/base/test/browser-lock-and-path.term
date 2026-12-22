@@ -1,0 +1,113 @@
+# Verifies pure-Term browser advisory lock table, POSIX path
+# helpers, and contended mutex FIFO serialization live without
+# any host runtime shims for lock or path.
+load @term/base/native/browser/system/lock
+  find native-current-process-id
+  find native-is-process-alive
+  find native-read-lock-metadata
+  find native-release-lock
+  find native-remove-stale-lock-file
+  find native-try-acquire-lock
+
+load @term/base/native/browser/path
+  find path-directory
+  find path-file-extension
+  find path-file-name
+  find path-is-absolute
+  find path-join
+
+load @term/base/mutex
+  find make-mutex
+  find mutex
+
+load @term/base/channel
+  find channel
+  find make-channel
+
+load @term/base/clock
+  find sleep
+
+test 'browser advisory lock handles exclusive, shared, contention, metadata, and stale removal'
+  firm pid, native-current-process-id()
+
+  want is-equal(pid, 1001)
+  want native-is-process-alive(1001)
+  want not(native-is-process-alive(9999))
+
+  firm first, native-try-acquire-lock('/tmp/a.lock', true, '1001\nexclusive\n10\n')
+
+  want is-above(first, 0)
+  want is-equal(native-read-lock-metadata('/tmp/a.lock'), '1001\nexclusive\n10\n')
+  want is-equal(native-try-acquire-lock('/tmp/a.lock', true, 'other'), 0)
+  want is-equal(native-try-acquire-lock('/tmp/a.lock', false, 'shared'), 0)
+  want native-release-lock(first)
+  want not(native-release-lock(first))
+  want is-equal(native-read-lock-metadata('/tmp/a.lock'), '')
+
+  firm shared-one, native-try-acquire-lock('/tmp/b.lock', false, 'reader-1')
+  firm shared-two, native-try-acquire-lock('/tmp/b.lock', false, 'reader-2')
+
+  want is-above(shared-one, 0)
+  want is-above(shared-two, 0)
+  want is-equal(native-read-lock-metadata('/tmp/b.lock'), 'reader-1')
+  want is-equal(native-try-acquire-lock('/tmp/b.lock', true, 'writer'), 0)
+  want native-release-lock(shared-one)
+  want is-equal(native-try-acquire-lock('/tmp/b.lock', true, 'writer'), 0)
+  want native-release-lock(shared-two)
+
+  firm exclusive-after, native-try-acquire-lock('/tmp/b.lock', true, 'writer')
+
+  want is-above(exclusive-after, 0)
+  want native-remove-stale-lock-file('/tmp/b.lock')
+  want not(native-remove-stale-lock-file('/tmp/b.lock'))
+
+test 'browser POSIX path handles join, directory, file-name, extension, and absoluteness'
+  want is-equal(path-join('/a/b', 'c.txt'), '/a/b/c.txt')
+  want is-equal(path-join('/a/b/', 'c.txt'), '/a/b/c.txt')
+  want is-equal(path-directory('/'), '/')
+  want is-equal(path-directory('//'), '/')
+  want is-equal(path-directory('/a'), '/')
+  want is-equal(path-directory('/a/b/'), '/a')
+  want is-equal(path-directory('a'), '.')
+  want is-equal(path-directory('a/'), '.')
+  want is-equal(path-directory(''), '.')
+  want is-equal(path-directory('a/b'), 'a')
+  want is-equal(path-file-name('/a/b/c.txt'), 'c.txt')
+  want is-equal(path-file-name('/a/b/'), 'b')
+  want is-equal(path-file-name('/'), '')
+  want is-equal(path-file-name(''), '')
+  want is-equal(path-file-extension('/a/b/c.tar.gz'), '.gz')
+  want is-equal(path-file-extension('/a/.gitignore'), '')
+  want is-equal(path-file-extension('plain'), '')
+  want path-is-absolute('/etc/hosts')
+  want not(path-is-absolute('relative/path'))
+
+task hold-lock-briefly
+  mark async
+  take guard, like mutex
+  take order, like channel, like text
+  take tag, like text
+  like void
+
+  guard.lock(wait true)
+  order.send '{tag}:enter', wait true
+  sleep 15, wait true
+  order.send '{tag}:exit', wait true
+  guard.unlock(wait true)
+
+test 'mutex serializes contended async tasks in FIFO order without interleaving'
+  firm guard, make-mutex()
+  firm order, make-channel()
+
+  tick hold-lock-briefly(guard, order, 'first')
+  tick hold-lock-briefly(guard, order, 'second')
+
+  firm step-one, order.receive(wait true)
+  firm step-two, order.receive(wait true)
+  firm step-three, order.receive(wait true)
+  firm step-four, order.receive(wait true)
+
+  want is-equal(step-one, 'first:enter')
+  want is-equal(step-two, 'first:exit')
+  want is-equal(step-three, 'second:enter')
+  want is-equal(step-four, 'second:exit')
