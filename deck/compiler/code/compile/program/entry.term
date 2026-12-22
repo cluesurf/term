@@ -150,12 +150,14 @@ load @term/base/environment
 
 load ../../parser/diagnostic
   find diagnostic
+  find severity
 
 load ../../parser/token
   find token-source
 
 load ../../parser/tree
   find parse-result
+  find parse-recovering
 
 load ../node
   find statement
@@ -219,9 +221,14 @@ load ../side-files
 
 load ../unit/milling
   find unit-milled
+  find mill-unit
   find writes-fuse
   find narrow-template-key
   find normalize-unit-milled
+
+load ../../check/draft-holes
+  find is-draft-recovery-mode
+  find set-draft-recovery-mode
 
 load ../loading
   find source, name module-source
@@ -1651,6 +1658,52 @@ task all-clean
 
   back true
 
+# Shared collector for parse and mill diagnostics recovered while
+# compiling in draft mode, forwarded onto `compile-result.draft-notes`.
+form draft-recovery-notes, mark shared
+  link items, like list, like diagnostic
+
+task entry-diagnostic-with-severity
+  take item, like diagnostic
+  take level, like severity
+  like diagnostic
+  mark private
+
+  back
+    make diagnostic
+      bind code, item.code
+      bind rule, item.rule
+      bind name, item.name
+      bind message, item.message
+      bind file, item.file
+      bind span, item.span
+      bind markers, item.markers
+      bind hint, item.hint
+      bind severity, level
+      bind fixes, item.fixes
+
+task with-recovered-draft-notes
+  take result, like compile-result
+  take recovered, like list, like diagnostic
+  like compile-result
+  mark private
+
+  case is-equal(recovered.length, 0)
+    back result
+
+  flex combined, make list
+
+  walk recovered
+    take item
+    combined.push(entry-diagnostic-with-severity(item, make severity.warning))
+
+  walk result.draft-notes
+    take existing
+    combined.push(existing)
+
+  save result.draft-notes, combined
+  back result
+
 # WHAT COMPILE READS OF ITS OPTIONS, as the driver takes it: one
 # parse memo for the load and the build, the import walk's
 # resolver and scan and its walk memo, every option with whether
@@ -1661,6 +1714,15 @@ task reading-of
   take request, like compile-request
   take state, like compile-state
   like compile-reading
+
+  back reading-of-with-notes(request, state, make none)
+
+task reading-of-with-notes
+  take request, like compile-request
+  take state, like compile-state
+  take recovered-notes, like maybe, like draft-recovery-notes
+  like compile-reading
+  mark private
 
   flex memo, state.parsed
   flex resolver, request.resolver
@@ -1762,10 +1824,19 @@ task reading-of
         case some
           take handed
           flex parse, handed.parse
+          firm normal, parse(unit)
 
-          back parse(unit)
+          case and(request.draft, not(normal.ok))
+            back parse-recovering(unit)
+
+          back normal
         case none
-          back parse-remembered(memo, module-source-of(unit))
+          firm normal, parse-remembered(memo, module-source-of(unit))
+
+          case and(request.draft, not(normal.ok))
+            back parse-recovering(unit)
+
+          back normal
 
   # through the cache, the scan is stored in compile/load.ts's
   # shape and read back in the walk's
@@ -1782,6 +1853,17 @@ task reading-of
               like unknown
 
               flex read, parsed(token-source-of(given))
+
+              case and(request.draft, not(read.ok))
+                firm scannable
+                  make parse-result
+                    bind ok, true
+                    bind tree, read.tree
+                    bind diagnostics, make list
+                    bind comments, read.comments
+
+                back scan-stored-shape(scan-parsed(scannable))
+
               back scan-stored-shape(scan-parsed(read))
           flex scanning
             task
@@ -1799,6 +1881,17 @@ task reading-of
 
         case none
           flex read, parsed(token-source-of(given))
+
+          case and(request.draft, not(read.ok))
+            firm scannable
+              make parse-result
+                bind ok, true
+                bind tree, read.tree
+                bind diagnostics, make list
+                bind comments, read.comments
+
+            back scan-parsed(scannable)
+
           back scan-parsed(read)
   flex adjust
     task
@@ -1836,6 +1929,58 @@ task reading-of
           bind clean, clean
           bind role, role-of(unit.file)
           bind lean, lean-of(unit.file)
+
+      case request.draft
+        firm read, parsed(unit)
+
+        case read.ok
+          firm cached-milled, milled-module(ask)
+
+          case cached-milled.ok
+            back cached-milled
+
+        fork
+          mark unsafe
+          firm recovered-unit
+            mill-unit
+              bind unit, unit
+              bind parsed, parsed
+              bind templates, templates
+              bind role, entry-mill-role(role-of(unit.file))
+              bind lean, lean-of(unit.file)
+              bind recover, true
+
+          sift recovered-notes
+            case some
+              take collector
+
+              walk recovered-unit.diagnostics
+                take item
+                collector.items.push(item)
+            case none
+              firm nothing, 0
+
+          case is-above(recovered-unit.twins.length, 0)
+            back
+              make driver-milled
+                bind ok, true
+                bind program, recovered-unit.program
+                bind twins, recovered-unit.twins
+
+          back
+            make driver-milled
+              bind ok, true
+              bind program, recovered-unit.program
+
+        halt take
+          # allow-fallback: mirrors milled-module fallback when milling raises during draft recovery
+          take ignored
+          back
+            make driver-milled
+              bind ok, false
+              bind program, make list
+              bind twins, make list
+              bind diagnostics, make list
 
       back milled-module(ask)
   flex cover-whole, false
@@ -2444,12 +2589,54 @@ task compile-under
   like compile-result
   mark private
 
+  firm previous-recovery, is-draft-recovery-mode()
+
+  case request.draft
+    set-draft-recovery-mode(true)
+
+  flex empty-diagnostics, make list
+  flex result, refused-result(empty-diagnostics, request)
+  flex raised, false
+  flex message, ''
+
+  fork
+    mark unsafe
+    save result, compile-under-active(request)
+
+  halt take
+    take cause
+    save raised, true
+    save message, entry-cause-message(cause)
+
+  set-draft-recovery-mode(previous-recovery)
+
+  case raised
+    halt '{message}'
+
+  back result
+
+task compile-under-active
+  take request, like compile-request
+  like compile-result
+  mark private
+
   flex state, state-of(request)
   flex source
     make token-source
       bind file, request.file
       bind text, text-of(request)
-  flex reading, reading-of(request, state)
+  firm recovery-collector
+    make draft-recovery-notes
+      bind items, make list
+  flex notes-option, like maybe, like draft-recovery-notes
+    make none
+
+  case request.draft
+    save notes-option
+      make some
+        bind value, recovery-collector
+
+  flex reading, reading-of-with-notes(request, state, notes-option)
 
   sift
     side-file source
@@ -2477,7 +2664,7 @@ task compile-under
   sift loaded.refused
     case some
       take found
-      back refused-result(found, request)
+      back with-recovered-draft-notes(refused-result(found, request), recovery-collector.items)
     case none
       flex nothing, 0
 
@@ -2502,10 +2689,12 @@ task compile-under
           is-native-env-text(request.env)
         hold
           flex direct-full
-            execute-graph-job
-              bind job, job
-              bind request, request
-              bind state, state
+            with-recovered-draft-notes
+              execute-graph-job
+                bind job, job
+                bind request, request
+                bind state, state
+              recovery-collector.items
           back stored-result(direct-full)
 
       # the roll alone has its own small entry beside the
@@ -2528,10 +2717,12 @@ task compile-under
           like unknown
 
           flex full
-            execute-graph-job
-              bind job, job
-              bind request, request
-              bind state, state
+            with-recovered-draft-notes
+              execute-graph-job
+                bind job, job
+                bind request, request
+                bind state, state
+              recovery-collector.items
 
           fork test, request.roll-only
             hold back roll-alone(full, request)
@@ -2545,10 +2736,12 @@ task compile-under
       flex nothing, 0
 
   flex full
-    execute-graph-job
-      bind job, job
-      bind request, request
-      bind state, state
+    with-recovered-draft-notes
+      execute-graph-job
+        bind job, job
+        bind request, request
+        bind state, state
+      recovery-collector.items
 
   fork test, request.roll-only
     hold back roll-alone(full, request)

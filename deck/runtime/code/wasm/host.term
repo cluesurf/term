@@ -9,11 +9,20 @@ mark stable
 load @term/base/bytes
   find byte-at-or
   find from-byte-list
+  find from-text, name wasm-host-bytes-from-text
   find length, name bytes-length
+
+load @term/base/hash
+  find hash
 
 load @term/base/list
   find list
   find push
+
+load @term/base/network/http
+  find cancel-exchange, name wasm-host-cancel-exchange
+  find open-exchange, name wasm-host-open-exchange
+  find read-exchange, name wasm-host-read-exchange
 
 load @term/base/result
   find result
@@ -678,6 +687,83 @@ task instantiate-wasm
     back
       make error
         bind value, make wasm-error.instantiation-failed, bind message, problem.note
+
+# Stream a WebAssembly binary from `url` over HTTP(S), enforce
+# `limits.maximum-module-bytes` before buffering the payload,
+# verify the magic header, compile, and instantiate with the
+# configured fuel budget.
+task instantiate-wasm-streaming, mark async
+  take name, like text
+  take url, like text
+  take limits, like wasm-limits
+  like result
+    like wasm-instance
+    like wasm-error
+
+  case not(host-wasm-supported())
+    back
+      make error
+        bind value
+          make wasm-error.instantiation-failed
+            bind message, host-wasm-unsupported-message()
+
+  case is-equal(url, '')
+    back
+      make error
+        bind value
+          make wasm-error.instantiation-failed
+            bind message, 'WebAssembly streaming URL must not be empty'
+
+  flex empty-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  fork
+    mark unsafe
+
+    firm exchange
+      wasm-host-open-exchange
+        bind method, 'GET'
+        bind url, url
+        bind body, wasm-host-bytes-from-text('')
+        bind header, empty-headers
+        bind timeout, 30000
+        bind redirect, 'follow'
+        wait true
+
+    case or(is-below(exchange.status, 200), is-minimum(exchange.status, 300))
+      wasm-host-cancel-exchange(exchange)
+
+      back
+        make error
+          bind value
+            make wasm-error.instantiation-failed
+              bind message
+                'HTTP {exchange.status} fetching WebAssembly module from {url}'
+
+    firm payload
+      wasm-host-read-exchange(exchange, limits.maximum-module-bytes, wait true)
+
+    firm compiled, compile-wasm-bytes(name, payload, limits)
+
+    sift compiled
+      case okay
+        take module
+        back instantiate-wasm(module)
+      case error
+        take problem
+        back make error, bind value, problem
+
+  halt take
+    take problem
+
+    back
+      make error
+        bind value
+          make wasm-error.instantiation-failed
+            bind message, problem.note
 
 # Invoke an exported numeric function on a live `wasm-instance`,
 # debiting fuel fail-closed before executing.

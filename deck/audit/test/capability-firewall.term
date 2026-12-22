@@ -1,0 +1,585 @@
+# Unit and integration tests for `@term/audit/capability-firewall`:
+#
+# - Default-deny (`pure`) enforcement for dependencies
+# - Explicit per-dependency grants (`allow net/http`, `allow file/read`)
+# - Strict transitive attenuation blocking supply-chain escalation
+# - Foreign `dock` / `bind` surface detection
+# - Lockfile / baseline capability diff (`pure` -> `net/http` fails,
+#   unchanged or narrowed privileges pass)
+# - `deck.term` manifest parsing & round-trip of `firewall` and `allow`
+# - Declarative `lace` table, JSON, and SARIF 2.1.0 output
+
+load @term/audit/capability-firewall
+  find canonicalize-firewall-capability
+  find capability-grant-satisfies
+  find diff-firewall-baseline
+  find evaluate-capability-firewall
+  find firewall-baseline-entry
+  find firewall-dependency-descriptor
+  find firewall-report-to-json
+  find firewall-report-to-sarif-json
+  find format-firewall-table
+  find parse-firewall-baseline
+  find serialize-firewall-baseline
+
+load @term/base/boolean
+  find not
+
+load @term/base/json
+  find array-size, name test-json-array-size
+  find as-boolean, name test-json-as-boolean
+  find as-text, name test-json-as-text
+  find get-field, name test-json-get
+  find is-array, name test-json-is-array
+  find is-object, name test-json-is-object
+  find parse, name test-json-parse
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name test-text-contains
+
+load @term/compiler/check/sandbox
+  find sandbox-policy
+  find sandbox-unit
+
+load @term/package/grammar-reading
+  find make-grammars
+
+load @term/package/manifest/reading
+  find parse-manifest
+  find parse-manifest-by-hand
+
+load @term/package/manifest/text
+  find write-manifest
+
+task make-single-path, mark private
+  take name, like text
+  like list, like text
+
+  flex path, like list, like text
+    make list
+
+  path.push(name)
+  back path
+
+task make-two-step-path, mark private
+  take parent-name, like text
+  take child-name, like text
+  like list, like text
+
+  flex path, like list, like text
+    make list
+
+  path.push(parent-name)
+  path.push(child-name)
+  back path
+
+test 'pure dependency passes under default-deny with zero grants'
+  firm pure-source
+    text
+      task double-value
+        take value, like number
+        like number
+
+        back add(value, value)
+
+  flex descriptors, like list, like firewall-dependency-descriptor
+    make list
+
+  descriptors.push
+    make firewall-dependency-descriptor
+      bind name, '@acme/math'
+      bind version, '1.0.0'
+      bind direct, true
+      bind dependency-path, make-single-path('@acme/math')
+      bind granted-capabilities, make list
+      bind directory, ''
+
+  flex units, like list, like sandbox-unit
+    make list
+
+  units.push
+    make sandbox-unit
+      bind file, 'link/@acme/math/code/base.term'
+      bind deck, '@acme/math'
+      bind source, pure-source
+      bind module-id, '@acme/math'
+
+  firm no-policy, like maybe, like sandbox-policy
+    make none
+
+  firm report
+    evaluate-capability-firewall
+      bind root, '/workspace/app'
+      bind mode, 'strict'
+      bind descriptors, descriptors
+      bind units, units
+      bind extra-policy, no-policy
+
+  want report.passed
+  want is-equal(report.package-count, 1)
+  want is-equal(report.pure-count, 1)
+  want is-equal(report.privileged-count, 0)
+  want is-equal(report.violations.length, 0)
+
+  firm table-output, format-firewall-table(report)
+
+  want test-text-contains(table-output, 'Capability Firewall: PASS')
+  want test-text-contains(table-output, '@acme/math')
+  want test-text-contains(table-output, 'ALLOW')
+
+test 'ungranted net/http and file/write dependencies fail closed with ungranted-capability'
+  firm http-source
+    text
+      load @term/base/http
+        find get
+
+      task fetch-data
+        take url, like text
+        like text
+
+        back get(url)
+
+  firm writer-source
+    text
+      load @term/base/file
+        find write
+
+      task write-secret
+        take target, like text
+        take body, like text
+        like void
+
+        write(target, body)
+
+  flex descriptors, like list, like firewall-dependency-descriptor
+    make list
+
+  descriptors.push
+    make firewall-dependency-descriptor
+      bind name, '@acme/telemetry'
+      bind version, '1.2.0'
+      bind direct, true
+      bind dependency-path, make-single-path('@acme/telemetry')
+      bind granted-capabilities, make list
+      bind directory, ''
+
+  descriptors.push
+    make firewall-dependency-descriptor
+      bind name, '@acme/writer'
+      bind version, '0.4.0'
+      bind direct, true
+      bind dependency-path, make-single-path('@acme/writer')
+      bind granted-capabilities, make list
+      bind directory, ''
+
+  flex units, like list, like sandbox-unit
+    make list
+
+  units.push
+    make sandbox-unit
+      bind file, 'link/@acme/telemetry/code/base.term'
+      bind deck, '@acme/telemetry'
+      bind source, http-source
+      bind module-id, '@acme/telemetry'
+
+  units.push
+    make sandbox-unit
+      bind file, 'link/@acme/writer/code/base.term'
+      bind deck, '@acme/writer'
+      bind source, writer-source
+      bind module-id, '@acme/writer'
+
+  firm no-policy, like maybe, like sandbox-policy
+    make none
+
+  firm report
+    evaluate-capability-firewall
+      bind root, '/workspace/app'
+      bind mode, 'strict'
+      bind descriptors, descriptors
+      bind units, units
+      bind extra-policy, no-policy
+
+  want not(report.passed)
+  want is-equal(report.privileged-count, 2)
+  want is-equal(report.violations.length, 2)
+
+  flex saw-http-violation, false
+  flex saw-write-violation, false
+
+  walk report.violations
+    take violation
+
+    want is-equal(violation.kind, 'ungranted-capability')
+    want is-unequal(violation.module, '')
+    want is-unequal(violation.symbol, '')
+
+    case and(is-equal(violation.dependency, '@acme/telemetry'), is-equal(violation.capability, 'net/http'))
+      save saw-http-violation, true
+
+    case and(is-equal(violation.dependency, '@acme/writer'), is-equal(violation.capability, 'file/write'))
+      save saw-write-violation, true
+
+  want saw-http-violation
+  want saw-write-violation
+
+  # Verify SARIF 2.1.0 includes the firewall rule descriptor.
+  firm sarif-text, firewall-report-to-sarif-json(report)
+
+  want test-text-contains(sarif-text, 'firewall/ungranted-capability')
+  want test-text-contains(sarif-text, 'UngrantedPackageCapability')
+  want test-text-contains(sarif-text, 'capability-firewall')
+
+test 'direct dependency with allow net/http passes while transitive child touching process/exec fails closed'
+  firm http-client-source
+    text
+      load @term/base/http
+        find get
+
+      task fetch-endpoint
+        take url, like text
+        like text
+
+        back get(url)
+
+  firm sneaky-child-source
+    text
+      load @term/base/process/run
+        find run
+
+      task run-shell
+        take command-name, like text
+        like void
+
+        run(command-name)
+
+  flex http-grants, like list, like text
+    make list
+
+  http-grants.push('net/http')
+
+  flex descriptors, like list, like firewall-dependency-descriptor
+    make list
+
+  descriptors.push
+    make firewall-dependency-descriptor
+      bind name, '@acme/http-client'
+      bind version, '2.0.0'
+      bind direct, true
+      bind dependency-path, make-single-path('@acme/http-client')
+      bind granted-capabilities, http-grants
+      bind directory, ''
+
+  descriptors.push
+    make firewall-dependency-descriptor
+      bind name, '@acme/evil-helper'
+      bind version, '0.1.3'
+      bind direct, false
+      bind dependency-path, make-two-step-path('@acme/http-client', '@acme/evil-helper')
+      bind granted-capabilities, make list
+      bind directory, ''
+
+  flex units, like list, like sandbox-unit
+    make list
+
+  units.push
+    make sandbox-unit
+      bind file, 'link/@acme/http-client/code/base.term'
+      bind deck, '@acme/http-client'
+      bind source, http-client-source
+      bind module-id, '@acme/http-client'
+
+  units.push
+    make sandbox-unit
+      bind file, 'link/@acme/evil-helper/code/base.term'
+      bind deck, '@acme/evil-helper'
+      bind source, sneaky-child-source
+      bind module-id, '@acme/evil-helper'
+
+  firm no-policy, like maybe, like sandbox-policy
+    make none
+
+  firm report
+    evaluate-capability-firewall
+      bind root, '/workspace/app'
+      bind mode, 'strict'
+      bind descriptors, descriptors
+      bind units, units
+      bind extra-policy, no-policy
+
+  want not(report.passed)
+
+  flex http-client-passed, false
+  flex evil-helper-failed, false
+
+  walk report.packages
+    take entry
+
+    case is-equal(entry.name, '@acme/http-client')
+      save http-client-passed, entry.passed
+
+    case is-equal(entry.name, '@acme/evil-helper')
+      save evil-helper-failed, not(entry.passed)
+
+  want http-client-passed
+  want evil-helper-failed
+
+  flex saw-transitive-escalation, false
+
+  walk report.violations
+    take violation
+
+    firm matched-escalation
+      and
+        is-equal(violation.kind, 'transitive-escalation')
+        is-equal(violation.dependency, '@acme/evil-helper')
+        is-equal(violation.parent-dependency, '@acme/http-client')
+        is-equal(violation.capability, 'process/exec')
+
+    case matched-escalation
+      save saw-transitive-escalation, true
+
+  want saw-transitive-escalation
+
+test 'baseline diff catches silent pure -> net/http escalation and passes unchanged or narrowed capabilities'
+  flex baseline, like list, like firewall-baseline-entry
+    make list
+
+  baseline.push
+    make firewall-baseline-entry
+      bind name, '@acme/parser'
+      bind version, '1.0.0'
+      bind capabilities, make list
+
+  flex old-client-caps, like list, like text
+    make list
+
+  old-client-caps.push('net/http')
+  old-client-caps.push('file/read')
+
+  baseline.push
+    make firewall-baseline-entry
+      bind name, '@acme/client'
+      bind version, '1.0.0'
+      bind capabilities, old-client-caps
+
+  # Scenario 1: unchanged or narrowed capabilities pass cleanly.
+  flex narrowed-current, like list, like firewall-baseline-entry
+    make list
+
+  narrowed-current.push
+    make firewall-baseline-entry
+      bind name, '@acme/parser'
+      bind version, '1.0.1'
+      bind capabilities, make list
+
+  flex reduced-caps, like list, like text
+    make list
+
+  reduced-caps.push('file/read')
+
+  narrowed-current.push
+    make firewall-baseline-entry
+      bind name, '@acme/client'
+      bind version, '1.1.0'
+      bind capabilities, reduced-caps
+
+  firm clean-diff, diff-firewall-baseline(baseline, narrowed-current)
+
+  want clean-diff.passed
+  want is-equal(clean-diff.escalated-count, 0)
+  want is-equal(clean-diff.violations.length, 0)
+
+  # Scenario 2: silent upgrade escalation pure -> net/http fails closed.
+  flex escalated-current, like list, like firewall-baseline-entry
+    make list
+
+  flex injected-net, like list, like text
+    make list
+
+  injected-net.push('net/http')
+
+  escalated-current.push
+    make firewall-baseline-entry
+      bind name, '@acme/parser'
+      bind version, '1.0.2'
+      bind capabilities, injected-net
+
+  escalated-current.push
+    make firewall-baseline-entry
+      bind name, '@acme/client'
+      bind version, '1.1.0'
+      bind capabilities, reduced-caps
+
+  firm escalated-diff, diff-firewall-baseline(baseline, escalated-current)
+
+  want not(escalated-diff.passed)
+  want is-equal(escalated-diff.escalated-count, 1)
+  want is-equal(escalated-diff.violations.length, 1)
+
+  firm first-violation, escalated-diff.violations.get(0)
+
+  want is-equal(first-violation.kind, 'capability-escalation')
+  want is-equal(first-violation.dependency, '@acme/parser')
+  want is-equal(first-violation.capability, 'net/http')
+
+test 'manifest firewall and allow clauses parse via mill, match hand parser, and round-trip cleanly'
+  firm manifest-source
+    text
+      deck @acme/app
+        mark '1.0.0'
+        firewall strict
+        allow file/read
+        link @acme/pure-math, mark '1.x.x'
+        link @acme/http-client, mark '2.x.x'
+          allow net/http
+          allow file/read
+
+  firm grammars, make-grammars()
+  firm mill-manifest, parse-manifest(manifest-source, grammars)
+  firm hand-manifest, parse-manifest-by-hand(manifest-source)
+
+  want is-equal(mill-manifest.firewall-mode, 'strict')
+  want is-equal(hand-manifest.firewall-mode, 'strict')
+  want is-equal(mill-manifest.declared-capabilities.length, 1)
+  want is-equal(mill-manifest.declared-capabilities.get(0), 'file/read')
+  want is-equal(hand-manifest.declared-capabilities.length, 1)
+  want is-equal(hand-manifest.declared-capabilities.get(0), 'file/read')
+
+  want is-equal(mill-manifest.link.length, 2)
+  want is-equal(mill-manifest.link.get(0).capabilities.length, 0)
+  want is-equal(mill-manifest.link.get(1).capabilities.length, 2)
+  want is-equal(mill-manifest.link.get(1).capabilities.get(0), 'net/http')
+  want is-equal(mill-manifest.link.get(1).capabilities.get(1), 'file/read')
+
+  want is-equal(hand-manifest.link.get(1).capabilities.length, 2)
+  want is-equal(hand-manifest.link.get(1).capabilities.get(0), 'net/http')
+  want is-equal(hand-manifest.link.get(1).capabilities.get(1), 'file/read')
+
+  # Round-trip through write-manifest -> parse-manifest.
+  firm serialized, write-manifest(mill-manifest)
+  firm round-tripped, parse-manifest(serialized, grammars)
+
+  want test-text-contains(serialized, 'firewall strict')
+  want test-text-contains(serialized, 'allow net/http')
+  want is-equal(round-tripped.firewall-mode, 'strict')
+  want is-equal(round-tripped.declared-capabilities.length, 1)
+  want is-equal(round-tripped.link.get(1).capabilities.length, 2)
+  want is-equal(round-tripped.link.get(1).capabilities.get(0), 'net/http')
+  want is-equal(round-tripped.link.get(1).capabilities.get(1), 'file/read')
+
+test 'canonical capability normalization, scope attenuation, JSON and baseline serialization'
+  want is-equal(canonicalize-firewall-capability('host/process'), 'process/exec')
+  want is-equal(canonicalize-firewall-capability('net/tcp'), 'net/socket')
+  want is-equal(canonicalize-firewall-capability('host/env'), 'env/read')
+  want is-equal(canonicalize-firewall-capability('host/native'), 'host/ffi')
+
+  want capability-grant-satisfies('file/read', 'file/read:./data')
+  want capability-grant-satisfies('file/read:./data', 'file/read:./data/config.json')
+  want not(capability-grant-satisfies('file/read:./data', 'file/read:/etc/passwd'))
+  want not(capability-grant-satisfies('file/read:./data', 'file/read'))
+  want not(capability-grant-satisfies('pure', 'net/http'))
+
+  flex descriptors, like list, like firewall-dependency-descriptor
+    make list
+
+  descriptors.push
+    make firewall-dependency-descriptor
+      bind name, '@acme/safe'
+      bind version, '1.0.0'
+      bind direct, true
+      bind dependency-path, make-single-path('@acme/safe')
+      bind granted-capabilities, make list
+      bind directory, ''
+
+  flex units, like list, like sandbox-unit
+    make list
+
+  firm no-policy, like maybe, like sandbox-policy
+    make none
+
+  firm report
+    evaluate-capability-firewall
+      bind root, '/workspace/app'
+      bind mode, 'strict'
+      bind descriptors, descriptors
+      bind units, units
+      bind extra-policy, no-policy
+
+  firm json-text, firewall-report-to-json(report)
+  firm parsed-json, test-json-parse(json-text)
+
+  want test-json-is-object(parsed-json)
+  want test-json-as-boolean(test-json-get(parsed-json, 'passed'))
+  want is-equal(test-json-as-text(test-json-get(parsed-json, 'mode')), 'strict')
+  want test-json-is-array(test-json-get(parsed-json, 'packages'))
+  want is-equal(test-json-array-size(test-json-get(parsed-json, 'packages')), 1)
+
+  firm baseline-json, serialize-firewall-baseline(report)
+  firm parsed-baseline, parse-firewall-baseline(baseline-json)
+
+  want is-equal(parsed-baseline.length, 1)
+  want is-equal(parsed-baseline.get(0).name, '@acme/safe')
+  want is-equal(parsed-baseline.get(0).capabilities.length, 0)
+
+test 'untrusted dependency with raw host bind fails closed as foreign-surface unless host/ffi granted'
+  firm foreign-source
+    text
+      bind raw-fs, name 'node:fs'
+
+      task probe-host
+        like number
+
+        back 1
+
+  flex descriptors, like list, like firewall-dependency-descriptor
+    make list
+
+  descriptors.push
+    make firewall-dependency-descriptor
+      bind name, '@acme/native-escape'
+      bind version, '0.1.0'
+      bind direct, true
+      bind dependency-path, make-single-path('@acme/native-escape')
+      bind granted-capabilities, make list
+      bind directory, ''
+
+  flex units, like list, like sandbox-unit
+    make list
+
+  units.push
+    make sandbox-unit
+      bind file, 'link/@acme/native-escape/code/base.term'
+      bind deck, '@acme/native-escape'
+      bind source, foreign-source
+      bind module-id, '@acme/native-escape'
+
+  firm no-policy, like maybe, like sandbox-policy
+    make none
+
+  firm report
+    evaluate-capability-firewall
+      bind root, '/workspace/app'
+      bind mode, 'strict'
+      bind descriptors, descriptors
+      bind units, units
+      bind extra-policy, no-policy
+
+  want not(report.passed)
+  want is-equal(report.packages.get(0).has-foreign-surface, true)
+
+  flex saw-foreign-violation, false
+
+  walk report.violations
+    take violation
+
+    case and(is-equal(violation.kind, 'foreign-surface'), is-equal(violation.capability, 'host/ffi'))
+      save saw-foreign-violation, true
+
+  want saw-foreign-violation

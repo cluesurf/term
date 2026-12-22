@@ -137,6 +137,12 @@ load @term/command/work/build/project/resolving
 load @term/command/work/build/role-reading
   find make-role-reader
 
+load @term/command/work/build/wasm-browser-glue
+  find extract-wasm-glue-spec
+  find render-wasm-browser-dts
+  find render-wasm-browser-glue
+  find render-wasm-wit-sidecar
+
 load @term/command/work/cache/compile-store
   find process-cache
 
@@ -202,6 +208,18 @@ form wasm-emit-request
   link include-math-leaves, like boolean
     fall false
 
+  link release-mode, like boolean
+    fall false
+
+  link enable-gc, like boolean
+    fall false
+
+  link js-glue, like boolean
+    fall false
+
+  link wit, like boolean
+    fall false
+
 # Complete compilation and dual-decoder validation outcome for
 # `--emit wasm|wat`.
 form wasm-emit-outcome
@@ -219,6 +237,24 @@ form wasm-emit-outcome
   link errors, like list, like text
   link problems, like list, like problem-entry
   link warnings, like list, like problem-entry
+
+  link js-glue-text, like text
+    fall ''
+
+  link js-glue-dts-text, like text
+    fall ''
+
+  link js-glue-path, like text
+    fall ''
+
+  link js-glue-dts-path, like text
+    fall ''
+
+  link wit-text, like text
+    fall ''
+
+  link wit-path, like text
+    fall ''
 
 # CLI ask for `term build --emit wasm|wat --target wasm32-*`.
 form wasm-cli-ask
@@ -244,6 +280,18 @@ form wasm-cli-ask
     fall false
 
   link run-after-build, like boolean
+    fall false
+
+  link release-mode, like boolean
+    fall false
+
+  link enable-gc, like boolean
+    fall false
+
+  link js-glue, like boolean
+    fall false
+
+  link wit, like boolean
     fall false
 
 # CLI ask for `term verify --wasm <file.wasm>`.
@@ -341,25 +389,50 @@ task is-wasm-emit-mode
 
   back or(is-equal(mode, 'wasm'), is-equal(mode, 'wat'))
 
+# Whether `target-name` explicitly names a Rust-WASI target triple
+# that must route through the Rust toolchain rather than direct
+# `@term/machine` emission.
+task is-rust-wasi-triple, mark private
+  take target-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(target-name, 'wasm32-wasip1')
+      is-equal(target-name, 'wasm32-wasip2')
+      is-equal(target-name, 'wasm32-unknown-unknown')
+
 # Whether an `--emit` mode and `--target` pair dispatches
 # directly to the pure-Term `@term/machine` WebAssembly backend
 # (`--emit wat`, or `--emit wasm` paired with a `wasm32-*`
-# target). Plain `--emit wasm` without a `wasm32-*` target
-# remains on the Rust-to-WASI path.
+# profile, `--wasm-gc`, or `--js-glue`). Plain `--emit wasm`
+# without direct flags, or with Rust triples (`wasm32-wasip1`,
+# `wasm32-wasip2`, `wasm32-unknown-unknown`), remains on the
+# Rust-to-WASI path.
 task is-direct-wasm-dispatch
   take mode, like text
   take target-name, like text
+  take enable-gc, like boolean
+    fall false
+  take emit-js-glue, like boolean
+    fall false
   like boolean
 
   case is-equal(mode, 'wat')
     back true
 
+  case not(is-equal(mode, 'wasm'))
+    back false
+
+  case is-rust-wasi-triple(target-name)
+    back false
+
   case
-    and
-      is-equal(mode, 'wasm')
-      or
-        is-wasm-target(target-name)
-        starts-with(target-name, 'wasm32-')
+    or
+      enable-gc
+      emit-js-glue
+      is-wasm-target(target-name)
+      starts-with(target-name, 'wasm32-')
 
     back true
 
@@ -599,6 +672,22 @@ task resolve-wasm-entry, mark private
 
   back 'main'
 
+task sibling-path-with-extension, mark private
+  take base-path, like text
+  take extension, like text
+  like text
+
+  case is-equal(base-path, '')
+    back ''
+
+  case and(ends-with(base-path, '.wasm'), is-above(rune-count(base-path), 5))
+    back '{substring(base-path, 0, subtract(rune-count(base-path), 5))}{extension}'
+
+  case and(ends-with(base-path, '.wat'), is-above(rune-count(base-path), 4))
+    back '{substring(base-path, 0, subtract(rune-count(base-path), 4))}{extension}'
+
+  back '{base-path}{extension}'
+
 task compile-wasm-frontend
   mark private
   mark roam
@@ -616,18 +705,21 @@ task compile-wasm-frontend
   firm reader, make-role-reader(resolver-root)
   firm host-cache, process-cache(root)
 
-  firm request
+  flex request
     build-request
       bind file, file-path
       bind text, source-text
       bind resolver
-        make-project-resolver(resolver-root, 'node', install-root)
+        make-project-resolver(resolver-root, 'wasm', install-root)
       bind reader, reader
-      bind env, 'node'
+      bind env, 'wasm'
       bind finder, finder
       bind cache, compile-cache-state(host-cache)
       bind clean, compile-cache-clean(host-cache)
       bind memo, make none
+
+  save request.tree-shake
+    make some, bind value, true
 
   firm had-emit-flag, has-variable('TERM_EMIT_BUILD')
   flex previous-emit-flag, ''
@@ -757,15 +849,19 @@ task compile-term-file-to-wasm, mark roam
     make wasm-compile-options
       bind profile, profile
       bind entry-name, entry-name
-      bind emit-wat, true
+      bind emit-wat, is-equal(request.mode, 'wat')
       bind padded-slots, request.padded-slots
       bind slot-capacity, request.slot-capacity
       bind initial-memory-pages, base-options.initial-memory-pages
       bind maximum-memory-pages, base-options.maximum-memory-pages
-      bind export-all-functions, true
+      bind export-all-functions, not(request.release-mode)
       bind include-math-leaves, request.include-math-leaves
       bind include-bump-allocator, base-options.include-bump-allocator
       bind include-wasi-write, base-options.include-wasi-write
+      bind release-mode, request.release-mode
+      bind enable-gc, request.enable-gc
+      bind dead-code-eliminate, true
+      bind stackify-locals, true
 
   firm compiled-wasm, compile-statements-to-wasm(program, options)
 
@@ -778,12 +874,16 @@ task compile-term-file-to-wasm, mark roam
         bind problems, make list
         bind warnings, make list
 
+  firm strict-leb
+    and(request.release-mode, not(request.padded-slots))
+
   firm validation-options
     make wasm-validation-options
       bind profile, profile
       bind require-padded-slots, request.padded-slots
-      bind strict-minimal-leb, false
-      bind require-zero-custom-sections, false
+      bind strict-minimal-leb, strict-leb
+      bind require-zero-custom-sections, request.release-mode
+      bind allow-gc, request.enable-gc
 
   firm validation
     validate-wasm-module(compiled-wasm.binary, validation-options)
@@ -796,6 +896,47 @@ task compile-term-file-to-wasm, mark roam
         bind errors, validation.errors
         bind problems, make list
         bind warnings, make list
+
+  firm is-browser-profile, is-equal(profile-name, 'wasm32-browser')
+
+  firm wants-js-glue
+    and
+      is-equal(request.mode, 'wasm')
+      or(request.js-glue, is-browser-profile)
+
+  firm wants-wit, request.wit
+
+  flex js-glue-text, ''
+  flex js-glue-dts-text, ''
+  flex js-glue-path, ''
+  flex js-glue-dts-path, ''
+  flex wit-text, ''
+  flex wit-path, ''
+
+  case or(wants-js-glue, wants-wit)
+    firm stem, file-stem-of(file-path)
+
+    flex wasm-file-name, '{stem}.wasm'
+
+    case is-unequal(output-path, '')
+      save wasm-file-name, file-name(output-path)
+
+    firm glue-spec
+      extract-wasm-glue-spec
+        bind module-stem, stem
+        bind wasm-file-name, wasm-file-name
+        bind module-spec, validation.primary-module.module-spec
+        bind enable-gc, request.enable-gc
+
+    case wants-js-glue
+      save js-glue-text, render-wasm-browser-glue(glue-spec)
+      save js-glue-dts-text, render-wasm-browser-dts(glue-spec)
+      save js-glue-path, sibling-path-with-extension(output-path, '.mjs')
+      save js-glue-dts-path, sibling-path-with-extension(output-path, '.d.ts')
+
+    case wants-wit
+      save wit-text, render-wasm-wit-sidecar(glue-spec)
+      save wit-path, sibling-path-with-extension(output-path, '.wit')
 
   back
     make wasm-emit-outcome
@@ -813,8 +954,15 @@ task compile-term-file-to-wasm, mark roam
       bind errors, make list
       bind problems, make list
       bind warnings, make list
+      bind js-glue-text, js-glue-text
+      bind js-glue-dts-text, js-glue-dts-text
+      bind js-glue-path, js-glue-path
+      bind js-glue-dts-path, js-glue-dts-path
+      bind wit-text, wit-text
+      bind wit-path, wit-path
 
-# Write a compiled `.wasm` binary or `.wat` text file to disk.
+# Write a compiled `.wasm` binary or `.wat` text file to disk,
+# along with any generated `.mjs`, `.d.ts`, and `.wit` sidecars.
 task write-wasm-output, mark async
   take outcome, like wasm-emit-outcome
   like text
@@ -826,11 +974,35 @@ task write-wasm-output, mark async
 
   make-folder(directory(destination))
 
-  case is-equal(outcome.mode, 'wat')
-    write-text-if-changed(destination, ended-text(outcome.wat))
-    back destination
+  fork
+    case is-equal(outcome.mode, 'wat')
+      write-text-if-changed(destination, ended-text(outcome.wat))
+    miss
+      write-bytes(destination, outcome.binary, wait true)
 
-  write-bytes(destination, outcome.binary, wait true)
+  case
+    and
+      is-unequal(outcome.js-glue-path, '')
+      is-unequal(outcome.js-glue-text, '')
+
+    write-text-if-changed(outcome.js-glue-path, ended-text(outcome.js-glue-text))
+
+  case
+    and
+      is-unequal(outcome.js-glue-dts-path, '')
+      is-unequal(outcome.js-glue-dts-text, '')
+
+    write-text-if-changed
+      outcome.js-glue-dts-path
+      ended-text(outcome.js-glue-dts-text)
+
+  case
+    and
+      is-unequal(outcome.wit-path, '')
+      is-unequal(outcome.wit-text, '')
+
+    write-text-if-changed(outcome.wit-path, ended-text(outcome.wit-text))
+
   back destination
 
 # ---- CLI dispatch entrypoints dispatched from `line/base.term` ----
@@ -874,6 +1046,10 @@ task execute-emit-wasm
       bind padded-slots, ask.padded-slots
       bind slot-capacity, ask.slot-capacity
       bind include-math-leaves, ask.include-math-leaves
+      bind release-mode, ask.release-mode
+      bind enable-gc, ask.enable-gc
+      bind js-glue, ask.js-glue
+      bind wit, ask.wit
 
   firm outcome, compile-term-file-to-wasm(request)
 
@@ -927,6 +1103,12 @@ task execute-emit-wasm
 
   fields.push(location(show-path(outcome.output-path, ask.root)))
   fields.push(field('target', outcome.target-name))
+
+  case is-unequal(outcome.js-glue-path, '')
+    fields.push(field('js-glue', show-path(outcome.js-glue-path, ask.root)))
+
+  case is-unequal(outcome.wit-path, '')
+    fields.push(field('wit', show-path(outcome.wit-path, ask.root)))
 
   firm item
     make-cli-item

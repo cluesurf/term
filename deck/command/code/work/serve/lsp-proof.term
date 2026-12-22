@@ -1,0 +1,2059 @@
+# Live Proof View (`term/proofState`, `$/term/proofGoal`),
+# obligation summaries, rule/hold hover counterexamples, and
+# typed-hole hover guidance for `term serve language`.
+#
+# Built directly over `@term/compiler/check/tactic/context` and
+# `@term/command/work/hold/prove-flags` with zero `@term/language-server`
+# dependencies.
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/boolean
+  find not
+
+load @term/base/float
+  find to-decimal, name lsp-proof-to-decimal
+
+load @term/base/text
+  find starts-with
+  find contains, name lsp-proof-text-contains
+  find substring
+  find split
+  find trim
+  find index-of
+  find rune-count
+
+load @term/base/json
+  find make-object, name lsp-proof-json-object
+  find make-array, name lsp-proof-json-array
+  find set-field, name lsp-proof-json-set
+  find push-item, name lsp-proof-json-push
+  find from-text, name lsp-proof-json-text
+  find from-number, name lsp-proof-json-number
+  find from-boolean, name lsp-proof-json-boolean
+
+load @term/command/context-slice
+  find written-name, name lsp-proof-written-name
+
+load @term/command/work/hold/prove-flags
+  find extract-counterexample-bindings
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+  find span
+  find fix
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+  find proof
+  find function-param
+  find universal
+  find hold-origin
+  find type, name lsp-proof-surface-type
+
+load @term/compiler/compile/type-text
+  find show-type, name lsp-proof-show-type
+
+load @term/compiler/compile/program/entry
+  find compile-result
+
+load @term/compiler/compile/program/proofs
+  find proofs-obligations
+
+load @term/compiler/compile/loading
+  find source, name lsp-proof-module-source
+
+load @term/compiler/compile/loading-parses
+  find parse-memo
+  find parse-remembered
+
+load @term/compiler/compile/minting
+  find mill, name lsp-proof-mill
+
+load @term/compiler/check/explain
+  find print-expression
+
+load @term/compiler/check/hold/reach
+  find failed-obligation
+
+load @term/compiler/check/spec-quality
+  find counterexample-witness-binding
+
+load @term/compiler/check/kernel/arena
+  find quantity
+  find kernel-arena
+  find make-kernel-arena
+  find make-kernel-environment
+  find make-simple-constant
+  find fresh-free-variable-id
+  find get-node
+  find get-string
+
+load @term/compiler/check/index/registry
+  find make-rule-registry
+  find register-rule-set
+
+load @term/compiler/check/tactic/context
+  find local-entry
+  find goal-handle
+  find make-meta-context
+  find start-proof-state
+  find get-metavariable-entry
+  find record-line-snapshot
+  find get-line-snapshot
+
+# Document-level obligation summary extracted from `compile-result`.
+form document-obligation-summary
+  link total, like number
+  link proven, like number
+  link failed, like list, like failed-obligation
+
+# Lightweight symbol info passed from `lsp.term` for typed-hole
+# candidate lookup without circular imports.
+form hole-scope-candidate
+  link name, like text
+  link kind, like text
+  link owner, like text
+  link type-name, like text
+  link detail, like text
+
+# One resolved hypothesis entry for a rule or proof goal.
+form lsp-proof-hypothesis
+  link name, like text
+  link kind, like text
+  link statement, like text
+
+# Evaluated status, detail, and counterexample witnesses for one
+# rule declaration.
+form rule-proof-verdict
+  link status, like text
+  link gutter, like text
+  link detail, like text
+  link witnesses, like list, like counterexample-witness-binding
+  link failed-obligations, like list, like failed-obligation
+
+# ---- 1. JSON & Coordinate Helpers ----
+
+task lsp-proof-clamp
+  mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back 0
+
+  back value
+
+task lsp-proof-position-json
+  mark private
+  take line, like number
+  take character, like number
+  like dynamic
+
+  flex point, lsp-proof-json-object()
+  save point
+    lsp-proof-json-set
+      point
+      'line'
+      lsp-proof-json-number(lsp-proof-to-decimal(lsp-proof-clamp(line)))
+  save point
+    lsp-proof-json-set
+      point
+      'character'
+      lsp-proof-json-number(lsp-proof-to-decimal(lsp-proof-clamp(character)))
+
+  back point
+
+task lsp-proof-span-to-range
+  mark private
+  take location, like span
+  like dynamic
+
+  flex start-line, lsp-proof-clamp(location.start.line)
+  flex start-character, lsp-proof-clamp(location.start.column)
+  flex end-line, lsp-proof-clamp(location.end.line)
+  flex end-character, lsp-proof-clamp(location.end.column)
+  firm inverted
+    or
+      is-below(end-line, start-line)
+      and
+        is-equal(end-line, start-line)
+        is-below(end-character, start-character)
+
+  case inverted
+    save end-line, start-line
+    save end-character, start-character
+
+  flex record, lsp-proof-json-object()
+  save record
+    lsp-proof-json-set(record, 'start', lsp-proof-position-json(start-line, start-character))
+  save record
+    lsp-proof-json-set(record, 'end', lsp-proof-position-json(end-line, end-character))
+
+  back record
+
+task lsp-proof-position-in-span
+  mark private
+  take location, like span
+  take line-number, like number
+  take character, like number
+  like boolean
+
+  firm after-start
+    or
+      is-above(line-number, location.start.line)
+      and
+        is-equal(line-number, location.start.line)
+        is-minimum(character, location.start.column)
+
+  case not(after-start)
+    back false
+
+  back
+    or
+      is-below(line-number, location.end.line)
+      and
+        is-equal(line-number, location.end.line)
+        is-maximum(character, location.end.column)
+
+task lsp-proof-format-type-short
+  mark private
+  take maybe-type, like maybe, like lsp-proof-surface-type
+  like text
+
+  sift maybe-type
+    case none
+      back 'value'
+    case some
+      take resolved
+      back lsp-proof-show-type(resolved)
+
+task format-hold-origin
+  mark private
+  take origin, like hold-origin
+  like text
+
+  sift origin
+    case must
+      back 'must'
+    case need
+      back 'need'
+    case keep-entry
+      back 'keep-entry'
+    case keep-turn
+      back 'keep-turn'
+    case down
+      back 'down'
+    case index
+      back 'index'
+    case zero
+      back 'zero'
+    case ends
+      back 'ends'
+    case width
+      back 'width'
+    case given
+      back 'given'
+
+# ---- 2. Obligation Extraction & Rule Counting ----
+
+# Extract the tier-0 obligation tally from `compiled.obligations`
+# safely across all backends.
+task extract-document-obligations
+  take compiled, like compile-result
+  like document-obligation-summary
+
+  flex total, 0
+  flex proven, 0
+  flex failed, like list, like failed-obligation
+    make list
+  flex raw-tally, compiled.obligations
+
+  sift raw-tally
+    case proofs-obligations
+      save total, raw-tally.total
+      save proven, raw-tally.proven
+
+      walk raw-tally.failed
+        take failure
+        failed.push(failure)
+
+    miss
+      firm ignored-tally, 0
+
+  back
+    make document-obligation-summary
+      bind total, total
+      bind proven, proven
+      bind failed, failed
+
+# Count top-level `rule` / `claim` declarations in `program`.
+task document-rule-count
+  take program, like list, like statement
+  like number
+
+  flex count, 0
+
+  walk program
+    take current
+
+    sift current
+      case function
+        take claim
+        take theorem
+
+        case or(claim, theorem)
+          save count, add(count, 1)
+
+      miss
+        firm ignored-decl, 0
+
+  back count
+
+# ---- 3. Counterexample & Rule Verdict Evaluation ----
+
+task parse-fallback-counterexamples
+  mark private
+  take detail, like text
+  like list, like counterexample-witness-binding
+
+  flex bindings, like list, like counterexample-witness-binding
+    make list
+  flex tail, ''
+
+  fork
+    case starts-with(detail, 'this rule is FALSE: at ')
+      save tail, substring(detail, 23, rune-count(detail))
+    case starts-with(detail, 'this rule is FALSE where ')
+      save tail, substring(detail, 25, rune-count(detail))
+    miss
+      back bindings
+
+  firm stop-paren, index-of(tail, ' (', 0)
+
+  case is-minimum(stop-paren, 0)
+    save tail, substring(tail, 0, stop-paren)
+
+  firm stop-newline, index-of(tail, '\n', 0)
+
+  case is-minimum(stop-newline, 0)
+    save tail, substring(tail, 0, stop-newline)
+
+  walk split(tail, ',')
+    take chunk
+    firm trimmed-chunk, trim(chunk)
+    firm equals-at, index-of(trimmed-chunk, '=', 0)
+
+    case is-above(equals-at, 0)
+      firm variable-name, trim(substring(trimmed-chunk, 0, equals-at))
+      firm variable-value
+        trim(substring(trimmed-chunk, add(equals-at, 1), rune-count(trimmed-chunk)))
+
+      case and(is-unequal(variable-name, ''), is-unequal(variable-value, ''))
+        bindings.push
+          make counterexample-witness-binding
+            bind parameter-name, variable-name
+            bind value-literal, variable-value
+
+  back bindings
+
+task collect-counterexample-witnesses
+  mark private
+  take detail, like text
+  like list, like counterexample-witness-binding
+
+  case is-equal(detail, '')
+    flex empty-witnesses, like list, like counterexample-witness-binding
+      make list
+
+    back empty-witnesses
+
+  firm primary, extract-counterexample-bindings(detail)
+
+  case is-above(primary.length, 0)
+    back primary
+
+  back parse-fallback-counterexamples(detail)
+
+task format-witness-summary
+  mark private
+  take witnesses, like list, like counterexample-witness-binding
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  walk witnesses
+    take binding
+    parts.push('{binding.parameter-name} = {binding.value-literal}')
+
+  back parts.join(', ')
+
+task is-refutation-diagnostic
+  mark private
+  take item, like diagnostic
+  like boolean
+
+  firm matches-prefix, starts-with(item.message, 'this rule is FALSE')
+  firm is-proof-code, or(is-equal(item.code, 8), is-equal(item.code, 15))
+
+  back and(is-proof-code, matches-prefix)
+
+task has-non-proof-file-errors
+  mark private
+  take diagnostics, like list, like diagnostic
+  like boolean
+
+  walk diagnostics
+    take item
+
+    case is-equal(item.severity, make error)
+      firm is-other
+        and
+          is-unequal(item.code, 8)
+          is-unequal(item.code, 15)
+
+      case is-other
+        back true
+
+  back false
+
+task evaluate-rule-verdict
+  mark private
+  take rule-name, like text
+  take rule-span, like span
+  take rule-open, like boolean
+  take other-errors, like boolean
+  take diagnostics, like list, like diagnostic
+  take failed-obligations, like list, like failed-obligation
+  like rule-proof-verdict
+
+  flex status, 'proved'
+  flex detail, ''
+  flex found-refuted, false
+  flex found-open, false
+  flex matching-obligations, like list, like failed-obligation
+    make list
+  firm clean-rule-name, lsp-proof-written-name(rule-name)
+
+  walk failed-obligations
+    take failure
+    firm task-matches
+      or
+        is-equal(failure.task, rule-name)
+        is-equal(lsp-proof-written-name(failure.task), clean-rule-name)
+    firm span-matches
+      lsp-proof-position-in-span
+        rule-span
+        failure.diagnostic.span.start.line
+        failure.diagnostic.span.start.column
+
+    case or(task-matches, span-matches)
+      matching-obligations.push(failure)
+
+      case is-refutation-diagnostic(failure.diagnostic)
+        case not(found-refuted)
+          save found-refuted, true
+          save status, 'refuted'
+          save detail, failure.diagnostic.message
+
+      case and(not(found-refuted), not(found-open))
+        save found-open, true
+        save status, 'open'
+        save detail, failure.diagnostic.message
+
+  walk diagnostics
+    take item
+    firm inside
+      lsp-proof-position-in-span(rule-span, item.span.start.line, item.span.start.column)
+
+    case inside
+      firm is-proof-code, or(is-equal(item.code, 8), is-equal(item.code, 15))
+
+      case is-refutation-diagnostic(item)
+        case not(found-refuted)
+          save found-refuted, true
+          save status, 'refuted'
+          save detail, item.message
+
+      case and(is-proof-code, not(found-refuted), not(found-open))
+        save found-open, true
+        save status, 'open'
+        save detail, item.message
+
+  case and(not(found-refuted), not(found-open))
+    fork
+      case rule-open
+        save status, 'open'
+        save detail, 'mark open'
+      case other-errors
+        save status, 'open'
+        save detail, 'not checked: the file has other errors'
+      miss
+        save status, 'proved'
+
+  flex gutter, '○ open'
+
+  sift status
+    case 'proved'
+      save gutter, '✓ proved'
+    case 'refuted'
+      save gutter, '✗ refuted'
+    miss
+      save gutter, '○ open'
+
+  firm witnesses, collect-counterexample-witnesses(detail)
+
+  back
+    make rule-proof-verdict
+      bind status, status
+      bind gutter, gutter
+      bind detail, detail
+      bind witnesses, witnesses
+      bind failed-obligations, matching-obligations
+
+task extract-rule-hypotheses
+  mark private
+  take parameters, like list, like function-param
+  take preconditions, like list, like expression
+  take rule-universals, like list, like universal
+  like list, like lsp-proof-hypothesis
+
+  flex hypotheses, like list, like lsp-proof-hypothesis
+    make list
+
+  walk parameters
+    take parameter
+    firm type-text, lsp-proof-format-type-short(parameter.type)
+
+    hypotheses.push
+      make lsp-proof-hypothesis
+        bind name, parameter.name
+        bind kind, 'seat'
+        bind statement, '{parameter.name}: {type-text}'
+
+  flex premise-index, 0
+
+  walk preconditions
+    take premise-expression
+
+    hypotheses.push
+      make lsp-proof-hypothesis
+        bind name, 'premise-{premise-index}'
+        bind kind, 'premise'
+        bind statement, print-expression(premise-expression, 0)
+
+    save premise-index, add(premise-index, 1)
+
+  walk rule-universals
+    take item
+
+    hypotheses.push
+      make lsp-proof-hypothesis
+        bind name, item.name
+        bind kind, 'universal'
+        bind statement, print-expression(item.expr, 0)
+
+  back hypotheses
+
+task witnesses-to-json
+  mark private
+  take witnesses, like list, like counterexample-witness-binding
+  like dynamic
+
+  flex array, lsp-proof-json-array()
+
+  walk witnesses
+    take binding
+    flex entry, lsp-proof-json-object()
+    save entry, lsp-proof-json-set(entry, 'variable', lsp-proof-json-text(binding.parameter-name))
+    save entry, lsp-proof-json-set(entry, 'value', lsp-proof-json-text(binding.value-literal))
+    save array, lsp-proof-json-push(array, entry)
+
+  back array
+
+# ---- 4. `term/proofState` Builder ----
+
+# Build the enriched `term/proofState` payload with structured
+# hypotheses, counterexample bindings from `extract-counterexample-bindings`,
+# and tier-0 obligation summaries.
+task build-proof-state-json
+  take uri, like text
+  take program, like list, like statement
+  take diagnostics, like list, like diagnostic
+  take obligation-total, like number
+  take obligation-proven, like number
+  take failed-obligations, like list, like failed-obligation
+  take has-cursor, like boolean
+  take cursor-line, like number
+  take cursor-character, like number
+  like dynamic
+
+  firm other-errors, has-non-proof-file-errors(diagnostics)
+  flex goals, lsp-proof-json-array()
+  flex solved-count, 0
+  flex total-count, 0
+  flex focused-rule, ''
+
+  walk program
+    take current
+
+    sift current
+      case function
+        take name
+        take params
+        take have, name preconditions
+        take universals, name rule-universals
+        take claim
+        take theorem
+        take open, name rule-open
+        take span, name rule-span
+
+        case or(claim, theorem)
+          save total-count, add(total-count, 1)
+          firm display-name, lsp-proof-written-name(name)
+
+          case and(has-cursor, lsp-proof-position-in-span(rule-span, cursor-line, cursor-character))
+            save focused-rule, display-name
+
+          firm verdict
+            evaluate-rule-verdict
+              bind rule-name, name
+              bind rule-span, rule-span
+              bind rule-open, rule-open
+              bind other-errors, other-errors
+              bind diagnostics, diagnostics
+              bind failed-obligations, failed-obligations
+
+          case is-equal(verdict.status, 'proved')
+            save solved-count, add(solved-count, 1)
+
+          flex goal-json, lsp-proof-json-object()
+          save goal-json, lsp-proof-json-set(goal-json, 'name', lsp-proof-json-text(display-name))
+          save goal-json, lsp-proof-json-set(goal-json, 'status', lsp-proof-json-text(verdict.status))
+          save goal-json, lsp-proof-json-set(goal-json, 'gutter', lsp-proof-json-text(verdict.gutter))
+
+          case is-unequal(verdict.detail, '')
+            save goal-json
+              lsp-proof-json-set(goal-json, 'detail', lsp-proof-json-text(verdict.detail))
+
+          firm hypotheses, extract-rule-hypotheses(params, preconditions, rule-universals)
+          flex hypotheses-json, lsp-proof-json-array()
+
+          walk hypotheses
+            take hypothesis
+            flex hypothesis-object, lsp-proof-json-object()
+            save hypothesis-object
+              lsp-proof-json-set(hypothesis-object, 'name', lsp-proof-json-text(hypothesis.name))
+            save hypothesis-object
+              lsp-proof-json-set(hypothesis-object, 'kind', lsp-proof-json-text(hypothesis.kind))
+            save hypothesis-object
+              lsp-proof-json-set
+                hypothesis-object
+                'statement'
+                lsp-proof-json-text(hypothesis.statement)
+            save hypotheses-json, lsp-proof-json-push(hypotheses-json, hypothesis-object)
+
+          save goal-json, lsp-proof-json-set(goal-json, 'hypotheses', hypotheses-json)
+
+          case is-above(verdict.witnesses.length, 0)
+            firm summary-text, format-witness-summary(verdict.witnesses)
+            save goal-json
+              lsp-proof-json-set(goal-json, 'counterexample', witnesses-to-json(verdict.witnesses))
+            save goal-json
+              lsp-proof-json-set
+                goal-json
+                'explanation'
+                lsp-proof-json-text('Rule "{display-name}" fails when {summary-text}.')
+
+          flex obligation-failures-json, lsp-proof-json-array()
+
+          walk verdict.failed-obligations
+            take failure
+            flex failure-object, lsp-proof-json-object()
+            save failure-object
+              lsp-proof-json-set
+                failure-object
+                'origin'
+                lsp-proof-json-text(format-hold-origin(failure.origin))
+            save failure-object
+              lsp-proof-json-set
+                failure-object
+                'ordinal'
+                lsp-proof-json-number(lsp-proof-to-decimal(failure.ordinal))
+            save failure-object
+              lsp-proof-json-set
+                failure-object
+                'message'
+                lsp-proof-json-text(failure.diagnostic.message)
+            save obligation-failures-json
+              lsp-proof-json-push(obligation-failures-json, failure-object)
+
+          flex goal-obligations, lsp-proof-json-object()
+          save goal-obligations
+            lsp-proof-json-set(goal-obligations, 'status', lsp-proof-json-text(verdict.status))
+          save goal-obligations
+            lsp-proof-json-set(goal-obligations, 'failed', obligation-failures-json)
+          save goal-json, lsp-proof-json-set(goal-json, 'obligations', goal-obligations)
+          save goal-json
+            lsp-proof-json-set(goal-json, 'range', lsp-proof-span-to-range(rule-span))
+          save goals, lsp-proof-json-push(goals, goal-json)
+
+      miss
+        firm ignored-stmt, 0
+
+  flex obligation-summary, lsp-proof-json-object()
+  save obligation-summary
+    lsp-proof-json-set
+      obligation-summary
+      'total'
+      lsp-proof-json-number(lsp-proof-to-decimal(obligation-total))
+  save obligation-summary
+    lsp-proof-json-set
+      obligation-summary
+      'proven'
+      lsp-proof-json-number(lsp-proof-to-decimal(obligation-proven))
+  save obligation-summary
+    lsp-proof-json-set
+      obligation-summary
+      'failed'
+      lsp-proof-json-number(lsp-proof-to-decimal(failed-obligations.length))
+
+  flex result, lsp-proof-json-object()
+  save result, lsp-proof-json-set(result, 'uri', lsp-proof-json-text(uri))
+  save result, lsp-proof-json-set(result, 'goals', goals)
+  save result
+    lsp-proof-json-set(result, 'solved', lsp-proof-json-number(lsp-proof-to-decimal(solved-count)))
+  save result
+    lsp-proof-json-set(result, 'total', lsp-proof-json-number(lsp-proof-to-decimal(total-count)))
+  save result
+    lsp-proof-json-set(result, 'done', lsp-proof-json-boolean(is-equal(solved-count, total-count)))
+  save result, lsp-proof-json-set(result, 'obligations', obligation-summary)
+
+  case is-unequal(focused-rule, '')
+    save result, lsp-proof-json-set(result, 'focus', lsp-proof-json-text(focused-rule))
+
+  back result
+
+# ---- 5. `$/term/proofGoal` Cursor-Line Goal Snapshots ----
+
+task render-kernel-label
+  mark private
+  take arena, like kernel-arena
+  take term-id, like number
+  like text
+
+  sift get-node(arena, term-id)
+    case constant
+      take name-id
+      back get-string(arena, name-id)
+    miss
+      back ''
+
+task find-first-hold-statement
+  mark private
+  mark roam
+  take body, like list, like statement
+  like maybe, like statement
+
+  walk body
+    take item
+
+    sift item
+      case hold
+        back make some, item
+      case if
+        take branches
+
+        walk branches
+          take branch
+
+          sift find-first-hold-statement(branch.body)
+            case some
+              take found
+              back make some, found
+            case none
+              firm skipped-branch, 0
+
+      miss
+        firm skipped-statement, 0
+
+  flex no-hold, like maybe, like statement
+    make none
+
+  back no-hold
+
+task flatten-proof-steps
+  mark private
+  mark roam
+  take raw-steps, like list, like proof
+  take collected, like list, like proof
+  like void
+
+  walk raw-steps
+    take step
+
+    fork
+      case and(is-equal(step.head, 'show'), is-above(step.children.length, 0))
+        flatten-proof-steps(step.children, collected)
+      miss
+        collected.push(step)
+
+task is-closing-tactic-name
+  mark private
+  take tactic-head, like text
+  like boolean
+
+  sift tactic-head
+    case 'hammer-algebra'
+      back true
+    case 'close-by-ring'
+      back true
+    case 'close-by-linear'
+      back true
+    case 'close-by-decide'
+      back true
+    case 'ring'
+      back true
+    case 'linear'
+      back true
+    case 'decide'
+      back true
+    case 'grind'
+      back true
+    case 'prove'
+      back true
+    case 'same'
+      back true
+    case 'absurd'
+      back true
+    case 'link'
+      back true
+    case 'exact'
+      back true
+    case 'melt'
+      back true
+    case 'calm'
+      back true
+    case 'seek'
+      back true
+    case 'back'
+      back true
+    miss
+      back false
+
+task suggest-proof-tactic
+  mark private
+  take remaining-goals, like number
+  take goal-text, like text
+  take hypotheses, like list, like lsp-proof-hypothesis
+  like text
+
+  case is-equal(remaining-goals, 0)
+    back ''
+
+  walk hypotheses
+    take hypothesis
+
+    case lsp-proof-text-contains(hypothesis.name, 'induction-hypothesis')
+      back 'turn {hypothesis.name}'
+
+    case lsp-proof-text-contains(hypothesis.statement, '=')
+      back 'turn {hypothesis.name}'
+
+  firm has-algebra
+    or
+      lsp-proof-text-contains(goal-text, '+')
+      lsp-proof-text-contains(goal-text, '*')
+
+  case has-algebra
+    back 'ring'
+
+  firm has-order
+    or
+      lsp-proof-text-contains(goal-text, '<')
+      lsp-proof-text-contains(goal-text, '>')
+
+  case has-order
+    back 'linear'
+
+  case lsp-proof-text-contains(goal-text, '=')
+    back 'simplify'
+
+  back 'decide'
+
+task recover-unlowered-rule-program
+  mark private
+  take file-path, like text
+  take content, like text
+  take memo, like parse-memo
+  take role-name, like text
+  take lean-flag, like boolean
+  like list, like statement
+
+  flex recovered, like list, like statement
+    make list
+
+  fork
+    mark unsafe
+    firm parsed
+      parse-remembered
+        memo
+        make lsp-proof-module-source
+          bind file, file-path
+          bind text, content
+
+    case parsed.ok
+      flex role-option, like maybe, like text
+        make none
+
+      case is-unequal(role-name, '')
+        save role-option, make some, role-name
+
+      firm milled, lsp-proof-mill(parsed.tree, file-path, role-option, lean-flag)
+
+      case milled.ok
+        save recovered, milled.program
+
+  halt take
+    take ignored
+    firm ignored-recover, 0
+
+  back recovered
+
+# Compute the live `$/term/proofGoal` cursor-line snapshot backed
+# directly by `check/tactic/context` (`record-line-snapshot` and
+# `get-line-snapshot`).
+task build-proof-goal-json
+  take uri, like text
+  take file-path, like text
+  take content, like text
+  take program, like list, like statement
+  take diagnostics, like list, like diagnostic
+  take failed-obligations, like list, like failed-obligation
+  take memo, like parse-memo
+  take role-name, like text
+  take lean-flag, like boolean
+  take cursor-line, like number
+  take cursor-character, like number
+  like dynamic
+
+  firm arena, make-kernel-arena()
+  firm kernel-environment, make-kernel-environment()
+  firm rules, make-rule-registry()
+
+  walk program
+    take item
+
+    sift item
+      case roll
+        take name, name roll-name
+        take like, name roll-like
+
+        case is-equal(roll-like, 'rule-set')
+          register-rule-set(rules, roll-name)
+
+      miss
+        firm ignored-roll, 0
+
+  firm other-errors, has-non-proof-file-errors(diagnostics)
+  flex found-rule, false
+  flex found-name, ''
+  flex goal-text, ''
+  flex rule-start-line, 0
+  flex raw-steps, like list, like proof
+    make list
+  flex initial-locals, like list, like local-entry
+    make list
+  flex hypotheses, like list, like lsp-proof-hypothesis
+    make list
+  flex rule-status, 'none'
+  flex rule-detail, ''
+  flex rule-witnesses, like list, like counterexample-witness-binding
+    make list
+
+  walk program
+    take item
+
+    sift item
+      case function
+        take name, name function-name
+        take params, name function-parameters
+        take body, name function-body
+        take have, name function-preconditions
+        take universals, name function-universals
+        take span, name function-span
+        take claim, name function-claim
+        take theorem, name function-theorem
+        take axiom, name function-axiom
+        take open, name function-open
+
+        firm is-proof-decl, or(function-claim, function-theorem, function-axiom)
+        firm line-inside
+          and
+            is-minimum(cursor-line, function-span.start.line)
+            is-maximum(cursor-line, function-span.end.line)
+
+        case and(is-proof-decl, line-inside)
+          save found-rule, true
+          save found-name, lsp-proof-written-name(function-name)
+          save rule-start-line, function-span.start.line
+          save hypotheses
+            extract-rule-hypotheses
+              bind parameters, function-parameters
+              bind preconditions, function-preconditions
+              bind rule-universals, function-universals
+
+          firm verdict
+            evaluate-rule-verdict
+              bind rule-name, function-name
+              bind rule-span, function-span
+              bind rule-open, function-open
+              bind other-errors, other-errors
+              bind diagnostics, diagnostics
+              bind failed-obligations, failed-obligations
+
+          save rule-status, verdict.status
+          save rule-detail, verdict.detail
+          save rule-witnesses, verdict.witnesses
+
+          walk function-parameters
+            take parameter
+            firm type-text, lsp-proof-format-type-short(parameter.type)
+            firm type-id, make-simple-constant(arena, type-text)
+            firm free-id, fresh-free-variable-id(arena)
+            flex no-value, like maybe, like number
+              make none
+
+            initial-locals.push
+              make local-entry
+                bind free-id, free-id
+                bind name, parameter.name
+                bind type-id, type-id
+                bind value-id, no-value
+                bind binder-quantity, make many
+
+          flex hold-option, find-first-hold-statement(function-body)
+
+          # When draft mode lowered a refuted or open rule body to
+          # a draft hole, recover the original `hold` and tactic
+          # tree from the cached parse memo so `$/term/proofGoal`
+          # still shows the exact goal and tactic trace.
+          sift hold-option
+            case none
+              firm recovered
+                recover-unlowered-rule-program
+                  bind file-path, file-path
+                  bind content, content
+                  bind memo, memo
+                  bind role-name, role-name
+                  bind lean-flag, lean-flag
+
+              walk recovered
+                take orig-stmt
+
+                sift orig-stmt
+                  case function
+                    take name, name orig-name
+                    take body, name orig-body
+
+                    case is-equal(lsp-proof-written-name(orig-name), found-name)
+                      save hold-option, find-first-hold-statement(orig-body)
+                      halt
+
+                  miss
+                    firm ignored-orig, 0
+
+            case some
+              firm already-present, 0
+
+          sift hold-option
+            case some
+              take hold-stmt
+
+              sift hold-stmt
+                case hold
+                  take expr, name hold-expression
+                  take proof, name hold-proof
+                  save goal-text, print-expression(hold-expression, 0)
+                  save raw-steps, hold-proof
+                miss
+                  firm ignored-hold, 0
+
+            case none
+              firm no-hold-present, 0
+
+          halt
+
+      case hold
+        take name, name hold-name
+        take expr, name hold-expression
+        take proof, name hold-proof
+        take span, name hold-span
+
+        firm line-inside
+          and
+            is-minimum(cursor-line, hold-span.start.line)
+            is-maximum(cursor-line, hold-span.end.line)
+
+        case line-inside
+          save found-rule, true
+          save found-name, hold-name
+          save rule-start-line, hold-span.start.line
+          save goal-text, print-expression(hold-expression, 0)
+          save raw-steps, hold-proof
+          firm verdict
+            evaluate-rule-verdict
+              bind rule-name, hold-name
+              bind rule-span, hold-span
+              bind rule-open, false
+              bind other-errors, other-errors
+              bind diagnostics, diagnostics
+              bind failed-obligations, failed-obligations
+
+          save rule-status, verdict.status
+          save rule-detail, verdict.detail
+          save rule-witnesses, verdict.witnesses
+          halt
+
+      miss
+        firm ignored-top, 0
+
+  case not(found-rule)
+    flex empty-answer, lsp-proof-json-object()
+    save empty-answer, lsp-proof-json-set(empty-answer, 'uri', lsp-proof-json-text(uri))
+    save empty-answer
+      lsp-proof-json-set
+        empty-answer
+        'line'
+        lsp-proof-json-number(lsp-proof-to-decimal(cursor-line))
+    save empty-answer, lsp-proof-json-set(empty-answer, 'found', lsp-proof-json-boolean(false))
+    save empty-answer, lsp-proof-json-set(empty-answer, 'rule', lsp-proof-json-text(''))
+    save empty-answer, lsp-proof-json-set(empty-answer, 'status', lsp-proof-json-text('none'))
+    save empty-answer, lsp-proof-json-set(empty-answer, 'locals', lsp-proof-json-array())
+    save empty-answer, lsp-proof-json-set(empty-answer, 'hypotheses', lsp-proof-json-array())
+    save empty-answer, lsp-proof-json-set(empty-answer, 'goal', lsp-proof-json-text(''))
+    save empty-answer, lsp-proof-json-set(empty-answer, 'goals', lsp-proof-json-array())
+    save empty-answer
+      lsp-proof-json-set
+        empty-answer
+        'remainingGoals'
+        lsp-proof-json-number(lsp-proof-to-decimal(0))
+    save empty-answer, lsp-proof-json-set(empty-answer, 'tacticHistory', lsp-proof-json-array())
+    save empty-answer
+      lsp-proof-json-set(empty-answer, 'suggestedNextTactic', lsp-proof-json-text(''))
+
+    back empty-answer
+
+  firm goal-type-id, make-simple-constant(arena, goal-text)
+  firm context, make-meta-context(kernel-environment, arena, rules)
+  firm state, start-proof-state(context, goal-type-id)
+
+  sift get-metavariable-entry(state.context, state.root-goal.metavariable-id)
+    case some
+      take root-entry
+      save root-entry.locals, initial-locals
+    case none
+      firm ignored-root, 0
+
+  record-line-snapshot(state, rule-start-line, 'goal', state.goals.length, goal-text)
+
+  flex recorded-lines, like list, like number
+    make list
+  recorded-lines.push(rule-start-line)
+
+  flex steps, like list, like proof
+    make list
+
+  flatten-proof-steps(raw-steps, steps)
+
+  walk steps
+    take step
+    firm step-line, step.span.start.line
+    firm goals-before, state.goals.length
+    firm detail, step.arg
+
+    case is-equal(step.head, 'simplify')
+      sift get-metavariable-entry(state.context, state.root-goal.metavariable-id)
+        case some
+          take entry
+          flex next-label, 'simplified({goal-text})'
+
+          case is-unequal(detail, '')
+            save next-label, 'simplified[{detail}]({goal-text})'
+
+          save entry.type-id, make-simple-constant(arena, next-label)
+        case none
+          firm ignored-simplify, 0
+
+    case and(is-closing-tactic-name(step.head), is-above(state.goals.length, 0))
+      flex cleared-goals, like list, like goal-handle
+        make list
+
+      save state.goals, cleared-goals
+
+    record-line-snapshot(state, step-line, step.head, goals-before, detail)
+    recorded-lines.push(step-line)
+
+  flex lookup-line, rule-start-line
+
+  walk recorded-lines
+    take recorded-line
+    firm best-so-far
+      and
+        is-maximum(recorded-line, cursor-line)
+        is-minimum(recorded-line, lookup-line)
+
+    case best-so-far
+      save lookup-line, recorded-line
+
+  flex locals-json, lsp-proof-json-array()
+  flex trace-json, lsp-proof-json-array()
+  flex result-goal-type, goal-text
+  flex result-remaining, state.goals.length
+
+  sift get-line-snapshot(state, lookup-line)
+    case some
+      take snapshot
+      save result-remaining, snapshot.remaining-goals
+
+      sift snapshot.active-goal-type
+        case some
+          take active-id
+          save result-goal-type, render-kernel-label(arena, active-id)
+        case none
+          save result-goal-type, 'no goals'
+
+      walk snapshot.active-locals
+        take local-item
+        flex loc-obj, lsp-proof-json-object()
+        save loc-obj, lsp-proof-json-set(loc-obj, 'name', lsp-proof-json-text(local-item.name))
+        save loc-obj
+          lsp-proof-json-set
+            loc-obj
+            'type'
+            lsp-proof-json-text(render-kernel-label(arena, local-item.type-id))
+        save locals-json, lsp-proof-json-push(locals-json, loc-obj)
+
+      flex trace-index, 0
+
+      walk state.context.trace
+        take trace-entry
+
+        case is-below(trace-index, snapshot.trace-count)
+          flex trace-obj, lsp-proof-json-object()
+          save trace-obj
+            lsp-proof-json-set
+              trace-obj
+              'line'
+              lsp-proof-json-number(lsp-proof-to-decimal(trace-entry.line-number))
+          save trace-obj
+            lsp-proof-json-set(trace-obj, 'tactic', lsp-proof-json-text(trace-entry.tactic-name))
+          save trace-obj
+            lsp-proof-json-set
+              trace-obj
+              'goalsBefore'
+              lsp-proof-json-number(lsp-proof-to-decimal(trace-entry.goals-before))
+          save trace-obj
+            lsp-proof-json-set
+              trace-obj
+              'goalsAfter'
+              lsp-proof-json-number(lsp-proof-to-decimal(trace-entry.goals-after))
+          save trace-obj
+            lsp-proof-json-set(trace-obj, 'detail', lsp-proof-json-text(trace-entry.detail))
+          save trace-json, lsp-proof-json-push(trace-json, trace-obj)
+
+        save trace-index, add(trace-index, 1)
+
+    case none
+      firm ignored-snapshot, 0
+
+  case and(is-equal(rule-status, 'proved'), is-equal(steps.length, 0))
+    save result-remaining, 0
+
+  flex hyps-json, lsp-proof-json-array()
+
+  walk hypotheses
+    take hypothesis
+    flex hyp-obj, lsp-proof-json-object()
+    save hyp-obj, lsp-proof-json-set(hyp-obj, 'name', lsp-proof-json-text(hypothesis.name))
+    save hyp-obj, lsp-proof-json-set(hyp-obj, 'kind', lsp-proof-json-text(hypothesis.kind))
+    save hyp-obj
+      lsp-proof-json-set(hyp-obj, 'proposition', lsp-proof-json-text(hypothesis.statement))
+    save hyps-json, lsp-proof-json-push(hyps-json, hyp-obj)
+
+  flex goals-json, lsp-proof-json-array()
+
+  case is-above(result-remaining, 0)
+    save goals-json, lsp-proof-json-push(goals-json, lsp-proof-json-text(result-goal-type))
+
+  firm hint-tactic, suggest-proof-tactic(result-remaining, result-goal-type, hypotheses)
+
+  flex answer, lsp-proof-json-object()
+  save answer, lsp-proof-json-set(answer, 'uri', lsp-proof-json-text(uri))
+  save answer
+    lsp-proof-json-set(answer, 'line', lsp-proof-json-number(lsp-proof-to-decimal(cursor-line)))
+  save answer, lsp-proof-json-set(answer, 'found', lsp-proof-json-boolean(true))
+  save answer, lsp-proof-json-set(answer, 'rule', lsp-proof-json-text(found-name))
+  save answer, lsp-proof-json-set(answer, 'status', lsp-proof-json-text(rule-status))
+  save answer, lsp-proof-json-set(answer, 'locals', locals-json)
+  save answer, lsp-proof-json-set(answer, 'hypotheses', hyps-json)
+  save answer, lsp-proof-json-set(answer, 'goal', lsp-proof-json-text(result-goal-type))
+  save answer, lsp-proof-json-set(answer, 'goals', goals-json)
+  save answer
+    lsp-proof-json-set
+      answer
+      'remainingGoals'
+      lsp-proof-json-number(lsp-proof-to-decimal(result-remaining))
+  save answer, lsp-proof-json-set(answer, 'tacticHistory', trace-json)
+  save answer
+    lsp-proof-json-set(answer, 'suggestedNextTactic', lsp-proof-json-text(hint-tactic))
+
+  case is-unequal(rule-detail, '')
+    save answer, lsp-proof-json-set(answer, 'detail', lsp-proof-json-text(rule-detail))
+
+  case is-above(rule-witnesses.length, 0)
+    save answer
+      lsp-proof-json-set(answer, 'counterexample', witnesses-to-json(rule-witnesses))
+
+  back answer
+
+# ---- 6. Enriched Hover: Rule/Hold Counterexamples & Typed Holes ----
+
+task format-verdict-markdown
+  mark private
+  take verdict, like rule-proof-verdict
+  like text
+
+  flex sections, like list, like text
+    make list
+
+  sections.push('**Proof status:** {verdict.gutter}')
+
+  case is-above(verdict.witnesses.length, 0)
+    firm witness-text, format-witness-summary(verdict.witnesses)
+    sections.push('**Counterexample:** `{witness-text}`')
+
+  case is-unequal(verdict.detail, '')
+    sections.push(verdict.detail)
+
+  back sections.join('\n\n')
+
+# Build live proof status and counterexample markdown appended to
+# hover on a `rule` symbol.
+task build-rule-hover-markdown
+  take rule-name, like text
+  take program, like list, like statement
+  take diagnostics, like list, like diagnostic
+  take failed-obligations, like list, like failed-obligation
+  like text
+
+  firm other-errors, has-non-proof-file-errors(diagnostics)
+
+  walk program
+    take current
+
+    sift current
+      case function
+        take name
+        take claim
+        take theorem
+        take open, name rule-open
+        take span, name rule-span
+
+        firm matches-rule
+          and
+            or(claim, theorem)
+            is-equal(lsp-proof-written-name(name), rule-name)
+
+        case matches-rule
+          firm verdict
+            evaluate-rule-verdict
+              bind rule-name, name
+              bind rule-span, rule-span
+              bind rule-open, rule-open
+              bind other-errors, other-errors
+              bind diagnostics, diagnostics
+              bind failed-obligations, failed-obligations
+
+          back format-verdict-markdown(verdict)
+
+      miss
+        firm ignored-declaration, 0
+
+  back ''
+
+# Build hover JSON when the cursor rests on a `hold` statement
+# inside a rule or standalone `hold`.
+task build-hold-hover-json
+  take program, like list, like statement
+  take diagnostics, like list, like diagnostic
+  take failed-obligations, like list, like failed-obligation
+  take line-number, like number
+  take character, like number
+  like maybe, like dynamic
+
+  firm other-errors, has-non-proof-file-errors(diagnostics)
+
+  walk program
+    take current
+
+    sift current
+      case function
+        take name
+        take claim
+        take theorem
+        take open, name rule-open
+        take span, name rule-span
+
+        firm in-rule
+          and
+            or(claim, theorem)
+            is-minimum(line-number, rule-span.start.line)
+            is-maximum(line-number, rule-span.end.line)
+
+        case in-rule
+          firm display-name, lsp-proof-written-name(name)
+          firm verdict
+            evaluate-rule-verdict
+              bind rule-name, name
+              bind rule-span, rule-span
+              bind rule-open, rule-open
+              bind other-errors, other-errors
+              bind diagnostics, diagnostics
+              bind failed-obligations, failed-obligations
+          firm status-markdown, format-verdict-markdown(verdict)
+          firm markdown, '```term\nrule {display-name}\n```\n\n{status-markdown}'
+          flex contents, lsp-proof-json-object()
+          save contents, lsp-proof-json-set(contents, 'kind', lsp-proof-json-text('markdown'))
+          save contents, lsp-proof-json-set(contents, 'value', lsp-proof-json-text(markdown))
+          flex hover, lsp-proof-json-object()
+          save hover, lsp-proof-json-set(hover, 'contents', contents)
+          save hover, lsp-proof-json-set(hover, 'range', lsp-proof-span-to-range(rule-span))
+
+          back make some, hover
+
+      case hold
+        take name
+        take expr
+        take span, name hold-span
+
+        case lsp-proof-position-in-span(hold-span, line-number, character)
+          firm verdict
+            evaluate-rule-verdict
+              bind rule-name, name
+              bind rule-span, hold-span
+              bind rule-open, false
+              bind other-errors, other-errors
+              bind diagnostics, diagnostics
+              bind failed-obligations, failed-obligations
+          firm goal-text, print-expression(expr, 0)
+          firm status-markdown, format-verdict-markdown(verdict)
+          firm markdown, '```term\nhold {goal-text}\n```\n\n{status-markdown}'
+          flex contents, lsp-proof-json-object()
+          save contents, lsp-proof-json-set(contents, 'kind', lsp-proof-json-text('markdown'))
+          save contents, lsp-proof-json-set(contents, 'value', lsp-proof-json-text(markdown))
+          flex hover, lsp-proof-json-object()
+          save hover, lsp-proof-json-set(hover, 'contents', contents)
+          save hover, lsp-proof-json-set(hover, 'range', lsp-proof-span-to-range(hold-span))
+
+          back make some, hover
+
+      miss
+        firm ignored-hold, 0
+
+  flex no-hover, like maybe, like dynamic
+    make none
+
+  back no-hover
+
+form found-hole-node
+  link hole-name, like text
+  link expected-type, like text
+  link hole-message, like text
+  link hole-hint, like text
+  link hole-span, like span
+
+task find-hole-in-expression
+  mark private
+  mark roam
+  take value, like expression
+  take line-number, like number
+  take character, like number
+  like maybe, like found-hole-node
+
+  sift value
+    case hole
+      take name
+      take span, name hole-span
+      take type, name hole-type
+      take hole-message
+      take hole-hint
+
+      firm cursor-on-hole
+        lsp-proof-position-in-span(hole-span, line-number, character)
+
+      case cursor-on-hole
+        firm expected, lsp-proof-format-type-short(hole-type)
+        firm found
+          make found-hole-node
+            bind hole-name, name
+            bind expected-type, expected
+            bind hole-message, hole-message
+            bind hole-hint, hole-hint
+            bind hole-span, hole-span
+
+        back make some, found
+
+      flex miss-hole, like maybe, like found-hole-node
+        make none
+
+      back miss-hole
+
+    case call
+      take callee
+      take args
+
+      sift find-hole-in-expression(callee, line-number, character)
+        case some
+          take found
+          back make some, found
+        case none
+          firm skipped-callee, 0
+
+      walk args
+        take argument
+
+        sift find-hole-in-expression(argument, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-arg, 0
+
+      flex miss-call, like maybe, like found-hole-node
+        make none
+
+      back miss-call
+
+    case binary
+      take left
+      take right
+
+      sift find-hole-in-expression(left, line-number, character)
+        case some
+          take found
+          back make some, found
+        case none
+          back find-hole-in-expression(right, line-number, character)
+
+    case unary
+      take operand
+      back find-hole-in-expression(operand, line-number, character)
+
+    case member
+      take target
+      back find-hole-in-expression(target, line-number, character)
+
+    case await
+      take expr
+      back find-hole-in-expression(expr, line-number, character)
+
+    case array
+      take items
+
+      walk items
+        take item
+
+        sift find-hole-in-expression(item, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-item, 0
+
+      flex miss-array, like maybe, like found-hole-node
+        make none
+
+      back miss-array
+
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+
+        sift find-hole-in-expression(field.value, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-field, 0
+
+      walk positional
+        take item
+
+        sift find-hole-in-expression(item, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-pos, 0
+
+      flex miss-record, like maybe, like found-hole-node
+        make none
+
+      back miss-record
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        sift find-hole-in-expression(branch.cond, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-cond, 0
+
+        sift find-hole-in-expression(branch.value, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-val, 0
+
+      sift otherwise
+        case some
+          take fallback-expr
+          back find-hole-in-expression(fallback-expr, line-number, character)
+        case none
+          flex miss-cond, like maybe, like found-hole-node
+            make none
+
+          back miss-cond
+
+    case closure
+      take body
+      back find-hole-in-statements(body, line-number, character)
+
+    miss
+      flex no-hole, like maybe, like found-hole-node
+        make none
+
+      back no-hole
+
+task find-hole-in-statements
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take line-number, like number
+  take character, like number
+  like maybe, like found-hole-node
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        take init
+
+        sift find-hole-in-expression(init, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-let, 0
+
+      case assign
+        take target
+        take value
+
+        sift find-hole-in-expression(target, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-target, 0
+
+        sift find-hole-in-expression(value, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-value, 0
+
+      case expression
+        take expr
+
+        sift find-hole-in-expression(expr, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-expr, 0
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+
+            sift find-hole-in-expression(returned, line-number, character)
+              case some
+                take found
+                back make some, found
+              case none
+                firm skipped-return, 0
+          case none
+            firm skipped-empty-return, 0
+
+      case function
+        take body
+        take span, name function-span
+
+        firm in-fn
+          and
+            is-minimum(line-number, function-span.start.line)
+            is-maximum(line-number, function-span.end.line)
+
+        case in-fn
+          sift find-hole-in-statements(body, line-number, character)
+            case some
+              take found
+              back make some, found
+            case none
+              firm skipped-fn, 0
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          sift find-hole-in-expression(branch.cond, line-number, character)
+            case some
+              take found
+              back make some, found
+            case none
+              firm skipped-if-cond, 0
+
+          sift find-hole-in-statements(branch.body, line-number, character)
+            case some
+              take found
+              back make some, found
+            case none
+              firm skipped-if-body, 0
+
+        sift otherwise
+          case some
+            take else-body
+
+            sift find-hole-in-statements(else-body, line-number, character)
+              case some
+                take found
+                back make some, found
+              case none
+                firm skipped-else, 0
+          case none
+            firm skipped-no-else, 0
+
+      case while
+        take cond
+        take body
+
+        sift find-hole-in-expression(cond, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-while-cond, 0
+
+        sift find-hole-in-statements(body, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-while-body, 0
+
+      case for-each
+        take iterable
+        take body
+
+        sift find-hole-in-expression(iterable, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-iter, 0
+
+        sift find-hole-in-statements(body, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-for-body, 0
+
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        sift find-hole-in-expression(subject, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-subj, 0
+
+        walk cases
+          take arm
+
+          sift find-hole-in-statements(arm.body, line-number, character)
+            case some
+              take found
+              back make some, found
+            case none
+              firm skipped-arm, 0
+
+        sift otherwise
+          case some
+            take else-body
+
+            sift find-hole-in-statements(else-body, line-number, character)
+              case some
+                take found
+                back make some, found
+              case none
+                firm skipped-match-else, 0
+          case none
+            firm skipped-no-match-else, 0
+
+      case guard
+        take body
+        take catch
+
+        sift find-hole-in-statements(body, line-number, character)
+          case some
+            take found
+            back make some, found
+          case none
+            firm skipped-guard, 0
+
+        sift catch
+          case some
+            take clause
+
+            sift find-hole-in-statements(clause.body, line-number, character)
+              case some
+                take found
+                back make some, found
+              case none
+                firm skipped-catch, 0
+          case none
+            firm skipped-no-catch, 0
+
+      miss
+        firm skipped-stmt, 0
+
+  flex no-hole, like maybe, like found-hole-node
+    make none
+
+  back no-hole
+
+task expected-type-from-hole-message
+  mark private
+  take message, like text
+  like text
+
+  firm prefix, 'this hole needs a value of type '
+
+  case starts-with(message, prefix)
+    back trim(substring(message, rune-count(prefix), rune-count(message)))
+
+  case lsp-proof-text-contains(message, 'any type')
+    back 'any'
+
+  back ''
+
+task collect-matching-scope-candidates
+  mark private
+  take expected-type, like text
+  take owner-name, like text
+  take scope-candidates, like list, like hole-scope-candidate
+  take diagnostic-fixes, like maybe, like list, like fix
+  like list, like text
+
+  flex names, like list, like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  sift diagnostic-fixes
+    case some
+      take available-fixes
+
+      walk available-fixes
+        take repair
+
+        walk repair.edits
+          take change
+          firm candidate-text, trim(change.text)
+
+          case and(is-unequal(candidate-text, ''), not(seen.has(candidate-text)), is-below(names.length, 6))
+            seen.set(candidate-text, true)
+            names.push('`{candidate-text}`')
+
+    case none
+      firm no-diag-fixes, 0
+
+  walk scope-candidates
+    take candidate
+    firm is-local-or-top
+      or
+        and(is-unequal(owner-name, ''), is-equal(candidate.owner, owner-name))
+        is-equal(candidate.owner, '')
+    firm type-matches
+      or
+        is-equal(expected-type, '')
+        is-equal(expected-type, 'any')
+        is-equal(expected-type, 'value')
+        is-equal(candidate.type-name, expected-type)
+    firm not-self-owner, is-unequal(candidate.name, owner-name)
+    firm eligible
+      and
+        is-local-or-top
+        type-matches
+        not-self-owner
+        not(seen.has(candidate.name))
+        is-below(names.length, 6)
+
+    case eligible
+      seen.set(candidate.name, true)
+      names.push('`{candidate.name}` ({candidate.type-name})')
+
+  back names
+
+# Build rich Markdown hover for a typed `expression.hole` or
+# `typed-hole` diagnostic at `(line-number, character)`, showing
+# expected type and top in-scope candidate bindings.
+task build-typed-hole-hover-json
+  take program, like list, like statement
+  take diagnostics, like list, like diagnostic
+  take scope-candidates, like list, like hole-scope-candidate
+  take owner-name, like text
+  take word-text, like text
+  take line-number, like number
+  take character, like number
+  like maybe, like dynamic
+
+  # Prefer an explicit compiler `typed-hole` diagnostic at cursor.
+  walk diagnostics
+    take item
+
+    case is-equal(item.name, 'typed-hole')
+      firm on-span
+        or
+          lsp-proof-position-in-span(item.span, line-number, character)
+          and
+            is-equal(item.span.start.line, line-number)
+            is-equal(word-text, 'hole')
+
+      case on-span
+        flex expected, expected-type-from-hole-message(item.message)
+
+        case is-equal(expected, '')
+          save expected, 'unknown'
+
+        firm candidates
+          collect-matching-scope-candidates
+            bind expected-type, expected
+            bind owner-name, owner-name
+            bind scope-candidates, scope-candidates
+            bind diagnostic-fixes, item.fixes
+        flex sections, like list, like text
+          make list
+
+        sections.push('```term\nhole : {expected}\n```')
+        sections.push('**Expected type:** `{expected}`')
+
+        case is-above(candidates.length, 0)
+          firm joined-candidates, candidates.join(', ')
+          sections.push('**In-scope candidates:** {joined-candidates}')
+
+        case is-unequal(item.hint, '')
+          sections.push(item.hint)
+
+        flex contents, lsp-proof-json-object()
+        save contents, lsp-proof-json-set(contents, 'kind', lsp-proof-json-text('markdown'))
+        save contents
+          lsp-proof-json-set(contents, 'value', lsp-proof-json-text(sections.join('\n\n')))
+        flex hover, lsp-proof-json-object()
+        save hover, lsp-proof-json-set(hover, 'contents', contents)
+        save hover, lsp-proof-json-set(hover, 'range', lsp-proof-span-to-range(item.span))
+
+        back make some, hover
+
+  # Fall back to any typed or draft `expression.hole` node in the
+  # compiled AST at cursor.
+  sift find-hole-in-statements(program, line-number, character)
+    case some
+      take found-hole
+      flex no-fixes, like maybe, like list, like fix
+        make none
+      firm candidates
+        collect-matching-scope-candidates
+          bind expected-type, found-hole.expected-type
+          bind owner-name, owner-name
+          bind scope-candidates, scope-candidates
+          bind diagnostic-fixes, no-fixes
+      flex sections, like list, like text
+        make list
+
+      sections.push('```term\n{found-hole.hole-name} : {found-hole.expected-type}\n```')
+      sections.push('**Expected type:** `{found-hole.expected-type}`')
+
+      case is-above(candidates.length, 0)
+        firm joined-candidates, candidates.join(', ')
+        sections.push('**In-scope candidates:** {joined-candidates}')
+
+      case is-unequal(found-hole.hole-message, '')
+        sections.push(found-hole.hole-message)
+
+      case is-unequal(found-hole.hole-hint, '')
+        sections.push(found-hole.hole-hint)
+
+      flex contents, lsp-proof-json-object()
+      save contents, lsp-proof-json-set(contents, 'kind', lsp-proof-json-text('markdown'))
+      save contents
+        lsp-proof-json-set(contents, 'value', lsp-proof-json-text(sections.join('\n\n')))
+      flex hover, lsp-proof-json-object()
+      save hover, lsp-proof-json-set(hover, 'contents', contents)
+      save hover
+        lsp-proof-json-set(hover, 'range', lsp-proof-span-to-range(found-hole.hole-span))
+
+      back make some, hover
+
+    case none
+      flex empty-hover, like maybe, like dynamic
+        make none
+
+      back empty-hover
