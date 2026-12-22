@@ -74,6 +74,8 @@ load @term/compiler/compile/node
   find binary-op
   find expression
   find statement
+  find statement-branch
+  find type
   find unary-op
 
 load @term/compiler/check/vcg
@@ -81,14 +83,21 @@ load @term/compiler/check/vcg
 
 load @term/compiler/check/spec-quality
   find audit-specification-quality
+  find check-non-vacuity-witness
+  find check-underconstrained-definitions
   find counterexample-regression-file-path
   find counterexample-regression-input
   find counterexample-witness-binding
+  find non-vacuity-input
   find report-has-vacuous-finding
+  find spec-branch-entry
   find spec-hypothesis-entry
   find spec-quality-input
   find spec-quality-report
+  find theorem-dependency-node
+  find underconstrained-definition-input
   find verification-status
+  find witness-assignment-entry
 
 load @term/compiler/check/prove/cli-discovery
   find promote-counterexample-to-test
@@ -127,6 +136,8 @@ form prove-flag-inputs
   link emit-counterexamples, like maybe, like text
   link json, like maybe, like boolean
   link format, like maybe, like text
+  link agent, like maybe, like boolean
+    need false
 
 form prove-environment-values
   link strict-variable, like text
@@ -135,16 +146,21 @@ form prove-environment-values
   link coverage-variable, like text
   link tcb-variable, like text
   link emit-counterexamples-variable, like text
+  link agent-variable, like text
+    need false
+    fall ''
 
 form resolved-prove-flags
   link strict-enabled, like boolean
   link strict-termination-enabled, like boolean
   link strict-zero-baseline-enabled, like boolean
   link strict-vacuity-enabled, like boolean
+  link vacuity-audit-enabled, like boolean
   link coverage-enabled, like boolean
   link tcb-enabled, like boolean
   link emit-counterexamples-directory, like maybe, like text
   link json-enabled, like boolean
+  link agent-enabled, like boolean
   link format-value, like text
 
 task read-environment-or-empty, mark private
@@ -285,6 +301,8 @@ task resolve-prove-flags-from-values
     resolve-boolean-with-environment(inputs.coverage, environment.coverage-variable)
   firm tcb-enabled
     resolve-boolean-with-environment(inputs.tcb, environment.tcb-variable)
+  firm agent-enabled
+    resolve-boolean-with-environment(inputs.agent, environment.agent-variable)
   firm counterexample-directory
     resolve-counterexample-directory
       inputs.emit-counterexamples
@@ -298,9 +316,8 @@ task resolve-prove-flags-from-values
       firm raw-format, value
       firm trimmed-format, to-lower-case(trim(raw-format))
 
-      fork test, is-unequal(trimmed-format, '')
-        hold
-          save format-value, trimmed-format
+      case is-unequal(trimmed-format, '')
+        save format-value, trimmed-format
     case none
       void
 
@@ -314,9 +331,8 @@ task resolve-prove-flags-from-values
 
   firm json-enabled, or(json-flag, is-equal(format-value, 'json'))
 
-  fork test, json-enabled
-    hold
-      save format-value, 'json'
+  case json-enabled
+    save format-value, 'json'
 
   back
     make resolved-prove-flags
@@ -324,10 +340,12 @@ task resolve-prove-flags-from-values
       bind strict-termination-enabled, strict-termination-enabled
       bind strict-zero-baseline-enabled, strict-zero-baseline-enabled
       bind strict-vacuity-enabled, strict-enabled
+      bind vacuity-audit-enabled, true
       bind coverage-enabled, coverage-enabled
       bind tcb-enabled, tcb-enabled
       bind emit-counterexamples-directory, counterexample-directory
       bind json-enabled, json-enabled
+      bind agent-enabled, agent-enabled
       bind format-value, format-value
 
 task resolve-prove-flags
@@ -342,10 +360,18 @@ task resolve-prove-flags
       bind coverage-variable, read-environment-or-empty('TERM_PROVE_COVERAGE')
       bind tcb-variable, read-environment-or-empty('TERM_PROVE_TCB')
       bind emit-counterexamples-variable, read-environment-or-empty('TERM_PROVE_EMIT_COUNTEREXAMPLES')
+      bind agent-variable, read-environment-or-empty('TERM_PROVE_AGENT')
 
   back resolve-prove-flags-from-values(inputs, environment)
 
 # ---- 2. Strict quality, vacuity, and axiom gate ----
+
+form structured-vacuity-finding
+  link file, like text
+  link symbol, like text
+  link kind, like text
+  link severity, like text
+  link message, like text
 
 form strict-gate-evaluation
   link passed, like boolean
@@ -354,6 +380,7 @@ form strict-gate-evaluation
   link strict-vacuity-ok, like boolean
   link strict-axioms-ok, like boolean
   link vacuous-violations, like list, like text
+  link vacuity-findings, like list, like structured-vacuity-finding
   link trivial-spec-violations, like list, like text
   link axiom-violations, like list, like text
   link unending-violations, like list, like text
@@ -642,6 +669,236 @@ task count-skipped-from-summary, mark private
 
   back add(unaccounted, summary.uncertified)
 
+form ast-ref-collector, mark shared
+  link refs
+    like hash
+      like text
+      like boolean
+  link calls
+    like hash
+      like text
+      like boolean
+
+form vacuity-collector, mark shared
+  link findings, like list, like structured-vacuity-finding
+  link seen
+    like hash
+      like text
+      like boolean
+
+task collect-named-types
+  mark roam
+  mark private
+  take given-type, like type
+  take out
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex acc, out
+
+  sift given-type
+    case named
+      acc.set(name, true)
+
+      walk args
+        take arg-type
+        save acc, collect-named-types(arg-type, acc)
+    case array
+      save acc, collect-named-types(element, acc)
+    case map
+      save acc, collect-named-types(key, acc)
+      save acc, collect-named-types(value, acc)
+    case function
+      walk params
+        take param-type
+        save acc, collect-named-types(param-type, acc)
+
+      save acc, collect-named-types(result, acc)
+    miss void
+
+  back acc
+
+task collect-ast-expr-refs
+  mark roam
+  mark private
+  take expr, like expression
+  take collector, like ast-ref-collector
+  like void
+
+  sift expr
+    case variable
+      collector.refs.set(name, true)
+    case unary
+      collect-ast-expr-refs(operand, collector)
+    case binary
+      collect-ast-expr-refs(left, collector)
+      collect-ast-expr-refs(right, collector)
+    case call
+      sift callee
+        case variable
+          collector.refs.set(name, true)
+          collector.calls.set(name, true)
+        miss collect-ast-expr-refs(callee, collector)
+
+      walk args
+        take arg-expr
+        collect-ast-expr-refs(arg-expr, collector)
+    case conditional
+      walk branches
+        take br
+        collect-ast-expr-refs(br.cond, collector)
+        collect-ast-expr-refs(br.value, collector)
+
+      sift otherwise
+        case some
+          collect-ast-expr-refs(value, collector)
+        case none
+          void
+    case closure
+      collect-ast-stmts-refs(body, collector)
+    miss void
+
+task collect-ast-stmts-refs
+  mark roam
+  mark private
+  take stmts, like list, like statement
+  take collector, like ast-ref-collector
+  like void
+
+  walk stmts
+    take stmt
+
+    sift stmt
+      case let
+        collect-ast-expr-refs(init, collector)
+      case assign
+        collect-ast-expr-refs(target, collector)
+        collect-ast-expr-refs(value, collector)
+      case expression
+        collect-ast-expr-refs(expr, collector)
+      case return
+        sift value
+          case some
+            collect-ast-expr-refs(value, collector)
+          case none
+            void
+      case hold
+        collect-ast-expr-refs(expr, collector)
+      case if
+        walk branches
+          take br
+          collect-ast-expr-refs(br.cond, collector)
+          collect-ast-stmts-refs(br.body, collector)
+
+        sift otherwise
+          case some
+            collect-ast-stmts-refs(value, collector)
+          case none
+            void
+      case while
+        collect-ast-expr-refs(cond, collector)
+        collect-ast-stmts-refs(body, collector)
+      case for-each
+        collect-ast-expr-refs(iterable, collector)
+        collect-ast-stmts-refs(body, collector)
+      case match
+        collect-ast-expr-refs(subject, collector)
+
+        walk cases
+          take mc
+          collect-ast-stmts-refs(mc.body, collector)
+
+        sift otherwise
+          case some
+            collect-ast-stmts-refs(value, collector)
+          case none
+            void
+      case guard
+        collect-ast-stmts-refs(body, collector)
+      case throw
+        collect-ast-expr-refs(value, collector)
+      miss void
+
+task extract-branches-from-statements
+  mark roam
+  mark private
+  take stmts, like list, like statement
+  take prefix, like text
+  take out, like list, like spec-branch-entry
+  like list, like spec-branch-entry
+
+  flex branch-index, 0
+
+  walk stmts
+    take stmt
+
+    sift stmt
+      case if
+        walk branches
+          take br
+
+          sift convert-ast-expression-to-vc(br.cond)
+            case some
+              out.push
+                make spec-branch-entry
+                  bind label, '{prefix}-branch-{branch-index}'
+                  bind guard, value
+            case none
+              void
+
+          save branch-index, add(branch-index, 1)
+          save out, extract-branches-from-statements(br.body, '{prefix}-b{branch-index}', out)
+
+        sift otherwise
+          case some
+            save out, extract-branches-from-statements(value, '{prefix}-else', out)
+          case none
+            void
+      case while
+        save out, extract-branches-from-statements(body, '{prefix}-loop', out)
+      case for-each
+        save out, extract-branches-from-statements(body, '{prefix}-walk', out)
+      case match
+        walk cases
+          take mc
+          save out, extract-branches-from-statements(mc.body, '{prefix}-{mc.label}', out)
+
+        sift otherwise
+          case some
+            save out, extract-branches-from-statements(value, '{prefix}-miss', out)
+          case none
+            void
+      case guard
+        save out, extract-branches-from-statements(body, '{prefix}-guard', out)
+      miss void
+
+  back out
+
+task record-structured-vacuity, mark private
+  take collector, like vacuity-collector
+  take file, like text
+  take symbol, like text
+  take kind, like text
+  take severity, like text
+  take message, like text
+  like void
+
+  firm dedup-key, '{file}|{symbol}|{kind}|{message}'
+
+  case not(collector.seen.has(dedup-key))
+    collector.seen.set(dedup-key, true)
+    collector.findings.push
+      make structured-vacuity-finding
+        bind file, file
+        bind symbol, symbol
+        bind kind, kind
+        bind severity, severity
+        bind message, message
+
 task audit-project-strict-quality
   take module-sources, like list, like module-source-input
   take summary, like hold-summary
@@ -652,6 +909,22 @@ task audit-project-strict-quality
 
   flex vacuous-violations, like list, like text
     make list
+  flex seen-vacuous
+    like hash
+      like text
+      like boolean
+    make hash
+  flex vacuity-findings-list, like list, like structured-vacuity-finding
+    make list
+  flex seen-vacuity-findings
+    like hash
+      like text
+      like boolean
+    make hash
+  firm vacuity-bag
+    make vacuity-collector
+      bind findings, vacuity-findings-list
+      bind seen, seen-vacuity-findings
   flex trivial-spec-violations, like list, like text
     make list
   flex axiom-violations, like list, like text
@@ -667,6 +940,8 @@ task audit-project-strict-quality
     make list
   firm no-role, like maybe, like text
     make none
+  firm empty-witness, like list, like witness-assignment-entry
+    make list
 
   walk summary.ledger.unending
     take unending-name
@@ -675,10 +950,9 @@ task audit-project-strict-quality
   walk summary.ledger.axioms
     take axiom-name
 
-    fork test, not(seen-axioms.has(axiom-name))
-      hold
-        seen-axioms.set(axiom-name, true)
-        axiom-violations.push(axiom-name)
+    case not(seen-axioms.has(axiom-name))
+      seen-axioms.set(axiom-name, true)
+      axiom-violations.push(axiom-name)
 
   walk module-sources
     take source-entry
@@ -692,10 +966,9 @@ task audit-project-strict-quality
       take source-axiom
       firm axiom-label, '{source-axiom.module-path}:{source-axiom.line-number} {source-axiom.rule-name}'
 
-      fork test, not(seen-axioms.has(axiom-label))
-        hold
-          seen-axioms.set(axiom-label, true)
-          axiom-violations.push(axiom-label)
+      case not(seen-axioms.has(axiom-label))
+        seen-axioms.set(axiom-label, true)
+        axiom-violations.push(axiom-label)
 
     firm parsed
       parse
@@ -703,148 +976,437 @@ task audit-project-strict-quality
           bind file, source-entry.module-path
           bind text, source-entry.source-text
 
-    fork test, parsed.ok
-      hold
-        firm milled, mill(parsed.tree, source-entry.module-path, no-role, false)
+    case parsed.ok
+      firm milled, mill(parsed.tree, source-entry.module-path, no-role, false)
 
-        fork test, milled.ok
-          hold
-            walk milled.program
-              take stmt
+      case milled.ok
+        # Pass 1: collect form invariants, module function names, opaque helpers, and theorem dependency graph.
+        flex form-invariants-by-name
+          like hash
+            like text
+            like list, like spec-hypothesis-entry
+          make hash
+        flex module-form-invariants, like list, like spec-hypothesis-entry
+          make list
+        flex module-function-names
+          like hash
+            like text
+            like boolean
+          make hash
+        flex opaque-helpers, like list, like text
+          make list
+        flex theorem-graph, like list, like theorem-dependency-node
+          make list
 
-              sift stmt
-                case function
-                  firm is-private, private
-                  firm is-axiom, axiom
-                  firm is-open, open
-                  firm preconditions, read have
-                  firm postconditions, read must
+        walk milled.program
+          take decl
 
-                  flex pre-entries, like list, like spec-hypothesis-entry
-                    make list
-                  flex pre-index, 0
+          sift decl
+            case record-type
+              case is-above(invariants.length, 0)
+                flex rec-invs, like list, like spec-hypothesis-entry
+                  make list
+                flex inv-idx, 0
 
-                  walk preconditions
-                    take pre-expr
+                walk invariants
+                  take inv-expr
 
-                    sift convert-ast-expression-to-vc(pre-expr)
-                      case some
-                        pre-entries.push
-                          make spec-hypothesis-entry
-                            bind name, 'precondition-{pre-index}'
-                            bind expression, value
-                      case none
-                        void
+                  sift convert-ast-expression-to-vc(inv-expr)
+                    case some
+                      firm inv-entry
+                        make spec-hypothesis-entry
+                          bind name, '{name}.invariant-{inv-idx}'
+                          bind expression, value
 
-                    save pre-index, add(pre-index, 1)
+                      rec-invs.push(inv-entry)
+                      module-form-invariants.push(inv-entry)
+                    case none
+                      void
 
-                  flex post-vcs, like list, like vc-expression
-                    make list
+                  save inv-idx, add(inv-idx, 1)
 
-                  walk postconditions
-                    take post-expr
+                case is-above(rec-invs.length, 0)
+                  form-invariants-by-name.set(name, rec-invs)
 
-                    sift convert-ast-expression-to-vc(post-expr)
-                      case some
-                        post-vcs.push(value)
-                      case none
-                        void
+                  firm inv-witness
+                    check-non-vacuity-witness
+                      make non-vacuity-input
+                        bind name, '{source-entry.module-path}#{name}'
+                        bind hypotheses, rec-invs
+                        bind declared-witness, empty-witness
+                        bind strict-mode, strict-vacuity-enabled
 
-                  firm has-contract
+                  case inv-witness.vacuous
+                    firm inv-label, '{source-entry.module-path}#{name}'
+
+                    case not(seen-vacuous.has(inv-label))
+                      seen-vacuous.set(inv-label, true)
+                      vacuous-violations.push(inv-label)
+
+                    record-structured-vacuity
+                      bind collector, vacuity-bag
+                      bind file, source-entry.module-path
+                      bind symbol, name
+                      bind kind, 'unsatisfiable-form-invariant'
+                      bind severity, 'error'
+                      bind message, 'Form "{name}" invariants are jointly unsatisfiable (no valid instance exists)'
+            case function
+              module-function-names.set(name, true)
+              firm pre-list, read have
+              firm post-list, read must
+              firm is-opaque-helper
+                and
+                  is-equal(body.length, 0)
+                  not(axiom)
+                  not(claim)
+                  not(theorem)
+                  not(stub)
+                  is-equal(pre-list.length, 0)
+                  is-equal(post-list.length, 0)
+
+              case is-opaque-helper
+                opaque-helpers.push(name)
+            miss void
+
+        # Build theorem dependency graph for rules/claims/theorems in this module.
+        walk milled.program
+          take decl
+
+          sift decl
+            case function
+              firm is-rule-like, or(claim, theorem)
+
+              case is-rule-like
+                flex fn-refs
+                  like hash
+                    like text
+                    like boolean
+                  make hash
+                flex fn-calls
+                  like hash
+                    like text
+                    like boolean
+                  make hash
+                firm fn-collector
+                  make ast-ref-collector
+                    bind refs, fn-refs
+                    bind calls, fn-calls
+
+                collect-ast-stmts-refs(body, fn-collector)
+
+                walk read have
+                  take pre-expr
+                  collect-ast-expr-refs(pre-expr, fn-collector)
+
+                walk read must
+                  take post-expr
+                  collect-ast-expr-refs(post-expr, fn-collector)
+
+                flex deps, like list, like text
+                  make list
+
+                walk fn-collector.calls.keys()
+                  take callee-name
+                  firm is-mod-dep, and(module-function-names.has(callee-name), is-unequal(callee-name, name))
+
+                  case is-mod-dep
+                    deps.push(callee-name)
+
+                theorem-graph.push
+                  make theorem-dependency-node
+                    bind theorem-name, name
+                    bind dependencies, deps
+            miss void
+
+        # Pass 2: audit every function with real form-invariants, branches, theorem-graph, non-vacuity witnesses, and underconstrained checks.
+        walk milled.program
+          take stmt
+
+          sift stmt
+            case function
+              firm is-private, private
+              firm is-axiom, axiom
+              firm is-open, open
+              firm is-claim, claim
+              firm is-theorem, theorem
+              firm preconditions, read have
+              firm postconditions, read must
+
+              flex pre-entries, like list, like spec-hypothesis-entry
+                make list
+              flex pre-index, 0
+
+              walk preconditions
+                take pre-expr
+
+                sift convert-ast-expression-to-vc(pre-expr)
+                  case some
+                    pre-entries.push
+                      make spec-hypothesis-entry
+                        bind name, 'precondition-{pre-index}'
+                        bind expression, value
+                  case none
+                    void
+
+                save pre-index, add(pre-index, 1)
+
+              flex post-vcs, like list, like vc-expression
+                make list
+
+              walk postconditions
+                take post-expr
+
+                sift convert-ast-expression-to-vc(post-expr)
+                  case some
+                    post-vcs.push(value)
+                  case none
+                    void
+
+              firm has-contract
+                or
+                  is-above(preconditions.length, 0)
+                  is-above(postconditions.length, 0)
+              firm task-label, '{source-entry.module-path}#{name}'
+
+              flex conclusion-vc, make vc-expression.vc-bool, bind value, false
+              flex has-trivial-postcondition, false
+
+              case is-above(post-vcs.length, 0)
+                save conclusion-vc, post-vcs.get(0)
+
+                walk post-vcs
+                  take one-post
+
+                  case is-trivial-true-expression(one-post)
+                    save has-trivial-postcondition, true
+
+                flex post-index, 1
+
+                walk case, is-below(post-index, post-vcs.length)
+                  save conclusion-vc
+                    make vc-expression.vc-and
+                      bind left, conclusion-vc
+                      bind right, post-vcs.get(post-index)
+                  save post-index, add(post-index, 1)
+
+              # Match form invariants referenced by parameter/result types.
+              flex referenced-types
+                like hash
+                  like text
+                  like boolean
+                make hash
+
+              walk params
+                take param-entry
+
+                sift param-entry.type
+                  case some
+                    save referenced-types, collect-named-types(value, referenced-types)
+                  case none
+                    void
+
+              sift result
+                case some
+                  save referenced-types, collect-named-types(value, referenced-types)
+                case none
+                  void
+
+              flex task-form-invariants, like list, like spec-hypothesis-entry
+                make list
+
+              walk referenced-types.keys()
+                take type-name
+
+                case form-invariants-by-name.has(type-name)
+                  walk form-invariants-by-name.get(type-name)
+                    take inv-entry
+                    task-form-invariants.push(inv-entry)
+
+              firm is-rule-claim, or(is-claim, is-theorem)
+              firm should-attach-module-invs
+                and
+                  is-rule-claim
+                  is-equal(task-form-invariants.length, 0)
+                  is-above(module-form-invariants.length, 0)
+
+              case should-attach-module-invs
+                walk module-form-invariants
+                  take mod-inv
+                  task-form-invariants.push(mod-inv)
+
+              flex empty-branches, like list, like spec-branch-entry
+                make list
+              firm task-branches, extract-branches-from-statements(body, name, empty-branches)
+
+              flex quality-option, like maybe, like spec-quality-input
+                make none
+
+              firm should-run-quality
+                or
+                  is-above(pre-entries.length, 0)
+                  is-above(task-form-invariants.length, 0)
+                  is-rule-claim
+                  is-above(task-branches.length, 0)
+
+              case should-run-quality
+                firm quality-input
+                  make spec-quality-input
+                    bind name, task-label
+                    bind preconditions, pre-entries
+                    bind form-invariants, task-form-invariants
+                    bind branches, task-branches
+                    bind conclusion, conclusion-vc
+                    bind theorem-graph, theorem-graph
+                firm quality-report, audit-specification-quality(quality-input)
+
+                save quality-option, make some, quality-input
+
+                case report-has-vacuous-finding(quality-report)
+                  case not(seen-vacuous.has(task-label))
+                    seen-vacuous.set(task-label, true)
+                    vacuous-violations.push(task-label)
+
+                walk quality-report.findings
+                  take qf
+                  firm is-surface-finding
                     or
-                      is-above(preconditions.length, 0)
-                      is-above(postconditions.length, 0)
-                  firm task-label, '{source-entry.module-path}#{name}'
+                      is-equal(qf.code, 'contradictory-preconditions')
+                      is-equal(qf.code, 'unsatisfiable-form-invariant')
+                      is-equal(qf.code, 'vacuous-implication')
+                      is-equal(qf.code, 'vacuous-hypothesis')
+                      is-equal(qf.code, 'circular-theorem-dependency')
+                      is-equal(qf.code, 'unreachable-branch')
+                      is-equal(qf.code, 'negative-control-passed')
 
-                  flex conclusion-vc, make vc-expression.vc-bool, bind value, false
-                  flex has-trivial-postcondition, false
+                  case is-surface-finding
+                    record-structured-vacuity
+                      bind collector, vacuity-bag
+                      bind file, source-entry.module-path
+                      bind symbol, name
+                      bind kind, qf.code
+                      bind severity, qf.severity
+                      bind message, qf.message
 
-                  fork test, is-above(post-vcs.length, 0)
-                    hold
-                      save conclusion-vc, post-vcs.get(0)
-
-                      walk post-vcs
-                        take one-post
-
-                        fork test, is-trivial-true-expression(one-post)
-                          hold
-                            save has-trivial-postcondition, true
-
-                      flex post-index, 1
-
-                      walk test
-                        hook test, is-below(post-index, post-vcs.length)
-                        hook hold
-                          save conclusion-vc
-                            make vc-expression.vc-and
-                              bind left, conclusion-vc
-                              bind right, post-vcs.get(post-index)
-                          save post-index, add(post-index, 1)
-
-                  flex quality-option, like maybe, like spec-quality-input
-                    make none
-
-                  fork test, is-above(pre-entries.length, 0)
-                    hold
-                      firm quality-input
-                        make spec-quality-input
-                          bind name, task-label
-                          bind preconditions, pre-entries
-                          bind form-invariants, make list
-                          bind branches, make list
-                          bind conclusion, conclusion-vc
-                          bind theorem-graph, make list
-                      firm quality-report, audit-specification-quality(quality-input)
-
-                      save quality-option, make some, quality-input
-
-                      fork test, report-has-vacuous-finding(quality-report)
-                        hold
-                          vacuous-violations.push(task-label)
-
-                  fork test, has-trivial-postcondition
-                    hold
-                      trivial-spec-violations.push('{task-label}: trivial constant-true postcondition')
-
-                  flex entry-status, make verification-status.proved
-
-                  fork test, is-open
-                    hold
-                      save entry-status, make verification-status.skipped
-                    miss
-                      fork test, is-axiom
-                        hold
-                          save entry-status, make verification-status.assumed
-
-                  flex entry-axioms, like list, like text
-                    make list
-
-                  fork test, is-axiom
-                    hold
-                      entry-axioms.push(task-label)
-
-                  entries.push
-                    make verification-obligation-entry
+              # Bounded concrete non-vacuity witness check for every task with preconditions.
+              case is-above(pre-entries.length, 0)
+                firm witness-report
+                  check-non-vacuity-witness
+                    make non-vacuity-input
                       bind name, task-label
-                      bind module-name, source-entry.module-path
-                      bind is-public-task, not(is-private)
-                      bind has-contract, has-contract
-                      bind status, entry-status
-                      bind bound-description, ''
-                      bind trusted-component, ''
-                      bind axioms, entry-axioms
-                      bind direct-dependencies, make list
-                      bind quality-input, quality-option
-                miss void
+                      bind hypotheses, pre-entries
+                      bind declared-witness, empty-witness
+                      bind strict-mode, strict-vacuity-enabled
+
+                case witness-report.vacuous
+                  case not(seen-vacuous.has(task-label))
+                    seen-vacuous.set(task-label, true)
+                    vacuous-violations.push(task-label)
+
+                  walk witness-report.findings
+                    take wf
+                    record-structured-vacuity
+                      bind collector, vacuity-bag
+                      bind file, source-entry.module-path
+                      bind symbol, name
+                      bind kind, wf.code
+                      bind severity, wf.severity
+                      bind message, wf.message
+
+              # Underconstrained definition audit on rules and theorems.
+              case is-rule-claim
+                flex param-names, like list, like text
+                  make list
+
+                walk params
+                  take p
+                  param-names.push(p.name)
+
+                flex body-refs
+                  like hash
+                    like text
+                    like boolean
+                  make hash
+                flex body-calls
+                  like hash
+                    like text
+                    like boolean
+                  make hash
+                firm body-collector
+                  make ast-ref-collector
+                    bind refs, body-refs
+                    bind calls, body-calls
+
+                collect-ast-stmts-refs(body, body-collector)
+
+                walk preconditions
+                  take pre-expr
+                  collect-ast-expr-refs(pre-expr, body-collector)
+
+                walk postconditions
+                  take post-expr
+                  collect-ast-expr-refs(post-expr, body-collector)
+
+                firm under-findings
+                  check-underconstrained-definitions
+                    make underconstrained-definition-input
+                      bind name, name
+                      bind declared-parameters, param-names
+                      bind hypotheses, pre-entries
+                      bind conclusion, conclusion-vc
+                      bind body-referenced-names, body-collector.refs.keys()
+                      bind called-helpers, body-collector.calls.keys()
+                      bind opaque-helpers, opaque-helpers
+
+                walk under-findings
+                  take uf
+                  record-structured-vacuity
+                    bind collector, vacuity-bag
+                    bind file, source-entry.module-path
+                    bind symbol, name
+                    bind kind, uf.code
+                    bind severity, uf.severity
+                    bind message, uf.message
+
+              case has-trivial-postcondition
+                trivial-spec-violations.push('{task-label}: trivial constant-true postcondition')
+
+              flex entry-status, make verification-status.proved
+
+              fork
+                case is-open
+                  save entry-status, make verification-status.skipped
+                miss
+                  case is-axiom
+                    save entry-status, make verification-status.assumed
+
+              flex entry-axioms, like list, like text
+                make list
+
+              case is-axiom
+                entry-axioms.push(task-label)
+
+              entries.push
+                make verification-obligation-entry
+                  bind name, task-label
+                  bind module-name, source-entry.module-path
+                  bind is-public-task, not(is-private)
+                  bind has-contract, has-contract
+                  bind status, entry-status
+                  bind bound-description, ''
+                  bind trusted-component, ''
+                  bind axioms, entry-axioms
+                  bind direct-dependencies, make list
+                  bind quality-input, quality-option
+            miss void
 
   firm eleven-state-report, run-strict-eleven-state-gate(entries, false, false, false)
 
   walk eleven-state-report.vacuous-violations
     take item
 
-    fork test, not(vacuous-violations.contains(item))
-      hold
-        vacuous-violations.push(item)
+    case not(seen-vacuous.has(item))
+      seen-vacuous.set(item, true)
+      vacuous-violations.push(item)
 
   firm skipped-count, count-skipped-from-summary(summary)
   firm baseline-detail
@@ -881,9 +1443,10 @@ task audit-project-strict-quality
   flex summary-text
     'FAIL (--strict): termination={strict-termination-ok}, zero-baseline={strict-zero-baseline-ok}, vacuity={strict-vacuity-ok}, axioms={strict-axioms-ok}'
 
-  fork test, passed
-    hold
-      save summary-text, 'PASS (--strict): 0 unending, 0 baselined/skipped/open, 0 vacuous/trivial, 0 axioms'
+  case passed
+    save summary-text, 'PASS (--strict): 0 unending, 0 baselined/skipped/open, 0 vacuous/trivial, 0 axioms'
+
+  firm collected-vacuity, vacuity-bag.findings
 
   back
     make strict-gate-evaluation
@@ -893,6 +1456,7 @@ task audit-project-strict-quality
       bind strict-vacuity-ok, strict-vacuity-ok
       bind strict-axioms-ok, strict-axioms-ok
       bind vacuous-violations, vacuous-violations
+      bind vacuity-findings, collected-vacuity
       bind trivial-spec-violations, trivial-spec-violations
       bind axiom-violations, axiom-violations
       bind unending-violations, unending-violations
@@ -1280,12 +1844,17 @@ task is-simple-number-literal, mark private
 
   back true
 
-task extract-witness-bindings, mark private
+task extract-counterexample-bindings
   take message, like text
   like list, like counterexample-witness-binding
 
   flex bindings, like list, like counterexample-witness-binding
     make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
   firm normalized, replace-all(replace-all(message, ';', ','), '(', ',')
   firm pieces, split(normalized, ',')
 
@@ -1294,36 +1863,226 @@ task extract-witness-bindings, mark private
     firm cleaned, trim(replace-all(piece, ')', ''))
     firm eq-index, index-of(cleaned, '=', 0)
 
-    fork test, is-above(eq-index, 0)
-      hold
+    case is-above(eq-index, 0)
+      firm cleaned-len, rune-count(cleaned)
+      firm prev-char, substring(cleaned, subtract(eq-index, 1), eq-index)
+      flex next-char, ''
+
+      case is-below(add(eq-index, 1), cleaned-len)
+        save next-char, substring(cleaned, add(eq-index, 1), add(eq-index, 2))
+
+      firm is-relational-op
+        or
+          is-equal(prev-char, '!')
+          is-equal(prev-char, '<')
+          is-equal(prev-char, '>')
+          is-equal(prev-char, '=')
+          is-equal(next-char, '=')
+
+      case not(is-relational-op)
         firm left-raw, trim(substring(cleaned, 0, eq-index))
         firm right-raw, trim(substring(cleaned, add(eq-index, 1), rune-count(cleaned)))
         firm left-parts, split(left-raw, ' ')
         firm param-name, trim(left-parts.get(subtract(left-parts.length, 1)))
         firm right-parts, split(right-raw, ' ')
         firm value-token, trim(right-parts.get(0))
-
-        fork test
+        firm is-valid-value
+          or
+            is-simple-number-literal(value-token)
+            is-equal(value-token, 'true')
+            is-equal(value-token, 'false')
+        firm is-valid-binding
           and
             is-simple-identifier(param-name)
-            or
-              is-simple-number-literal(value-token)
-              is-equal(value-token, 'true')
-              is-equal(value-token, 'false')
-          hold
-            bindings.push
-              make counterexample-witness-binding
-                bind parameter-name, param-name
-                bind value-literal, value-token
+            is-valid-value
+            not(seen.has(param-name))
 
-  fork test, is-equal(bindings.length, 0)
-    hold
-      bindings.push
-        make counterexample-witness-binding
-          bind parameter-name, 'witness-input'
-          bind value-literal, '0'
+        case is-valid-binding
+          seen.set(param-name, true)
+          bindings.push
+            make counterexample-witness-binding
+              bind parameter-name, param-name
+              bind value-literal, value-token
 
   back bindings
+
+task extract-witness-bindings, mark private
+  take message, like text
+  like list, like counterexample-witness-binding
+
+  flex bindings, extract-counterexample-bindings(message)
+
+  case is-equal(bindings.length, 0)
+    bindings.push
+      make counterexample-witness-binding
+        bind parameter-name, 'witness-input'
+        bind value-literal, '0'
+
+  back bindings
+
+task extract-term-predicate-call, mark private
+  take source-text, like text
+  take predicate-name, like text
+  like text
+
+  firm needle, '{predicate-name}('
+  firm start-idx, index-of(source-text, needle, 0)
+
+  case is-below(start-idx, 0)
+    back ''
+
+  firm tail, substring(source-text, start-idx, rune-count(source-text))
+  firm close-idx, index-of(tail, ')', 0)
+
+  case is-below(close-idx, 0)
+    back ''
+
+  firm extracted, trim(substring(tail, 0, add(close-idx, 1)))
+  firm normalized
+    replace-all(replace-all(extracted, '(result,', '(actual,'), '(back,', '(actual,')
+
+  case is-equal(normalized, 'is-equal(actual, actual)')
+    back ''
+
+  back normalized
+
+task extract-infix-predicate, mark private
+  take combined, like text
+  take operator-token, like text
+  take term-predicate, like text
+  like text
+
+  firm op-idx, index-of(combined, operator-token, 0)
+
+  case is-below(op-idx, 1)
+    back ''
+
+  firm left-slice, trim(substring(combined, 0, op-idx))
+  firm right-slice, trim(substring(combined, add(op-idx, rune-count(operator-token)), rune-count(combined)))
+  firm left-words, split(left-slice, ' ')
+  firm right-words, split(right-slice, ' ')
+  firm left-token, trim(replace-all(replace-all(left-words.get(subtract(left-words.length, 1)), '(', ''), ',', ''))
+  firm right-token, trim(replace-all(replace-all(replace-all(right-words.get(0), ')', ''), ',', ''), ';', ''))
+
+  firm valid-left, or(is-simple-identifier(left-token), is-simple-number-literal(left-token))
+  firm valid-right, or(is-simple-identifier(right-token), is-simple-number-literal(right-token))
+
+  case not(and(valid-left, valid-right))
+    back ''
+
+  flex lhs, left-token
+
+  case or(is-equal(lhs, 'result'), is-equal(lhs, 'back'))
+    save lhs, 'actual'
+
+  flex rhs, right-token
+
+  case or(is-equal(rhs, 'result'), is-equal(rhs, 'back'))
+    save rhs, 'actual'
+
+  firm is-self-tautology, and(is-equal(term-predicate, 'is-equal'), is-equal(lhs, rhs))
+
+  case is-self-tautology
+    back ''
+
+  back '{term-predicate}({lhs}, {rhs})'
+
+task extract-counterexample-predicate, mark private
+  take message, like text
+  take render, like text
+  take bindings, like list, like counterexample-witness-binding
+  like text
+
+  firm combined, '{message} {render}'
+
+  # 1. Extract an explicit Term predicate call if present in the diagnostic.
+  flex predicate-names, like list, like text
+    make list
+
+  predicate-names.push('is-minimum')
+  predicate-names.push('is-maximum')
+  predicate-names.push('is-above')
+  predicate-names.push('is-below')
+  predicate-names.push('is-unequal')
+  predicate-names.push('is-equal')
+
+  walk predicate-names
+    take pred-name
+    firm hit, extract-term-predicate-call(combined, pred-name)
+
+    case is-unequal(hit, '')
+      back hit
+
+  # 2. Extract an infix relational predicate (`>=`, `<=`, `!=`, `==`, `>`, `<`).
+  firm ge-hit, extract-infix-predicate(combined, '>=', 'is-minimum')
+
+  case is-unequal(ge-hit, '')
+    back ge-hit
+
+  firm le-hit, extract-infix-predicate(combined, '<=', 'is-maximum')
+
+  case is-unequal(le-hit, '')
+    back le-hit
+
+  firm neq-hit, extract-infix-predicate(combined, '!=', 'is-unequal')
+
+  case is-unequal(neq-hit, '')
+    back neq-hit
+
+  firm eq-hit, extract-infix-predicate(combined, '==', 'is-equal')
+
+  case is-unequal(eq-hit, '')
+    back eq-hit
+
+  firm gt-hit, extract-infix-predicate(combined, '>', 'is-above')
+
+  case is-unequal(gt-hit, '')
+    back gt-hit
+
+  firm lt-hit, extract-infix-predicate(combined, '<', 'is-below')
+
+  case is-unequal(lt-hit, '')
+    back lt-hit
+
+  # 3. If a refuted counterexample bound `result` or `actual`, assert inequality against that bad value.
+  walk bindings
+    take binding
+    firm is-output-binding
+      or
+        is-equal(binding.parameter-name, 'actual')
+        is-equal(binding.parameter-name, 'result')
+        is-equal(binding.parameter-name, 'back')
+
+    case is-output-binding
+      back 'is-unequal(actual, {binding.value-literal})'
+
+  # 4. Domain-specific failing-obligation predicates.
+  firm lowered, to-lower-case(combined)
+  firm mentions-divisor
+    or
+      contains(lowered, 'zero')
+      contains(lowered, 'divisor')
+      contains(lowered, 'divide')
+
+  case mentions-divisor
+    back 'is-unequal(actual, 0)'
+
+  firm mentions-bounds
+    or
+      contains(lowered, 'index')
+      contains(lowered, 'bound')
+      contains(lowered, 'natural')
+      contains(lowered, 'negative')
+
+  case mentions-bounds
+    back 'is-minimum(actual, 0)'
+
+  # 5. Non-tautological counterexample witness inequality fallback (never `is-equal(actual, actual)`).
+  case is-above(bindings.length, 0)
+    firm first-val, bindings.get(0).value-literal
+    back 'is-unequal(actual, {first-val})'
+
+  back 'is-unequal(actual, 0)'
 
 task plan-counterexample-tests
   take target-directory, like text
@@ -1352,6 +2111,8 @@ task plan-counterexample-tests
       substring(default-relative, 16, rune-count(default-relative))
     firm full-path, path-join(target-directory, file-name)
     firm bindings, extract-witness-bindings('{failure.message} {failure.render}')
+    firm expected-predicate
+      extract-counterexample-predicate(failure.message, failure.render, bindings)
 
     flex argument-names, like list, like text
       make list
@@ -1368,7 +2129,7 @@ task plan-counterexample-tests
         bind verdict, make verification-status.refuted
         bind bindings, bindings
         bind call-expression, '{target-name}({call-arguments})'
-        bind expected-predicate, 'is-equal(actual, actual)'
+        bind expected-predicate, expected-predicate
         bind contract-summary, failure.message
     firm rendered-test, promote-counterexample-to-test(regression-input)
 
@@ -1394,17 +2155,433 @@ task emit-counterexample-tests
 
   firm planned, plan-counterexample-tests(target-directory, failures)
 
-  fork test, is-above(planned.generated-files.length, 0)
-    hold
-      make-folder(target-directory)
+  case is-above(planned.generated-files.length, 0)
+    make-folder(target-directory)
 
-      walk planned.generated-files
-        take generated
-        write-path(generated.file-path, '{generated.content}\n')
+    walk planned.generated-files
+      take generated
+      write-path(generated.file-path, '{generated.content}\n')
 
   back planned
 
-# ---- 6. JSON helpers for embedding in `term prove --json` / `--format json` ----
+# ---- 6. Pure-Term local lemma indexer & top-K goal ranker ----
+
+form indexed-lemma
+  link name, like text
+  link file, like text
+  link line, like number
+  link kind, like text
+  link signature, like text
+  link head-symbol, like text
+  link tokens, like list, like text
+
+form lemma-index
+  link entries, like list, like indexed-lemma
+
+form lemma-suggestion
+  link name, like text
+  link file, like text
+  link line, like number
+  link signature, like text
+  link score, like number
+
+task is-lemma-stop-token, mark private
+  take word, like text
+  like boolean
+
+  sift word
+    case ''
+      back true
+    case 'task'
+      back true
+    case 'rule'
+      back true
+    case 'show'
+      back true
+    case 'take'
+      back true
+    case 'like'
+      back true
+    case 'land'
+      back true
+    case 'must'
+      back true
+    case 'lead'
+      back true
+    case 'have'
+      back true
+    case 'hold'
+      back true
+    case 'bind'
+      back true
+    case 'make'
+      back true
+    case 'firm'
+      back true
+    case 'flex'
+      back true
+    case 'back'
+      back true
+    case 'mark'
+      back true
+    case 'and'
+      back true
+    case 'or'
+      back true
+    case 'not'
+      back true
+    case 'the'
+      back true
+    case 'this'
+      back true
+    case 'that'
+      back true
+    case 'for'
+      back true
+    case 'with'
+      back true
+    case 'from'
+      back true
+    case 'could'
+      back true
+    case 'be'
+      back true
+    case 'proven'
+      back true
+    miss back false
+
+task normalize-token-separators, mark private
+  take raw, like text
+  like text
+
+  flex cleaned, to-lower-case(raw)
+  save cleaned, replace-all(cleaned, '(', ' ')
+  save cleaned, replace-all(cleaned, ')', ' ')
+  save cleaned, replace-all(cleaned, ',', ' ')
+  save cleaned, replace-all(cleaned, ':', ' ')
+  save cleaned, replace-all(cleaned, ';', ' ')
+  save cleaned, replace-all(cleaned, '.', ' ')
+  save cleaned, replace-all(cleaned, '[', ' ')
+  save cleaned, replace-all(cleaned, ']', ' ')
+  save cleaned, replace-all(cleaned, '{', ' ')
+  save cleaned, replace-all(cleaned, '}', ' ')
+  save cleaned, replace-all(cleaned, '\'', ' ')
+  save cleaned, replace-all(cleaned, '"', ' ')
+  save cleaned, replace-all(cleaned, '`', ' ')
+  save cleaned, replace-all(cleaned, '=', ' ')
+  save cleaned, replace-all(cleaned, '<', ' ')
+  save cleaned, replace-all(cleaned, '>', ' ')
+  save cleaned, replace-all(cleaned, '!', ' ')
+  save cleaned, replace-all(cleaned, '+', ' ')
+  save cleaned, replace-all(cleaned, '*', ' ')
+  save cleaned, replace-all(cleaned, '/', ' ')
+  save cleaned, replace-all(cleaned, '\t', ' ')
+  save cleaned, replace-all(cleaned, '\n', ' ')
+
+  back cleaned
+
+task extract-normalized-tokens, mark private
+  take raw, like text
+  like list, like text
+
+  firm cleaned, normalize-token-separators(raw)
+  firm parts, split(cleaned, ' ')
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex out, like list, like text
+    make list
+
+  walk parts
+    take part
+    firm word, trim(part)
+    firm usable, and(is-above(rune-count(word), 1), not(is-lemma-stop-token(word)))
+
+    case usable
+      case not(seen.has(word))
+        seen.set(word, true)
+        out.push(word)
+
+      # Also index hyphen/underscore sub-segments for partial identifier recall.
+      firm split-dashes, split(replace-all(word, '_', '-'), '-')
+
+      case is-above(split-dashes.length, 1)
+        walk split-dashes
+          take sub
+          firm sub-usable, and(is-above(rune-count(sub), 1), not(is-lemma-stop-token(sub)))
+
+          case sub-usable
+            case not(seen.has(sub))
+              seen.set(sub, true)
+              out.push(sub)
+
+  back out
+
+task extract-head-symbol, mark private
+  take raw, like text
+  like text
+
+  firm tokens, extract-normalized-tokens(raw)
+
+  case is-above(tokens.length, 0)
+    back tokens.get(0)
+
+  back ''
+
+task declaration-name-from-line, mark private
+  take trimmed-line, like text
+  take keyword-prefix, like text
+  like text
+
+  firm rest, trim(substring(trimmed-line, rune-count(keyword-prefix), rune-count(trimmed-line)))
+  firm comma-idx, index-of(rest, ',', 0)
+  flex before-comma, rest
+
+  case is-above(comma-idx, 0)
+    save before-comma, trim(substring(rest, 0, comma-idx))
+
+  firm words, split(before-comma, ' ')
+
+  case is-above(words.length, 0)
+    back trim(words.get(0))
+
+  back ''
+
+task flush-indexed-lemma, mark private
+  take entries, like list, like indexed-lemma
+  take current-kind, like text
+  take current-name, like text
+  take current-file, like text
+  take current-line, like number
+  take has-contract, like boolean
+  take signature-parts, like list, like text
+  like list, like indexed-lemma
+
+  case is-equal(current-name, '')
+    back entries
+
+  firm should-index
+    or
+      is-equal(current-kind, 'rule')
+      is-equal(current-kind, 'show')
+      and(is-equal(current-kind, 'task'), has-contract)
+
+  case not(should-index)
+    back entries
+
+  firm signature-text, join(signature-parts, ' | ')
+  firm combined-text, '{current-name} {signature-text}'
+  firm tokens, extract-normalized-tokens(combined-text)
+  firm head-sym, extract-head-symbol(signature-text)
+  flex effective-head, head-sym
+
+  case is-equal(effective-head, '')
+    save effective-head, to-lower-case(current-name)
+
+  entries.push
+    make indexed-lemma
+      bind name, current-name
+      bind file, current-file
+      bind line, current-line
+      bind kind, current-kind
+      bind signature, signature-text
+      bind head-symbol, effective-head
+      bind tokens, tokens
+
+  back entries
+
+task index-project-lemmas
+  take module-sources, like list, like module-source-input
+  like lemma-index
+
+  flex entries, like list, like indexed-lemma
+    make list
+
+  walk module-sources
+    take source-entry
+    firm lines, split(source-entry.source-text, '\n')
+    flex current-kind, ''
+    flex current-name, ''
+    flex current-line, 0
+    flex current-has-contract, false
+    flex current-sig-parts, like list, like text
+      make list
+    flex line-number, 0
+
+    walk lines
+      take raw-line
+      save line-number, add(line-number, 1)
+      firm trimmed, trim(raw-line)
+
+      case or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+        turn next
+
+      firm is-top-level, not(starts-with(raw-line, ' '))
+
+      fork
+        case is-top-level
+          save entries
+            flush-indexed-lemma
+              bind entries, entries
+              bind current-kind, current-kind
+              bind current-name, current-name
+              bind current-file, source-entry.module-path
+              bind current-line, current-line
+              bind has-contract, current-has-contract
+              bind signature-parts, current-sig-parts
+
+          save current-kind, ''
+          save current-name, ''
+          save current-line, 0
+          save current-has-contract, false
+          save current-sig-parts, make list
+
+          fork
+            case starts-with(trimmed, 'rule ')
+              save current-kind, 'rule'
+              save current-name, declaration-name-from-line(trimmed, 'rule ')
+              save current-line, line-number
+              current-sig-parts.push(trimmed)
+            case starts-with(trimmed, 'show ')
+              save current-kind, 'show'
+              save current-name, declaration-name-from-line(trimmed, 'show ')
+              save current-line, line-number
+              current-sig-parts.push(trimmed)
+            case starts-with(trimmed, 'task ')
+              save current-kind, 'task'
+              save current-name, declaration-name-from-line(trimmed, 'task ')
+              save current-line, line-number
+              current-sig-parts.push(trimmed)
+            miss void
+        miss
+          case is-unequal(current-name, '')
+            firm is-post-clause
+              or
+                starts-with(trimmed, 'land ')
+                starts-with(trimmed, 'must ')
+                starts-with(trimmed, 'hold ')
+
+            case is-post-clause
+              save current-has-contract, true
+
+            firm is-sig-line
+              or
+                is-post-clause
+                starts-with(trimmed, 'take ')
+                starts-with(trimmed, 'lead ')
+                starts-with(trimmed, 'have ')
+                starts-with(trimmed, 'like ')
+
+            case and(is-sig-line, is-below(current-sig-parts.length, 6))
+              current-sig-parts.push(trimmed)
+
+    save entries
+      flush-indexed-lemma
+        bind entries, entries
+        bind current-kind, current-kind
+        bind current-name, current-name
+        bind current-file, source-entry.module-path
+        bind current-line, current-line
+        bind has-contract, current-has-contract
+        bind signature-parts, current-sig-parts
+
+  back
+    make lemma-index
+      bind entries, entries
+
+task insert-top-k-suggestion, mark private
+  take current, like list, like lemma-suggestion
+  take candidate, like lemma-suggestion
+  take top-k, like number
+  like list, like lemma-suggestion
+
+  flex out, like list, like lemma-suggestion
+    make list
+  flex inserted, false
+
+  walk current
+    take item
+
+    case and(not(inserted), is-above(candidate.score, item.score))
+      out.push(candidate)
+      save inserted, true
+
+    case is-below(out.length, top-k)
+      out.push(item)
+
+  case and(not(inserted), is-below(out.length, top-k))
+    out.push(candidate)
+
+  back out
+
+task suggest-lemmas-for-goal
+  take index, like lemma-index
+  take goal-text, like text
+  take top-k, like number
+  like list, like lemma-suggestion
+
+  flex suggestions, like list, like lemma-suggestion
+    make list
+
+  case is-maximum(top-k, 0)
+    back suggestions
+
+  firm goal-tokens-list, extract-normalized-tokens(goal-text)
+  flex goal-token-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk goal-tokens-list
+    take tok
+    goal-token-set.set(tok, true)
+
+  firm goal-head, extract-head-symbol(goal-text)
+
+  walk index.entries
+    take entry
+    flex overlap-count, 0
+
+    walk entry.tokens
+      take tok
+
+      case goal-token-set.has(tok)
+        save overlap-count, add(overlap-count, 1)
+
+    flex score, multiply(overlap-count, 2)
+    firm name-lower, to-lower-case(entry.name)
+
+    case goal-token-set.has(name-lower)
+      save score, add(score, 4)
+
+    firm head-matches
+      and
+        is-unequal(goal-head, '')
+        or
+          is-equal(entry.head-symbol, goal-head)
+          is-equal(name-lower, goal-head)
+          goal-token-set.has(entry.head-symbol)
+
+    case head-matches
+      save score, add(score, 3)
+
+    case is-above(score, 0)
+      firm suggestion
+        make lemma-suggestion
+          bind name, entry.name
+          bind file, entry.file
+          bind line, entry.line
+          bind signature, entry.signature
+          bind score, score
+
+      save suggestions, insert-top-k-suggestion(suggestions, suggestion, top-k)
+
+  back suggestions
+
+# ---- 7. JSON helpers for embedding in `term prove --json` / `--format json` / `--agent` ----
 
 task texts-json-array, mark private
   take values, like list, like text
@@ -1415,6 +2592,23 @@ task texts-json-array, mark private
   walk values
     take value
     save out, push-item(out, from-text(value))
+
+  back out
+
+task vacuity-findings-json-array
+  take findings, like list, like structured-vacuity-finding
+  like dynamic
+
+  flex out, make-array()
+
+  walk findings
+    take finding
+    flex obj, make-object()
+    save obj, set-field(obj, 'file', from-text(finding.file))
+    save obj, set-field(obj, 'symbol', from-text(finding.symbol))
+    save obj, set-field(obj, 'kind', from-text(finding.kind))
+    save obj, set-field(obj, 'message', from-text(finding.message))
+    save out, push-item(out, obj)
 
   back out
 
@@ -1432,6 +2626,8 @@ task strict-evaluation-json-value
   save out, set-field(out, 'strict_axioms_ok', from-boolean(evaluation.strict-axioms-ok))
   save out
     set-field(out, 'vacuous_violations', texts-json-array(evaluation.vacuous-violations))
+  save out
+    set-field(out, 'vacuity', vacuity-findings-json-array(evaluation.vacuity-findings))
   save out
     set-field(out, 'trivial_spec_violations', texts-json-array(evaluation.trivial-spec-violations))
   save out, set-field(out, 'axiom_violations', texts-json-array(evaluation.axiom-violations))

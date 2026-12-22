@@ -2551,13 +2551,19 @@ task environment-add-declaration
       bind axiom-bitmask, declaration.axiom-bitmask
       bind proof-erased, declaration.proof-erased
 
-  fork test, not(environment.declarations.has(finalized.name))
-    hold
-      environment.declaration-order.push finalized.name
+  firm already-defined, environment.declarations.has(finalized.name)
 
-  environment.declarations.set finalized.name, finalized
-  arena.whnf-cache.clear()
-  arena.defeq-cache.clear()
+  case not(already-defined)
+    environment.declaration-order.push(finalized.name)
+
+  environment.declarations.set(finalized.name, finalized)
+
+  # Adding a brand-new declaration name never invalidates previously
+  # proved equalities or WHNF reductions of already-defined closed
+  # terms. Only invalidate caches when redefining an existing name.
+  case already-defined
+    arena.whnf-cache.clear()
+    arena.defeq-cache.clear()
 
   back finalized
 
@@ -2683,6 +2689,24 @@ task head-definition-height, mark private
 
 # ---- weak head normal form with whnf-cache ----
 
+task can-whnf-reduce, mark private
+  take node, like kernel-node
+  take unfold-delta, like boolean
+  like boolean
+
+  sift node
+    case let-bind
+      back true
+    case application
+      back true
+    case projection
+      back true
+    case quotient-lift
+      back true
+    case constant
+      back unfold-delta
+    miss back false
+
 task weak-head-normal-form-core, mark roam
   take environment, like kernel-environment
   take arena, like kernel-arena
@@ -2692,18 +2716,25 @@ task weak-head-normal-form-core, mark roam
   take fuel, like number
   like number
 
-  fork test, is-maximum(fuel, 0)
-    hold back term-id
+  case is-maximum(fuel, 0)
+    back term-id
+
+  firm current-node, get-node(arena, term-id)
+
+  # Skip string-key allocation and cache lookup for already-irreducible
+  # WHNF heads (sorts, variables, literals, binders, non-unfolding constants).
+  case not(can-whnf-reduce(current-node, unfold-delta))
+    back term-id
 
   firm cache-key, '{term-id}:{transparency-tag(mode)}:{unfold-delta}'
 
-  fork test, arena.whnf-cache.has(cache-key)
-    hold back arena.whnf-cache.get-or(cache-key, term-id)
+  case arena.whnf-cache.has(cache-key)
+    back arena.whnf-cache.get-or(cache-key, term-id)
 
   flex result-id, term-id
   firm next-fuel, subtract(fuel, 1)
 
-  sift get-node(arena, term-id)
+  sift current-node
     case let-bind
       firm substituted, instantiate(arena, body-id, value-id)
       save result-id
@@ -2876,6 +2907,50 @@ task defeq-pair-key, mark private
 
   back '{right-id}:{left-id}:{transparency-tag(mode)}'
 
+task fast-atomic-defeq, mark private
+  take arena, like kernel-arena
+  take left-id, like number
+  take right-id, like number
+  like maybe, head boolean
+
+  firm left-node, get-node(arena, left-id)
+  firm right-node, get-node(arena, right-id)
+
+  sift left-node
+    case bound
+      take index, name left-index
+
+      sift right-node
+        case bound
+          back make some, bind value, is-equal(left-index, index)
+        miss back make none
+
+    case free
+      take free-id, name left-free
+
+      sift right-node
+        case free
+          back make some, bind value, is-equal(left-free, free-id)
+        miss back make none
+
+    case literal-number
+      take value, name left-value
+
+      sift right-node
+        case literal-number
+          back make some, bind value, is-equal(left-value, value)
+        miss back make none
+
+    case literal-text
+      take text-id, name left-text
+
+      sift right-node
+        case literal-text
+          back make some, bind value, is-equal(left-text, text-id)
+        miss back make none
+
+    miss back make none
+
 task is-definitionally-equal, mark roam
   take environment, like kernel-environment
   take arena, like kernel-arena
@@ -2885,22 +2960,29 @@ task is-definitionally-equal, mark roam
   take fuel, like number, fall 4096
   like boolean
 
-  # 1. O(1) structural pointer/ID equality short-circuit.
-  fork test, is-equal(left-id, right-id)
-    hold
-      save arena.defeq-id-hits, add(arena.defeq-id-hits, 1)
-      back true
+  # 1. O(1) structural pointer/ID equality short-circuit before building any key.
+  case is-equal(left-id, right-id)
+    save arena.defeq-id-hits, add(arena.defeq-id-hits, 1)
+    back true
 
-  fork test, is-maximum(fuel, 0)
-    hold back false
+  case is-maximum(fuel, 0)
+    back false
+
+  # 1b. Fast atomic comparison for irreducible bound/free/literal pairs
+  #     before allocating any cache key string.
+  sift fast-atomic-defeq(arena, left-id, right-id)
+    case some
+      take value, name atomic-equal
+      back atomic-equal
+    case none
+      firm continue-check, 0
 
   # 2. Check bounded defeq-cache.
   firm cache-key, defeq-pair-key(left-id, right-id, mode)
 
-  fork test, arena.defeq-cache.has(cache-key)
-    hold
-      save arena.defeq-cache-hits, add(arena.defeq-cache-hits, 1)
-      back arena.defeq-cache.get-or(cache-key, false)
+  case arena.defeq-cache.has(cache-key)
+    save arena.defeq-cache-hits, add(arena.defeq-cache-hits, 1)
+    back arena.defeq-cache.get-or(cache-key, false)
 
   firm next-fuel, subtract(fuel, 1)
 

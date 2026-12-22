@@ -38,6 +38,10 @@ load @term/base/text
   find substring
   find rune-count
   find rune-code-at
+  find split
+  find trim
+  find trim-start
+  find trim-end
 
 load @term/base/environment
   find has-variable
@@ -389,6 +393,8 @@ form hold-cache-stats, mark shared
   link cached, like number
   link skipped-below-floor, like number
   link store-size, like number
+  link declarations-reused, like number, need false
+  link declarations-rechecked, like number, need false
   link witness-search-count, like number, need false
   link witness-replay-hits, like number, need false
   link witness-replay-rejected, like number, need false
@@ -401,6 +407,8 @@ firm last-hold-stats
     bind cached, 0
     bind skipped-below-floor, 0
     bind store-size, 0
+    bind declarations-reused, 0
+    bind declarations-rechecked, 0
     bind witness-search-count, 0
     bind witness-replay-hits, 0
     bind witness-replay-rejected, 0
@@ -414,7 +422,9 @@ task read-last-hold-stats
 
 # cached per-file proof summary stored beside `obligation-store`
 # verdicts so a verified hit replays exact tier-0, kernel, and
-# trust-ledger counts without re-checking the file
+# trust-ledger counts without re-checking the file, and
+# per-declaration hashes + read traces support fine-grained
+# incremental cutoffs on file edits
 form cached-file-proof
   link total, like number
   link proven, like number
@@ -428,6 +438,24 @@ form cached-file-proof
   link axioms, like list, like text
   link unending, like list, like text
   link roaming, like list, like text
+  link rel-path, like text
+  link dependency-hash, like text
+  link declaration-hashes
+    like hash
+      like text
+      like text
+  link declaration-statuses
+    like hash
+      like text
+      like text
+  link declaration-traces
+    like hash
+      like text
+      like text
+  link declaration-reads
+    like hash
+      like text
+      like list, like text
 
 task env-flag-enabled, mark private
   take name, like text
@@ -951,6 +979,327 @@ task read-trace-changed
 
   back is-unequal(previous-trace.fingerprint, current-trace.fingerprint)
 
+# ---- Per-declaration SHA-256 content hashing & transitive cutoff ----
+
+form incremental-file-analysis
+  link unchanged-file, like boolean
+  link dirty-declarations
+    like hash
+      like text
+      like boolean
+  link reused-count, like number
+  link rechecked-count, like number
+
+form file-cache-keys
+  link file-key, like text
+  link dependency-hash, like text
+
+task is-declaration-head-keyword
+  mark private
+  take word, like text
+  like boolean
+
+  sift word
+    case 'task'
+      back true
+    case 'rule'
+      back true
+    case 'form'
+      back true
+    case 'mask'
+      back true
+    case 'suit'
+      back true
+    case 'show'
+      back true
+    case 'mold'
+      back true
+    case 'tree'
+      back true
+    case 'lace'
+      back true
+    case 'mine'
+      back true
+    case 'mint'
+      back true
+    case 'view'
+      back true
+    case 'look'
+      back true
+    case 'hook'
+      back true
+    case 'tool'
+      back true
+    miss back false
+
+task strip-trailing-comma
+  mark private
+  take token, like text
+  like text
+
+  firm token-length, rune-count(token)
+
+  case is-equal(token-length, 0)
+    back token
+
+  firm last-character, substring(token, subtract(token-length, 1), token-length)
+
+  case is-equal(last-character, ',')
+    back substring(token, 0, subtract(token-length, 1))
+
+  back token
+
+task extract-block-name
+  mark private
+  take trimmed-line, like text
+  take directive-index, like number
+  like text
+
+  firm parts, split(trimmed-line, ' ')
+
+  case is-below(parts.length, 2)
+    back '__directive_{directive-index}'
+
+  firm head-word, strip-trailing-comma(parts.get(0))
+
+  case is-declaration-head-keyword(head-word)
+    firm raw-name, strip-trailing-comma(parts.get(1))
+
+    case is-unequal(raw-name, '')
+      back raw-name
+
+  back '__directive_{directive-index}'
+
+task line-opens-verbatim
+  mark private
+  take trimmed-line, like text
+  like boolean
+
+  case is-equal(trimmed-line, 'text')
+    back true
+
+  case starts-with(trimmed-line, 'role ')
+    back true
+
+  back false
+
+task record-block-hash
+  mark private
+  take hashes
+    like hash
+      like text
+      like text
+  take seen-counts
+    like hash
+      like text
+      like number
+  take block-name, like text
+  take block-lines, like list, like text
+  like void
+
+  case is-equal(block-lines.length, 0)
+    back
+
+  flex unique-name, block-name
+
+  case seen-counts.has(block-name)
+    firm next-occurrence, add(seen-counts.get(block-name), 1)
+    seen-counts.set(block-name, next-occurrence)
+    save unique-name, '{block-name}#{next-occurrence}'
+
+  case not(seen-counts.has(block-name))
+    seen-counts.set(block-name, 1)
+
+  firm canonical-body, join(block-lines, '\n')
+  hashes.set(unique-name, digest-sha256-text(canonical-body))
+
+# Partition a Term source file into top-level declaration blocks,
+# ignoring comments and blank lines outside verbatim blocks, and
+# compute a deterministic SHA-256 content hash for each block.
+task extract-declaration-hashes
+  mark private
+  take source-text, like text
+  like hash
+    like text
+    like text
+
+  flex hashes
+    like hash
+      like text
+      like text
+    make hash
+  flex seen-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex current-lines, like list, like text
+    make list
+  flex current-name, ''
+  flex directive-index, 0
+  flex in-verbatim, false
+  flex verbatim-indent, 0
+  firm raw-lines, split(source-text, '\n')
+
+  walk raw-lines
+    take raw-line
+    firm without-cr, trim-end(raw-line)
+    firm trimmed-start, trim-start(without-cr)
+    firm trimmed, trim(without-cr)
+    firm indent-columns, subtract(rune-count(without-cr), rune-count(trimmed-start))
+
+    case in-verbatim
+      firm exits-verbatim
+        and
+          is-unequal(trimmed, '')
+          is-maximum(indent-columns, verbatim-indent)
+
+      case exits-verbatim
+        save in-verbatim, false
+
+      case in-verbatim
+        current-lines.push(without-cr)
+        turn next
+
+    firm is-ignorable
+      or
+        is-equal(trimmed, '')
+        starts-with(trimmed, '#')
+
+    case is-ignorable
+      turn next
+
+    case is-equal(indent-columns, 0)
+      case is-above(current-lines.length, 0)
+        record-block-hash(hashes, seen-counts, current-name, current-lines)
+        flex fresh-lines, like list, like text
+          make list
+        save current-lines, fresh-lines
+
+      save current-name, extract-block-name(trimmed, directive-index)
+      save directive-index, add(directive-index, 1)
+
+    current-lines.push(without-cr)
+
+    case line-opens-verbatim(trimmed)
+      save in-verbatim, true
+      save verbatim-indent, indent-columns
+
+  case is-above(current-lines.length, 0)
+    record-block-hash(hashes, seen-counts, current-name, current-lines)
+
+  back hashes
+
+# Compare current per-declaration SHA-256 hashes against the
+# prior cached proof entry and propagate dirtiness through the
+# transitive local read trace recorded by `trace-declaration-reads`.
+task analyze-file-declarations
+  mark private
+  take current-hashes
+    like hash
+      like text
+      like text
+  take prior, like cached-file-proof
+  like incremental-file-analysis
+
+  flex dirty
+    like hash
+      like text
+      like boolean
+    make hash
+  flex queue, like list, like text
+    make list
+
+  walk current-hashes.keys()
+    take declaration-name
+    firm current-digest, current-hashes.get(declaration-name)
+    firm has-prior-hash, prior.declaration-hashes.has(declaration-name)
+    firm hash-unchanged
+      and
+        has-prior-hash
+        is-equal(prior.declaration-hashes.get(declaration-name), current-digest)
+    firm prior-passed
+      and
+        prior.declaration-statuses.has(declaration-name)
+        is-equal(prior.declaration-statuses.get(declaration-name), 'passed')
+    firm stays-clean, and(hash-unchanged, prior-passed)
+
+    case not(stays-clean)
+      dirty.set(declaration-name, true)
+      queue.push(declaration-name)
+
+  flex removed-count, 0
+
+  walk prior.declaration-hashes.keys()
+    take prior-name
+
+    case not(current-hashes.has(prior-name))
+      save removed-count, add(removed-count, 1)
+      dirty.set(prior-name, true)
+      queue.push(prior-name)
+
+  # Build reverse local dependency map (callee -> callers) from
+  # the prior declaration read trace and expand dirty transitively.
+  flex reverse-reads
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk prior.declaration-reads.keys()
+    take caller-name
+    firm callees, prior.declaration-reads.get(caller-name)
+
+    walk callees
+      take callee-name
+
+      case not(reverse-reads.has(callee-name))
+        flex fresh-callers, like list, like text
+          make list
+        reverse-reads.set(callee-name, fresh-callers)
+
+      firm caller-list, reverse-reads.get(callee-name)
+      caller-list.push(caller-name)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm changed-symbol, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case reverse-reads.has(changed-symbol)
+      walk reverse-reads.get(changed-symbol)
+        take dependent-name
+
+        case not(dirty.has(dependent-name))
+          dirty.set(dependent-name, true)
+          queue.push(dependent-name)
+
+  flex reused-count, 0
+  flex rechecked-count, 0
+
+  walk current-hashes.keys()
+    take declaration-name
+
+    fork
+      case dirty.has(declaration-name)
+        save rechecked-count, add(rechecked-count, 1)
+      miss
+        save reused-count, add(reused-count, 1)
+
+  firm unchanged-file
+    and
+      is-equal(rechecked-count, 0)
+      is-equal(removed-count, 0)
+      is-above(current-hashes.keys().length, 0)
+
+  back
+    make incremental-file-analysis
+      bind unchanged-file, unchanged-file
+      bind dirty-declarations, dirty
+      bind reused-count, reused-count
+      bind rechecked-count, rechecked-count
+
 form prover-version-holder, mark shared
   link cached, like text
 
@@ -1025,6 +1374,69 @@ task hold-prover-fingerprint, mark private
 # in its transitive import closure, and the prover fingerprint.
 # Returns empty text if dependency resolution fails so the file
 # is always freshly checked
+task hold-file-keys, mark private
+  take file, like text
+  take rel, like text
+  take text, like text
+  take reader, like role-reader
+  take hands, like caller-hands
+  take memo, like parse-memo
+  take walked
+    like hash
+      like text
+      like walked-module
+  like file-cache-keys
+
+  firm scan
+    task
+      take given, like module-source
+      like import-scan
+
+      back scan-parsed(parse-remembered(memo, given))
+  flex file-key, ''
+  flex dependency-hash, ''
+
+  fork
+    mark unsafe
+    firm collected
+      collect-modules
+        make module-source
+          bind file, file
+          bind text, text
+        hands.resolve
+        scan
+        walked
+        false
+
+    case is-equal(collected.diagnostics.length, 0)
+      flex deps, like list, like text
+        make list
+
+      walk collected.sources
+        take found
+
+        case is-unequal(found.file, file)
+          firm dep-role, role-text(reader, found.file)
+          firm dep-lean, lean-of-file(reader, found.file)
+
+          deps.push('{found.file}\n{dep-role}\n{dep-lean}\n{found.text}')
+
+      firm own-role, role-text(reader, file)
+      firm own-lean, lean-of-file(reader, file)
+      firm version, hold-prover-fingerprint(rel, own-role, own-lean)
+      save file-key, proof-obligation-key(text, deps, version)
+      save dependency-hash, proof-obligation-key('', deps, version)
+
+  halt take
+    take problem
+    save file-key, ''
+    save dependency-hash, ''
+
+  back
+    make file-cache-keys
+      bind file-key, file-key
+      bind dependency-hash, dependency-hash
+
 task hold-file-key, mark private
   take file, like text
   take rel, like text
@@ -1038,49 +1450,7 @@ task hold-file-key, mark private
       like walked-module
   like text
 
-  firm scan
-    task
-      take given, like module-source
-      like import-scan
-
-      back scan-parsed(parse-remembered(memo, given))
-  flex key, ''
-
-  fork
-    mark unsafe
-    firm collected
-      collect-modules
-        make module-source
-          bind file, file
-          bind text, text
-        hands.resolve
-        scan
-        walked
-        false
-    fork test, is-equal(collected.diagnostics.length, 0)
-      hold
-        flex deps, make list
-
-        walk collected.sources
-          take found
-
-          fork test, is-unequal(found.file, file)
-            hold
-              firm dep-role, role-text(reader, found.file)
-              firm dep-lean, lean-of-file(reader, found.file)
-
-              deps.push('{found.file}\n{dep-role}\n{dep-lean}\n{found.text}')
-
-        firm own-role, role-text(reader, file)
-        firm own-lean, lean-of-file(reader, file)
-        firm version, hold-prover-fingerprint(rel, own-role, own-lean)
-        save key, proof-obligation-key(text, deps, version)
-
-  halt take
-    take problem
-    save key, ''
-
-  back key
+  back hold-file-keys(file, rel, text, reader, hands, memo, walked).file-key
 
 task proof-texts-json, mark private
   take items, like list, like text
@@ -1131,6 +1501,93 @@ task proof-number-from-json, mark private
 
   back 0
 
+task proof-text-from-json, mark private
+  take obj, like dynamic
+  take field-name, like text
+  like text
+
+  firm value, get-field(obj, field-name)
+
+  case json-is-text(value)
+    back json-as-text(value)
+
+  back ''
+
+task proof-text-hash-to-json, mark private
+  take table
+    like hash
+      like text
+      like text
+  like dynamic
+
+  flex obj, make-object()
+
+  walk table.keys()
+    take key
+    save obj, set-field(obj, key, from-text(table.get(key)))
+
+  back obj
+
+task proof-text-hash-from-json, mark private
+  take value, like dynamic
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  case not(is-object(value))
+    back out
+
+  walk object-keys(value)
+    take key
+    firm item, get-field(value, key)
+
+    case json-is-text(item)
+      out.set(key, json-as-text(item))
+
+  back out
+
+task proof-list-hash-to-json, mark private
+  take table
+    like hash
+      like text
+      like list, like text
+  like dynamic
+
+  flex obj, make-object()
+
+  walk table.keys()
+    take key
+    save obj, set-field(obj, key, proof-texts-json(table.get(key)))
+
+  back obj
+
+task proof-list-hash-from-json, mark private
+  take value, like dynamic
+  like hash
+    like text
+    like list, like text
+
+  flex out
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  case not(is-object(value))
+    back out
+
+  walk object-keys(value)
+    take key
+    out.set(key, proof-texts-from-json(get-field(value, key)))
+
+  back out
+
 task cached-proof-to-json, mark private
   take entry, like cached-file-proof
   like dynamic
@@ -1150,6 +1607,19 @@ task cached-proof-to-json, mark private
   save obj, set-field(obj, 'axioms', proof-texts-json(entry.axioms))
   save obj, set-field(obj, 'unending', proof-texts-json(entry.unending))
   save obj, set-field(obj, 'roaming', proof-texts-json(entry.roaming))
+  save obj, set-field(obj, 'relPath', from-text(entry.rel-path))
+  save obj, set-field(obj, 'dependencyHash', from-text(entry.dependency-hash))
+  save obj
+    set-field(obj, 'declarationHashes', proof-text-hash-to-json(entry.declaration-hashes))
+  save obj
+    set-field
+      obj
+      'declarationStatuses'
+      proof-text-hash-to-json(entry.declaration-statuses)
+  save obj
+    set-field(obj, 'declarationTraces', proof-text-hash-to-json(entry.declaration-traces))
+  save obj
+    set-field(obj, 'declarationReads', proof-list-hash-to-json(entry.declaration-reads))
 
   back obj
 
@@ -1157,8 +1627,8 @@ task cached-proof-from-json, mark private
   take obj, like dynamic
   like maybe, like cached-file-proof
 
-  fork test, not(is-object(obj))
-    hold back make none
+  case not(is-object(obj))
+    back make none
 
   back
     make some
@@ -1175,6 +1645,12 @@ task cached-proof-from-json, mark private
         bind axioms, proof-texts-from-json(get-field(obj, 'axioms'))
         bind unending, proof-texts-from-json(get-field(obj, 'unending'))
         bind roaming, proof-texts-from-json(get-field(obj, 'roaming'))
+        bind rel-path, proof-text-from-json(obj, 'relPath')
+        bind dependency-hash, proof-text-from-json(obj, 'dependencyHash')
+        bind declaration-hashes, proof-text-hash-from-json(get-field(obj, 'declarationHashes'))
+        bind declaration-statuses, proof-text-hash-from-json(get-field(obj, 'declarationStatuses'))
+        bind declaration-traces, proof-text-hash-from-json(get-field(obj, 'declarationTraces'))
+        bind declaration-reads, proof-list-hash-from-json(get-field(obj, 'declarationReads'))
 
 task load-proof-summaries, mark private
   take folder, like text
@@ -1295,11 +1771,22 @@ task hold-project
       like text
       like cached-file-proof
     make hash
+  flex latest-by-rel
+    like hash
+      like text
+      like cached-file-proof
+    make hash
 
-  fork test, cache-enabled
-    hold
-      save store, disk-obligation-cache(hold-dir)
-      save summaries, load-proof-summaries(hold-dir)
+  case cache-enabled
+    save store, disk-obligation-cache(hold-dir)
+    save summaries, load-proof-summaries(hold-dir)
+
+    walk summaries.keys()
+      take summary-key
+      firm entry, summaries.get(summary-key)
+
+      case is-unequal(entry.rel-path, '')
+        latest-by-rel.set(entry.rel-path, entry)
 
   flex summaries-dirty, false
   firm parse-memo, fresh-parse-memo(2048)
@@ -1313,6 +1800,8 @@ task hold-project
   flex checked-files, 0
   flex cached-files, 0
   flex skipped-below-floor, 0
+  flex declarations-reused, 0
+  flex declarations-rechecked, 0
   flex failed, make list
   flex open, make list
   flex failures, make list
@@ -1347,64 +1836,139 @@ task hold-project
         take text, name readable-text
         save text, readable-text
 
-    flex key, hold-file-key(file, rel, text, reader, walk-hands, parse-memo, walked)
+    firm cache-keys, hold-file-keys(file, rel, text, reader, walk-hands, parse-memo, walked)
+    firm key, cache-keys.file-key
+    firm dependency-hash, cache-keys.dependency-hash
 
     # replay verified proof verdicts from obligation-store when
     # body, transitive dependencies, reader settings, and prover
     # fingerprint are all unchanged
-    fork test
-      and
-        cache-enabled
-        not(fresh-run)
-        is-unequal(key, '')
-      hold
-        firm getter, store.get
+    firm can-use-cache, and(cache-enabled, not(fresh-run))
 
-        sift getter(key)
-          case some
-            take verdict
+    case and(can-use-cache, is-unequal(key, ''))
+      firm getter, store.get
 
-            fork test, and(verdict.ok, summaries.has(key))
-              hold
-                firm kept, summaries.get(key)
-                save total, add(total, kept.total)
-                save proven, add(proven, kept.proven)
-                save uncertified, add(uncertified, kept.uncertified)
-                save kernel-proven-count, add(kernel-proven-count, kept.kernel-proven)
-                save kernel-commands-count
-                  add(kernel-commands-count, kept.kernel-commands)
-                save kernel-declined-count
-                  add(kernel-declined-count, kept.kernel-declined)
+      sift getter(key)
+        case some
+          take verdict
 
-                walk kept.kinds
-                  take one-kind
-                  kinds.push(one-kind)
+          case and(verdict.ok, summaries.has(key))
+            firm kept, summaries.get(key)
+            save total, add(total, kept.total)
+            save proven, add(proven, kept.proven)
+            save uncertified, add(uncertified, kept.uncertified)
+            save kernel-proven-count, add(kernel-proven-count, kept.kernel-proven)
+            save kernel-commands-count
+              add(kernel-commands-count, kept.kernel-commands)
+            save kernel-declined-count
+              add(kernel-declined-count, kept.kernel-declined)
 
-                walk kept.lowering
-                  take one-lower
-                  lowering.push(one-lower)
+            walk kept.kinds
+              take one-kind
+              kinds.push(one-kind)
 
-                walk kept.native
-                  take one-native
-                  native.push(one-native)
+            walk kept.lowering
+              take one-lower
+              lowering.push(one-lower)
 
-                walk kept.axioms
-                  take one-axiom
-                  axioms.push(one-axiom)
+            walk kept.native
+              take one-native
+              native.push(one-native)
 
-                walk kept.unending
-                  take one-unending
-                  unending.push(one-unending)
+            walk kept.axioms
+              take one-axiom
+              axioms.push(one-axiom)
 
-                walk kept.roaming
-                  take one-roaming
-                  roaming.push(one-roaming)
+            walk kept.unending
+              take one-unending
+              unending.push(one-unending)
 
-                save cached-files, add(cached-files, 1)
-                turn next
+            walk kept.roaming
+              take one-roaming
+              roaming.push(one-roaming)
 
-          case none
-            firm miss, 0
+            save declarations-reused
+              add(declarations-reused, kept.declaration-hashes.keys().length)
+            save cached-files, add(cached-files, 1)
+            turn next
+
+        case none
+          firm miss, 0
+
+    # Per-declaration SHA-256 + read-trace incremental cutoff:
+    # when a file's raw text changed but transitive dependencies
+    # and prover fingerprint match a prior verified cache entry,
+    # inspect per-declaration hashes and local read traces.
+    # Short-circuit immediately if only comments/formatting changed
+    # and every declaration stays sealed as `passed`.
+    firm current-declaration-hashes, extract-declaration-hashes(text)
+    flex prior-entry-option, like maybe, like cached-file-proof
+      make none
+    flex prior-analysis-option, like maybe, like incremental-file-analysis
+      make none
+
+    case and(can-use-cache, is-unequal(dependency-hash, ''), latest-by-rel.has(rel))
+      firm prior-candidate, latest-by-rel.get(rel)
+
+      case is-equal(prior-candidate.dependency-hash, dependency-hash)
+        firm analysis
+          analyze-file-declarations(current-declaration-hashes, prior-candidate)
+
+        case analysis.unchanged-file
+          save total, add(total, prior-candidate.total)
+          save proven, add(proven, prior-candidate.proven)
+          save uncertified, add(uncertified, prior-candidate.uncertified)
+          save kernel-proven-count
+            add(kernel-proven-count, prior-candidate.kernel-proven)
+          save kernel-commands-count
+            add(kernel-commands-count, prior-candidate.kernel-commands)
+          save kernel-declined-count
+            add(kernel-declined-count, prior-candidate.kernel-declined)
+
+          walk prior-candidate.kinds
+            take one-kind
+            kinds.push(one-kind)
+
+          walk prior-candidate.lowering
+            take one-lower
+            lowering.push(one-lower)
+
+          walk prior-candidate.native
+            take one-native
+            native.push(one-native)
+
+          walk prior-candidate.axioms
+            take one-axiom
+            axioms.push(one-axiom)
+
+          walk prior-candidate.unending
+            take one-unending
+            unending.push(one-unending)
+
+          walk prior-candidate.roaming
+            take one-roaming
+            roaming.push(one-roaming)
+
+          save declarations-reused
+            add(declarations-reused, analysis.reused-count)
+          save cached-files, add(cached-files, 1)
+
+          case is-unequal(key, '')
+            firm setter, store.set
+
+            setter key
+              make hold-verdict
+                bind ok, true
+                bind label, rel
+                bind backends, make list
+
+            summaries.set(key, prior-candidate)
+            save summaries-dirty, true
+
+          turn next
+
+        save prior-entry-option, make some, prior-candidate
+        save prior-analysis-option, make some, analysis
 
     save checked-files, add(checked-files, 1)
     firm request
@@ -1486,6 +2050,11 @@ task hold-project
     flex file-total, 0
     flex file-proven, 0
     flex file-failed-obligations, 0
+    flex file-failed-tasks
+      like hash
+        like text
+        like boolean
+      make hash
     firm raw-tally, result.obligations
 
     sift raw-tally
@@ -1498,6 +2067,7 @@ task hold-project
         walk raw-tally.failed
           take failure
           save file-failed-obligations, add(file-failed-obligations, 1)
+          file-failed-tasks.set(failure.task, true)
           firm diagnostic, failure.diagnostic
           firm ob-key
             obligation-key(rel, failure.task, to-text(failure.origin), failure.ordinal)
@@ -1591,55 +2161,144 @@ task hold-project
           unending.push(unending-entry)
           file-unending.push(unending-entry)
 
+    # Compute per-declaration read traces and proof statuses for
+    # incremental caching and exact declaration-level hit stats.
+    firm current-traces, trace-declaration-reads(program)
+    flex file-declaration-traces
+      like hash
+        like text
+        like text
+      make hash
+    flex file-declaration-reads
+      like hash
+        like text
+        like list, like text
+      make hash
+
+    walk current-traces
+      take trace
+      file-declaration-traces.set(trace.declaration-name, trace.fingerprint)
+      file-declaration-reads.set(trace.declaration-name, trace.symbols-read)
+
+    flex file-declaration-statuses
+      like hash
+        like text
+        like text
+      make hash
+
+    walk current-declaration-hashes.keys()
+      take declaration-name
+
+      fork
+        case file-failed-tasks.has(declaration-name)
+          file-declaration-statuses.set(declaration-name, 'failed')
+        miss
+          file-declaration-statuses.set(declaration-name, 'passed')
+
+    sift prior-entry-option
+      case some
+        take prior-entry
+
+        sift prior-analysis-option
+          case some
+            take prior-analysis
+            flex file-reused, prior-analysis.reused-count
+            flex file-rechecked, prior-analysis.rechecked-count
+
+            # Refine reuse counts via `read-trace-changed` so any
+            # declaration whose resolved read-trace fingerprint
+            # shifted is counted as rechecked.
+            walk current-traces
+              take current-trace
+
+              case not(prior-analysis.dirty-declarations.has(current-trace.declaration-name))
+                case prior-entry.declaration-traces.has(current-trace.declaration-name)
+                  flex empty-symbols, like list, like text
+                    make list
+                  flex empty-opaque, like list, like text
+                    make list
+                  flex empty-filled, like list, like text
+                    make list
+                  firm previous-fingerprint
+                    prior-entry.declaration-traces.get(current-trace.declaration-name)
+                  firm previous-trace
+                    make declaration-read-trace
+                      bind declaration-name, current-trace.declaration-name
+                      bind symbols-read, empty-symbols
+                      bind opaque-dependencies, empty-opaque
+                      bind filled-dependencies, empty-filled
+                      bind fingerprint, previous-fingerprint
+
+                  case read-trace-changed(previous-trace, current-trace)
+                    case is-above(file-reused, 0)
+                      save file-reused, subtract(file-reused, 1)
+                    save file-rechecked, add(file-rechecked, 1)
+
+            save declarations-reused, add(declarations-reused, file-reused)
+            save declarations-rechecked, add(declarations-rechecked, file-rechecked)
+
+          case none
+            save declarations-rechecked
+              add(declarations-rechecked, current-declaration-hashes.keys().length)
+
+      case none
+        save declarations-rechecked
+          add(declarations-rechecked, current-declaration-hashes.keys().length)
+
     # persist verified clean files (zero compile errors, zero
     # failed obligations, zero open claims) into
     # obligation-store + companion summary table ONLY when check
     # cost meets the `--min-ms` floor (sub-threshold checks skip
     # disk serialization overhead)
-    fork test
+    firm is-clean-cacheable
       and
         is-equal(file-failed-obligations, 0)
         is-equal(file-open-count, 0)
         is-unequal(key, '')
-      hold
-        fork test
-          should-cache-proof-nanoseconds elapsed-nanoseconds
-            effective-minimum-milliseconds
-          hold
-            firm setter, store.set
 
-            setter key
-              make hold-verdict
-                bind ok, true
-                bind label, rel
-                bind backends, make list
+    case is-clean-cacheable
+      fork
+        case should-cache-proof-nanoseconds(elapsed-nanoseconds, effective-minimum-milliseconds)
+          firm setter, store.set
 
-            save summaries.{key}
-              make cached-file-proof
-                bind total, file-total
-                bind proven, file-proven
-                bind uncertified, file-uncertified
-                bind kernel-proven, file-kernel-proven
-                bind kernel-commands, file-kernel-commands
-                bind kernel-declined, file-kernel-declined
-                bind kinds, file-kinds
-                bind lowering, file-lowering
-                bind native, file-native
-                bind axioms, file-axioms
-                bind unending, file-unending
-                bind roaming, file-roaming
-            save summaries-dirty, true
-          miss
-            save skipped-below-floor, add(skipped-below-floor, 1)
+          setter key
+            make hold-verdict
+              bind ok, true
+              bind label, rel
+              bind backends, make list
 
-  fork test, cache-enabled
-    hold
-      fork test, summaries-dirty
-        hold
-          firm saver, store.save
+          firm cached-entry
+            make cached-file-proof
+              bind total, file-total
+              bind proven, file-proven
+              bind uncertified, file-uncertified
+              bind kernel-proven, file-kernel-proven
+              bind kernel-commands, file-kernel-commands
+              bind kernel-declined, file-kernel-declined
+              bind kinds, file-kinds
+              bind lowering, file-lowering
+              bind native, file-native
+              bind axioms, file-axioms
+              bind unending, file-unending
+              bind roaming, file-roaming
+              bind rel-path, rel
+              bind dependency-hash, dependency-hash
+              bind declaration-hashes, current-declaration-hashes
+              bind declaration-statuses, file-declaration-statuses
+              bind declaration-traces, file-declaration-traces
+              bind declaration-reads, file-declaration-reads
 
-          saver()
-          save-proof-summaries(hold-dir, summaries)
+          summaries.set(key, cached-entry)
+          latest-by-rel.set(rel, cached-entry)
+          save summaries-dirty, true
+        miss
+          save skipped-below-floor, add(skipped-below-floor, 1)
+
+  case and(cache-enabled, summaries-dirty)
+    firm saver, store.save
+
+    saver()
+    save-proof-summaries(hold-dir, summaries)
 
   firm sizer, store.size
 
@@ -1647,6 +2306,8 @@ task hold-project
   save last-hold-stats.cached, cached-files
   save last-hold-stats.skipped-below-floor, skipped-below-floor
   save last-hold-stats.store-size, sizer()
+  save last-hold-stats.declarations-reused, declarations-reused
+  save last-hold-stats.declarations-rechecked, declarations-rechecked
   flex keys, make list
   walk failures
     take failure
