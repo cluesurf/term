@@ -1,0 +1,227 @@
+# Shared pure-Term DNS-over-HTTPS (RFC 8484) HTTP transport over
+# `@term/base/native/{platform}/network/http`. Handles both
+# binary wire POST (`application/dns-message`) and JSON GET
+# (`application/dns-json`) uniformly across Node, Rust, Swift,
+# and Kotlin with zero per-backend DoH runtime shims.
+mark stable
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-base64
+  find to-text
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/native/{platform}/network/http
+  find exchange-cancel
+  find exchange-open
+  find exchange-read
+  find send-request
+
+load @term/base/text
+  find contains
+  find substring
+
+load @term/base/text/number
+  find parse-integer
+
+firm percent-hex-digits, '0123456789ABCDEF'
+
+task is-unreserved-query-byte, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(octet, 48), is-maximum(octet, 57)
+      and is-minimum(octet, 65), is-maximum(octet, 90)
+      and
+        is-minimum(octet, 97)
+        is-maximum(octet, 122)
+      is-equal(octet, 45)
+      is-equal(octet, 46)
+      is-equal(octet, 95)
+      is-equal(octet, 126)
+
+task encode-query-component, mark private
+  take source, like text
+  like text
+
+  firm octets, from-text(source)
+  firm total, bytes-length(octets)
+
+  flex parts, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    fork
+      case is-unreserved-query-byte(octet)
+        firm single, to-text(bytes-slice(octets, index, add(index, 1)))
+
+        parts.push(single)
+      miss
+        firm high-nibble, divide(subtract(octet, modulo(octet, 16)), 16)
+        firm low-nibble, modulo(octet, 16)
+
+        firm high-char
+          substring(percent-hex-digits, high-nibble, add(high-nibble, 1))
+
+        firm low-char
+          substring(percent-hex-digits, low-nibble, add(low-nibble, 1))
+
+        parts.push('%{high-char}{low-char}')
+
+    save index, add(index, 1)
+
+  back parts.join('')
+
+task is-http-success-status, mark private
+  take status-text, like text
+  like boolean
+
+  firm status-code, parse-integer(status-text, 10)
+
+  back
+    and
+      is-minimum(status-code, 200)
+      is-below(status-code, 300)
+
+task clamp-timeout-milliseconds, mark private
+  take timeout-milliseconds, like number
+  like number
+
+  case is-below(timeout-milliseconds, 100)
+    back 100
+
+  back timeout-milliseconds
+
+task make-doh-error, mark private
+  take message, like text
+  like list, like text
+
+  flex items, make list
+
+  items.push('error')
+  items.push(message)
+
+  back items
+
+task make-doh-ok, mark private
+  take payload, like text
+  like list, like text
+
+  flex items, make list
+
+  items.push('ok')
+  items.push(payload)
+
+  back items
+
+# Send an RFC 8484 wire DNS POST (`application/dns-message`) and
+# return `['ok', base64-response]` or `['error', message]`.
+task doh-http-post-wire, mark async
+  take endpoint-url, like text
+  take packet, like bytes
+  take timeout-milliseconds, like number
+  like list, like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('content-type', 'application/dns-message')
+  headers.set('accept', 'application/dns-message')
+
+  firm clamped-timeout, clamp-timeout-milliseconds(timeout-milliseconds)
+
+  firm opened
+    exchange-open
+      bind method, 'POST'
+      bind url, endpoint-url
+      bind body, packet
+      bind header, headers
+      bind timeout, clamped-timeout
+      bind follow, true
+      wait true
+
+  case
+    or
+      is-equal(opened.length, 0)
+      is-unequal(opened.get(0), 'ok')
+
+    back make-doh-error('DoH wire transport failed')
+
+  firm ticket, parse-integer(opened.get(1), 10)
+  firm status-text, opened.get(2)
+  firm payload, exchange-read(ticket, 65536, wait true)
+
+  exchange-cancel(ticket)
+
+  case not(is-http-success-status(status-text))
+    back make-doh-error('DoH wire HTTP status {status-text}')
+
+  back make-doh-ok(to-base64(payload))
+
+# Send an `application/dns-json` GET query and return
+# `['ok', json-text]` or `['error', message]`.
+task doh-http-get-json, mark async
+  take endpoint-url, like text
+  take domain-name, like text
+  take record-type, like number
+  take timeout-milliseconds, like number
+  like list, like text
+
+  flex separator, '?'
+
+  case contains(endpoint-url, '?')
+    save separator, '&'
+
+  firm encoded-domain, encode-query-component(domain-name)
+
+  firm target-url
+    '{endpoint-url}{separator}name={encoded-domain}&type={record-type}'
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('accept', 'application/dns-json')
+
+  firm clamped-timeout, clamp-timeout-milliseconds(timeout-milliseconds)
+
+  firm response-list
+    send-request
+      bind method, 'GET'
+      bind url, target-url
+      bind body, ''
+      bind header, headers
+      bind timeout, clamped-timeout
+      wait true
+
+  case
+    or
+      is-below(response-list.length, 3)
+      is-unequal(response-list.get(0), 'ok')
+
+    back make-doh-error('DoH JSON transport failed')
+
+  firm status-text, response-list.get(1)
+
+  case not(is-http-success-status(status-text))
+    back make-doh-error('DoH JSON HTTP status {status-text}')
+
+  back make-doh-ok(response-list.get(2))
