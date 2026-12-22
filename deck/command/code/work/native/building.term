@@ -68,6 +68,7 @@ load @term/base/bytes
   find to-text, name bytes-to-text
 
 load @term/base/environment
+  find current-directory
   find variable
   find has-variable
 
@@ -77,10 +78,12 @@ load @term/base/environment/path
 load @term/base/machine
   find read-runtime
   find read-platform
+  find read-architecture
 
 load @term/base/path
   find join, name path-join
   find directory, name path-directory
+  find resolve-path
 
 load @term/base/file/blocking
   find exists, name path-exists
@@ -91,6 +94,7 @@ load @term/base/file/blocking
   find resolve-real
   find list, name list-dir
   find path-entry
+  find entry-kind
 
 load @term/base/file/create
   find make-folder
@@ -175,6 +179,24 @@ load ./native-value
   find field-text
   find field-boolean
 
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find node
+  find parse, name building-parse-tree
+
+load @term/compiler/compile/host-configuration
+  find extract-host-configurations
+  find host-configuration-spec
+  find host-requirement-spec
+  find host-branch-spec
+
+load @term/command/work/host-probe
+  find host-probe-entry
+  find host-link-flags
+  find collect-host-link-flags
+
 # run a built program synchronously with inherited stdio,
 # passing its exit code through (1 when unavailable)
 bind run-attached-sync
@@ -236,6 +258,7 @@ form native-build-ask
   link entry, like text, fall ''
   link profile, like text, fall ''
   link target-dir, like text, fall ''
+  link root, like text, fall ''
   link unit-files, like list, like list, like text
     fall make list
   link unit-main, like text, fall ''
@@ -2590,6 +2613,606 @@ task prepare-rust-multi-crate-plan
       bind main-suffix, main-suffix
       bind target-crate-count, effective-crate-target
 
+task building-is-directory-kind, mark private
+  take kind, like entry-kind
+  like boolean
+
+  sift kind
+    case directory
+      back true
+    miss
+      back false
+
+task building-is-file-kind, mark private
+  take kind, like entry-kind
+  like boolean
+
+  sift kind
+    case file
+      back true
+    miss
+      back false
+
+task building-skip-host-directory, mark private
+  take name, like text
+  like boolean
+
+  case name.starts-with('.')
+    back true
+
+  sift name
+    case 'host'
+      back true
+    case 'node_modules'
+      back true
+    case 'tmp'
+      back true
+    case 'target'
+      back true
+    case 'dist'
+      back true
+    case 'build'
+      back true
+    case 'deck'
+      back true
+    miss
+      back false
+
+task building-collect-host-term-files-in, mark private
+  mark roam
+  take directory, like text
+  take found, like list, like text
+  like void
+
+  case is-minimum(found.length, 512)
+    back
+
+  case not(path-exists(directory))
+    back
+
+  fork
+    mark unsafe
+    walk list-dir(directory)
+      take entry, like path-entry
+
+      case is-minimum(found.length, 512)
+        back
+
+      firm child-path, path-join(directory, entry.name)
+
+      case building-is-directory-kind(entry.kind)
+        case not(building-skip-host-directory(entry.name))
+          building-collect-host-term-files-in(child-path, found)
+        turn next
+
+      case building-is-file-kind(entry.kind)
+        case entry.name.ends-with('.term')
+          found.push(child-path)
+
+  halt take
+    take error
+    void
+
+task building-find-host-term-files, mark private
+  take project-root, like text
+  like list, like text
+
+  flex found, like list, like text
+    make list
+
+  case is-equal(project-root, '')
+    back found
+
+  firm code-directory, path-join(project-root, 'code')
+
+  case path-exists(code-directory)
+    building-collect-host-term-files-in(code-directory, found)
+
+  fork
+    mark unsafe
+    walk list-dir(project-root)
+      take entry, like path-entry
+
+      case is-minimum(found.length, 512)
+        back found
+
+      firm is-manifest-or-lock
+        or
+          is-equal(entry.name, 'deck.term')
+          is-equal(entry.name, 'lock.term')
+
+      firm is-root-code-file
+        and
+          building-is-file-kind(entry.kind)
+          entry.name.ends-with('.term')
+          not(is-manifest-or-lock)
+
+      case is-root-code-file
+        found.push(path-join(project-root, entry.name))
+
+  halt take
+    take error
+    void
+
+  back found
+
+task building-read-file-safe, mark private
+  take file-path, like text
+  like text
+
+  fork
+    mark unsafe
+    back read-file(file-path)
+
+  halt take
+    take error
+    back ''
+
+task building-nearest-manifest-root, mark private
+  take start-folder, like text
+  like text
+
+  case is-equal(start-folder.trim(), '')
+    back ''
+
+  flex current, resolve-path(current-directory(), start-folder)
+
+  walk case, true
+    firm has-manifest
+      or
+        path-exists(path-join(current, 'deck.term'))
+        path-exists(path-join(current, 'deck.tree'))
+
+    case has-manifest
+      back current
+
+    firm parent, path-directory(current)
+
+    case is-equal(parent, current)
+      back ''
+
+    save current, parent
+
+  back ''
+
+task resolve-host-project-root, mark private
+  take folder, like text
+  take explicit-root, like text
+  like text
+
+  case is-unequal(explicit-root.trim(), '')
+    back resolve-path(current-directory(), explicit-root)
+
+  back building-nearest-manifest-root(folder)
+
+task building-normalize-operating-system, mark private
+  take raw-platform, like text
+  like text
+
+  firm lowered, raw-platform.trim().to-lower-case()
+
+  sift lowered
+    case 'darwin'
+      back 'macos'
+    case 'win32'
+      back 'windows'
+    miss
+      back lowered
+
+task building-normalize-architecture, mark private
+  take raw-architecture, like text
+  like text
+
+  firm lowered, raw-architecture.trim().to-lower-case()
+
+  sift lowered
+    case 'arm64'
+      back 'aarch64'
+    case 'x64'
+      back 'x86_64'
+    miss
+      back lowered
+
+task target-operating-system-from-triple, mark private
+  take triple, like text
+  like text
+
+  firm lowered, triple.trim().to-lower-case()
+
+  case is-equal(lowered, '')
+    back building-normalize-operating-system(read-platform())
+
+  case lowered.includes('-ios')
+    back 'ios'
+
+  case or(lowered.includes('-darwin'), lowered.includes('-macos'))
+    back 'macos'
+
+  case lowered.includes('-android')
+    back 'android'
+
+  case lowered.includes('-linux')
+    back 'linux'
+
+  case lowered.includes('-windows')
+    back 'windows'
+
+  case lowered.starts-with('wasm32')
+    back 'wasm'
+
+  back building-normalize-operating-system(read-platform())
+
+task target-architecture-from-triple, mark private
+  take triple, like text
+  like text
+
+  firm lowered, triple.trim().to-lower-case()
+
+  case is-equal(lowered, '')
+    back building-normalize-architecture(read-architecture())
+
+  case or(lowered.starts-with('aarch64'), lowered.starts-with('arm64'))
+    back 'aarch64'
+
+  case lowered.starts-with('x86_64')
+    back 'x86_64'
+
+  case lowered.starts-with('wasm32')
+    back 'wasm32'
+
+  back building-normalize-architecture(read-architecture())
+
+task building-env-trimmed, mark private
+  take name, like text
+  like text
+
+  case has-variable(name)
+    back variable(name).trim()
+
+  back ''
+
+task building-active-capabilities, mark private
+  take target-operating-system, like text
+  take is-cross, like boolean
+  like list, like text
+
+  flex capabilities, like list, like text
+    make list
+
+  case or(is-equal(target-operating-system, 'macos'), is-equal(target-operating-system, 'ios'))
+    capabilities.push('metal')
+
+  case is-cross
+    back capabilities
+
+  case is-unequal(building-env-trimmed('WAYLAND_DISPLAY'), '')
+    capabilities.push('wayland')
+  case is-unequal(building-env-trimmed('DISPLAY'), '')
+    capabilities.push('x11')
+  case is-unequal(building-env-trimmed('DBUS_SESSION_BUS_ADDRESS'), '')
+    capabilities.push('dbus')
+  case or(is-unequal(building-env-trimmed('INVOCATION_ID'), ''), is-unequal(building-env-trimmed('NOTIFY_SOCKET'), ''))
+    capabilities.push('systemd')
+  case is-unequal(building-env-trimmed('DOCKER_HOST'), '')
+    capabilities.push('docker')
+
+  back capabilities
+
+task building-cst-name-word, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case name
+      take parts
+      case is-unequal(parts.length, 1)
+        back ''
+      firm first, parts.get(0)
+      sift first
+        case chunk
+          take text, name chunk-text
+          back chunk-text
+        miss
+          back ''
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back building-cst-name-word(group-nodes.get(0))
+      back ''
+    miss
+      back ''
+
+task building-cst-text-literal, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case text
+      take parts
+      flex pieces, like list, like text
+        make list
+      walk parts
+        take part
+        sift part
+          case chunk
+            take text, name chunk-text
+            pieces.push(chunk-text)
+          miss
+            void
+      back pieces.join('')
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back building-cst-text-literal(group-nodes.get(0))
+      back ''
+    miss
+      back ''
+
+task building-cst-eval-text, mark private
+  mark roam
+  take one, like node
+  take operating-system, like text
+  take architecture, like text
+  take environment-name, like text
+  take build-mode, like text
+  take site-name, like text
+  like maybe
+    head text
+
+  sift one
+    case text
+      firm literal, building-cst-text-literal(one)
+      back
+        make some
+          bind value, literal
+    case name
+      firm word, building-cst-name-word(one)
+      sift word
+        case 'operating-system'
+          back
+            make some
+              bind value, operating-system
+        case 'architecture'
+          back
+            make some
+              bind value, architecture
+        case 'environment'
+          back
+            make some
+              bind value, environment-name
+        case 'build-mode'
+          back
+            make some
+              bind value, build-mode
+        case 'site'
+          back
+            make some
+              bind value, site-name
+        miss
+          back make none
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back building-cst-eval-text(group-nodes.get(0), operating-system, architecture, environment-name, build-mode, site-name)
+      back make none
+    miss
+      back make none
+
+task building-cst-eval-condition, mark private
+  mark roam
+  take one, like node
+  take operating-system, like text
+  take architecture, like text
+  take environment-name, like text
+  take build-mode, like text
+  take site-name, like text
+  take capabilities, like list, like text
+  like boolean
+
+  sift one
+    case name
+      firm word, building-cst-name-word(one)
+      case is-equal(word, 'true')
+        back true
+      back false
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 0)
+        back false
+      case is-equal(group-nodes.length, 1)
+        back building-cst-eval-condition(group-nodes.get(0), operating-system, architecture, environment-name, build-mode, site-name, capabilities)
+
+      firm head, building-cst-name-word(group-nodes.get(0))
+
+      case is-equal(head, 'not')
+        case is-minimum(group-nodes.length, 2)
+          back not(building-cst-eval-condition(group-nodes.get(1), operating-system, architecture, environment-name, build-mode, site-name, capabilities))
+        back false
+
+      case is-equal(head, 'and')
+        flex index, 1
+        walk case, is-below(index, group-nodes.length)
+          case not(building-cst-eval-condition(group-nodes.get(index), operating-system, architecture, environment-name, build-mode, site-name, capabilities))
+            back false
+          save index, add(index, 1)
+        back is-above(group-nodes.length, 1)
+
+      case is-equal(head, 'or')
+        flex index, 1
+        walk case, is-below(index, group-nodes.length)
+          case building-cst-eval-condition(group-nodes.get(index), operating-system, architecture, environment-name, build-mode, site-name, capabilities)
+            back true
+          save index, add(index, 1)
+        back false
+
+      case or(is-equal(head, 'is-equal'), is-equal(head, 'is-unequal'))
+        case is-below(group-nodes.length, 3)
+          back false
+        firm left-value, building-cst-eval-text(group-nodes.get(1), operating-system, architecture, environment-name, build-mode, site-name)
+        firm right-value, building-cst-eval-text(group-nodes.get(2), operating-system, architecture, environment-name, build-mode, site-name)
+        sift left-value
+          case some
+            take left-text
+            sift right-value
+              case some
+                take right-text
+                case is-equal(head, 'is-equal')
+                  back is-equal(left-text, right-text)
+                back is-unequal(left-text, right-text)
+              case none
+                back false
+          case none
+            back false
+
+      case is-equal(head, 'is-present')
+        case is-below(group-nodes.length, 2)
+          back false
+        firm target-node, group-nodes.get(1)
+        flex capability-name, building-cst-name-word(target-node)
+        case is-equal(capability-name, '')
+          save capability-name, building-cst-text-literal(target-node)
+        case is-equal(capability-name, '')
+          back false
+        back capabilities.contains(capability-name)
+
+      back false
+    miss
+      back false
+
+task building-active-spec-requirements, mark private
+  take spec, like host-configuration-spec
+  take operating-system, like text
+  take architecture, like text
+  take environment-name, like text
+  take build-mode, like text
+  take site-name, like text
+  take capabilities, like list, like text
+  like list, like host-requirement-spec
+
+  flex active, like list, like host-requirement-spec
+    make list
+
+  walk spec.requirements
+    take requirement
+    active.push(requirement)
+
+  flex previous-matched, false
+
+  walk spec.branches
+    take branch
+    fork
+      case branch.is-else
+        case not(previous-matched)
+          walk branch.requirements
+            take branch-requirement
+            active.push(branch-requirement)
+        save previous-matched, true
+      miss
+        firm matched, building-cst-eval-condition(branch.condition-node, operating-system, architecture, environment-name, build-mode, site-name, capabilities)
+        case matched
+          walk branch.requirements
+            take branch-requirement
+            active.push(branch-requirement)
+        save previous-matched, matched
+
+  back active
+
+task collect-active-host-link-flags, mark private
+  take project-root, like text
+  take triple, like text
+  like host-link-flags
+
+  firm target-operating-system, target-operating-system-from-triple(triple)
+  firm target-architecture, target-architecture-from-triple(triple)
+  firm is-cross, is-unequal(triple.trim(), '')
+
+  flex entries, like list, like host-probe-entry
+    make list
+
+  case is-equal(project-root, '')
+    back collect-host-link-flags(entries, target-operating-system)
+
+  flex active-environment, building-env-trimmed('TERM_ENVIRONMENT')
+  case is-equal(active-environment, '')
+    save active-environment, building-env-trimmed('NODE_ENV')
+  case is-equal(active-environment, '')
+    save active-environment, 'development'
+
+  flex active-build-mode, building-env-trimmed('TERM_BUILD_MODE')
+  case is-equal(active-build-mode, '')
+    save active-build-mode, 'debug'
+
+  flex active-site, building-env-trimmed('TERM_SITE')
+  case is-equal(active-site, '')
+    save active-site, building-env-trimmed('SITE')
+
+  firm active-capabilities, building-active-capabilities(target-operating-system, is-cross)
+  firm host-term-files, building-find-host-term-files(project-root)
+
+  walk host-term-files
+    take term-file
+
+    firm file-body, building-read-file-safe(term-file)
+
+    case not(file-body.includes('host '))
+      turn next
+
+    firm source-record
+      make token-source
+        bind file, term-file
+        bind text, file-body
+
+    firm parsed, building-parse-tree(source-record)
+
+    case not(parsed.ok)
+      turn next
+
+    firm specs, extract-host-configurations(parsed.tree)
+
+    walk specs
+      take spec
+
+      firm active-requirements
+        building-active-spec-requirements
+          bind spec, spec
+          bind operating-system, target-operating-system
+          bind architecture, target-architecture
+          bind environment-name, active-environment
+          bind build-mode, active-build-mode
+          bind site-name, active-site
+          bind capabilities, active-capabilities
+
+      walk active-requirements
+        take requirement
+
+        case not(requirement.required)
+          turn next
+
+        firm requirement-kind, requirement.kind.trim().to-lower-case()
+        firm is-linkable
+          or
+            is-equal(requirement-kind, 'library')
+            is-equal(requirement-kind, 'framework')
+
+        case not(is-linkable)
+          turn next
+
+        entries.push
+          make host-probe-entry
+            bind host-name, spec.name
+            bind target-name, requirement.target
+            bind kind, requirement.kind
+            bind required, requirement.required
+            bind version, requirement.version
+            bind probe-method, requirement.probe-method
+            bind probe-target, requirement.probe-target
+            bind fallback, requirement.fallback
+            bind remediation-note, requirement.note
+
+  back collect-host-link-flags(entries, target-operating-system)
+
 # build `source` (the emitted program, prelude and all, no main)
 # for `target` into `folder`, as `name`
 task build-native
@@ -2605,6 +3228,7 @@ task build-native
       bind entry, field-text(input, 'entry', '')
       bind profile, field-text(input, 'profile', '')
       bind target-dir, field-text(input, 'target-dir', '')
+      bind root, field-text(input, 'root', '')
 
   back build-native-typed(asked)
 
@@ -2670,6 +3294,7 @@ task build-native-typed
   make-folder(folder)
 
   firm stem, path-join(folder, input.name)
+  firm host-project-root, resolve-host-project-root(folder, input.root)
 
   fork test, is-equal(target, 'node')
     hold
@@ -3031,6 +3656,13 @@ task build-native-typed
           # optimize for fast incremental compilation.
           write-text-if-changed path-join(project, 'Cargo.toml')
             cargo-manifest-text(binary, listed, 'abort', 'thin', 'bin', profile, workspace-section)
+
+          firm cargo-host-flags, collect-active-host-link-flags(host-project-root, triple)
+
+          case is-unequal(cargo-host-flags.cargo-build-script, '')
+            write-text-if-changed path-join(project, 'build.rs')
+              cargo-host-flags.cargo-build-script
+
           pin-cargo-project(project, profile, emit-only)
 
           fork test, emit-only
@@ -3193,6 +3825,12 @@ task build-native-typed
           args.push('--target')
           args.push(triple)
 
+      firm rustc-host-flags, collect-active-host-link-flags(host-project-root, triple)
+
+      walk rustc-host-flags.rustc-args
+        take rustc-link-arg
+        args.push(rustc-link-arg)
+
       args.push('-o')
       args.push(tmp-bin)
       args.push(rust-entry-file)
@@ -3277,6 +3915,12 @@ task build-native-typed
       walk swift-flags()
         take flag, like text
         args.push(flag)
+
+      firm swiftc-host-flags, collect-active-host-link-flags(host-project-root, '')
+
+      walk swiftc-host-flags.swiftc-args
+        take swiftc-link-arg
+        args.push(swiftc-link-arg)
 
       fork test, swift-unoptimized
         hold
