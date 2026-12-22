@@ -97,8 +97,10 @@ load ../isa/aarch64/select
 
 load ../emit/slots
   find build-slot-section
+  find select-slot-capacity
   find slot-architecture
   find slot-function-input
+  find slot-table
 
 # ---- public input & output forms ----
 
@@ -142,10 +144,15 @@ form emitted-a64-module
   link relocations, like list, like emitted-a64-relocation
   link assembly, like text
 
+  link slot-table, like maybe, like slot-table
+    fall make none
+
 # Per-function physical stack layout for AArch64 frame setup and
 # teardown.
 form a64-frame-layout, mark hide
   link needs-frame, like boolean
+  link outgoing-bytes, like number
+  link spill-base, like number
   link spill-bytes, like number
   link alloca-base, like number
   link alloca-bytes, like number
@@ -767,22 +774,82 @@ task scan-alloca-bytes, mark private
 
   back align-stack-16(max-end)
 
+# Scan `spill-store` instructions targeting outgoing call stack
+# arguments (`index == -3`) to compute the 16-byte-aligned
+# outgoing stack argument area at `[sp + 0 .. outgoing-bytes)`.
+task scan-a64-outgoing-bytes, mark private
+  take func, like lir-function
+  like number
+
+  flex max-end, 0
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      sift inst.op
+        case spill-store
+          firm slot-idx, first-stack-slot-index(inst.operands)
+
+          case is-equal(slot-idx, -3)
+            firm end-off, add(first-stack-slot-offset(inst.operands), 8)
+
+            case is-above(end-off, max-end)
+              save max-end, end-off
+
+        miss turn next
+
+  back align-stack-16(max-end)
+
+# Return true if `func` loads any incoming stack parameter
+# (`index == -2`) or overwrites any caller stack slot for a tail
+# call (`index == -4`), requiring an `x29` frame pointer.
+task scan-a64-uses-incoming-stack, mark private
+  take func, like lir-function
+  like boolean
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      sift inst.op
+        case spill-load
+          case is-equal(first-stack-slot-index(inst.operands), -2)
+            back true
+
+        case spill-store
+          case is-equal(first-stack-slot-index(inst.operands), -4)
+            back true
+
+        miss turn next
+
+  back false
+
 # Compute the exact disjoint AArch64 frame layout for
 # `alloc-fn`. Layout from `sp` upward (all offsets >= 0,
 # `body-bytes` 16-byte aligned):
 #
-# - `[sp + 0 .. spill-bytes)`: regalloc spill slots (8 bytes each)
+# - `[sp + 0 .. outgoing-bytes)`: outgoing call stack arguments
+# - `[sp + spill-base .. spill-base + spill-bytes)`: regalloc spill slots
 # - `[sp + alloca-base .. alloca-base + alloca-bytes)`: 16-byte
-#   aligned local allocas (`alloca-base = align-stack-16(spill-bytes)`)
+#   aligned local allocas (`alloca-base = align-stack-16(spill-base + spill-bytes)`)
 # - `[sp + alloca-base + alloca-bytes .. body-bytes)`: callee-saved regs
 # - `[sp + body-bytes .. body-bytes + 16)`: saved `(x29, x30)` pair
+# - `[x29 + 16 + offset]`: incoming caller stack parameters
 task compute-a64-frame-layout, mark private
   take alloc-fn, like allocated-lir-function
   like a64-frame-layout
 
   firm func, alloc-fn.function
+  firm outgoing-bytes, scan-a64-outgoing-bytes(func)
+  firm uses-incoming-stack, scan-a64-uses-incoming-stack(func)
+  firm spill-base, outgoing-bytes
   firm spill-bytes, multiply(alloc-fn.spill-slot-count, 8)
-  firm alloca-base, align-stack-16(spill-bytes)
+  firm alloca-base, align-stack-16(add(spill-base, spill-bytes))
   firm alloca-bytes, scan-alloca-bytes(func)
 
   flex callee-gprs, make list
@@ -801,11 +868,18 @@ task compute-a64-frame-layout, mark private
   firm callee-bytes, multiply(callee-count, 8)
   firm raw-body, add(add(alloca-base, alloca-bytes), callee-bytes)
   firm body-bytes, align-stack-16(raw-body)
-  firm needs-frame, or(not(func.is-leaf), is-above(body-bytes, 0))
+
+  firm needs-frame
+    or
+      not(func.is-leaf)
+      is-above(body-bytes, 0)
+      uses-incoming-stack
 
   back
     make a64-frame-layout
       bind needs-frame, needs-frame
+      bind outgoing-bytes, outgoing-bytes
+      bind spill-base, spill-base
       bind spill-bytes, spill-bytes
       bind alloca-base, alloca-base
       bind alloca-bytes, alloca-bytes
@@ -1103,25 +1177,39 @@ task emit-a64-function
               fork test, is-above(inst.defs.length, 0)
                 hold
                   firm dst-v, inst.defs.get(0)
-                  firm dst-p, vreg-preg-id(dst-v)
                   firm slot-idx, first-stack-slot-index(inst.operands)
 
-                  firm slot-off
-                    fork test, is-minimum(slot-idx, 0)
-                      hold
-                        multiply(slot-idx, 8)
-                      miss
-                        first-stack-slot-offset(inst.operands)
+                  fork
+                    case is-equal(slot-idx, -2)
+                      # Incoming caller stack parameter at `[x29, #(16 + offset)]`.
+                      firm incoming-off, add(16, first-stack-slot-offset(inst.operands))
 
-                  save out
-                    emit-a64-load-offset
-                      bind out, out
-                      bind target-reg, a64-reg-for-vreg(dst-v, true)
-                      bind target-is-fp, vreg-is-fpr(dst-v)
-                      bind base-reg, reg-sp()
-                      bind base-preg, 31
-                      bind offset, slot-off
-                      bind bits, 64
+                      save out
+                        emit-a64-load-offset
+                          bind out, out
+                          bind target-reg, a64-reg-for-vreg(dst-v, true)
+                          bind target-is-fp, vreg-is-fpr(dst-v)
+                          bind base-reg, reg-fp()
+                          bind base-preg, 29
+                          bind offset, incoming-off
+                          bind bits, 64
+                    miss
+                      firm slot-off
+                        fork
+                          case is-minimum(slot-idx, 0)
+                            add(layout.spill-base, multiply(slot-idx, 8))
+                          miss
+                            add(layout.spill-base, first-stack-slot-offset(inst.operands))
+
+                      save out
+                        emit-a64-load-offset
+                          bind out, out
+                          bind target-reg, a64-reg-for-vreg(dst-v, true)
+                          bind target-is-fp, vreg-is-fpr(dst-v)
+                          bind base-reg, reg-sp()
+                          bind base-preg, 31
+                          bind offset, slot-off
+                          bind bits, 64
 
             case spill-store
               fork test, is-above(inst.uses.length, 0)
@@ -1130,23 +1218,53 @@ task emit-a64-function
                   firm src-p, vreg-preg-id(src-v)
                   firm slot-idx, first-stack-slot-index(inst.operands)
 
-                  firm slot-off
-                    fork test, is-minimum(slot-idx, 0)
-                      hold
-                        multiply(slot-idx, 8)
-                      miss
-                        first-stack-slot-offset(inst.operands)
+                  fork
+                    case is-equal(slot-idx, -3)
+                      # Outgoing call stack argument at `[sp, #offset]`.
+                      firm outgoing-off, first-stack-slot-offset(inst.operands)
 
-                  save out
-                    emit-a64-store-offset
-                      bind out, out
-                      bind source-reg, a64-reg-for-vreg(src-v, true)
-                      bind source-preg, src-p
-                      bind source-is-fp, vreg-is-fpr(src-v)
-                      bind base-reg, reg-sp()
-                      bind base-preg, 31
-                      bind offset, slot-off
-                      bind bits, 64
+                      save out
+                        emit-a64-store-offset
+                          bind out, out
+                          bind source-reg, a64-reg-for-vreg(src-v, true)
+                          bind source-preg, src-p
+                          bind source-is-fp, vreg-is-fpr(src-v)
+                          bind base-reg, reg-sp()
+                          bind base-preg, 31
+                          bind offset, outgoing-off
+                          bind bits, 64
+                    case is-equal(slot-idx, -4)
+                      # Tail-call stack argument written into caller slot `[x29, #(16 + offset)]`.
+                      firm tail-off, add(16, first-stack-slot-offset(inst.operands))
+
+                      save out
+                        emit-a64-store-offset
+                          bind out, out
+                          bind source-reg, a64-reg-for-vreg(src-v, true)
+                          bind source-preg, src-p
+                          bind source-is-fp, vreg-is-fpr(src-v)
+                          bind base-reg, reg-fp()
+                          bind base-preg, 29
+                          bind offset, tail-off
+                          bind bits, 64
+                    miss
+                      firm slot-off
+                        fork
+                          case is-minimum(slot-idx, 0)
+                            add(layout.spill-base, multiply(slot-idx, 8))
+                          miss
+                            add(layout.spill-base, first-stack-slot-offset(inst.operands))
+
+                      save out
+                        emit-a64-store-offset
+                          bind out, out
+                          bind source-reg, a64-reg-for-vreg(src-v, true)
+                          bind source-preg, src-p
+                          bind source-is-fp, vreg-is-fpr(src-v)
+                          bind base-reg, reg-sp()
+                          bind base-preg, 31
+                          bind offset, slot-off
+                          bind bits, 64
 
             case lea
               fork test, is-above(inst.defs.length, 0)
@@ -1906,7 +2024,15 @@ task emit-a64-function
                           bind target, block-label-name(func.name, target-id)
 
                 case none
-                  out.push make a64-inst.nop
+                  sift inst.callee
+                    case some
+                      take value, name callee-name
+
+                      out.push
+                        make a64-inst.b
+                          bind target, a64-function-symbol(callee-name)
+                    case none
+                      out.push make a64-inst.nop
 
             case br-cond
               flex taken-id, -1
@@ -2253,21 +2379,26 @@ task emit-a64-module
 
   flex text-bytes, finish-bytes(make-byte-sink())
 
+  flex maybe-slot-table, like maybe, like slot-table
+    make none
+
   fork test, hot-patch-slots
     hold
+      firm slot-arch, make slot-architecture.aarch64
+
       flex slot-inputs, like list, like slot-function-input
         make list
 
       walk all-emitted
         take emitted
 
+        firm slot-cap, select-slot-capacity(bytes-length(emitted.code), slot-arch)
+
         slot-inputs.push
           make slot-function-input
             bind name, emitted.symbol-name
             bind code, emitted.code
-            bind minimum-capacity, 64
-
-      firm slot-arch, make slot-architecture.aarch64
+            bind minimum-capacity, slot-cap
 
       firm section
         build-slot-section
@@ -2278,6 +2409,9 @@ task emit-a64-module
           bind architecture, slot-arch
 
       save text-bytes, section.section-bytes
+      save maybe-slot-table
+        make some
+          bind value, section.table
       flex idx, 0
       firm count, all-emitted.length
 
@@ -2392,3 +2526,4 @@ task emit-a64-module
       bind symbols, symbols
       bind relocations, remaining-relocations
       bind assembly, assembly-text
+      bind slot-table, maybe-slot-table

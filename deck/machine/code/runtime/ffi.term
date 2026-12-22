@@ -39,6 +39,8 @@ load ../isa/aarch64/encode
 load ../isa/aarch64/form
   find a64-index-mode
   find a64-inst
+  find a64-mem-width
+  find a64-reloc
   find reg-fp
   find reg-lr
   find reg-sp
@@ -51,9 +53,11 @@ load ../isa/x86-64/encode
   find encode-x64-function
 
 load ../isa/x86-64/form
+  find mem-base-disp
   find x64-alu-op
   find x64-inst
   find x64-reg
+  find x64-reloc
   find x64-width
 
 load ../isa/x86-64/print
@@ -167,6 +171,10 @@ form aarch64-ffi-trampoline
   link code-size, like number
   link frame-bytes, like number
   link assembly, like text
+  link relocations, like list, like a64-reloc
+    fall make list
+  link stack-argument-slot-count, like number
+    fall 0
 
 # Compiled x86-64 C-ABI trampoline stub with encoded bytes and
 # `.s` assembly.
@@ -178,6 +186,10 @@ form x86-64-ffi-trampoline
   link frame-bytes, like number
   link shadow-space-bytes, like number
   link assembly, like text
+  link relocations, like list, like x64-reloc
+    fall make list
+  link stack-argument-slot-count, like number
+    fall 0
 
 # Return the canonical Linux/RISC-V libc shared object name.
 firm linux-libc-library, 'libc.so.6'
@@ -938,3 +950,236 @@ task emit-x86-64-ffi-trampoline
       bind frame-bytes, frame-bytes
       bind shadow-space-bytes, plan.shadow-space-bytes
       bind assembly, assembly
+
+# Emit a direct-linked AArch64 (`aarch64-darwin` / `aarch64-linux`)
+# C-ABI trampoline stub for `plan` targeting `target-symbol` (linked
+# to Mach-O `__TEXT,__stubs` or ELF `.plt`) with full 16-byte aligned
+# stack-argument marshaling for arbitrary >8 argument counts.
+task emit-aarch64-ffi-direct-trampoline
+  take plan, like ffi-call-plan
+  take stub-symbol-name, like text
+  take target-symbol, like text
+  like aarch64-ffi-trampoline
+
+  flex instructions, like list, like a64-inst
+    make list
+
+  firm frame-bytes, align-offset(plan.total-frame-bytes, 16)
+
+  instructions.push make a64-inst.label, bind name, stub-symbol-name
+
+  instructions.push
+    make stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, -16
+      bind mode, make index-pre
+
+  instructions.push
+    make mov
+      bind destination, reg-fp()
+      bind source, reg-sp()
+
+  case is-above(frame-bytes, 0)
+    instructions.push
+      make sub-imm
+        bind destination, reg-sp()
+        bind source, reg-sp()
+        bind immediate, frame-bytes
+        bind shift-12, false
+
+  # Marshal every outgoing stack argument (>8 register args or
+  # variadic args) from caller frame `[x29, #(16 + slot)]` into
+  # outgoing `[sp, #slot]`, preserving `x0..x7` and `d0..d7`.
+  flex marshaled-slots, 0
+
+  walk plan.placements
+    take placement
+
+    sift placement
+      case on-stack
+        take stack-offset
+        take byte-size
+
+        firm slot-words, divide(align-offset(byte-size, 8), 8)
+        flex word-idx, 0
+
+        walk case, is-below(word-idx, slot-words)
+          firm word-off, add(stack-offset, multiply(word-idx, 8))
+
+          instructions.push
+            make a64-inst.ldr-imm
+              bind target, reg-x(9)
+              bind base, reg-fp()
+              bind offset, add(16, word-off)
+              bind width, make a64-mem-width.width-64
+
+          instructions.push
+            make a64-inst.str-imm
+              bind source, reg-x(9)
+              bind base, reg-sp()
+              bind offset, word-off
+              bind width, make a64-mem-width.width-64
+
+          save marshaled-slots, add(marshaled-slots, 1)
+          save word-idx, add(word-idx, 1)
+
+      miss turn next
+
+  instructions.push make a64-inst.bl, bind target, target-symbol
+
+  case is-above(frame-bytes, 0)
+    instructions.push
+      make add-imm
+        bind destination, reg-sp()
+        bind source, reg-sp()
+        bind immediate, frame-bytes
+        bind shift-12, false
+
+  instructions.push
+    make ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make index-post
+
+  instructions.push make ret, bind target, reg-lr()
+
+  firm encoded, encode-a64-function(instructions)
+  firm is-macos
+    sift plan.abi
+      case aarch64-darwin
+        true
+      miss false
+
+  firm assembly
+    print-a64-function
+      bind symbol-name, stub-symbol-name
+      bind instructions, instructions
+      bind is-macos, is-macos
+
+  back
+    make aarch64-ffi-trampoline
+      bind symbol-name, stub-symbol-name
+      bind instructions, instructions
+      bind code, encoded.code
+      bind code-size, bytes-length(encoded.code)
+      bind frame-bytes, frame-bytes
+      bind assembly, assembly
+      bind relocations, encoded.relocations
+      bind stack-argument-slot-count, marshaled-slots
+
+# Emit a direct-linked x86-64 (`x86-64-linux` SysV or
+# `x86-64-windows` Win64) C-ABI trampoline stub for `plan` targeting
+# `target-symbol` (linked to Mach-O `__TEXT,__stubs` or ELF `.plt`)
+# with full 16-byte aligned stack-argument marshaling for arbitrary
+# >6 (SysV) / >4 (Win64) argument counts.
+task emit-x86-64-ffi-direct-trampoline
+  take plan, like ffi-call-plan
+  take stub-symbol-name, like text
+  take target-symbol, like text
+  like x86-64-ffi-trampoline
+
+  flex instructions, like list, like x64-inst
+    make list
+
+  firm frame-bytes, align-offset(plan.total-frame-bytes, 16)
+  firm reg-rbp, make x64-reg.rbp
+  firm reg-rsp, make x64-reg.rsp
+
+  instructions.push make label, bind name, stub-symbol-name
+  instructions.push make push-r, bind register, make rbp
+
+  instructions.push
+    make mov-rr
+      bind width, make w64
+      bind destination, make rbp
+      bind source, make rsp
+
+  case is-above(frame-bytes, 0)
+    instructions.push
+      make alu-ri
+        bind operation, make op-sub
+        bind width, make w64
+        bind destination, make rsp
+        bind immediate, frame-bytes
+
+  # Marshal every outgoing stack argument (>6 SysV / >4 Win64) from
+  # caller frame `[rbp + 16 + src]` into outgoing `[rsp + dst]`,
+  # preserving all integer and XMM argument registers and 16-byte
+  # stack alignment.
+  flex marshaled-slots, 0
+
+  walk plan.placements
+    take placement
+
+    sift placement
+      case on-stack
+        take stack-offset
+        take byte-size
+
+        firm slot-words, divide(align-offset(byte-size, 8), 8)
+        firm src-base, add(16, subtract(stack-offset, plan.shadow-space-bytes))
+        flex word-idx, 0
+
+        walk case, is-below(word-idx, slot-words)
+          firm src-off, add(src-base, multiply(word-idx, 8))
+          firm dst-off, add(stack-offset, multiply(word-idx, 8))
+
+          instructions.push
+            make x64-inst.mov-rm
+              bind width, make w64
+              bind destination, make x64-reg.r10
+              bind memory, mem-base-disp(reg-rbp, src-off)
+
+          instructions.push
+            make x64-inst.mov-mr
+              bind width, make w64
+              bind memory, mem-base-disp(reg-rsp, dst-off)
+              bind source, make x64-reg.r10
+
+          save marshaled-slots, add(marshaled-slots, 1)
+          save word-idx, add(word-idx, 1)
+
+      miss turn next
+
+  sift plan.abi
+    case x86-64-linux
+      case plan.is-variadic
+        instructions.push
+          make mov-ri
+            bind width, make w32
+            bind destination, make rax
+            bind immediate, plan.al-xmm-count
+
+    miss save instructions, instructions
+
+  instructions.push make x64-inst.call-label, bind target, target-symbol
+
+  case is-above(frame-bytes, 0)
+    instructions.push
+      make alu-ri
+        bind operation, make op-add
+        bind width, make w64
+        bind destination, make rsp
+        bind immediate, frame-bytes
+
+  instructions.push make pop-r, bind register, make rbp
+  instructions.push(make ret)
+
+  firm encoded, encode-x64-function(instructions)
+  firm assembly, print-x64-function(instructions)
+
+  back
+    make x86-64-ffi-trampoline
+      bind symbol-name, stub-symbol-name
+      bind instructions, instructions
+      bind code, encoded.bytes
+      bind code-size, bytes-length(encoded.bytes)
+      bind frame-bytes, frame-bytes
+      bind shadow-space-bytes, plan.shadow-space-bytes
+      bind assembly, assembly
+      bind relocations, encoded.relocations
+      bind stack-argument-slot-count, marshaled-slots

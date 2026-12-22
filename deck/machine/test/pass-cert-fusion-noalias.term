@@ -1,0 +1,1587 @@
+# Verification Suite for Transactional Pass Certificates,
+# `untrusted-unique` Stripping, Wired `cross-fusion` +
+# `memory-plan` in `compile/program/emit.term`, Fortran-Grade
+# `noalias` Analysis, LLVM `noalias` Emission, and Rust
+# `list.concat` Zero-Copy `&[T]` Fix.
+
+load @term/base/bytes
+  find to-text
+
+load @term/base/exception
+  find failure
+
+load @term/base/file/blocking
+  find write-path
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains, name text-contains
+  find rune-count
+  find trim
+
+load @term/compiler/compile/hvm
+  find fragment-gap
+
+load @term/compiler/compile/llvm
+  find emit-llvm-ir
+  find emit-llvm-ir-with-noalias
+  find llvm-noalias-param
+
+load @term/compiler/compile/node
+  find binary-op
+  find closure-param
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find number-type
+  find statement
+  find type
+
+load @term/compiler/compile/program/emit
+  find program-emit-optimize-with-certificates
+
+load @term/compiler/compile/program/entry
+  find compile-text
+  find text-request
+
+load @term/compiler/compile/rust/program
+  find emit-rust
+
+load @term/compiler/ir/memory-plan
+  find memory-ir-function
+
+load @term/compiler/ir/pass-cert
+  find pass-cert-certify-and-rollback
+  find pass-cert-count-untrusted-unique
+  find pass-cert-optimize-program
+  find pass-cert-strip-untrusted-unique
+  find pass-cert-structural-hash
+
+load @term/compiler/ir/pass-guard
+  find binding-uniqueness-flag
+  find ir-module
+  find make-ir-module
+  find make-uniqueness-flag
+  find pass-execution-outcome
+
+load @term/compiler/ir/perceus
+  find inst
+  find show-inst
+  find value
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load ../code/tir/alias-noalias
+  find noalias-analyze-ast-program
+  find noalias-analyze-tir-function
+  find noalias-are-disjoint
+  find noalias-load-is-loop-invariant
+  find noalias-loop-is-vectorizable
+  find noalias-may-alias
+  find noalias-param-mode
+  find noalias-query-pair
+  find noalias-relation
+
+load ../code/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-function
+  find tir-instruction
+  find tir-op
+  find tir-proof-fact
+  find tir-ptr-type
+  find tir-terminator
+  find tir-type
+
+# ---- Shared AST / MIR / TIR helpers ----
+
+task make-test-span, mark private
+  take file-path, like text
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file
+        make some
+          bind value, file-path
+
+task make-empty-test-span, mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  firm no-file, like maybe, like text
+    make none
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, no-file
+
+task make-ast-var, mark private
+  take var-name, like text
+  take at, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name, var-name
+      bind span, at
+
+task make-ast-int, mark private
+  take amount, like number
+  take at, like span
+  like expression
+
+  back
+    make expression.integer
+      bind value, amount
+      bind span, at
+
+task make-ast-call, mark private
+  take callee-name, like text
+  take arguments, like list, like expression
+  take at, like span
+  like expression
+
+  back
+    make expression.call
+      bind callee, make-ast-var(callee-name, at)
+      bind args, arguments
+      bind span, at
+
+task make-ast-fn, mark private
+  take fn-name, like text
+  take param-names, like list, like text
+  take body, like list, like statement
+  take at, like span
+  take is-stub, like boolean
+  like statement
+
+  flex params, like list, like function-param
+    make list
+
+  walk param-names
+    take param-name
+
+    params.push make function-param, bind name, param-name
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  back
+    make statement.function
+      bind name, fn-name
+      bind params, params
+      bind body, body
+      bind generics, no-generics
+      bind stub, is-stub
+      bind span, at
+
+task make-simple-valid-module, mark private
+  like ir-module
+
+  firm at, make-test-span('app/sample.term')
+
+  flex body, like list, like statement
+    make list
+
+  body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.binary
+              bind op, make binary-op.plus
+              bind left, make-ast-var('a', at)
+              bind right, make-ast-var('b', at)
+              bind span, at
+      bind span, at
+
+  flex statements, like list, like statement
+    make list
+
+  statements.push
+    make-ast-fn
+      bind fn-name, 'add-pair'
+      bind param-names
+        make list, 'a', 'b'
+      bind body, body
+      bind at, at
+      bind is-stub, false
+
+  flex empty-funcs, like list, like memory-ir-function
+    make list
+
+  back make-ir-module('sample', statements, empty-funcs)
+
+task identity-pass-runner, mark private
+  take input, like ir-module
+  like pass-execution-outcome
+
+  back
+    make pass-execution-outcome
+      bind module, input
+      bind defect-reported, false
+      bind defect-reason, ''
+
+task failing-pass-runner, mark private
+  take input, like ir-module
+  like pass-execution-outcome
+
+  firm at, make-test-span('app/broken.term')
+
+  flex broken-body, like list, like statement
+    make list
+
+  broken-body.push
+    make statement.return
+      bind value
+        make some
+          bind value, make-ast-var('dangling-var', at)
+      bind span, at
+
+  flex broken-stmts, like list, like statement
+    make list
+
+  broken-stmts.push
+    make-ast-fn
+      bind fn-name, 'add-pair'
+      bind param-names
+        make list, 'a', 'b'
+      bind body, broken-body
+      bind at, at
+      bind is-stub, false
+
+  firm broken-module
+    make ir-module
+      bind module-name, input.module-name
+      bind statements, broken-stmts
+      bind functions, input.functions
+      bind uniqueness-flags, input.uniqueness-flags
+      bind memory-plans, input.memory-plans
+      bind certificates, input.certificates
+      bind ambient-bindings, input.ambient-bindings
+      bind verify-rc-balance, input.verify-rc-balance
+
+  back
+    make pass-execution-outcome
+      bind module, broken-module
+      bind defect-reported, true
+      bind defect-reason, 'forced defect in test pass'
+
+task arity-breaking-runner, mark private
+  take input, like ir-module
+  like pass-execution-outcome
+
+  firm at, make-test-span('app/arity.term')
+
+  flex mutated-body, like list, like statement
+    make list
+
+  mutated-body.push
+    make statement.return
+      bind value
+        make some
+          bind value, make-ast-var('a', at)
+      bind span, at
+
+  flex mutated-stmts, like list, like statement
+    make list
+
+  mutated-stmts.push
+    make-ast-fn
+      bind fn-name, 'add-pair'
+      bind param-names, make list, 'a'
+      bind body, mutated-body
+      bind at, at
+      bind is-stub, false
+
+  firm mutated-module
+    make ir-module
+      bind module-name, input.module-name
+      bind statements, mutated-stmts
+      bind functions, input.functions
+      bind uniqueness-flags, input.uniqueness-flags
+      bind memory-plans, input.memory-plans
+      bind certificates, input.certificates
+      bind ambient-bindings, input.ambient-bindings
+      bind verify-rc-balance, input.verify-rc-balance
+
+  back
+    make pass-execution-outcome
+      bind module, mutated-module
+      bind defect-reported, false
+      bind defect-reason, ''
+
+task assert-stripped-runner, mark private
+  take input, like ir-module
+  like pass-execution-outcome
+
+  # Fail if ANY incoming uniqueness flag or forged `make.reuse`
+  # annotation survived `pass-cert-strip-untrusted-unique`.
+  walk input.uniqueness-flags.keys()
+    take key
+
+    firm flag, input.uniqueness-flags.get(key)
+
+    case or(flag.unique, flag.reuse-eligible, flag.alias-unique)
+      back
+        make pass-execution-outcome
+          bind module, input
+          bind defect-reported, true
+          bind defect-reason, 'untrusted unique flag leaked into pass: {key}'
+
+  walk input.functions
+    take fn-unit
+
+    walk fn-unit.instructions
+      take instruction
+
+      case text-contains(show-inst(instruction), 'reuse ')
+        back
+          make pass-execution-outcome
+            bind module, input
+            bind defect-reported, true
+            bind defect-reason, 'untrusted make.reuse annotation leaked into pass'
+
+  back
+    make pass-execution-outcome
+      bind module, input
+      bind defect-reported, false
+      bind defect-reason, ''
+
+task build-fusion-and-memory-program, mark private
+  like list, like statement
+
+  firm list-span, make-test-span('@term/base/list')
+  firm app-span, make-test-span('app/pipeline.term')
+
+  flex program, like list, like statement
+    make list
+
+  flex empty-body, like list, like statement
+    make list
+
+  program.push
+    make-ast-fn
+      bind fn-name, 'map'
+      bind param-names
+        make list, 'items', 'transform'
+      bind body, empty-body
+      bind at, list-span
+      bind is-stub, true
+
+  program.push
+    make-ast-fn
+      bind fn-name, 'fold'
+      bind param-names
+        make list, 'items', 'initial', 'step'
+      bind body, empty-body
+      bind at, list-span
+      bind is-stub, true
+
+  # Producer: `double-all(numbers)` -> `map(numbers, x => x * 2)`
+  flex map1-params, like list, like closure-param
+    make list
+
+  map1-params.push make closure-param, bind name, 'x'
+
+  flex map1-body, like list, like statement
+    make list
+
+  map1-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.binary
+              bind op, make binary-op.times
+              bind left, make-ast-var('x', app-span)
+              bind right, make-ast-int(2, app-span)
+              bind span, app-span
+              bind type
+                make some
+                  bind value, make type.float
+      bind span, app-span
+
+  firm map1-cb
+    make expression.closure
+      bind params, map1-params
+      bind body, map1-body
+      bind span, app-span
+
+  flex map1-args, like list, like expression
+    make list
+
+  map1-args.push(make-ast-var('numbers', app-span))
+  map1-args.push(map1-cb)
+
+  flex prod-body, like list, like statement
+    make list
+
+  prod-body.push
+    make statement.return
+      bind value
+        make some
+          bind value, make-ast-call('map', map1-args, app-span)
+      bind span, app-span
+
+  program.push
+    make-ast-fn
+      bind fn-name, 'double-all'
+      bind param-names, make list, 'numbers'
+      bind body, prod-body
+      bind at, app-span
+      bind is-stub, false
+
+  # Consumer: `sum-scaled(numbers)` ->
+  #   let doubled = double-all(numbers)
+  #   let shifted = map(doubled, y => y + 1)
+  #   return fold(shifted, 0, (acc, v) => acc + v)
+  flex map2-params, like list, like closure-param
+    make list
+
+  map2-params.push make closure-param, bind name, 'y'
+
+  flex map2-body, like list, like statement
+    make list
+
+  map2-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.binary
+              bind op, make binary-op.plus
+              bind left, make-ast-var('y', app-span)
+              bind right, make-ast-int(1, app-span)
+              bind span, app-span
+              bind type
+                make some
+                  bind value, make type.float
+      bind span, app-span
+
+  firm map2-cb
+    make expression.closure
+      bind params, map2-params
+      bind body, map2-body
+      bind span, app-span
+
+  flex fold-params, like list, like closure-param
+    make list
+
+  fold-params.push make closure-param, bind name, 'acc'
+  fold-params.push make closure-param, bind name, 'v'
+
+  flex fold-body, like list, like statement
+    make list
+
+  fold-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.binary
+              bind op, make binary-op.plus
+              bind left, make-ast-var('acc', app-span)
+              bind right, make-ast-var('v', app-span)
+              bind span, app-span
+              bind type
+                make some
+                  bind value, make type.float
+      bind span, app-span
+
+  firm fold-cb
+    make expression.closure
+      bind params, fold-params
+      bind body, fold-body
+      bind span, app-span
+
+  # Consumer 1: cross-function `double-all` -> `fold`
+  flex prod-call-args, like list, like expression
+    make list
+
+  prod-call-args.push(make-ast-var('numbers', app-span))
+
+  flex cross-fold-args, like list, like expression
+    make list
+
+  cross-fold-args.push(make-ast-var('doubled', app-span))
+  cross-fold-args.push(make-ast-int(0, app-span))
+  cross-fold-args.push(fold-cb)
+
+  flex consumer-body, like list, like statement
+    make list
+
+  consumer-body.push
+    make statement.let
+      bind name, 'doubled'
+      bind init, make-ast-call('double-all', prod-call-args, app-span)
+      bind mutable, false
+      bind span, app-span
+
+  consumer-body.push
+    make statement.return
+      bind value
+        make some
+          bind value, make-ast-call('fold', cross-fold-args, app-span)
+      bind span, app-span
+
+  program.push
+    make-ast-fn
+      bind fn-name, 'sum-doubled'
+      bind param-names, make list, 'numbers'
+      bind body, consumer-body
+      bind at, app-span
+      bind is-stub, false
+
+  # Consumer 2: intra-procedural `map -> map -> fold`
+  flex map1-inline-args, like list, like expression
+    make list
+
+  map1-inline-args.push(make-ast-var('numbers', app-span))
+  map1-inline-args.push(map1-cb)
+
+  flex map2-args, like list, like expression
+    make list
+
+  map2-args.push(make-ast-var('step-one', app-span))
+  map2-args.push(map2-cb)
+
+  flex fold-args, like list, like expression
+    make list
+
+  fold-args.push(make-ast-var('shifted', app-span))
+  fold-args.push(make-ast-int(0, app-span))
+  fold-args.push(fold-cb)
+
+  flex pipe-body, like list, like statement
+    make list
+
+  pipe-body.push
+    make statement.let
+      bind name, 'step-one'
+      bind init, make-ast-call('map', map1-inline-args, app-span)
+      bind mutable, false
+      bind span, app-span
+
+  pipe-body.push
+    make statement.let
+      bind name, 'shifted'
+      bind init, make-ast-call('map', map2-args, app-span)
+      bind mutable, false
+      bind span, app-span
+
+  pipe-body.push
+    make statement.return
+      bind value
+        make some
+          bind value, make-ast-call('fold', fold-args, app-span)
+      bind span, app-span
+
+  program.push
+    make-ast-fn
+      bind fn-name, 'sum-scaled'
+      bind param-names, make list, 'numbers'
+      bind body, pipe-body
+      bind at, app-span
+      bind is-stub, false
+
+  # Heap-allocating function for static memory planning
+  flex fields-one, like list, like field-value
+    make list
+
+  fields-one.push
+    make field-value
+      bind name, 'x'
+      bind value, make-ast-var('seed', app-span)
+
+  fields-one.push
+    make field-value
+      bind name, 'y'
+      bind value, make-ast-var('seed', app-span)
+
+  flex fields-two, like list, like field-value
+    make list
+
+  fields-two.push
+    make field-value
+      bind name, 'x'
+      bind value, make-ast-var('seed', app-span)
+
+  fields-two.push
+    make field-value
+      bind name, 'y'
+      bind value, make-ast-var('seed', app-span)
+
+  flex no-pos, like list, like expression
+    make list
+
+  firm pair-type
+    make type.named
+      bind name, 'coord-pair'
+
+  flex heap-body, like list, like statement
+    make list
+
+  heap-body.push
+    make statement.let
+      bind name, 'first-pair'
+      bind init
+        make expression.record
+          bind name, 'coord-pair'
+          bind fields, fields-one
+          bind positional, no-pos
+          bind span, app-span
+          bind type
+            make some
+              bind value, pair-type
+      bind mutable, false
+      bind span, app-span
+      bind type
+        make some
+          bind value, pair-type
+
+  heap-body.push
+    make statement.let
+      bind name, 'second-pair'
+      bind init
+        make expression.record
+          bind name, 'coord-pair'
+          bind fields, fields-two
+          bind positional, no-pos
+          bind span, app-span
+          bind type
+            make some
+              bind value, pair-type
+      bind mutable, false
+      bind span, app-span
+      bind type
+        make some
+          bind value, pair-type
+
+  heap-body.push
+    make statement.return
+      bind value
+        make some
+          bind value, make-ast-var('second-pair', app-span)
+      bind span, app-span
+
+  program.push
+    make-ast-fn
+      bind fn-name, 'make-reused-pair'
+      bind param-names, make list, 'seed'
+      bind body, heap-body
+      bind at, app-span
+      bind is-stub, false
+
+  back program
+
+task fail-rust-emit, mark private
+  take reason, like text
+  like boolean
+
+  halt failure, bind thing, reason
+
+task newline-str, mark private
+  like text
+
+  back '\n'
+
+# ---- 1. Transactional Pass Certificates, Atomic Rollback & Untrusted-Unique Stripping ----
+
+test 'pass-cert commits valid pass, rolls back forced defect and arity break atomically, and strips untrusted-unique'
+  firm valid-module, make-simple-valid-module()
+  firm initial-hash, pass-cert-structural-hash(valid-module)
+
+  want is-equal(rune-count(initial-hash), 64)
+
+  # A. Clean commit
+  firm committed
+    pass-cert-certify-and-rollback
+      bind pass-name, 'identity-clean'
+      bind module, valid-module
+      bind runner, identity-pass-runner
+      bind strip-uniqueness, false
+
+  want committed.certificate.committed
+  want committed.certificate.arity-preserved
+  want is-equal(committed.certificate.before-hash, initial-hash)
+  want is-equal(committed.certificate.after-hash, initial-hash)
+  want is-equal(rune-count(committed.certificate.certificate-digest), 64)
+  want is-equal(committed.certificate.reason, '')
+
+  # B. Forced defect triggers atomic rollback
+  firm rolled-defect
+    pass-cert-certify-and-rollback
+      bind pass-name, 'broken-opt'
+      bind module, valid-module
+      bind runner, failing-pass-runner
+      bind strip-uniqueness, false
+
+  want not(rolled-defect.certificate.committed)
+  want is-equal(rolled-defect.certificate.before-hash, initial-hash)
+  want is-equal(rolled-defect.certificate.after-hash, initial-hash)
+  want text-contains(rolled-defect.certificate.reason, 'forced defect')
+  want is-equal(pass-cert-structural-hash(rolled-defect.module), initial-hash)
+
+  # C. Arity mutation triggers atomic rollback
+  firm rolled-arity
+    pass-cert-certify-and-rollback
+      bind pass-name, 'arity-corruptor'
+      bind module, valid-module
+      bind runner, arity-breaking-runner
+      bind strip-uniqueness, false
+
+  want not(rolled-arity.certificate.committed)
+  want not(rolled-arity.certificate.arity-preserved)
+  want is-equal(rolled-arity.certificate.after-hash, initial-hash)
+  want text-contains(rolled-arity.certificate.reason, 'arity')
+
+  # Confirm original 2-parameter signature survived rollback untouched
+  firm restored-fn, rolled-arity.program.get(0)
+
+  sift restored-fn
+    case function
+      take params
+      want is-equal(params.length, 2)
+    miss want false
+
+  # D. Spoofed `untrusted-unique` flags and forged `make.reuse` are stripped
+  flex mir-insts, like list, like inst
+    make list
+
+  mir-insts.push
+    make inst.let
+      bind name, 'a'
+      bind value
+        make value.make
+          bind ctor, 'cell'
+          bind args, make list, 'seed'
+          bind reuse, ''
+
+  mir-insts.push
+    make inst.let
+      bind name, 'b'
+      bind value
+        make value.make
+          bind ctor, 'cell'
+          bind args, make list, 'seed'
+          bind reuse, 'a'
+
+  mir-insts.push make inst.return, bind name, 'b'
+
+  flex sizes
+    like hash
+      like text
+      like number
+    make hash
+
+  sizes.set('a', 1)
+  sizes.set('b', 1)
+
+  flex empty-texts, like list, like text
+    make list
+
+  firm spoofed-fn
+    make memory-ir-function
+      bind function-name, 'spoof-target'
+      bind parameters, make list, 'seed'
+      bind instructions, mir-insts
+      bind heap-bindings
+        make list, 'seed', 'a', 'b'
+      bind binding-size-classes, sizes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, empty-texts
+      bind debug-assertions-enabled, false
+
+  flex spoofed-funcs, like list, like memory-ir-function
+    make list
+
+  spoofed-funcs.push(spoofed-fn)
+
+  flex spoofed-flags
+    like hash
+      like text
+      like binding-uniqueness-flag
+    make hash
+
+  spoofed-flags.set 'spoof-target:a'
+    make-uniqueness-flag
+      bind unique, true
+      bind reuse-eligible, true
+      bind alias-unique, true
+      bind source-pass, 'untrusted-unique'
+      bind trusted, false
+
+  firm spoofed-module
+    make ir-module
+      bind module-name, 'spoof-mod'
+      bind statements, valid-module.statements
+      bind functions, spoofed-funcs
+      bind uniqueness-flags, spoofed-flags
+      bind memory-plans, make list
+      bind certificates, make list
+      bind ambient-bindings, make list
+      bind verify-rc-balance, false
+
+  want is-equal(pass-cert-count-untrusted-unique(spoofed-module), 1)
+
+  firm stripped-direct, pass-cert-strip-untrusted-unique(spoofed-module)
+  want is-equal(pass-cert-count-untrusted-unique(stripped-direct), 0)
+
+  # Even with `strip-uniqueness = false`, untrusted-unique triggers stripping!
+  firm strip-verified
+    pass-cert-certify-and-rollback
+      bind pass-name, 'uniqueness-consumer'
+      bind module, spoofed-module
+      bind runner, assert-stripped-runner
+      bind strip-uniqueness, false
+
+  want strip-verified.certificate.committed
+  want strip-verified.certificate.untrusted-unique-stripped
+  want is-minimum(strip-verified.certificate.stripped-flag-count, 1)
+
+# ---- 2. Wired `cross-fusion` + `memory-plan` in `compile/program/emit.term` ----
+
+test 'compile/program/emit.term runs cross-fusion and memory-plan behind transactional pass certificates'
+  firm program, build-fusion-and-memory-program()
+
+  firm report
+    program-emit-optimize-with-certificates
+      bind program, program
+      bind module-name, 'wired-pipeline-test'
+      bind debug-assertions-enabled, false
+
+  want report.all-committed
+  want is-equal(report.rolled-back-passes.length, 0)
+  want is-equal(report.certificates.length, 4)
+
+  # Verify all 4 passes ran in order and committed
+  want is-equal(report.certificates.get(0).pass-name, 'cross-fusion')
+  want is-equal(report.certificates.get(1).pass-name, 'collection-fusion')
+  want is-equal(report.certificates.get(2).pass-name, 'hoist-lengths')
+  want is-equal(report.certificates.get(3).pass-name, 'memory-plan')
+  want report.certificates.get(3).untrusted-unique-stripped
+
+  # Verify cross-fusion actually fused the producer-consumer pipeline
+  want is-minimum(report.cross-fusion.fused-sites, 1)
+  want is-minimum(report.cross-fusion.allocations-eliminated, 1)
+
+  # Verify memory-plan produced verified static memory plans
+  want is-minimum(report.memory-plans.length, 1)
+  want is-minimum(report.memory-certificates.length, 1)
+
+  walk report.memory-certificates
+    take cert
+    want cert.valid
+
+  # Fast shared compiler entrypoint also succeeds cleanly
+  firm optimized, pass-cert-optimize-program(program)
+  want is-above(optimized.length, 0)
+
+# ---- 3. Fortran-Grade `noalias` Analysis + Negative Controls ----
+
+test 'tir alias-noalias proves disjointness on sole/arena/alloca/fields and fails closed on aliased/escaped pointers'
+  firm ptr-t, tir-ptr-type()
+  firm i64-t, make tir-type.i64
+
+  # Positive control function:
+  #   param 0: dst (sole-exclusive)
+  #   param 1: src (loan-readonly)
+  #   v2: alloca 64
+  #   v3: alloca 64
+  #   v4: arena-alloc arena 1, 64
+  #   v5: arena-alloc arena 1, 64
+  #   v6: const-int 0
+  #   v7: gep dst + 0 (field 0)
+  #   v8: gep dst + 8 (field 1)
+  #   v9: gep src + 0
+  #   store v7 <- v6
+  flex pos-params, like list, like tir-block-param
+    make list
+
+  pos-params.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, ptr-t
+      bind name, 'dst'
+
+  pos-params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, ptr-t
+      bind name, 'src'
+
+  flex pos-insts, like list, like tir-instruction
+    make list
+
+  pos-insts.push
+    make tir-instruction
+      bind result, 2
+      bind result-type, ptr-t
+      bind op
+        make tir-op.alloca
+          bind allocated-type, i64-t
+          bind count, 8
+          bind byte-size, 64
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'a1'
+
+  pos-insts.push
+    make tir-instruction
+      bind result, 3
+      bind result-type, ptr-t
+      bind op
+        make tir-op.alloca
+          bind allocated-type, i64-t
+          bind count, 8
+          bind byte-size, 64
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'a2'
+
+  pos-insts.push
+    make tir-instruction
+      bind result, 4
+      bind result-type, ptr-t
+      bind op
+        make tir-op.arena-alloc
+          bind arena-id, 1
+          bind byte-size, 64
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'ar1'
+
+  pos-insts.push
+    make tir-instruction
+      bind result, 5
+      bind result-type, ptr-t
+      bind op
+        make tir-op.arena-alloc
+          bind arena-id, 1
+          bind byte-size, 64
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'ar2'
+
+  pos-insts.push
+    make tir-instruction
+      bind result, 6
+      bind result-type, i64-t
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, i64-t
+      bind proof-proven-safe, true
+      bind source-label, 'zero'
+
+  pos-insts.push
+    make tir-instruction
+      bind result, 7
+      bind result-type, ptr-t
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 6
+          bind stride, 8
+          bind field-offset, 0
+          bind field-name, 'f0'
+      bind proof-proven-safe, true
+      bind source-label, 'dst-f0'
+
+  pos-insts.push
+    make tir-instruction
+      bind result, 8
+      bind result-type, ptr-t
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 6
+          bind stride, 8
+          bind field-offset, 8
+          bind field-name, 'f1'
+      bind proof-proven-safe, true
+      bind source-label, 'dst-f1'
+
+  pos-insts.push
+    make tir-instruction
+      bind result, 9
+      bind result-type, ptr-t
+      bind op
+        make tir-op.gep
+          bind base, 1
+          bind index, 6
+          bind stride, 8
+          bind field-offset, 0
+          bind field-name, 's0'
+      bind proof-proven-safe, true
+      bind source-label, 'src-s0'
+
+  pos-insts.push
+    make tir-instruction
+      bind result, -1
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 7
+          bind value, 6
+          bind value-type, i64-t
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'st'
+
+  flex pos-blocks, like list, like tir-block
+    make list
+
+  pos-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, pos-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, false
+          bind value, -1
+
+  firm pos-fn
+    make tir-function
+      bind name, 'kernel-sole'
+      bind parameters, pos-params
+      bind return-type, make tir-type.void
+      bind blocks, pos-blocks
+      bind next-value-id, 10
+      bind alloc-zero, false
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  flex pos-modes
+    like hash
+      like text
+      like noalias-param-mode
+    make hash
+
+  pos-modes.set('dst', make noalias-param-mode.sole-exclusive)
+  pos-modes.set('src', make noalias-param-mode.loan-readonly)
+
+  firm pos-analysis, noalias-analyze-tir-function(pos-fn, pos-modes)
+
+  want is-equal(pos-analysis.noalias-param-count, 1)
+  want noalias-are-disjoint(pos-analysis, 0, 1)
+  want noalias-are-disjoint(pos-analysis, 2, 3)
+  want noalias-are-disjoint(pos-analysis, 4, 5)
+  want noalias-are-disjoint(pos-analysis, 2, 4)
+  want noalias-are-disjoint(pos-analysis, 2, 0)
+  want noalias-are-disjoint(pos-analysis, 7, 8)
+  want noalias-are-disjoint(pos-analysis, 7, 9)
+
+  # LICM + SIMD vectorization unlocked by proven disjointness!
+  firm pos-writes, make list, 7
+  firm pos-reads, make list, 9
+
+  want noalias-load-is-loop-invariant(pos-analysis, 9, pos-writes)
+  want noalias-loop-is-vectorizable(pos-analysis, pos-reads, pos-writes)
+
+  # Negative control: two unannotated (aliased) parameters + escaped alloca
+  flex neg-params, like list, like tir-block-param
+    make list
+
+  neg-params.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, ptr-t
+      bind name, 'p'
+
+  neg-params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, ptr-t
+      bind name, 'q'
+
+  flex neg-insts, like list, like tir-instruction
+    make list
+
+  neg-insts.push
+    make tir-instruction
+      bind result, 2
+      bind result-type, ptr-t
+      bind op
+        make tir-op.alloca
+          bind allocated-type, i64-t
+          bind count, 4
+          bind byte-size, 32
+          bind alignment, 8
+      bind proof-proven-safe, true
+      bind source-label, 'local-esc'
+
+  neg-insts.push
+    make tir-instruction
+      bind result, 3
+      bind result-type, ptr-t
+      bind op
+        make tir-op.call
+          bind callee, 'external-alias'
+          bind arguments, make list, 2
+      bind proof-proven-safe, false
+      bind source-label, 'call-esc'
+
+  flex neg-blocks, like list, like tir-block
+    make list
+
+  neg-blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, neg-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, false
+          bind value, -1
+
+  firm neg-fn
+    make tir-function
+      bind name, 'kernel-aliased'
+      bind parameters, neg-params
+      bind return-type, make tir-type.void
+      bind blocks, neg-blocks
+      bind next-value-id, 4
+      bind alloc-zero, false
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+  flex empty-modes
+    like hash
+      like text
+      like noalias-param-mode
+    make hash
+
+  firm neg-analysis, noalias-analyze-tir-function(neg-fn, empty-modes)
+
+  want is-equal(neg-analysis.noalias-param-count, 0)
+  want noalias-may-alias(neg-analysis, 0, 1)
+  want not(noalias-are-disjoint(neg-analysis, 0, 1))
+  firm neg-writes, make list, 0
+  firm neg-reads, make list, 1
+
+  want not(noalias-load-is-loop-invariant(neg-analysis, 1, neg-writes))
+  want not(noalias-loop-is-vectorizable(neg-analysis, neg-reads, neg-writes))
+  # Escaped local alloca (v2) vs opaque call result (v3) MUST conservatively may-alias!
+  want noalias-may-alias(neg-analysis, 2, 3)
+
+# ---- 4. LLVM `noalias` Emission & `mark shared` Negative Control ----
+
+test 'llvm backend emits noalias on mark sole params and sret while refusing noalias on mark shared'
+  firm at, make-empty-test-span()
+  firm num-t, number-type()
+
+  # `form sole-vec, mark sole` (3 i64 fields -> >2 words -> sret on return)
+  flex sole-fields, like list, like form-field
+    make list
+
+  sole-fields.push
+    make form-field
+      bind name, 'x'
+      bind type, num-t
+
+  sole-fields.push
+    make form-field
+      bind name, 'y'
+      bind type, num-t
+
+  sole-fields.push
+    make form-field
+      bind name, 'z'
+      bind type, num-t
+
+  flex no-variants, like list, like form-variant
+    make list
+
+  firm sole-record-stmt
+    make statement.record-type
+      bind name, 'sole-vec'
+      bind params, make list
+      bind fields, sole-fields
+      bind variants, no-variants
+      bind sole, true
+      bind shared, false
+      bind span, at
+
+  # `form shared-box, mark shared` (1 i64 field)
+  flex shared-fields, like list, like form-field
+    make list
+
+  shared-fields.push
+    make form-field
+      bind name, 'v'
+      bind type, num-t
+
+  firm shared-record-stmt
+    make statement.record-type
+      bind name, 'shared-box'
+      bind params, make list
+      bind fields, shared-fields
+      bind variants, no-variants
+      bind sole, false
+      bind shared, true
+      bind span, at
+
+  firm sole-t
+    make type.named
+      bind name, 'sole-vec'
+  firm shared-t
+    make type.named
+      bind name, 'shared-box'
+
+  # `task dot-sole(a: sole-vec, b: sole-vec) -> number`
+  flex dot-params, like list, like function-param
+    make list
+
+  dot-params.push
+    make function-param
+      bind name, 'a'
+      bind type
+        make some
+          bind value, sole-t
+
+  dot-params.push
+    make function-param
+      bind name, 'b'
+      bind type
+        make some
+          bind value, sole-t
+
+  firm a-x
+    make expression.member
+      bind target, make-ast-var('a', at)
+      bind name, 'x'
+      bind span, at
+      bind type
+        make some
+          bind value, num-t
+
+  firm b-x
+    make expression.member
+      bind target, make-ast-var('b', at)
+      bind name, 'x'
+      bind span, at
+      bind type
+        make some
+          bind value, num-t
+
+  flex dot-body, like list, like statement
+    make list
+
+  dot-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.binary
+              bind op, make binary-op.times
+              bind left, a-x
+              bind right, b-x
+              bind span, at
+              bind type
+                make some
+                  bind value, num-t
+      bind span, at
+
+  firm dot-fn
+    make statement.function
+      bind name, 'dot-sole'
+      bind params, dot-params
+      bind body, dot-body
+      bind result
+        make some
+          bind value, num-t
+      bind generics, make list
+      bind span, at
+
+  # `task make-sole(n: number) -> sole-vec` (uses sret + noalias!)
+  flex make-params, like list, like function-param
+    make list
+
+  make-params.push
+    make function-param
+      bind name, 'n'
+      bind type
+        make some
+          bind value, num-t
+
+  flex init-fields, like list, like field-value
+    make list
+
+  init-fields.push
+    make field-value
+      bind name, 'x'
+      bind value, make-ast-var('n', at)
+
+  init-fields.push
+    make field-value
+      bind name, 'y'
+      bind value, make-ast-var('n', at)
+
+  init-fields.push
+    make field-value
+      bind name, 'z'
+      bind value, make-ast-var('n', at)
+
+  flex make-body, like list, like statement
+    make list
+
+  make-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.record
+              bind name, 'sole-vec'
+              bind fields, init-fields
+              bind positional, make list
+              bind span, at
+              bind type
+                make some
+                  bind value, sole-t
+      bind span, at
+
+  firm make-sole-fn
+    make statement.function
+      bind name, 'make-sole'
+      bind params, make-params
+      bind body, make-body
+      bind result
+        make some
+          bind value, sole-t
+      bind generics, make list
+      bind span, at
+
+  # `task read-shared(box: shared-box) -> number` (negative control)
+  flex shared-params, like list, like function-param
+    make list
+
+  shared-params.push
+    make function-param
+      bind name, 'box'
+      bind type
+        make some
+          bind value, shared-t
+
+  flex shared-body, like list, like statement
+    make list
+
+  shared-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.member
+              bind target, make-ast-var('box', at)
+              bind name, 'v'
+              bind span, at
+              bind type
+                make some
+                  bind value, num-t
+      bind span, at
+
+  firm shared-fn
+    make statement.function
+      bind name, 'read-shared'
+      bind params, shared-params
+      bind body, shared-body
+      bind result
+        make some
+          bind value, num-t
+      bind generics, make list
+      bind span, at
+
+  flex program, like list, like statement
+    make list
+
+  program.push(sole-record-stmt)
+  program.push(shared-record-stmt)
+  program.push(dot-fn)
+  program.push(make-sole-fn)
+  program.push(shared-fn)
+
+  # AST analyzer classifies sole as noalias and shared as may-alias
+  firm ast-info, noalias-analyze-ast-program(program)
+  want is-minimum(ast-info.length, 4)
+
+  flex saw-sole-noalias, false
+  flex saw-shared-blocked, false
+
+  walk ast-info
+    take info
+
+    case and(is-equal(info.function-name, 'dot-sole'), is-equal(info.parameter-name, 'a'))
+      want info.is-noalias
+      want info.is-readonly
+      save saw-sole-noalias, true
+
+    case and(is-equal(info.function-name, 'read-shared'), is-equal(info.parameter-name, 'box'))
+      want not(info.is-noalias)
+      save saw-shared-blocked, true
+
+  want saw-sole-noalias
+  want saw-shared-blocked
+
+  # Direct LLVM IR emission emits `ptr noalias readonly align 8` for `mark sole`
+  # and `ptr noalias sret(...)` for `mark sole` return slot
+  flex gaps, like list, like fragment-gap
+    make list
+
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 0)
+
+  want
+    text-contains ir
+      'define i64 @dot_sole(ptr noalias readonly align 8 %a, ptr noalias readonly align 8 %b)'
+
+  want
+    text-contains ir
+      'define void @make_sole(ptr noalias sret(%struct.sole_vec) align 8 %return.slot, i64 %n)'
+
+  # Negative control: even if a caller passes an override attempting `is-noalias: true`
+  # for a `mark shared` record parameter, `llvm.term` refuses `noalias`!
+  flex attempted-overrides, like list, like llvm-noalias-param
+    make list
+
+  attempted-overrides.push
+    make llvm-noalias-param
+      bind function-name, 'read-shared'
+      bind parameter-name, 'box'
+      bind is-noalias, true
+      bind is-readonly, true
+
+  flex override-gaps, like list, like fragment-gap
+    make list
+
+  firm override-ir, emit-llvm-ir-with-noalias(program, attempted-overrides, override-gaps)
+
+  want is-equal(override-gaps.length, 0)
+
+  want
+    text-contains override-ir
+      'define i64 @read_shared(ptr readonly align 8 %box)'
+
+  want
+    not
+      text-contains override-ir
+        'define i64 @read_shared(ptr noalias'
+
+# ---- 5. Rust `list.concat` Zero-Copy `&[T]` Fix (End-to-End `rustc` Verified) ----
+
+test 'rust list.concat lowers borrowed &[i64] slice without .borrow() and compiles cleanly with rustc'
+  firm source
+    role code
+      task join-slices
+        take left, like list, like number
+        take right, like list, like number
+        like list, like number
+        back left.concat(right)
+
+      task run-concat-probe
+        like number
+        firm a
+          make list
+            10
+            20
+        firm b
+          make list
+            30
+            40
+            50
+        firm combined, join-slices(a, b)
+        back combined.length
+
+  firm compiled, compile-text(text-request('concat-slice-probe.term', source))
+
+  want compiled.ok
+
+  firm no-wake, make list
+  firm rust-source, emit-rust(compiled.program, no-wake, false, fail-rust-emit, false)
+
+  # Verify `join_slices` takes zero-copy lent slices `&[i64]` AND never emits `__b.borrow()`!
+  want text-contains(rust-source, '&[i64]')
+  want not(text-contains(rust-source, '__b.borrow()'))
+
+  # Compile and run with real `rustc` to prove zero compile errors & exact runtime result!
+  firm scratch, temp-folder('pass-cert-rust-concat')
+  firm rs-path, '{scratch}/concat_probe.rs'
+  firm bin-path, '{scratch}/concat_probe_bin'
+
+  flex driver, like list, like text
+    make list
+
+  driver.push('fn main() \{')
+  driver.push('  println!("\{\}", run_concat_probe());')
+  driver.push('\}')
+
+  firm full-rs
+    '{rust-source}{newline-str()}{join(driver, newline-str())}{newline-str()}'
+
+  want write-path(rs-path, full-rs)
+
+  flex rustc-args, like list, like text
+    make list
+
+  rustc-args.push('--edition')
+  rustc-args.push('2021')
+  rustc-args.push('-A')
+  rustc-args.push('warnings')
+  rustc-args.push(rs-path)
+  rustc-args.push('-o')
+  rustc-args.push(bin-path)
+
+  firm rustc-res, run-wait('rustc', rustc-args)
+  want is-equal(rustc-res.code, 0)
+
+  flex empty-run-args, like list, like text
+    make list
+
+  firm exec-res, run-wait('./concat_probe_bin', empty-run-args, '', scratch)
+  want is-equal(exec-res.code, 0)
+  want is-equal(trim(to-text(exec-res.output)), '5')

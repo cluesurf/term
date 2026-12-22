@@ -121,6 +121,7 @@ load @term/command/work/output/agent-report
   find agent-build-report
   find agent-diagnostic
   find has-agent-flag
+  find is-direct-environment
   find render-agent-build-report
 
 load @term/command/work/build/command
@@ -535,7 +536,7 @@ hook term
       code p
       like maybe, like number
 
-    # Target environment (rust, swift, kotlin, node, browser)
+    # Target environment (machine, direct, rust, swift, kotlin, node, browser)
     take environment, name env
       like maybe, like text
       code e
@@ -602,6 +603,10 @@ hook term
 
     # Enforce strict fail-closed checking with zero draft holes
     take strict, like boolean
+
+    # Build profile for machine/direct native execution (dev or
+    # release)
+    take profile, like maybe, like text
 
     task run-project
 
@@ -827,6 +832,14 @@ hook term
 
     # Enforce strict fail-closed checking with zero draft holes
     take strict, like boolean
+
+    # With --emit machine: compilation mode (fast for Tier 0,
+    # release for Tier 1)
+    take mode, like maybe, like text
+
+    # With --emit machine: emit padded function slots for
+    # hot-patching
+    take hot-patch, like boolean
 
     task build-project
 
@@ -1167,7 +1180,7 @@ hook term
     # case
     take case, like text
     # The backend the tests run on: rust (native default),
-    # swift, kotlin, node, or direct
+    # swift, kotlin, node, machine, or direct
     take environment, name env
       like text
       code e
@@ -3188,6 +3201,58 @@ task line-cli-apply-strictness-ramp, mark private
   case and(not(env-strict), not(env-draft-off))
     line-cli-set-variable('TERM_DRAFT', '1')
 
+# Extract `--profile <value>` / `--profile=<value>` before `--`
+# so `boot-resolve-run` sees a clean argument vector while
+# `term run --environment machine --profile release` works.
+form run-profile-split, mark hide
+  link profile, like text
+  link words, like list, like text
+
+task split-run-profile-flag, mark private
+  take words, like list, like text
+  take fallback-profile, like text
+  like run-profile-split
+
+  flex chosen-profile, fallback-profile
+  flex kept, like list, like text
+    make list
+  flex index, 0
+  flex passed-dash, false
+  firm count, words.length
+
+  walk case, is-below(index, count)
+    firm token, words.{index}
+
+    fork
+      case passed-dash
+        kept.push(token)
+        save index, add(index, 1)
+      case is-equal(token, '--')
+        save passed-dash, true
+        kept.push(token)
+        save index, add(index, 1)
+      case is-equal(token, '--profile')
+        firm value-index, add(index, 1)
+
+        fork
+          case is-below(value-index, count)
+            save chosen-profile, words.{value-index}
+            save index, add(index, 2)
+          miss
+            save index, add(index, 1)
+      case starts-with(token, '--profile=')
+        firm equals-at, index-of(token, '=')
+        save chosen-profile, substring(token, add(equals-at, 1), rune-count(token))
+        save index, add(index, 1)
+      miss
+        kept.push(token)
+        save index, add(index, 1)
+
+  back
+    make run-profile-split
+      bind profile, chosen-profile
+      bind words, kept
+
 # Wrapper tasks for hooks whose arguments adapt to an existing
 # verb or whose verb collides with a keyword/closure name.
 task run-project, mark async
@@ -3212,6 +3277,7 @@ task run-project, mark async
   take fuel-limit, like maybe, like number
   take draft, like boolean
   take strict, like boolean
+  take profile, like maybe, like text
   like void
 
   line-cli-apply-strictness-ramp(line-cli-is-production-mode(mode), draft, strict)
@@ -3256,10 +3322,12 @@ task run-project, mark async
     back
 
   firm proc, read-process()
+  firm profile-split, split-run-profile-flag(proc.arguments, maybe-text-or(profile, ''))
+  firm resolved-profile, profile-split.profile
 
   firm resolved
     boot-resolve-run
-      bind words, proc.arguments
+      bind words, profile-split.words
       bind mode, mode
       bind entry, entry
       bind rest, rest
@@ -3280,7 +3348,7 @@ task run-project, mark async
 
   fork test, is-above(resolved.global-tokens.length, 0)
     hold
-      apply-run-global-flags(proc.arguments, resolved.global-tokens)
+      apply-run-global-flags(profile-split.words, resolved.global-tokens)
 
   flex sandbox-text, ''
 
@@ -3308,11 +3376,16 @@ task run-project, mark async
       resolved.allow-net
       is-above(resolved.allow.length, 0)
 
+  firm resolved-environment, maybe-text-or(resolved.environment, '')
+  firm use-machine-boot, is-direct-environment(resolved-environment)
+
   firm use-direct-boot
     or
       use-sandbox
       resolved.dry-run
       is-unequal(record-text, '')
+      use-machine-boot
+      is-unequal(resolved-profile, '')
 
   fork test, not(use-direct-boot)
     hold
@@ -3351,6 +3424,7 @@ task run-project, mark async
       bind allow, resolved.allow
       bind dry-run, resolved.dry-run
       bind record, record-text
+      bind profile, resolved-profile
 
 task line-cli-normalize-build-target, mark private
   take raw-target, like text
@@ -3483,6 +3557,8 @@ task build-single-target
   take no-tiny-elf, like boolean
   take padded-slots, like boolean
   take agent, like boolean
+  take mode, like maybe, like text
+  take hot-patch, like boolean
   like void
 
   firm agent-mode, or(agent, has-agent-flag(read-process().arguments))
@@ -3507,12 +3583,13 @@ task build-single-target
         case is-unequal(file-text, '')
           facts.push(file-text)
 
-        open-typed-run
-          make run-opening
-            bind verb, 'make'
-            bind root, root
-            bind facts, facts
-            bind counts, no-tallies()
+        case not(agent-mode)
+          open-typed-run
+            make run-opening
+              bind verb, 'make'
+              bind root, root
+              bind facts, facts
+              bind counts, no-tallies()
 
         call-emit-machine
           make machine-cli-ask
@@ -3528,6 +3605,9 @@ task build-single-target
             bind profile, profile
             bind tiny-elf, tiny-elf
             bind no-tiny-elf, no-tiny-elf
+            bind mode-profile, maybe-text-or(mode, '')
+            bind hot-patch, hot-patch
+            bind agent, agent-mode
           wait true
 
         back
@@ -3674,17 +3754,20 @@ task build-project, mark async
   take agent, like boolean
   take draft, like boolean
   take strict, like boolean
+  take mode, like maybe, like text
+  take hot-patch, like boolean
   like void
 
-  line-cli-apply-strictness-ramp(release, draft, strict)
+  firm mode-text, to-lower-case(maybe-text-or(mode, ''))
 
+  line-cli-apply-strictness-ramp(or(release, is-equal(mode-text, 'release')), draft, strict)
   flex profile, ''
 
   fork
-    case dev
-      save profile, 'dev'
-    case release
+    case or(release, is-equal(mode-text, 'release'))
       save profile, 'release'
+    case or(dev, is-equal(mode-text, 'fast'))
+      save profile, 'dev'
 
   firm multi-targets, line-cli-parse-build-targets(maybe-text-or(targets, ''))
 
@@ -3728,6 +3811,8 @@ task build-project, mark async
         bind no-tiny-elf, no-tiny-elf
         bind padded-slots, padded-slots
         bind agent, agent
+        bind mode, mode
+        bind hot-patch, hot-patch
         wait true
     back
 
@@ -3755,6 +3840,8 @@ task build-project, mark async
     bind no-tiny-elf, no-tiny-elf
     bind padded-slots, padded-slots
     bind agent, agent
+    bind mode, mode
+    bind hot-patch, hot-patch
     wait true
 
 task test-project, mark async
@@ -3803,11 +3890,17 @@ task test-project, mark async
       is-unequal(fault-mask, '')
       is-unequal(simulate-runs, '')
 
+  firm is-direct-env, is-direct-environment(environment)
+  flex effective-environment, environment
+
+  case is-direct-env
+    save effective-environment, 'direct'
+
   firm use-direct-test
     or
       use-simulation
       agent-mode
-      is-equal(environment, 'direct')
+      is-direct-env
       is-unequal(manifest, '')
       is-unequal(report-file, '')
       bundle
@@ -3816,7 +3909,7 @@ task test-project, mark async
     test-verb filter
       merged
       read case
-      environment
+      effective-environment
       watch
       false
       timeout
@@ -3834,7 +3927,7 @@ task test-project, mark async
       bind filter, filter
       bind merged, merged
       bind case, read case
-      bind env, environment
+      bind env, effective-environment
       bind ride, watch
       bind update, false
       bind limit, timeout

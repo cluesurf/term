@@ -32,6 +32,13 @@
 load @term/command/work/output/diagnostic-report
   find problem-entry
 
+load @term/base/bytes
+  find bytes
+  find from-text, name bytes-from-text
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
 load @term/base/list
   find list
   find join
@@ -58,6 +65,7 @@ load @term/base/text
   find split
   find trim
   find contains
+  find to-lower-case
 
 load @term/base/path
   find join, name join-path
@@ -209,6 +217,8 @@ load ../build/host-faces
   find face-project-resolver
 
 load ../cache/compile-store
+  find compile-memo-disabled
+  find compiler-version
   find project-cache-dir
   find process-cache
   find process-parse
@@ -219,18 +229,28 @@ load ../cache/node-compile-cache
 
 load ../build/emit-machine
   find default-host-machine-target
+  find filter-machine-program-statements
   find is-supported-machine-target
+  find machine-cache-directory
   find machine-emit-outcome
   find write-machine-output
 
 load @term/command/work/output/agent-report
+  find agent-test-failure
+  find agent-test-report
+  find agent-test-timing
+  find direct-test-entry
   find direct-test-runner-source
+  find direct-test-runner-source-detailed
   find is-direct-environment
+  find render-agent-test-report
   find supported-native-test-environments
 
-load @term/machine/driver/compile
-  find compile-statements-to-machine
-  find machine-compile-options
+load @term/machine/driver/program
+  find compile-program-units
+  find make-statement-unit
+  find program-compile-options
+  find program-source-unit
 
 # the native build: the native lane's port of native-build.ts
 # (work/native/building.tree), where it was docked until
@@ -246,19 +266,116 @@ task native-test-envs
 
   back supported-native-test-environments()
 
-# Inspect compiled statements and test metadata for host
-# bindings or async tasks that require `--environment rust` or
-# `--environment node` instead of `--environment direct`.
+# Structured per-test timings recorded by the most recent
+# `run-direct-test-file` execution, compatible with `--agent`
+# JSON output via `render-agent-test-report`.
+form direct-test-timing-record, mark shared
+  link file, like text
+  link compile-milliseconds, like number
+  link run-milliseconds, like number
+  link cached, like boolean
+  link entries, like list, like agent-test-timing
+
+firm last-direct-test-timing
+  make direct-test-timing-record
+    bind file, ''
+    bind compile-milliseconds, 0
+    bind run-milliseconds, 0
+    bind cached, false
+    bind entries, make list
+
+# Read the structured per-test pass/fail + compile/run timing
+# record from the most recent direct/machine test file run.
+task read-last-direct-test-timing
+  like direct-test-timing-record
+
+  back last-direct-test-timing
+
+# Build an `--agent` JSON test report from a completed direct or
+# machine test run, embedding compile-ms and run-ms per test.
+task build-direct-agent-test-report
+  take file, like text
+  take ran, like test-run
+  take compile-milliseconds, like number
+  take run-milliseconds, like number
+  like agent-test-report
+
+  flex files, like list, like text
+    make list
+  flex failures, like list, like agent-test-failure
+    make list
+  flex timings, like list, like agent-test-timing
+    make list
+  flex passed-count, 0
+  flex failed-count, 0
+
+  files.push(file)
+
+  case is-unequal(ran.failure, '')
+    failures.push
+      make agent-test-failure
+        bind file, file
+        bind name, file
+        bind message, ran.failure
+    save failed-count, 1
+
+  walk ran.results
+    take result, like test-result
+
+    fork
+      case result.held
+        save passed-count, add(passed-count, 1)
+      case result.skipped
+        firm ignored-skip, 0
+      miss
+        save failed-count, add(failed-count, 1)
+        flex reason, result.error
+
+        case is-equal(reason, '')
+          save reason, 'test did not hold'
+
+        failures.push
+          make agent-test-failure
+            bind file, file
+            bind name, result.label
+            bind message, reason
+
+    timings.push
+      make agent-test-timing
+        bind file, file
+        bind name, result.label
+        bind passed, result.held
+        bind compile-milliseconds, compile-milliseconds
+        bind run-milliseconds, result.ms
+
+  back
+    make agent-test-report
+      bind ok, and(ran.ok, is-equal(failed-count, 0))
+      bind passed, passed-count
+      bind failed, failed-count
+      bind files, files
+      bind failures, failures
+      bind timings, timings
+      bind compile-milliseconds, compile-milliseconds
+      bind run-milliseconds, run-milliseconds
+
+# Whether `module-name` is a Term standard library module whose
+# leaves are lowered directly by `@term/machine`.
+task is-machine-lowered-module, mark private
+  take module-name, like text
+  like boolean
+
+  back starts-with(module-name, '@term/base/')
+
+# Inspect compiled statements for unsupported external platform
+# native modules that require `--environment rust` or
+# `--environment node` instead of `--environment machine|direct`.
+# Enumerated case tests, async tasks, and `@term/base/*` stdlib
+# modules compile directly through `@term/machine`.
 task direct-unsupported-reason
   take program, like list, like statement
   take tests, like list, like listed-test
   like text
-
-  walk tests
-    take entry, like listed-test
-
-    case is-unequal(entry.cases, '')
-      back 'enumerated case test "{entry.label}" requires host report bindings'
 
   walk program
     take node, like statement
@@ -266,21 +383,75 @@ task direct-unsupported-reason
     sift node
       case native
         take module
-        back 'requires host native module "{module}"'
-      case function
-        take name
-        take async
-        take host-name
 
-        case async
-          back 'async task "{name}" requires host runtime'
-
-        case is-unequal(host-name, '')
-          back 'host binding "{name}" requires host runtime'
+        case not(is-machine-lowered-module(module))
+          back 'requires unsupported host native module "{module}"'
       miss
         firm ignored, 0
 
   back ''
+
+task direct-source-has-loads, mark private
+  take source-text, like text
+  like boolean
+
+  walk split(source-text, '\n')
+    take line
+    firm trimmed-line, trim(line)
+
+    case starts-with(trimmed-line, 'load ')
+      back true
+
+  back false
+
+task compute-direct-test-cache-key, mark private
+  take target-name, like text
+  take runner-source, like text
+  take rewritten-text, like text
+  take program-signature, like text
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  parts.push('machine-test-cache-v1')
+  parts.push(compiler-version())
+  parts.push(target-name)
+  parts.push(program-signature)
+  parts.push(runner-source)
+  parts.push(rewritten-text)
+
+  back substring(digest-sha256-text(join(parts, '\n')), 0, 32)
+
+task compute-direct-program-signature, mark private
+  take program, like list, like statement
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  parts.push('stmts:{program.length}')
+
+  walk program
+    take node, like statement
+
+    sift node
+      case function
+        take name
+        take params
+        take body
+        take host-name
+        parts.push('fn:{name}:{params.length}:{body.length}:{host-name}')
+      case record-type
+        take name
+        parts.push('form:{name}')
+      case native
+        take module
+        parts.push('native:{module}')
+      miss
+        parts.push('stmt')
+
+  back digest-sha256-text(join(parts, '\n'))
 
 task make-direct-empty-problems, mark private
   like list, like problem-entry
@@ -337,6 +508,7 @@ task run-direct-test-file, mark async
 
   firm root, input.root
   firm file, input.file
+  firm env-label, input.env
   firm target-name, default-host-machine-target()
   flex empty-diagnostics, like list, like diagnostic
     make list
@@ -345,135 +517,189 @@ task run-direct-test-file, mark async
     back
       failed
         bind failure
-          'direct backend does not support host target "{target-name}" (hint: use --environment rust or --environment node)'
+          '{env-label} backend does not support host target "{target-name}" (hint: use --environment rust or --environment node)'
         bind diagnostics, empty-diagnostics
 
-  flex test-names, like list, like text
+  flex direct-entries, like list, like direct-test-entry
     make list
 
   walk input.tests
     take entry, like listed-test
 
-    case is-unequal(entry.cases, '')
-      back
-        failed
-          bind failure
-            'direct backend cannot run enumerated test "{entry.label}" (hint: use --environment rust or --environment node)'
-          bind diagnostics, empty-diagnostics
-
-    test-names.push(entry.name)
+    direct-entries.push
+      make direct-test-entry
+        bind name, entry.name
+        bind cases, entry.cases
 
   firm cache-dir, project-cache-dir(root)
+  firm test-cache-dir, machine-cache-directory(root, 'test')
   firm work, join-path(join-path(cache-dir, 'test-native'), 'direct')
 
   make-folder(work)
+  make-folder(test-cache-dir)
 
   firm report-file
     join-path(work, '{hash-text(file)}.direct.term')
   firm load-path, load-path-of(report-file, file)
-  firm runner-source, direct-test-runner-source(load-path, test-names)
+  firm runner-source, direct-test-runner-source-detailed(load-path, direct-entries)
 
-  native-report-written(report-file, runner-source)
+  flex binary-extension, ''
 
-  firm had-emit-flag, has-variable('TERM_EMIT_BUILD')
-  flex previous-emit-flag, ''
+  case is-equal(target-name, 'x86-64-windows')
+    save binary-extension, '.exe'
 
-  case had-emit-flag
-    save previous-emit-flag, variable('TERM_EMIT_BUILD')
+  firm has-external-loads, direct-source-has-loads(input.text)
+  firm allow-cache, not(compile-memo-disabled())
 
-  set-variable('TERM_EMIT_BUILD', '1')
+  flex binary-path, ''
+  flex cache-hit, false
+  flex compile-ms, 0
 
-  firm compiled
-    compile-native-report report-file
-      runner-source
-      file
-      resolve-real(file)
-      input.text
-      root
-      'node'
-      input.role-of
-      input.lean-of
-      input.deck-of
+  # Fast pre-compile binary cache check for self-contained test files
+  case and(allow-cache, not(has-external-loads))
+    firm fast-key
+      compute-direct-test-cache-key(target-name, runner-source, input.text, 'standalone')
+    firm fast-binary, join-path(test-cache-dir, '{fast-key}{binary-extension}')
 
-  fork
+    case exists(fast-binary)
+      save binary-path, fast-binary
+      save cache-hit, true
+
+  case not(cache-hit)
+    firm compile-started, now-instant().to-epoch-milliseconds()
+
+    native-report-written(report-file, runner-source)
+
+    firm had-emit-flag, has-variable('TERM_EMIT_BUILD')
+    flex previous-emit-flag, ''
+
     case had-emit-flag
-      set-variable('TERM_EMIT_BUILD', previous-emit-flag)
-    miss
-      remove-variable('TERM_EMIT_BUILD')
+      save previous-emit-flag, variable('TERM_EMIT_BUILD')
 
-  case not(compiled.ok)
-    firm own, own-diagnostics(compiled.diagnostics, report-file)
+    set-variable('TERM_EMIT_BUILD', '1')
 
-    case is-above(own.length, 0)
-      back failed('did not compile for direct', own)
+    firm compiled
+      compile-native-report report-file
+        runner-source
+        file
+        resolve-real(file)
+        input.text
+        root
+        'node'
+        input.role-of
+        input.lean-of
+        input.deck-of
 
-    back failed('did not compile for direct', compiled.diagnostics)
+    fork
+      case had-emit-flag
+        set-variable('TERM_EMIT_BUILD', previous-emit-flag)
+      miss
+        remove-variable('TERM_EMIT_BUILD')
 
-  firm unsupported, direct-unsupported-reason(compiled.program, input.tests)
+    case not(compiled.ok)
+      firm own, own-diagnostics(compiled.diagnostics, report-file)
 
-  case is-unequal(unsupported, '')
-    back
-      failed
-        bind failure
-          'direct backend fallback required for {file}: {unsupported} (hint: re-run with --environment rust or --environment node)'
-        bind diagnostics, empty-diagnostics
+      case is-above(own.length, 0)
+        back failed('did not compile for {env-label}', own)
 
-  firm options
-    make machine-compile-options
-      bind target-name, target-name
-      bind tier, 0
-      bind entry-name, 'main'
-      bind emit-asm, false
-      bind hot-patch-slots, false
-      bind tiny-elf, false
+      back failed('did not compile for {env-label}', compiled.diagnostics)
 
-  firm machine-result, compile-statements-to-machine(compiled.program, options)
+    firm filtered-program, filter-machine-program-statements(compiled.program)
+    firm unsupported, direct-unsupported-reason(filtered-program, input.tests)
 
-  case or(not(machine-result.ok), not(machine-result.audit-passed))
-    flex detail, 'unsupported constructs for direct machine emission'
+    case is-unequal(unsupported, '')
+      back
+        failed
+          bind failure
+            '{env-label} backend diagnostic for {file}: {unsupported} (hint: re-run with --environment rust or --environment node)'
+          bind diagnostics, empty-diagnostics
 
-    case is-above(machine-result.diagnostics.length, 0)
-      save detail, machine-result.diagnostics.0
+    flex program-signature, 'standalone'
 
-    back
-      failed
-        bind failure
-          'direct backend fallback required for {file}: {detail} (hint: re-run with --environment rust or --environment node)'
-        bind diagnostics, empty-diagnostics
+    case has-external-loads
+      save program-signature, compute-direct-program-signature(filtered-program)
+
+    firm cache-key
+      compute-direct-test-cache-key(target-name, runner-source, input.text, program-signature)
+    firm cached-binary-path, join-path(test-cache-dir, '{cache-key}{binary-extension}')
+
+    fork
+      case and(allow-cache, exists(cached-binary-path))
+        save binary-path, cached-binary-path
+        save cache-hit, true
+        save compile-ms, subtract(now-instant().to-epoch-milliseconds(), compile-started)
+      miss
+        flex no-dependencies, like list, like text
+          make list
+        flex units, like list, like program-source-unit
+          make list
+
+        units.push
+          make-statement-unit
+            bind module-name, 'direct-test'
+            bind file-path, file
+            bind dependencies, no-dependencies
+            bind statements, filtered-program
+
+        firm program-options
+          make program-compile-options
+            bind target-name, target-name
+            bind entry-name, 'main'
+            bind tier, 0
+            bind unroll-factor, 2
+            bind enable-loop-opt, false
+            bind enable-vectorize, false
+            bind enable-scheduler, false
+            bind enable-syscalls, true
+            bind tiny-elf, false
+            bind hot-patch-slots, false
+            bind emit-assembly, false
+            bind emit-binary, true
+
+        firm program-result, compile-program-units(units, program-options)
+
+        case or(not(program-result.ok), not(program-result.audit-passed))
+          flex detail, 'unsupported constructs for direct machine emission'
+
+          case is-above(program-result.diagnostics.length, 0)
+            save detail, program-result.diagnostics.0
+
+          back
+            failed
+              bind failure
+                '{env-label} backend diagnostic for {file}: {detail} (hint: re-run with --environment rust or --environment node)'
+              bind diagnostics, empty-diagnostics
+
+        flex empty-errors, like list, like text
+          make list
+        firm empty-problems-list, make-direct-empty-problems()
+        firm empty-warnings-list, make-direct-empty-problems()
+
+        firm write-outcome
+          make machine-emit-outcome
+            bind ok, true
+            bind mode, 'machine'
+            bind target-name, target-name
+            bind entry-symbol, program-result.entry-symbol
+            bind output-path, cached-binary-path
+            bind binary, program-result.binary
+            bind assembly, ''
+            bind code-size, program-result.metrics.code-bytes
+            bind binary-size, program-result.metrics.binary-bytes
+            bind proof-elided-checks, program-result.metrics.proof-elided-checks
+            bind audit-passed, program-result.audit-passed
+            bind errors, empty-errors
+            bind problems, empty-problems-list
+            bind warnings, empty-warnings-list
+
+        write-machine-output(write-outcome, wait true)
+
+        save binary-path, cached-binary-path
+        save compile-ms, subtract(now-instant().to-epoch-milliseconds(), compile-started)
 
   firm gate, input.gate
   firm run-slot, gate()
-  firm folder, native-folder-leased(work, run-slot)
-  flex executable-name, 'term-test-direct'
-
-  case is-equal(target-name, 'x86-64-windows')
-    save executable-name, 'term-test-direct.exe'
-
-  firm binary-path, join-path(folder, executable-name)
-  flex empty-errors, like list, like text
-    make list
-
-  firm empty-problems-list, make-direct-empty-problems()
-  firm empty-warnings-list, make-direct-empty-problems()
-
-  firm write-outcome
-    make machine-emit-outcome
-      bind ok, true
-      bind mode, 'machine'
-      bind target-name, target-name
-      bind entry-symbol, machine-result.entry-symbol
-      bind output-path, binary-path
-      bind binary, machine-result.binary
-      bind assembly, ''
-      bind code-size, machine-result.code-size
-      bind binary-size, machine-result.binary-size
-      bind proof-elided-checks, machine-result.proof-elided-checks
-      bind audit-passed, machine-result.audit-passed
-      bind errors, empty-errors
-      bind problems, empty-problems-list
-      bind warnings, empty-warnings-list
-
-  write-machine-output(write-outcome, wait true)
+  firm ignored-slot, run-slot
 
   firm started-ms, now-instant().to-epoch-milliseconds()
   flex limit-milliseconds, 0
@@ -484,13 +710,11 @@ task run-direct-test-file, mark async
   firm raw-run
     execute-direct-binary(binary-path, root, limit-milliseconds, wait true)
 
-  native-folder-freed(folder)
-
-  firm elapsed-ms, subtract(now-instant().to-epoch-milliseconds(), started-ms)
+  firm run-ms, subtract(now-instant().to-epoch-milliseconds(), started-ms)
   firm run-error, raw-run.3
 
   case is-unequal(run-error, '')
-    back failed('direct backend execution failed: {run-error}', empty-diagnostics)
+    back failed('{env-label} backend execution failed: {run-error}', empty-diagnostics)
 
   firm exit-code-text, raw-run.0
   firm stdout-text, raw-run.1
@@ -508,6 +732,8 @@ task run-direct-test-file, mark async
 
   flex results, like list, like test-result
     make list
+  flex timing-entries, like list, like agent-test-timing
+    make list
   flex all-held, is-equal(exit-code, 0)
   flex index, 0
 
@@ -522,7 +748,7 @@ task run-direct-test-file, mark async
         save held, true
       case is-equal(exit-code, expected-failure-code)
         save held, false
-        save error-text, 'test did not hold on direct (exit {exit-code})'
+        save error-text, 'test did not hold on {env-label} (exit {exit-code})'
       case is-below(expected-failure-code, exit-code)
         case is-maximum(exit-code, input.tests.length)
           save held, true
@@ -531,15 +757,15 @@ task run-direct-test-file, mark async
 
         fork
           case is-maximum(exit-code, input.tests.length)
-            save error-text, 'not reached on direct'
+            save error-text, 'not reached on {env-label}'
           miss
             firm detail, trim(stderr-text)
 
             fork
               case is-unequal(detail, '')
-                save error-text, 'direct binary exited with code {exit-code}: {detail}'
+                save error-text, '{env-label} binary exited with code {exit-code}: {detail}'
               miss
-                save error-text, 'direct binary exited with code {exit-code}'
+                save error-text, '{env-label} binary exited with code {exit-code}'
 
     firm one
       make test-result
@@ -547,14 +773,27 @@ task run-direct-test-file, mark async
         bind label, entry.label
         bind held, held
         bind skipped, false
-        bind ms, elapsed-ms
+        bind ms, run-ms
         bind line, entry.line
 
     case is-unequal(error-text, '')
       save one.error, error-text
 
     results.push(one)
+    timing-entries.push
+      make agent-test-timing
+        bind file, file
+        bind name, entry.label
+        bind passed, held
+        bind compile-milliseconds, compile-ms
+        bind run-milliseconds, run-ms
     save index, add(index, 1)
+
+  save last-direct-test-timing.file, file
+  save last-direct-test-timing.compile-milliseconds, compile-ms
+  save last-direct-test-timing.run-milliseconds, run-ms
+  save last-direct-test-timing.cached, cache-hit
+  save last-direct-test-timing.entries, timing-entries
 
   flex printed, like list, like text
     make list
@@ -1248,7 +1487,7 @@ task run-native-test-file, mark async
   take input, like native-ask
   like test-run
 
-  case is-equal(input.env, 'direct')
+  case is-direct-environment(input.env)
     back run-direct-test-file(input)
 
   firm root, input.root

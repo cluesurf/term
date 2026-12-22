@@ -129,6 +129,31 @@ form vector-tir-op
     link value, like number
     link lanes, like number
     link element-type, like tir-type
+  case simd-mask-cmp
+    link predicate, like text
+    link left, like number
+    link right, like number
+    link lanes, like number
+    link element-type, like tir-type
+  case simd-blend
+    link mask, like number
+    link when-true, like number
+    link when-false, like number
+    link lanes, like number
+    link element-type, like tir-type
+    link isa-op, like text
+  case simd-masked-load
+    link address, like number
+    link mask, like number
+    link fallback, like number
+    link lanes, like number
+    link element-type, like tir-type
+  case simd-masked-store
+    link address, like number
+    link value, like number
+    link mask, like number
+    link lanes, like number
+    link element-type, like tir-type
 
 form vector-tir-inst
   link result, like number
@@ -160,6 +185,18 @@ form vector-op-counts
   link simd-fma-count, like number
   link simd-store-count, like number
   link total-simd-ops, like number
+
+  link simd-blend-count, like number
+    fall 0
+
+  link simd-mask-cmp-count, like number
+    fall 0
+
+  link simd-masked-load-count, like number
+    fall 0
+
+  link simd-masked-store-count, like number
+    fall 0
 
 form vectorize-result
   link function, like vector-tir-function
@@ -195,6 +232,8 @@ form vector-runtime-value
     link lanes, like list, like float
   case r-vec-int
     link lanes, like list, like number
+  case r-vec-mask
+    link lanes, like list, like boolean
   case r-void
 
 form vector-eval-result
@@ -742,7 +781,9 @@ task lift-tir-to-vector-function
         make vector-tir-inst
           bind result, inst.result
           bind result-type, inst.result-type
-          bind op, make vector-tir-op.scalar, bind op, inst.op
+          bind op
+            make vector-tir-op.scalar
+              bind op, inst.op
           bind lanes, 1
           bind source-label, inst.source-label
 
@@ -774,6 +815,10 @@ task count-vector-ops
   flex muls, 0
   flex fmas, 0
   flex stores, 0
+  flex blends, 0
+  flex mask-cmps, 0
+  flex masked-loads, 0
+  flex masked-stores, 0
 
   walk vfn.blocks
     take block
@@ -796,12 +841,24 @@ task count-vector-ops
           save fmas, add(fmas, 1)
         case simd-store
           save stores, add(stores, 1)
+        case simd-blend
+          save blends, add(blends, 1)
+        case simd-mask-cmp
+          save mask-cmps, add(mask-cmps, 1)
+        case simd-masked-load
+          save masked-loads, add(masked-loads, 1)
+        case simd-masked-store
+          save masked-stores, add(masked-stores, 1)
         case scalar
           save loads, loads
 
-  firm total
+  firm base-total
     add loads
       add(splats, add(adds, add(subs, add(muls, add(fmas, stores)))))
+
+  firm total
+    add base-total
+      add(blends, add(mask-cmps, add(masked-loads, masked-stores)))
 
   back
     make vector-op-counts
@@ -813,6 +870,10 @@ task count-vector-ops
       bind simd-fma-count, fmas
       bind simd-store-count, stores
       bind total-simd-ops, total
+      bind simd-blend-count, blends
+      bind simd-mask-cmp-count, mask-cmps
+      bind simd-masked-load-count, masked-loads
+      bind simd-masked-store-count, masked-stores
 
 task max-vfn-block-id, mark private
   take vfn, like vector-tir-function
@@ -1396,7 +1457,9 @@ task try-vectorize-single-loop, mark private
                     make vector-tir-inst
                       bind result, copied-id
                       bind result-type, inst.result-type
-                      bind op, make vector-tir-op.scalar, bind op, inst.op
+                      bind op
+                        make vector-tir-op.scalar
+                          bind op, inst.op
                       bind lanes, 1
                       bind source-label, 'vec-const-hoist'
 
@@ -1410,7 +1473,9 @@ task try-vectorize-single-loop, mark private
                     make vector-tir-inst
                       bind result, copied-id
                       bind result-type, inst.result-type
-                      bind op, make vector-tir-op.scalar, bind op, inst.op
+                      bind op
+                        make vector-tir-op.scalar
+                          bind op, inst.op
                       bind lanes, 1
                       bind source-label, 'vec-const-hoist'
 
@@ -3439,6 +3504,21 @@ task vval-as-int-lanes, mark private
 
       back empty
 
+task vval-as-mask-lanes, mark private
+  take value, like vector-runtime-value
+  like list, like boolean
+
+  sift value
+    case r-vec-mask
+      take lanes
+      back lanes
+
+    miss
+      flex empty, like list, like boolean
+        make list
+
+      back empty
+
 # Execute a `vector-tir-function` over unified element-coherent
 # linear `f32`/`i32` memory so scalar ops and `4`-wide/`8`-wide
 # SIMD ops share the exact same addresses and verify bit-exact
@@ -3656,6 +3736,160 @@ task eval-vector-tir-function, mark roam
 
                       regs.set inst.result
                         make vector-runtime-value.r-float, bind value, multiply(lv, rv)
+
+                    case fdiv
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-float
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rv
+                        vval-as-float
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-float, bind value, divide(lv, rv)
+
+                    case fneg
+                      take operand
+
+                      firm av
+                        vval-as-float
+                          regs.get-or(operand, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-float, bind value, subtract(0.0, av)
+
+                    case fcmp-lt
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-float
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rv
+                        vval-as-float
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-below(lv, rv)
+
+                    case fcmp-le
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-float
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rv
+                        vval-as-float
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-maximum(lv, rv)
+
+                    case fcmp-gt
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-float
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rv
+                        vval-as-float
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-above(lv, rv)
+
+                    case fcmp-ge
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-float
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rv
+                        vval-as-float
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-minimum(lv, rv)
+
+                    case fcmp-eq
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-float
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rv
+                        vval-as-float
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-equal(lv, rv)
+
+                    case fcmp-ne
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-float
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rv
+                        vval-as-float
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-unequal(lv, rv)
+
+                    case cmp-gt
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-int(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rv
+                        vval-as-int regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-above(lv, rv)
+
+                    case cmp-ge
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-int(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rv
+                        vval-as-int regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-minimum(lv, rv)
+
+                    case cmp-ne
+                      take left
+                      take right
+
+                      firm lv
+                        vval-as-int(regs.get-or(left, make vector-runtime-value.r-void))
+
+                      firm rv
+                        vval-as-int regs.get-or(right, make vector-runtime-value.r-void)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-bool, bind value, is-unequal(lv, rv)
 
                     case cmp-lt
                       take left
@@ -4129,6 +4363,258 @@ task eval-vector-tir-function, mark roam
 
                         save lane, add(lane, 1)
 
+                case simd-mask-cmp
+                  take predicate
+                  take left
+                  take right
+                  take lanes
+                  take element-type
+
+                  save simd-steps, add(simd-steps, 1)
+
+                  flex mask-out, like list, like boolean
+                    make list
+
+                  fork
+                    case is-float-elem-type(element-type)
+                      firm ls
+                        vval-as-float-lanes
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rs
+                        vval-as-float-lanes
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      flex lane, 0
+
+                      walk case, is-below(lane, lanes)
+                        firm lv, ls.get(lane)
+                        firm rv, rs.get(lane)
+
+                        sift predicate
+                          case 'lt'
+                            mask-out.push(is-below(lv, rv))
+                          case 'le'
+                            mask-out.push(is-maximum(lv, rv))
+                          case 'gt'
+                            mask-out.push(is-above(lv, rv))
+                          case 'ge'
+                            mask-out.push(is-minimum(lv, rv))
+                          case 'eq'
+                            mask-out.push(is-equal(lv, rv))
+                          miss
+                            mask-out.push(is-unequal(lv, rv))
+
+                        save lane, add(lane, 1)
+                    miss
+                      firm ls
+                        vval-as-int-lanes
+                          regs.get-or(left, make vector-runtime-value.r-void)
+
+                      firm rs
+                        vval-as-int-lanes
+                          regs.get-or(right, make vector-runtime-value.r-void)
+
+                      flex lane, 0
+
+                      walk case, is-below(lane, lanes)
+                        firm lv, ls.get(lane)
+                        firm rv, rs.get(lane)
+
+                        sift predicate
+                          case 'lt'
+                            mask-out.push(is-below(lv, rv))
+                          case 'le'
+                            mask-out.push(is-maximum(lv, rv))
+                          case 'gt'
+                            mask-out.push(is-above(lv, rv))
+                          case 'ge'
+                            mask-out.push(is-minimum(lv, rv))
+                          case 'eq'
+                            mask-out.push(is-equal(lv, rv))
+                          miss
+                            mask-out.push(is-unequal(lv, rv))
+
+                        save lane, add(lane, 1)
+
+                  regs.set inst.result
+                    make vector-runtime-value.r-vec-mask, bind lanes, mask-out
+
+                case simd-blend
+                  take mask
+                  take when-true
+                  take when-false
+                  take lanes
+                  take element-type
+
+                  save simd-steps, add(simd-steps, 1)
+
+                  firm mask-lanes
+                    vval-as-mask-lanes
+                      regs.get-or(mask, make vector-runtime-value.r-void)
+
+                  fork
+                    case is-float-elem-type(element-type)
+                      firm ts
+                        vval-as-float-lanes
+                          regs.get-or(when-true, make vector-runtime-value.r-void)
+
+                      firm fs
+                        vval-as-float-lanes
+                          regs.get-or(when-false, make vector-runtime-value.r-void)
+
+                      flex out, like list, like float
+                        make list
+
+                      flex lane, 0
+
+                      walk case, is-below(lane, lanes)
+                        fork
+                          case mask-lanes.get(lane)
+                            out.push(ts.get(lane))
+                          miss
+                            out.push(fs.get(lane))
+
+                        save lane, add(lane, 1)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-vec-float, bind lanes, out
+                    miss
+                      firm ts
+                        vval-as-int-lanes
+                          regs.get-or(when-true, make vector-runtime-value.r-void)
+
+                      firm fs
+                        vval-as-int-lanes
+                          regs.get-or(when-false, make vector-runtime-value.r-void)
+
+                      flex out, like list, like number
+                        make list
+
+                      flex lane, 0
+
+                      walk case, is-below(lane, lanes)
+                        fork
+                          case mask-lanes.get(lane)
+                            out.push(ts.get(lane))
+                          miss
+                            out.push(fs.get(lane))
+
+                        save lane, add(lane, 1)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-vec-int, bind lanes, out
+
+                case simd-masked-load
+                  take address
+                  take mask
+                  take fallback
+                  take lanes
+                  take element-type
+
+                  save simd-steps, add(simd-steps, 1)
+
+                  firm base-addr
+                    vval-as-int(regs.get-or(address, make vector-runtime-value.r-void))
+
+                  firm lane-stride, element-byte-stride(element-type)
+
+                  firm mask-lanes
+                    vval-as-mask-lanes
+                      regs.get-or(mask, make vector-runtime-value.r-void)
+
+                  fork
+                    case is-float-elem-type(element-type)
+                      firm fb
+                        vval-as-float-lanes
+                          regs.get-or(fallback, make vector-runtime-value.r-void)
+
+                      flex out, like list, like float
+                        make list
+
+                      flex lane, 0
+
+                      walk case, is-below(lane, lanes)
+                        fork
+                          case mask-lanes.get(lane)
+                            out.push
+                              f32-mem.get-or(add(base-addr, multiply(lane, lane-stride)), 0.0)
+                          miss
+                            out.push(fb.get(lane))
+
+                        save lane, add(lane, 1)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-vec-float, bind lanes, out
+                    miss
+                      firm fb
+                        vval-as-int-lanes
+                          regs.get-or(fallback, make vector-runtime-value.r-void)
+
+                      flex out, like list, like number
+                        make list
+
+                      flex lane, 0
+
+                      walk case, is-below(lane, lanes)
+                        fork
+                          case mask-lanes.get(lane)
+                            out.push
+                              i32-mem.get-or(add(base-addr, multiply(lane, lane-stride)), 0)
+                          miss
+                            out.push(fb.get(lane))
+
+                        save lane, add(lane, 1)
+
+                      regs.set inst.result
+                        make vector-runtime-value.r-vec-int, bind lanes, out
+
+                case simd-masked-store
+                  take address
+                  take value
+                  take mask
+                  take lanes
+                  take element-type
+
+                  save simd-steps, add(simd-steps, 1)
+
+                  firm base-addr
+                    vval-as-int(regs.get-or(address, make vector-runtime-value.r-void))
+
+                  firm lane-stride, element-byte-stride(element-type)
+
+                  firm mask-lanes
+                    vval-as-mask-lanes
+                      regs.get-or(mask, make vector-runtime-value.r-void)
+
+                  fork
+                    case is-float-elem-type(element-type)
+                      firm vec-f
+                        vval-as-float-lanes
+                          regs.get-or(value, make vector-runtime-value.r-void)
+
+                      flex lane, 0
+
+                      walk case, is-below(lane, lanes)
+                        case mask-lanes.get(lane)
+                          f32-mem.set add(base-addr, multiply(lane, lane-stride))
+                            vec-f.get(lane)
+
+                        save lane, add(lane, 1)
+                    miss
+                      firm vec-i
+                        vval-as-int-lanes
+                          regs.get-or(value, make vector-runtime-value.r-void)
+
+                      flex lane, 0
+
+                      walk case, is-below(lane, lanes)
+                        case mask-lanes.get(lane)
+                          i32-mem.set add(base-addr, multiply(lane, lane-stride))
+                            vec-i.get(lane)
+
+                        save lane, add(lane, 1)
+
           case ok-flag
             sift block.terminator
               case ret
@@ -4301,3 +4787,976 @@ task f64-arrays-bit-equal
     save index, add(index, 1)
 
   back true
+
+# ---- ISPC-Style `uniform` vs `varying` Lane-Divergence & Masked SIMD ----
+
+form spmd-uniformity
+  mark tag, name kind
+  case uniform
+  case varying
+
+form spmd-blend-instruction-kind
+  mark tag, name kind
+  case neon-bsl
+  case sse-avx-blendv
+  case avx512-opmask
+  case rvv-vmerge
+  case wasm-bitselect
+
+form spmd-branch-classification
+  link block-id, like number
+  link condition-id, like number
+  link uniformity, like spmd-uniformity
+  link merge-block-id, like number
+  link is-varying, like boolean
+  link lowering-strategy, like text
+
+form spmd-uniformity-report
+  link function-name, like text
+  link value-uniformity
+    like hash
+      like number
+      like spmd-uniformity
+  link branch-classifications, like list, like spmd-branch-classification
+  link uniform-value-count, like number
+  link varying-value-count, like number
+  link uniform-branch-count, like number
+  link varying-branch-count, like number
+  link iterations, like number
+
+form spmd-lower-options
+  link target-config, like vector-target-config
+  link varying-parameter-ids, like list, like number
+
+  link strict-ieee, like boolean
+    fall true
+
+form spmd-lower-result
+  link function, like vector-tir-function
+  link uniformity, like spmd-uniformity-report
+  link blend-kind, like spmd-blend-instruction-kind
+  link uniform-branches-kept-scalar, like number
+  link varying-branches-predicated, like number
+  link blends-emitted, like number
+  link broadcasts-emitted, like number
+  link strict-ieee-enforced, like boolean
+  link epilogue-elided, like boolean
+
+# Return a strict-IEEE non-FMA-contracting clone of `config`.
+task vector-config-strict-ieee
+  take config, like vector-target-config
+  like vector-target-config
+
+  back vector-config-with-approximate(config, false)
+
+# Build default ISPC SPMD lowering options with strict IEEE-754
+# non-FMA-contraction enabled by default (`strict-ieee: true`).
+task spmd-default-options
+  take config, like vector-target-config
+  take varying-parameter-ids, like list, like number
+  like spmd-lower-options
+
+  back
+    make spmd-lower-options
+      bind target-config, config
+      bind varying-parameter-ids, varying-parameter-ids
+      bind strict-ieee, true
+
+# Select the hardware lane-mask blend/select instruction kind
+# for `config`.
+task spmd-blend-kind-for-config
+  take config, like vector-target-config
+  like spmd-blend-instruction-kind
+
+  case is-minimum(config.lane-width, 16)
+    back make spmd-blend-instruction-kind.avx512-opmask
+
+  sift config.isa-kind
+    case neon-f32x4
+      back make spmd-blend-instruction-kind.neon-bsl
+    case sse2-f32x4
+      back make spmd-blend-instruction-kind.sse-avx-blendv
+    case avx2-f32x8
+      back make spmd-blend-instruction-kind.sse-avx-blendv
+    case rvv-f32x4
+      back make spmd-blend-instruction-kind.rvv-vmerge
+    case wasm-v128
+      back make spmd-blend-instruction-kind.wasm-bitselect
+    case strict-f64x2
+      back make spmd-blend-instruction-kind.neon-bsl
+    case strict-f64x4
+      back make spmd-blend-instruction-kind.sse-avx-blendv
+    case scalar-only
+      back make spmd-blend-instruction-kind.sse-avx-blendv
+
+task spmd-blend-isa-label, mark private
+  take kind, like spmd-blend-instruction-kind
+  like text
+
+  sift kind
+    case neon-bsl
+      back 'neon-bsl'
+    case sse-avx-blendv
+      back 'sse-avx-blendv'
+    case avx512-opmask
+      back 'avx512-opmask'
+    case rvv-vmerge
+      back 'rvv-vmerge'
+    case wasm-bitselect
+      back 'wasm-bitselect'
+
+task spmd-is-varying, mark private
+  take table
+    like hash
+      like number
+      like spmd-uniformity
+  take value-id, like number
+  like boolean
+
+  sift table.get-or(value-id, make spmd-uniformity.uniform)
+    case varying
+      back true
+    case uniform
+      back false
+
+task spmd-find-diamond-merge, mark private
+  take function, like tir-function
+  take then-target, like number
+  take else-target, like number
+  like number
+
+  case is-equal(then-target, else-target)
+    back then-target
+
+  flex then-next, subtract(0, 1)
+  flex else-next, subtract(0, 1)
+
+  sift tir-find-block(function, then-target)
+    case some
+      take value, name tb
+
+      sift tb.terminator
+        case jump
+          take target
+          save then-next, target
+        miss
+          save then-next, subtract(0, 1)
+    case none
+      save then-next, subtract(0, 1)
+
+  sift tir-find-block(function, else-target)
+    case some
+      take value, name eb
+
+      sift eb.terminator
+        case jump
+          take target
+          save else-next, target
+        miss
+          save else-next, subtract(0, 1)
+    case none
+      save else-next, subtract(0, 1)
+
+  case and(is-minimum(then-next, 0), is-equal(then-next, else-next))
+    back then-next
+
+  case is-equal(then-next, else-target)
+    back else-target
+
+  case is-equal(else-next, then-target)
+    back then-target
+
+  back subtract(0, 1)
+
+# Fixed-point ISPC-style `uniform`/`varying` lane-divergence
+# analysis over Region-SSA TIR. Classifies every SSA value and
+# every branch condition as `uniform` (identical across SIMD
+# lanes) or `varying` (lane-dependent).
+task analyze-lane-uniformity, mark roam
+  take function, like tir-function
+  take varying-parameter-ids, like list, like number
+  like spmd-uniformity-report
+
+  flex table
+    like hash
+      like number
+      like spmd-uniformity
+    make hash
+
+  flex all-ids, like list, like number
+    make list
+
+  walk function.parameters
+    take param
+    table.set(param.value-id, make spmd-uniformity.uniform)
+    all-ids.push(param.value-id)
+
+    case
+      or
+        is-equal(param.name, 'lane-id')
+        is-equal(param.name, 'program-index')
+
+      table.set(param.value-id, make spmd-uniformity.varying)
+
+  walk varying-parameter-ids
+    take vid
+    table.set(vid, make spmd-uniformity.varying)
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take bp
+      table.set(bp.value-id, make spmd-uniformity.uniform)
+      all-ids.push(bp.value-id)
+
+    walk block.instructions
+      take inst
+
+      case is-minimum(inst.result, 0)
+        table.set(inst.result, make spmd-uniformity.uniform)
+        all-ids.push(inst.result)
+
+  # Fixed-point propagation across dataflow uses, CFG edge
+  # parameters, and divergent branch merges.
+  flex changed, true
+  flex iters, 0
+  firm max-iters, add(multiply(all-ids.length, 2), 32)
+
+  walk case, and(changed, is-below(iters, max-iters))
+    save changed, false
+    save iters, add(iters, 1)
+
+    walk function.blocks
+      take block
+
+      walk block.instructions
+        take inst
+
+        case
+          and
+            is-minimum(inst.result, 0)
+            not(spmd-is-varying(table, inst.result))
+
+          flex becomes-varying, false
+
+          walk tir-op-uses(inst.op)
+            take used-id
+
+            case spmd-is-varying(table, used-id)
+              save becomes-varying, true
+
+          case becomes-varying
+            table.set(inst.result, make spmd-uniformity.varying)
+            save changed, true
+
+      # Propagate along CFG edges and divergent branch merges.
+      sift block.terminator
+        case jump
+          take target
+          take arguments
+
+          sift tir-find-block(function, target)
+            case some
+              take value, name tb
+              flex idx, 0
+
+              walk case, and(is-below(idx, arguments.length), is-below(idx, tb.parameters.length))
+                firm arg-id, arguments.get(idx)
+                firm bp, tb.parameters.get(idx)
+
+                case
+                  and
+                    spmd-is-varying(table, arg-id)
+                    not(spmd-is-varying(table, bp.value-id))
+
+                  table.set(bp.value-id, make spmd-uniformity.varying)
+                  save changed, true
+
+                save idx, add(idx, 1)
+            case none
+              save iters, iters
+
+        case branch
+          take condition
+          take then-target
+          take then-arguments
+          take else-target
+          take else-arguments
+
+          firm cond-varying, spmd-is-varying(table, condition)
+
+          sift tir-find-block(function, then-target)
+            case some
+              take value, name tb
+              flex idx, 0
+
+              walk case, and(is-below(idx, then-arguments.length), is-below(idx, tb.parameters.length))
+                firm arg-id, then-arguments.get(idx)
+                firm bp, tb.parameters.get(idx)
+
+                case
+                  and
+                    or(cond-varying, spmd-is-varying(table, arg-id))
+                    not(spmd-is-varying(table, bp.value-id))
+
+                  table.set(bp.value-id, make spmd-uniformity.varying)
+                  save changed, true
+
+                save idx, add(idx, 1)
+            case none
+              save iters, iters
+
+          sift tir-find-block(function, else-target)
+            case some
+              take value, name eb
+              flex idx, 0
+
+              walk case, and(is-below(idx, else-arguments.length), is-below(idx, eb.parameters.length))
+                firm arg-id, else-arguments.get(idx)
+                firm bp, eb.parameters.get(idx)
+
+                case
+                  and
+                    or(cond-varying, spmd-is-varying(table, arg-id))
+                    not(spmd-is-varying(table, bp.value-id))
+
+                  table.set(bp.value-id, make spmd-uniformity.varying)
+                  save changed, true
+
+                save idx, add(idx, 1)
+            case none
+              save iters, iters
+
+          # If a branch condition is `varying`, every phi parameter
+          # at the diamond merge block becomes `varying`!
+          case cond-varying
+            firm merge-id, spmd-find-diamond-merge(function, then-target, else-target)
+
+            case is-minimum(merge-id, 0)
+              sift tir-find-block(function, merge-id)
+                case some
+                  take value, name mb
+
+                  walk mb.parameters
+                    take mbp
+
+                    case not(spmd-is-varying(table, mbp.value-id))
+                      table.set(mbp.value-id, make spmd-uniformity.varying)
+                      save changed, true
+                case none
+                  save iters, iters
+
+        miss
+          save iters, iters
+
+  # Classify every branch terminator.
+  flex branch-list, like list, like spmd-branch-classification
+    make list
+
+  flex uniform-branches, 0
+  flex varying-branches, 0
+
+  walk function.blocks
+    take block
+
+    sift block.terminator
+      case branch
+        take condition
+        take then-target
+        take else-target
+
+        firm is-var, spmd-is-varying(table, condition)
+        firm merge-id, spmd-find-diamond-merge(function, then-target, else-target)
+
+        fork
+          case is-var
+            save varying-branches, add(varying-branches, 1)
+            branch-list.push
+              make spmd-branch-classification
+                bind block-id, block.id
+                bind condition-id, condition
+                bind uniformity, make spmd-uniformity.varying
+                bind merge-block-id, merge-id
+                bind is-varying, true
+                bind lowering-strategy, 'masked-blend'
+          miss
+            save uniform-branches, add(uniform-branches, 1)
+            branch-list.push
+              make spmd-branch-classification
+                bind block-id, block.id
+                bind condition-id, condition
+                bind uniformity, make spmd-uniformity.uniform
+                bind merge-block-id, merge-id
+                bind is-varying, false
+                bind lowering-strategy, 'scalar-branch'
+      miss
+        save uniform-branches, uniform-branches
+
+  flex uniform-vals, 0
+  flex varying-vals, 0
+
+  walk all-ids
+    take vid
+
+    fork
+      case spmd-is-varying(table, vid)
+        save varying-vals, add(varying-vals, 1)
+      miss
+        save uniform-vals, add(uniform-vals, 1)
+
+  back
+    make spmd-uniformity-report
+      bind function-name, function.name
+      bind value-uniformity, table
+      bind branch-classifications, branch-list
+      bind uniform-value-count, uniform-vals
+      bind varying-value-count, varying-vals
+      bind uniform-branch-count, uniform-branches
+      bind varying-branch-count, varying-branches
+      bind iterations, iters
+
+form spmd-lower-builder
+  mark hide
+  mark shared
+  link out-insts, like list, like vector-tir-inst
+  link splat-cache
+    like hash
+      like number
+      like number
+  link next-value-id, like number
+  link broadcast-count, like number
+
+task spmd-ensure-vector-operand, mark private
+  take operand-id, like number
+  take elem-type, like tir-type
+  take lanes, like number
+  take table
+    like hash
+      like number
+      like spmd-uniformity
+  take builder, like spmd-lower-builder
+  like number
+
+  case spmd-is-varying(table, operand-id)
+    back operand-id
+
+  case builder.splat-cache.has(operand-id)
+    back builder.splat-cache.get-or(operand-id, operand-id)
+
+  firm splat-id, builder.next-value-id
+  save builder.next-value-id, add(splat-id, 1)
+
+  builder.out-insts.push
+    make vector-tir-inst
+      bind result, splat-id
+      bind result-type, elem-type
+      bind op
+        make vector-tir-op.simd-splat
+          bind scalar-id, operand-id
+          bind lanes, lanes
+          bind element-type, elem-type
+      bind lanes, lanes
+      bind source-label, 'spmd-broadcast'
+
+  builder.splat-cache.set(operand-id, splat-id)
+  save builder.broadcast-count, add(builder.broadcast-count, 1)
+  back splat-id
+
+task spmd-widen-instruction, mark private
+  take inst, like tir-instruction
+  take lanes, like number
+  take table
+    like hash
+      like number
+      like spmd-uniformity
+  take builder, like spmd-lower-builder
+  like void
+
+  firm is-var
+    and
+      is-minimum(inst.result, 0)
+      spmd-is-varying(table, inst.result)
+
+  case not(is-var)
+    builder.out-insts.push
+      make vector-tir-inst
+        bind result, inst.result
+        bind result-type, inst.result-type
+        bind op
+          make vector-tir-op.scalar
+            bind op, inst.op
+        bind lanes, 1
+        bind source-label, inst.source-label
+    back
+
+  firm rtype, inst.result-type
+
+  sift inst.op
+    case fadd
+      take left
+      take right
+      firm vl, spmd-ensure-vector-operand(left, rtype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, rtype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, rtype
+          bind op
+            make vector-tir-op.simd-add
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, rtype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case fsub
+      take left
+      take right
+      firm vl, spmd-ensure-vector-operand(left, rtype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, rtype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, rtype
+          bind op
+            make vector-tir-op.simd-sub
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, rtype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case fmul
+      take left
+      take right
+      firm vl, spmd-ensure-vector-operand(left, rtype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, rtype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, rtype
+          bind op
+            make vector-tir-op.simd-mul
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, rtype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case add-unchecked
+      take left
+      take right
+      firm vl, spmd-ensure-vector-operand(left, rtype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, rtype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, rtype
+          bind op
+            make vector-tir-op.simd-add
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, rtype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case sub-unchecked
+      take left
+      take right
+      firm vl, spmd-ensure-vector-operand(left, rtype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, rtype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, rtype
+          bind op
+            make vector-tir-op.simd-sub
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, rtype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case mul-unchecked
+      take left
+      take right
+      firm vl, spmd-ensure-vector-operand(left, rtype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, rtype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, rtype
+          bind op
+            make vector-tir-op.simd-mul
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, rtype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case fcmp-lt
+      take left
+      take right
+      firm ftype, make tir-type.f64
+      firm vl, spmd-ensure-vector-operand(left, ftype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, ftype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, make tir-type.bool
+          bind op
+            make vector-tir-op.simd-mask-cmp
+              bind predicate, 'lt'
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, ftype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case fcmp-le
+      take left
+      take right
+      firm ftype, make tir-type.f64
+      firm vl, spmd-ensure-vector-operand(left, ftype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, ftype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, make tir-type.bool
+          bind op
+            make vector-tir-op.simd-mask-cmp
+              bind predicate, 'le'
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, ftype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case fcmp-gt
+      take left
+      take right
+      firm ftype, make tir-type.f64
+      firm vl, spmd-ensure-vector-operand(left, ftype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, ftype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, make tir-type.bool
+          bind op
+            make vector-tir-op.simd-mask-cmp
+              bind predicate, 'gt'
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, ftype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case fcmp-ge
+      take left
+      take right
+      firm ftype, make tir-type.f64
+      firm vl, spmd-ensure-vector-operand(left, ftype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, ftype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, make tir-type.bool
+          bind op
+            make vector-tir-op.simd-mask-cmp
+              bind predicate, 'ge'
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, ftype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case cmp-lt
+      take left
+      take right
+      firm itype, make tir-type.i32
+      firm vl, spmd-ensure-vector-operand(left, itype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, itype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, make tir-type.bool
+          bind op
+            make vector-tir-op.simd-mask-cmp
+              bind predicate, 'lt'
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, itype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    case cmp-gt
+      take left
+      take right
+      firm itype, make tir-type.i32
+      firm vl, spmd-ensure-vector-operand(left, itype, lanes, table, builder)
+      firm vr, spmd-ensure-vector-operand(right, itype, lanes, table, builder)
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, make tir-type.bool
+          bind op
+            make vector-tir-op.simd-mask-cmp
+              bind predicate, 'gt'
+              bind left, vl
+              bind right, vr
+              bind lanes, lanes
+              bind element-type, itype
+          bind lanes, lanes
+          bind source-label, inst.source-label
+
+    miss
+      builder.out-insts.push
+        make vector-tir-inst
+          bind result, inst.result
+          bind result-type, rtype
+          bind op
+            make vector-tir-op.scalar
+              bind op, inst.op
+          bind lanes, 1
+          bind source-label, inst.source-label
+
+# Lower a Region-SSA `tir-function` in ISPC SPMD mode:
+#   - Uniform values stay scalar and broadcast only where consumed
+#     by a varying op.
+#   - Uniform branches stay ordinary scalar jumps (zero masking).
+#   - Varying diamond branches lower into straight-line predicated
+#     SIMD with explicit `simd-blend` (`NEON bsl`, `SSE/AVX blendv`,
+#     `AVX-512 opmask`, `RVV vmerge`, `Wasm bitselect`).
+#   - Strict-IEEE non-FMA-contraction is enforced whenever
+#     `options.strict-ieee` is true (the default).
+task spmd-lower-function, mark roam
+  take function, like tir-function
+  take options, like spmd-lower-options
+  like spmd-lower-result
+
+  firm uniformity, analyze-lane-uniformity(function, options.varying-parameter-ids)
+  firm lanes, options.target-config.lane-width
+  firm blend-kind, spmd-blend-kind-for-config(options.target-config)
+  firm blend-isa, spmd-blend-isa-label(blend-kind)
+
+  flex next-value-id, add(function.next-value-id, 1)
+  flex total-broadcasts, 0
+
+  # Track blocks absorbed into straight-line predicated blends
+  # so they are not emitted twice.
+  flex consumed-blocks
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex out-blocks, like list, like vector-tir-block
+    make list
+
+  flex uniform-kept-scalar, 0
+  flex varying-predicated, 0
+  flex blends-emitted, 0
+
+  walk function.blocks
+    take block
+
+    case consumed-blocks.has(block.id)
+      turn next
+
+    firm builder
+      make spmd-lower-builder
+        bind out-insts, make list
+        bind splat-cache, make hash
+        bind next-value-id, next-value-id
+        bind broadcast-count, 0
+
+    walk block.instructions
+      take inst
+      spmd-widen-instruction(inst, lanes, uniformity.value-uniformity, builder)
+
+    flex out-term, block.terminator
+
+    sift block.terminator
+      case branch
+        take condition
+        take then-target
+        take then-arguments
+        take else-target
+        take else-arguments
+
+        firm cond-varying, spmd-is-varying(uniformity.value-uniformity, condition)
+        firm merge-id, spmd-find-diamond-merge(function, then-target, else-target)
+
+        fork
+          case not(cond-varying)
+            # Uniform branch stays an ordinary scalar jump!
+            save uniform-kept-scalar, add(uniform-kept-scalar, 1)
+
+          case is-minimum(merge-id, 0)
+            # Varying diamond branch -> predicate both arms and
+            # emit explicit hardware `simd-blend` at the merge!
+            save varying-predicated, add(varying-predicated, 1)
+            consumed-blocks.set(then-target, true)
+            consumed-blocks.set(else-target, true)
+            consumed-blocks.set(merge-id, true)
+
+            flex then-merge-args, like list, like number
+              make list
+            flex else-merge-args, like list, like number
+              make list
+
+            sift tir-find-block(function, then-target)
+              case some
+                take value, name tb
+
+                walk tb.instructions
+                  take t-inst
+                  spmd-widen-instruction(t-inst, lanes, uniformity.value-uniformity, builder)
+
+                sift tb.terminator
+                  case jump
+                    take arguments
+                    save then-merge-args, arguments
+                  miss
+                    save blends-emitted, blends-emitted
+              case none
+                save blends-emitted, blends-emitted
+
+            sift tir-find-block(function, else-target)
+              case some
+                take value, name eb
+
+                walk eb.instructions
+                  take e-inst
+                  spmd-widen-instruction(e-inst, lanes, uniformity.value-uniformity, builder)
+
+                sift eb.terminator
+                  case jump
+                    take arguments
+                    save else-merge-args, arguments
+                  miss
+                    save blends-emitted, blends-emitted
+              case none
+                save blends-emitted, blends-emitted
+
+            sift tir-find-block(function, merge-id)
+              case some
+                take value, name mb
+                flex mp-idx, 0
+
+                walk case, is-below(mp-idx, mb.parameters.length)
+                  firm mbp, mb.parameters.get(mp-idx)
+                  firm t-arg, then-merge-args.get(mp-idx)
+                  firm e-arg, else-merge-args.get(mp-idx)
+                  firm vt, spmd-ensure-vector-operand(t-arg, mbp.param-type, lanes, uniformity.value-uniformity, builder)
+                  firm ve, spmd-ensure-vector-operand(e-arg, mbp.param-type, lanes, uniformity.value-uniformity, builder)
+
+                  builder.out-insts.push
+                    make vector-tir-inst
+                      bind result, mbp.value-id
+                      bind result-type, mbp.param-type
+                      bind op
+                        make vector-tir-op.simd-blend
+                          bind mask, condition
+                          bind when-true, vt
+                          bind when-false, ve
+                          bind lanes, lanes
+                          bind element-type, mbp.param-type
+                          bind isa-op, blend-isa
+                      bind lanes, lanes
+                      bind source-label, 'spmd-blend-{blend-isa}'
+
+                  save blends-emitted, add(blends-emitted, 1)
+                  save mp-idx, add(mp-idx, 1)
+
+                walk mb.instructions
+                  take m-inst
+                  spmd-widen-instruction(m-inst, lanes, uniformity.value-uniformity, builder)
+
+                save out-term, mb.terminator
+              case none
+                save blends-emitted, blends-emitted
+
+          miss
+            save varying-predicated, add(varying-predicated, 1)
+
+      miss
+        save uniform-kept-scalar, uniform-kept-scalar
+
+    save next-value-id, builder.next-value-id
+    save total-broadcasts, add(total-broadcasts, builder.broadcast-count)
+
+    out-blocks.push
+      make vector-tir-block
+        bind id, block.id
+        bind label, block.label
+        bind parameters, block.parameters
+        bind instructions, builder.out-insts
+        bind terminator, out-term
+
+  # Check whether any natural loop in `function` qualifies for
+  # `N mod width == 0` zero-epilogue elision.
+  flex epilogue-elided, false
+  firm loops, find-natural-loops(function)
+
+  walk loops
+    take loop
+    firm ivs, find-basic-induction-variables(function, loop)
+
+    case is-above(ivs.length, 0)
+      firm iv, ivs.get(0)
+
+      sift tir-find-block(function, loop.header)
+        case some
+          take value, name hdr
+
+          walk hdr.instructions
+            take h-inst
+
+            sift h-inst.op
+              case cmp-lt
+                take left
+                take right
+
+                case
+                  and
+                    is-equal(left, iv.value-id)
+                    prove-trip-count-congruent-zero(function, iv.init-value-id, right, lanes)
+
+                  save epilogue-elided, true
+              miss
+                save epilogue-elided, epilogue-elided
+        case none
+          save epilogue-elided, epilogue-elided
+
+  firm lowered-vfn
+    make vector-tir-function
+      bind name, '{function.name}-spmd'
+      bind parameters, function.parameters
+      bind return-type, function.return-type
+      bind blocks, out-blocks
+      bind next-value-id, next-value-id
+
+  back
+    make spmd-lower-result
+      bind function, lowered-vfn
+      bind uniformity, uniformity
+      bind blend-kind, blend-kind
+      bind uniform-branches-kept-scalar, uniform-kept-scalar
+      bind varying-branches-predicated, varying-predicated
+      bind blends-emitted, blends-emitted
+      bind broadcasts-emitted, total-broadcasts
+      bind strict-ieee-enforced, options.strict-ieee
+      bind epilogue-elided, epilogue-elided

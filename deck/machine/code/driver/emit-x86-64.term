@@ -88,8 +88,10 @@ load ../isa/x86-64/print
 
 load ../emit/slots
   find build-slot-section
+  find select-slot-capacity
   find slot-architecture
   find slot-function-input
+  find slot-table
 
 load ./emit-aarch64
   find allocated-lir-function
@@ -137,11 +139,16 @@ form emitted-x64-module
   link relocations, like list, like emitted-x64-relocation
   link assembly, like text
 
+  link slot-table, like maybe, like slot-table
+    fall make none
+
 # Per-function physical stack layout for x86-64 frame setup and
 # teardown.
 form x64-frame-layout, mark hide
   link needs-frame, like boolean
   link shadow-bytes, like number
+  link outgoing-bytes, like number
+  link spill-base, like number
   link spill-bytes, like number
   link alloca-base, like number
   link alloca-bytes, like number
@@ -812,6 +819,65 @@ task scan-x64-alloca-bytes, mark private
 
   back align-up-16(max-end)
 
+# Scan `spill-store` instructions targeting outgoing call stack
+# arguments (`index == -3`) to compute the outgoing stack
+# argument byte region above `shadow-bytes`.
+task scan-x64-outgoing-bytes, mark private
+  take func, like lir-function
+  take shadow-bytes, like number
+  like number
+
+  flex max-end, shadow-bytes
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      sift inst.op
+        case spill-store
+          firm slot-idx, first-stack-slot-index(inst.operands)
+
+          case is-equal(slot-idx, -3)
+            firm end-off, add(first-stack-slot-offset(inst.operands), 8)
+
+            case is-above(end-off, max-end)
+              save max-end, end-off
+
+        miss turn next
+
+  case is-above(max-end, shadow-bytes)
+    back subtract(max-end, shadow-bytes)
+
+  back 0
+
+# Return true if `func` loads any incoming stack parameter
+# (`index == -2`) or overwrites any caller stack slot for a tail
+# call (`index == -4`), requiring an `rbp` frame pointer.
+task scan-x64-uses-incoming-stack, mark private
+  take func, like lir-function
+  like boolean
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      sift inst.op
+        case spill-load
+          case is-equal(first-stack-slot-index(inst.operands), -2)
+            back true
+
+        case spill-store
+          case is-equal(first-stack-slot-index(inst.operands), -4)
+            back true
+
+        miss turn next
+
+  back false
+
 task compute-x64-frame-layout, mark private
   take alloc-fn, like allocated-lir-function
   take target, like target-spec
@@ -840,8 +906,11 @@ task compute-x64-frame-layout, mark private
       miss
         0
 
+  firm outgoing-bytes, scan-x64-outgoing-bytes(func, shadow-bytes)
+  firm uses-incoming-stack, scan-x64-uses-incoming-stack(func)
+  firm spill-base, add(shadow-bytes, outgoing-bytes)
   firm pushed-bytes, multiply(callee-gprs.length, 8)
-  firm alloca-base, align-up-16(add(shadow-bytes, spill-bytes))
+  firm alloca-base, align-up-16(add(spill-base, spill-bytes))
   firm base-local, add(alloca-base, alloca-bytes)
 
   firm fpr-save-offset
@@ -862,11 +931,14 @@ task compute-x64-frame-layout, mark private
       is-above(callee-gprs.length, 0)
       is-above(callee-fprs.length, 0)
       is-above(raw-local, 0)
+      uses-incoming-stack
 
   back
     make x64-frame-layout
       bind needs-frame, needs-frame
       bind shadow-bytes, shadow-bytes
+      bind outgoing-bytes, outgoing-bytes
+      bind spill-base, spill-base
       bind spill-bytes, spill-bytes
       bind alloca-base, alloca-base
       bind alloca-bytes, alloca-bytes
@@ -1225,14 +1297,18 @@ task emit-x64-function
                   firm dst-p, vreg-preg-id(dst-v)
                   firm slot-idx, first-stack-slot-index(inst.operands)
 
-                  firm slot-off
+                  firm rbp-reg, make x64-reg.rbp
+                  firm local-slot-off
                     fork test, is-minimum(slot-idx, 0)
-                      hold
-                        add(layout.shadow-bytes, multiply(slot-idx, 8))
-                      miss
-                        add(layout.shadow-bytes, first-stack-slot-offset(inst.operands))
+                      hold add(layout.spill-base, multiply(slot-idx, 8))
+                      miss add(layout.spill-base, first-stack-slot-offset(inst.operands))
 
-                  firm mem-op, mem-base-disp(rsp-reg, slot-off)
+                  firm mem-op
+                    fork
+                      case is-equal(slot-idx, -2)
+                        mem-base-disp(rbp-reg, add(16, first-stack-slot-offset(inst.operands)))
+                      miss
+                        mem-base-disp(rsp-reg, local-slot-off)
 
                   fork test, vreg-is-fpr(dst-v)
                     hold
@@ -1254,14 +1330,20 @@ task emit-x64-function
                   firm src-p, vreg-preg-id(src-v)
                   firm slot-idx, first-stack-slot-index(inst.operands)
 
-                  firm slot-off
+                  firm rbp-reg, make x64-reg.rbp
+                  firm local-slot-off
                     fork test, is-minimum(slot-idx, 0)
-                      hold
-                        add(layout.shadow-bytes, multiply(slot-idx, 8))
-                      miss
-                        add(layout.shadow-bytes, first-stack-slot-offset(inst.operands))
+                      hold add(layout.spill-base, multiply(slot-idx, 8))
+                      miss add(layout.spill-base, first-stack-slot-offset(inst.operands))
 
-                  firm mem-op, mem-base-disp(rsp-reg, slot-off)
+                  firm mem-op
+                    fork
+                      case is-equal(slot-idx, -3)
+                        mem-base-disp(rsp-reg, first-stack-slot-offset(inst.operands))
+                      case is-equal(slot-idx, -4)
+                        mem-base-disp(rbp-reg, add(16, first-stack-slot-offset(inst.operands)))
+                      miss
+                        mem-base-disp(rsp-reg, local-slot-off)
 
                   fork test, vreg-is-fpr(src-v)
                     hold
@@ -2299,7 +2381,15 @@ task emit-x64-function
                           bind target, x64-block-label(func.name, target-id)
 
                 case none
-                  out.push make x64-inst.nop
+                  sift inst.callee
+                    case some
+                      take value, name callee-name
+
+                      out.push
+                        make x64-inst.jmp-label
+                          bind target, x64-function-symbol(callee-name)
+                    case none
+                      out.push make x64-inst.nop
 
             case br-cond
               flex taken-id, -1
@@ -2620,21 +2710,26 @@ task emit-x64-module
 
   flex text-bytes, finish-bytes(make-byte-sink())
 
+  flex maybe-slot-table, like maybe, like slot-table
+    make none
+
   fork test, hot-patch-slots
     hold
+      firm slot-arch, make slot-architecture.x86-64
+
       flex slot-inputs, like list, like slot-function-input
         make list
 
       walk all-emitted
         take emitted
 
+        firm slot-cap, select-slot-capacity(bytes-length(emitted.code), slot-arch)
+
         slot-inputs.push
           make slot-function-input
             bind name, emitted.symbol-name
             bind code, emitted.code
-            bind minimum-capacity, 64
-
-      firm slot-arch, make slot-architecture.x86-64
+            bind minimum-capacity, slot-cap
 
       firm section
         build-slot-section
@@ -2645,6 +2740,9 @@ task emit-x64-module
           bind architecture, slot-arch
 
       save text-bytes, section.section-bytes
+      save maybe-slot-table
+        make some
+          bind value, section.table
       flex idx, 0
       firm count, all-emitted.length
 
@@ -2790,3 +2888,4 @@ task emit-x64-module
       bind symbols, symbols
       bind relocations, remaining-relocations
       bind assembly, assembly-text
+      bind slot-table, maybe-slot-table
