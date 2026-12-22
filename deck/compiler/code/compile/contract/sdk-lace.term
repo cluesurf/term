@@ -1,0 +1,798 @@
+# Pure streaming `lace` (`@term/base/lace/sink`) Draft 2020-12 JSON Schema and
+# multi-target TypeScript / Rust / Swift / Kotlin model + `hold`-invariant
+# validator emitters, bridging cleanly to `compile/openapi-emit.term` and
+# `compile/client-emit.term`.
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find format, name contract-sdk-json-format
+  find from-text, name contract-sdk-json-from-text
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find pop-indent
+  find push-indent
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/text
+  find ends-with
+  find replace-all
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+  find to-upper-case
+
+load ../client-emit
+  find emit-kotlin-client
+  find emit-rust-client
+  find emit-swift-client
+  find emit-typescript-client
+
+load ../openapi-emit
+  find emit-openapi-json
+  find emit-openapi-yaml
+
+load ./model
+  find contract-column
+  find contract-constraint
+  find contract-enum
+  find contract-graph
+  find contract-table
+
+# ---- Case conversion & escaping helpers ----
+
+task quote-json-text, mark private
+  take raw, like text
+  like text
+
+  back contract-sdk-json-format(contract-sdk-json-from-text(raw))
+
+task capitalize-word, mark private
+  take word, like text
+  like text
+
+  case is-equal(word, '')
+    back ''
+  back '{to-upper-case(substring(word, 0, 1))}{substring(word, 1)}'
+
+task to-pascal-case, mark private
+  take raw, like text
+  like text
+
+  firm normalized, replace-all(replace-all(raw, '_', '-'), '!', '-action')
+  flex pieces, like list, like text
+    make list
+  walk normalized.split('-')
+    take segment
+    case is-unequal(segment, '')
+      pieces.push(capitalize-word(to-lower-case(segment)))
+  case is-equal(pieces.length, 0)
+    back 'Model'
+  back join(pieces, '')
+
+task to-camel-case, mark private
+  take raw, like text
+  like text
+
+  firm pascal, to-pascal-case(raw)
+  case is-equal(pascal, '')
+    back 'value'
+  back '{to-lower-case(substring(pascal, 0, 1))}{substring(pascal, 1)}'
+
+task to-snake-case, mark private
+  take raw, like text
+  like text
+
+  back replace-all(replace-all(to-lower-case(raw), '-', '_'), '!', '_action')
+
+task is-list-type, mark private
+  take key, like text
+  like boolean
+
+  back or(ends-with(key, '[]'), and(starts-with(key, 'list<'), ends-with(key, '>')))
+
+task build-enum-set, mark private
+  take graph, like contract-graph
+  like hash
+    like text
+    like boolean
+
+  flex known
+    like hash
+      like text
+      like boolean
+    make hash
+  walk graph.enums
+    take enum-item
+    known.set(enum-item.name, true)
+  back known
+
+task build-table-set, mark private
+  take graph, like contract-graph
+  like hash
+    like text
+    like boolean
+
+  flex known
+    like hash
+      like text
+      like boolean
+    make hash
+  walk graph.tables
+    take table-item
+    known.set(table-item.name, true)
+  back known
+
+# ---- OpenAPI 3.1 bridges ----
+
+task emit-contract-openapi-json
+  mark roam
+  take graph, like contract-graph
+  take title, like text
+    fall ''
+  take version, like text
+    fall '1.0.0'
+  like text
+
+  back emit-openapi-json(graph.application, title, version)
+
+task emit-contract-openapi-yaml
+  mark roam
+  take graph, like contract-graph
+  take title, like text
+    fall ''
+  take version, like text
+    fall '1.0.0'
+  like text
+
+  back emit-openapi-yaml(graph.application, title, version)
+
+# ---- Draft 2020-12 JSON Schema streaming `lace` emitter ----
+
+task write-json-schema-column, mark private
+  take sink, like text-sink
+  take column, like contract-column
+  take constraints, like list, like contract-constraint
+  take known-enums
+    like hash
+      like text
+      like boolean
+  take known-tables
+    like hash
+      like text
+      like boolean
+  like void
+
+  write-text(sink, '\{')
+
+  fork
+    case known-enums.has(column.type-key)
+      write-text(sink, '"$ref":')
+      write-text(sink, quote-json-text('#/$defs/{to-pascal-case(column.type-key)}'))
+    case known-tables.has(column.type-key)
+      write-text(sink, '"$ref":')
+      write-text(sink, quote-json-text('#/$defs/{to-pascal-case(column.type-key)}'))
+    case is-list-type(column.type-key)
+      write-text(sink, '"type":"array","items":\{"type":"string"\}')
+    miss
+      firm lowered, to-lower-case(column.type-key)
+      flex json-type, 'string'
+      sift lowered
+        case 'number'
+          save json-type, 'integer'
+        case 'integer'
+          save json-type, 'integer'
+        case 'float'
+          save json-type, 'number'
+        case 'boolean'
+          save json-type, 'boolean'
+        miss
+          save json-type, 'string'
+
+      fork
+        case column.nullable
+          write-text(sink, '"type":["{json-type}","null"]')
+        miss
+          write-text(sink, '"type":"{json-type}"')
+
+  # Emit numeric and string-length bounds derived from `hold` invariants.
+  walk constraints
+    take constraint
+    case and(is-equal(constraint.column-name, column.name), is-unequal(constraint.literal-value, ''))
+      fork
+        case constraint.is-string-length
+          case is-equal(constraint.operator, '>=')
+            write-text(sink, ',"minLength":{constraint.literal-value}')
+          case is-equal(constraint.operator, '>')
+            case is-equal(constraint.literal-value, '0')
+              write-text(sink, ',"minLength":1')
+          case is-equal(constraint.operator, '<=')
+            write-text(sink, ',"maxLength":{constraint.literal-value}')
+        miss
+          case is-equal(constraint.operator, '>=')
+            write-text(sink, ',"minimum":{constraint.literal-value}')
+          case is-equal(constraint.operator, '<=')
+            write-text(sink, ',"maximum":{constraint.literal-value}')
+          case is-equal(constraint.operator, '>')
+            write-text(sink, ',"exclusiveMinimum":{constraint.literal-value}')
+          case is-equal(constraint.operator, '<')
+            write-text(sink, ',"exclusiveMaximum":{constraint.literal-value}')
+          case and(is-equal(constraint.operator, '!='), is-equal(constraint.literal-value, ''))
+            write-text(sink, ',"minLength":1')
+
+  write-text(sink, '\}')
+
+# Emit a complete Draft 2020-12 JSON Schema for all enums, tables, and `hold`
+# invariants in `graph` via `@term/base/lace/sink`.
+task emit-json-schema
+  take graph, like contract-graph
+  like text
+
+  firm sink, make-text-sink()
+  firm known-enums, build-enum-set(graph)
+  firm known-tables, build-table-set(graph)
+
+  write-text(sink, '\{')
+  write-text(sink, '"$schema":"https://json-schema.org/draft/2020-12/schema"')
+  write-text(sink, ',"title":')
+  write-text(sink, quote-json-text(graph.application-name))
+  write-text(sink, ',"x-term-fingerprint":')
+  write-text(sink, quote-json-text(graph.fingerprint))
+  write-text(sink, ',"$defs":\{')
+
+  flex def-index, 0
+
+  walk graph.enums
+    take enum-item
+    case is-above(def-index, 0)
+      write-text(sink, ',')
+    write-text(sink, quote-json-text(to-pascal-case(enum-item.name)))
+    write-text(sink, ':\{"type":"string","enum":[')
+    flex value-index, 0
+    walk enum-item.values
+      take enum-value
+      case is-above(value-index, 0)
+        write-text(sink, ',')
+      write-text(sink, quote-json-text(enum-value))
+      save value-index, add(value-index, 1)
+    write-text(sink, ']\}')
+    save def-index, add(def-index, 1)
+
+  walk graph.tables
+    take table-item
+    case is-above(def-index, 0)
+      write-text(sink, ',')
+    write-text(sink, quote-json-text(to-pascal-case(table-item.name)))
+    write-text(sink, ':\{"type":"object","additionalProperties":false,"properties":\{')
+
+    flex required-keys, like list, like text
+      make list
+    flex column-index, 0
+    walk table-item.columns
+      take column
+      case is-above(column-index, 0)
+        write-text(sink, ',')
+      write-text(sink, quote-json-text(column.sql-name))
+      write-text(sink, ':')
+      write-json-schema-column(sink, column, table-item.constraints, known-enums, known-tables)
+      case not(column.nullable)
+        required-keys.push(column.sql-name)
+      save column-index, add(column-index, 1)
+
+    write-text(sink, '\}')
+
+    case is-above(required-keys.length, 0)
+      write-text(sink, ',"required":[')
+      flex req-index, 0
+      walk required-keys
+        take req-key
+        case is-above(req-index, 0)
+          write-text(sink, ',')
+        write-text(sink, quote-json-text(req-key))
+        save req-index, add(req-index, 1)
+      write-text(sink, ']')
+
+    case is-above(table-item.constraints.length, 0)
+      write-text(sink, ',"x-term-invariants":[')
+      flex chk-index, 0
+      walk table-item.constraints
+        take constraint
+        case is-above(chk-index, 0)
+          write-text(sink, ',')
+        write-text(sink, quote-json-text(constraint.expression-source))
+        save chk-index, add(chk-index, 1)
+      write-text(sink, ']')
+
+    write-text(sink, '\}')
+    save def-index, add(def-index, 1)
+
+  write-text(sink, '\}\}')
+  back finish-text(sink)
+
+# ---- Target type mapping helpers ----
+
+task column-is-text-type, mark private
+  take column, like contract-column
+  like boolean
+
+  firm lowered, to-lower-case(column.type-key)
+  back or(is-equal(lowered, 'string'), is-equal(lowered, 'text'))
+
+task find-table-column, mark private
+  take table-item, like contract-table
+  take column-name, like text
+  like boolean
+
+  walk table-item.columns
+    take column
+    case is-equal(column.name, column-name)
+      back column-is-text-type(column)
+  back false
+
+task ts-type-for-column, mark private
+  take column, like contract-column
+  take known-enums
+    like hash
+      like text
+      like boolean
+  like text
+
+  flex base-type, 'string'
+  fork
+    case known-enums.has(column.type-key)
+      save base-type, to-pascal-case(column.type-key)
+    case is-list-type(column.type-key)
+      save base-type, 'Array<string>'
+    miss
+      firm lowered, to-lower-case(column.type-key)
+      sift lowered
+        case 'number'
+          save base-type, 'number'
+        case 'integer'
+          save base-type, 'number'
+        case 'float'
+          save base-type, 'number'
+        case 'boolean'
+          save base-type, 'boolean'
+        miss
+          save base-type, 'string'
+
+  case column.nullable
+    back '{base-type} | null'
+  back base-type
+
+task rust-type-for-column, mark private
+  take column, like contract-column
+  take known-enums
+    like hash
+      like text
+      like boolean
+  like text
+
+  flex base-type, 'String'
+  fork
+    case known-enums.has(column.type-key)
+      save base-type, to-pascal-case(column.type-key)
+    case is-list-type(column.type-key)
+      save base-type, 'Vec<String>'
+    miss
+      firm lowered, to-lower-case(column.type-key)
+      sift lowered
+        case 'number'
+          save base-type, 'i64'
+        case 'integer'
+          save base-type, 'i64'
+        case 'float'
+          save base-type, 'f64'
+        case 'boolean'
+          save base-type, 'bool'
+        case 'bytes'
+          save base-type, 'Vec<u8>'
+        miss
+          save base-type, 'String'
+
+  case column.nullable
+    back 'Option<{base-type}>'
+  back base-type
+
+task swift-type-for-column, mark private
+  take column, like contract-column
+  take known-enums
+    like hash
+      like text
+      like boolean
+  like text
+
+  flex base-type, 'String'
+  fork
+    case known-enums.has(column.type-key)
+      save base-type, to-pascal-case(column.type-key)
+    case is-list-type(column.type-key)
+      save base-type, '[String]'
+    miss
+      firm lowered, to-lower-case(column.type-key)
+      sift lowered
+        case 'number'
+          save base-type, 'Int'
+        case 'integer'
+          save base-type, 'Int'
+        case 'float'
+          save base-type, 'Double'
+        case 'boolean'
+          save base-type, 'Bool'
+        miss
+          save base-type, 'String'
+
+  case column.nullable
+    back '{base-type}?'
+  back base-type
+
+task kotlin-type-for-column, mark private
+  take column, like contract-column
+  take known-enums
+    like hash
+      like text
+      like boolean
+  like text
+
+  flex base-type, 'String'
+  fork
+    case known-enums.has(column.type-key)
+      save base-type, to-pascal-case(column.type-key)
+    case is-list-type(column.type-key)
+      save base-type, 'List<String>'
+    miss
+      firm lowered, to-lower-case(column.type-key)
+      sift lowered
+        case 'number'
+          save base-type, 'Long'
+        case 'integer'
+          save base-type, 'Long'
+        case 'float'
+          save base-type, 'Double'
+        case 'boolean'
+          save base-type, 'Boolean'
+        miss
+          save base-type, 'String'
+
+  case column.nullable
+    back '{base-type}?'
+  back base-type
+
+# ---- Multi-target model + `hold`-invariant validator emitters (streaming `lace`) ----
+
+# Emit TypeScript enums, models, `hold`-invariant validators, and bridged API client.
+task emit-typescript-contract
+  mark roam
+  take graph, like contract-graph
+  like text
+
+  firm sink, make-text-sink()
+  firm known-enums, build-enum-set(graph)
+
+  write-text(sink, '// Generated TypeScript contract models and validators for {graph.application-name} ({graph.fingerprint})')
+  write-line(sink)
+  write-line(sink)
+
+  walk graph.enums
+    take enum-item
+    flex union-members, like list, like text
+      make list
+    walk enum-item.values
+      take enum-value
+      union-members.push(quote-json-text(enum-value))
+    write-text(sink, 'export type {to-pascal-case(enum-item.name)} = {join(union-members, ' | ')};')
+    write-line(sink)
+
+  case is-above(graph.enums.length, 0)
+    write-line(sink)
+
+  walk graph.tables
+    take table-item
+    firm type-name, to-pascal-case(table-item.name)
+    write-text(sink, 'export interface {type-name}Record \{')
+    push-indent(sink)
+    write-line(sink)
+    walk table-item.columns
+      take column
+      write-text(sink, '{to-camel-case(column.name)}: {ts-type-for-column(column, known-enums)};')
+      write-line(sink)
+    pop-indent(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+
+    write-text(sink, 'export function validate{type-name}(value: {type-name}Record): string[] \{')
+    push-indent(sink)
+    write-line(sink)
+    write-text(sink, 'const errors: string[] = [];')
+    write-line(sink)
+
+    walk table-item.constraints
+      take constraint
+      case and(is-unequal(constraint.column-name, ''), is-unequal(constraint.operator, ''))
+        firm field-access, 'value.{to-camel-case(constraint.column-name)}'
+        flex subject-expr, field-access
+        case constraint.is-string-length
+          save subject-expr, 'Array.from({field-access}).length'
+        flex rhs-expr, constraint.literal-value
+        case and(not(constraint.is-string-length), find-table-column(table-item, constraint.column-name))
+          save rhs-expr, quote-json-text(constraint.literal-value)
+        flex op-text, constraint.operator
+        case is-equal(op-text, '==')
+          save op-text, '==='
+        case is-equal(op-text, '!=')
+          save op-text, '!=='
+        write-text(sink, 'if (!({subject-expr} {op-text} {rhs-expr})) errors.push({quote-json-text(constraint.name)});')
+        write-line(sink)
+
+    write-text(sink, 'return errors;')
+    pop-indent(sink)
+    write-line(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+    write-line(sink)
+
+  case is-above(graph.application.endpoints.length, 0)
+    write-text(sink, emit-typescript-client(graph.application))
+    write-line(sink)
+
+  back finish-text(sink)
+
+# Emit Rust enums, structs, `hold`-invariant `validate(&self)`, and bridged API client.
+task emit-rust-contract
+  mark roam
+  take graph, like contract-graph
+  like text
+
+  firm sink, make-text-sink()
+  firm known-enums, build-enum-set(graph)
+
+  write-text(sink, '// Generated Rust contract models and validators for {graph.application-name} ({graph.fingerprint})')
+  write-line(sink)
+  write-text(sink, 'use serde::\{Deserialize, Serialize\};')
+  write-line(sink)
+  write-line(sink)
+
+  walk graph.enums
+    take enum-item
+    write-text(sink, '#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]')
+    write-line(sink)
+    write-text(sink, 'pub enum {to-pascal-case(enum-item.name)} \{')
+    push-indent(sink)
+    write-line(sink)
+    walk enum-item.values
+      take enum-value
+      write-text(sink, '#[serde(rename = {quote-json-text(enum-value)})]')
+      write-line(sink)
+      write-text(sink, '{to-pascal-case(enum-value)},')
+      write-line(sink)
+    pop-indent(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+    write-line(sink)
+
+  walk graph.tables
+    take table-item
+    firm struct-name, '{to-pascal-case(table-item.name)}Record'
+    write-text(sink, '#[derive(Debug, Clone, Serialize, Deserialize)]')
+    write-line(sink)
+    write-text(sink, 'pub struct {struct-name} \{')
+    push-indent(sink)
+    write-line(sink)
+    walk table-item.columns
+      take column
+      write-text(sink, 'pub {column.sql-name}: {rust-type-for-column(column, known-enums)},')
+      write-line(sink)
+    pop-indent(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+
+    write-text(sink, 'impl {struct-name} \{')
+    push-indent(sink)
+    write-line(sink)
+    write-text(sink, 'pub fn validate(&self) -> Result<(), Vec<String>> \{')
+    push-indent(sink)
+    write-line(sink)
+    write-text(sink, 'let mut errors: Vec<String> = Vec::new();')
+    write-line(sink)
+
+    walk table-item.constraints
+      take constraint
+      case and(is-unequal(constraint.column-name, ''), is-unequal(constraint.operator, ''))
+        firm field-access, 'self.{to-snake-case(constraint.column-name)}'
+        flex subject-expr, field-access
+        case constraint.is-string-length
+          save subject-expr, '({field-access}.chars().count() as i64)'
+        flex rhs-expr, constraint.literal-value
+        case and(not(constraint.is-string-length), find-table-column(table-item, constraint.column-name))
+          save rhs-expr, quote-json-text(constraint.literal-value)
+        write-text(sink, 'if !({subject-expr} {constraint.operator} {rhs-expr}) \{ errors.push({quote-json-text(constraint.name)}.to_string()); \}')
+        write-line(sink)
+
+    write-text(sink, 'if errors.is_empty() \{ Ok(()) \} else \{ Err(errors) \}')
+    pop-indent(sink)
+    write-line(sink)
+    write-text(sink, '\}')
+    pop-indent(sink)
+    write-line(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+    write-line(sink)
+
+  case is-above(graph.application.endpoints.length, 0)
+    write-text(sink, emit-rust-client(graph.application))
+    write-line(sink)
+
+  back finish-text(sink)
+
+# Emit Swift enums, structs, `hold`-invariant `validate()`, and bridged API client.
+task emit-swift-contract
+  mark roam
+  take graph, like contract-graph
+  like text
+
+  firm sink, make-text-sink()
+  firm known-enums, build-enum-set(graph)
+
+  write-text(sink, '// Generated Swift contract models and validators for {graph.application-name} ({graph.fingerprint})')
+  write-line(sink)
+  write-text(sink, 'import Foundation')
+  write-line(sink)
+  write-line(sink)
+
+  walk graph.enums
+    take enum-item
+    write-text(sink, 'public enum {to-pascal-case(enum-item.name)}: String, Codable, Sendable \{')
+    push-indent(sink)
+    write-line(sink)
+    walk enum-item.values
+      take enum-value
+      write-text(sink, 'case {to-camel-case(enum-value)} = {quote-json-text(enum-value)}')
+      write-line(sink)
+    pop-indent(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+    write-line(sink)
+
+  walk graph.tables
+    take table-item
+    firm struct-name, '{to-pascal-case(table-item.name)}Record'
+    write-text(sink, 'public struct {struct-name}: Codable, Sendable \{')
+    push-indent(sink)
+    write-line(sink)
+    walk table-item.columns
+      take column
+      write-text(sink, 'public let {to-camel-case(column.name)}: {swift-type-for-column(column, known-enums)}')
+      write-line(sink)
+    write-line(sink)
+    write-text(sink, 'public func validate() -> [String] \{')
+    push-indent(sink)
+    write-line(sink)
+    write-text(sink, 'var errors: [String] = []')
+    write-line(sink)
+
+    walk table-item.constraints
+      take constraint
+      case and(is-unequal(constraint.column-name, ''), is-unequal(constraint.operator, ''))
+        firm field-access, 'self.{to-camel-case(constraint.column-name)}'
+        flex subject-expr, field-access
+        case constraint.is-string-length
+          save subject-expr, '{field-access}.count'
+        flex rhs-expr, constraint.literal-value
+        case and(not(constraint.is-string-length), find-table-column(table-item, constraint.column-name))
+          save rhs-expr, quote-json-text(constraint.literal-value)
+        write-text(sink, 'if !({subject-expr} {constraint.operator} {rhs-expr}) \{ errors.append({quote-json-text(constraint.name)}) \}')
+        write-line(sink)
+
+    write-text(sink, 'return errors')
+    pop-indent(sink)
+    write-line(sink)
+    write-text(sink, '\}')
+    pop-indent(sink)
+    write-line(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+    write-line(sink)
+
+  case is-above(graph.application.endpoints.length, 0)
+    write-text(sink, emit-swift-client(graph.application))
+    write-line(sink)
+
+  back finish-text(sink)
+
+# Emit Kotlin enums, data classes, `hold`-invariant `validate()`, and bridged API client.
+task emit-kotlin-contract
+  mark roam
+  take graph, like contract-graph
+  like text
+
+  firm sink, make-text-sink()
+  firm known-enums, build-enum-set(graph)
+
+  write-text(sink, '// Generated Kotlin contract models and validators for {graph.application-name} ({graph.fingerprint})')
+  write-line(sink)
+  write-line(sink)
+
+  walk graph.enums
+    take enum-item
+    write-text(sink, 'enum class {to-pascal-case(enum-item.name)}(val wire: String) \{')
+    push-indent(sink)
+    write-line(sink)
+    flex value-index, 0
+    walk enum-item.values
+      take enum-value
+      write-text(sink, '{to-upper-case(to-snake-case(enum-value))}({quote-json-text(enum-value)})')
+      save value-index, add(value-index, 1)
+      fork
+        case is-below(value-index, enum-item.values.length)
+          write-text(sink, ',')
+        miss
+          write-text(sink, ';')
+      write-line(sink)
+    pop-indent(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+    write-line(sink)
+
+  walk graph.tables
+    take table-item
+    firm class-name, '{to-pascal-case(table-item.name)}Record'
+    write-text(sink, 'data class {class-name}(')
+    push-indent(sink)
+    write-line(sink)
+    flex column-index, 0
+    walk table-item.columns
+      take column
+      write-text(sink, 'val {to-camel-case(column.name)}: {kotlin-type-for-column(column, known-enums)}')
+      save column-index, add(column-index, 1)
+      case is-below(column-index, table-item.columns.length)
+        write-text(sink, ',')
+      write-line(sink)
+    pop-indent(sink)
+    write-text(sink, ') \{')
+    push-indent(sink)
+    write-line(sink)
+    write-text(sink, 'fun validate(): List<String> \{')
+    push-indent(sink)
+    write-line(sink)
+    write-text(sink, 'val errors = mutableListOf<String>()')
+    write-line(sink)
+
+    walk table-item.constraints
+      take constraint
+      case and(is-unequal(constraint.column-name, ''), is-unequal(constraint.operator, ''))
+        firm field-access, to-camel-case(constraint.column-name)
+        flex subject-expr, field-access
+        case constraint.is-string-length
+          save subject-expr, '{field-access}.length'
+        flex rhs-expr, constraint.literal-value
+        case and(not(constraint.is-string-length), find-table-column(table-item, constraint.column-name))
+          save rhs-expr, quote-json-text(constraint.literal-value)
+        write-text(sink, 'if (!({subject-expr} {constraint.operator} {rhs-expr})) errors.add({quote-json-text(constraint.name)})')
+        write-line(sink)
+
+    write-text(sink, 'return errors')
+    pop-indent(sink)
+    write-line(sink)
+    write-text(sink, '\}')
+    pop-indent(sink)
+    write-line(sink)
+    write-text(sink, '\}')
+    write-line(sink)
+    write-line(sink)
+
+  case is-above(graph.application.endpoints.length, 0)
+    write-text(sink, emit-kotlin-client(graph.application))
+    write-line(sink)
+
+  back finish-text(sink)
