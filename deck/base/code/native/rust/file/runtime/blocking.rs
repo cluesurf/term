@@ -1,7 +1,7 @@
-// Whole-path file calls for the rust target that never await, over `std::fs`. `stat_path` builds the emitted `StatRaw`
-// record directly (the shim is prepended to the module that declares it, so the type is in scope through `use
-// super::*`), one call. `changed` is seconds times 1000 plus nanoseconds over 1e6 in a double, the arithmetic node's
-// `mtimeMs` is.
+// Whole-path file calls for the rust target that never await, over `std::fs`. `stat_path` and `read_bytes_path`
+// return self-contained POD structs (`RawStat`, `RawBytes`) so this shim compiles inside `term_shims` with zero
+// dependency on user-defined Term types. `changed` is seconds times 1000 plus nanoseconds over 1e6 in a double,
+// matching node's `mtimeMs`.
 //
 // `read_path` and `list_path` answer a list of text, the refusal first (refusal.rs: the code name, empty when carried
 // out, the step and the host text), then the text, or each entry's name and kind. The public module raises the refusal
@@ -9,8 +9,31 @@
 //
 // Reached only through the public file/blocking API, which has already ruled out a missing path.
 mod blocking {
-    use super::BytesRaw;
-    use super::StatRaw;
+    #[derive(Clone)]
+    pub struct RawBytes {
+        pub refusal: String,
+        pub step: String,
+        pub note: String,
+        pub body: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    pub struct RawStat {
+        pub kind: String,
+        pub size: i64,
+        pub changed: f64,
+        pub inode: f64,
+    }
+
+    pub fn bytes_refusal(raw: RawBytes) -> String { raw.refusal }
+    pub fn bytes_step(raw: RawBytes) -> String { raw.step }
+    pub fn bytes_note(raw: RawBytes) -> String { raw.note }
+    pub fn bytes_body(raw: RawBytes) -> Vec<u8> { raw.body }
+
+    pub fn stat_kind(raw: RawStat) -> String { raw.kind }
+    pub fn stat_size(raw: RawStat) -> i64 { raw.size }
+    pub fn stat_changed(raw: RawStat) -> f64 { raw.changed }
+    pub fn stat_inode(raw: RawStat) -> f64 { raw.inode }
 
     // runtime-include: refusal.rs
 
@@ -76,10 +99,10 @@ mod blocking {
 
     // a refusal or a carried out read, as the record the public module reads: the code name, step and host text, then
     // the bytes
-    fn bytes_raw(refusal: Vec<String>, body: Vec<u8>) -> BytesRaw {
+    fn bytes_raw(refusal: Vec<String>, body: Vec<u8>) -> RawBytes {
         let mut parts = refusal.into_iter();
 
-        BytesRaw {
+        RawBytes {
             refusal: parts.next().unwrap_or_default(),
             step: parts.next().unwrap_or_default(),
             note: parts.next().unwrap_or_default(),
@@ -88,7 +111,7 @@ mod blocking {
     }
 
     // `read_path` with nothing decoded: the `open` step, then the `read` step
-    pub fn read_bytes_path(path: String) -> BytesRaw {
+    pub fn read_bytes_path(path: String) -> RawBytes {
         use std::io::Read;
 
         let mut file = match std::fs::File::open(&path) {
@@ -106,7 +129,7 @@ mod blocking {
 
     // all of standard input to its end, the `read` step, as node's readFileSync(0) names it. An interrupted read is
     // retried by read_to_end
-    pub fn read_input() -> BytesRaw {
+    pub fn read_input() -> RawBytes {
         use std::io::Read;
 
         let mut bytes = Vec::new();
@@ -122,9 +145,9 @@ mod blocking {
         std::path::Path::new(&path).exists()
     }
 
-    pub fn stat_path(path: String) -> StatRaw {
+    pub fn stat_path(path: String) -> RawStat {
         match std::fs::metadata(&path) {
-            Ok(meta) => StatRaw {
+            Ok(meta) => RawStat {
                 kind: if meta.is_dir() {
                     "directory".to_string()
                 } else if meta.is_file() {
@@ -136,7 +159,7 @@ mod blocking {
                 changed: moment(meta.modified()),
                 inode: inode(&meta),
             },
-            Err(_) => StatRaw {
+            Err(_) => RawStat {
                 kind: "other".to_string(),
                 size: 0,
                 changed: 0.0,

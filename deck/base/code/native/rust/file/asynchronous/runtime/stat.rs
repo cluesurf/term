@@ -1,9 +1,25 @@
 // File metadata for the rust target, over `std::fs::metadata` handed back to the program's loop
-// (`crate::__term_hand_back`, decision 001). It builds the emitted `FileMetadata` record directly (the shim is
-// prepended to the module that declares it, so the type is in scope through `use super::*`), which is what keeps one
-// `stat` call from becoming seven. Reached only through the public file/metadata API.
+// (`crate::__term_hand_back`, decision 001). Returns a self-contained `RawMetadata` POD struct so this shim compiles
+// inside `term_shims` with zero dependency on user-defined Term types. Reached only through the public file/metadata API.
 mod stat {
-    use super::FileMetadata;
+    #[derive(Clone)]
+    pub struct RawMetadata {
+        pub size: i64,
+        pub kind: String,
+        pub made: i64,
+        pub changed: i64,
+        pub opened: i64,
+        pub mode: i64,
+        pub link: bool,
+    }
+
+    pub fn meta_size(raw: RawMetadata) -> i64 { raw.size }
+    pub fn meta_kind(raw: RawMetadata) -> String { raw.kind }
+    pub fn meta_made(raw: RawMetadata) -> i64 { raw.made }
+    pub fn meta_changed(raw: RawMetadata) -> i64 { raw.changed }
+    pub fn meta_opened(raw: RawMetadata) -> i64 { raw.opened }
+    pub fn meta_mode(raw: RawMetadata) -> i64 { raw.mode }
+    pub fn meta_link(raw: RawMetadata) -> bool { raw.link }
 
     // milliseconds since the epoch, the unit every backend's metadata reports, and 0 for a filesystem that does
     // not record the field (birth time on most Linux filesystems)
@@ -57,11 +73,11 @@ mod stat {
         kind | if meta.permissions().readonly() { 0o444 } else { 0o666 }
     }
 
-    pub async fn meta_read(path: String, follow: bool) -> FileMetadata {
+    pub async fn meta_read(path: String, follow: bool) -> RawMetadata {
         crate::__term_hand_back(move || meta_of(path, follow)).await
     }
 
-    fn meta_of(path: String, follow: bool) -> FileMetadata {
+    fn meta_of(path: String, follow: bool) -> RawMetadata {
         let meta = if follow {
             std::fs::metadata(&path)
         } else {
@@ -72,7 +88,7 @@ mod stat {
             Ok(meta) => meta,
             // a missing path reads as the zero record rather than unwinding: the public API is total
             Err(_) => {
-                return FileMetadata {
+                return RawMetadata {
                     size: 0,
                     kind: "other".to_string(),
                     made: 0,
@@ -94,7 +110,7 @@ mod stat {
             "other"
         };
 
-        FileMetadata {
+        RawMetadata {
             size: meta.len() as i64,
             kind: kind.to_string(),
             made: moment(meta.created()),

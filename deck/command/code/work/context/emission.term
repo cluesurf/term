@@ -125,6 +125,12 @@ load @term/base/json
   find is-object, name json-is-object
   find is-text, name json-is-text
   find as-text, name json-as-text
+  find make-object
+  find make-array
+  find push-item
+  find is-array
+  find array-size
+  find array-item
 
 load @term/compiler/compile/target-source
   find list-emit-targets
@@ -200,6 +206,12 @@ load ../build/emit-wasm
 load ../cache/compile-store
   find compile-memo-disabled
   find process-cache
+  find compiler-version
+  find disk-state
+  find make-disk-state
+  find load-entry
+  find save-entry
+  find project-cache-dir
 
 load ../cache/node-compile-cache
   find compile-cache-state
@@ -928,6 +940,128 @@ task program-closure-digest, mark private
   push(parts, '#count:{program.length}')
   back hash-text(join(parts, '\n'))
 
+firm unit-disk-stores
+  like hash
+    like text
+    like disk-state
+  make hash
+
+task safe-unit-version, mark private
+  take kind, like text
+  like text
+
+  fork
+    mark unsafe
+    back compiler-version(kind)
+
+  halt take
+    take ignored
+    back '0'
+
+task unit-disk-store-for, mark private
+  take root, like text
+  like disk-state
+
+  case unit-disk-stores.has(root)
+    back unit-disk-stores.get(root)
+
+  firm store, make-disk-state(project-cache-dir(root), safe-unit-version)
+  unit-disk-stores.set(root, store)
+  back store
+
+task encode-units-emitted, mark private
+  take units, like units-emitted
+  like text
+
+  flex encoded-files, make-array()
+
+  walk units.files
+    take pair, like list, like text
+
+    case is-minimum(pair.length, 2)
+      flex row, make-array()
+      firm name-json, json-text(pair.get(0))
+      firm body-json, json-text(pair.get(1))
+      save row, push-item(row, name-json)
+      save row, push-item(row, body-json)
+      save encoded-files, push-item(encoded-files, row)
+
+  flex payload, make-object()
+  firm main-json, json-text(units.main)
+  save payload, json-set(payload, 'main', main-json)
+  save payload, json-set(payload, 'files', encoded-files)
+  back json-stringify(payload)
+
+task decode-units-emitted, mark private
+  take raw, like text
+  like maybe, like units-emitted
+
+  flex parsed-ok, true
+  flex decoded-main, ''
+  flex decoded-files, like list, like list, like text
+    make list
+
+  fork
+    mark unsafe
+    firm root, json-parse(raw)
+
+    case not(json-is-object(root))
+      save parsed-ok, false
+
+    case parsed-ok
+      firm main-node, json-field(root, 'main')
+      firm files-node, json-field(root, 'files')
+
+      fork
+        case and(json-is-text(main-node), is-array(files-node))
+          save decoded-main, json-as-text(main-node)
+          firm total, array-size(files-node)
+          flex index, 0
+
+          walk case, is-below(index, total)
+            firm row, array-item(files-node, index)
+
+            fork
+              case and(is-array(row), is-minimum(array-size(row), 2))
+                firm name-node, array-item(row, 0)
+                firm body-node, array-item(row, 1)
+
+                fork
+                  case and(json-is-text(name-node), json-is-text(body-node))
+                    flex pair, like list, like text
+                      make list
+                    pair.push(json-as-text(name-node))
+                    pair.push(json-as-text(body-node))
+                    decoded-files.push(pair)
+                  miss
+                    save parsed-ok, false
+              miss
+                save parsed-ok, false
+
+            save index, add(index, 1)
+        miss
+          save parsed-ok, false
+
+  halt take
+    take problem
+    save parsed-ok, false
+
+  firm valid-cache
+    and
+      parsed-ok
+      is-unequal(decoded-main, '')
+      is-above(decoded-files.length, 0)
+
+  case not(valid-cache)
+    back make none
+
+  firm rebuilt
+    make units-emitted
+      bind main, decoded-main
+      bind files, decoded-files
+
+  back make some, rebuilt
+
 # the source text, or every diagnostic rendered. `problems`
 # carries the same diagnostics whole, with the text their spans
 # point into, for the command to draw as Problem items
@@ -980,6 +1114,9 @@ task emit-program
       firm input-key, 'emit-units-input:{env}:{format-tag}:{file}'
       firm query-key, 'emit-units-output:{env}:{format-tag}:{file}'
       firm source-digest, program-closure-digest(file, text, program)
+      firm unit-version, safe-unit-version('unit')
+      firm disk-key, hash-text('{unit-version}|{env}|{format-tag}|{file}|{source-digest}')
+      firm use-disk-cache, not(compile-memo-disabled())
 
       advance-revision(database)
       set-query-input(database, input-key, source-digest, source-digest)
@@ -988,9 +1125,8 @@ task emit-program
 
       flex chosen-rust-units, rust-unit-emitter
 
-      fork test, input.skip-format
-        hold
-          save chosen-rust-units, emit-rust-units-raw
+      case input.skip-format
+        save chosen-rust-units, emit-rust-units-raw
 
       flex caught-unit-error, ''
       firm compute-units
@@ -999,6 +1135,23 @@ task emit-program
           like dynamic
 
           read-query-input(state, input-key)
+
+          case use-disk-cache
+            firm store, unit-disk-store-for(input.root)
+
+            sift load-entry(store, 'unit', disk-key)
+              case some
+                take cached-raw
+
+                sift decode-units-emitted(cached-raw)
+                  case some
+                    take cached-units
+                    back cached-units
+                  case none
+                    firm cache-corrupt, 0
+              case none
+                firm cache-miss, 0
+
           flex built-units
             make units-emitted
               bind main, ''
@@ -1021,6 +1174,16 @@ task emit-program
           halt take
             take problem
             save caught-unit-error, '{problem}'
+
+          firm save-to-disk
+            and
+              use-disk-cache
+              is-equal(caught-unit-error, '')
+              is-above(built-units.files.length, 0)
+
+          case save-to-disk
+            firm store, unit-disk-store-for(input.root)
+            save-entry(store, 'unit', disk-key, encode-units-emitted(built-units))
 
           back built-units
       firm outcome

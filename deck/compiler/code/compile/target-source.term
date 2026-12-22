@@ -1798,6 +1798,333 @@ form crate-bucket
   link modules, like list, like text
   link weight, like number
 
+form deck-group
+  link key, like text
+  link items, like list, like weighted-component
+  link total-weight, like number
+  link bucket-count, like number
+
+# Extract the Term deck prefix (e.g. `term_base`, `term_grammar`,
+# `term_compiler`, `term_command`) from a module path or unit file
+# name so SCC coalescing groups crates by deck boundary first.
+task deck-prefix-of, mark private
+  take module-file, like text
+  like text
+
+  firm deck-marker, '/deck/'
+  firm deck-at, index-of(module-file, deck-marker, 0)
+
+  case is-minimum(deck-at, 0)
+    firm after, substring(module-file, add(deck-at, deck-marker.length), module-file.length)
+    firm slash, index-of(after, '/', 0)
+    flex deck-name, after
+
+    case is-above(slash, 0)
+      save deck-name, substring(after, 0, slash)
+
+    case is-unequal(deck-name, '')
+      back 'term_{deck-name}'
+
+  case starts-with(module-file, 'deck/')
+    firm after, substring(module-file, 5, module-file.length)
+    firm slash, index-of(after, '/', 0)
+    flex deck-name, after
+
+    case is-above(slash, 0)
+      save deck-name, substring(after, 0, slash)
+
+    case is-unequal(deck-name, '')
+      back 'term_{deck-name}'
+
+  case starts-with(module-file, 'u_')
+    firm after, substring(module-file, 2, module-file.length)
+    firm under, index-of(after, '_', 0)
+
+    case is-above(under, 0)
+      firm stem, substring(after, 0, under)
+      firm known-deck
+        or
+          is-equal(stem, 'base')
+          is-equal(stem, 'grammar')
+          is-equal(stem, 'compiler')
+          is-equal(stem, 'command')
+          is-equal(stem, 'package')
+          is-equal(stem, 'proof')
+          is-equal(stem, 'test')
+          is-equal(stem, 'machine')
+          is-equal(stem, 'book')
+          is-equal(stem, 'data')
+          is-equal(stem, 'math')
+
+      case known-deck
+        back 'term_{stem}'
+
+  back 'term_other'
+
+task component-deck-key, mark private
+  take modules, like list, like text
+  like text
+
+  flex chosen, 'term_other'
+
+  walk modules
+    take module-file
+    firm candidate, deck-prefix-of(module-file)
+
+    case is-unequal(candidate, 'term_other')
+      case is-equal(chosen, 'term_other')
+        save chosen, candidate
+
+      case is-equal(from-texts(candidate, chosen), make less)
+        save chosen, candidate
+
+  back chosen
+
+task band-dominant-deck, mark private
+  take band, like level-band
+  like text
+
+  flex weight-by-deck
+    like hash
+      like text
+      like number
+    make hash
+  flex best-deck, 'term_other'
+  flex best-weight, 0
+
+  walk band.components
+    take item
+    firm deck-key, component-deck-key(item.modules)
+    flex prior, 0
+
+    case weight-by-deck.has(deck-key)
+      save prior, weight-by-deck.get(deck-key)
+
+    firm updated, add(prior, item.weight)
+    weight-by-deck.set(deck-key, updated)
+
+    case is-above(updated, best-weight)
+      save best-weight, updated
+      save best-deck, deck-key
+
+  back best-deck
+
+task compare-deck-group-key, mark private
+  take left, like deck-group
+  take right, like deck-group
+  like ordering
+
+  back from-texts(left.key, right.key)
+
+task compare-deck-group-weight-desc, mark private
+  take left, like deck-group
+  take right, like deck-group
+  like ordering
+
+  case is-above(left.total-weight, right.total-weight)
+    back make less
+  case is-below(left.total-weight, right.total-weight)
+    back make greater
+
+  back from-texts(left.key, right.key)
+
+task pack-components-lpt, mark private
+  take items, like list, like weighted-component
+  take bucket-count, like number
+  like list, like list, like text
+
+  flex result, like list, like list, like text
+    make list
+
+  case is-maximum(bucket-count, 1)
+    flex combined, like list, like text
+      make list
+
+    walk items
+      take item
+
+      walk item.modules
+        take module-file
+        combined.push(module-file)
+
+    case is-above(combined.length, 0)
+      result.push(sort(combined, from-texts))
+
+    back result
+
+  firm sorted-items, sort(items, compare-weighted-component-desc)
+  flex buckets, like list, like crate-bucket
+    make list
+  flex bucket-init, 0
+
+  walk case, is-below(bucket-init, bucket-count)
+    buckets.push
+      make crate-bucket
+        bind modules, make list
+        bind weight, 0
+    save bucket-init, add(bucket-init, 1)
+
+  walk sorted-items
+    take item
+    flex lightest-index, 0
+    flex lightest-weight, buckets.get(0).weight
+    flex probe-index, 1
+
+    walk case, is-below(probe-index, buckets.length)
+      firm candidate-bucket, buckets.get(probe-index)
+
+      case is-below(candidate-bucket.weight, lightest-weight)
+        save lightest-index, probe-index
+        save lightest-weight, candidate-bucket.weight
+
+      save probe-index, add(probe-index, 1)
+
+    firm target-bucket, buckets.get(lightest-index)
+
+    walk item.modules
+      take module-file
+      target-bucket.modules.push(module-file)
+
+    save target-bucket.weight, add(target-bucket.weight, item.weight)
+
+  walk buckets
+    take bucket
+
+    case is-above(bucket.modules.length, 0)
+      result.push(sort(bucket.modules, from-texts))
+
+  back result
+
+# Partition a single-level band across `bucket-count` crates,
+# grouping SCCs by deck prefix first (`term_base`, `term_grammar`,
+# `term_compiler`, `term_command`, ...) so editing a single file in
+# one deck leaves other decks' crates byte-identical and Cargo-cached.
+task pack-band-by-deck, mark private
+  take components, like list, like weighted-component
+  take bucket-count, like number
+  like list, like list, like text
+
+  flex deck-index
+    like hash
+      like text
+      like number
+    make hash
+  flex groups, like list, like deck-group
+    make list
+
+  walk components
+    take item
+    firm deck-key, component-deck-key(item.modules)
+
+    fork
+      case deck-index.has(deck-key)
+        firm existing, groups.get(deck-index.get(deck-key))
+        existing.items.push(item)
+        save existing.total-weight, add(existing.total-weight, item.weight)
+      miss
+        flex initial-items, like list, like weighted-component
+          make list
+        initial-items.push(item)
+        deck-index.set(deck-key, groups.length)
+        groups.push
+          make deck-group
+            bind key, deck-key
+            bind items, initial-items
+            bind total-weight, item.weight
+            bind bucket-count, 1
+
+  flex level-buckets, like list, like list, like text
+    make list
+
+  fork
+    case is-maximum(groups.length, bucket-count)
+      firm ordered-groups, sort(groups, compare-deck-group-key)
+      flex allocated, ordered-groups.length
+
+      walk case, is-below(allocated, bucket-count)
+        flex best-index, -1
+        flex best-weight, 0
+        flex best-count, 1
+        flex candidate-index, 0
+
+        walk ordered-groups
+          take group
+
+          case is-below(group.bucket-count, group.items.length)
+            firm better
+              or
+                is-below(best-index, 0)
+                is-above
+                  multiply(group.total-weight, best-count)
+                  multiply(best-weight, group.bucket-count)
+
+            case better
+              save best-index, candidate-index
+              save best-weight, group.total-weight
+              save best-count, group.bucket-count
+
+          save candidate-index, add(candidate-index, 1)
+
+        case is-below(best-index, 0)
+          halt
+
+        firm chosen, ordered-groups.get(best-index)
+        save chosen.bucket-count, add(chosen.bucket-count, 1)
+        save allocated, add(allocated, 1)
+
+      walk ordered-groups
+        take group
+
+        walk pack-components-lpt(group.items, group.bucket-count)
+          take packed-modules
+          level-buckets.push(packed-modules)
+    miss
+      firm heavy-groups, sort(groups, compare-deck-group-weight-desc)
+      flex buckets, like list, like crate-bucket
+        make list
+      flex bucket-init, 0
+
+      walk case, is-below(bucket-init, bucket-count)
+        buckets.push
+          make crate-bucket
+            bind modules, make list
+            bind weight, 0
+        save bucket-init, add(bucket-init, 1)
+
+      walk heavy-groups
+        take group
+        flex lightest-index, 0
+        flex lightest-weight, buckets.get(0).weight
+        flex probe-index, 1
+
+        walk case, is-below(probe-index, buckets.length)
+          firm candidate-bucket, buckets.get(probe-index)
+
+          case is-below(candidate-bucket.weight, lightest-weight)
+            save lightest-index, probe-index
+            save lightest-weight, candidate-bucket.weight
+
+          save probe-index, add(probe-index, 1)
+
+        firm target-bucket, buckets.get(lightest-index)
+
+        walk group.items
+          take item
+
+          walk item.modules
+            take module-file
+            target-bucket.modules.push(module-file)
+
+        save target-bucket.weight, add(target-bucket.weight, group.total-weight)
+
+      walk buckets
+        take bucket
+
+        case is-above(bucket.modules.length, 0)
+          level-buckets.push(sort(bucket.modules, from-texts))
+
+  back sort(level-buckets, compare-module-lists)
+
 task clamp-crate-target
   take raw-target, like number
   like number
@@ -2042,46 +2369,67 @@ task coalesce-scc-components
           save ideal-weight, 1
 
       flex remaining-weight, total-weight
-      flex current-components, make list
+      flex current-components, like list, like weighted-component
+        make list
       flex current-weight, 0
       flex current-level-count, 0
+      flex current-deck, ''
       flex merge-cursor, 0
 
       walk bands
         take band
         firm slots-left, subtract(budget, merged-bands.length)
         firm remaining-bands, subtract(bands.length, merge-cursor)
+        firm band-deck, band-dominant-deck(band)
         flex fair-threshold, ideal-weight
 
-        fork test, is-above(slots-left, 0)
-          hold
-            firm dynamic-threshold, divide(remaining-weight, slots-left)
+        case is-above(slots-left, 0)
+          firm dynamic-threshold, divide(remaining-weight, slots-left)
 
-            fork test, is-above(dynamic-threshold, fair-threshold)
-              hold
-                save fair-threshold, dynamic-threshold
+          case is-above(dynamic-threshold, fair-threshold)
+            save fair-threshold, dynamic-threshold
 
+        firm deck-boundary
+          and
+            is-above(current-level-count, 0)
+            is-above(slots-left, 1)
+            is-minimum(remaining-bands, slots-left)
+            is-unequal(current-deck, '')
+            is-unequal(current-deck, band-deck)
+
+        case deck-boundary
+          merged-bands.push
+            make level-band
+              bind components, current-components
+              bind total-weight, current-weight
+              bind is-single-level, is-equal(current-level-count, 1)
+          save current-components, make list
+          save current-weight, 0
+          save current-level-count, 0
+          save current-deck, ''
+
+        firm slots-after-boundary, subtract(budget, merged-bands.length)
         firm can-isolate-heavy
           and
             is-minimum(band.total-weight, fair-threshold)
             or
-              is-minimum(slots-left, 3)
+              is-minimum(slots-after-boundary, 3)
               and
-                is-equal(slots-left, 2)
+                is-equal(slots-after-boundary, 2)
                 or(is-equal(current-level-count, 0), is-equal(remaining-bands, 1))
 
-        fork test, can-isolate-heavy
-          hold
-            fork test, is-above(current-level-count, 0)
-              hold
-                merged-bands.push
-                  make level-band
-                    bind components, current-components
-                    bind total-weight, current-weight
-                    bind is-single-level, is-equal(current-level-count, 1)
-                save current-components, make list
-                save current-weight, 0
-                save current-level-count, 0
+        fork
+          case can-isolate-heavy
+            case is-above(current-level-count, 0)
+              merged-bands.push
+                make level-band
+                  bind components, current-components
+                  bind total-weight, current-weight
+                  bind is-single-level, is-equal(current-level-count, 1)
+              save current-components, make list
+              save current-weight, 0
+              save current-level-count, 0
+              save current-deck, ''
 
             merged-bands.push(band)
             save remaining-weight, subtract(remaining-weight, band.total-weight)
@@ -2092,21 +2440,24 @@ task coalesce-scc-components
 
             save current-weight, add(current-weight, band.total-weight)
             save current-level-count, add(current-level-count, 1)
+            save current-deck, band-deck
             save remaining-weight, subtract(remaining-weight, band.total-weight)
 
-            fork test
+            firm flush-current
               and
-                is-above(slots-left, 1)
+                is-above(slots-after-boundary, 1)
                 is-minimum(current-weight, fair-threshold)
-              hold
-                merged-bands.push
-                  make level-band
-                    bind components, current-components
-                    bind total-weight, current-weight
-                    bind is-single-level, is-equal(current-level-count, 1)
-                save current-components, make list
-                save current-weight, 0
-                save current-level-count, 0
+
+            case flush-current
+              merged-bands.push
+                make level-band
+                  bind components, current-components
+                  bind total-weight, current-weight
+                  bind is-single-level, is-equal(current-level-count, 1)
+              save current-components, make list
+              save current-weight, 0
+              save current-level-count, 0
+              save current-deck, ''
 
         save merge-cursor, add(merge-cursor, 1)
 
@@ -2171,14 +2522,16 @@ task coalesce-scc-components
       save chosen.bucket-count, add(chosen.bucket-count, 1)
       save allocated, add(allocated, 1)
 
-  flex coalesced, make list
+  flex coalesced, like list, like list, like text
+    make list
 
   walk plans
     take plan
 
-    fork test, is-maximum(plan.bucket-count, 1)
-      hold
-        flex combined-modules, make list
+    fork
+      case is-maximum(plan.bucket-count, 1)
+        flex combined-modules, like list, like text
+          make list
 
         walk plan.band.components
           take item
@@ -2187,60 +2540,10 @@ task coalesce-scc-components
             take module-file
             combined-modules.push(module-file)
 
-        fork test, is-above(combined-modules.length, 0)
-          hold
-            coalesced.push(sort(combined-modules, from-texts))
+        case is-above(combined-modules.length, 0)
+          coalesced.push(sort(combined-modules, from-texts))
       miss
-        firm sorted-items
-          sort(plan.band.components, compare-weighted-component-desc)
-        flex buckets, make list
-        flex bucket-init, 0
-
-        walk test
-          hook test, is-below(bucket-init, plan.bucket-count)
-          hook hold
-            buckets.push
-              make crate-bucket
-                bind modules, make list
-                bind weight, 0
-            save bucket-init, add(bucket-init, 1)
-
-        walk sorted-items
-          take item
-          flex lightest-index, 0
-          flex lightest-weight, get(buckets, 0).weight
-          flex probe-index, 1
-
-          walk test
-            hook test, is-below(probe-index, buckets.length)
-            hook hold
-              firm candidate-bucket, get(buckets, probe-index)
-
-              fork test, is-below(candidate-bucket.weight, lightest-weight)
-                hold
-                  save lightest-index, probe-index
-                  save lightest-weight, candidate-bucket.weight
-
-              save probe-index, add(probe-index, 1)
-
-          firm target-bucket, get(buckets, lightest-index)
-
-          walk item.modules
-            take module-file
-            target-bucket.modules.push(module-file)
-
-          save target-bucket.weight, add(target-bucket.weight, item.weight)
-
-        flex level-buckets, make list
-
-        walk buckets
-          take bucket
-
-          fork test, is-above(bucket.modules.length, 0)
-            hold
-              level-buckets.push(sort(bucket.modules, from-texts))
-
-        walk sort(level-buckets, compare-module-lists)
+        walk pack-band-by-deck(plan.band.components, plan.bucket-count)
           take bucket-modules
           coalesced.push(bucket-modules)
 
@@ -3136,15 +3439,27 @@ task unit-name
     hold
       save first, subtract(parts.length, 3)
 
-  flex kept, make list
+  flex kept, like list, like text
+    make list
+  firm deck-tag, deck-prefix-of(file)
+
+  case is-unequal(deck-tag, 'term_other')
+    firm short-deck, substring(deck-tag, 5, deck-tag.length)
+    flex already-prefixed, false
+
+    case is-below(first, parts.length)
+      case is-equal(parts.get(first), short-deck)
+        save already-prefixed, true
+
+    case not(already-prefixed)
+      kept.push(short-deck)
+
   flex at, first
 
-  walk test
-    hook test, is-below(at, parts.length)
-    hook hold
-      push(kept, get(parts, at))
+  walk case, is-below(at, parts.length)
+    kept.push(parts.get(at))
 
-      save at, add(at, 1)
+    save at, add(at, 1)
 
   flex pieces, make list
   walk units-of(join(kept, '_'))

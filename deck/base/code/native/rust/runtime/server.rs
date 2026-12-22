@@ -1,13 +1,19 @@
 // HTTP server runtime: a blocking std::net accept loop, no async runtime. Each connection reads one
 // HTTP/1.1 request (request line, bounded headers up to 64 KiB by default, bounded Content-Length body up to 10 MiB
 // by default, configurable via ServerLimits or TERM_SERVER_* env vars, with read/write/idle timeouts), hands the
-// normalized `Request` record to the seed handler, and writes the handler's `Response` back with Connection: close.
+// normalized request fields to the plain seed handler, and writes the handler's response back with Connection: close.
 // Bind/port failures return a typed `TermException` via `serve_checked` instead of panicking.
-// The `Request` and `Response` forms come from the emitted program this shim is prepended to (`use super::*`).
+// Self-contained with zero user-type imports so this shim compiles inside `term_shims`.
 mod runtime {
-    use super::*;
+    use std::cell::RefCell;
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::rc::Rc;
     use std::time::Duration;
+
+    type Texts = Rc<RefCell<Vec<String>>>;
+    type Headers = Rc<RefCell<crate::TermMap<String, String>>>;
+    pub type Handler =
+        Rc<dyn Fn(String, String, String, String, Headers, String, Rc<dyn std::any::Any>) -> Texts>;
 
     pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
     pub const DEFAULT_MAX_HEADERS: usize = 256;
@@ -70,7 +76,7 @@ mod runtime {
     pub fn serve(
         port: i64,
         host: String,
-        handler: std::rc::Rc<dyn Fn(Request) -> Response>,
+        handler: Handler,
     ) {
         if let Err(error) = serve_checked(port, host, handler, ServerLimits::from_env()) {
             eprintln!("server: {}", error);
@@ -80,14 +86,14 @@ mod runtime {
     pub fn serve_checked(
         port: i64,
         host: String,
-        handler: std::rc::Rc<dyn Fn(Request) -> Response>,
+        handler: Handler,
         limits: ServerLimits,
-    ) -> Result<(), super::TermException> {
+    ) -> Result<(), crate::TermException> {
         if port < 0 || port > 65535 {
-            return Err(super::term_fail(format!("server: invalid port {}", port)));
+            return Err(crate::term_fail(format!("server: invalid port {}", port)));
         }
         let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
-            .map_err(|error| super::term_fail(format!("server: bind {}:{} failed: {}", host, port, error)))?;
+            .map_err(|error| crate::term_fail(format!("server: bind {}:{} failed: {}", host, port, error)))?;
 
         for stream in listener.incoming() {
             let stream = match stream {
@@ -126,7 +132,7 @@ mod runtime {
 
     fn handle(
         mut stream: std::net::TcpStream,
-        handler: std::rc::Rc<dyn Fn(Request) -> Response>,
+        handler: Handler,
         limits: ServerLimits,
     ) {
         let initial_read = limits.read_timeout.min(limits.idle_timeout);
@@ -234,29 +240,30 @@ mod runtime {
             }
         }
 
-        let request = Request {
+        let answered = handler(
             method,
             url,
             path,
             query,
             headers,
-            body: String::from_utf8_lossy(&body).to_string(),
-            dock: std::rc::Rc::new(()),
-        };
-        let response = handler(request);
-        let mut text = format!(
-            "HTTP/1.1 {} \r\nConnection: close\r\n",
-            response.status,
+            String::from_utf8_lossy(&body).to_string(),
+            Rc::new(()),
         );
+        let parts = answered.borrow();
+        let status = parts.get(0).map(|s| s.as_str()).unwrap_or("200");
+        let resp_body = parts.get(1).map(|s| s.as_str()).unwrap_or("");
+        let mut text = format!("HTTP/1.1 {} \r\nConnection: close\r\n", status);
 
-        for header in response.headers.borrow().iter() {
-            text.push_str(&format!("{}: {}\r\n", header.name, header.value));
+        let mut at = 4;
+        while at + 1 < parts.len() {
+            text.push_str(&format!("{}: {}\r\n", parts[at], parts[at + 1]));
+            at += 2;
         }
 
         text.push_str(&format!(
             "Content-Length: {}\r\n\r\n{}",
-            response.body.len(),
-            response.body,
+            resp_body.len(),
+            resp_body,
         ));
         let _ = stream.write_all(text.as_bytes());
     }

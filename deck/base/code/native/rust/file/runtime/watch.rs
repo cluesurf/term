@@ -13,10 +13,18 @@
 //
 // Reached only through the public file/watch API.
 mod watch_file {
-    use super::WatchEvent;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    pub struct RawWatchEvent {
+        pub kind: String,
+        pub path: String,
+    }
+
+    pub fn event_kind(raw: RawWatchEvent) -> String { raw.kind }
+    pub fn event_path(raw: RawWatchEvent) -> String { raw.path }
 
     // the longest the loop waits between two looks for a filesystem event off unix, in microseconds
     #[cfg(not(unix))]
@@ -34,7 +42,7 @@ mod watch_file {
     // sender, so a waiting `watch_next` answers), and the receiver is where changes arrive
     pub struct WatchState {
         pub keep: Mutex<Option<notify::RecommendedWatcher>>,
-        pub take: Mutex<Receiver<WatchEvent>>,
+        pub take: Mutex<Receiver<RawWatchEvent>>,
         // Closing the channel is not enough. `recv` drains what is already BUFFERED before it answers an error, so a
         // change that landed just before `watch_close` is still delivered afterwards, and a caller looping until
         // the empty event gets one more change than the watcher was open for. This flag is the actual close.
@@ -68,8 +76,8 @@ mod watch_file {
         }
     }
 
-    fn empty() -> WatchEvent {
-        WatchEvent {
+    fn empty() -> RawWatchEvent {
+        RawWatchEvent {
             kind: String::new(),
             path: String::new(),
         }
@@ -108,7 +116,7 @@ mod watch_file {
                 let mut sent = false;
                 for at in event.paths {
                     if send
-                        .send(WatchEvent {
+                        .send(RawWatchEvent {
                             kind: name(&event.kind).to_string(),
                             path: at.to_string_lossy().to_string(),
                         })
@@ -163,12 +171,12 @@ mod watch_file {
     }
 
     impl std::future::Future for WatchNext {
-        type Output = WatchEvent;
+        type Output = RawWatchEvent;
 
         fn poll(
             self: std::pin::Pin<&mut Self>,
             cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<WatchEvent> {
+        ) -> std::task::Poll<RawWatchEvent> {
             let this = self.get_mut();
             if this.watcher.shut.load(Ordering::SeqCst) {
                 crate::__term_progressed();
@@ -225,7 +233,7 @@ mod watch_file {
 
     // the next change. A closed watcher answers with the empty event rather than blocking forever, so a caller
     // that loops on `watch_next` terminates after `watch_close`.
-    pub async fn watch_next(watcher: Watcher) -> WatchEvent {
+    pub async fn watch_next(watcher: Watcher) -> RawWatchEvent {
         if watcher.shut.load(Ordering::SeqCst) {
             return empty();
         }
