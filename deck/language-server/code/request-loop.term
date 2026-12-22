@@ -26,12 +26,19 @@
 #     it does
 load @term/base/list
   find list
+  find join
 
 load @term/base/hash
   find keys
 
 load @term/base/boolean
   find not
+
+load @term/base/float
+  find to-decimal, name status-loop-to-decimal
+
+load @term/base/maybe
+  find maybe, name status-loop-maybe
 
 load @term/base/json
   find get-field
@@ -49,6 +56,12 @@ load @term/base/json
   find set-field
   find push-item
   find from-text
+  find from-number, name status-loop-from-number
+  find from-boolean, name status-loop-from-boolean
+
+load @term/command/work/tool/status-command
+  find status-ask, name status-loop-ask
+  find execute-status, name status-loop-execute
 
 load ./language-server
   find language-server
@@ -75,6 +88,8 @@ load ./document/analysis
   find run-document
   find schedule
   find is-deferred-server
+  find draft-holes-request
+  find classify-placed-diagnostic-tier
 
 load ./navigation
   find hover
@@ -110,6 +125,7 @@ load ./call-hierarchy
 load ./proof-state
   find proof-state-request
   find proof-goal-request
+  find proof-audit-oracle-request
 
 load ./emit-preview
   find emit-mapped-request
@@ -119,6 +135,7 @@ load ./completion
 
 load ./code-actions
   find code-action-request
+  find fix-document-request
 
 load ./server/reply
   find respond
@@ -847,6 +864,10 @@ task handle
     hold
       back just(proof-state-request(server, message, message-params(message), outbox))
 
+  # proof audit and mutation oracle report (`term prove --audit --oracle`)
+  case is-method(message, 'proof/auditOracle')
+    back just(proof-audit-oracle-request(server, message, message-params(message), outbox))
+
   # interactive tactic line-snapshot protocol inside `show` blocks
   fork test, is-method(message, '$/term/proofGoal')
     hold
@@ -858,6 +879,18 @@ task handle
     hold
       back just(emit-mapped-request(server, message, message-params(message), outbox))
 
+  # workspace health summary (`term status` ledger + open editor buffers)
+  case is-method(message, 'term/workspaceStatus')
+    back just(workspace-status-request(server, message, message-params(message), outbox))
+
+  # active draft-hole ranges and inline expected-type hints for one document
+  case is-method(message, 'term/draftHoles')
+    back just(draft-holes-request(server, message, message-params(message), outbox))
+
+  # guided syntax repair for one document (`term.fixFile`)
+  case is-method(message, 'term/fixDocument')
+    back just(fix-document-request(server, message, message-params(message), outbox))
+
   # part 5: completion and code actions
   fork test, is-method(message, 'textDocument/completion')
     hold
@@ -867,6 +900,215 @@ task handle
       back just(code-action-request(server, message, message-params(message), outbox))
 
   back unhandled(message)
+
+# ---- workspace health status (`term/workspaceStatus`) ----
+
+task format-workspace-status-summary
+  take clean, like boolean
+  take auto-fixable, like number
+  take draft-holes, like number
+  take defects, like number
+  take safety, like number
+  like text
+
+  case clean
+    back 'Term: clean'
+
+  flex parts, like list, like text
+    make list
+
+  case is-above(safety, 0)
+    parts.push('{safety} safety')
+
+  case is-above(defects, 0)
+    fork
+      case is-equal(defects, 1)
+        parts.push('1 defect')
+      miss
+        parts.push('{defects} defects')
+
+  case is-above(auto-fixable, 0)
+    parts.push('{auto-fixable} fixable')
+
+  case is-above(draft-holes, 0)
+    fork
+      case is-equal(draft-holes, 1)
+        parts.push('1 draft hole')
+      miss
+        parts.push('{draft-holes} draft holes')
+
+  case is-equal(parts.length, 0)
+    back 'Term: clean'
+
+  back 'Term: {join(parts, ' · ')}'
+
+task status-root-from-params
+  mark private
+  take server, like language-server
+  take params, like dynamic
+  like text
+
+  case is-object(params)
+    firm explicit-root, get-field(params, 'root')
+
+    case is-text(explicit-root)
+      firm root-text, as-text(explicit-root)
+
+      case is-unequal(root-text, '')
+        back root-text
+
+    firm explicit-path, get-field(params, 'path')
+
+    case is-text(explicit-path)
+      firm path-text, as-text(explicit-path)
+
+      case is-unequal(path-text, '')
+        back path-text
+
+  case is-above(server.workspace-folders.length, 0)
+    back server.workspace-folders.get(0)
+
+  back ''
+
+task workspace-status-summary-of
+  take server, like language-server
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  flex mode, 'open-documents'
+  flex files, 0
+  flex auto-fixable, 0
+  flex draft-holes, 0
+  flex defects, 0
+  flex safety, 0
+  flex suppressed, 0
+  flex decks-json, make-array()
+
+  flex include-disk, true
+
+  case is-object(params)
+    firm disk-flag, get-field(params, 'includeDisk')
+
+    case is-boolean(disk-flag)
+      save include-disk, as-boolean(disk-flag)
+
+  firm open-keys, keys(server.documents)
+  firm workspace-root, status-root-from-params(server, params)
+  firm should-query-disk
+    and
+      include-disk
+      is-unequal(workspace-root, '')
+      is-equal(open-keys.length, 0)
+
+  case should-query-disk
+    fork
+      mark unsafe
+      firm no-target, like status-loop-maybe, like text
+        make none
+      firm ask-input
+        make status-loop-ask
+          bind root, workspace-root
+          bind path, no-target
+          bind include-all, true
+          bind agent, true
+      firm outcome, status-loop-execute(ask-input)
+      save mode, outcome.mode
+      save files, outcome.files
+      save auto-fixable, outcome.summary.auto-fixable-count
+      save draft-holes, outcome.summary.draft-hole-count
+      save defects, outcome.summary.defect-count
+      save safety, outcome.summary.safety-count
+      save suppressed, outcome.summary.total-suppressed
+
+      walk outcome.decks
+        take deck-health
+        firm deck-files-decimal, status-loop-to-decimal(deck-health.files)
+        firm deck-files-json, status-loop-from-number(deck-files-decimal)
+        firm deck-fixable-decimal, status-loop-to-decimal(deck-health.auto-fixable)
+        firm deck-fixable-json, status-loop-from-number(deck-fixable-decimal)
+        firm deck-holes-decimal, status-loop-to-decimal(deck-health.draft-holes)
+        firm deck-holes-json, status-loop-from-number(deck-holes-decimal)
+        firm deck-defects-decimal, status-loop-to-decimal(deck-health.defects)
+        firm deck-defects-json, status-loop-from-number(deck-defects-decimal)
+        firm deck-safety-decimal, status-loop-to-decimal(deck-health.safety-blockers)
+        firm deck-safety-json, status-loop-from-number(deck-safety-decimal)
+        firm deck-clean, is-equal(add(deck-health.defects, deck-health.safety-blockers), 0)
+        firm deck-ok-json, status-loop-from-boolean(deck-clean)
+        flex deck-item, set-field(make-object(), 'name', from-text(deck-health.deck))
+        save deck-item, set-field(deck-item, 'path', from-text(deck-health.path))
+        save deck-item, set-field(deck-item, 'ok', deck-ok-json)
+        save deck-item, set-field(deck-item, 'files', deck-files-json)
+        save deck-item, set-field(deck-item, 'autoFixable', deck-fixable-json)
+        save deck-item, set-field(deck-item, 'draftHoles', deck-holes-json)
+        save deck-item, set-field(deck-item, 'defects', deck-defects-json)
+        save deck-item, set-field(deck-item, 'safety', deck-safety-json)
+        save decks-json, push-item(decks-json, deck-item)
+    halt take
+      take problem
+      firm skipped-disk, true
+
+  walk open-keys
+    take uri-key
+    firm open-document, server.documents.get(uri-key)
+    save files, add(files, 1)
+
+    sift open-document.view
+      case some
+        take view
+
+        walk view.diagnostics
+          take diagnostic-item
+          firm tier-label, classify-placed-diagnostic-tier(diagnostic-item, open-document.file)
+
+          sift tier-label
+            case 'auto-fixable'
+              save auto-fixable, add(auto-fixable, 1)
+            case 'draft-hole'
+              save draft-holes, add(draft-holes, 1)
+            case 'safety'
+              save safety, add(safety, 1)
+            miss
+              save defects, add(defects, 1)
+      case none
+        firm pending-view, true
+
+  firm total-issues
+    add(add(auto-fixable, draft-holes), add(defects, safety))
+  firm clean, is-equal(total-issues, 0)
+  firm summary-text
+    format-workspace-status-summary(clean, auto-fixable, draft-holes, defects, safety)
+  firm clean-json, status-loop-from-boolean(clean)
+  firm files-json, status-loop-from-number(status-loop-to-decimal(files))
+  firm fixable-json, status-loop-from-number(status-loop-to-decimal(auto-fixable))
+  firm holes-json, status-loop-from-number(status-loop-to-decimal(draft-holes))
+  firm defects-json, status-loop-from-number(status-loop-to-decimal(defects))
+  firm safety-json, status-loop-from-number(status-loop-to-decimal(safety))
+  firm suppressed-json, status-loop-from-number(status-loop-to-decimal(suppressed))
+
+  flex answer, set-field(make-object(), 'clean', clean-json)
+  save answer, set-field(answer, 'mode', from-text(mode))
+  save answer, set-field(answer, 'files', files-json)
+  save answer, set-field(answer, 'autoFixable', fixable-json)
+  save answer, set-field(answer, 'draftHoles', holes-json)
+  save answer, set-field(answer, 'defects', defects-json)
+  save answer, set-field(answer, 'safety', safety-json)
+  save answer, set-field(answer, 'suppressed', suppressed-json)
+  save answer, set-field(answer, 'summary', from-text(summary-text))
+  save answer, set-field(answer, 'decks', decks-json)
+
+  back answer
+
+task workspace-status-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm payload, workspace-status-summary-of(server, params, outbox)
+
+  back respond(message, payload)
 
 # ---- the dispatcher ----
 task dispatch, mark async

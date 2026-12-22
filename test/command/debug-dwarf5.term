@@ -1,0 +1,195 @@
+# End-to-end verification suite for native DWARF5 debugging
+# (`@term/command/work/debug/dwarf-debug` + `dap-server` native target).
+#
+# Verifies source-to-DWARF5 extraction, verified section bundles,
+# bidirectional `address <-> file:line` resolution, LLDB/GDB launch
+# command specs, and DAP `launch` / `setBreakpoints` / `stackTrace`
+# integration for `--target native --dwarf`.
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find get-field
+  find is-object
+  find parse
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/command/work/debug/dap-server
+  find handle-dap-request
+  find make-dap-session
+  find register-dap-dwarf5-bundle
+
+load @term/command/work/debug/dwarf-debug
+  find build-native-debugger-launch
+  find prepare-dwarf-artifact-from-source
+  find resolve-address-to-source
+  find resolve-source-to-address
+  find summarize-dwarf5-bundle
+
+firm sample-native-term-source
+  text
+    # Sample Term module for native DWARF5 debugging.
+    task multiply-pair
+      take left, like number
+      take right, like number
+      like number
+
+      firm product, multiply(left, right)
+      back product
+
+    task main
+      like number
+
+      firm answer, multiply-pair(6, 7)
+      back answer
+
+test 'prepare-dwarf-artifact-from-source extracts verified DWARF5 subprograms and line rows'
+  firm artifact
+    prepare-dwarf-artifact-from-source
+      bind compile-directory, '/workspace/app'
+      bind source-file, 'code/math.term'
+      bind source-text, sample-native-term-source
+      bind binary-path, '/workspace/app/host/math'
+      bind base-address, 4198400
+
+  want artifact.ok
+  want is-equal(artifact.diagnostics.length, 0)
+  want is-equal(artifact.subprograms.length, 2)
+  want is-equal(artifact.subprograms.get(0).name, 'multiply-pair')
+  want is-equal(artifact.subprograms.get(0).variable-count, 3)
+  want is-equal(artifact.subprograms.get(1).name, 'main')
+  want is-equal(artifact.subprograms.get(1).variable-count, 1)
+  want is-minimum(artifact.decoded-rows.length, 6)
+
+  sift artifact.dwarf-bundle
+    case some
+      take bundle
+      firm summary, summarize-dwarf5-bundle(bundle)
+
+      want contains(summary, '.debug_info=')
+      want contains(summary, '.debug_line=')
+      want contains(summary, '2 subprograms')
+
+      # Line 7 is `firm product, multiply(left, right)` inside `multiply-pair`
+      sift resolve-source-to-address(bundle, 'code/math.term', 7)
+        case some
+          take instruction-address
+          firm resolved, resolve-address-to-source(bundle, instruction-address)
+
+          want resolved.found
+          want is-equal(resolved.line, 7)
+          want is-equal(resolved.function-name, 'multiply-pair')
+          want contains(resolved.file-path, 'math.term')
+        case none
+          want false
+    case none
+      want false
+
+test 'build-native-debugger-launch generates LLDB and GDB DAP launch specifications'
+  flex program-arguments, like list, like text
+    make list
+
+  program-arguments.push('--verbose')
+
+  firm lldb-spec
+    build-native-debugger-launch
+      bind binary-path, '/workspace/app/host/math'
+      bind program-arguments, program-arguments
+      bind preferred-debugger, 'lldb-dap'
+      bind stop-on-entry, true
+      bind dwarf-enabled, true
+
+  want is-equal(lldb-spec.debugger, 'lldb-dap')
+  want is-equal(lldb-spec.executable, 'lldb-dap')
+  want contains(lldb-spec.launch-json, '"dwarf5":true')
+  want contains(lldb-spec.command-line, 'lldb -- /workspace/app/host/math')
+
+  firm gdb-spec
+    build-native-debugger-launch
+      bind binary-path, '/workspace/app/host/math'
+      bind program-arguments, program-arguments
+      bind preferred-debugger, 'gdb'
+      bind stop-on-entry, false
+      bind dwarf-enabled, true
+
+  want is-equal(gdb-spec.debugger, 'gdb')
+  want is-equal(gdb-spec.executable, 'gdb')
+  want is-equal(gdb-spec.arguments.length, 1)
+  want is-equal(gdb-spec.arguments.get(0), '--interpreter=dap')
+  want contains(gdb-spec.command-line, 'gdb --interpreter=dap --args /workspace/app/host/math')
+
+test 'DAP server handles native target launch, DWARF5 breakpoints, and native PC stack frames'
+  firm artifact
+    prepare-dwarf-artifact-from-source
+      bind compile-directory, '/workspace/app'
+      bind source-file, 'code/math.term'
+      bind source-text, sample-native-term-source
+      bind binary-path, '/workspace/app/host/math'
+      bind base-address, 4198400
+
+  firm session, make-dap-session()
+
+  sift artifact.dwarf-bundle
+    case some
+      take bundle
+      register-dap-dwarf5-bundle(session, bundle)
+    case none
+      want false
+
+  firm launch-request
+    text
+      {"seq":1,"type":"request","command":"launch","arguments":{"target":"native","program":"/workspace/app/host/math","stopOnEntry":true,"dwarf":true}}
+
+  firm launch-reply, handle-dap-request(session, launch-request)
+  firm launch-parsed, parse(launch-reply.response)
+
+  want is-object(launch-parsed)
+  want as-boolean(get-field(launch-parsed, 'success'))
+  want is-equal(session.target, 'native')
+  want session.dwarf-enabled
+  want is-above(session.outbound-lldb-frames.length, 0)
+  want is-equal(session.frames.length, 1)
+
+  # Set a breakpoint on line 7 of code/math.term -> verified via DWARF5 .debug_line
+  firm breakpoint-request
+    text
+      {"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"code/math.term"},"breakpoints":[{"line":7}]}}
+
+  firm breakpoint-reply, handle-dap-request(session, breakpoint-request)
+  firm breakpoint-parsed, parse(breakpoint-reply.response)
+  firm breakpoint-body, get-field(breakpoint-parsed, 'body')
+  firm breakpoints, get-field(breakpoint-body, 'breakpoints')
+
+  want is-equal(array-size(breakpoints), 1)
+  want as-boolean(get-field(array-item(breakpoints, 0), 'verified'))
+  want is-equal(as-number(get-field(array-item(breakpoints, 0), 'line')), 7)
+
+  # stackTrace resolves seeded <native> PC frame back to math.term + multiply-pair
+  firm stack-request
+    text
+      {"seq":3,"type":"request","command":"stackTrace","arguments":{"threadId":1}}
+
+  firm stack-reply, handle-dap-request(session, stack-request)
+  firm stack-parsed, parse(stack-reply.response)
+  firm stack-body, get-field(stack-parsed, 'body')
+  firm stack-frames, get-field(stack-body, 'stackFrames')
+
+  want is-equal(array-size(stack-frames), 1)
+
+  firm top-frame, array-item(stack-frames, 0)
+  firm top-source, get-field(top-frame, 'source')
+
+  want is-equal(as-text(get-field(top-frame, 'name')), 'multiply-pair')
+  want contains(as-text(get-field(top-source, 'path')), 'math.term')
+  want is-equal(as-number(get-field(top-frame, 'line')), 2)

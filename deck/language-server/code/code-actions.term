@@ -86,6 +86,13 @@ load @term/compiler/parser/diagnostic
   find position
   find diagnostic
   find entry-of
+  find severity
+  find marker
+
+load @term/compiler/check/guided
+  find repair-source-text
+  find diagnostic-tier
+  find classify-diagnostic-tier
 
 load @term/compiler/fixing
   find text-fixes
@@ -1685,6 +1692,19 @@ task code-actions
           fork test, wants-refactor-extract(only)
             hold
               add-repeated-cases-extract-actions(actions, doc.uri, doc-lines, range)
+
+          firm guided-context-diagnostics
+            json-items(get-field(get-field(params, 'context'), 'diagnostics'))
+          firm guided-actions
+            guided-code-actions-for-text doc.uri
+              doc.text
+              range
+              only
+              guided-context-diagnostics
+
+          walk guided-actions
+            take guided-action
+            push-onto(actions, guided-action)
 
           fork test, has-length(only)
             hold back of-kinds(actions, only)
@@ -4052,6 +4072,259 @@ task finding-edit, mark private
     make text-edit
       bind range, to-range(json-span(get-field(fix, 'span')))
       bind new-text, as-text(get-field(fix, 'text'))
+
+# ---- guided syntax repair quickfixes and source.fixAll ----
+
+task full-document-range
+  mark private
+  take source-text, like text
+  like lsp-range
+
+  firm lines, split(source-text, '\n')
+  flex last-line, 0
+  flex last-character, 0
+
+  case is-above(lines.length, 0)
+    save last-line, subtract(lines.length, 1)
+    save last-character, units-of(lines.get(last-line)).length
+
+  firm start-position
+    make lsp-position
+      bind line, 0
+      bind character, 0
+  firm end-position
+    make lsp-position
+      bind line, last-line
+      bind character, last-character
+
+  back
+    make lsp-range
+      bind start, start-position
+      bind end, end-position
+
+task guided-repair-edits
+  take source-text, like text
+  like list, like text-edit
+
+  flex edits, like list, like text-edit
+    make list
+  firm repaired-text, repair-source-text(source-text)
+
+  case is-equal(repaired-text, source-text)
+    back edits
+
+  firm replace-edit
+    make text-edit
+      bind range, full-document-range(source-text)
+      bind new-text, repaired-text
+
+  edits.push(replace-edit)
+
+  back edits
+
+task guided-changed-line-numbers
+  mark private
+  take original-text, like text
+  take repaired-text, like text
+  like list, like number
+
+  firm original-lines, split(original-text, '\n')
+  firm repaired-lines, split(repaired-text, '\n')
+  flex changed, like list, like number
+    make list
+  flex limit, original-lines.length
+
+  case is-above(repaired-lines.length, limit)
+    save limit, repaired-lines.length
+
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    flex left-line, ''
+    flex right-line, ''
+
+    case is-below(index, original-lines.length)
+      save left-line, original-lines.get(index)
+
+    case is-below(index, repaired-lines.length)
+      save right-line, repaired-lines.get(index)
+
+    case is-unequal(left-line, right-line)
+      changed.push(index)
+
+    save index, add(index, 1)
+
+  back changed
+
+task range-overlaps-changed-lines
+  mark private
+  take range-json, like dynamic
+  take changed-lines, like list, like number
+  like boolean
+
+  case not(json-truth(range-json))
+    back true
+
+  firm asked-span, to-span(range-json)
+
+  walk changed-lines
+    take line-number
+    firm in-bounds
+      and
+        is-minimum(line-number, asked-span.start.line)
+        is-maximum(line-number, asked-span.end.line)
+
+    case in-bounds
+      back true
+
+  back false
+
+task classify-lsp-diagnostic-tier
+  take diagnostic-json, like dynamic
+  like diagnostic-tier
+
+  firm data-value, get-field(diagnostic-json, 'data')
+  firm name-value, get-field(data-value, 'name')
+  firm message-value, get-field(diagnostic-json, 'message')
+  firm code-value, get-field(diagnostic-json, 'code')
+  flex diagnostic-name-text, ''
+
+  case is-text(name-value)
+    save diagnostic-name-text, as-text(name-value)
+
+  flex diagnostic-message-text, ''
+
+  case is-text(message-value)
+    save diagnostic-message-text, as-text(message-value)
+
+  flex code-number, 0
+  flex rule-code, like maybe, like text
+    make none
+  firm code-kind, json-kind(code-value)
+
+  fork
+    case is-equal(code-kind, 'number')
+      save code-number, to-number(as-number(code-value))
+    miss
+      case is-text(code-value)
+        firm text-code, as-text(code-value)
+        save rule-code
+          make some
+            bind value, text-code
+
+  firm diagnostic-span, to-span(get-field(diagnostic-json, 'range'))
+  firm empty-markers, like list, like marker
+    make list
+  firm typed-diagnostic
+    make diagnostic
+      bind code, code-number
+      bind rule, rule-code
+      bind name, diagnostic-name-text
+      bind message, diagnostic-message-text
+      bind file, ''
+      bind span, diagnostic-span
+      bind markers, empty-markers
+      bind severity, make severity.error
+
+  back classify-diagnostic-tier(typed-diagnostic)
+
+task has-auto-fixable-context
+  mark private
+  take diagnostics, like list, like dynamic
+  like boolean
+
+  walk diagnostics
+    take diagnostic-item
+    firm tier, classify-lsp-diagnostic-tier(diagnostic-item)
+
+    sift tier
+      case auto-fixable
+        back true
+      miss
+        firm skipped, true
+
+  back false
+
+task guided-fix-all-action
+  mark private
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+
+  flex action
+    set-field(make-object(), 'title', from-text('Fix all with guided repair (term fix)'))
+  save action, set-field(action, 'kind', from-text('source.fixAll'))
+
+  back set-field(action, 'edit', edit-json(uri, edits-json(edits)))
+
+task guided-code-actions-for-text
+  take uri, like text
+  take source-text, like text
+  take range-json, like dynamic
+  take only-json, like dynamic
+  take context-diagnostics, like list, like dynamic
+  like list, like dynamic
+
+  flex results, like list, like dynamic
+    make list
+  firm repaired-text, repair-source-text(source-text)
+
+  case is-equal(repaired-text, source-text)
+    back results
+
+  firm edits, guided-repair-edits(source-text)
+  firm changed-lines, guided-changed-line-numbers(source-text, repaired-text)
+  firm touches-range, range-overlaps-changed-lines(range-json, changed-lines)
+  firm has-auto-fixable, has-auto-fixable-context(context-diagnostics)
+  firm offer-quickfix
+    and
+      wants-quickfix(only-json)
+      or(touches-range, has-auto-fixable)
+
+  case offer-quickfix
+    firm quickfix-title, from-text('Apply guided syntax repair (term fix)')
+    push-onto results
+      fix-action(quickfix-title, true, edits-json(edits), uri)
+
+  push-onto(results, guided-fix-all-action(uri, edits))
+
+  case has-length(only-json)
+    back of-kinds(results, only-json)
+
+  back results
+
+# `term/fixDocument`: apply guided syntax repair to one open document
+# and return the resulting edits and repaired text for `term.fixFile`.
+task fix-document-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm requested-uri, uri-of(params)
+  flex changed, false
+  flex repaired-text, ''
+  flex edits, like list, like text-edit
+    make list
+
+  sift settled-action-document(server, params, outbox)
+    case some
+      take settled-document
+      save repaired-text, repair-source-text(settled-document.text)
+
+      case is-unequal(repaired-text, settled-document.text)
+        save changed, true
+        save edits, guided-repair-edits(settled-document.text)
+    case none
+      firm skipped, true
+
+  flex answer, set-field(make-object(), 'uri', from-text(requested-uri))
+  save answer, set-field(answer, 'changed', from-boolean(changed))
+  save answer, set-field(answer, 'repairedText', from-text(repaired-text))
+  save answer, set-field(answer, 'edits', edits-json(edits))
+
+  back respond(message, answer)
 
 task code-action-request
   take server, like language-server

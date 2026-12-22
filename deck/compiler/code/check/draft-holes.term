@@ -21,10 +21,32 @@ load ../parser/diagnostic
   find span
 
 load ../compile/node
+  find type, name node-type
   find expression
   find statement
   find expression-span
+  find expression-type
   find statement-span
+
+form draft-recovery-mode-cell, mark shared
+  link enabled, like boolean
+
+firm draft-recovery-mode-state
+  make draft-recovery-mode-cell
+    bind enabled, false
+
+# Toggle expression-level draft recovery inside the type checker
+# (default false so strict mode stays unchanged).
+task set-draft-recovery-mode
+  take enabled, like boolean
+  like void
+
+  save draft-recovery-mode-state.enabled, enabled
+
+task is-draft-recovery-mode
+  like boolean
+
+  back draft-recovery-mode-state.enabled
 
 form draft-hole-summary
   link program, like list, like statement
@@ -252,12 +274,13 @@ task format-draft-hole-message
 
   back '[term draft hole] {location}{code-part}{message-part}{hint-part}'
 
-task make-draft-hole-statement
+task make-draft-hole-expression
   mark private
   take original-span, like span
   take failure, like draft-failure
+  take existing-type, like maybe, like node-type
   take state, like draft-walk-state
-  like statement
+  like expression
 
   firm existing-file, span-file-text(original-span)
   flex resolved-file, existing-file
@@ -281,7 +304,7 @@ task make-draft-hole-statement
     make expression.hole
       bind name, 'draft-hole'
       bind span, hole-span
-      bind type, make none
+      bind type, existing-type
       bind deferred, true
       bind place-row, 0
       bind hole-code, failure.code
@@ -291,11 +314,53 @@ task make-draft-hole-statement
   save state.hole-count, add(state.hole-count, 1)
   state.replaced-locations.push(format-hole-location(resolved-file, hole-span.start.line))
 
+  back hole-expression
+
+task make-draft-hole-statement
+  mark private
+  take original-span, like span
+  take failure, like draft-failure
+  take state, like draft-walk-state
+  like statement
+
+  firm hole-expression, make-draft-hole-expression(original-span, failure, make none, state)
+
   back
     make statement.expression
       bind expr, hole-expression
-      bind span, hole-span
+      bind span, expression-span(hole-expression)
       bind place-row, 0
+
+task lookup-statement-or-expression-failure
+  mark private
+  take statement-range, like span
+  take expression-range, like span
+  take index, like draft-index
+  like maybe, like draft-failure
+
+  sift lookup-failure(expression-range, index)
+    case some
+      take matched
+      back
+        make some
+          bind value, matched
+    case none
+      back lookup-failure(statement-range, index)
+
+task choose-preserved-type
+  mark private
+  take primary, like maybe, like node-type
+  take fallback, like maybe, like node-type
+  like maybe, like node-type
+
+  sift primary
+    case some
+      take known
+      back
+        make some
+          bind value, known
+    case none
+      back fallback
 
 task rewrite-statements
   mark private
@@ -459,6 +524,32 @@ task rewrite-statements
             save node.catch
               make some
                 bind value, clause
+            rewritten.push(node)
+          case none
+            rewritten.push(node)
+
+      # Preserve binding and assignment statements when lowering a
+      # failing initializer/value expression so downstream statements
+      # keep the local binding in scope with its inferred type.
+      case let
+        firm init-span, expression-span(init)
+
+        sift lookup-statement-or-expression-failure(span, init-span, state.index)
+          case some
+            take failure
+            firm preserved-type, choose-preserved-type(expression-type(init), type)
+            save node.init, make-draft-hole-expression(init-span, failure, preserved-type, state)
+            rewritten.push(node)
+          case none
+            rewritten.push(node)
+
+      case assign
+        firm value-span, expression-span(value)
+
+        sift lookup-statement-or-expression-failure(span, value-span, state.index)
+          case some
+            take failure
+            save node.value, make-draft-hole-expression(value-span, failure, expression-type(value), state)
             rewritten.push(node)
           case none
             rewritten.push(node)

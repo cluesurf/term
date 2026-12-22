@@ -57,7 +57,6 @@ load @term/base/path
 load @term/base/file/blocking
   find exists, name path-exists
   find read, name read-file-text
-  find list, name list-directory
 
 load @term/base/json
   find parse, name json-parse
@@ -99,18 +98,8 @@ load @term/command/work/tool/show-command
 
 load @term/command/work/build/role-reading
   find role-reader
-  find make-role-reader
   find role-of
   find lean-of
-
-load @term/command/work/build/project/resolving
-  find make-project-resolver
-
-load @term/command/work/build/project/compiling
-  find project-request
-
-load @term/command/work/build/project/search
-  find modules-exporting
 
 load @term/command/work/build/input
   find buildable
@@ -138,7 +127,14 @@ load @term/compiler/parser/diagnostic
 
 load @term/compiler/lint/lint-lines
   find lint-finding
+  find lint-setting
   find text-edit
+
+load @term/compiler/lint/rule/check-dispatch
+  find lint-program
+
+load @term/compiler/check/hold/reach
+  find failed-obligation
 
 load @term/command/context-slice
   find written-name
@@ -158,9 +154,37 @@ load @term/compiler/compile/node
 load @term/compiler/compile/type-text
   find show-type
 
-load @term/compiler/compile/program/entry
-  find compile-result
-  find compile-text
+load ./lsp-cache
+  find daemon-cache
+  find open-document-overlay
+  find member-completion-entry
+  find make-daemon-cache
+  find reset-daemon-workspace
+  find invalidate-workspace-caches
+  find refresh-project-resolver
+  find cached-workspace-files
+  find cached-modules-exporting
+  find compile-with-daemon-cache
+  find paths-refer-same-file
+  find resolve-member-receiver-type
+  find collect-closure-member-completions
+
+load ./lsp-fixes
+  find extract-code-action-only-kinds
+  find code-action-kind-allowed
+  find attach-diagnostic-fixes-metadata
+  find extract-repair-quickfix-actions
+  find build-fix-all-action
+
+load ./lsp-proof
+  find hole-scope-candidate
+  find extract-document-obligations
+  find document-rule-count
+  find build-proof-state-json
+  find build-proof-goal-json
+  find build-rule-hover-markdown
+  find build-hold-hover-json
+  find build-typed-hole-hover-json
 
 # ---- Public Forms ----
 
@@ -217,6 +241,16 @@ form lsp-document, mark shared
     fall ''
   link last-tokens, like list, like number
     fall make list
+  link closure-program, like list, like statement
+    fall make list
+  link obligation-total, like number
+    fall 0
+  link obligation-proven, like number
+    fall 0
+  link failed-obligations, like list, like failed-obligation
+    fall make list
+  link draft-notes, like list, like diagnostic
+    fall make list
 
 # Incremental stdio Content-Length reader holding trailing
 # partial bytes.
@@ -272,6 +306,7 @@ form native-lsp, mark shared
     fall 0
   link workspace-folders, like list, like text
     fall make list
+  link cache, like daemon-cache
 
 # ---- 1. Content-Length Wire Framing ----
 
@@ -1314,7 +1349,9 @@ task extract-document-symbols
   mark private
 
   flex lines, split(content, '\n')
-  flex collector, make symbol-collector, bind items, make list
+  flex collector
+    make symbol-collector
+      bind items, make list
 
   walk program
     take current, like statement
@@ -1683,43 +1720,98 @@ task extract-document-symbols
   back collector.items
 
 task filter-document-statements
+  mark private
   take program, like list, like statement
   take target-file, like text
   like list, like statement
-  mark private
 
-  flex own, make list
+  flex own, like list, like statement
+    make list
 
   walk program
     take current, like statement
-    flex location, statement-span(current)
+    firm location, statement-span(current)
 
     sift location.file
       case some
         take origin-file
-
-        fork test
+        firm matches-target
           or
-            is-equal(origin-file, target-file)
             is-equal(origin-file, '')
-          hold
-            own.push(current)
+            paths-refer-same-file(origin-file, target-file)
+
+        case matches-target
+          own.push(current)
 
       case none
         own.push(current)
 
   back own
 
+task collect-open-overlays
+  mark private
+  take server, like native-lsp
+  like list, like open-document-overlay
+
+  flex overlays, like list, like open-document-overlay
+    make list
+
+  walk keys(server.documents)
+    take uri
+    firm open-document, server.documents.get(uri)
+
+    overlays.push
+      make open-document-overlay
+        bind file-path, open-document.file-path
+        bind content, open-document.content
+
+  back overlays
+
+task restore-draft-error-severity
+  mark private
+  take item, like diagnostic
+  like diagnostic
+
+  back
+    make diagnostic
+      bind code, item.code
+      bind rule, item.rule
+      bind name, item.name
+      bind message, item.message
+      bind file, item.file
+      bind span, item.span
+      bind markers, item.markers
+      bind hint, item.hint
+      bind severity, make error
+      bind fixes, item.fixes
+
+task push-unique-diagnostic
+  mark private
+  take target, like list, like diagnostic
+  take seen
+    like hash
+      like text
+      like boolean
+  take item, like diagnostic
+  like void
+
+  firm key
+    '{item.code}:{item.span.start.line}:{item.span.start.column}:{item.message}'
+
+  case not(seen.has(key))
+    seen.set(key, true)
+    target.push(item)
+
 task analyze-document
+  mark private
   take server, like native-lsp
   take document, like lsp-document
   like void
-  mark private
 
-  fork test, document.analyzed
-    hold back
+  case document.analyzed
+    back
 
-  flex reader, make-role-reader(server.workspace-root)
+  firm reader, server.cache.role-reader
   flex role-name, ''
 
   sift role-of(reader, document.file-path)
@@ -1730,7 +1822,7 @@ task analyze-document
       save role-name, ''
 
   flex compiled-text, document.content
-  flex built, buildable(document.file-path, document.content, role-name)
+  firm built, buildable(document.file-path, document.content, role-name)
 
   sift built
     case refused
@@ -1739,58 +1831,123 @@ task analyze-document
       take text, name unit-text
       save compiled-text, unit-text
 
-  flex resolver
-    make-project-resolver(server.workspace-root, 'node', server.workspace-root)
-  flex request, project-request(document.file-path, compiled-text, resolver, reader)
-  save request.optimize, false
-  flex compiled, compile-text(request)
-  flex diagnostics, make list
-  flex own-program, make list
+  firm overlays, collect-open-overlays(server)
+  firm compiled
+    compile-with-daemon-cache
+      bind cache, server.cache
+      bind file-path, document.file-path
+      bind compiled-text, compiled-text
+      bind overlays, overlays
+  flex diagnostics, like list, like diagnostic
+    make list
+  flex seen-diagnostics
+    like hash
+      like text
+      like boolean
+    make hash
+  flex own-program, like list, like statement
+    make list
+  flex closure-program, like list, like statement
+    make list
 
-  fork test, compiled.ok
-    hold
+  fork
+    case compiled.ok
       save document.typed, true
+      save closure-program, compiled.program
       save own-program, filter-document-statements(compiled.program, document.file-path)
 
       walk compiled.warnings
         take item, like diagnostic
-
-        fork test
+        firm belongs
           or
-            is-equal(item.file, document.file-path)
             is-equal(item.file, '')
-          hold
-            diagnostics.push(place-problem(built, item).diagnostic)
+            paths-refer-same-file(item.file, document.file-path)
+
+        case belongs
+          push-unique-diagnostic
+            bind target, diagnostics
+            bind seen, seen-diagnostics
+            bind item, place-problem(built, item).diagnostic
     miss
       save document.typed, false
 
       walk compiled.diagnostics
         take item, like diagnostic
-
-        fork test
+        firm belongs
           or
-            is-equal(item.file, document.file-path)
             is-equal(item.file, '')
-          hold
-            diagnostics.push(place-problem(built, item).diagnostic)
+            paths-refer-same-file(item.file, document.file-path)
 
-  flex role-setting, role-value-for(reader, document.file-path)
-  flex lean-setting, lean-of(reader, document.file-path)
-  flex parsed-analysis
-    analyze
-      make token-source
-        bind file, document.file-path
-        bind text, document.content
-      role-setting
-      lean-setting
-      empty-view-catalog()
+        case belongs
+          push-unique-diagnostic
+            bind target, diagnostics
+            bind seen, seen-diagnostics
+            bind item, place-problem(built, item).diagnostic
+
+  # Draft mode defers non-safety errors and proof refutations onto
+  # `compiled.draft-notes` so the rest of the file stays typed;
+  # surface them back as editor diagnostics with error severity.
+  walk compiled.draft-notes
+    take note-item, like diagnostic
+    firm note-belongs
+      or
+        is-equal(note-item.file, '')
+        paths-refer-same-file(note-item.file, document.file-path)
+
+    case note-belongs
+      firm placed-note, place-problem(built, note-item).diagnostic
+      firm restored, restore-draft-error-severity(placed-note)
+
+      push-unique-diagnostic
+        bind target, diagnostics
+        bind seen, seen-diagnostics
+        bind item, restored
+
+  firm obligations, extract-document-obligations(compiled)
+
+  save document.obligation-total, obligations.total
+  save document.obligation-proven, obligations.proven
+  save document.failed-obligations, obligations.failed
+  save document.draft-notes, compiled.draft-notes
+  save document.closure-program, closure-program
+
+  firm lean-setting, lean-of(reader, document.file-path)
   flex symbol-program, own-program
-
-  fork test
+  flex findings, like list, like lint-finding
+    make list
+  firm needs-fallback-analyze
     or
       is-equal(symbol-program.length, 0)
       is-unequal(compiled-text, document.content)
-    hold
+      is-equal(role-name, 'view')
+      is-equal(role-name, 'mill')
+
+  fork
+    case not(needs-fallback-analyze)
+      case server.configuration.lint-enable
+        firm direct-lint-setting
+          make lint-setting
+            bind severity, make none
+            bind suppress, make none
+            bind lean, make some, lean-setting
+
+        save findings
+          lint-program
+            bind program, symbol-program
+            bind file, document.file-path
+            bind source, document.content
+            bind setting, direct-lint-setting
+    miss
+      firm role-setting, role-value-for(reader, document.file-path)
+      firm parsed-analysis
+        analyze
+          make token-source
+            bind file, document.file-path
+            bind text, document.content
+          role-setting
+          lean-setting
+          empty-view-catalog()
+
       sift parsed-analysis.program
         case some
           take milled
@@ -1798,11 +1955,8 @@ task analyze-document
         case none
           skip-empty()
 
-  flex findings, make list
-
-  fork test, server.configuration.lint-enable
-    hold
-      save findings, apply-lint(parsed-analysis.held, empty-lint-options())
+      case server.configuration.lint-enable
+        save findings, apply-lint(parsed-analysis.held, empty-lint-options())
 
   save document.diagnostics, diagnostics
   save document.lint-findings, findings
@@ -1836,6 +1990,7 @@ task diagnostic-to-lsp-json
 
   flex metadata, json-object()
   save metadata, json-set(metadata, 'name', json-text(item.name))
+  save metadata, attach-diagnostic-fixes-metadata(metadata, item)
   flex record, json-object()
   save record, json-set(record, 'range', span-to-range-json(item.span))
   save record
@@ -2191,26 +2346,79 @@ task find-symbol-for-cursor
 
 # ---- 5. LSP Feature Providers ----
 
+task build-hole-scope-candidates
+  mark private
+  take document, like lsp-document
+  like list, like hole-scope-candidate
+
+  flex candidates, like list, like hole-scope-candidate
+    make list
+
+  walk document.symbols
+    take record, like lsp-symbol-record
+
+    candidates.push
+      make hole-scope-candidate
+        bind name, record.name
+        bind kind, record.kind
+        bind owner, record.owner
+        bind type-name, record.type-name
+        bind detail, record.detail
+
+  back candidates
+
 task provide-hover
+  mark private
   take server, like native-lsp
   take document, like lsp-document
   take line-number, like number
   take character, like number
   like dynamic
-  mark private
 
   analyze-document(server, document)
 
-  flex word, word-at-position(document.content, line-number, character)
+  firm word, word-at-position(document.content, line-number, character)
+  firm owner-name, enclosing-task-name(document, line-number)
+  firm scope-candidates, build-hole-scope-candidates(document)
+
+  # Prioritize explicit typed `hole` hover before symbol lookup so
+  # `hole` shows its expected type and in-scope candidates.
+  case is-equal(word.text, 'hole')
+    firm explicit-hole-hover
+      build-typed-hole-hover-json
+        bind program, document.program
+        bind diagnostics, document.diagnostics
+        bind scope-candidates, scope-candidates
+        bind owner-name, owner-name
+        bind word-text, word.text
+        bind line-number, line-number
+        bind character, character
+
+    sift explicit-hole-hover
+      case some
+        take hole-hover
+        back hole-hover
+      case none
+        skip-empty()
 
   sift find-symbol-for-cursor(document, word, line-number)
     case some
       take record
       flex markdown, '```term\n{record.detail}\n```'
 
-      fork test, is-unequal(record.documentation, '')
-        hold
-          save markdown, '{markdown}\n\n{record.documentation}'
+      case is-unequal(record.documentation, '')
+        save markdown, '{markdown}\n\n{record.documentation}'
+
+      case is-equal(record.kind, 'rule')
+        firm proof-markdown
+          build-rule-hover-markdown
+            bind rule-name, record.name
+            bind program, document.program
+            bind diagnostics, document.diagnostics
+            bind failed-obligations, document.failed-obligations
+
+        case is-unequal(proof-markdown, '')
+          save markdown, '{markdown}\n\n{proof-markdown}'
 
       flex contents, json-object()
       save contents, json-set(contents, 'kind', json-text('markdown'))
@@ -2225,7 +2433,37 @@ task provide-hover
       back hover-result
 
     case none
-      back json-null()
+      firm draft-hole-hover
+        build-typed-hole-hover-json
+          bind program, document.program
+          bind diagnostics, document.diagnostics
+          bind scope-candidates, scope-candidates
+          bind owner-name, owner-name
+          bind word-text, word.text
+          bind line-number, line-number
+          bind character, character
+
+      sift draft-hole-hover
+        case some
+          take hole-hover
+          back hole-hover
+        case none
+          skip-empty()
+
+      firm hold-hover-option
+        build-hold-hover-json
+          bind program, document.program
+          bind diagnostics, document.diagnostics
+          bind failed-obligations, document.failed-obligations
+          bind line-number, line-number
+          bind character, character
+
+      sift hold-hover-option
+        case some
+          take hold-hover
+          back hold-hover
+        case none
+          back json-null()
 
 task file-path-to-uri
   take file-path, like text
@@ -2330,69 +2568,11 @@ task collect-relative-import-paths
 
   back targets
 
-task scan-workspace-files-bounded
-  mark roam
-  take folder, like text
-  take depth, like number
-  take collected, like list, like text
-  take limit, like number
-  like void
-  mark private
-
-  fork test
-    or
-      is-equal(folder, '')
-      is-above(depth, 4)
-      is-minimum(collected.length, limit)
-      not(path-exists(folder))
-    hold back
-
-  fork
-    mark unsafe
-    walk list-directory(folder)
-      take entry
-
-      fork test, is-minimum(collected.length, limit)
-        hold halt
-
-      firm name, entry.name
-
-      fork test
-        or
-          is-equal(name, 'node_modules')
-          is-equal(name, '.git')
-          is-equal(name, 'host')
-          is-equal(name, '.base')
-          is-equal(name, 'tmp')
-          is-equal(name, 'target')
-          is-equal(name, 'link')
-        hold turn next
-
-      firm full-path, path-join(folder, name)
-
-      sift entry.kind
-        case directory
-          scan-workspace-files-bounded(full-path, add(depth, 1), collected, limit)
-
-        case file
-          fork test
-            or
-              ends-with(name, '.term')
-              ends-with(name, '.tree')
-            hold
-              collected.push(full-path)
-
-        miss skip-empty()
-
-  halt take
-    take problem
-    skip-empty()
-
 task collect-workspace-documents
+  mark private
   take server, like native-lsp
   take primary, like lsp-document
   like list, like lsp-document
-  mark private
 
   flex documents, like list, like lsp-document
     make list
@@ -2408,41 +2588,37 @@ task collect-workspace-documents
   walk keys(server.documents)
     take uri
 
-    fork test, not(seen.has(uri))
-      hold
-        seen.set(uri, true)
-        documents.push(server.documents.get(uri))
+    case not(seen.has(uri))
+      seen.set(uri, true)
+      documents.push(server.documents.get(uri))
 
   walk collect-relative-import-paths(primary)
     take target-path
     firm target-uri, file-path-to-uri(target-path)
-    fork test, not(seen.has(target-uri))
-      hold
-        sift lookup-or-load-document(server, target-uri)
-          case some
-            take loaded
-            seen.set(loaded.uri, true)
-            documents.push(loaded)
-          case none
-            skip-empty()
 
-  flex scanned, like list, like text
-    make list
+    case not(seen.has(target-uri))
+      sift lookup-or-load-document(server, target-uri)
+        case some
+          take loaded
+          seen.set(loaded.uri, true)
+          documents.push(loaded)
+        case none
+          skip-empty()
 
-  scan-workspace-files-bounded(server.workspace-root, 0, scanned, 128)
+  firm scanned, cached-workspace-files(server.cache)
 
   walk scanned
     take file-path
     firm file-uri, file-path-to-uri(file-path)
-    fork test, not(seen.has(file-uri))
-      hold
-        sift lookup-or-load-document(server, file-uri)
-          case some
-            take loaded
-            seen.set(loaded.uri, true)
-            documents.push(loaded)
-          case none
-            skip-empty()
+
+    case not(seen.has(file-uri))
+      sift lookup-or-load-document(server, file-uri)
+        case some
+          take loaded
+          seen.set(loaded.uri, true)
+          documents.push(loaded)
+        case none
+          skip-empty()
 
   back documents
 
@@ -2844,10 +3020,7 @@ task provide-workspace-symbol
     seen.set(uri, true)
     documents.push(server.documents.get(uri))
 
-  flex scanned, like list, like text
-    make list
-
-  scan-workspace-files-bounded(server.workspace-root, 0, scanned, 128)
+  firm scanned, cached-workspace-files(server.cache)
 
   walk scanned
     take file-path
@@ -2963,7 +3136,8 @@ task provide-signature-help
     hook hold
       save name-start, subtract(name-start, 1)
 
-  firm callee-name, slice-runes(row-runes, name-start, name-end)
+  firm callee-name
+    slice-runes(row-runes, name-start, name-end)
 
   fork test, is-equal(callee-name, '')
     hold back json-null()
@@ -3187,6 +3361,7 @@ task provide-code-lens
   flex lenses, json-array()
   firm proof-state, provide-proof-state(server, document, false, 0, 0)
   firm proof-goals, json-field(proof-state, 'goals')
+  firm workspace-documents, collect-workspace-documents(server, document)
 
   walk document.symbols
     take record, like lsp-symbol-record
@@ -3242,7 +3417,7 @@ task provide-code-lens
           miss
             flex total-references, 0
 
-            walk collect-workspace-documents(server, document)
+            walk workspace-documents
               take candidate
               firm hits, find-word-occurrences-in-document(candidate, record.name)
               save total-references, add(total-references, hits.length)
@@ -3688,139 +3863,238 @@ task term-keywords-list
 
   back keywords
 
+task extract-receiver-chain
+  mark private
+  take content, like text
+  take line-number, like number
+  take character, like number
+  take word, like cursor-word
+  like list, like text
+
+  flex segments, like list, like text
+    make list
+  firm line-text, line-at-index(content, line-number)
+  firm runes, to-runes(line-text)
+
+  case is-equal(runes.length, 0)
+    back segments
+
+  flex dot-index, subtract(word.start-column, 1)
+  flex clamped-cursor, clamp-non-negative(character)
+
+  case is-above(clamped-cursor, runes.length)
+    save clamped-cursor, runes.length
+
+  firm cursor-after-dot
+    and
+      is-equal(word.text, '')
+      is-above(clamped-cursor, 0)
+      is-equal(get(runes, subtract(clamped-cursor, 1)), 46)
+
+  case cursor-after-dot
+    save dot-index, subtract(clamped-cursor, 1)
+
+  firm has-dot
+    and
+      is-minimum(dot-index, 1)
+      is-below(dot-index, runes.length)
+      is-equal(get(runes, dot-index), 46)
+
+  case not(has-dot)
+    back segments
+
+  flex reversed, like list, like text
+    make list
+  flex segment-end, dot-index
+
+  walk case, is-above(segment-end, 0)
+    flex segment-start, segment-end
+
+    walk case, and(is-above(segment-start, 0), is-identifier-rune(get(runes, subtract(segment-start, 1))))
+      save segment-start, subtract(segment-start, 1)
+
+    case is-equal(segment-start, segment-end)
+      halt
+
+    reversed.push(slice-runes(runes, segment-start, segment-end))
+
+    firm previous-dot
+      and
+        is-minimum(segment-start, 2)
+        is-equal(get(runes, subtract(segment-start, 1)), 46)
+
+    fork
+      case previous-dot
+        save segment-end, subtract(segment-start, 1)
+      miss
+        halt
+
+  flex copy-index, subtract(reversed.length, 1)
+
+  walk case, is-minimum(copy-index, 0)
+    segments.push(reversed.get(copy-index))
+    save copy-index, subtract(copy-index, 1)
+
+  back segments
+
 task provide-completion
+  mark private
   take server, like native-lsp
   take document, like lsp-document
   take line-number, like number
   take character, like number
   like dynamic
-  mark private
 
   analyze-document(server, document)
 
-  flex word, word-at-position(document.content, line-number, character)
-  flex owner-name, enclosing-task-name(document, line-number)
+  firm word, word-at-position(document.content, line-number, character)
+  firm owner-name, enclosing-task-name(document, line-number)
+  firm receiver-chain, extract-receiver-chain(document.content, line-number, character, word)
   flex items, json-array()
-  flex seen, make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
 
-  # Member completion after `receiver.`
-  fork test, is-unequal(word.receiver, '')
-    hold
-      flex receiver-type, ''
+  # Member completion after `receiver.` or `a.b.`: resolve receiver
+  # type from typed AST (`expression-type` on `member.target`) and
+  # dotted chains across closure forms, falling back to local
+  # `document.symbols` when untyped.
+  firm is-member-completion
+    or
+      is-unequal(word.receiver, '')
+      is-above(receiver-chain.length, 0)
 
+  case is-member-completion
+    flex receiver-type
+      resolve-member-receiver-type
+        bind program, document.program
+        bind closure-program, document.closure-program
+        bind line-number, line-number
+        bind character, character
+        bind receiver-chain, receiver-chain
+        bind owner-name, owner-name
+
+    case and(is-equal(receiver-type, ''), is-unequal(word.receiver, ''))
       walk document.symbols
         take record, like lsp-symbol-record
 
-        fork test
-          and
-            is-equal(record.name, word.receiver)
-            is-equal(record.owner, owner-name)
-          hold
+        case and(is-equal(record.name, word.receiver), is-equal(record.owner, owner-name))
+          save receiver-type, record.type-name
+
+      case is-equal(receiver-type, '')
+        walk document.symbols
+          take record, like lsp-symbol-record
+
+          case and(is-equal(record.name, word.receiver), is-equal(record.owner, ''))
             save receiver-type, record.type-name
 
-      fork test, is-equal(receiver-type, '')
-        hold
-          walk document.symbols
-            take record, like lsp-symbol-record
+    case is-unequal(receiver-type, '')
+      firm search-program
+        fork
+          case is-above(document.closure-program.length, 0)
+            document.closure-program
+          miss
+            document.program
 
-            fork test
-              and
-                is-equal(record.name, word.receiver)
-                is-equal(record.owner, '')
-              hold
-                save receiver-type, record.type-name
+      walk collect-closure-member-completions(search-program, receiver-type, word.text)
+        take member-entry, like member-completion-entry
 
-      fork test, is-unequal(receiver-type, '')
-        hold
-          walk document.symbols
-            take record, like lsp-symbol-record
+        case not(seen.has(member-entry.label))
+          seen.set(member-entry.label, true)
+          save items
+            json-push
+              items
+              make-completion-item(member-entry.label, member-entry.kind, member-entry.detail)
 
-            fork test
-              and
-                is-equal(record.kind, 'field')
-                and
-                  is-equal(record.owner, receiver-type)
-                  or(is-equal(word.text, ''), starts-with(record.name, word.text))
-              hold
-                fork test, not(contains(seen, record.name))
-                  hold
-                    seen.push(record.name)
-
-                    save items
-                      json-push items
-                        make-completion-item(record.name, 5, record.detail)
-
-      flex member-list, json-object()
-      save member-list, json-set(member-list, 'isIncomplete', json-boolean(false))
-
-      back json-set(member-list, 'items', items)
-
-  # In-scope parameters and locals of enclosing task.
-  fork test, is-unequal(owner-name, '')
-    hold
       walk document.symbols
         take record, like lsp-symbol-record
-
-        fork test
+        firm is-member-kind
+          or
+            is-equal(record.kind, 'field')
+            is-equal(record.kind, 'method')
+        firm prefix-matches
+          or
+            is-equal(word.text, '')
+            starts-with(record.name, word.text)
+        firm member-matches
           and
-            is-equal(record.owner, owner-name)
-            or(is-equal(word.text, ''), starts-with(record.name, word.text))
-          hold
-            fork test, not(contains(seen, record.name))
-              hold
-                seen.push(record.name)
+            is-member-kind
+            is-equal(record.owner, receiver-type)
+            prefix-matches
 
-                save items
-                  json-push items
-                    make-completion-item(record.name, completion-kind-for-symbol(record.kind), record.detail)
+        case and(member-matches, not(seen.has(record.name)))
+          seen.set(record.name, true)
+          flex completion-kind, 5
+
+          case is-equal(record.kind, 'method')
+            save completion-kind, 2
+
+          save items
+            json-push
+              items
+              make-completion-item(record.name, completion-kind, record.detail)
+
+    flex member-list, json-object()
+    save member-list, json-set(member-list, 'isIncomplete', json-boolean(false))
+
+    back json-set(member-list, 'items', items)
+
+  # In-scope parameters and locals of enclosing task.
+  case is-unequal(owner-name, '')
+    walk document.symbols
+      take record, like lsp-symbol-record
+      firm local-matches
+        and
+          is-equal(record.owner, owner-name)
+          or(is-equal(word.text, ''), starts-with(record.name, word.text))
+
+      case and(local-matches, not(seen.has(record.name)))
+        seen.set(record.name, true)
+        save items
+          json-push
+            items
+            make-completion-item(record.name, completion-kind-for-symbol(record.kind), record.detail)
 
   # Top-level symbols in this document.
   walk document.symbols
     take record, like lsp-symbol-record
-
-    fork test
+    firm top-matches
       and
         is-equal(record.owner, '')
         or(is-equal(word.text, ''), starts-with(record.name, word.text))
-      hold
-        fork test, not(contains(seen, record.name))
-          hold
-            seen.push(record.name)
 
-            save items
-              json-push items
-                make-completion-item(record.name, completion-kind-for-symbol(record.kind), record.detail)
+    case and(top-matches, not(seen.has(record.name)))
+      seen.set(record.name, true)
+      save items
+        json-push
+          items
+          make-completion-item(record.name, completion-kind-for-symbol(record.kind), record.detail)
 
   # Variants in this document.
   walk document.symbols
     take record, like lsp-symbol-record
-
-    fork test
+    firm variant-matches
       and
         is-equal(record.kind, 'variant')
         or(is-equal(word.text, ''), starts-with(record.name, word.text))
-      hold
-        fork test, not(contains(seen, record.name))
-          hold
-            seen.push(record.name)
 
-            save items
-              json-push(items, make-completion-item(record.name, 20, record.detail))
+    case and(variant-matches, not(seen.has(record.name)))
+      seen.set(record.name, true)
+      save items, json-push(items, make-completion-item(record.name, 20, record.detail))
 
   # Term language keywords.
   walk term-keywords-list()
     take keyword
-
-    fork test
+    firm keyword-matches
       or
         is-equal(word.text, '')
         starts-with(keyword, word.text)
-      hold
-        fork test, not(contains(seen, keyword))
-          hold
-            seen.push(keyword)
 
-            save items, json-push(items, make-completion-item(keyword, 14, 'keyword'))
+    case and(keyword-matches, not(seen.has(keyword)))
+      seen.set(keyword, true)
+      save items, json-push(items, make-completion-item(keyword, 14, 'keyword'))
 
   flex result, json-object()
   save result, json-set(result, 'isIncomplete', json-boolean(false))
@@ -3836,7 +4110,7 @@ task provide-formatting
   fork test, not(server.configuration.format-enable)
     hold back json-array()
 
-  flex reader, make-role-reader(server.workspace-root)
+  firm reader, server.cache.role-reader
   flex role-setting, role-value-for(reader, document.file-path)
   flex lean-setting, lean-of(reader, document.file-path)
   flex parsed-analysis
@@ -4249,7 +4523,9 @@ task provide-inlay-hints
 
       miss skip-empty()
 
-  flex collector, make hint-collector, bind items, make list
+  flex collector
+    make hint-collector
+      bind items, make list
 
   collect-inlay-hints-from-statements
     bind statements, document.program
@@ -4499,304 +4775,221 @@ task provide-semantic-tokens-delta
   back json-set(full-result, 'data', number-list-to-json(after))
 
 task provide-code-actions
+  mark private
   take server, like native-lsp
   take document, like lsp-document
   take range-start-line, like number
   take range-end-line, like number
+  take only-kinds, like list, like text
   like dynamic
-  mark private
 
   analyze-document(server, document)
 
   flex actions, json-array()
-  flex seen-titles, make list
-  flex root-directory, server.workspace-root
-  flex export-finder
+  flex seen-titles
+    like hash
+      like text
+      like boolean
+    make hash
+  firm daemon, server.cache
+  firm export-finder
     task
       take symbol-name, like text
       like list, like text
 
-      flex found, make list
-      walk modules-exporting(root-directory, symbol-name)
-        take entry
-        found.push(entry.import-path)
+      back cached-modules-exporting(daemon, symbol-name)
 
-      back found
+  case code-action-kind-allowed(only-kinds, 'quickfix')
+    walk extract-repair-quickfix-actions(document.uri, document.content, range-start-line, range-end-line, seen-titles)
+      take repair-action
+      save actions, json-push(actions, repair-action)
 
-  walk document.diagnostics
-    take item, like diagnostic
+    walk document.diagnostics
+      take item, like diagnostic
+      firm diagnostic-overlaps
+        ranges-overlap
+          item.span.start.line
+          item.span.end.line
+          range-start-line
+          range-end-line
 
-    fork test
-      ranges-overlap item.span.start.line
-        item.span.end.line
-        range-start-line
-        range-end-line
-      hold
+      case diagnostic-overlaps
         walk fixes-of(item, document.content, true, export-finder)
           take repair, like fix
 
-          fork test, not(contains(seen-titles, repair.title))
-            hold
-              seen-titles.push(repair.title)
+          case not(seen-titles.has(repair.title))
+            seen-titles.set(repair.title, true)
 
+            flex text-edits, json-array()
+
+            walk repair.edits
+              take replacement, like edit
+              flex edit-json, json-object()
+              save edit-json
+                json-set(edit-json, 'range', span-to-range-json(replacement.span))
+              save edit-json
+                json-set(edit-json, 'newText', json-text(replacement.text))
+              save text-edits, json-push(text-edits, edit-json)
+
+            flex changes, json-object()
+            save changes, json-set(changes, document.uri, text-edits)
+            flex workspace-edit, json-object()
+            save workspace-edit, json-set(workspace-edit, 'changes', changes)
+            flex action, json-object()
+            save action, json-set(action, 'title', json-text(repair.title))
+            save action, json-set(action, 'kind', json-text('quickfix'))
+            save action, json-set(action, 'isPreferred', json-boolean(repair.sure))
+            save action, json-set(action, 'edit', workspace-edit)
+            save actions, json-push(actions, action)
+
+    walk document.lint-findings
+      take finding, like lint-finding
+      firm lint-overlaps
+        ranges-overlap
+          finding.span.start.line
+          finding.span.end.line
+          range-start-line
+          range-end-line
+
+      case lint-overlaps
+        sift finding.fix
+          case some
+            take repair-edit
+            firm title, 'Fix {finding.code}: {finding.rule}'
+
+            case not(seen-titles.has(title))
+              seen-titles.set(title, true)
+
+              flex edit-json, json-object()
+              save edit-json
+                json-set(edit-json, 'range', span-to-range-json(repair-edit.span))
+              save edit-json
+                json-set(edit-json, 'newText', json-text(repair-edit.text))
               flex text-edits, json-array()
-
-              walk repair.edits
-                take replacement, like edit
-                flex edit-json, json-object()
-                save edit-json
-                  json-set(edit-json, 'range', span-to-range-json(replacement.span))
-                save edit-json
-                  json-set(edit-json, 'newText', json-text(replacement.text))
-                save text-edits, json-push(text-edits, edit-json)
-
+              save text-edits, json-push(text-edits, edit-json)
               flex changes, json-object()
               save changes, json-set(changes, document.uri, text-edits)
               flex workspace-edit, json-object()
               save workspace-edit, json-set(workspace-edit, 'changes', changes)
               flex action, json-object()
-              save action, json-set(action, 'title', json-text(repair.title))
+              save action, json-set(action, 'title', json-text(title))
               save action, json-set(action, 'kind', json-text('quickfix'))
-              save action, json-set(action, 'isPreferred', json-boolean(repair.sure))
+              save action, json-set(action, 'isPreferred', json-boolean(true))
               save action, json-set(action, 'edit', workspace-edit)
               save actions, json-push(actions, action)
-
-  walk document.lint-findings
-    take finding, like lint-finding
-
-    fork test
-      ranges-overlap finding.span.start.line
-        finding.span.end.line
-        range-start-line
-        range-end-line
-      hold
-        sift finding.fix
-          case some
-            take repair-edit
-            flex title, 'Fix {finding.code}: {finding.rule}'
-
-            fork test, not(contains(seen-titles, title))
-              hold
-                seen-titles.push(title)
-
-                flex edit-json, json-object()
-                save edit-json
-                  json-set(edit-json, 'range', span-to-range-json(repair-edit.span))
-                save edit-json
-                  json-set(edit-json, 'newText', json-text(repair-edit.text))
-                flex text-edits, json-array()
-                save text-edits, json-push(text-edits, edit-json)
-                flex changes, json-object()
-                save changes, json-set(changes, document.uri, text-edits)
-                flex workspace-edit, json-object()
-                save workspace-edit, json-set(workspace-edit, 'changes', changes)
-                flex action, json-object()
-                save action, json-set(action, 'title', json-text(title))
-                save action, json-set(action, 'kind', json-text('quickfix'))
-                save action, json-set(action, 'isPreferred', json-boolean(true))
-                save action, json-set(action, 'edit', workspace-edit)
-                save actions, json-push(actions, action)
 
           case none
             skip-empty()
 
+  case code-action-kind-allowed(only-kinds, 'source.fixAll')
+    firm fix-all-option
+      build-fix-all-action
+        bind document-uri, document.uri
+        bind content, document.content
+        bind diagnostics, document.diagnostics
+        bind lint-findings, document.lint-findings
+        bind export-finder, export-finder
+
+    sift fix-all-option
+      case some
+        take fix-all-action
+        save actions, json-push(actions, fix-all-action)
+      case none
+        skip-empty()
+
   back actions
 
-task has-non-proof-errors
-  take diagnostics, like list, like diagnostic
-  like boolean
-  mark private
-
-  walk diagnostics
-    take item, like diagnostic
-
-    fork test, is-equal(item.severity, make error)
-      hold
-        fork test
-          and
-            is-unequal(item.code, 8)
-            is-unequal(item.code, 15)
-          hold back true
-
-  back false
-
 task provide-proof-state
+  mark private
   take server, like native-lsp
   take document, like lsp-document
   take has-cursor, like boolean
   take cursor-line, like number
   take cursor-character, like number
   like dynamic
-  mark private
 
   analyze-document(server, document)
 
-  flex other-errors, has-non-proof-errors(document.diagnostics)
-  flex goals, json-array()
-  flex solved-count, 0
-  flex total-count, 0
-  flex focused-rule, ''
+  back
+    build-proof-state-json
+      bind uri, document.uri
+      bind program, document.program
+      bind diagnostics, document.diagnostics
+      bind obligation-total, document.obligation-total
+      bind obligation-proven, document.obligation-proven
+      bind failed-obligations, document.failed-obligations
+      bind has-cursor, has-cursor
+      bind cursor-line, cursor-line
+      bind cursor-character, cursor-character
 
-  walk document.program
-    take current, like statement
+task provide-proof-goal
+  mark private
+  take server, like native-lsp
+  take document, like lsp-document
+  take cursor-line, like number
+  take cursor-character, like number
+  like dynamic
 
-    sift current
-      case function
-        fork test, or(claim, theorem)
-          hold
-            save total-count, add(total-count, 1)
+  analyze-document(server, document)
 
-            fork test
-              and
-                has-cursor
-                position-inside-span(span, cursor-line, cursor-character)
-              hold
-                save focused-rule, name
+  firm reader, server.cache.role-reader
+  flex role-name, ''
 
-            flex status, 'proved'
-            flex detail, ''
-            flex found-refuted, false
-            flex found-open, false
+  sift role-of(reader, document.file-path)
+    case some
+      take value
+      save role-name, value
+    case none
+      save role-name, ''
 
-            walk document.diagnostics
-              take item, like diagnostic
+  firm lean-flag, lean-of(reader, document.file-path)
 
-              fork test
-                and
-                  is-equal(item.severity, make error)
-                  position-inside-span(span, item.span.start.line, item.span.start.column)
-                hold
-                  fork test
-                    and
-                      is-equal(item.code, 8)
-                      starts-with(item.message, 'this rule is FALSE: at ')
-                    hold
-                      fork test, not(found-refuted)
-                        hold
-                          save found-refuted, true
-                          save status, 'refuted'
-                          save detail, item.message
-                    miss
-                      fork test
-                        or
-                          is-equal(item.code, 8)
-                          is-equal(item.code, 15)
-                        hold
-                          fork test, and(not(found-refuted), not(found-open))
-                            hold
-                              save found-open, true
-                              save status, 'open'
-                              save detail, item.message
+  back
+    build-proof-goal-json
+      bind uri, document.uri
+      bind file-path, document.file-path
+      bind content, document.content
+      bind program, document.program
+      bind diagnostics, document.diagnostics
+      bind failed-obligations, document.failed-obligations
+      bind memo, server.cache.parse-memo
+      bind role-name, role-name
+      bind lean-flag, lean-flag
+      bind cursor-line, cursor-line
+      bind cursor-character, cursor-character
 
-            fork test, and(not(found-refuted), not(found-open))
-              hold
-                fork test, open
-                  hold
-                    save status, 'open'
-                    save detail, 'mark open'
-                  miss
-                    fork test, other-errors
-                      hold
-                        save status, 'open'
-                        save detail, 'not checked: the file has other errors'
-                      miss
-                        save solved-count, add(solved-count, 1)
+task maybe-push-proof-state-notification
+  mark private
+  take server, like native-lsp
+  take document, like lsp-document
+  take outgoing, like list, like text
+  like void
 
-            flex gutter-badge, '○ open'
+  case is-above(document-rule-count(document.program), 0)
+    firm payload, provide-proof-state(server, document, false, 0, 0)
 
-            fork test, is-equal(status, 'proved')
-              hold
-                save gutter-badge, '✓ proved'
-              miss
-                fork test, is-equal(status, 'refuted')
-                  hold
-                    save gutter-badge, '✗ refuted'
+    outgoing.push(json-rpc-notification('term/proofState', payload))
 
-            flex goal-json, json-object()
-            save goal-json, json-set(goal-json, 'name', json-text(name))
-            save goal-json, json-set(goal-json, 'status', json-text(status))
-            save goal-json, json-set(goal-json, 'gutter', json-text(gutter-badge))
+task mark-other-documents-stale
+  mark private
+  take server, like native-lsp
+  take changed-uri, like text
+  like void
 
-            fork test, is-unequal(detail, '')
-              hold
-                save goal-json, json-set(goal-json, 'detail', json-text(detail))
+  walk keys(server.documents)
+    take uri
 
-            fork test, starts-with(detail, 'this rule is FALSE: at ')
-              hold
-                flex tail, substring(detail, 23)
-                firm stop-paren, index-of(tail, ' (')
-
-                fork test, is-minimum(stop-paren, 0)
-                  hold
-                    save tail, substring(tail, 0, stop-paren)
-
-                firm stop-newline, index-of(tail, '\n')
-
-                fork test, is-minimum(stop-newline, 0)
-                  hold
-                    save tail, substring(tail, 0, stop-newline)
-
-                flex bindings-json, json-array()
-                flex plain-parts, make list
-
-                walk split(tail, ',')
-                  take chunk
-                  firm trimmed-chunk, trim(chunk)
-                  firm equals-at, index-of(trimmed-chunk, '=')
-
-                  fork test, is-above(equals-at, 0)
-                    hold
-                      firm variable-name, trim(substring(trimmed-chunk, 0, equals-at))
-                      firm variable-value
-                        trim(substring(trimmed-chunk, add(equals-at, 1)))
-
-                      fork test
-                        and
-                          is-unequal(variable-name, '')
-                          is-unequal(variable-value, '')
-                        hold
-                          flex binding-json, json-object()
-                          save binding-json
-                            json-set(binding-json, 'variable', json-text(variable-name))
-                          save binding-json
-                            json-set(binding-json, 'value', json-text(variable-value))
-                          save bindings-json, json-push(bindings-json, binding-json)
-
-                          plain-parts.push('{variable-name} = {variable-value}')
-
-                fork test, is-above(plain-parts.length, 0)
-                  hold
-                    save goal-json, json-set(goal-json, 'counterexample', bindings-json)
-                    save goal-json
-                      json-set goal-json
-                        'explanation'
-                        json-text('Rule "{name}" fails when {join(plain-parts, ', ')}.')
-
-            save goal-json, json-set(goal-json, 'range', span-to-range-json(span))
-            save goals, json-push(goals, goal-json)
-
-      miss skip-empty()
-
-  flex result, json-object()
-  save result, json-set(result, 'uri', json-text(document.uri))
-  save result, json-set(result, 'goals', goals)
-  save result, json-set(result, 'solved', json-number(to-decimal(solved-count)))
-  save result, json-set(result, 'total', json-number(to-decimal(total-count)))
-  save result
-    json-set(result, 'done', json-boolean(is-equal(solved-count, total-count)))
-
-  fork test, is-unequal(focused-rule, '')
-    hold
-      save result, json-set(result, 'focus', json-text(focused-rule))
-
-  back result
+    case is-unequal(uri, changed-uri)
+      firm other, server.documents.get(uri)
+      save other.analyzed, false
 
 # ---- 6. Lifecycle and JSON-RPC 2.0 Dispatcher ----
 
 # Create a fresh native language server state bound to
 # `workspace-root`.
 task make-native-lsp
-  take workspace-root, like text, fall ''
+  take workspace-root, like text
+    fall ''
   like native-lsp
 
   flex effective-root, workspace-root
@@ -4822,6 +5015,8 @@ task make-native-lsp
       like boolean
     make hash
 
+  firm cache, make-daemon-cache(effective-root)
+
   back
     make native-lsp
       bind workspace-root, effective-root
@@ -4831,6 +5026,7 @@ task make-native-lsp
       bind configuration, configuration
       bind documents, documents
       bind cancelled-requests, cancelled
+      bind cache, cache
 
 task build-initialize-result
   like dynamic
@@ -5025,7 +5221,9 @@ task handle-did-open
       bind symbols, make list
   save server.documents.{uri}, opened
 
+  mark-other-documents-stale(server, uri)
   outgoing.push(publish-diagnostics-message(server, opened))
+  maybe-push-proof-state-notification(server, opened, outgoing)
   back outgoing
 
 task handle-did-change
@@ -5105,11 +5303,12 @@ task handle-did-change
   save document.revision, add(document.revision, 1)
   save document.analyzed, false
 
-  fork test, is-equal(server.configuration.debounce-milliseconds, 0)
-    hold
-      outgoing.push(publish-diagnostics-message(server, document))
+  mark-other-documents-stale(server, uri)
 
-      save document.analyzed-revision, document.revision
+  case is-equal(server.configuration.debounce-milliseconds, 0)
+    outgoing.push(publish-diagnostics-message(server, document))
+    maybe-push-proof-state-notification(server, document, outgoing)
+    save document.analyzed-revision, document.revision
 
   back outgoing
 
@@ -5139,10 +5338,34 @@ task handle-did-save
 
       save document.analyzed, false
 
+      invalidate-workspace-caches(server.cache)
+      mark-other-documents-stale(server, uri)
       outgoing.push(publish-diagnostics-message(server, document))
+      maybe-push-proof-state-notification(server, document, outgoing)
 
     case none
-      skip-empty()
+      invalidate-workspace-caches(server.cache)
+      mark-other-documents-stale(server, uri)
+
+  back outgoing
+
+task handle-did-change-watched-files
+  mark private
+  take server, like native-lsp
+  take parameters, like dynamic
+  like list, like text
+
+  flex outgoing, like list, like text
+    make list
+
+  invalidate-workspace-caches(server.cache)
+
+  walk keys(server.documents)
+    take uri
+    firm document, server.documents.get(uri)
+    save document.analyzed, false
+    outgoing.push(publish-diagnostics-message(server, document))
+    maybe-push-proof-state-notification(server, document, outgoing)
 
   back outgoing
 
@@ -5158,10 +5381,11 @@ task handle-did-close
   fork test, is-equal(uri, '')
     hold back outgoing
 
-  fork test, server.documents.has(uri)
-    hold
-      server.documents.delete(uri)
+  case server.documents.has(uri)
+    server.documents.delete(uri)
 
+  refresh-project-resolver(server.cache)
+  mark-other-documents-stale(server, uri)
   outgoing.push(clear-diagnostics-message(uri))
   back outgoing
 
@@ -5218,12 +5442,15 @@ task handle-did-change-configuration
                       'debounceMs'
                       configuration.debounce-milliseconds
 
+  invalidate-workspace-caches(server.cache)
+
   walk keys(server.documents)
     take uri
     flex document, server.documents.get(uri)
     save document.analyzed, false
 
     outgoing.push(publish-diagnostics-message(server, document))
+    maybe-push-proof-state-notification(server, document, outgoing)
 
   back outgoing
 
@@ -5337,6 +5564,7 @@ task handle-lsp-message
               hold
                 save server.workspace-root, root-path
 
+        reset-daemon-workspace(server.cache, server.workspace-root)
         save server.initialized, true
 
         outgoing.push(json-rpc-result(request-id, build-initialize-result()))
@@ -5360,6 +5588,8 @@ task handle-lsp-message
     fork test, is-equal(method, 'workspace/didChangeConfiguration')
       hold
         back handle-did-change-configuration(server, parameters)
+    case is-equal(method, 'workspace/didChangeWatchedFiles')
+      back handle-did-change-watched-files(server, parameters)
     fork test, not(has-id)
       hold back outgoing
     # Document-scoped requests require a valid URI.
@@ -5802,15 +6032,60 @@ task handle-lsp-message
                 save range-end-line
                   optional-number-field json-field(range-object, 'end'), 'line', 1000000
 
+        firm only-kinds, extract-code-action-only-kinds(parameters)
+
         sift lookup-or-load-document(server, uri)
           case some
             take document
             outgoing.push
-              json-rpc-result(request-id, provide-code-actions(server, document, range-start-line, range-end-line))
+              json-rpc-result
+                request-id
+                provide-code-actions
+                  bind server, server
+                  bind document, document
+                  bind range-start-line, range-start-line
+                  bind range-end-line, range-end-line
+                  bind only-kinds, only-kinds
           case none
             outgoing.push(json-rpc-result(request-id, json-array()))
 
         back outgoing
+    case is-equal(method, '$/term/proofGoal')
+      flex cursor-line, 0
+      flex cursor-character, 0
+
+      case json-has-key(parameters, 'position')
+        firm cursor, json-field(parameters, 'position')
+        save cursor-line, optional-number-field(cursor, 'line', 0)
+        save cursor-character, optional-number-field(cursor, 'character', 0)
+
+      sift lookup-or-load-document(server, uri)
+        case some
+          take document
+          outgoing.push
+            json-rpc-result
+              request-id
+              provide-proof-goal(server, document, cursor-line, cursor-character)
+
+        case none
+          flex empty-goal, json-object()
+          save empty-goal, json-set(empty-goal, 'uri', json-text(uri))
+          save empty-goal
+            json-set(empty-goal, 'line', json-number(to-decimal(cursor-line)))
+          save empty-goal, json-set(empty-goal, 'found', json-boolean(false))
+          save empty-goal, json-set(empty-goal, 'rule', json-text(''))
+          save empty-goal, json-set(empty-goal, 'status', json-text('none'))
+          save empty-goal, json-set(empty-goal, 'locals', json-array())
+          save empty-goal, json-set(empty-goal, 'hypotheses', json-array())
+          save empty-goal, json-set(empty-goal, 'goal', json-text(''))
+          save empty-goal, json-set(empty-goal, 'goals', json-array())
+          save empty-goal, json-set(empty-goal, 'remainingGoals', json-number(to-decimal(0)))
+          save empty-goal, json-set(empty-goal, 'tacticHistory', json-array())
+          save empty-goal, json-set(empty-goal, 'suggestedNextTactic', json-text(''))
+
+          outgoing.push(json-rpc-result(request-id, empty-goal))
+
+      back outgoing
     fork test
       or
         is-equal(method, 'term/proofState')
@@ -5878,7 +6153,8 @@ task write-lsp-frame
 task run-lsp-stdio
   mark async
   mark roam
-  take workspace-root, like text, fall ''
+  take workspace-root, like text
+    fall ''
   like void
 
   flex server, make-native-lsp(workspace-root)
