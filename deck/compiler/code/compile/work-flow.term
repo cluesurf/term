@@ -1,0 +1,1883 @@
+# Declarative `work <name>` task runner and CI pipeline compiler pass.
+#
+# Extracts structured `work-flow-spec` records strictly via the declarative
+# `mine`/`mint` mill (`deck/grammar/code/term/code/work-flow/{mine,mint}.term`)
+# through `run-mine` and `run-mint`, with zero manual CST group walking.
+# Validates DAG acyclicity, computes deterministic topological stage order,
+# checks cron `time` schedules via `@term/grammar/text/schedule`, and verifies
+# `wear` host references and `zone` secret references.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find replace-all
+  find starts-with
+  find substring
+  find to-lower-case
+  find to-upper-case
+
+load @term/grammar/text/schedule/read
+  find parse-schedule
+
+load ../parser/diagnostic
+  find span
+
+load ../parser/token
+  find token-source
+
+load ../parser/tree
+  find node
+  find parse
+  find root-node
+
+load ./mill/generated/grammar
+  find baked-read-text
+
+load ./mill/grammar-text
+  find grammar-of-json
+  find grammar-tables
+
+load ./mill/running
+  find head-word
+  find mine-rule
+  find mint-rule
+  find minted
+  find read-mine-grammar
+  find read-mint-grammar
+  find run-mine
+  find run-mint
+
+load ./minting/reads
+  find at, name work-minted-at
+  find first-at
+  find forms-at
+  find span-of
+  find text-of
+  find word-at
+
+# ---- Exported metadata forms ----
+
+form work-bind-spec
+  link key, like text
+  link value, like text
+  link values, like list, like text
+  link is-list, like boolean
+
+form work-hold-spec
+  link predicate, like text
+  link message, like text
+
+form work-need-spec
+  link target, like text
+  link kind, like text
+  link required, like boolean
+  link hidden, like boolean
+  link fallback, like text
+  link summary, like text
+
+form work-slot-spec
+  link key, like text
+  link value-type, like text
+  link hidden, like boolean
+  link has-default, like boolean
+  link default-value, like text
+  link holds, like list, like work-hold-spec
+
+form work-task-spec
+  link title, like text
+  link summary, like text
+  link command, like text
+  link arguments, like list, like text
+  link calls, like list, like text
+  link binds, like list, like work-bind-spec
+  link needs, like list, like work-need-spec
+  link condition, like text
+  link fallback, like text
+  link continue-on-error, like boolean
+  link holds, like list, like work-hold-spec
+  link notes, like list, like text
+
+form work-stage-spec
+  link title, like text
+  link summary, like text
+  link runner, like text
+  link wears, like list, like text
+  link schedules, like list, like text
+  link triggers, like list, like text
+  link dependencies, like list, like text
+  link needs, like list, like work-need-spec
+  link binds, like list, like work-bind-spec
+  link slots, like list, like work-slot-spec
+  link condition, like text
+  link holds, like list, like work-hold-spec
+  link tasks, like list, like work-task-spec
+  link notes, like list, like text
+
+form work-flow-spec
+  link title, like text
+  link summary, like text
+  link wears, like list, like text
+  link schedules, like list, like text
+  link triggers, like list, like text
+  link binds, like list, like work-bind-spec
+  link slots, like list, like work-slot-spec
+  link needs, like list, like work-need-spec
+  link holds, like list, like work-hold-spec
+  link stages, like list, like work-stage-spec
+  link notes, like list, like text
+  link source-span, like span
+
+form work-validation-issue
+  link code, like text
+  link subject, like text
+  link message, like text
+
+form work-validation-result
+  link ok, like boolean
+  link ordered-stages, like list, like text
+  link worn-hosts, like list, like text
+  link secrets, like list, like text
+  link issues, like list, like work-validation-issue
+
+# ---- Private mill cache ----
+
+form work-grammar-cell, mark shared
+  link tables, like maybe, like grammar-tables
+    need false
+
+firm baked-work-grammar, make work-grammar-cell
+
+# Canonical fallback `mine` rules matching `deck/grammar/code/term/code/work-flow/mine.term`
+# when the baked compiler grammar bundle has not yet been rebaked with `work-flow`.
+task fallback-work-flow-mine-text, mark private
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('mine work-flow')
+  lines.push('  mine term, term work')
+  lines.push('    mine term')
+  lines.push('      site name')
+  lines.push('    mine form, like work-clause')
+  lines.push('      site clause')
+  lines.push('    mine list')
+  lines.push('      mine form, like work-clause')
+  lines.push('        site clause')
+  lines.push('mine work-clause')
+  lines.push('  mine any')
+  lines.push('    mine form, like work-head')
+  lines.push('      site head')
+  lines.push('    mine form, like work-wear')
+  lines.push('      site wear')
+  lines.push('    mine form, like work-time')
+  lines.push('      site time')
+  lines.push('    mine form, like work-mark')
+  lines.push('      site mark')
+  lines.push('    mine form, like work-note')
+  lines.push('      site note')
+  lines.push('    mine form, like work-bind')
+  lines.push('      site bind')
+  lines.push('    mine form, like work-slot')
+  lines.push('      site slot')
+  lines.push('    mine form, like work-need')
+  lines.push('      site need')
+  lines.push('    mine form, like work-want')
+  lines.push('      site want')
+  lines.push('    mine form, like work-hold')
+  lines.push('      site hold')
+  lines.push('    mine form, like work-case')
+  lines.push('      site branch')
+  lines.push('    mine form, like work-miss')
+  lines.push('      site fallback')
+  lines.push('    mine form, like work-stage')
+  lines.push('      site stage')
+  lines.push('mine work-stage')
+  lines.push('  mine term, term flow')
+  lines.push('    mine term')
+  lines.push('      site name')
+  lines.push('    mine list')
+  lines.push('      mine any')
+  lines.push('        mine form, like work-head')
+  lines.push('          site head')
+  lines.push('        mine form, like work-host')
+  lines.push('          site host')
+  lines.push('        mine form, like work-wear')
+  lines.push('          site wear')
+  lines.push('        mine form, like work-time')
+  lines.push('          site time')
+  lines.push('        mine form, like work-mark')
+  lines.push('          site mark')
+  lines.push('        mine form, like work-note')
+  lines.push('          site note')
+  lines.push('        mine form, like work-bind')
+  lines.push('          site bind')
+  lines.push('        mine form, like work-slot')
+  lines.push('          site slot')
+  lines.push('        mine form, like work-need')
+  lines.push('          site need')
+  lines.push('        mine form, like work-want')
+  lines.push('          site want')
+  lines.push('        mine form, like work-hold')
+  lines.push('          site hold')
+  lines.push('        mine form, like work-case')
+  lines.push('          site branch')
+  lines.push('        mine form, like work-miss')
+  lines.push('          site fallback')
+  lines.push('        mine form, like work-task')
+  lines.push('          site task')
+  lines.push('mine work-task')
+  lines.push('  mine term, term task')
+  lines.push('    mine term')
+  lines.push('      site name')
+  lines.push('    mine list')
+  lines.push('      mine any')
+  lines.push('        mine form, like work-head')
+  lines.push('          site head')
+  lines.push('        mine form, like work-tool')
+  lines.push('          site tool')
+  lines.push('        mine form, like work-call')
+  lines.push('          site call')
+  lines.push('        mine form, like work-bind')
+  lines.push('          site bind')
+  lines.push('        mine form, like work-need')
+  lines.push('          site need')
+  lines.push('        mine form, like work-want')
+  lines.push('          site want')
+  lines.push('        mine form, like work-case')
+  lines.push('          site branch')
+  lines.push('        mine form, like work-fall')
+  lines.push('          site fall')
+  lines.push('        mine form, like work-hold')
+  lines.push('          site hold')
+  lines.push('        mine form, like work-mark')
+  lines.push('          site mark')
+  lines.push('        mine form, like work-note')
+  lines.push('          site note')
+  lines.push('mine work-head')
+  lines.push('  mine term, term head')
+  lines.push('    mine text')
+  lines.push('      site text')
+  lines.push('mine work-host')
+  lines.push('  mine term, term host')
+  lines.push('    mine any')
+  lines.push('      mine text')
+  lines.push('        site text')
+  lines.push('      mine term')
+  lines.push('        site word')
+  lines.push('mine work-wear')
+  lines.push('  mine term, term wear')
+  lines.push('    mine term')
+  lines.push('      site name')
+  lines.push('mine work-time')
+  lines.push('  mine term, term time')
+  lines.push('    mine text')
+  lines.push('      site text')
+  lines.push('mine work-mark')
+  lines.push('  mine term, term mark')
+  lines.push('    mine any')
+  lines.push('      mine text')
+  lines.push('        site text')
+  lines.push('      mine term')
+  lines.push('        site word')
+  lines.push('mine work-note')
+  lines.push('  mine term, term note')
+  lines.push('    mine text')
+  lines.push('      site text')
+  lines.push('mine work-bind')
+  lines.push('  mine term, term bind')
+  lines.push('    mine word')
+  lines.push('      site name')
+  lines.push('    mine form, like seed')
+  lines.push('      site value')
+  lines.push('mine work-fall')
+  lines.push('  mine term, term fall')
+  lines.push('    mine form, like seed')
+  lines.push('      site value')
+  lines.push('mine work-tool')
+  lines.push('  mine term, term tool')
+  lines.push('    mine form, like seed')
+  lines.push('      site command')
+  lines.push('    mine list')
+  lines.push('      mine form, like seed')
+  lines.push('        site argument')
+  lines.push('mine work-call')
+  lines.push('  mine term, term call')
+  lines.push('    mine any')
+  lines.push('      mine term')
+  lines.push('        site target')
+  lines.push('      mine text')
+  lines.push('        site target')
+  lines.push('mine work-need')
+  lines.push('  mine term, term need')
+  lines.push('    mine form, like seed')
+  lines.push('      site target')
+  lines.push('    mine list')
+  lines.push('      mine any')
+  lines.push('        mine form, like like')
+  lines.push('          site like')
+  lines.push('        mine form, like work-mark')
+  lines.push('          site mark')
+  lines.push('        mine form, like work-fall')
+  lines.push('          site fall')
+  lines.push('        mine form, like work-note')
+  lines.push('          site note')
+  lines.push('        mine form, like work-bind')
+  lines.push('          site bind')
+  lines.push('mine work-want')
+  lines.push('  mine term, term want')
+  lines.push('    mine form, like seed')
+  lines.push('      site target')
+  lines.push('    mine list')
+  lines.push('      mine any')
+  lines.push('        mine form, like like')
+  lines.push('          site like')
+  lines.push('        mine form, like work-mark')
+  lines.push('          site mark')
+  lines.push('        mine form, like work-fall')
+  lines.push('          site fall')
+  lines.push('        mine form, like work-note')
+  lines.push('          site note')
+  lines.push('        mine form, like work-bind')
+  lines.push('          site bind')
+  lines.push('mine work-slot')
+  lines.push('  mine term, term slot')
+  lines.push('    mine term')
+  lines.push('      site name')
+  lines.push('    mine list')
+  lines.push('      mine any')
+  lines.push('        mine form, like like')
+  lines.push('          site like')
+  lines.push('        mine form, like work-fall')
+  lines.push('          site fall')
+  lines.push('        mine form, like work-mark')
+  lines.push('          site mark')
+  lines.push('        mine form, like work-hold')
+  lines.push('          site hold')
+  lines.push('        mine form, like work-note')
+  lines.push('          site note')
+  lines.push('mine work-case')
+  lines.push('  mine term, term case')
+  lines.push('    mine form, like seed')
+  lines.push('      site condition')
+  lines.push('    mine list')
+  lines.push('      mine form, like work-clause')
+  lines.push('        site clause')
+  lines.push('mine work-miss')
+  lines.push('  mine term, term miss')
+  lines.push('    mine list')
+  lines.push('      mine form, like work-clause')
+  lines.push('        site clause')
+  lines.push('mine work-hold')
+  lines.push('  mine term, term hold')
+  lines.push('    mine form, like seed')
+  lines.push('      site predicate')
+  lines.push('    mine maybe')
+  lines.push('      mine form, like work-note')
+  lines.push('        site note')
+
+  back join(lines, '\n')
+
+# Canonical fallback `mint` rules matching `deck/grammar/code/term/code/work-flow/mint.term`.
+task fallback-work-flow-mint-text, mark private
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('mint work-flow')
+  lines.push('  case name')
+  lines.push('    site name')
+  lines.push('  case clause, mint work-clause')
+  lines.push('    site clause')
+  lines.push('  hook make')
+  lines.push('    make work-flow')
+  lines.push('      bind name, read name')
+  lines.push('      bind clause, read clause')
+  lines.push('mint work-clause')
+  lines.push('  case head, mint work-head')
+  lines.push('    site head')
+  lines.push('  case wear, mint work-wear')
+  lines.push('    site wear')
+  lines.push('  case time, mint work-time')
+  lines.push('    site time')
+  lines.push('  case mark, mint work-mark')
+  lines.push('    site mark')
+  lines.push('  case note, mint work-note')
+  lines.push('    site note')
+  lines.push('  case bind, mint work-bind')
+  lines.push('    site bind')
+  lines.push('  case slot, mint work-slot')
+  lines.push('    site slot')
+  lines.push('  case need, mint work-need')
+  lines.push('    site need')
+  lines.push('  case want, mint work-want')
+  lines.push('    site want')
+  lines.push('  case hold, mint work-hold')
+  lines.push('    site hold')
+  lines.push('  case branch, mint work-case')
+  lines.push('    site branch')
+  lines.push('  case fallback, mint work-miss')
+  lines.push('    site fallback')
+  lines.push('  case stage, mint work-stage')
+  lines.push('    site stage')
+  lines.push('mint work-stage')
+  lines.push('  case name')
+  lines.push('    site name')
+  lines.push('  case head, mint work-head')
+  lines.push('    site head')
+  lines.push('  case host, mint work-host')
+  lines.push('    site host')
+  lines.push('  case wear, mint work-wear')
+  lines.push('    site wear')
+  lines.push('  case time, mint work-time')
+  lines.push('    site time')
+  lines.push('  case mark, mint work-mark')
+  lines.push('    site mark')
+  lines.push('  case note, mint work-note')
+  lines.push('    site note')
+  lines.push('  case bind, mint work-bind')
+  lines.push('    site bind')
+  lines.push('  case slot, mint work-slot')
+  lines.push('    site slot')
+  lines.push('  case need, mint work-need')
+  lines.push('    site need')
+  lines.push('  case want, mint work-want')
+  lines.push('    site want')
+  lines.push('  case hold, mint work-hold')
+  lines.push('    site hold')
+  lines.push('  case branch, mint work-case')
+  lines.push('    site branch')
+  lines.push('  case fallback, mint work-miss')
+  lines.push('    site fallback')
+  lines.push('  case task, mint work-task')
+  lines.push('    site task')
+  lines.push('  hook make')
+  lines.push('    make work-stage')
+  lines.push('      bind name, read name')
+  lines.push('      bind head, read head')
+  lines.push('      bind host, read host')
+  lines.push('      bind wear, read wear')
+  lines.push('      bind time, read time')
+  lines.push('      bind mark, read mark')
+  lines.push('      bind note, read note')
+  lines.push('      bind bind, read bind')
+  lines.push('      bind slot, read slot')
+  lines.push('      bind need, read need')
+  lines.push('      bind want, read want')
+  lines.push('      bind hold, read hold')
+  lines.push('      bind branch, read branch')
+  lines.push('      bind fallback, read fallback')
+  lines.push('      bind task, read task')
+  lines.push('mint work-task')
+  lines.push('  case name')
+  lines.push('    site name')
+  lines.push('  case head, mint work-head')
+  lines.push('    site head')
+  lines.push('  case tool, mint work-tool')
+  lines.push('    site tool')
+  lines.push('  case call, mint work-call')
+  lines.push('    site call')
+  lines.push('  case bind, mint work-bind')
+  lines.push('    site bind')
+  lines.push('  case need, mint work-need')
+  lines.push('    site need')
+  lines.push('  case want, mint work-want')
+  lines.push('    site want')
+  lines.push('  case branch, mint work-case')
+  lines.push('    site branch')
+  lines.push('  case fall, mint work-fall')
+  lines.push('    site fall')
+  lines.push('  case hold, mint work-hold')
+  lines.push('    site hold')
+  lines.push('  case mark, mint work-mark')
+  lines.push('    site mark')
+  lines.push('  case note, mint work-note')
+  lines.push('    site note')
+  lines.push('  hook make')
+  lines.push('    make work-task')
+  lines.push('      bind name, read name')
+  lines.push('      bind head, read head')
+  lines.push('      bind tool, read tool')
+  lines.push('      bind call, read call')
+  lines.push('      bind bind, read bind')
+  lines.push('      bind need, read need')
+  lines.push('      bind want, read want')
+  lines.push('      bind branch, read branch')
+  lines.push('      bind fall, read fall')
+  lines.push('      bind hold, read hold')
+  lines.push('      bind mark, read mark')
+  lines.push('      bind note, read note')
+  lines.push('mint work-head')
+  lines.push('  case text')
+  lines.push('    site text')
+  lines.push('  hook make')
+  lines.push('    make work-head')
+  lines.push('      bind text, read text')
+  lines.push('mint work-host')
+  lines.push('  case text')
+  lines.push('    site text')
+  lines.push('  case word')
+  lines.push('    site word')
+  lines.push('  hook make')
+  lines.push('    make work-host')
+  lines.push('      bind text, read text')
+  lines.push('      bind word, read word')
+  lines.push('mint work-wear')
+  lines.push('  case name')
+  lines.push('    site name')
+  lines.push('  hook make')
+  lines.push('    make work-wear')
+  lines.push('      bind name, read name')
+  lines.push('mint work-time')
+  lines.push('  case text')
+  lines.push('    site text')
+  lines.push('  hook make')
+  lines.push('    make work-time')
+  lines.push('      bind text, read text')
+  lines.push('mint work-mark')
+  lines.push('  case text')
+  lines.push('    site text')
+  lines.push('  case word')
+  lines.push('    site word')
+  lines.push('  hook make')
+  lines.push('    make work-mark')
+  lines.push('      bind text, read text')
+  lines.push('      bind word, read word')
+  lines.push('mint work-note')
+  lines.push('  case text')
+  lines.push('    site text')
+  lines.push('  hook make')
+  lines.push('    make work-note')
+  lines.push('      bind text, read text')
+  lines.push('mint work-bind')
+  lines.push('  case name')
+  lines.push('    site name')
+  lines.push('  case value, mint seed')
+  lines.push('    site value')
+  lines.push('  hook make')
+  lines.push('    make work-bind')
+  lines.push('      bind name, read name')
+  lines.push('      bind value, read value')
+  lines.push('mint work-fall')
+  lines.push('  case value, mint seed')
+  lines.push('    site value')
+  lines.push('  hook make')
+  lines.push('    make work-fall')
+  lines.push('      bind value, read value')
+  lines.push('mint work-tool')
+  lines.push('  case command, mint seed')
+  lines.push('    site command')
+  lines.push('  case argument, mint seed')
+  lines.push('    site argument')
+  lines.push('  hook make')
+  lines.push('    make work-tool')
+  lines.push('      bind command, read command')
+  lines.push('      bind argument, read argument')
+  lines.push('mint work-call')
+  lines.push('  case target')
+  lines.push('    site target')
+  lines.push('  hook make')
+  lines.push('    make work-call')
+  lines.push('      bind target, read target')
+  lines.push('mint work-need')
+  lines.push('  case target, mint seed')
+  lines.push('    site target')
+  lines.push('  case like')
+  lines.push('    site like')
+  lines.push('  case mark, mint work-mark')
+  lines.push('    site mark')
+  lines.push('  case fall, mint work-fall')
+  lines.push('    site fall')
+  lines.push('  case note, mint work-note')
+  lines.push('    site note')
+  lines.push('  case bind, mint work-bind')
+  lines.push('    site bind')
+  lines.push('  hook make')
+  lines.push('    make work-need')
+  lines.push('      bind target, read target')
+  lines.push('      bind like, read like')
+  lines.push('      bind mark, read mark')
+  lines.push('      bind fall, read fall')
+  lines.push('      bind note, read note')
+  lines.push('      bind bind, read bind')
+  lines.push('mint work-want')
+  lines.push('  case target, mint seed')
+  lines.push('    site target')
+  lines.push('  case like')
+  lines.push('    site like')
+  lines.push('  case mark, mint work-mark')
+  lines.push('    site mark')
+  lines.push('  case fall, mint work-fall')
+  lines.push('    site fall')
+  lines.push('  case note, mint work-note')
+  lines.push('    site note')
+  lines.push('  case bind, mint work-bind')
+  lines.push('    site bind')
+  lines.push('  hook make')
+  lines.push('    make work-want')
+  lines.push('      bind target, read target')
+  lines.push('      bind like, read like')
+  lines.push('      bind mark, read mark')
+  lines.push('      bind fall, read fall')
+  lines.push('      bind note, read note')
+  lines.push('      bind bind, read bind')
+  lines.push('mint work-slot')
+  lines.push('  case name')
+  lines.push('    site name')
+  lines.push('  case like')
+  lines.push('    site like')
+  lines.push('  case fall, mint work-fall')
+  lines.push('    site fall')
+  lines.push('  case mark, mint work-mark')
+  lines.push('    site mark')
+  lines.push('  case hold, mint work-hold')
+  lines.push('    site hold')
+  lines.push('  case note, mint work-note')
+  lines.push('    site note')
+  lines.push('  hook make')
+  lines.push('    make work-slot')
+  lines.push('      bind name, read name')
+  lines.push('      bind like, read like')
+  lines.push('      bind fall, read fall')
+  lines.push('      bind mark, read mark')
+  lines.push('      bind hold, read hold')
+  lines.push('      bind note, read note')
+  lines.push('mint work-case')
+  lines.push('  case condition, mint seed')
+  lines.push('    site condition')
+  lines.push('  case clause, mint work-clause')
+  lines.push('    site clause')
+  lines.push('  hook make')
+  lines.push('    make work-case')
+  lines.push('      bind condition, read condition')
+  lines.push('      bind clause, read clause')
+  lines.push('mint work-miss')
+  lines.push('  case clause, mint work-clause')
+  lines.push('    site clause')
+  lines.push('  hook make')
+  lines.push('    make work-miss')
+  lines.push('      bind clause, read clause')
+  lines.push('mint work-hold')
+  lines.push('  case predicate, mint seed')
+  lines.push('    site predicate')
+  lines.push('  case note, mint work-note')
+  lines.push('    site note')
+  lines.push('  hook make')
+  lines.push('    make work-hold')
+  lines.push('      bind predicate, read predicate')
+  lines.push('      bind note, read note')
+
+  back join(lines, '\n')
+
+task load-baked-work-grammar-safe, mark private
+  mark roam
+  like grammar-tables
+
+  fork
+    mark unsafe
+    back grammar-of-json(baked-read-text())
+
+  halt take
+    take error
+    flex empty-mine
+      like hash
+        like text
+        like list, like mine-rule
+      make hash
+    flex empty-mint
+      like hash
+        like text
+        like mint-rule
+      make hash
+    flex empty-lean
+      like hash
+        like text
+        like boolean
+      make hash
+    back
+      make grammar-tables
+        bind mine, empty-mine
+        bind mint, empty-mint
+        bind lean, empty-lean
+
+# Merge declarative `mine` and `mint` grammar texts into a fresh copy of the
+# baked compiler grammar tables so `work-flow` runs identically whether baked
+# into `mill/grammar.term` or loaded directly from `deck/grammar/`.
+task merge-work-flow-grammar-text
+  mark roam
+  take mine-text, like text
+  take mint-text, like text
+  like grammar-tables
+
+  firm tables, load-baked-work-grammar-safe()
+
+  firm mine-source
+    make token-source
+      bind file, 'work-flow/mine.term'
+      bind text, mine-text
+
+  firm mint-source
+    make token-source
+      bind file, 'work-flow/mint.term'
+      bind text, mint-text
+
+  firm mine-parsed, parse(mine-source)
+  firm mint-parsed, parse(mint-source)
+
+  case mine-parsed.ok
+    firm extra-mine, read-mine-grammar(mine-parsed.tree)
+    walk extra-mine.keys()
+      take rule-name
+      tables.mine.set(rule-name, extra-mine.get(rule-name))
+
+  case mint-parsed.ok
+    firm extra-mint, read-mint-grammar(mint-parsed.tree)
+    walk extra-mint.keys()
+      take rule-name
+      tables.mint.set(rule-name, extra-mint.get(rule-name))
+
+  back tables
+
+# Cached grammar tables containing `work-flow` mine/mint rules.
+task work-flow-mill-tables, mark private
+  mark roam
+  like grammar-tables
+
+  sift baked-work-grammar.tables
+    case some
+      take known
+      back known
+    case none
+      firm loaded, load-baked-work-grammar-safe()
+      case and(loaded.mine.has('work-flow'), loaded.mint.has('work-flow'))
+        save baked-work-grammar.tables, make some, bind value, loaded
+        back loaded
+
+      firm merged
+        merge-work-flow-grammar-text
+          bind mine-text, fallback-work-flow-mine-text()
+          bind mint-text, fallback-work-flow-mint-text()
+
+      save baked-work-grammar.tables, make some, bind value, merged
+      back merged
+
+# ---- Minted tree extraction ----
+
+task work-maybe-text, mark private
+  take item, like maybe, like text
+  like text
+
+  sift item
+    case some
+      take known
+      back known
+    case none
+      back ''
+
+task work-minted-form-name, mark private
+  take item, like minted
+  like text
+
+  sift item
+    case form
+      take form, name form-title
+      back form-title
+    miss
+      back ''
+
+task work-some-minted, mark private
+  take item, like minted
+  like maybe, like minted
+
+  back make some, bind value, item
+
+task read-minted-site, mark private
+  take held, like maybe, like minted
+  take site-name, like text
+  like list, like minted
+
+  back work-minted-at(held, site-name)
+
+task is-work-head, mark private
+  mark roam
+  take candidate, like node
+  like boolean
+
+  sift head-word(candidate)
+    case some
+      take word
+      back is-equal(word, 'work')
+    case none
+      back false
+
+task mint-work-flow-node, mark private
+  mark roam
+  take candidate, like node
+  take tables, like grammar-tables
+  like maybe, like minted
+
+  case not(is-work-head(candidate))
+    back make none
+
+  flex single, like list, like node
+    make list
+  single.push(candidate)
+
+  firm mini-tree
+    make root
+      bind nodes, single
+
+  firm mined, run-mine(tables.mine, 'work-flow', mini-tree)
+  case not(mined.ok)
+    back make none
+
+  firm no-index, like maybe, like number
+    make none
+
+  firm minted-list
+    run-mint
+      bind mints, tables.mint
+      bind name, 'work-flow'
+      bind match, mined.match
+      bind from, make some, bind value, candidate
+      bind from-at, no-index
+
+  case is-equal(minted-list.length, 0)
+    back make none
+
+  back make some, bind value, minted-list.get(0)
+
+# Render a minted `seed` expression into a clean readable expression string.
+task render-work-seed, mark private
+  mark roam
+  take item, like minted
+  like text
+
+  sift item
+    case text
+      take value, name text-value
+      back text-value
+    case word
+      take value, name word-value
+      back word-value
+    case number
+      take value, name number-value
+      back '{number-value}'
+    case form
+      take form, name form-title
+      firm held, work-some-minted(item)
+
+      case is-equal(form-title, 'make')
+        firm made-kind, work-maybe-text(word-at(held, 'name'))
+        case is-equal(made-kind, 'list')
+          flex elements, like list, like text
+            make list
+          walk read-minted-site(held, 'seed')
+            take element-item
+            elements.push(render-work-seed(element-item))
+          back '[{join(elements, ', ')}]'
+        back 'make {made-kind}'
+
+      case or(is-equal(form-title, 'call'), is-equal(form-title, 'seed-call-open'))
+        firm callee, work-maybe-text(word-at(held, 'name'))
+        flex rendered-arguments, like list, like text
+          make list
+        walk read-minted-site(held, 'seed')
+          take argument-item
+          rendered-arguments.push(render-work-seed(argument-item))
+        back '{callee}({join(rendered-arguments, ', ')})'
+
+      case is-equal(form-title, 'seed-read')
+        firm target-path, work-maybe-text(word-at(held, 'path'))
+        back target-path
+
+      firm fallback-text, work-maybe-text(text-of(held))
+      case is-unequal(fallback-text, '')
+        back fallback-text
+      back form-title
+
+# Extract list items when a minted `seed` is `make list ...`.
+task extract-work-seed-list, mark private
+  mark roam
+  take item, like minted
+  like list, like text
+
+  flex output, like list, like text
+    make list
+
+  sift item
+    case form
+      take form, name form-title
+      case is-equal(form-title, 'make')
+        firm held, work-some-minted(item)
+        firm made-kind, work-maybe-text(word-at(held, 'name'))
+        case is-equal(made-kind, 'list')
+          walk read-minted-site(held, 'seed')
+            take element-item
+            output.push(render-work-seed(element-item))
+    miss
+      void
+
+  back output
+
+task work-seed-is-list, mark private
+  take item, like minted
+  like boolean
+
+  sift item
+    case form
+      take form, name form-title
+      case is-equal(form-title, 'make')
+        firm held, work-some-minted(item)
+        firm made-kind, work-maybe-text(word-at(held, 'name'))
+        back is-equal(made-kind, 'list')
+      back false
+    miss
+      back false
+
+task spec-from-work-bind, mark private
+  mark roam
+  take clause, like minted
+  like maybe, like work-bind-spec
+
+  firm held, work-some-minted(clause)
+  firm bind-key, work-maybe-text(word-at(held, 'name'))
+  case is-equal(bind-key, '')
+    back make none
+
+  sift first-at(held, 'value')
+    case none
+      back make none
+    case some
+      take value-item
+      firm is-list-value, work-seed-is-list(value-item)
+      firm list-values, extract-work-seed-list(value-item)
+      firm scalar-value, render-work-seed(value-item)
+      back
+        make some
+          bind value
+            make work-bind-spec
+              bind key, bind-key
+              bind value, scalar-value
+              bind values, list-values
+              bind is-list, is-list-value
+
+task spec-from-work-hold, mark private
+  mark roam
+  take clause, like minted
+  like maybe, like work-hold-spec
+
+  firm held, work-some-minted(clause)
+  sift first-at(held, 'predicate')
+    case none
+      back make none
+    case some
+      take predicate-item
+      firm predicate-text, render-work-seed(predicate-item)
+      flex message-text, ''
+      sift first-at(held, 'note')
+        case some
+          take note-form
+          save message-text, work-maybe-text(word-at(work-some-minted(note-form), 'text'))
+        case none
+          void
+      back
+        make some
+          bind value
+            make work-hold-spec
+              bind predicate, predicate-text
+              bind message, message-text
+
+task spec-from-work-need, mark private
+  mark roam
+  take clause, like minted
+  take required, like boolean
+  like work-need-spec
+
+  firm held, work-some-minted(clause)
+  flex target-text, ''
+
+  sift first-at(held, 'target')
+    case some
+      take target-item
+      save target-text, render-work-seed(target-item)
+    case none
+      void
+
+  flex kind-text, ''
+  sift first-at(held, 'like')
+    case some
+      take like-item
+      save kind-text, work-maybe-text(word-at(work-some-minted(like-item), 'name'))
+    case none
+      void
+
+  flex hidden, false
+  walk forms-at(held, 'mark')
+    take mark-form
+    firm mark-word, work-maybe-text(word-at(work-some-minted(mark-form), 'word'))
+    case is-equal(mark-word, 'hide')
+      save hidden, true
+
+  case is-equal(kind-text, 'zone')
+    save hidden, true
+
+  flex fallback-text, ''
+  walk forms-at(held, 'fall')
+    take fall-form
+    sift first-at(work-some-minted(fall-form), 'value')
+      case some
+        take fall-item
+        save fallback-text, render-work-seed(fall-item)
+      case none
+        void
+
+  flex note-text, ''
+  walk forms-at(held, 'note')
+    take note-form
+    save note-text, work-maybe-text(word-at(work-some-minted(note-form), 'text'))
+
+  back
+    make work-need-spec
+      bind target, target-text
+      bind kind, kind-text
+      bind required, required
+      bind hidden, hidden
+      bind fallback, fallback-text
+      bind summary, note-text
+
+task spec-from-work-slot, mark private
+  mark roam
+  take clause, like minted
+  like maybe, like work-slot-spec
+
+  firm held, work-some-minted(clause)
+  firm slot-key, work-maybe-text(word-at(held, 'name'))
+  case is-equal(slot-key, '')
+    back make none
+
+  flex value-type, 'text'
+  sift first-at(held, 'like')
+    case some
+      take like-item
+      firm parsed-type, work-maybe-text(word-at(work-some-minted(like-item), 'name'))
+      case is-unequal(parsed-type, '')
+        save value-type, parsed-type
+    case none
+      void
+
+  flex hidden, is-equal(value-type, 'zone')
+  walk forms-at(held, 'mark')
+    take mark-form
+    firm mark-word, work-maybe-text(word-at(work-some-minted(mark-form), 'word'))
+    case is-equal(mark-word, 'hide')
+      save hidden, true
+
+  flex has-default, false
+  flex default-value, ''
+  walk forms-at(held, 'fall')
+    take fall-form
+    sift first-at(work-some-minted(fall-form), 'value')
+      case some
+        take fall-item
+        save has-default, true
+        save default-value, render-work-seed(fall-item)
+      case none
+        void
+
+  flex holds, like list, like work-hold-spec
+    make list
+  walk forms-at(held, 'hold')
+    take hold-form
+    sift spec-from-work-hold(hold-form)
+      case some
+        take parsed-hold
+        holds.push(parsed-hold)
+      case none
+        void
+
+  back
+    make some
+      bind value
+        make work-slot-spec
+          bind key, slot-key
+          bind value-type, value-type
+          bind hidden, hidden
+          bind has-default, has-default
+          bind default-value, default-value
+          bind holds, holds
+
+task spec-from-work-task, mark private
+  mark roam
+  take task-form, like minted
+  like work-task-spec
+
+  firm held, work-some-minted(task-form)
+  firm task-title, work-maybe-text(word-at(held, 'name'))
+
+  flex summary-text, ''
+  walk forms-at(held, 'head')
+    take head-form
+    save summary-text, work-maybe-text(word-at(work-some-minted(head-form), 'text'))
+
+  flex command-name, ''
+  flex command-arguments, like list, like text
+    make list
+  walk forms-at(held, 'tool')
+    take tool-form
+    firm tool-held, work-some-minted(tool-form)
+    sift first-at(tool-held, 'command')
+      case some
+        take command-item
+        save command-name, render-work-seed(command-item)
+      case none
+        void
+    walk work-minted-at(tool-held, 'argument')
+      take argument-item
+      command-arguments.push(render-work-seed(argument-item))
+
+  flex calls, like list, like text
+    make list
+  walk forms-at(held, 'call')
+    take call-form
+    firm target-text, work-maybe-text(word-at(work-some-minted(call-form), 'target'))
+    case is-unequal(target-text, '')
+      calls.push(target-text)
+
+  flex binds, like list, like work-bind-spec
+    make list
+  walk forms-at(held, 'bind')
+    take bind-form
+    sift spec-from-work-bind(bind-form)
+      case some
+        take parsed-bind
+        binds.push(parsed-bind)
+      case none
+        void
+
+  flex needs, like list, like work-need-spec
+    make list
+  walk forms-at(held, 'need')
+    take need-form
+    needs.push(spec-from-work-need(need-form, true))
+  walk forms-at(held, 'want')
+    take want-form
+    needs.push(spec-from-work-need(want-form, false))
+
+  flex condition-text, ''
+  walk forms-at(held, 'branch')
+    take branch-form
+    sift first-at(work-some-minted(branch-form), 'condition')
+      case some
+        take condition-item
+        save condition-text, render-work-seed(condition-item)
+      case none
+        void
+
+  flex fallback-text, ''
+  flex continue-on-error, false
+  walk forms-at(held, 'fall')
+    take fall-form
+    sift first-at(work-some-minted(fall-form), 'value')
+      case some
+        take fall-item
+        save fallback-text, render-work-seed(fall-item)
+        save continue-on-error, true
+      case none
+        void
+
+  walk forms-at(held, 'mark')
+    take mark-form
+    firm mark-held, work-some-minted(mark-form)
+    firm mark-word, work-maybe-text(word-at(mark-held, 'word'))
+    firm mark-text, work-maybe-text(word-at(mark-held, 'text'))
+    firm is-continue
+      or
+        is-equal(mark-word, 'continue-on-error')
+        is-equal(mark-text, 'continue-on-error')
+    case is-continue
+      save continue-on-error, true
+
+  flex holds, like list, like work-hold-spec
+    make list
+  walk forms-at(held, 'hold')
+    take hold-form
+    sift spec-from-work-hold(hold-form)
+      case some
+        take parsed-hold
+        holds.push(parsed-hold)
+      case none
+        void
+
+  flex notes, like list, like text
+    make list
+  walk forms-at(held, 'note')
+    take note-form
+    firm note-text, work-maybe-text(word-at(work-some-minted(note-form), 'text'))
+    case is-unequal(note-text, '')
+      notes.push(note-text)
+
+  back
+    make work-task-spec
+      bind title, task-title
+      bind summary, summary-text
+      bind command, command-name
+      bind arguments, command-arguments
+      bind calls, calls
+      bind binds, binds
+      bind needs, needs
+      bind condition, condition-text
+      bind fallback, fallback-text
+      bind continue-on-error, continue-on-error
+      bind holds, holds
+      bind notes, notes
+
+task spec-from-work-stage, mark private
+  mark roam
+  take stage-form, like minted
+  like work-stage-spec
+
+  firm held, work-some-minted(stage-form)
+  firm stage-title, work-maybe-text(word-at(held, 'name'))
+
+  flex summary-text, ''
+  walk forms-at(held, 'head')
+    take head-form
+    save summary-text, work-maybe-text(word-at(work-some-minted(head-form), 'text'))
+
+  flex runner-text, ''
+  walk forms-at(held, 'host')
+    take host-form
+    firm host-held, work-some-minted(host-form)
+    firm host-text, work-maybe-text(word-at(host-held, 'text'))
+    fork
+      case is-unequal(host-text, '')
+        save runner-text, host-text
+      miss
+        save runner-text, work-maybe-text(word-at(host-held, 'word'))
+
+  flex wears, like list, like text
+    make list
+  walk forms-at(held, 'wear')
+    take wear-form
+    firm worn-name, work-maybe-text(word-at(work-some-minted(wear-form), 'name'))
+    case is-unequal(worn-name, '')
+      wears.push(worn-name)
+
+  flex schedules, like list, like text
+    make list
+  walk forms-at(held, 'time')
+    take time-form
+    firm schedule-text, work-maybe-text(word-at(work-some-minted(time-form), 'text'))
+    case is-unequal(schedule-text, '')
+      schedules.push(schedule-text)
+
+  flex triggers, like list, like text
+    make list
+  walk forms-at(held, 'mark')
+    take mark-form
+    firm mark-held, work-some-minted(mark-form)
+    firm mark-text, work-maybe-text(word-at(mark-held, 'text'))
+    fork
+      case is-unequal(mark-text, '')
+        triggers.push(mark-text)
+      miss
+        firm mark-word, work-maybe-text(word-at(mark-held, 'word'))
+        case is-unequal(mark-word, '')
+          triggers.push(mark-word)
+
+  flex dependencies, like list, like text
+    make list
+  flex needs, like list, like work-need-spec
+    make list
+  walk forms-at(held, 'need')
+    take need-form
+    firm parsed-need, spec-from-work-need(need-form, true)
+    fork
+      case is-equal(parsed-need.kind, '')
+        case is-unequal(parsed-need.target, '')
+          dependencies.push(parsed-need.target)
+      miss
+        needs.push(parsed-need)
+
+  walk forms-at(held, 'want')
+    take want-form
+    needs.push(spec-from-work-need(want-form, false))
+
+  flex binds, like list, like work-bind-spec
+    make list
+  walk forms-at(held, 'bind')
+    take bind-form
+    sift spec-from-work-bind(bind-form)
+      case some
+        take parsed-bind
+        binds.push(parsed-bind)
+      case none
+        void
+
+  flex slots, like list, like work-slot-spec
+    make list
+  walk forms-at(held, 'slot')
+    take slot-form
+    sift spec-from-work-slot(slot-form)
+      case some
+        take parsed-slot
+        slots.push(parsed-slot)
+      case none
+        void
+
+  flex condition-text, ''
+  walk forms-at(held, 'branch')
+    take branch-form
+    sift first-at(work-some-minted(branch-form), 'condition')
+      case some
+        take condition-item
+        save condition-text, render-work-seed(condition-item)
+      case none
+        void
+
+  flex holds, like list, like work-hold-spec
+    make list
+  walk forms-at(held, 'hold')
+    take hold-form
+    sift spec-from-work-hold(hold-form)
+      case some
+        take parsed-hold
+        holds.push(parsed-hold)
+      case none
+        void
+
+  flex tasks, like list, like work-task-spec
+    make list
+  walk forms-at(held, 'task')
+    take task-form
+    tasks.push(spec-from-work-task(task-form))
+
+  flex notes, like list, like text
+    make list
+  walk forms-at(held, 'note')
+    take note-form
+    firm note-text, work-maybe-text(word-at(work-some-minted(note-form), 'text'))
+    case is-unequal(note-text, '')
+      notes.push(note-text)
+
+  back
+    make work-stage-spec
+      bind title, stage-title
+      bind summary, summary-text
+      bind runner, runner-text
+      bind wears, wears
+      bind schedules, schedules
+      bind triggers, triggers
+      bind dependencies, dependencies
+      bind needs, needs
+      bind binds, binds
+      bind slots, slots
+      bind condition, condition-text
+      bind holds, holds
+      bind tasks, tasks
+      bind notes, notes
+
+task spec-from-minted-work-flow, mark private
+  mark roam
+  take minted-work, like minted
+  like work-flow-spec
+
+  firm held, work-some-minted(minted-work)
+  firm work-title, work-maybe-text(word-at(held, 'name'))
+
+  flex summary-text, ''
+  flex wears, like list, like text
+    make list
+  flex schedules, like list, like text
+    make list
+  flex triggers, like list, like text
+    make list
+  flex binds, like list, like work-bind-spec
+    make list
+  flex slots, like list, like work-slot-spec
+    make list
+  flex needs, like list, like work-need-spec
+    make list
+  flex holds, like list, like work-hold-spec
+    make list
+  flex stages, like list, like work-stage-spec
+    make list
+  flex notes, like list, like text
+    make list
+
+  walk forms-at(held, 'clause')
+    take clause
+    firm clause-form, work-minted-form-name(clause)
+    firm clause-held, work-some-minted(clause)
+
+    case is-equal(clause-form, 'work-head')
+      save summary-text, work-maybe-text(word-at(clause-held, 'text'))
+
+    case is-equal(clause-form, 'work-wear')
+      firm worn-name, work-maybe-text(word-at(clause-held, 'name'))
+      case is-unequal(worn-name, '')
+        wears.push(worn-name)
+
+    case is-equal(clause-form, 'work-time')
+      firm schedule-text, work-maybe-text(word-at(clause-held, 'text'))
+      case is-unequal(schedule-text, '')
+        schedules.push(schedule-text)
+
+    case is-equal(clause-form, 'work-mark')
+      firm mark-text, work-maybe-text(word-at(clause-held, 'text'))
+      fork
+        case is-unequal(mark-text, '')
+          triggers.push(mark-text)
+        miss
+          firm mark-word, work-maybe-text(word-at(clause-held, 'word'))
+          case is-unequal(mark-word, '')
+            triggers.push(mark-word)
+
+    case is-equal(clause-form, 'work-note')
+      firm note-text, work-maybe-text(word-at(clause-held, 'text'))
+      case is-unequal(note-text, '')
+        notes.push(note-text)
+
+    case is-equal(clause-form, 'work-bind')
+      sift spec-from-work-bind(clause)
+        case some
+          take parsed-bind
+          binds.push(parsed-bind)
+        case none
+          void
+
+    case is-equal(clause-form, 'work-slot')
+      sift spec-from-work-slot(clause)
+        case some
+          take parsed-slot
+          slots.push(parsed-slot)
+        case none
+          void
+
+    case or(is-equal(clause-form, 'work-need'), is-equal(clause-form, 'work-want'))
+      needs.push(spec-from-work-need(clause, is-equal(clause-form, 'work-need')))
+
+    case is-equal(clause-form, 'work-hold')
+      sift spec-from-work-hold(clause)
+        case some
+          take parsed-hold
+          holds.push(parsed-hold)
+        case none
+          void
+
+    case is-equal(clause-form, 'work-stage')
+      stages.push(spec-from-work-stage(clause))
+
+  back
+    make work-flow-spec
+      bind title, work-title
+      bind summary, summary-text
+      bind wears, wears
+      bind schedules, schedules
+      bind triggers, triggers
+      bind binds, binds
+      bind slots, slots
+      bind needs, needs
+      bind holds, holds
+      bind stages, stages
+      bind notes, notes
+      bind source-span, span-of(held)
+
+# ---- Public extraction entry points ----
+
+# Extract all `work <name>` specifications from a parsed tree using custom
+# `grammar-tables` (enables direct verification against on-disk `mine`/`mint`).
+task extract-work-flows-with-tables
+  mark roam
+  take tree, like root-node
+  take tables, like grammar-tables
+  like list, like work-flow-spec
+
+  flex output, like list, like work-flow-spec
+    make list
+
+  sift tree
+    case root
+      take given
+      walk given
+        take candidate
+        sift mint-work-flow-node(candidate, tables)
+          case some
+            take minted-work
+            output.push(spec-from-minted-work-flow(minted-work))
+          case none
+            void
+
+  back output
+
+# Extract all `work <name>` specifications from a parsed tree using the
+# declarative `work-flow` mill.
+task extract-work-flows
+  mark roam
+  take tree, like root-node
+  like list, like work-flow-spec
+
+  back extract-work-flows-with-tables(tree, work-flow-mill-tables())
+
+# Parse raw Term source text and extract every `work <name>` specification.
+task extract-work-flows-from-source
+  mark roam
+  take source-text, like text
+  take file-path, like text
+    fall 'work.term'
+  like list, like work-flow-spec
+
+  firm token-input
+    make token-source
+      bind file, file-path
+      bind text, source-text
+
+  firm parsed, parse(token-input)
+  case not(parsed.ok)
+    flex empty-result, like list, like work-flow-spec
+      make list
+    back empty-result
+
+  back extract-work-flows(parsed.tree)
+
+# ---- Validation: DAG acyclicity, topological order, cron, wear, zone ----
+
+form work-validation-state, mark shared
+  link issues, like list, like work-validation-issue
+  link worn-hosts, like list, like text
+  link worn-seen
+    like hash
+      like text
+      like boolean
+  link secrets, like list, like text
+  link secret-seen
+    like hash
+      like text
+      like boolean
+
+task push-work-issue, mark private
+  take state, like work-validation-state
+  take code, like text
+  take subject, like text
+  take message, like text
+  like void
+
+  state.issues.push
+    make work-validation-issue
+      bind code, code
+      bind subject, subject
+      bind message, message
+
+task add-worn-host, mark private
+  take state, like work-validation-state
+  take value, like text
+  like void
+
+  case is-equal(value, '')
+    back
+  case state.worn-seen.has(value)
+    back
+  state.worn-seen.set(value, true)
+  state.worn-hosts.push(value)
+
+task add-zone-secret, mark private
+  take state, like work-validation-state
+  take value, like text
+  like void
+
+  case is-equal(value, '')
+    back
+  case state.secret-seen.has(value)
+    back
+  state.secret-seen.set(value, true)
+  state.secrets.push(value)
+
+task normalize-secret-identifier, mark private
+  take raw-key, like text
+  like text
+
+  back to-upper-case(replace-all(raw-key, '-', '_'))
+
+task collect-zone-secrets-from-needs, mark private
+  take needs, like list, like work-need-spec
+  take state, like work-validation-state
+  take owner, like text
+  like void
+
+  walk needs
+    take requirement
+    case is-equal(requirement.kind, 'zone')
+      fork
+        case is-equal(requirement.target.trim(), '')
+          push-work-issue(state, 'empty-zone-secret', owner, 'zone secret reference cannot be empty')
+        miss
+          add-zone-secret(state, normalize-secret-identifier(requirement.target))
+
+task collect-zone-secrets-from-slots, mark private
+  take slots, like list, like work-slot-spec
+  take state, like work-validation-state
+  take owner, like text
+  like void
+
+  walk slots
+    take slot-entry
+    case is-equal(slot-entry.value-type, 'zone')
+      fork
+        case is-equal(slot-entry.key.trim(), '')
+          push-work-issue(state, 'empty-zone-secret', owner, 'zone slot name cannot be empty')
+        miss
+          add-zone-secret(state, normalize-secret-identifier(slot-entry.key))
+
+# Validate a `work-flow-spec`:
+# 1. Verifies unique stage names and existing stage dependencies.
+# 2. Computes deterministic Kahn topological ordering and rejects DAG cycles.
+# 3. Validates every cron `time` expression through `@term/grammar/text/schedule`.
+# 4. Checks `wear` host references against `known-hosts` (when non-empty).
+# 5. Collects and validates `zone` secret references.
+task validate-work-flow
+  mark roam
+  take workflow, like work-flow-spec
+  take known-hosts, like list, like text
+    fall make list
+  like work-validation-result
+
+  firm state
+    make work-validation-state
+      bind issues, make list
+      bind worn-hosts, make list
+      bind worn-seen, make hash
+      bind secrets, make list
+      bind secret-seen, make hash
+
+  flex known-host-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk known-hosts
+    take host-name
+    known-host-set.set(host-name, true)
+
+  firm enforce-known-hosts, is-above(known-hosts.length, 0)
+
+  # 1. Validate workflow-level wears, schedules, needs, and slots.
+  walk workflow.wears
+    take worn-name
+    add-worn-host(state, worn-name)
+    case and(enforce-known-hosts, not(known-host-set.has(worn-name)))
+      push-work-issue(state, 'unknown-host-wear', workflow.title, 'unknown host configuration `{worn-name}` referenced by `wear`')
+
+  walk workflow.schedules
+    take cron-text
+    firm parsed-schedule, parse-schedule(cron-text)
+    case not(parsed-schedule.ok)
+      fork
+        case is-above(parsed-schedule.problems.length, 0)
+          firm problem-message, parsed-schedule.problems.get(0).message
+          push-work-issue(state, 'invalid-schedule', workflow.title, 'invalid cron schedule `{cron-text}`: {problem-message}')
+        miss
+          push-work-issue(state, 'invalid-schedule', workflow.title, 'invalid cron schedule `{cron-text}`')
+
+  collect-zone-secrets-from-needs(workflow.needs, state, workflow.title)
+  collect-zone-secrets-from-slots(workflow.slots, state, workflow.title)
+
+  # 2. Index stages and validate stage-level metadata.
+  flex stage-map
+    like hash
+      like text
+      like work-stage-spec
+    make hash
+
+  flex stage-order-list, like list, like text
+    make list
+
+  walk workflow.stages
+    take stage
+    fork
+      case stage-map.has(stage.title)
+        push-work-issue(state, 'duplicate-flow', stage.title, 'duplicate flow `{stage.title}` in work `{workflow.title}`')
+      miss
+        stage-map.set(stage.title, stage)
+        stage-order-list.push(stage.title)
+
+    walk stage.wears
+      take worn-name
+      add-worn-host(state, worn-name)
+      case and(enforce-known-hosts, not(known-host-set.has(worn-name)))
+        push-work-issue(state, 'unknown-host-wear', stage.title, 'unknown host configuration `{worn-name}` referenced by `wear`')
+
+    walk stage.schedules
+      take cron-text
+      firm parsed-schedule, parse-schedule(cron-text)
+      case not(parsed-schedule.ok)
+        fork
+          case is-above(parsed-schedule.problems.length, 0)
+            firm problem-message, parsed-schedule.problems.get(0).message
+            push-work-issue(state, 'invalid-schedule', stage.title, 'invalid cron schedule `{cron-text}`: {problem-message}')
+          miss
+            push-work-issue(state, 'invalid-schedule', stage.title, 'invalid cron schedule `{cron-text}`')
+
+    collect-zone-secrets-from-needs(stage.needs, state, stage.title)
+    collect-zone-secrets-from-slots(stage.slots, state, stage.title)
+
+    walk stage.tasks
+      take task-entry
+      collect-zone-secrets-from-needs(task-entry.needs, state, task-entry.title)
+
+  # 3. Build DAG adjacency list and in-degree table (O(V + E) Kahn algorithm).
+  flex in-degree
+    like hash
+      like text
+      like number
+    make hash
+
+  flex dependents
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk stage-order-list
+    take stage-title
+    in-degree.set(stage-title, 0)
+    flex empty-edges, like list, like text
+      make list
+    dependents.set(stage-title, empty-edges)
+
+  walk workflow.stages
+    take stage
+    flex seen-dependencies
+      like hash
+        like text
+        like boolean
+      make hash
+
+    walk stage.dependencies
+      take dependency-name
+      case seen-dependencies.has(dependency-name)
+        turn next
+      seen-dependencies.set(dependency-name, true)
+
+      fork
+        case is-equal(dependency-name, stage.title)
+          push-work-issue(state, 'work-cycle', stage.title, 'flow `{stage.title}` cannot depend on itself')
+        case not(stage-map.has(dependency-name))
+          push-work-issue(state, 'unknown-flow-dependency', stage.title, 'flow `{stage.title}` depends on unknown flow `{dependency-name}`')
+        miss
+          firm edge-list, dependents.get(dependency-name)
+          edge-list.push(stage.title)
+          dependents.set(dependency-name, edge-list)
+          in-degree.set(stage.title, add(in-degree.get(stage.title), 1))
+
+  flex ready-queue, like list, like text
+    make list
+
+  walk stage-order-list
+    take stage-title
+    case is-equal(in-degree.get(stage-title), 0)
+      ready-queue.push(stage-title)
+
+  flex ordered-stages, like list, like text
+    make list
+
+  flex queue-head, 0
+  walk case, is-below(queue-head, ready-queue.length)
+    firm current-stage, ready-queue.get(queue-head)
+    save queue-head, add(queue-head, 1)
+    ordered-stages.push(current-stage)
+
+    walk dependents.get(current-stage)
+      take next-stage
+      firm remaining, subtract(in-degree.get(next-stage), 1)
+      in-degree.set(next-stage, remaining)
+      case is-equal(remaining, 0)
+        ready-queue.push(next-stage)
+
+  case is-below(ordered-stages.length, stage-order-list.length)
+    flex cycle-members, like list, like text
+      make list
+    walk stage-order-list
+      take stage-title
+      case is-above(in-degree.get(stage-title), 0)
+        cycle-members.push(stage-title)
+    push-work-issue(state, 'work-cycle', workflow.title, 'cyclic flow dependency involving: {join(cycle-members, ', ')}')
+
+  back
+    make work-validation-result
+      bind ok, is-equal(state.issues.length, 0)
+      bind ordered-stages, ordered-stages
+      bind worn-hosts, state.worn-hosts
+      bind secrets, state.secrets
+      bind issues, state.issues
+
+# Compute the transitive dependency subset (in topological order) required to
+# run a single target flow `flow-title`, or all stages when `flow-title` is empty.
+task select-work-stage-plan
+  mark roam
+  take workflow, like work-flow-spec
+  take ordered-stages, like list, like text
+  take flow-title, like text
+  like list, like work-stage-spec
+
+  flex stage-map
+    like hash
+      like text
+      like work-stage-spec
+    make hash
+
+  walk workflow.stages
+    take stage
+    stage-map.set(stage.title, stage)
+
+  case is-equal(flow-title, '')
+    flex all-ordered, like list, like work-stage-spec
+      make list
+    walk ordered-stages
+      take stage-title
+      case stage-map.has(stage-title)
+        all-ordered.push(stage-map.get(stage-title))
+    back all-ordered
+
+  flex needed-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex stack, like list, like text
+    make list
+
+  case stage-map.has(flow-title)
+    needed-set.set(flow-title, true)
+    stack.push(flow-title)
+
+  flex cursor, 0
+  walk case, is-below(cursor, stack.length)
+    firm active-title, stack.get(cursor)
+    save cursor, add(cursor, 1)
+    firm active-stage, stage-map.get(active-title)
+    walk active-stage.dependencies
+      take dependency-name
+      case and(stage-map.has(dependency-name), not(needed-set.has(dependency-name)))
+        needed-set.set(dependency-name, true)
+        stack.push(dependency-name)
+
+  flex selected, like list, like work-stage-spec
+    make list
+  walk ordered-stages
+    take stage-title
+    case and(needed-set.has(stage-title), stage-map.has(stage-title))
+      selected.push(stage-map.get(stage-title))
+
+  back selected
