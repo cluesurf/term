@@ -1,0 +1,218 @@
+# End-to-end verification suite for single-grammar validation and
+# multi-target SDK export (`typescript`, `rust`, `swift`, `kotlin`)
+# from one declarative `mine` + `lace` grammar file.
+
+load @term/base/environment
+  find current-directory
+
+load @term/base/json
+  find as-text, name json-as-text
+  find get-field, name json-get-field
+  find is-object, name json-is-object
+  find parse, name json-parse
+
+load @term/base/list
+  find list
+
+load @term/command/work/grammar/command
+  find grammar-cli-parse-targets
+  find grammar-cli-stem-from-path
+
+load @term/command/work/grammar/export
+  find check-grammar-source
+  find export-grammar-sdks
+  find grammar-sdk-file
+  find grammar-target-bundle
+
+load @term/command/work/grammar/package-files
+  find emit-kotlin-build-gradle-kts
+  find emit-rust-cargo-toml
+  find emit-rust-lib-rs
+  find emit-swift-package-swift
+  find emit-typescript-index
+  find emit-typescript-package-json
+  find grammar-sdk-metadata
+
+# Single `.term` file combining a `mine` grammar for key-value pairs
+# and a `lace` serializer for emitting formatted key-value lines.
+firm combined-kv-grammar
+  text
+    mine pair
+      mine form
+        form identifier
+      mine char, text '='
+      mine form
+        form value
+
+    mine identifier
+      mine form
+        form letter
+      mine list
+        mine form
+          form letter
+
+    mine value
+      mine form
+        form digit
+      mine list
+        mine form
+          form digit
+
+    mine letter
+      mine range
+        bind base, text 'a'
+        bind head, text 'z'
+
+    mine digit
+      mine range
+        bind base, text '0'
+        bind head, text '9'
+
+    lace render-pair
+      take key, like text
+      take number-text, like text
+      '\{key\}=\{number-text\}'
+      line
+
+# Intentionally invalid grammar with direct unguarded left recursion.
+firm left-recursive-grammar
+  text
+    mine expr
+      mine form
+        form expr
+      mine char, text '+'
+      mine char, text '1'
+
+task find-sdk-file, mark private
+  take files, like list, like grammar-sdk-file
+  take expected-path, like text
+  like text
+
+  walk files
+    take entry
+    case is-equal(entry.path, expected-path)
+      back entry.content
+
+  back ''
+
+test 'check-grammar-source validates mine + lace grammar and classifies tiers'
+  firm report, check-grammar-source('kv.term', combined-kv-grammar, 'kv')
+  want report.ok
+  want is-equal(report.substrate, 'text')
+  want is-equal(report.rule-count, 5)
+  want is-equal(report.lace-count, 1)
+  want is-equal(report.diagnostics.length, 0)
+  want is-equal(report.overall-tier, 'regular')
+
+test 'check-grammar-source fails closed on unguarded left recursion'
+  firm broken, check-grammar-source('broken.term', left-recursive-grammar, 'broken')
+  want not(broken.ok)
+  want is-above(broken.diagnostics.length, 0)
+
+test 'package manifest emitters generate valid package.json, Cargo.toml, Package.swift, and build.gradle.kts'
+  flex parser-exports, like list, like text
+    make list
+  parser-exports.push('pair')
+  flex printer-exports, like list, like text
+    make list
+  printer-exports.push('render-pair')
+
+  firm metadata
+    make grammar-sdk-metadata
+      bind package-name, 'kv-grammar'
+      bind version, '0.2.0'
+      bind module-name, 'kv'
+      bind summary, 'Key-value grammar SDK'
+      bind has-parser, true
+      bind has-printer, true
+      bind parser-exports, parser-exports
+      bind printer-exports, printer-exports
+
+  firm package-json, emit-typescript-package-json(metadata)
+  firm parsed-json, json-parse(package-json)
+  want json-is-object(parsed-json)
+  want is-equal(json-as-text(json-get-field(parsed-json, 'name')), 'kv-grammar')
+  want is-equal(json-as-text(json-get-field(parsed-json, 'version')), '0.2.0')
+  want is-equal(json-as-text(json-get-field(parsed-json, 'type')), 'module')
+
+  firm index-ts, emit-typescript-index(metadata)
+  want index-ts.includes('export * from \'./parser\';')
+  want index-ts.includes('export * from \'./printer\';')
+
+  firm cargo-toml, emit-rust-cargo-toml(metadata)
+  want cargo-toml.includes('name = "kv_grammar"')
+  want cargo-toml.includes('edition = "2021"')
+
+  firm lib-rs, emit-rust-lib-rs(metadata)
+  want lib-rs.includes('pub mod parser;')
+  want lib-rs.includes('pub mod printer;')
+
+  firm package-swift, emit-swift-package-swift(metadata)
+  want package-swift.includes('swift-tools-version: 5.9')
+  want package-swift.includes('name: "KvGrammar"')
+
+  firm gradle-kts, emit-kotlin-build-gradle-kts(metadata)
+  want gradle-kts.includes('kotlin("jvm")')
+  want gradle-kts.includes('version = "0.2.0"')
+
+test 'CLI target parsing and path stem extraction handle subsets cleanly'
+  firm subset, grammar-cli-parse-targets('typescript, rust')
+  want is-equal(subset.length, 2)
+  want is-equal(subset.get(0), 'typescript')
+  want is-equal(subset.get(1), 'rust')
+
+  want is-equal(grammar-cli-stem-from-path('/tmp/demo/kv-syntax.term'), 'kv-syntax')
+
+test 'export-grammar-sdks compiles one mine + lace grammar into all four target SDKs'
+  firm root, current-directory()
+  flex all-targets, like list, like text
+    make list
+  all-targets.push('all')
+
+  firm exported
+    export-grammar-sdks
+      bind root, root
+      bind file-name, 'kv.term'
+      bind source-text, combined-kv-grammar
+      bind module-name, 'kv'
+      bind version, '0.1.0'
+      bind requested-targets, all-targets
+
+  want exported.ok
+  want is-equal(exported.diagnostics.length, 0)
+  want is-equal(exported.bundles.length, 4)
+  want is-unequal(exported.generated-term-parser.trim(), '')
+
+  # TypeScript SDK files
+  firm ts-pkg, find-sdk-file(exported.files, 'typescript/package.json')
+  firm ts-parser, find-sdk-file(exported.files, 'typescript/src/parser.ts')
+  firm ts-printer, find-sdk-file(exported.files, 'typescript/src/printer.ts')
+  want ts-pkg.includes('"name": "kv-grammar"')
+  want ts-parser.includes('export function parsePair')
+  want ts-printer.includes('export function renderPair')
+
+  # Rust SDK files
+  firm rs-cargo, find-sdk-file(exported.files, 'rust/Cargo.toml')
+  firm rs-lib, find-sdk-file(exported.files, 'rust/src/lib.rs')
+  firm rs-parser, find-sdk-file(exported.files, 'rust/src/parser.rs')
+  firm rs-printer, find-sdk-file(exported.files, 'rust/src/printer.rs')
+  want rs-cargo.includes('name = "kv_grammar"')
+  want rs-lib.includes('pub mod parser;')
+  want rs-parser.includes('pub fn parse_pair')
+  want rs-printer.includes('pub fn render_pair')
+
+  # Swift SDK files
+  firm swift-pkg, find-sdk-file(exported.files, 'swift/Package.swift')
+  firm swift-parser, find-sdk-file(exported.files, 'swift/Sources/KvGrammar/Parser.swift')
+  firm swift-printer, find-sdk-file(exported.files, 'swift/Sources/KvGrammar/Printer.swift')
+  want swift-pkg.includes('swift-tools-version: 5.9')
+  want swift-parser.includes('public func parsePair')
+  want swift-printer.includes('public func renderPair')
+
+  # Kotlin SDK files
+  firm kt-gradle, find-sdk-file(exported.files, 'kotlin/build.gradle.kts')
+  firm kt-parser, find-sdk-file(exported.files, 'kotlin/src/main/kotlin/surf/term/grammar/kv/Parser.kt')
+  firm kt-printer, find-sdk-file(exported.files, 'kotlin/src/main/kotlin/surf/term/grammar/kv/Printer.kt')
+  want kt-gradle.includes('kotlin("jvm")')
+  want kt-parser.includes('fun parsePair')
+  want kt-printer.includes('fun renderPair')
