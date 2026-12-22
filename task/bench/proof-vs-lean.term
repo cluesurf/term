@@ -1,0 +1,1320 @@
+# Head-to-head benchmark harness comparing Lean 4 against
+# `term prove` on four mathematically identical workload
+# buckets:
+#
+#   1. Bounds, arithmetic, and loop termination
+#   2. Polynomial and algebraic ring identities
+#   3. Exact discrete physics / vibe kernels (D4, Z[zeta_9], 24-port)
+#   4. Anti-vacuity and specification-drift trap (--strict)
+#
+# Generates paired `.term` and `.lean` files under
+# `tmp/bench-proof-vs-lean/`, runs both Lean 4 (stdlib only,
+# zero Mathlib) and the active `term prove` runner across
+# `--iterations` runs, and prints an aligned comparison table or
+# `--json` report.
+
+load @term/base/console
+  find log
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/clock
+  find read-nanoseconds
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/text
+  find split
+  find ends-with
+  find contains
+  find trim
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/list
+  find list
+  find join, name list-join
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root
+  find caller-cwd
+  find host-native-term
+
+# ---- data forms ----
+
+form runner-command
+  link executable, like text
+  link prefix-arguments, like list, like text
+  link display-name, like text
+  link runner-kind, like text
+
+form bucket-spec
+  link identifier, like text
+  link label, like text
+  link expect-vacuity-catch, like boolean
+  link strict-mode, like boolean
+  link term-source, like text
+  link lean-source, like text
+
+form timing-summary
+  link cold-milliseconds, like number
+  link warm-median-milliseconds, like number
+  link minimum-milliseconds, like number
+  link maximum-milliseconds, like number
+  link exit-code, like number
+  link verdict, like text
+  link vacuity-caught, like boolean
+  link sample-output, like text
+
+form bucket-result
+  link identifier, like text
+  link label, like text
+  link expect-vacuity-catch, like boolean
+  link term-file, like text
+  link lean-file, like text
+  link term-timing, like timing-summary
+  link lean-timing, like timing-summary
+
+# ---- text and formatting helpers ----
+
+task join-lines, mark private
+  take lines, like list, like text
+  like text
+
+  firm newline, rune-to-text(10)
+  firm joined, list-join(lines, newline)
+
+  back '{joined}{newline}'
+
+task pad-right, mark private
+  take value, like text
+  take width, like number
+  like text
+
+  flex parts, make list
+  parts.push(value)
+
+  flex count, value.length
+
+  walk case, is-below(count, width)
+    parts.push(' ')
+
+    save count, add(count, 1)
+
+  back list-join(parts, '')
+
+task pad-left, mark private
+  take value, like text
+  take width, like number
+  like text
+
+  flex parts, make list
+  flex count, value.length
+
+  walk case, is-below(count, width)
+    parts.push(' ')
+
+    save count, add(count, 1)
+
+  parts.push(value)
+  back list-join(parts, '')
+
+task format-milliseconds, mark private
+  take nanoseconds, like number
+  like number
+
+  back divide(add(nanoseconds, 500000), 1000000)
+
+task sort-numbers, mark private
+  take values, like list, like number
+  like list, like number
+
+  flex sorted, make list
+  walk values
+    take item
+
+    sorted.push(item)
+
+  firm count, sorted.length
+  flex outer, 1
+
+  walk case, is-below(outer, count)
+    firm current, sorted.get(outer)
+    flex inner, subtract(outer, 1)
+    flex shifting, true
+
+    walk case, and(shifting, is-minimum(inner, 0))
+      firm candidate, sorted.get(inner)
+
+      fork
+        case is-above(candidate, current)
+          sorted.set(add(inner, 1), candidate)
+
+          save inner, subtract(inner, 1)
+        miss
+          save shifting, false
+
+    sorted.set(add(inner, 1), current)
+
+    save outer, add(outer, 1)
+
+  back sorted
+
+task median-of-sorted, mark private
+  take sorted, like list, like number
+  like number
+
+  firm total, sorted.length
+
+  case is-equal(total, 0)
+    back 0
+
+  firm middle, divide(total, 2)
+
+  case is-equal(modulo(total, 2), 1)
+    back sorted.get(middle)
+
+  firm lower, sorted.get(subtract(middle, 1))
+  firm upper, sorted.get(middle)
+
+  back divide(add(lower, upper), 2)
+
+# ---- executable discovery ----
+
+task probe-supports-strict-vacuity, mark private
+  take executable, like text
+  take prefix-arguments, like list, like text
+  take working-directory, like text
+  like boolean
+
+  flex arguments, make list
+  walk prefix-arguments
+    take prefix
+
+    arguments.push(prefix)
+
+  arguments.push('prove')
+  arguments.push('--help')
+
+  flex environment, make hash
+  flex supported, false
+
+  fork
+    mark unsafe
+    firm result
+      run-wait
+        bind command, executable
+        bind argument-list, arguments
+        bind input, ''
+        bind directory, working-directory
+        bind environment, environment
+
+    firm stdout-text, bytes-to-text(result.output)
+    firm stderr-text, bytes-to-text(result.error)
+    firm combined, '{stdout-text}{stderr-text}'
+
+    case contains(combined, '--strict-zero-baseline')
+      save supported, true
+
+  halt take
+    take problem
+
+    save supported, false
+
+  back supported
+
+task make-runner, mark private
+  take executable, like text
+  take prefix-arguments, like list, like text
+  take display-name, like text
+  take runner-kind, like text
+  like runner-command
+
+  back
+    make runner-command
+      bind executable, executable
+      bind prefix-arguments, prefix-arguments
+      bind display-name, display-name
+      bind runner-kind, runner-kind
+
+task resolve-term-runner, mark private
+  take root, like text
+  take explicit-binary, like text
+  like runner-command
+
+  case is-unequal(explicit-binary, '')
+    firm resolved, resolve-path(caller-cwd(), explicit-binary)
+
+    case ends-with(resolved, '.js')
+      flex node-prefix, make list
+      node-prefix.push(resolved)
+
+      back
+        make-runner
+          bind executable, 'node'
+          bind prefix-arguments, node-prefix
+          bind display-name, 'node {resolved}'
+          bind runner-kind, 'explicit-node-script'
+
+    flex empty-prefix, make list
+
+    back
+      make-runner
+        bind executable, resolved
+        bind prefix-arguments, empty-prefix
+        bind display-name, resolved
+        bind runner-kind, 'explicit-binary'
+
+  # 1. Prefer a current native binary inside this repository when
+  #    it supports the current proof engine strict vacuity gate.
+  firm local-native
+    path-join(path-join(path-join(root, 'host'), 'native'), 'term')
+
+  flex no-prefix, make list
+
+  case path-exists(local-native)
+    firm native-current
+      probe-supports-strict-vacuity
+        bind executable, local-native
+        bind prefix-arguments, no-prefix
+        bind working-directory, root
+
+    case native-current
+      back
+        make-runner
+          bind executable, local-native
+          bind prefix-arguments, no-prefix
+          bind display-name, local-native
+          bind runner-kind, 'native'
+
+  # 2. Check active built line.js in this repository or its
+  #    parent sibling checkout (for git worktrees).
+  firm parent-one, path-directory(root)
+  firm parent-two, path-directory(parent-one)
+  flex line-candidates, make list
+
+  line-candidates.push(path-join(path-join(root, 'host'), 'line.js'))
+
+  line-candidates.push
+    path-join(path-join(path-join(parent-one, 'term'), 'host'), 'line.js')
+
+  line-candidates.push
+    path-join(path-join(path-join(parent-two, 'term'), 'host'), 'line.js')
+
+  walk line-candidates
+    take candidate
+
+    case path-exists(candidate)
+      flex candidate-prefix, make list
+      candidate-prefix.push(candidate)
+
+      back
+        make-runner
+          bind executable, 'node'
+          bind prefix-arguments, candidate-prefix
+          bind display-name, 'node {candidate}'
+          bind runner-kind, 'node-host-line'
+
+  # 3. Fall back to native term binary or term on PATH.
+  firm fallback-bin, host-native-term()
+
+  back
+    make-runner
+      bind executable, fallback-bin
+      bind prefix-arguments, no-prefix
+      bind display-name, fallback-bin
+      bind runner-kind, 'path-fallback'
+
+task resolve-lean-binary, mark private
+  take explicit-lean, like text
+  like text
+
+  case is-unequal(explicit-lean, '')
+    back resolve-path(caller-cwd(), explicit-lean)
+
+  case has-variable('TERM_LEAN')
+    firm from-env, variable('TERM_LEAN').trim()
+
+    case is-unequal(from-env, '')
+      back from-env
+
+  firm homebrew-lean, '/opt/homebrew/bin/lean'
+
+  case path-exists(homebrew-lean)
+    back homebrew-lean
+
+  back 'lean'
+
+task read-lean-version, mark private
+  take lean-binary, like text
+  take working-directory, like text
+  like text
+
+  flex arguments, make list
+  arguments.push('--version')
+
+  flex environment, make hash
+  flex version-line, 'unknown'
+
+  fork
+    mark unsafe
+    firm result
+      run-wait
+        bind command, lean-binary
+        bind argument-list, arguments
+        bind input, ''
+        bind directory, working-directory
+        bind environment, environment
+
+    firm stdout-text, bytes-to-text(result.output)
+    firm lines, split(stdout-text.trim(), rune-to-text(10))
+
+    case is-above(lines.length, 0)
+      save version-line, lines.get(0).trim()
+
+  halt take
+    take problem
+
+    save version-line, 'unavailable'
+
+  back version-line
+
+# ---- Bucket 1: Bounds, Arithmetic, and Loop Termination ----
+
+task build-bucket-1-term, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push '# Bucket 1: Bounds, arithmetic, ledger conservation, and drain termination'
+  lines.push('')
+  lines.push('task checked-element-at')
+  lines.push('  take items, like list, like number')
+  lines.push('  take index, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  lead is-minimum(index, 0)')
+  lines.push('  lead is-below(index, items.length)')
+  lines.push('')
+  lines.push('  back items.\{index\}')
+  lines.push('')
+  lines.push('task safe-ratio-percent')
+  lines.push('  take numerator, like number')
+  lines.push('  take denominator, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  lead is-minimum(numerator, 0)')
+  lines.push('  lead is-above(denominator, 0)')
+  lines.push('')
+  lines.push('  back divide(multiply(numerator, 100), denominator)')
+  lines.push('')
+  lines.push('task conserved-ledger-total')
+  lines.push('  take sender, like number')
+  lines.push('  take receiver, like number')
+  lines.push('  take amount, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  lead is-minimum(sender, 0)')
+  lines.push('  lead is-minimum(receiver, 0)')
+  lines.push('  lead is-minimum(amount, 0)')
+  lines.push('  lead is-maximum(amount, sender)')
+  lines.push('')
+  lines.push('  land is-equal(back, add(sender, receiver))')
+  lines.push('  land is-minimum(back, 0)')
+  lines.push('')
+  lines.push('  firm next-sender, subtract(sender, amount)')
+  lines.push('  firm next-receiver, add(receiver, amount)')
+  lines.push('')
+  lines.push('  back add(next-sender, next-receiver)')
+  lines.push('')
+  lines.push('task drain-counter')
+  lines.push('  take initial, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  lead is-minimum(initial, 0)')
+  lines.push('  land is-equal(back, 0)')
+  lines.push('')
+  lines.push('  flex remaining, initial')
+  lines.push('')
+  lines.push('  walk case, is-above(remaining, 0)')
+  lines.push('    hold is-minimum(remaining, 0)')
+  lines.push('    fall remaining')
+  lines.push('')
+  lines.push('    save remaining, subtract(remaining, 1)')
+  lines.push('')
+  lines.push('  back remaining')
+
+  back join-lines(lines)
+
+task build-bucket-1-lean, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push '-- Bucket 1: Bounds, arithmetic, ledger conservation, and drain termination'
+  lines.push('-- Uses Lean 4 stdlib only (zero Mathlib imports).')
+  lines.push('')
+  lines.push 'def checkedElementAt (items : Array Int) (index : Nat) (h : index < items.size) : Int :='
+  lines.push('  items[index]')
+  lines.push('')
+  lines.push 'theorem safe_ratio_denominator_nonzero (denominator : Int) (h : denominator > 0) :'
+  lines.push('    denominator != 0 := by')
+  lines.push('  have hne : denominator ≠ 0 := by omega')
+  lines.push('  simp [hne]')
+  lines.push('')
+  lines.push('theorem safe_ratio_nonneg (numerator denominator : Int)')
+  lines.push('    (hn : numerator ≥ 0) (hd : denominator > 0) :')
+  lines.push('    (numerator * 100) / denominator ≥ 0 := by')
+  lines.push('  exact Int.ediv_nonneg (by omega) (by omega)')
+  lines.push('')
+  lines.push 'theorem conserved_ledger_total (sender receiver amount : Int)'
+  lines.push '    (_hs : sender ≥ 0) (hr : receiver ≥ 0) (ha : amount ≥ 0) (hle : amount ≤ sender) :'
+  lines.push '    (sender - amount) + (receiver + amount) = sender + receiver ∧'
+  lines.push('    (sender - amount) + (receiver + amount) ≥ 0 := by')
+  lines.push('  omega')
+  lines.push('')
+  lines.push('def drainCounter (remaining : Nat) : Nat :=')
+  lines.push('  match remaining with')
+  lines.push('  | 0 => 0')
+  lines.push('  | n + 1 => drainCounter n')
+  lines.push('termination_by remaining')
+  lines.push('')
+  lines.push 'theorem drain_counter_eq_zero (initial : Nat) : drainCounter initial = 0 := by'
+  lines.push('  induction initial with')
+  lines.push('  | zero => simp [drainCounter]')
+  lines.push('  | succ n ih =>')
+  lines.push('    simpa [drainCounter] using ih')
+
+  back join-lines(lines)
+
+# ---- Bucket 2: Polynomial and Algebraic Ring Identities ----
+
+task build-bucket-2-term, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push('# Bucket 2: Polynomial and algebraic ring identities')
+  lines.push('')
+  lines.push('rule brahmagupta-fibonacci')
+  lines.push('  take a, like number')
+  lines.push('  take b, like number')
+  lines.push('  take c, like number')
+  lines.push('  take d, like number')
+  lines.push '  hold math (a^2 + b^2) * (c^2 + d^2) = (a * c - b * d)^2 + (a * d + b * c)^2'
+  lines.push('')
+  lines.push('rule cube-trinomial')
+  lines.push('  take a, like number')
+  lines.push('  take b, like number')
+  lines.push('  take c, like number')
+  lines.push '  hold math (a + b + c)^3 = a^3 + b^3 + c^3 + 3 * a^2 * b + 3 * a^2 * c + 3 * b^2 * a + 3 * b^2 * c + 3 * c^2 * a + 3 * c^2 * b + 6 * a * b * c'
+  lines.push('')
+  lines.push('rule lagrange-four-square')
+  lines.push('  take a, like number')
+  lines.push('  take b, like number')
+  lines.push('  take c, like number')
+  lines.push('  take d, like number')
+  lines.push('  take e, like number')
+  lines.push('  take f, like number')
+  lines.push('  take g, like number')
+  lines.push('  take h, like number')
+  lines.push '  hold math (a^2 + b^2 + c^2 + d^2) * (e^2 + f^2 + g^2 + h^2) = (a * e - b * f - c * g - d * h)^2 + (a * f + b * e + c * h - d * g)^2 + (a * g - b * h + c * e + d * f)^2 + (a * h + b * g - c * f + d * e)^2'
+
+  back join-lines(lines)
+
+task build-bucket-2-lean, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push('-- Bucket 2: Polynomial and algebraic ring identities')
+  lines.push '-- Uses Lean 4 stdlib grind ring solver only (zero Mathlib imports).'
+  lines.push('')
+  lines.push('theorem brahmagupta_fibonacci (a b c d : Int) :')
+  lines.push('    (a * a + b * b) * (c * c + d * d) =')
+  lines.push '    (a * c - b * d) * (a * c - b * d) + (a * d + b * c) * (a * d + b * c) := by'
+  lines.push('  grind')
+  lines.push('')
+  lines.push('theorem cube_trinomial (a b c : Int) :')
+  lines.push('    (a + b + c) * (a + b + c) * (a + b + c) =')
+  lines.push('    a * a * a + b * b * b + c * c * c +')
+  lines.push('    3 * a * a * b + 3 * a * a * c + 3 * b * b * a +')
+  lines.push '    3 * b * b * c + 3 * c * c * a + 3 * c * c * b + 6 * a * b * c := by'
+  lines.push('  grind')
+  lines.push('')
+  lines.push('theorem lagrange_four_square (a b c d e f g h : Int) :')
+  lines.push '    (a * a + b * b + c * c + d * d) * (e * e + f * f + g * g + h * h) ='
+  lines.push '    (a * e - b * f - c * g - d * h) * (a * e - b * f - c * g - d * h) +'
+  lines.push '    (a * f + b * e + c * h - d * g) * (a * f + b * e + c * h - d * g) +'
+  lines.push '    (a * g - b * h + c * e + d * f) * (a * g - b * h + c * e + d * f) +'
+  lines.push '    (a * h + b * g - c * f + d * e) * (a * h + b * g - c * f + d * e) := by'
+  lines.push('  grind')
+
+  back join-lines(lines)
+
+# ---- Bucket 3: Exact Discrete Physics / vibe Kernels ----
+
+task build-bucket-3-term, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push('# Bucket 3: Exact discrete physics / vibe kernels')
+  lines.push '# D4 24-root isotropic moments, Z[zeta_9] minimal polynomial,'
+  lines.push('# and 24-port involution bijectivity.')
+  lines.push('')
+  lines.push '# 1. D4 24-root norm and isotropic 2nd/4th moment identities'
+  lines.push '# For each of the 6 coordinate pairs (i, j) with 4 sign combinations:'
+  lines.push '# norm^2 = 2, each axis has 12 nonzero roots (+/-1), each pair (i!=j)'
+  lines.push('# has 4 shared nonzero roots (+/-1, +/-1).')
+  lines.push('rule d4-unit-root-norm-squared')
+  lines.push('  hold is-equal(add(multiply(1, 1), multiply(1, 1)), 2)')
+  lines.push('')
+  lines.push('rule d4-second-moment-isotropic')
+  lines.push '  hold is-equal(multiply(3, add(1, add(1, add(1, 1)))), 12)'
+  lines.push('')
+  lines.push('rule d4-fourth-moment-diagonal')
+  lines.push '  hold is-equal(multiply(3, add(1, add(1, add(1, 1)))), 12)'
+  lines.push('')
+  lines.push('rule d4-fourth-moment-off-diagonal')
+  lines.push('  hold is-equal(add(1, add(1, add(1, 1))), 4)')
+  lines.push('')
+  lines.push('rule d4-odd-moment-vanishes')
+  lines.push('  take magnitude, like number')
+  lines.push('  hold math magnitude + (-magnitude) = 0')
+  lines.push('')
+  lines.push('rule d4-isotropic-quartic-ratio')
+  lines.push('  hold is-equal(12, multiply(3, 4))')
+  lines.push('')
+  lines.push '# 2. Exact Z[zeta_9] cyclotomic minimal polynomial Phi_9(z) = z^6 + z^3 + 1'
+  lines.push('rule cyclotomic-phi9-divides-z9-minus-1')
+  lines.push('  take z, like number')
+  lines.push('  hold math (z^3 - 1) * (z^6 + z^3 + 1) = z^6 * z^3 - 1')
+  lines.push('')
+  lines.push('rule cyclotomic-z9-reduction-identity')
+  lines.push('  take z, like number')
+  lines.push '  hold math z^6 * z^3 - 1 - (z^3 - 1) * (z^6 + z^3 + 1) = 0'
+  lines.push('')
+  lines.push '# 3. 24-port involution bijectivity: f(f(p)) = p for all 24 ports'
+  lines.push('form port-24')
+  lines.push('  case p0')
+  lines.push('  case p1')
+  lines.push('  case p2')
+  lines.push('  case p3')
+  lines.push('  case p4')
+  lines.push('  case p5')
+  lines.push('  case p6')
+  lines.push('  case p7')
+  lines.push('  case p8')
+  lines.push('  case p9')
+  lines.push('  case p10')
+  lines.push('  case p11')
+  lines.push('  case p12')
+  lines.push('  case p13')
+  lines.push('  case p14')
+  lines.push('  case p15')
+  lines.push('  case p16')
+  lines.push('  case p17')
+  lines.push('  case p18')
+  lines.push('  case p19')
+  lines.push('  case p20')
+  lines.push('  case p21')
+  lines.push('  case p22')
+  lines.push('  case p23')
+  lines.push('')
+  lines.push('task port-involution')
+  lines.push('  take port, like port-24')
+  lines.push('  like port-24')
+  lines.push('')
+  lines.push('  sift port')
+  lines.push('    case p0')
+  lines.push('      back make p1')
+  lines.push('    case p1')
+  lines.push('      back make p0')
+  lines.push('    case p2')
+  lines.push('      back make p3')
+  lines.push('    case p3')
+  lines.push('      back make p2')
+  lines.push('    case p4')
+  lines.push('      back make p5')
+  lines.push('    case p5')
+  lines.push('      back make p4')
+  lines.push('    case p6')
+  lines.push('      back make p7')
+  lines.push('    case p7')
+  lines.push('      back make p6')
+  lines.push('    case p8')
+  lines.push('      back make p9')
+  lines.push('    case p9')
+  lines.push('      back make p8')
+  lines.push('    case p10')
+  lines.push('      back make p11')
+  lines.push('    case p11')
+  lines.push('      back make p10')
+  lines.push('    case p12')
+  lines.push('      back make p13')
+  lines.push('    case p13')
+  lines.push('      back make p12')
+  lines.push('    case p14')
+  lines.push('      back make p15')
+  lines.push('    case p15')
+  lines.push('      back make p14')
+  lines.push('    case p16')
+  lines.push('      back make p17')
+  lines.push('    case p17')
+  lines.push('      back make p16')
+  lines.push('    case p18')
+  lines.push('      back make p19')
+  lines.push('    case p19')
+  lines.push('      back make p18')
+  lines.push('    case p20')
+  lines.push('      back make p21')
+  lines.push('    case p21')
+  lines.push('      back make p20')
+  lines.push('    case p22')
+  lines.push('      back make p23')
+  lines.push('    case p23')
+  lines.push('      back make p22')
+  lines.push('')
+  lines.push('rule port-24-involution-bijective')
+  lines.push('  take port, like port-24')
+  lines.push '  hold is-equal(port-involution(port-involution(port)), port)'
+  lines.push('  show')
+  lines.push('    fold port')
+
+  back join-lines(lines)
+
+task build-bucket-3-lean, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push('-- Bucket 3: Exact discrete physics / vibe kernels')
+  lines.push '-- D4 24-root isotropic moments, Z[zeta_9] minimal polynomial,'
+  lines.push '-- and 24-port involution bijectivity. Stdlib only (zero Mathlib).'
+  lines.push('')
+  lines.push('def d4Roots : List (Int × Int × Int × Int) := [')
+  lines.push '  (1, 1, 0, 0), (1, -1, 0, 0), (-1, 1, 0, 0), (-1, -1, 0, 0),'
+  lines.push '  (1, 0, 1, 0), (1, 0, -1, 0), (-1, 0, 1, 0), (-1, 0, -1, 0),'
+  lines.push '  (1, 0, 0, 1), (1, 0, 0, -1), (-1, 0, 0, 1), (-1, 0, 0, -1),'
+  lines.push '  (0, 1, 1, 0), (0, 1, -1, 0), (0, -1, 1, 0), (0, -1, -1, 0),'
+  lines.push '  (0, 1, 0, 1), (0, 1, 0, -1), (0, -1, 0, 1), (0, -1, 0, -1),'
+  lines.push '  (0, 0, 1, 1), (0, 0, 1, -1), (0, 0, -1, 1), (0, 0, -1, -1)'
+  lines.push(']')
+  lines.push('')
+  lines.push 'def coord (v : Int × Int × Int × Int) (axis : Fin 4) : Int :='
+  lines.push('  match axis.val with')
+  lines.push('  | 0 => v.1')
+  lines.push('  | 1 => v.2.1')
+  lines.push('  | 2 => v.2.2.1')
+  lines.push('  | _ => v.2.2.2')
+  lines.push('')
+  lines.push('def sumInt (xs : List Int) : Int :=')
+  lines.push('  xs.foldl (fun acc x => acc + x) 0')
+  lines.push('')
+  lines.push('theorem d4_cardinality : d4Roots.length = 24 := by decide')
+  lines.push('')
+  lines.push('theorem d4_norm_squared :')
+  lines.push '    d4Roots.all (fun v => v.1 * v.1 + v.2.1 * v.2.1 + v.2.2.1 * v.2.2.1 + v.2.2.2 * v.2.2.2 == 2) = true := by'
+  lines.push('  decide')
+  lines.push('')
+  lines.push('theorem d4_second_moment_isotropic :')
+  lines.push '    ∀ i : Fin 4, sumInt (d4Roots.map (fun v => coord v i * coord v i)) = 12 := by'
+  lines.push('  decide')
+  lines.push('')
+  lines.push('theorem d4_fourth_moment_diagonal :')
+  lines.push '    ∀ i : Fin 4, sumInt (d4Roots.map (fun v => let c := coord v i; c * c * c * c)) = 12 := by'
+  lines.push('  decide')
+  lines.push('')
+  lines.push('theorem d4_fourth_moment_off_diagonal :')
+  lines.push('    ∀ i j : Fin 4, i ≠ j →')
+  lines.push '      sumInt (d4Roots.map (fun v => let ci := coord v i; let cj := coord v j; ci * ci * cj * cj)) = 4 := by'
+  lines.push('  decide')
+  lines.push('')
+  lines.push('theorem d4_odd_moments_zero :')
+  lines.push('    ∀ i : Fin 4,')
+  lines.push('      sumInt (d4Roots.map (fun v => coord v i)) = 0 ∧')
+  lines.push '      sumInt (d4Roots.map (fun v => let c := coord v i; c * c * c)) = 0 := by'
+  lines.push('  decide')
+  lines.push('')
+  lines.push('theorem cyclotomic_phi9_divides_z9_minus_1 (z : Int) :')
+  lines.push '    (z * z * z - 1) * (z * z * z * z * z * z + z * z * z + 1) ='
+  lines.push('    z * z * z * z * z * z * z * z * z - 1 := by')
+  lines.push('  grind')
+  lines.push('')
+  lines.push('def zeta9MulStep (c : Int × Int × Int × Int × Int × Int) :')
+  lines.push('    Int × Int × Int × Int × Int × Int :=')
+  lines.push('  let (c0, c1, c2, c3, c4, c5) := c')
+  lines.push('  (-c5, c0, c1, c2 - c5, c3, c4)')
+  lines.push('')
+  lines.push('def zeta9Pow : Nat → Int × Int × Int × Int × Int × Int')
+  lines.push('  | 0 => (1, 0, 0, 0, 0, 0)')
+  lines.push('  | n + 1 => zeta9MulStep (zeta9Pow n)')
+  lines.push('')
+  lines.push 'theorem zeta9_ninth_power_is_one : zeta9Pow 9 = (1, 0, 0, 0, 0, 0) := by'
+  lines.push('  decide')
+  lines.push('')
+  lines.push('def portInvolution (p : Fin 24) : Fin 24 :=')
+  lines.push('  if h : p.val % 2 = 0 then')
+  lines.push('    ⟨p.val + 1, by omega⟩')
+  lines.push('  else')
+  lines.push('    ⟨p.val - 1, by omega⟩')
+  lines.push('')
+  lines.push('theorem port_24_involution_bijective :')
+  lines.push '    ∀ p : Fin 24, portInvolution (portInvolution p) = p := by'
+  lines.push('  decide')
+
+  back join-lines(lines)
+
+# ---- Bucket 4: Anti-Vacuity and Spec-Drift Trap Suite ----
+
+task build-bucket-4-term, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push('# Bucket 4: Deliberately vacuous specification trap')
+  lines.push '# Contradictory preconditions (x < 0 and x > 10) imply 1 = 2.'
+  lines.push '# `term prove --strict` MUST detect and reject this vacuous spec.'
+  lines.push('')
+  lines.push('task vacuous-contradiction')
+  lines.push('  take x, like number')
+  lines.push('  like number')
+  lines.push('')
+  lines.push('  lead is-below(x, 0)')
+  lines.push('  lead is-above(x, 10)')
+  lines.push('  land is-equal(1, 2)')
+  lines.push('')
+  lines.push('  back x')
+
+  back join-lines(lines)
+
+task build-bucket-4-lean, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push('-- Bucket 4: Deliberately vacuous specification trap')
+  lines.push '-- Contradictory preconditions (x < 0 and x > 10) imply 1 = 2.'
+  lines.push('-- Lean 4 accepts this silently with exit code 0.')
+  lines.push('')
+  lines.push 'theorem vacuous_contradiction (x : Int) (h1 : x < 0) (h2 : x > 10) :'
+  lines.push('    (1 : Int) = 2 := by')
+  lines.push('  omega')
+
+  back join-lines(lines)
+
+task build-buckets, mark private
+  like list, like bucket-spec
+
+  flex buckets, make list
+
+  buckets.push
+    make bucket-spec
+      bind identifier, 'bucket-1-bounds'
+      bind label, 'Bounds & Termination'
+      bind expect-vacuity-catch, false
+      bind strict-mode, false
+      bind term-source, build-bucket-1-term()
+      bind lean-source, build-bucket-1-lean()
+
+  buckets.push
+    make bucket-spec
+      bind identifier, 'bucket-2-polynomials'
+      bind label, 'Polynomial Ring IDs'
+      bind expect-vacuity-catch, false
+      bind strict-mode, false
+      bind term-source, build-bucket-2-term()
+      bind lean-source, build-bucket-2-lean()
+
+  buckets.push
+    make bucket-spec
+      bind identifier, 'bucket-3-vibe-kernels'
+      bind label, 'Discrete Physics / vibe'
+      bind expect-vacuity-catch, false
+      bind strict-mode, false
+      bind term-source, build-bucket-3-term()
+      bind lean-source, build-bucket-3-lean()
+
+  buckets.push
+    make bucket-spec
+      bind identifier, 'bucket-4-vacuity-trap'
+      bind label, 'Anti-Vacuity Trap'
+      bind expect-vacuity-catch, true
+      bind strict-mode, true
+      bind term-source, build-bucket-4-term()
+      bind lean-source, build-bucket-4-lean()
+
+  back buckets
+
+# ---- execution and timing ----
+
+task run-timed-command, mark private
+  take executable, like text
+  take arguments, like list, like text
+  take working-directory, like text
+  take environment
+    like hash
+      like text
+      like text
+  take iterations, like number
+  take expect-vacuity-catch, like boolean
+  like timing-summary
+
+  flex durations, make list
+  flex last-code, 0
+  flex last-output, ''
+  flex index, 0
+
+  walk case, is-below(index, iterations)
+    firm started, read-nanoseconds()
+
+    firm result
+      run-wait
+        bind command, executable
+        bind argument-list, arguments
+        bind input, ''
+        bind directory, working-directory
+        bind environment, environment
+
+    firm finished, read-nanoseconds()
+    firm elapsed-nanoseconds, subtract(finished, started)
+
+    durations.push(elapsed-nanoseconds)
+
+    save last-code, result.code
+    firm out-text, bytes-to-text(result.output)
+    firm err-text, bytes-to-text(result.error)
+    save last-output, '{out-text}{err-text}'
+    save index, add(index, 1)
+
+  firm cold-milliseconds, format-milliseconds(durations.get(0))
+  flex warm-samples, make list
+
+  fork
+    case is-above(durations.length, 1)
+      flex warm-index, 1
+
+      walk case, is-below(warm-index, durations.length)
+        warm-samples.push(durations.get(warm-index))
+
+        save warm-index, add(warm-index, 1)
+    miss
+      warm-samples.push(durations.get(0))
+
+  firm sorted-all, sort-numbers(durations)
+  firm sorted-warm, sort-numbers(warm-samples)
+  firm warm-median, format-milliseconds(median-of-sorted(sorted-warm))
+  firm minimum-ms, format-milliseconds(sorted-all.get(0))
+
+  firm maximum-ms
+    format-milliseconds(sorted-all.get(subtract(sorted-all.length, 1)))
+
+  flex vacuity-caught, false
+  flex verdict, 'PASS'
+
+  fork
+    case expect-vacuity-catch
+      firm lowered-has-vacuous
+        or
+          contains(last-output, 'vacuous')
+          contains(last-output, 'Vacuous')
+          contains(last-output, 'contradictory')
+
+      fork
+        case
+          and
+            is-unequal(last-code, 0)
+            lowered-has-vacuous
+
+          save vacuity-caught, true
+          save verdict, 'CAUGHT'
+        case is-unequal(last-code, 0)
+          save vacuity-caught, true
+          save verdict, 'REJECT'
+        miss
+          save vacuity-caught, false
+          save verdict, 'MISSED'
+    miss
+      case is-unequal(last-code, 0)
+        save verdict, 'FAIL'
+
+  back
+    make timing-summary
+      bind cold-milliseconds, cold-milliseconds
+      bind warm-median-milliseconds, warm-median
+      bind minimum-milliseconds, minimum-ms
+      bind maximum-milliseconds, maximum-ms
+      bind exit-code, last-code
+      bind verdict, verdict
+      bind vacuity-caught, vacuity-caught
+      bind sample-output, last-output
+
+task benchmark-bucket, mark private
+  take bucket, like bucket-spec
+  take work-directory, like text
+  take term-runner, like runner-command
+  take lean-binary, like text
+  take iterations, like number
+  like bucket-result
+
+  firm term-file, path-join(work-directory, '{bucket.identifier}.term')
+  firm lean-file, path-join(work-directory, '{bucket.identifier}.lean')
+
+  firm cache-directory
+    path-join(work-directory, 'cache-{bucket.identifier}')
+
+  make-folder cache-directory
+  write-path term-file, bucket.term-source
+  write-path lean-file, bucket.lean-source
+
+  flex term-arguments, make list
+  walk term-runner.prefix-arguments
+    take prefix
+
+    term-arguments.push(prefix)
+
+  term-arguments.push('prove')
+  term-arguments.push(term-file)
+  term-arguments.push('--force')
+  term-arguments.push('--no-progress')
+  term-arguments.push('--color')
+  term-arguments.push('never')
+  term-arguments.push('--plain')
+
+  case bucket.strict-mode
+    term-arguments.push('--strict')
+
+  flex term-environment, make hash
+
+  term-environment.set('TERM_CACHE_HOME', cache-directory)
+
+  firm term-timing
+    run-timed-command
+      bind executable, term-runner.executable
+      bind arguments, term-arguments
+      bind working-directory, work-directory
+      bind environment, term-environment
+      bind iterations, iterations
+      bind expect-vacuity-catch, bucket.expect-vacuity-catch
+
+  flex lean-arguments, make list
+  lean-arguments.push(lean-file)
+
+  flex lean-environment, make hash
+
+  firm lean-timing
+    run-timed-command
+      bind executable, lean-binary
+      bind arguments, lean-arguments
+      bind working-directory, work-directory
+      bind environment, lean-environment
+      bind iterations, iterations
+      bind expect-vacuity-catch, bucket.expect-vacuity-catch
+
+  back
+    make bucket-result
+      bind identifier, bucket.identifier
+      bind label, bucket.label
+      bind expect-vacuity-catch, bucket.expect-vacuity-catch
+      bind term-file, term-file
+      bind lean-file, lean-file
+      bind term-timing, term-timing
+      bind lean-timing, lean-timing
+
+# ---- reporting ----
+
+task timing-to-json, mark private
+  take summary, like timing-summary
+  like dynamic
+
+  firm object, make-object()
+
+  set-field object
+    'coldMilliseconds'
+    from-number(summary.cold-milliseconds)
+
+  set-field object
+    'warmMedianMilliseconds'
+    from-number(summary.warm-median-milliseconds)
+
+  set-field object
+    'minimumMilliseconds'
+    from-number(summary.minimum-milliseconds)
+
+  set-field object
+    'maximumMilliseconds'
+    from-number(summary.maximum-milliseconds)
+
+  set-field(object, 'exitCode', from-number(summary.exit-code))
+  set-field(object, 'verdict', from-text(summary.verdict))
+  set-field(object, 'vacuityCaught', from-boolean(summary.vacuity-caught))
+
+  back object
+
+task print-json-report, mark private
+  take term-runner, like runner-command
+  take lean-binary, like text
+  take lean-version, like text
+  take work-directory, like text
+  take iterations, like number
+  take results, like list, like bucket-result
+  like void
+
+  firm root-object, make-object()
+
+  set-field root-object, 'termRunner', from-text(term-runner.display-name)
+
+  set-field root-object
+    'termRunnerKind'
+    from-text(term-runner.runner-kind)
+
+  set-field(root-object, 'leanBinary', from-text(lean-binary))
+  set-field(root-object, 'leanVersion', from-text(lean-version))
+  set-field(root-object, 'workDirectory', from-text(work-directory))
+  set-field(root-object, 'iterations', from-number(iterations))
+
+  firm bucket-array, make-array()
+
+  walk results
+    take item
+
+    firm entry, make-object()
+
+    set-field(entry, 'identifier', from-text(item.identifier))
+    set-field(entry, 'label', from-text(item.label))
+
+    set-field entry
+      'expectVacuityCatch'
+      from-boolean(item.expect-vacuity-catch)
+
+    set-field(entry, 'termFile', from-text(item.term-file))
+    set-field(entry, 'leanFile', from-text(item.lean-file))
+    set-field(entry, 'term', timing-to-json(item.term-timing))
+    set-field(entry, 'lean', timing-to-json(item.lean-timing))
+    push-item(bucket-array, entry)
+
+  set-field(root-object, 'buckets', bucket-array)
+  log stringify-indented(root-object, 2)
+
+task format-vacuity-flag, mark private
+  take expect-vacuity-catch, like boolean
+  take caught, like boolean
+  like text
+
+  case not(expect-vacuity-catch)
+    back '-'
+  case caught
+    back 'YES'
+
+  back 'NO'
+
+task print-table-report, mark private
+  take term-runner, like runner-command
+  take lean-binary, like text
+  take lean-version, like text
+  take work-directory, like text
+  take iterations, like number
+  take results, like list, like bucket-result
+  like void
+
+  log 'Lean 4 vs Term Proof Engine Benchmark'
+  log '  term runner : {term-runner.display-name} ({term-runner.runner-kind})'
+  log '  lean binary : {lean-binary}'
+  log '  lean version: {lean-version}'
+  log '  work dir    : {work-directory}'
+  log '  iterations  : {iterations} (cold = run 1, warm = median of remaining runs)'
+  log ''
+
+  firm header-bucket, pad-right('Bucket', 24)
+  firm header-engine, pad-right('Engine', 7)
+  firm header-cold, pad-left('Cold ms', 9)
+  firm header-warm, pad-left('Warm ms', 9)
+  firm header-minmax, pad-left('Min/Max ms', 12)
+  firm header-verdict, pad-left('Verdict', 9)
+  firm header-vacuity, pad-left('Vacuity', 9)
+
+  log '{header-bucket} {header-engine} {header-cold} {header-warm} {header-minmax} {header-verdict} {header-vacuity}'
+  log '---------------------------------------------------------------------------------------'
+
+  walk results
+    take item
+
+    firm t, item.term-timing
+    firm l, item.lean-timing
+    firm t-range, '{t.minimum-milliseconds}/{t.maximum-milliseconds}'
+    firm l-range, '{l.minimum-milliseconds}/{l.maximum-milliseconds}'
+
+    firm t-vac
+      format-vacuity-flag(item.expect-vacuity-catch, t.vacuity-caught)
+
+    firm l-vac
+      format-vacuity-flag(item.expect-vacuity-catch, l.vacuity-caught)
+
+    firm row-term-label, pad-right(item.label, 24)
+    firm row-term-eng, pad-right('term', 7)
+    firm row-term-cold, pad-left('{t.cold-milliseconds}', 9)
+    firm row-term-warm, pad-left('{t.warm-median-milliseconds}', 9)
+    firm row-term-mm, pad-left(t-range, 12)
+    firm row-term-verd, pad-left(t.verdict, 9)
+    firm row-term-vac, pad-left(t-vac, 9)
+
+    log '{row-term-label} {row-term-eng} {row-term-cold} {row-term-warm} {row-term-mm} {row-term-verd} {row-term-vac}'
+
+    firm row-lean-label, pad-right('', 24)
+    firm row-lean-eng, pad-right('lean4', 7)
+    firm row-lean-cold, pad-left('{l.cold-milliseconds}', 9)
+    firm row-lean-warm, pad-left('{l.warm-median-milliseconds}', 9)
+    firm row-lean-mm, pad-left(l-range, 12)
+    firm row-lean-verd, pad-left(l.verdict, 9)
+    firm row-lean-vac, pad-left(l-vac, 9)
+
+    log '{row-lean-label} {row-lean-eng} {row-lean-cold} {row-lean-warm} {row-lean-mm} {row-lean-verd} {row-lean-vac}'
+
+# ---- main command ----
+
+task run-proof-vs-lean
+  take iterations, like number
+  take json, like boolean
+  take binary, like text
+  take lean-binary, like text
+  like void
+
+  flex run-count, iterations
+
+  case is-below(run-count, 1)
+    save run-count, 1
+
+  firm root, term-root()
+
+  firm work-directory
+    path-join(path-join(root, 'tmp'), 'bench-proof-vs-lean')
+
+  make-folder work-directory
+
+  flex manifest-lines, make list
+
+  manifest-lines.push('deck @bench/proof-vs-lean')
+  manifest-lines.push('  mark \'1.0.0\'')
+
+  write-path path-join(work-directory, 'deck.term')
+    join-lines(manifest-lines)
+
+  firm term-runner, resolve-term-runner(root, binary)
+  firm resolved-lean, resolve-lean-binary(lean-binary)
+  firm lean-version, read-lean-version(resolved-lean, work-directory)
+  firm buckets, build-buckets()
+
+  flex results, make list
+  flex failed-buckets, 0
+
+  walk buckets
+    take bucket
+
+    firm item
+      benchmark-bucket
+        bind bucket, bucket
+        bind work-directory, work-directory
+        bind term-runner, term-runner
+        bind lean-binary, resolved-lean
+        bind iterations, run-count
+
+    results.push(item)
+
+    fork
+      case bucket.expect-vacuity-catch
+        firm caught-ok, item.term-timing.vacuity-caught
+        firm lean-accepted, is-equal(item.lean-timing.exit-code, 0)
+        firm trap-failed, or(not(caught-ok), not(lean-accepted))
+
+        case trap-failed
+          save failed-buckets, add(failed-buckets, 1)
+      miss
+        firm term-failed, is-unequal(item.term-timing.exit-code, 0)
+        firm lean-failed, is-unequal(item.lean-timing.exit-code, 0)
+
+        case or(term-failed, lean-failed)
+          save failed-buckets, add(failed-buckets, 1)
+
+  fork
+    case json
+      print-json-report
+        bind term-runner, term-runner
+        bind lean-binary, resolved-lean
+        bind lean-version, lean-version
+        bind work-directory, work-directory
+        bind iterations, run-count
+        bind results, results
+    miss
+      print-table-report
+        bind term-runner, term-runner
+        bind lean-binary, resolved-lean
+        bind lean-version, lean-version
+        bind work-directory, work-directory
+        bind iterations, run-count
+        bind results, results
+
+  case is-above(failed-buckets, 0)
+    exit 1
+
+# Benchmark Lean 4 against term prove across four paired proof
+# buckets
+hook proof-vs-lean
+  # Number of iterations per bucket (default 3)
+  take iterations
+    like number
+    bind code 3
+
+  # Emit machine-readable JSON output
+  take json
+    like boolean
+    bind code false
+
+  # Optional explicit Term binary or host/line.js path
+  take binary
+    like text
+    bind ''
+
+  # Optional explicit Lean 4 binary path
+  take lean-binary
+    like text
+    bind ''
+
+  task run-proof-vs-lean

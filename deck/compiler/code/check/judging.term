@@ -286,7 +286,18 @@ form judge-state, mark shared
       like text
       like boolean
   link positive-defeq-count, like number
+  link ground-defeq-cache
+    like hash
+      like text
+      like boolean
+  link ground-defeq-count, like number
+  link flex-defeq-cache
+    like hash
+      like text
+      like boolean
+  link flex-defeq-count, like number
   link defeq-context-epoch, like number
+  link meta-epoch, like number
   link unfold-fuel, like number
   link truncation
     like hash
@@ -359,25 +370,50 @@ task conversion-cache-limit
 
   back 4096
 
+task bump-meta-epoch
+  take state, like judge-state
+
+  save state.meta-epoch, add(state.meta-epoch, 1)
+
+  # Keep ground-defeq-cache intact across metavariable assignments
+  # and rollbacks; only reset flex-defeq-cache when it hits the soft cap.
+  case is-minimum(state.flex-defeq-count, conversion-cache-limit())
+    save state.flex-defeq-cache, make hash
+    save state.flex-defeq-count, 0
+
 task clear-conversion-caches
   take state, like judge-state
 
   save state.whnf-cache, make hash
   save state.whnf-cache-count, 0
-  save state.negative-defeq-cache, make hash
   save state.negative-defeq-count, 0
-  save state.positive-defeq-cache, make hash
   save state.positive-defeq-count, 0
   save state.defeq-context-epoch, add(state.defeq-context-epoch, 1)
+  save state.meta-epoch, add(state.meta-epoch, 1)
+
+  case is-minimum(state.ground-defeq-count, conversion-cache-limit())
+    save state.ground-defeq-cache, make hash
+    save state.ground-defeq-count, 0
+
+  case is-minimum(state.flex-defeq-count, conversion-cache-limit())
+    save state.flex-defeq-cache, make hash
+    save state.flex-defeq-count, 0
 
 task invalidate-defeq-caches
   take state, like judge-state
 
-  save state.negative-defeq-cache, make hash
   save state.negative-defeq-count, 0
-  save state.positive-defeq-cache, make hash
   save state.positive-defeq-count, 0
   save state.defeq-context-epoch, add(state.defeq-context-epoch, 1)
+  save state.meta-epoch, add(state.meta-epoch, 1)
+
+  case is-minimum(state.ground-defeq-count, conversion-cache-limit())
+    save state.ground-defeq-cache, make hash
+    save state.ground-defeq-count, 0
+
+  case is-minimum(state.flex-defeq-count, conversion-cache-limit())
+    save state.flex-defeq-cache, make hash
+    save state.flex-defeq-count, 0
 
 task positive-defeq-cache-count
   take state, like judge-state
@@ -408,7 +444,12 @@ task new-state
       bind negative-defeq-count, 0
       bind positive-defeq-cache, make hash
       bind positive-defeq-count, 0
+      bind ground-defeq-cache, make hash
+      bind ground-defeq-count, 0
+      bind flex-defeq-cache, make hash
+      bind flex-defeq-count, 0
       bind defeq-context-epoch, 0
+      bind meta-epoch, 0
       bind unfold-fuel, 0
       bind truncation, make hash
       bind circle, false
@@ -949,9 +990,8 @@ task level-constraint-undo
 
       save rolled-back, true
 
-  fork test, rolled-back
-    hold
-      invalidate-defeq-caches(st)
+  case rolled-back
+    invalidate-defeq-caches(st)
 
 task register-polymorphic-universes
   take state, like judge-state
@@ -1031,9 +1071,8 @@ task meta-undo
 
       save rolled-back, true
 
-  fork test, rolled-back
-    hold
-      invalidate-defeq-caches(st)
+  case rolled-back
+    bump-meta-epoch(st)
 
 task unfold-fuel-of
   take st, like judge-state
@@ -3779,7 +3818,8 @@ task solve-meta
           flex empty, make list
 
           st.meta-solution.set(id, evaluate(st, empty, solution))
-          push(st.meta-trail, id)
+          st.meta-trail.push(id)
+          bump-meta-epoch(st)
 
           back true
 
@@ -8369,6 +8409,63 @@ task same-bare-atom
 
   back false
 
+task same-shallow-equal
+  mark private
+  take left-kind, like text
+  take right-kind, like text
+  take left, like kernel-value
+  take right, like kernel-value
+  like boolean
+
+  case same-bare-atom(left-kind, right-kind, left, right)
+    back true
+
+  case is-unequal(left-kind, right-kind)
+    back false
+
+  case or(is-equal(left-kind, 'sort'), is-equal(left-kind, 'type'))
+    back eq-level(level-of(left), level-of(right))
+
+  case is-equal(left-kind, 'flex')
+    sift left
+      case flex
+        take id, name left-id
+        take spine, name left-spine
+
+        sift right
+          case flex
+            take id, name right-id
+            take spine, name right-spine
+            back
+              and
+                is-equal(left-id, right-id)
+                is-equal(left-spine.length, 0)
+                is-equal(right-spine.length, 0)
+          miss back false
+      miss back false
+
+  case is-equal(left-kind, 'pair')
+    sift left
+      case pair
+        take first, name left-first
+        take second, name left-second
+
+        sift right
+          case pair
+            take first, name right-first
+            take second, name right-second
+            back
+              and
+                same-ref(left-first, right-first)
+                same-ref(left-second, right-second)
+          miss back false
+      miss back false
+
+  case is-equal(left-kind, 'refl')
+    back same-ref(refl-value-of(left), refl-value-of(right))
+
+  back false
+
 task convert-universe-levels
   take st, like judge-state
   take left-level, like level
@@ -9582,12 +9679,12 @@ task convert-lazy-delta-loop
   back make none
 
 task defeq-cache-key
+  mark private
   take state, like judge-state
   take depth, like number
   take left, like kernel-value
   take right, like kernel-value
   like maybe, like text
-  mark private
 
   sift exact-ground-value-key(left, 10)
     case some
@@ -9605,22 +9702,67 @@ task defeq-cache-key
     case none
       back make none
 
-task store-positive-defeq
+task flex-defeq-cache-key
+  mark private
+  take state, like judge-state
+  take depth, like number
+  take left, like kernel-value
+  take right, like kernel-value
+  like maybe, like text
+
+  sift exact-value-identity-key(left, 10)
+    case some
+      take left-key
+
+      sift exact-value-identity-key(right, 10)
+        case some
+          take right-key
+          back
+            make some
+              '{state.defeq-context-epoch}|{state.meta-epoch}|{depth}|{left-key.length}:{left-key}|{right-key}'
+        case none
+          back make none
+
+    case none
+      back make none
+
+task store-ground-defeq
+  mark private
   take state, like judge-state
   take key, like text
+  take verdict, like boolean
+
+  case state.ground-defeq-cache.has(key)
+    back
+
+  case is-minimum(state.ground-defeq-count, conversion-cache-limit())
+    save state.ground-defeq-cache, make hash
+    save state.ground-defeq-count, 0
+
+  state.ground-defeq-cache.set(key, verdict)
+  save state.ground-defeq-count, add(state.ground-defeq-count, 1)
+
+  fork
+    case verdict
+      save state.positive-defeq-count, add(state.positive-defeq-count, 1)
+    miss
+      save state.negative-defeq-count, add(state.negative-defeq-count, 1)
+
+task store-flex-defeq
   mark private
+  take state, like judge-state
+  take key, like text
+  take verdict, like boolean
 
-  fork test, state.positive-defeq-cache.has(key)
-    hold back
+  case state.flex-defeq-cache.has(key)
+    back
 
-  fork test, is-minimum(state.positive-defeq-count, conversion-cache-limit())
-    hold
-      save state.positive-defeq-cache, make hash
-      save state.positive-defeq-count, 0
+  case is-minimum(state.flex-defeq-count, conversion-cache-limit())
+    save state.flex-defeq-cache, make hash
+    save state.flex-defeq-count, 0
 
-  state.positive-defeq-cache.set(key, true)
-
-  save state.positive-defeq-count, add(state.positive-defeq-count, 1)
+  state.flex-defeq-cache.set(key, verdict)
+  save state.flex-defeq-count, add(state.flex-defeq-count, 1)
 
 # Phase 2 full WHNF/unfolding conversion body backed by the
 # per-conversion path-compressing union-find equivalence table
@@ -9986,73 +10128,87 @@ task convert-step
   flex ka, kind-of(a)
   flex kb, kind-of(b)
 
-  fork test, same-bare-atom(ka, kb, a, b)
-    hold back true
+  case same-shallow-equal(ka, kb, a, b)
+    back true
 
-  flex cache-key, make none
+  flex cache-key, like maybe, like text
+    make none
+  flex flex-key, like maybe, like text
+    make none
 
-  fork test, is-equal(st.unfold-fuel, 0)
-    hold
-      save cache-key, defeq-cache-key(st, lv, a, b)
+  case is-equal(st.unfold-fuel, 0)
+    save cache-key, defeq-cache-key(st, lv, a, b)
 
-      sift cache-key
-        case some
-          take key
+    sift cache-key
+      case some
+        take key
 
-          fork test, st.positive-defeq-cache.has(key)
-            hold
-              record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
-              back true
+        case st.ground-defeq-cache.has(key)
+          firm cached-verdict, st.ground-defeq-cache.get(key)
 
-          fork test, st.negative-defeq-cache.has(key)
-            hold back false
+          case cached-verdict
+            record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
 
-        case none
-          flex no-cache-hit, true
+          back cached-verdict
+
+      case none
+        save flex-key, flex-defeq-cache-key(st, lv, a, b)
+
+        sift flex-key
+          case some
+            take key
+
+            case st.flex-defeq-cache.has(key)
+              firm cached-flex-verdict, st.flex-defeq-cache.get(key)
+
+              case cached-flex-verdict
+                record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
+
+              back cached-flex-verdict
+
+          case none
+            firm no-flex-cache-hit, true
 
   firm metas-before, meta-mark(st)
   firm levels-before, level-constraint-mark(st)
   flex matched, convert-body(st, lv, ka, kb, a, b, equivalence)
+  firm pure-context
+    and
+      is-equal(st.unfold-fuel, 0)
+      is-equal(meta-mark(st), metas-before)
+      is-equal(st.level-edges.length, levels-before.edge-count)
+      is-equal(st.level-bounds.length, levels-before.bound-count)
 
-  fork test, matched
-    hold
-      record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
+  case matched
+    record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
 
-      fork test
-        and
-          is-equal(st.unfold-fuel, 0)
-          and
-            is-equal(meta-mark(st), metas-before)
-            and
-              is-equal(st.level-edges.length, levels-before.edge-count)
-              is-equal(st.level-bounds.length, levels-before.bound-count)
-        hold
-          sift cache-key
-            case some
-              take key
-              store-positive-defeq(st, key)
-            case none
-              flex no-positive-store, true
-
-      back true
-
-  fork test, is-equal(st.unfold-fuel, 0)
-    hold
+    case pure-context
       sift cache-key
         case some
           take key
-
-          fork test, is-minimum(st.negative-defeq-count, conversion-cache-limit())
-            hold
-              save st.negative-defeq-cache, make hash
-              save st.negative-defeq-count, 0
-
-          st.negative-defeq-cache.set(key, true)
-
-          save st.negative-defeq-count, add(st.negative-defeq-count, 1)
-
+          store-ground-defeq(st, key, true)
         case none
-          flex no-negative-store, true
+          sift flex-key
+            case some
+              take key
+              store-flex-defeq(st, key, true)
+            case none
+              firm no-positive-store, true
+
+    back true
+
+  case pure-context
+    sift cache-key
+      case some
+        take key
+        store-ground-defeq(st, key, false)
+      case none
+        sift flex-key
+          case some
+            take key
+            store-flex-defeq(st, key, false)
+          case none
+            firm no-negative-store, true
 
   back false
 
@@ -10063,38 +10219,48 @@ task convert
   take given-b, like kernel-value
   like boolean
 
-  fork test, same-ref(given-a, given-b)
-    hold back true
+  case same-ref(given-a, given-b)
+    back true
 
   flex a, force(st, given-a)
   flex b, force(st, given-b)
 
-  fork test, same-ref(a, b)
-    hold back true
+  case same-ref(a, b)
+    back true
 
   flex ka, kind-of(a)
   flex kb, kind-of(b)
 
-  fork test, same-bare-atom(ka, kb, a, b)
-    hold back true
+  case same-shallow-equal(ka, kb, a, b)
+    back true
 
-  flex top-cache-key, make none
+  flex top-cache-key, like maybe, like text
+    make none
+  flex top-flex-key, like maybe, like text
+    make none
 
-  fork test, is-equal(st.unfold-fuel, 0)
-    hold
-      save top-cache-key, defeq-cache-key(st, lv, a, b)
+  case is-equal(st.unfold-fuel, 0)
+    save top-cache-key, defeq-cache-key(st, lv, a, b)
 
-      sift top-cache-key
-        case some
-          take key
+    sift top-cache-key
+      case some
+        take key
 
-          fork test, st.positive-defeq-cache.has(key)
-            hold back true
-          fork test, st.negative-defeq-cache.has(key)
-            hold back false
+        case st.ground-defeq-cache.has(key)
+          back st.ground-defeq-cache.get(key)
 
-        case none
-          flex no-top-cache-hit, true
+      case none
+        save top-flex-key, flex-defeq-cache-key(st, lv, a, b)
+
+        sift top-flex-key
+          case some
+            take key
+
+            case st.flex-defeq-cache.has(key)
+              back st.flex-defeq-cache.get(key)
+
+          case none
+            firm no-top-flex-hit, true
 
   firm metas-before, meta-mark(st)
   firm levels-before, level-constraint-mark(st)
@@ -10104,28 +10270,51 @@ task convert
   # universe-constraint rollback on miss
   flex rigid-equivalence, new-conversion-equivalence()
 
-  fork test, try-convert-rigid(st, lv, a, b, rigid-equivalence)
-    hold
-      fork test
-        and
-          is-equal(st.unfold-fuel, 0)
-          and
-            is-equal(meta-mark(st), metas-before)
-            and
-              is-equal(st.level-edges.length, levels-before.edge-count)
-              is-equal(st.level-bounds.length, levels-before.bound-count)
-        hold
-          sift top-cache-key
+  case try-convert-rigid(st, lv, a, b, rigid-equivalence)
+    firm rigid-pure-context
+      and
+        is-equal(st.unfold-fuel, 0)
+        is-equal(meta-mark(st), metas-before)
+        is-equal(st.level-edges.length, levels-before.edge-count)
+        is-equal(st.level-bounds.length, levels-before.bound-count)
+
+    case rigid-pure-context
+      sift top-cache-key
+        case some
+          take key
+          store-ground-defeq(st, key, true)
+        case none
+          sift top-flex-key
             case some
               take key
-              store-positive-defeq(st, key)
+              store-flex-defeq(st, key, true)
             case none
-              flex no-top-positive-store, true
+              firm no-top-positive-store, true
 
-      back true
+    back true
 
-  fork test, is-equal(rigid-equivalence.needs-full-pass, false)
-    hold back false
+  case is-equal(rigid-equivalence.needs-full-pass, false)
+    firm reject-pure-context
+      and
+        is-equal(st.unfold-fuel, 0)
+        is-equal(meta-mark(st), metas-before)
+        is-equal(st.level-edges.length, levels-before.edge-count)
+        is-equal(st.level-bounds.length, levels-before.bound-count)
+
+    case reject-pure-context
+      sift top-cache-key
+        case some
+          take key
+          store-ground-defeq(st, key, false)
+        case none
+          sift top-flex-key
+            case some
+              take key
+              store-flex-defeq(st, key, false)
+            case none
+              firm no-top-negative-store, true
+
+    back false
 
   # Phase 2: full WHNF/unfolding conversion backed by a fresh
   # per-conversion path-compressing union-find equivalence table
@@ -14839,7 +15028,12 @@ task snapshot-judge-state
       bind negative-defeq-count, 0
       bind positive-defeq-cache, make hash
       bind positive-defeq-count, 0
+      bind ground-defeq-cache, make hash
+      bind ground-defeq-count, 0
+      bind flex-defeq-cache, make hash
+      bind flex-defeq-count, 0
       bind defeq-context-epoch, 0
+      bind meta-epoch, 0
       bind unfold-fuel, 0
       bind truncation, truncation-copy
       bind circle, state.circle

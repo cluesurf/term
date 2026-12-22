@@ -43,6 +43,7 @@ load @term/base/file/blocking
   find path-kind
   find resolve-real
   find entry-kind
+  find read, name doctor-read-file
 
 load @term/base/process/current
   find program-file
@@ -82,6 +83,27 @@ load @term/command/work/output/printer
   find close-typed-run
   find no-item-fields
   find no-tallies
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find node
+  find parse, name doctor-parse-tree
+
+load @term/compiler/compile/host-configuration
+  find extract-host-configurations
+  find host-configuration-spec
+  find host-requirement-spec
+  find host-branch-spec
+
+load @term/command/work/host-probe
+  find host-probe-entry
+  find host-probe-outcome
+  find run-host-probe
 
 form doctor-tool
   link backend, like text
@@ -433,6 +455,456 @@ task doctor-nearest-manifest, mark private
 
   back ''
 
+task doctor-is-directory-kind, mark private
+  take kind, like entry-kind
+  like boolean
+
+  sift kind
+    case directory
+      back true
+    miss
+      back false
+
+task doctor-is-file-kind, mark private
+  take kind, like entry-kind
+  like boolean
+
+  sift kind
+    case file
+      back true
+    miss
+      back false
+
+task doctor-skip-host-directory, mark private
+  take name, like text
+  like boolean
+
+  case name.starts-with('.')
+    back true
+
+  sift name
+    case 'host'
+      back true
+    case 'node_modules'
+      back true
+    case 'tmp'
+      back true
+    case 'target'
+      back true
+    case 'dist'
+      back true
+    case 'build'
+      back true
+    case 'deck'
+      back true
+    miss
+      back false
+
+task doctor-collect-host-term-files-in, mark private
+  mark roam
+  take directory, like text
+  take found, like list, like text
+  like void
+
+  case is-minimum(found.length, 512)
+    back
+
+  case not(path-exists(directory))
+    back
+
+  fork
+    mark unsafe
+    walk list-folder(directory)
+      take entry
+
+      case is-minimum(found.length, 512)
+        back
+
+      firm child-path, path-join(directory, entry.name)
+
+      case doctor-is-directory-kind(entry.kind)
+        case not(doctor-skip-host-directory(entry.name))
+          doctor-collect-host-term-files-in(child-path, found)
+        turn next
+
+      case doctor-is-file-kind(entry.kind)
+        case entry.name.ends-with('.term')
+          found.push(child-path)
+
+  halt take
+    take error
+    void
+
+task doctor-find-host-term-files, mark private
+  take project-directory, like text
+  like list, like text
+
+  flex found, like list, like text
+    make list
+
+  firm code-directory, path-join(project-directory, 'code')
+
+  case path-exists(code-directory)
+    doctor-collect-host-term-files-in(code-directory, found)
+
+  fork
+    mark unsafe
+    walk list-folder(project-directory)
+      take entry
+
+      case is-minimum(found.length, 512)
+        back found
+
+      firm is-manifest-or-lock
+        or
+          is-equal(entry.name, 'deck.term')
+          is-equal(entry.name, 'lock.term')
+
+      firm is-root-code-file
+        and
+          doctor-is-file-kind(entry.kind)
+          entry.name.ends-with('.term')
+          not(is-manifest-or-lock)
+
+      case is-root-code-file
+        found.push(path-join(project-directory, entry.name))
+
+  halt take
+    take error
+    void
+
+  back found
+
+task doctor-normalize-operating-system, mark private
+  take raw-platform, like text
+  like text
+
+  firm lowered, raw-platform.trim().to-lower-case()
+
+  sift lowered
+    case 'darwin'
+      back 'macos'
+    case 'win32'
+      back 'windows'
+    miss
+      back lowered
+
+task doctor-normalize-architecture, mark private
+  take raw-architecture, like text
+  like text
+
+  firm lowered, raw-architecture.trim().to-lower-case()
+
+  sift lowered
+    case 'arm64'
+      back 'aarch64'
+    case 'x64'
+      back 'x86_64'
+    miss
+      back lowered
+
+task doctor-env-trimmed, mark private
+  take name, like text
+  like text
+
+  case has-env-variable(name)
+    back env-variable(name).trim()
+
+  back ''
+
+task doctor-active-capabilities, mark private
+  take operating-system, like text
+  like list, like text
+
+  flex capabilities, like list, like text
+    make list
+
+  case is-unequal(doctor-env-trimmed('WAYLAND_DISPLAY'), '')
+    capabilities.push('wayland')
+  case is-unequal(doctor-env-trimmed('DISPLAY'), '')
+    capabilities.push('x11')
+  case is-unequal(doctor-env-trimmed('DBUS_SESSION_BUS_ADDRESS'), '')
+    capabilities.push('dbus')
+  case or(is-equal(operating-system, 'macos'), is-equal(operating-system, 'ios'))
+    capabilities.push('metal')
+  case or(is-unequal(doctor-env-trimmed('INVOCATION_ID'), ''), is-unequal(doctor-env-trimmed('NOTIFY_SOCKET'), ''))
+    capabilities.push('systemd')
+  case is-unequal(doctor-env-trimmed('DOCKER_HOST'), '')
+    capabilities.push('docker')
+
+  back capabilities
+
+task doctor-cst-name-word, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case name
+      take parts
+      case is-unequal(parts.length, 1)
+        back ''
+      firm first, parts.get(0)
+      sift first
+        case chunk
+          take text, name chunk-text
+          back chunk-text
+        miss
+          back ''
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back doctor-cst-name-word(group-nodes.get(0))
+      back ''
+    miss
+      back ''
+
+task doctor-cst-text-literal, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case text
+      take parts
+      flex pieces, like list, like text
+        make list
+      walk parts
+        take part
+        sift part
+          case chunk
+            take text, name chunk-text
+            pieces.push(chunk-text)
+          miss
+            void
+      back pieces.join('')
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back doctor-cst-text-literal(group-nodes.get(0))
+      back ''
+    miss
+      back ''
+
+task doctor-cst-eval-text, mark private
+  mark roam
+  take one, like node
+  take operating-system, like text
+  take architecture, like text
+  take environment-name, like text
+  take build-mode, like text
+  take site-name, like text
+  like maybe
+    head text
+
+  sift one
+    case text
+      firm literal, doctor-cst-text-literal(one)
+      back
+        make some
+          bind value, literal
+    case name
+      firm word, doctor-cst-name-word(one)
+      sift word
+        case 'operating-system'
+          back
+            make some
+              bind value, operating-system
+        case 'architecture'
+          back
+            make some
+              bind value, architecture
+        case 'environment'
+          back
+            make some
+              bind value, environment-name
+        case 'build-mode'
+          back
+            make some
+              bind value, build-mode
+        case 'site'
+          back
+            make some
+              bind value, site-name
+        miss
+          back make none
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back doctor-cst-eval-text(group-nodes.get(0), operating-system, architecture, environment-name, build-mode, site-name)
+      back make none
+    miss
+      back make none
+
+task doctor-cst-eval-condition, mark private
+  mark roam
+  take one, like node
+  take operating-system, like text
+  take architecture, like text
+  take environment-name, like text
+  take build-mode, like text
+  take site-name, like text
+  take capabilities, like list, like text
+  like boolean
+
+  sift one
+    case name
+      firm word, doctor-cst-name-word(one)
+      case is-equal(word, 'true')
+        back true
+      back false
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 0)
+        back false
+      case is-equal(group-nodes.length, 1)
+        back doctor-cst-eval-condition(group-nodes.get(0), operating-system, architecture, environment-name, build-mode, site-name, capabilities)
+
+      firm head, doctor-cst-name-word(group-nodes.get(0))
+
+      case is-equal(head, 'not')
+        case is-minimum(group-nodes.length, 2)
+          back not(doctor-cst-eval-condition(group-nodes.get(1), operating-system, architecture, environment-name, build-mode, site-name, capabilities))
+        back false
+
+      case is-equal(head, 'and')
+        flex index, 1
+        walk case, is-below(index, group-nodes.length)
+          case not(doctor-cst-eval-condition(group-nodes.get(index), operating-system, architecture, environment-name, build-mode, site-name, capabilities))
+            back false
+          save index, add(index, 1)
+        back is-above(group-nodes.length, 1)
+
+      case is-equal(head, 'or')
+        flex index, 1
+        walk case, is-below(index, group-nodes.length)
+          case doctor-cst-eval-condition(group-nodes.get(index), operating-system, architecture, environment-name, build-mode, site-name, capabilities)
+            back true
+          save index, add(index, 1)
+        back false
+
+      case or(is-equal(head, 'is-equal'), is-equal(head, 'is-unequal'))
+        case is-below(group-nodes.length, 3)
+          back false
+        firm left-value, doctor-cst-eval-text(group-nodes.get(1), operating-system, architecture, environment-name, build-mode, site-name)
+        firm right-value, doctor-cst-eval-text(group-nodes.get(2), operating-system, architecture, environment-name, build-mode, site-name)
+        sift left-value
+          case some
+            take left-text
+            sift right-value
+              case some
+                take right-text
+                case is-equal(head, 'is-equal')
+                  back is-equal(left-text, right-text)
+                back is-unequal(left-text, right-text)
+              case none
+                back false
+          case none
+            back false
+
+      case is-equal(head, 'is-present')
+        case is-below(group-nodes.length, 2)
+          back false
+        firm target-node, group-nodes.get(1)
+        flex capability-name, doctor-cst-name-word(target-node)
+        case is-equal(capability-name, '')
+          save capability-name, doctor-cst-text-literal(target-node)
+        case is-equal(capability-name, '')
+          back false
+        back capabilities.contains(capability-name)
+
+      back false
+    miss
+      back false
+
+task doctor-active-spec-requirements, mark private
+  take spec, like host-configuration-spec
+  take operating-system, like text
+  take architecture, like text
+  take environment-name, like text
+  take build-mode, like text
+  take site-name, like text
+  take capabilities, like list, like text
+  like list, like host-requirement-spec
+
+  flex active, like list, like host-requirement-spec
+    make list
+
+  walk spec.requirements
+    take requirement
+    active.push(requirement)
+
+  flex previous-matched, false
+
+  walk spec.branches
+    take branch
+    fork
+      case branch.is-else
+        case not(previous-matched)
+          walk branch.requirements
+            take branch-requirement
+            active.push(branch-requirement)
+        save previous-matched, true
+      miss
+        firm matched, doctor-cst-eval-condition(branch.condition-node, operating-system, architecture, environment-name, build-mode, site-name, capabilities)
+        case matched
+          walk branch.requirements
+            take branch-requirement
+            active.push(branch-requirement)
+        save previous-matched, matched
+
+  back active
+
+task doctor-should-probe-requirement, mark private
+  take requirement, like host-requirement-spec
+  like boolean
+
+  case is-unequal(requirement.probe-method.trim(), '')
+    back true
+
+  firm kind, requirement.kind.trim().to-lower-case()
+
+  sift kind
+    case 'tool'
+      back true
+    case 'library'
+      back true
+    case 'framework'
+      back true
+    case 'portal'
+      back true
+    miss
+      back false
+
+task doctor-requirement-to-probe-entry, mark private
+  take host-name, like text
+  take requirement, like host-requirement-spec
+  like host-probe-entry
+
+  back
+    make host-probe-entry
+      bind host-name, host-name
+      bind target-name, requirement.target
+      bind kind, requirement.kind
+      bind required, requirement.required
+      bind version, requirement.version
+      bind probe-method, requirement.probe-method
+      bind probe-target, requirement.probe-target
+      bind fallback, requirement.fallback
+      bind remediation-note, requirement.note
+
+task doctor-read-file-safe, mark private
+  take file-path, like text
+  like text
+
+  fork
+    mark unsafe
+    back doctor-read-file(file-path)
+
+  halt take
+    take error
+    back ''
+
 # `term diagnose`: check active term binary & version, nearest
 # deck.tree, and native toolchains
 task doctor, mark async
@@ -647,6 +1119,144 @@ task doctor, mark async
         make-typed-item(make item-input, bind(glyph, 'done'), bind(verb, 'editor'), bind(subject, 'cluesurf.term-code'), bind(facts, ext-facts), bind fields, no-item-fields())
 
       save passed, add(passed, 1)
+
+  # 5. Project host configuration probes
+  case is-unequal(manifest, '')
+    firm host-operating-system, doctor-normalize-operating-system(os-platform)
+    firm host-architecture, doctor-normalize-architecture(read-architecture())
+
+    flex host-environment, doctor-env-trimmed('TERM_ENVIRONMENT')
+    case is-equal(host-environment, '')
+      save host-environment, doctor-env-trimmed('NODE_ENV')
+    case is-equal(host-environment, '')
+      save host-environment, 'development'
+
+    flex host-build-mode, doctor-env-trimmed('TERM_BUILD_MODE')
+    case is-equal(host-build-mode, '')
+      save host-build-mode, 'debug'
+
+    flex host-site, doctor-env-trimmed('TERM_SITE')
+    case is-equal(host-site, '')
+      save host-site, doctor-env-trimmed('SITE')
+
+    firm host-capabilities, doctor-active-capabilities(host-operating-system)
+    firm host-term-files, doctor-find-host-term-files(path-directory(manifest))
+
+    walk host-term-files
+      take term-file
+
+      firm file-body, doctor-read-file-safe(term-file)
+
+      case not(file-body.includes('host '))
+        turn next
+
+      firm source-record
+        make token-source
+          bind file, term-file
+          bind text, file-body
+
+      firm parsed, doctor-parse-tree(source-record)
+
+      case not(parsed.ok)
+        turn next
+
+      firm host-specs, extract-host-configurations(parsed.tree)
+
+      walk host-specs
+        take spec
+
+        firm active-requirements
+          doctor-active-spec-requirements
+            bind spec, spec
+            bind operating-system, host-operating-system
+            bind architecture, host-architecture
+            bind environment-name, host-environment
+            bind build-mode, host-build-mode
+            bind site-name, host-site
+            bind capabilities, host-capabilities
+
+        walk active-requirements
+          take requirement
+
+          case not(doctor-should-probe-requirement(requirement))
+            turn next
+
+          firm probe-entry, doctor-requirement-to-probe-entry(spec.name, requirement)
+          firm outcome, run-host-probe(probe-entry, os-platform)
+
+          fork
+            case outcome.ok
+              flex ok-host-facts, like list, like text
+                make list
+
+              case is-unequal(requirement.kind, '')
+                ok-host-facts.push(requirement.kind)
+
+              case is-unequal(outcome.detail, '')
+                ok-host-facts.push(outcome.detail)
+
+              report-typed
+                make-typed-item
+                  make item-input
+                    bind glyph, 'done'
+                    bind verb, 'host'
+                    bind subject, '{spec.name}: {requirement.target}'
+                    bind facts, ok-host-facts
+                    bind fields, no-item-fields()
+
+              save passed, add(passed, 1)
+            case requirement.required
+              flex missing-host-facts, like list, like text
+                make list
+
+              case is-unequal(requirement.kind, '')
+                missing-host-facts.push(requirement.kind)
+
+              missing-host-facts.push('required')
+
+              flex missing-host-fields, no-item-fields()
+
+              case is-unequal(requirement.note, '')
+                missing-host-fields.push(field('note', requirement.note))
+
+              case is-unequal(outcome.detail, '')
+                missing-host-fields.push(field('probe', outcome.detail))
+
+              report-typed
+                make-typed-item
+                  make item-input
+                    bind glyph, 'warning'
+                    bind verb, 'host'
+                    bind subject, '{spec.name}: {requirement.target} missing'
+                    bind facts, missing-host-facts
+                    bind fields, missing-host-fields
+
+              save warned, add(warned, 1)
+            miss
+              flex optional-host-facts, like list, like text
+                make list
+
+              case is-unequal(requirement.kind, '')
+                optional-host-facts.push(requirement.kind)
+
+              optional-host-facts.push('optional')
+
+              flex optional-host-fields, no-item-fields()
+
+              case is-unequal(requirement.fallback, '')
+                optional-host-fields.push(field('fallback', requirement.fallback))
+
+              case is-unequal(requirement.note, '')
+                optional-host-fields.push(field('note', requirement.note))
+
+              report-typed
+                make-typed-item
+                  make item-input
+                    bind glyph, 'info'
+                    bind verb, 'host'
+                    bind subject, '{spec.name}: {requirement.target} unavailable (optional)'
+                    bind facts, optional-host-facts
+                    bind fields, optional-host-fields
 
   flex counts, make list
 
