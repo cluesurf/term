@@ -158,6 +158,8 @@ load ../../check/program-facts
 
 load ../../check/hold/state
   find hold-state
+  find collected-replay-artifacts-of
+  find reset-run-proof-state
   find proof-replay-telemetry
   find witness-memo-telemetry
 
@@ -254,6 +256,168 @@ form holds-asked
   link skip, like list, like text
   link kernel-proven, like list, like text
   link facts, like program-facts
+
+form declaration-filter
+  link limited, like boolean
+  link only, like list, like text
+  link skip, like list, like text
+
+task merge-declaration-lists
+  mark private
+  take first, like list, like text
+  take second, like list, like text
+  like list, like text
+
+  flex combined, like list, like text
+    make list
+
+  walk first
+    take item
+    combined.push(item)
+
+  walk second
+    take item
+    combined.push(item)
+
+  back once-each(combined)
+
+task intersect-declaration-lists
+  mark private
+  take first, like list, like text
+  take second, like list, like text
+  like list, like text
+
+  firm second-set, flags-of(second)
+  flex matched, like list, like text
+    make list
+
+  walk first
+    take item
+
+    case second-set.has(item)
+      matched.push(item)
+
+  back once-each(matched)
+
+task apply-declaration-filter
+  mark private
+  take base-limited, like boolean
+  take base-only, like list, like text
+  take base-skip, like list, like text
+  take requested-only, like list, like text
+  take requested-skip, like list, like text
+  like declaration-filter
+
+  flex effective-limited, base-limited
+  flex effective-only, base-only
+
+  case is-above(requested-only.length, 0)
+    fork
+      case base-limited
+        save effective-only, intersect-declaration-lists(base-only, requested-only)
+      miss
+        save effective-limited, true
+        save effective-only, once-each(requested-only)
+
+  firm effective-skip, merge-declaration-lists(base-skip, requested-skip)
+
+  back
+    make declaration-filter
+      bind limited, effective-limited
+      bind only, effective-only
+      bind skip, effective-skip
+
+task declaration-allowed
+  mark private
+  take declaration-name, like text
+  take requested-only, like list, like text
+  take requested-skip, like list, like text
+  like boolean
+
+  case is-above(requested-only.length, 0)
+    firm only-set, flags-of(requested-only)
+
+    case not(only-set.has(declaration-name))
+      back false
+
+  case is-above(requested-skip.length, 0)
+    firm skip-set, flags-of(requested-skip)
+
+    case skip-set.has(declaration-name)
+      back false
+
+  back true
+
+task declaration-owner-at-span
+  mark private
+  take program, like list, like statement
+  take file, like text
+  take target-file, like text
+  take target-line, like number
+  like maybe, like text
+
+  walk program
+    take current
+
+    sift current
+      case function
+        firm function-file, span-file-or(span, file)
+        firm same-file, is-equal(function-file, target-file)
+        firm in-range
+          and
+            is-minimum(target-line, span.start.line)
+            is-maximum(target-line, span.end.line)
+        firm matched, and(same-file, in-range)
+
+        case matched
+          back
+            make some
+              bind value, name
+      miss
+        void
+
+  back make none
+
+task filter-diagnostics-for-declarations
+  mark private
+  take diagnostics, like list, like diagnostic
+  take program, like list, like statement
+  take file, like text
+  take requested-only, like list, like text
+  take requested-skip, like list, like text
+  like list, like diagnostic
+
+  firm has-filter
+    or
+      is-above(requested-only.length, 0)
+      is-above(requested-skip.length, 0)
+
+  case not(has-filter)
+    back diagnostics
+
+  flex kept, like list, like diagnostic
+    make list
+
+  walk diagnostics
+    take current
+    firm target-file, span-file-or(current.span, current.file)
+    firm owner-option
+      declaration-owner-at-span
+        bind program, program
+        bind file, file
+        bind target-file, target-file
+        bind target-line, current.span.start.line
+
+    sift owner-option
+      case some
+        take owner-name
+
+        case declaration-allowed(owner-name, requested-only, requested-skip)
+          kept.push(current)
+      case none
+        kept.push(current)
+
+  back kept
 
 # ---- small helpers ----
 task proofs-refusal, mark private
@@ -1577,6 +1741,14 @@ task program-proofs
 
   firm file, run.file
 
+  reset-run-proof-state(given.holds)
+  save run.replay-artifacts, make list
+
+  firm only-declarations, given.holds.only-declarations
+  firm skip-declarations, given.holds.skip-declarations
+  flex empty-declaration-list, like list, like text
+    make list
+
   # effect checking: the async discipline, and outside every
   # task, where nothing can wait, a call to an async task is
   # `tick`ed or refused (behind the await switch)
@@ -1648,12 +1820,19 @@ task program-proofs
               bind total, 0
               bind proven, 0
               bind failed, make list
+          firm tier0-filter
+            apply-declaration-filter
+              bind base-limited, true
+              bind base-only, tier0-checked.lowered
+              bind base-skip, empty-declaration-list
+              bind requested-only, only-declarations
+              bind requested-skip, skip-declarations
           firm tier0-asked
             make holds-asked
               bind tally, make some, tier0-tally
-              bind limited, true
-              bind only, tier0-checked.lowered
-              bind skip, make list
+              bind limited, tier0-filter.limited
+              bind only, tier0-filter.only
+              bind skip, tier0-filter.skip
               bind kernel-proven, make list
               bind facts, tier0-facts
           flex tier0-errors, make list
@@ -1669,6 +1848,8 @@ task program-proofs
             fork test, is-equal(one.severity, make warning)
               hold
                 push(tier0-warnings, one)
+
+          save run.replay-artifacts, collected-replay-artifacts-of(given.holds)
 
           firm tier0-obligations
             make proofs-obligations
@@ -1699,7 +1880,13 @@ task program-proofs
 
       firm fast-vacuity-strict, proof-environment-flag-enabled('TERM_PROVE_STRICT')
       firm fast-vacuity-diags
-        collect-program-vacuity-diagnostics(run.program, file, given.refine, fast-vacuity-strict)
+        collect-program-vacuity-diagnostics
+          bind program, run.program
+          bind file, file
+          bind refine, given.refine
+          bind strict-mode, fast-vacuity-strict
+          bind only-declarations, only-declarations
+          bind skip-declarations, skip-declarations
       flex fast-vacuity-errors, like list, like diagnostic
         make list
       flex fast-vacuity-warnings, like list, like diagnostic
@@ -1793,61 +1980,92 @@ task program-proofs
   # A KERNEL REFUSAL DOES NOT HIDE THE REST: every goal the
   # kernel neither proved nor refused is reported too, and the
   # claim wall's refusals beside it
-  fork test, is-above(elaboration.diagnostics.length, 0)
-    hold
-      flex answered, make hash
+  firm visible-elaboration-diagnostics
+    filter-diagnostics-for-declarations
+      bind diagnostics, elaboration.diagnostics
+      bind program, run.program
+      bind file, file
+      bind requested-only, only-declarations
+      bind requested-skip, skip-declarations
 
-      walk kernel-discharged.entries()
-        take entry
-        save answered.{entry.first}, true
+  case is-above(visible-elaboration-diagnostics.length, 0)
+    flex answered, make hash
 
-      walk elaboration.diagnostics
-        take one
-        firm key, at-text(one.span, one.file)
-        save answered.{key}, true
+    walk kernel-discharged.entries()
+      take entry
+      save answered.{entry.first}, true
 
-      flex found, make list
+    walk visible-elaboration-diagnostics
+      take one
+      firm key, at-text(one.span, one.file)
+      save answered.{key}, true
 
-      push-all(found, elaboration.diagnostics)
+    flex found, make list
 
-      # only the run's state and switches: the program's facts
-      # computed once above
-      firm run-asked
-        make holds-asked
-          bind tally, make none
-          bind limited, false
-          bind only, make list
-          bind skip, make list
-          bind kernel-proven, make list
-          bind facts, known-facts
+    push-all(found, visible-elaboration-diagnostics)
 
-      walk holds-checked(given, calls, run.program, file, run-asked)
-        take one
+    # only the run's state and switches: the program's facts
+    # computed once above
+    firm run-filter
+      apply-declaration-filter
+        bind base-limited, false
+        bind base-only, empty-declaration-list
+        bind base-skip, empty-declaration-list
+        bind requested-only, only-declarations
+        bind requested-skip, skip-declarations
+    firm run-asked
+      make holds-asked
+        bind tally, make none
+        bind limited, run-filter.limited
+        bind only, run-filter.only
+        bind skip, run-filter.skip
+        bind kernel-proven, make list
+        bind facts, known-facts
 
-        fork test
-          and(is-equal(one.severity, make error), not(marked-at(one, answered)))
-          hold
-            push(found, one)
+    walk holds-checked(given, calls, run.program, file, run-asked)
+      take one
+      firm is-unanswered-error
+        and
+          is-equal(one.severity, make error)
+          not(marked-at(one, answered))
 
-      firm claimed, check-claims(run.program, file, evidence)
+      case is-unanswered-error
+        found.push(one)
 
-      walk claimed.diagnostics
-        take one
+    save run.replay-artifacts, collected-replay-artifacts-of(given.holds)
 
-        fork test, not(answered.has(at-text(one.span, one.file)))
-          hold
-            push(found, one)
+    firm claimed, check-claims(run.program, file, evidence)
+    firm visible-claim-diagnostics
+      filter-diagnostics-for-declarations
+        bind diagnostics, claimed.diagnostics
+        bind program, run.program
+        bind file, file
+        bind requested-only, only-declarations
+        bind requested-skip, skip-declarations
 
-      back proofs-refusal(found)
+    walk visible-claim-diagnostics
+      take one
+
+      case not(answered.has(at-text(one.span, one.file)))
+        found.push(one)
+
+    back proofs-refusal(found)
 
   # the claim wall: every task records whether it may carry a
   # proof, an unfilled claim is refused, and the claims left
   # open are counted
   save run.program, stamp-grounded(run.program, evidence)
   firm claims, check-claims(run.program, file, evidence)
+  firm visible-claims
+    filter-diagnostics-for-declarations
+      bind diagnostics, claims.diagnostics
+      bind program, run.program
+      bind file, file
+      bind requested-only, only-declarations
+      bind requested-skip, skip-declarations
 
-  fork test, is-above(claims.diagnostics.length, 0)
-    hold back proofs-refusal(claims.diagnostics)
+  case is-above(visible-claims.length, 0)
+    back proofs-refusal(visible-claims)
 
   save run.open-claims, claims.open
 
@@ -1861,12 +2079,19 @@ task program-proofs
       given.switches.widths
   firm kernel-proven, proven-by-kernel(run.program, kernel-discharged, file)
 
+  firm skip-filter
+    apply-declaration-filter
+      bind base-limited, false
+      bind base-only, empty-declaration-list
+      bind base-skip, checked.lowered
+      bind requested-only, only-declarations
+      bind requested-skip, skip-declarations
   firm skip-asked
     make holds-asked
       bind tally, make none
-      bind limited, false
-      bind only, make list
-      bind skip, checked.lowered
+      bind limited, skip-filter.limited
+      bind only, skip-filter.only
+      bind skip, skip-filter.skip
       bind kernel-proven, kernel-proven
       bind facts, known-facts
   flex hold-diagnostics, make list
@@ -1980,12 +2205,19 @@ task program-proofs
       bind statementwise, kernel-statementwise
 
   # the facts are the program's as written, not the copy's
+  firm copy-filter
+    apply-declaration-filter
+      bind base-limited, true
+      bind base-only, checked.lowered
+      bind base-skip, empty-declaration-list
+      bind requested-only, only-declarations
+      bind requested-skip, skip-declarations
   firm copy-asked
     make holds-asked
       bind tally, make some, tally
-      bind limited, true
-      bind only, checked.lowered
-      bind skip, make list
+      bind limited, copy-filter.limited
+      bind only, copy-filter.only
+      bind skip, copy-filter.skip
       bind kernel-proven, kernel-proven
       bind facts, known-facts
 
@@ -1995,6 +2227,8 @@ task program-proofs
     fork test, not(marked-at(one, kernel-discharged))
       hold
         push(hold-diagnostics, one)
+
+  save run.replay-artifacts, collected-replay-artifacts-of(given.holds)
 
   # the running count is how ordinals were assigned, not part of
   # the answer. The kinds are there once something was counted,
@@ -2019,7 +2253,13 @@ task program-proofs
   # Emits warnings by default; fails closed with errors under TERM_PROVE_STRICT=1.
   firm strict-vacuity-mode, proof-environment-flag-enabled('TERM_PROVE_STRICT')
   firm vacuity-diags
-    collect-program-vacuity-diagnostics(run.program, file, given.refine, strict-vacuity-mode)
+    collect-program-vacuity-diagnostics
+      bind program, run.program
+      bind file, file
+      bind refine, given.refine
+      bind strict-mode, strict-vacuity-mode
+      bind only-declarations, only-declarations
+      bind skip-declarations, skip-declarations
 
   walk vacuity-diags
     take vac-diag
@@ -2475,11 +2715,14 @@ task make-vacuity-diagnostic, mark private
       bind hint, hint-text
       bind severity, diag-severity
 
-task collect-program-vacuity-diagnostics, mark private
+task collect-program-vacuity-diagnostics
+  mark private
   take program, like list, like statement
   take file, like text
   take refine, like refine-state
   take strict-mode, like boolean
+  take only-declarations, like list, like text
+  take skip-declarations, like list, like text
   like list, like diagnostic
 
   flex out, like list, like diagnostic
@@ -2498,6 +2741,9 @@ task collect-program-vacuity-diagnostics, mark private
         case is-unequal(span-file-or(span, file), file)
           turn next
 
+        case not(declaration-allowed(name, only-declarations, skip-declarations))
+          turn next
+
         firm preconditions, read have
 
         case is-above(preconditions.length, 0)
@@ -2513,6 +2759,9 @@ task collect-program-vacuity-diagnostics, mark private
 
       case record-type
         case is-unequal(span-file-or(span, file), file)
+          turn next
+
+        case not(declaration-allowed(name, only-declarations, skip-declarations))
           turn next
 
         case is-above(invariants.length, 0)
