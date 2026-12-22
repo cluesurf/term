@@ -1,0 +1,790 @@
+# `term fix [--dry-run] [--all] [--agent] [path]`:
+# Walks target file(s) or every workspace deck declared in `deck.term`,
+# applies both guided source-text repairs (`@term/compiler/check/guided`)
+# and verified compiler automatic fixes (`@term/compiler/fixing`), and
+# writes modified files atomically (or previews exact counts under
+# `--dry-run`).
+
+load @term/base/file/blocking
+  find exists, name fix-cli-path-exists
+  find read, name fix-cli-read-text
+  find rename-path, name fix-cli-rename-path
+  find stat, name fix-cli-path-stat
+  find write-path, name fix-cli-write-path
+
+load @term/base/lace/sink
+  find finish-text, name fix-cli-finish-text
+  find make-text-sink, name fix-cli-make-sink
+  find write-text, name fix-cli-write-text
+
+load @term/base/list
+  find list
+  find sort, name fix-cli-sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find from-texts, name fix-cli-text-order
+
+load @term/base/path
+  find join, name fix-cli-path-join
+  find relative-path, name fix-cli-relative-path
+  find resolve-path, name fix-cli-resolve-path
+
+load @term/base/text
+  find ends-with, name fix-cli-ends-with
+  find split, name fix-cli-split
+  find starts-with, name fix-cli-starts-with
+  find trim, name fix-cli-trim
+
+load @term/command/test/plan
+  find member-paths, name fix-cli-member-paths
+
+load @term/command/work/build/deck-finding
+  find deck-finder
+  find make-deck-finder
+  find standalone-root-for
+
+load @term/command/work/build/input
+  find buildable
+  find place-problem
+
+load @term/command/work/build/project/compiling
+  find memo-hands
+  find project-request
+
+load @term/command/work/build/project/resolving
+  find make-project-resolver
+  find project-resolver
+
+load @term/command/work/build/project/search
+  find modules-exporting
+
+load @term/command/work/build/role-reading
+  find make-role-reader
+  find role-of
+  find role-reader
+
+load @term/command/work/build/tree/finding
+  find find-tree-files
+
+load @term/command/work/need/running-install
+  find find-install-root
+
+load @term/command/work/output/agent-report
+  find agent-diagnostic
+  find agent-fix-file
+  find agent-fix-report
+  find render-agent-fix-report
+
+load @term/command/work/output/printer
+  find close-typed-run
+  find count
+  find field
+  find item-input
+  find make-typed-item
+  find no-item-fields
+  find no-tallies
+  find open-typed-run
+  find print-data
+  find report-typed
+  find run-closing
+  find run-opening
+  find set-exit-code
+
+load @term/compiler/check/guided
+  find repair-source-text
+
+load @term/compiler/check/repair-verify
+  find repair-safety-allows-automatic
+  find repair-verification
+
+load @term/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-memo
+
+load @term/compiler/compile/program/entry
+  find compile-text
+
+load @term/compiler/fixing
+  find apply-fixes
+  find fixes-of
+  find safety-of-fix
+  find sanitize-diagnostic
+  find verified-fixes-of
+
+load @term/compiler/manifest-read
+  find manifest-values, name fix-cli-manifest-values
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find fix
+
+# Input parameters for `term fix`.
+form fix-ask
+  link root, like text
+  link path, like maybe, like text
+  link dry-run, like boolean
+  link include-all, like boolean
+  link agent, like boolean
+
+# Repair outcome for one `.term` or `.tree` file.
+form fix-file-outcome
+  link file, like text
+  link repairs, like number
+  link changed, like boolean
+  link original-text, like text
+  link repaired-text, like text
+
+# Full outcome returned by `execute-fix`.
+form fix-run-outcome
+  link ok, like boolean
+  link dry-run, like boolean
+  link files-scanned, like number
+  link files-repaired, like number
+  link total-repairs, like number
+  link files, like list, like fix-file-outcome
+  link errors, like list, like agent-diagnostic
+  link output, like text
+
+# Shared per-run compiler context reused across all repaired files.
+form fix-session, mark shared
+  link root, like text
+  link reader, like role-reader
+  link finder, like deck-finder
+  link install-root, like text
+  link memo, like parse-memo
+  link resolvers
+    like hash
+      like text
+      like project-resolver
+  link exports
+    like hash
+      like text
+      like list, like text
+
+task make-fix-session, mark private
+  take root, like text
+  like fix-session
+
+  back
+    make fix-session
+      bind root, root
+      bind reader, make-role-reader(root)
+      bind finder, make-deck-finder()
+      bind install-root, find-install-root()
+      bind memo, fresh-parse-memo(2048)
+      bind resolvers, make hash
+      bind exports, make hash
+
+task fix-resolver-for, mark private
+  take session, like fix-session
+  take resolver-root, like text
+  like project-resolver
+
+  case session.resolvers.has(resolver-root)
+    back session.resolvers.get(resolver-root)
+
+  flex fallback-root, session.install-root
+
+  case is-equal(fallback-root, '')
+    save fallback-root, resolver-root
+
+  firm resolver, make-project-resolver(resolver-root, 'node', fallback-root)
+
+  session.resolvers.set(resolver-root, resolver)
+  back resolver
+
+task fix-exporting-paths, mark private
+  take session, like fix-session
+  take root, like text
+  take symbol-name, like text
+  like list, like text
+
+  firm cache-key, '{root}/{symbol-name}'
+
+  case session.exports.has(cache-key)
+    back session.exports.get(cache-key)
+
+  flex found-paths, like list, like text
+    make list
+
+  walk modules-exporting(root, symbol-name)
+    take entry
+    found-paths.push(entry.import-path)
+
+  session.exports.set(cache-key, found-paths)
+  back found-paths
+
+task fix-is-directory, mark private
+  take target-path, like text
+  like boolean
+
+  fork
+    mark unsafe
+    firm entry, fix-cli-path-stat(target-path)
+
+    sift entry.kind
+      case directory
+        back true
+      miss
+        back false
+
+  halt take
+    take error
+    back false
+
+task fix-manifest-path, mark private
+  take directory-path, like text
+  like text
+
+  firm term-manifest, fix-cli-path-join(directory-path, 'deck.term')
+
+  case fix-cli-path-exists(term-manifest)
+    back term-manifest
+
+  firm tree-manifest, fix-cli-path-join(directory-path, 'deck.tree')
+
+  case fix-cli-path-exists(tree-manifest)
+    back tree-manifest
+
+  back ''
+
+task fix-collect-deck-directories, mark private
+  take directory-path, like text
+  take visited
+    like hash
+      like text
+      like boolean
+  take collected, like list, like text
+  like void
+
+  firm resolved-directory, fix-cli-resolve-path(directory-path, '.')
+
+  case visited.has(resolved-directory)
+    back
+
+  visited.set(resolved-directory, true)
+  collected.push(resolved-directory)
+
+  firm manifest-file, fix-manifest-path(resolved-directory)
+
+  case is-equal(manifest-file, '')
+    back
+
+  firm manifest-text, fix-cli-read-text(manifest-file)
+  firm raw-decks, fix-cli-manifest-values(manifest-text, manifest-file, 'deck')
+  firm member-directories, fix-cli-member-paths(raw-decks)
+
+  walk member-directories
+    take member-path
+    firm member-root, fix-cli-resolve-path(resolved-directory, member-path)
+
+    case and(fix-cli-path-exists(member-root), fix-is-directory(member-root))
+      fix-collect-deck-directories(member-root, visited, collected)
+
+# Discover all `.term` and `.tree` files across a target path or every
+# workspace deck declared in `deck.term`.
+task discover-fix-files
+  take root, like text
+  take target-path, like maybe, like text
+  take include-all, like boolean
+  like list, like text
+
+  flex explicit-path, ''
+
+  sift target-path
+    case some
+      take value
+      save explicit-path, fix-cli-trim(value)
+    case none
+      save explicit-path, ''
+
+  flex search-root, root
+
+  case is-unequal(explicit-path, '')
+    firm resolved-target, fix-cli-resolve-path(root, explicit-path)
+
+    case not(fix-cli-path-exists(resolved-target))
+      flex missing-list, like list, like text
+        make list
+      back missing-list
+
+    case not(fix-is-directory(resolved-target))
+      flex single-list, like list, like text
+        make list
+      single-list.push(resolved-target)
+      back single-list
+
+    save search-root, resolved-target
+
+  flex visited-decks
+    like hash
+      like text
+      like boolean
+    make hash
+  flex deck-directories, like list, like text
+    make list
+
+  fix-collect-deck-directories(search-root, visited-decks, deck-directories)
+
+  flex seen-files
+    like hash
+      like text
+      like boolean
+    make hash
+  flex collected-files, like list, like text
+    make list
+
+  flex walk-platform, 'node'
+
+  case include-all
+    save walk-platform, ''
+
+  walk deck-directories
+    take deck-directory
+    firm deck-files, find-tree-files(deck-directory, walk-platform, deck-directory)
+
+    walk deck-files
+      take file-path
+      firm relative-in-deck, fix-cli-relative-path(deck-directory, file-path)
+      firm is-excluded-test
+        and
+          not(include-all)
+          or
+            fix-cli-starts-with(relative-in-deck, 'test/')
+            fix-cli-starts-with(relative-in-deck, 'target/')
+
+      case is-excluded-test
+        turn next
+
+      case not(seen-files.has(file-path))
+        seen-files.set(file-path, true)
+        collected-files.push(file-path)
+
+  back fix-cli-sort(collected-files, fix-cli-text-order)
+
+task count-line-repairs, mark private
+  take before-text, like text
+  take after-text, like text
+  like number
+
+  case is-equal(before-text, after-text)
+    back 0
+
+  firm before-lines, fix-cli-split(before-text, '\n')
+  firm after-lines, fix-cli-split(after-text, '\n')
+  flex maximum-lines, before-lines.length
+
+  case is-above(after-lines.length, maximum-lines)
+    save maximum-lines, after-lines.length
+
+  flex changed-lines, 0
+  flex index, 0
+
+  walk case, is-below(index, maximum-lines)
+    flex left-line, ''
+    flex right-line, ''
+
+    case is-below(index, before-lines.length)
+      save left-line, before-lines.get(index)
+
+    case is-below(index, after-lines.length)
+      save right-line, after-lines.get(index)
+
+    case is-unequal(left-line, right-line)
+      save changed-lines, add(changed-lines, 1)
+
+    save index, add(index, 1)
+
+  case is-equal(changed-lines, 0)
+    back 1
+
+  back changed-lines
+
+task collect-compiler-fixes, mark private
+  take session, like fix-session
+  take file-path, like text
+  take source-text, like text
+  like list, like fix
+
+  flex role-name, ''
+
+  sift role-of(session.reader, file-path)
+    case some
+      take value
+      save role-name, value
+    case none
+      save role-name, ''
+
+  flex compile-source, source-text
+  firm built, buildable(file-path, source-text, role-name)
+
+  sift built
+    case refused
+      save compile-source, source-text
+    case readable
+      take text, name unit-text
+      save compile-source, unit-text
+
+  firm resolver-root, standalone-root-for(session.finder, session.root, file-path)
+  firm resolver, fix-resolver-for(session, resolver-root)
+  firm request, project-request(file-path, compile-source, resolver, session.reader)
+  firm hands, memo-hands(resolver, session.memo)
+
+  save request.hands, make some, hands
+
+  firm compiled, compile-text(request)
+  flex raw-diagnostics, compiled.diagnostics
+
+  case compiled.ok
+    save raw-diagnostics, compiled.warnings
+
+  flex diagnostics, like list, like diagnostic
+    make list
+
+  walk raw-diagnostics
+    take item, like diagnostic
+    firm clean-item, sanitize-diagnostic(item)
+
+    fork
+      case or(is-equal(clean-item.file, file-path), is-equal(clean-item.file, ''))
+        firm placed, place-problem(built, clean-item).diagnostic
+        diagnostics.push(placed)
+      miss
+        diagnostics.push(clean-item)
+
+  flex automatic-fixes, like list, like fix
+    make list
+
+  firm export-finder
+    task
+      take symbol-name, like text
+      like list, like text
+
+      back fix-exporting-paths(session, session.root, symbol-name)
+
+  walk diagnostics
+    take item, like diagnostic
+
+    case is-unequal(item.file, file-path)
+      turn next
+
+    firm candidates, fixes-of(item, source-text, true, export-finder)
+    flex added-for-item, false
+    flex has-promotable-guess, false
+
+    walk candidates
+      take candidate, like fix
+      firm safe, repair-safety-allows-automatic(safety-of-fix(item, candidate))
+
+      fork
+        case and(candidate.sure, safe)
+          automatic-fixes.push(candidate)
+          save added-for-item, true
+        miss
+          case safe
+            save has-promotable-guess, true
+
+    firm can-promote
+      and
+        not(added-for-item)
+        has-promotable-guess
+        is-equal(compile-source, source-text)
+
+    case can-promote
+      walk verified-fixes-of(file-path, item, source-text, true, export-finder)
+        take verification, like repair-verification
+
+        case and(verification.verified, verification.sure)
+          automatic-fixes.push(verification.candidate-fix)
+
+  back automatic-fixes
+
+task write-file-atomically, mark private
+  take file-path, like text
+  take content, like text
+  like boolean
+
+  firm temporary-path, '{file-path}.term-fix.tmp'
+  firm wrote-temporary, fix-cli-write-path(temporary-path, content)
+
+  case wrote-temporary
+    firm renamed, fix-cli-rename-path(temporary-path, file-path)
+
+    case renamed
+      back true
+
+  back fix-cli-write-path(file-path, content)
+
+task repair-single-file, mark private
+  take session, like fix-session
+  take file-path, like text
+  take dry-run, like boolean
+  like fix-file-outcome
+
+  firm original-text, fix-cli-read-text(file-path)
+  flex working-text, repair-source-text(original-text)
+  flex total-repairs, count-line-repairs(original-text, working-text)
+  flex round, 0
+
+  walk case, is-below(round, 3)
+    save round, add(round, 1)
+    firm compiler-fixes, collect-compiler-fixes(session, file-path, working-text)
+
+    case is-equal(compiler-fixes.length, 0)
+      halt
+
+    firm applied-result, apply-fixes(working-text, compiler-fixes)
+
+    case is-equal(applied-result.applied.length, 0)
+      halt
+
+    save total-repairs, add(total-repairs, applied-result.applied.length)
+    save working-text, applied-result.text
+
+    firm post-guided, repair-source-text(working-text)
+
+    case is-unequal(post-guided, working-text)
+      save total-repairs, add(total-repairs, count-line-repairs(working-text, post-guided))
+      save working-text, post-guided
+
+  firm changed, is-unequal(working-text, original-text)
+
+  case and(changed, not(dry-run))
+    firm wrote-ok, write-file-atomically(file-path, working-text)
+
+    case not(wrote-ok)
+      halt 'could not write repaired file: {file-path}'
+
+  back
+    make fix-file-outcome
+      bind file, file-path
+      bind repairs, total-repairs
+      bind changed, changed
+      bind original-text, original-text
+      bind repaired-text, working-text
+
+task format-fix-human-summary, mark private
+  take root, like text
+  take dry-run, like boolean
+  take files-scanned, like number
+  take files-repaired, like number
+  take total-repairs, like number
+  take outcomes, like list, like fix-file-outcome
+  like text
+
+  firm sink, fix-cli-make-sink()
+
+  flex file-word, 'files'
+  case is-equal(files-repaired, 1)
+    save file-word, 'file'
+
+  flex repair-word, 'repairs'
+  case is-equal(total-repairs, 1)
+    save repair-word, 'repair'
+
+  fork
+    case is-equal(files-repaired, 0)
+      fix-cli-write-text(sink, 'v fix All {files-scanned} files clean (0 repairs)\n')
+    case dry-run
+      fix-cli-write-text(sink, 'v fix Dry run: would repair {files-repaired} {file-word} ({total-repairs} {repair-word} across {files-scanned} scanned)\n')
+    miss
+      fix-cli-write-text(sink, 'v fix Repaired {files-repaired} {file-word} ({total-repairs} {repair-word} across {files-scanned} scanned)\n')
+
+  walk outcomes
+    take item
+
+    case item.changed
+      firm display-path, fix-cli-relative-path(root, item.file)
+      flex item-repair-word, 'repairs'
+
+      case is-equal(item.repairs, 1)
+        save item-repair-word, 'repair'
+
+      fork
+        case dry-run
+          fix-cli-write-text(sink, '  would repair {display-path} ({item.repairs} {item-repair-word})\n')
+        miss
+          fix-cli-write-text(sink, '  repaired {display-path} ({item.repairs} {item-repair-word})\n')
+
+  back fix-cli-finish-text(sink)
+
+# Execute `term fix` and return a structured, testable outcome without
+# mutating global CLI exit status.
+task execute-fix
+  take input, like fix-ask
+  like fix-run-outcome
+
+  firm root, input.root
+  flex explicit-path, ''
+
+  sift input.path
+    case some
+      take value
+      save explicit-path, fix-cli-trim(value)
+    case none
+      save explicit-path, ''
+
+  case is-unequal(explicit-path, '')
+    firm resolved-target, fix-cli-resolve-path(root, explicit-path)
+
+    case not(fix-cli-path-exists(resolved-target))
+      flex missing-errors, like list, like agent-diagnostic
+        make list
+
+      missing-errors.push
+        make agent-diagnostic
+          bind file, explicit-path
+          bind line, 0
+          bind column, 0
+          bind code, 'not-found'
+          bind message, 'Path does not exist'
+          bind hint, ''
+
+      flex empty-outcomes, like list, like fix-file-outcome
+        make list
+      flex empty-agent-files, like list, like agent-fix-file
+        make list
+      flex rendered-output, 'x fix Path does not exist: {explicit-path}\n'
+
+      case input.agent
+        firm json-line
+          render-agent-fix-report
+            make agent-fix-report
+              bind ok, false
+              bind dry-run, input.dry-run
+              bind files-scanned, 0
+              bind files-repaired, 0
+              bind total-repairs, 0
+              bind files, empty-agent-files
+              bind errors, missing-errors
+
+        save rendered-output, '{json-line}\n'
+
+      back
+        make fix-run-outcome
+          bind ok, false
+          bind dry-run, input.dry-run
+          bind files-scanned, 0
+          bind files-repaired, 0
+          bind total-repairs, 0
+          bind files, empty-outcomes
+          bind errors, missing-errors
+          bind output, rendered-output
+
+  firm files, discover-fix-files(root, input.path, input.include-all)
+  firm session, make-fix-session(root)
+
+  flex outcomes, like list, like fix-file-outcome
+    make list
+  flex agent-files, like list, like agent-fix-file
+    make list
+  flex errors, like list, like agent-diagnostic
+    make list
+  flex files-repaired, 0
+  flex total-repairs, 0
+
+  walk files
+    take file-path
+    firm outcome, repair-single-file(session, file-path, input.dry-run)
+    outcomes.push(outcome)
+
+    case outcome.changed
+      save files-repaired, add(files-repaired, 1)
+      save total-repairs, add(total-repairs, outcome.repairs)
+
+      firm relative-file, fix-cli-relative-path(root, file-path)
+
+      agent-files.push
+        make agent-fix-file
+          bind file, relative-file
+          bind repairs, outcome.repairs
+          bind changed, true
+
+  flex rendered, ''
+
+  fork
+    case input.agent
+      firm json-report
+        render-agent-fix-report
+          make agent-fix-report
+            bind ok, true
+            bind dry-run, input.dry-run
+            bind files-scanned, files.length
+            bind files-repaired, files-repaired
+            bind total-repairs, total-repairs
+            bind files, agent-files
+            bind errors, errors
+
+      save rendered, '{json-report}\n'
+    miss
+      save rendered
+        format-fix-human-summary
+          bind root, root
+          bind dry-run, input.dry-run
+          bind files-scanned, files.length
+          bind files-repaired, files-repaired
+          bind total-repairs, total-repairs
+          bind outcomes, outcomes
+
+  back
+    make fix-run-outcome
+      bind ok, true
+      bind dry-run, input.dry-run
+      bind files-scanned, files.length
+      bind files-repaired, files-repaired
+      bind total-repairs, total-repairs
+      bind files, outcomes
+      bind errors, errors
+      bind output, rendered
+
+# CLI entry point wired from `hook fix` in `line/base.term`.
+task call-fix, mark async
+  take input, like fix-ask
+  like void
+
+  firm outcome, execute-fix(input)
+
+  case input.agent
+    print-data(outcome.output)
+
+    case not(outcome.ok)
+      set-exit-code(1)
+
+    back
+
+  case not(outcome.ok)
+    open-typed-run
+      make run-opening
+        bind verb, 'fix'
+        bind root, input.root
+        bind facts, make list
+        bind counts, no-tallies()
+
+    walk outcome.errors
+      take error-item
+      flex error-fields, no-item-fields()
+
+      error-fields.push(field('path', error-item.file))
+      report-typed
+        make-typed-item
+          make item-input
+            bind glyph, 'failed'
+            bind kind, 'problem'
+            bind verb, 'fix'
+            bind subject, error-item.message
+            bind facts, make list
+            bind fields, error-fields
+
+    close-typed-run
+      make run-closing
+        bind verdict, 'Nothing repaired'
+        bind counts, no-tallies()
+        bind next, ''
+
+    set-exit-code(1)
+    back
+
+  print-data(outcome.output)
