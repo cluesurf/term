@@ -26,6 +26,7 @@ load @term/base/text
   find starts-with
   find substring
   find to-lower-case
+  find trim
 
 # One structured diagnostic entry in an `--agent` report.
 form agent-diagnostic
@@ -56,6 +57,22 @@ form agent-test-failure
   link name, like text
   link message, like text
 
+# One structured per-test pass/fail timing entry for `--agent`
+# reports (including direct machine test runs).
+form agent-test-timing
+  link file, like text
+  link name, like text
+  link passed, like boolean
+  link compile-milliseconds, like number
+  link run-milliseconds, like number
+
+# One test entry descriptor handed to the freestanding direct
+# machine test runner generator.
+form direct-test-entry
+  link name, like text
+  link cases, like text
+    fall ''
+
 # Structured JSON payload for `term test --agent`.
 form agent-test-report
   link ok, like boolean
@@ -63,6 +80,12 @@ form agent-test-report
   link failed, like number
   link files, like list, like text
   link failures, like list, like agent-test-failure
+  link timings, like list, like agent-test-timing
+    fall make list
+  link compile-milliseconds, like number
+    fall 0
+  link run-milliseconds, like number
+    fall 0
 
 # One repaired file summary entry in `term fix --agent`.
 form agent-fix-file
@@ -380,6 +403,39 @@ task render-agent-build-report
 
   back finish-text(sink)
 
+task write-agent-test-timing, mark private
+  take sink, like text-sink
+  take entry, like agent-test-timing
+  like void
+
+  write-text(sink, '\{"file":')
+  write-json-quoted(sink, entry.file)
+  write-text(sink, ',"name":')
+  write-json-quoted(sink, entry.name)
+  write-text(sink, ',"passed":')
+  write-json-boolean(sink, entry.passed)
+  write-text(sink, ',"compile_ms":{entry.compile-milliseconds},"run_ms":{entry.run-milliseconds}\}')
+
+task write-agent-test-timing-list, mark private
+  take sink, like text-sink
+  take entries, like list, like agent-test-timing
+  like void
+
+  write-text(sink, '[')
+
+  flex first, true
+
+  walk entries
+    take entry
+
+    case not(first)
+      write-text(sink, ',')
+
+    save first, false
+    write-agent-test-timing(sink, entry)
+
+  write-text(sink, ']')
+
 # Render a compact single-line JSON report for `term test --agent`.
 task render-agent-test-report
   take report, like agent-test-report
@@ -393,6 +449,17 @@ task render-agent-test-report
   write-json-text-list(sink, report.files)
   write-text(sink, ',"failures":')
   write-agent-test-failure-list(sink, report.failures)
+
+  firm include-timings
+    or
+      is-above(report.timings.length, 0)
+      is-above(report.compile-milliseconds, 0)
+      is-above(report.run-milliseconds, 0)
+
+  case include-timings
+    write-text(sink, ',"compile_ms":{report.compile-milliseconds},"run_ms":{report.run-milliseconds},"timings":')
+    write-agent-test-timing-list(sink, report.timings)
+
   write-text(sink, '\}')
 
   back finish-text(sink)
@@ -560,6 +627,7 @@ task supported-native-test-environments
   environments.push('swift')
   environments.push('kotlin')
   environments.push('direct')
+  environments.push('machine')
 
   back environments
 
@@ -569,7 +637,56 @@ task is-direct-environment
   take environment-name, like text
   like boolean
 
-  back is-equal(environment-name, 'direct')
+  firm normalized, to-lower-case(trim(environment-name))
+
+  back
+    or
+      is-equal(normalized, 'direct')
+      is-equal(normalized, 'machine')
+
+# Generate a freestanding pure-Term `main` runner module that
+# invokes each rewritten test task (including enumerated case
+# tests) in order and exits `0` when every test holds or
+# `index + 1` for the first failing test.
+task direct-test-runner-source-detailed
+  take load-path, like text
+  take entries, like list, like direct-test-entry
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, 'load {load-path}\n')
+
+  walk entries
+    take entry
+    write-text(sink, '  find {entry.name}\n')
+
+    case is-unequal(entry.cases, '')
+      write-text(sink, '  find {entry.name}-cases\n')
+
+  write-text(sink, '\ntask main\n  like number\n\n')
+
+  flex index, 0
+
+  walk entries
+    take entry
+    firm failure-code, add(index, 1)
+
+    fork
+      case is-unequal(entry.cases, '')
+        write-text(sink, '  walk {entry.name}-cases()\n')
+        write-text(sink, '    take term-direct-case\n')
+        write-text(sink, '    case not({entry.name}(term-direct-case))\n')
+        write-text(sink, '      back {failure-code}\n')
+      miss
+        write-text(sink, '  case not({entry.name}())\n')
+        write-text(sink, '    back {failure-code}\n')
+
+    save index, add(index, 1)
+
+  write-text(sink, '\n  back 0\n')
+
+  back finish-text(sink)
 
 # Generate a freestanding pure-Term `main` runner module that
 # invokes each rewritten test task in order and exits `0` when
@@ -579,26 +696,14 @@ task direct-test-runner-source
   take test-names, like list, like text
   like text
 
-  firm sink, make-text-sink()
-
-  write-text(sink, 'load {load-path}\n')
-
-  walk test-names
-    take test-name
-    write-text(sink, '  find {test-name}\n')
-
-  write-text(sink, '\ntask main\n  like number\n\n')
-
-  flex index, 0
+  flex entries, like list, like direct-test-entry
+    make list
 
   walk test-names
     take test-name
-    firm failure-code, add(index, 1)
+    entries.push
+      make direct-test-entry
+        bind name, test-name
+        bind cases, ''
 
-    write-text(sink, '  case not({test-name}())\n')
-    write-text(sink, '    back {failure-code}\n')
-    save index, add(index, 1)
-
-  write-text(sink, '\n  back 0\n')
-
-  back finish-text(sink)
+  back direct-test-runner-source-detailed(load-path, entries)

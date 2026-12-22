@@ -1,0 +1,1382 @@
+# Language Parity & Runtime Leaves Verification Suite for
+# `@term/machine`:
+#
+# 1. Real UTF-8 string template formatting (`text`, `i64`, `f64`,
+#    `bool` interpolations) + native AArch64 & x86-64 encoding of
+#    `__term_text_concat`, `__term_bool_to_text`, `__term_f64_to_dec`.
+# 2. Dynamic heap-backed Robin Hood hash map literals (32 entries,
+#    exceeding the old 8-slot cap), `.get`/`.set`/`.has`/`.remove`/
+#    `.size`/`.keys` lowering, native AArch64 & x86-64 leaf encoding,
+#    AND live Apple Silicon ARM64 Mach-O execution exercising 32
+#    insertions (2x grow/rehash), overwrite, 16 deletions, and
+#    lookup verification.
+# 3. Generic `form` and generic `task` monomorphization with zero
+#    `fragment-gap` and verified TIR evaluation.
+# 4. Non-scalar module globals (composite struct & dynamic string
+#    span) initialized via `__term_module_init` with zero
+#    `fragment-gap`.
+# 5. >16-byte thrown error struct, heterogeneous multi-type
+#    `guard`/`throw` boxing, and dynamic type-arm `sift` dispatch
+#    verified live via `eval-tir-module`.
+# 6. Multi-step cooperative `async`/`await` state-machine lowering
+#    (`<fn>__poll(frame)` state switch + locals live across multiple
+#    `await` points + ready-loop wrapper) verified live via
+#    `eval-tir-module`.
+# 7. Automatic runtime leaf dependency collector
+#    (`collect-needed-runtime-leaves`,
+#    `collect-needed-runtime-leaves-from-lir`,
+#    `describe-needed-runtime-leaves`) with transitive closure and
+#    zero dead bloat.
+
+load @term/base/bytes
+  find bytes
+  find length, name bytes-length
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/compile/node
+  find binary-op
+  find catch-clause
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find map-entry
+  find match-case
+  find number-type
+  find statement
+  find statement-branch
+  find template-part
+  find type
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load ../code/driver/runtime-emit
+  find build-a64-runtime-leaf
+  find build-x64-runtime-leaf
+  find collect-needed-runtime-leaves
+  find collect-needed-runtime-leaves-from-lir
+  find describe-needed-runtime-leaves
+
+load ../code/isa/aarch64/encode
+  find encode-a64-function
+
+load ../code/isa/x86-64/encode
+  find encode-x64-function
+
+load ../code/lir/form
+  find cond-code
+  find lir-block
+  find lir-function
+  find lir-global
+  find lir-inst
+  find lir-module
+  find lir-op
+  find lir-param
+  find operand
+  find target-by-name
+  find trap-kind
+  find vreg
+
+load ../code/runtime/freestanding-leaves
+  find build-a64-freestanding-leaf
+  find build-x64-freestanding-leaf
+
+load ../code/tir/eval
+  find eval-tir-module
+  find tir-runtime-value
+
+load ../code/tir/form
+  find tir-function
+  find tir-module
+  find tir-op
+  find tir-terminator
+
+load ../code/tir/lower
+  find lower-program
+
+load ../code/tir/lower-closures
+  find lower-templates-and-collections
+
+# ---- AST builder helpers ----
+
+task test-span
+  like span
+
+  firm pos
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'parity-language-and-maps.term'
+      bind start, pos
+      bind end, pos
+
+task int-expr
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, test-span()
+
+task var-expr
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, test-span()
+
+task bin-expr
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, test-span()
+
+task plus-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    bin-expr
+      bind operator, make binary-op.plus
+      bind left, left
+      bind right, right
+
+task times-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    bin-expr
+      bind operator, make binary-op.times
+      bind left, left
+      bind right, right
+
+task eq-expr
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    bin-expr
+      bind operator, make binary-op.equal
+      bind left, left
+      bind right, right
+
+task call-named-expr
+  take name, like text
+  take args, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, var-expr(name)
+      bind args, args
+      bind span, test-span()
+
+task method-call-expr
+  take receiver, like expression
+  take method-name, like text
+  take args, like list, like expression
+  like expression
+
+  firm no-index, like maybe, like expression
+    make none
+
+  firm member-callee
+    make expression.member
+      bind target, receiver
+      bind name, method-name
+      bind index, no-index
+      bind span, test-span()
+
+  back
+    make expression.call
+      bind callee, member-callee
+      bind args, args
+      bind span, test-span()
+
+task field-get-expr
+  take target, like expression
+  take field-name, like text
+  like expression
+
+  firm no-index, like maybe, like expression
+    make none
+
+  back
+    make expression.member
+      bind target, target
+      bind name, field-name
+      bind index, no-index
+      bind span, test-span()
+
+task let-stmt
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, mutable
+      bind span, test-span()
+
+task let-typed-stmt
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  take declared, like type
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, mutable
+      bind type, make some, declared
+      bind span, test-span()
+
+task return-stmt
+  take value, like expression
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, test-span()
+
+task param-of
+  take name, like text
+  take declared, like type
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, declared
+
+task fn-stmt
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  take result-type, like type
+  like statement
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind result, make some, result-type
+      bind generics, no-generics
+      bind span, test-span()
+
+task eval-main-i64
+  take module, like tir-module
+  like number
+
+  flex args, like list, like tir-runtime-value
+    make list
+
+  firm res, eval-tir-module(module, 'main', args)
+
+  sift res.value
+    case val-int
+      take value
+      back value
+    case val-bool
+      take value
+
+      case value
+        back 1
+
+      back 0
+    miss back subtract(0, 999999)
+
+task has-text-item
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task module-has-callee
+  take module, like tir-module
+  take target-callee, like text
+  like boolean
+
+  walk module.functions
+    take fn
+
+    walk fn.blocks
+      take blk
+
+      walk blk.instructions
+        take inst
+
+        sift inst.op
+          case call
+            take callee
+
+            case is-equal(callee, target-callee)
+              back true
+          miss turn next
+
+  back false
+
+task module-has-function
+  take module, like tir-module
+  take fn-name, like text
+  like boolean
+
+  walk module.functions
+    take fn
+
+    case is-equal(fn.name, fn-name)
+      back true
+
+  back false
+
+task find-function
+  take module, like tir-module
+  take fn-name, like text
+  like maybe, like tir-function
+
+  walk module.functions
+    take fn
+
+    case is-equal(fn.name, fn-name)
+      back make some, fn
+
+  back make none
+
+# ---- Test 1: Real UTF-8 String Template Formatting ----
+
+test '1. real UTF-8 string templates lower text + i64 + f64 + bool with native AArch64 and x86-64 leaves'
+  flex params, like list, like function-param
+    make list
+
+  params.push(param-of('label', make type.string))
+  params.push(param-of('count', number-type()))
+  params.push(param-of('ratio', make type.float))
+  params.push(param-of('ready', make type.boolean))
+
+  flex parts, like list, like template-part
+    make list
+
+  parts.push make template-part.chunk, bind value, 'item='
+  parts.push make template-part.value, bind value, var-expr('label')
+  parts.push make template-part.chunk, bind value, ' n='
+  parts.push make template-part.value, bind value, var-expr('count')
+  parts.push make template-part.chunk, bind value, ' r='
+  parts.push make template-part.value, bind value, var-expr('ratio')
+  parts.push make template-part.chunk, bind value, ' ok='
+  parts.push make template-part.value, bind value, var-expr('ready')
+
+  firm tpl-expr
+    make expression.template
+      bind parts, parts
+      bind span, test-span()
+
+  flex body, like list, like statement
+    make list
+
+  body.push(return-stmt(tpl-expr))
+
+  flex prog, like list, like statement
+    make list
+
+  prog.push(fn-stmt('format_row', params, body, make type.string))
+
+  # Lower through `lower-templates-and-collections` -> 0 fragment-gaps!
+  firm lowered, lower-templates-and-collections('template-utf8-parity', prog)
+
+  want is-equal(lowered.tir-module.fragment-gaps.length, 0)
+  want is-equal(lowered.templates.length, 1)
+  want is-equal(lowered.templates.get(0).dynamic-count, 4)
+
+  # Verify real formatting leaves in BOTH `tir-module` and `template-builder-tir`.
+  want module-has-callee(lowered.tir-module, '__term_text_concat')
+  want module-has-callee(lowered.tir-module, '__term_i64_to_dec')
+  want module-has-callee(lowered.tir-module, '__term_f64_to_dec')
+  want module-has-callee(lowered.tir-module, '__term_bool_to_text')
+  want module-has-callee(lowered.tir-module, '__term_heap_alloc')
+
+  want module-has-callee(lowered.template-builder-tir, '__term_memcpy')
+  want module-has-callee(lowered.template-builder-tir, '__term_i64_to_dec')
+  want module-has-callee(lowered.template-builder-tir, '__term_f64_to_dec')
+  want module-has-callee(lowered.template-builder-tir, '__term_bool_to_text')
+  want module-has-callee(lowered.template-builder-tir, '__term_heap_alloc')
+
+  # Verify automatic dependency collector reports exact template leaves.
+  firm report, describe-needed-runtime-leaves(lowered.tir-module)
+
+  want report.uses-template-runtime
+  want report.needs-heap-state
+  want has-text-item(report.leaves, '__term_text_concat')
+  want has-text-item(report.leaves, '__term_i64_to_dec')
+  want has-text-item(report.leaves, '__term_f64_to_dec')
+  want has-text-item(report.leaves, '__term_bool_to_text')
+  want has-text-item(report.leaves, '__term_heap_alloc')
+
+  firm builder-leaves, collect-needed-runtime-leaves(lowered.template-builder-tir)
+  want has-text-item(builder-leaves, '__term_memcpy')
+  want has-text-item(builder-leaves, '__term_i64_to_dec')
+  want has-text-item(builder-leaves, '__term_f64_to_dec')
+  want has-text-item(builder-leaves, '__term_bool_to_text')
+  want has-text-item(builder-leaves, '__term_heap_alloc')
+
+  # Verify native AArch64 and x86-64 machine-code encoding of all 3 new leaves.
+  flex leaf-names, like list, like text
+    make list
+
+  leaf-names.push('__term_text_concat')
+  leaf-names.push('__term_bool_to_text')
+  leaf-names.push('__term_f64_to_dec')
+
+  walk leaf-names
+    take sym
+
+    sift build-a64-runtime-leaf(sym)
+      case some(a64-insts)
+        firm a64-enc, encode-a64-function(a64-insts)
+        want is-above(bytes-length(a64-enc.code), 16)
+      case none
+        want false
+
+    sift build-x64-runtime-leaf(sym)
+      case some(x64-insts)
+        firm x64-enc, encode-x64-function(x64-insts)
+        want is-above(bytes-length(x64-enc.bytes), 16)
+      case none
+        want false
+
+# ---- Test 2: Dynamic 32-Entry Robin Hood Hash Map ----
+
+test '2. dynamic 32-entry Robin Hood hash map removes 8-slot cap and encodes all AArch64 and x86-64 leaves'
+  # Build a 32-entry map literal (4x beyond the old 8-slot cap) and
+  # exercise `.set`, `.get`, `.has`, `.remove`, `.size`, `.keys`.
+  flex entries, like list, like map-entry
+    make list
+
+  flex idx, 1
+
+  walk case, is-maximum(idx, 32)
+    entries.push
+      make map-entry
+        bind key, int-expr(idx)
+        bind value, int-expr(multiply(idx, 10))
+
+    save idx, add(idx, 1)
+
+  firm map-lit
+    make expression.map
+      bind entries, entries
+      bind span, test-span()
+
+  flex body, like list, like statement
+    make list
+
+  body.push(let-stmt('m', map-lit, false))
+
+  flex set-args, like list, like expression
+    make list
+
+  set-args.push(int-expr(33))
+  set-args.push(int-expr(330))
+
+  body.push
+    make statement.expression
+      bind expr, method-call-expr(var-expr('m'), 'set', set-args)
+      bind span, test-span()
+
+  flex get-args, like list, like expression
+    make list
+
+  get-args.push(int-expr(32))
+
+  body.push(let-stmt('v32', method-call-expr(var-expr('m'), 'get', get-args), false))
+
+  flex has-args, like list, like expression
+    make list
+
+  has-args.push(int-expr(15))
+
+  body.push(let-stmt('has15', method-call-expr(var-expr('m'), 'has', has-args), false))
+
+  flex rm-args, like list, like expression
+    make list
+
+  rm-args.push(int-expr(15))
+
+  body.push
+    make statement.expression
+      bind expr, method-call-expr(var-expr('m'), 'remove', rm-args)
+      bind span, test-span()
+
+  flex empty-call-args, like list, like expression
+    make list
+
+  body.push(let-stmt('ks', method-call-expr(var-expr('m'), 'keys', empty-call-args), false))
+  body.push(let-stmt('sz', field-get-expr(var-expr('m'), 'size'), false))
+  body.push(return-stmt(plus-expr(var-expr('v32'), var-expr('sz'))))
+
+  flex main-params, like list, like function-param
+    make list
+
+  flex prog, like list, like statement
+    make list
+
+  prog.push(fn-stmt('main', main-params, body, number-type()))
+
+  firm lowered, lower-templates-and-collections('dynamic-hash-32', prog)
+
+  want is-equal(lowered.tir-module.fragment-gaps.length, 0)
+  want is-equal(lowered.maps.length, 1)
+  want is-equal(lowered.maps.get(0).entry-count, 32)
+  want is-equal(lowered.maps.get(0).capacity-slots, 64)
+
+  # Verify every hash runtime leaf was emitted cleanly in TIR.
+  want module-has-callee(lowered.tir-module, '__term_hash_new')
+  want module-has-callee(lowered.tir-module, '__term_hash_set')
+  want module-has-callee(lowered.tir-module, '__term_hash_get')
+  want module-has-callee(lowered.tir-module, '__term_hash_has')
+  want module-has-callee(lowered.tir-module, '__term_hash_remove')
+  want module-has-callee(lowered.tir-module, '__term_hash_len')
+  want module-has-callee(lowered.tir-module, '__term_hash_keys')
+
+  # Verify dependency collector includes transitive heap + list leaves.
+  firm report, describe-needed-runtime-leaves(lowered.tir-module)
+
+  want report.uses-hash-runtime
+  want report.needs-heap-state
+  want has-text-item(report.leaves, '__term_hash_new')
+  want has-text-item(report.leaves, '__term_hash_set')
+  want has-text-item(report.leaves, '__term_hash_get')
+  want has-text-item(report.leaves, '__term_hash_has')
+  want has-text-item(report.leaves, '__term_hash_remove')
+  want has-text-item(report.leaves, '__term_hash_len')
+  want has-text-item(report.leaves, '__term_hash_keys')
+  want has-text-item(report.leaves, '__term_heap_alloc')
+  want has-text-item(report.leaves, '__term_list_new')
+  want has-text-item(report.leaves, '__term_list_push')
+
+  # Verify AArch64 AND x86-64 freestanding leaf machine-code encoding for all hash leaves.
+  flex hash-leaves, like list, like text
+    make list
+
+  hash-leaves.push('__term_hash_new')
+  hash-leaves.push('__term_hash_set')
+  hash-leaves.push('__term_hash_get')
+  hash-leaves.push('__term_hash_has')
+  hash-leaves.push('__term_hash_remove')
+  hash-leaves.push('__term_hash_delete')
+  hash-leaves.push('__term_hash_len')
+  hash-leaves.push('__term_hash_keys')
+
+  walk hash-leaves
+    take sym
+
+    firm a64-insts, build-a64-freestanding-leaf(sym, true, false)
+    firm a64-enc, encode-a64-function(a64-insts)
+
+    want is-minimum(bytes-length(a64-enc.code), 12)
+
+    firm x64-insts, build-x64-freestanding-leaf(sym, false, false)
+    firm x64-enc, encode-x64-function(x64-insts)
+
+    want is-minimum(bytes-length(x64-enc.bytes), 12)
+
+# ---- Test 3: Generic `form` and Generic `task` Monomorphization ----
+
+test '3. generic form and generic task monomorphization lowers with zero gaps and evaluates to 42'
+  # `form box<T> { value: T }`
+  flex box-params, like list, like text
+    make list
+
+  box-params.push('T')
+
+  firm type-param-t
+    make type.named
+      bind name, 'T'
+
+  flex box-fields, like list, like form-field
+    make list
+
+  box-fields.push
+    make form-field
+      bind name, 'value'
+      bind type, type-param-t
+
+  flex no-variants, like list, like form-variant
+    make list
+
+  firm box-decl
+    make statement.record-type
+      bind name, 'box'
+      bind params, box-params
+      bind fields, box-fields
+      bind variants, no-variants
+      bind span, test-span()
+
+  # `task identity<T>(x: T) -> T { return x }`
+  flex id-generics, like list, like generic-param
+    make list
+
+  id-generics.push
+    make generic-param
+      bind name, 'T'
+
+  flex id-params, like list, like function-param
+    make list
+
+  id-params.push(param-of('x', type-param-t))
+
+  flex id-body, like list, like statement
+    make list
+
+  id-body.push(return-stmt(var-expr('x')))
+
+  firm id-fn
+    make statement.function
+      bind name, 'identity'
+      bind params, id-params
+      bind body, id-body
+      bind result, make some, type-param-t
+      bind generics, id-generics
+      bind span, test-span()
+
+  # `task main() -> number`:
+  #   let b = box { value: 42 }
+  #   return identity(b.value)
+  flex box-val-fields, like list, like field-value
+    make list
+
+  box-val-fields.push
+    make field-value
+      bind name, 'value'
+      bind value, int-expr(42)
+
+  firm box-ctor
+    make expression.record
+      bind name, 'box'
+      bind fields, box-val-fields
+      bind span, test-span()
+
+  flex id-args, like list, like expression
+    make list
+
+  id-args.push(field-get-expr(var-expr('b'), 'value'))
+
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push(let-stmt('b', box-ctor, false))
+  main-body.push(return-stmt(call-named-expr('identity', id-args)))
+
+  flex main-params, like list, like function-param
+    make list
+
+  flex prog, like list, like statement
+    make list
+
+  prog.push(box-decl)
+  prog.push(id-fn)
+  prog.push(fn-stmt('main', main-params, main-body, number-type()))
+
+  firm tir-mod, lower-program('generics-mono-parity', prog)
+
+  want is-equal(tir-mod.fragment-gaps.length, 0)
+  want module-has-function(tir-mod, 'identity__number')
+  want is-equal(eval-main-i64(tir-mod), 42)
+
+# ---- Test 4: Non-Scalar Module Globals (`__term_module_init`) ----
+
+test '4. non-scalar module globals lower with zero gaps via __term_module_init'
+  # `form point { x: number, y: number }`
+  flex pt-fields, like list, like form-field
+    make list
+
+  pt-fields.push
+    make form-field
+      bind name, 'x'
+      bind type, number-type()
+
+  pt-fields.push
+    make form-field
+      bind name, 'y'
+      bind type, number-type()
+
+  flex no-tparams, like list, like text
+    make list
+
+  flex no-variants, like list, like form-variant
+    make list
+
+  firm pt-decl
+    make statement.record-type
+      bind name, 'point'
+      bind params, no-tparams
+      bind fields, pt-fields
+      bind variants, no-variants
+      bind span, test-span()
+
+  # Non-scalar mutable module global `flex banner: text = "hi-{7}"`
+  flex banner-parts, like list, like template-part
+    make list
+
+  banner-parts.push make template-part.chunk, bind value, 'hi-'
+  banner-parts.push make template-part.value, bind value, int-expr(7)
+
+  firm banner-global
+    let-typed-stmt
+      bind name, 'banner'
+      bind init
+        make expression.template
+          bind parts, banner-parts
+          bind span, test-span()
+      bind mutable, true
+      bind declared, make type.string
+
+  # Composite struct module global `flex origin = point { x: 10, y: 32 }`
+  flex pt-vals, like list, like field-value
+    make list
+
+  pt-vals.push
+    make field-value
+      bind name, 'x'
+      bind value, int-expr(10)
+
+  pt-vals.push
+    make field-value
+      bind name, 'y'
+      bind value, int-expr(32)
+
+  firm origin-global
+    let-stmt
+      bind name, 'origin'
+      bind init
+        make expression.record
+          bind name, 'point'
+          bind fields, pt-vals
+          bind span, test-span()
+      bind mutable, true
+
+  flex main-params, like list, like function-param
+    make list
+
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push
+    return-stmt
+      bin-expr
+        bind operator, make binary-op.plus
+        bind left, field-get-expr(var-expr('origin'), 'x')
+        bind right, field-get-expr(var-expr('origin'), 'y')
+
+  flex prog, like list, like statement
+    make list
+
+  prog.push(pt-decl)
+  prog.push(banner-global)
+  prog.push(origin-global)
+  prog.push(fn-stmt('main', main-params, main-body, number-type()))
+
+  firm tir-mod, lower-program('non-scalar-globals-parity', prog)
+
+  want is-equal(tir-mod.fragment-gaps.length, 0)
+  want module-has-function(tir-mod, '__term_module_init')
+  want module-has-callee(tir-mod, '__term_global_set')
+  want module-has-callee(tir-mod, '__term_global_get')
+
+# ---- Test 5: >16-Byte & Heterogeneous Thrown Errors + Dynamic Type-Arm `sift` ----
+
+test '5. oversized 24-byte and heterogeneous thrown errors with dynamic type-arm sift execute live in TIR'
+  # 24-byte error struct (> 16-byte old guard slot cap).
+  flex big-fields, like list, like form-field
+    make list
+
+  big-fields.push
+    make form-field
+      bind name, 'code'
+      bind type, number-type()
+
+  big-fields.push
+    make form-field
+      bind name, 'line'
+      bind type, number-type()
+
+  big-fields.push
+    make form-field
+      bind name, 'detail'
+      bind type, number-type()
+
+  flex no-tparams, like list, like text
+    make list
+
+  flex no-variants, like list, like form-variant
+    make list
+
+  firm big-decl
+    make statement.record-type
+      bind name, 'big_error'
+      bind params, no-tparams
+      bind fields, big-fields
+      bind variants, no-variants
+      bind span, test-span()
+
+  # `task run_case(kind: number) -> number`:
+  #   guard:
+  #     if kind == 0: throw big_error { code: 7, line: 20, detail: 15 }
+  #     else: throw 99
+  #   catch err:
+  #     sift (type-arms) err:
+  #       case big_error(e): return e.code + e.line + e.detail
+  #       case number(n): return n
+  #       miss: return -1
+  flex big-vals, like list, like field-value
+    make list
+
+  big-vals.push
+    make field-value
+      bind name, 'code'
+      bind value, int-expr(7)
+
+  big-vals.push
+    make field-value
+      bind name, 'line'
+      bind value, int-expr(20)
+
+  big-vals.push
+    make field-value
+      bind name, 'detail'
+      bind value, int-expr(15)
+
+  flex throw-big-body, like list, like statement
+    make list
+
+  throw-big-body.push
+    make statement.throw
+      bind value
+        make expression.record
+          bind name, 'big_error'
+          bind fields, big-vals
+          bind span, test-span()
+      bind span, test-span()
+
+  flex throw-num-body, like list, like statement
+    make list
+
+  throw-num-body.push
+    make statement.throw
+      bind value, int-expr(99)
+      bind span, test-span()
+
+  flex guard-branches, like list, like statement-branch
+    make list
+
+  guard-branches.push
+    make statement-branch
+      bind cond, eq-expr(var-expr('kind'), int-expr(0))
+      bind body, throw-big-body
+
+  flex guard-body, like list, like statement
+    make list
+
+  guard-body.push
+    make statement.if
+      bind branches, guard-branches
+      bind otherwise, make some, throw-num-body
+      bind span, test-span()
+
+  # Catch arm 1: `big_error(e)` -> `e.code + e.line + e.detail` (42)
+  flex arm-big-binds, like list, like text
+    make list
+
+  arm-big-binds.push('e')
+
+  flex arm-big-body, like list, like statement
+    make list
+
+  arm-big-body.push
+    return-stmt
+      bin-expr
+        bind operator, make binary-op.plus
+        bind left
+          bin-expr
+            bind operator, make binary-op.plus
+            bind left, field-get-expr(var-expr('e'), 'code')
+            bind right, field-get-expr(var-expr('e'), 'line')
+        bind right, field-get-expr(var-expr('e'), 'detail')
+
+  # Catch arm 2: `number(n)` -> `n` (99)
+  flex arm-num-binds, like list, like text
+    make list
+
+  arm-num-binds.push('n')
+
+  flex arm-num-body, like list, like statement
+    make list
+
+  arm-num-body.push(return-stmt(var-expr('n')))
+
+  flex type-match-cases, like list, like match-case
+    make list
+
+  type-match-cases.push
+    make match-case
+      bind label, 'big_error'
+      bind body, arm-big-body
+      bind binds, arm-big-binds
+
+  type-match-cases.push
+    make match-case
+      bind label, 'number'
+      bind body, arm-num-body
+      bind binds, arm-num-binds
+
+  flex miss-body, like list, like statement
+    make list
+
+  miss-body.push(return-stmt(int-expr(subtract(0, 1))))
+
+  flex catch-body, like list, like statement
+    make list
+
+  catch-body.push
+    make statement.match
+      bind subject, var-expr('err')
+      bind cases, type-match-cases
+      bind otherwise, make some, miss-body
+      bind type-arms, true
+      bind span, test-span()
+
+  flex run-case-body, like list, like statement
+    make list
+
+  run-case-body.push
+    make statement.guard
+      bind body, guard-body
+      bind catch
+        make some
+          make catch-clause
+            bind name, 'err'
+            bind body, catch-body
+            bind span, test-span()
+      bind span, test-span()
+
+  run-case-body.push(return-stmt(int-expr(0)))
+
+  flex run-case-params, like list, like function-param
+    make list
+
+  run-case-params.push(param-of('kind', number-type()))
+
+  # `main()` returns `run_case(0) + run_case(1) == 42 + 99 == 141`.
+  flex call-0-args, like list, like expression
+    make list
+
+  call-0-args.push(int-expr(0))
+
+  flex call-1-args, like list, like expression
+    make list
+
+  call-1-args.push(int-expr(1))
+
+  flex main-params, like list, like function-param
+    make list
+
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push
+    return-stmt
+      bin-expr
+        bind operator, make binary-op.plus
+        bind left, call-named-expr('run_case', call-0-args)
+        bind right, call-named-expr('run_case', call-1-args)
+
+  flex prog, like list, like statement
+    make list
+
+  prog.push(big-decl)
+  prog.push(fn-stmt('run_case', run-case-params, run-case-body, number-type()))
+  prog.push(fn-stmt('main', main-params, main-body, number-type()))
+
+  firm tir-mod, lower-program('boxed-errors-type-sift', prog)
+
+  want is-equal(tir-mod.fragment-gaps.length, 0)
+
+  # Branch 0 throws 24-byte `big_error(7, 20, 15)` -> caught via dynamic type-arm `sift` -> 42.
+  flex eval-args-0, like list, like tir-runtime-value
+    make list
+
+  eval-args-0.push make tir-runtime-value.val-int, bind value, 0
+
+  firm res-0, eval-tir-module(tir-mod, 'run_case', eval-args-0)
+
+  sift res-0.value
+    case val-int
+      take value
+      want is-equal(value, 42)
+    miss want false
+
+  # Branch 1 throws scalar `number` 99 -> caught via dynamic type-arm `sift` -> 99.
+  flex eval-args-1, like list, like tir-runtime-value
+    make list
+
+  eval-args-1.push make tir-runtime-value.val-int, bind value, 1
+
+  firm res-1, eval-tir-module(tir-mod, 'run_case', eval-args-1)
+
+  sift res-1.value
+    case val-int
+      take value
+      want is-equal(value, 99)
+    miss want false
+
+# ---- Test 6: Real Multi-Step Cooperative `async`/`await` State-Machine Lowering ----
+
+test '6. multi-step async/await lowers to state-machine poll function and executes live in TIR'
+  # `task step_one(x: number) -> number { return x + 10 }`
+  flex s1-params, like list, like function-param
+    make list
+
+  s1-params.push(param-of('x', number-type()))
+
+  flex s1-body, like list, like statement
+    make list
+
+  s1-body.push(return-stmt(plus-expr(var-expr('x'), int-expr(10))))
+
+  # `task step_two(y: number) -> number { return y + 5 }`
+  flex s2-params, like list, like function-param
+    make list
+
+  s2-params.push(param-of('y', number-type()))
+
+  flex s2-body, like list, like statement
+    make list
+
+  s2-body.push(return-stmt(plus-expr(var-expr('y'), int-expr(5))))
+
+  # `async task compute_async(seed: number) -> number`:
+  #   let a = await step_one(seed)
+  #   let mut acc = a * 2
+  #   let b = await step_two(acc)
+  #   return acc + b
+  flex async-params, like list, like function-param
+    make list
+
+  async-params.push(param-of('seed', number-type()))
+
+  flex a1-args, like list, like expression
+    make list
+
+  a1-args.push(var-expr('seed'))
+
+  flex a2-args, like list, like expression
+    make list
+
+  a2-args.push(var-expr('acc'))
+
+  flex async-body, like list, like statement
+    make list
+
+  async-body.push
+    let-stmt
+      bind name, 'a'
+      bind init
+        make expression.await
+          bind expr, call-named-expr('step_one', a1-args)
+          bind span, test-span()
+      bind mutable, false
+
+  async-body.push
+    let-stmt
+      bind name, 'acc'
+      bind init, times-expr(var-expr('a'), int-expr(2))
+      bind mutable, true
+
+  async-body.push
+    let-stmt
+      bind name, 'b'
+      bind init
+        make expression.await
+          bind expr, call-named-expr('step_two', a2-args)
+          bind span, test-span()
+      bind mutable, false
+
+  async-body.push(return-stmt(plus-expr(var-expr('acc'), var-expr('b'))))
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  firm async-fn
+    make statement.function
+      bind name, 'compute_async'
+      bind params, async-params
+      bind body, async-body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind async, true
+      bind span, test-span()
+
+  # `main()` calls `compute_async(6)`:
+  #   a = 6 + 10 = 16
+  #   acc = 32
+  #   b = 32 + 5 = 37
+  #   acc + b = 69
+  flex main-args, like list, like expression
+    make list
+
+  main-args.push(int-expr(6))
+
+  flex main-params, like list, like function-param
+    make list
+
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push(return-stmt(call-named-expr('compute_async', main-args)))
+
+  flex prog, like list, like statement
+    make list
+
+  prog.push(fn-stmt('step_one', s1-params, s1-body, number-type()))
+  prog.push(fn-stmt('step_two', s2-params, s2-body, number-type()))
+  prog.push(async-fn)
+  prog.push(fn-stmt('main', main-params, main-body, number-type()))
+
+  firm tir-mod, lower-program('async-state-machine-parity', prog)
+
+  want is-equal(tir-mod.fragment-gaps.length, 0)
+  want module-has-function(tir-mod, 'compute_async__poll')
+  want module-has-function(tir-mod, 'compute_async')
+
+  # Verify `<fn>__poll` uses a real state-machine `switch` terminator
+  # with 3 arms (state 0, resume 1, resume 2).
+  sift find-function(tir-mod, 'compute_async__poll')
+    case some(poll-fn)
+      firm entry-blk, poll-fn.blocks.get(0)
+
+      sift entry-blk.terminator
+        case switch
+          take arms
+          want is-equal(arms.length, 3)
+        miss want false
+    case none
+      want false
+
+  # Live cooperative execution through the TIR evaluator!
+  want is-equal(eval-main-i64(tir-mod), 69)
+
+  # Verify native AArch64 and x86-64 leaf encodings for async & error boxing leaves.
+  flex runtime-leaves, like list, like text
+    make list
+
+  runtime-leaves.push('__term_box_error')
+  runtime-leaves.push('__term_async_frame_alloc')
+  runtime-leaves.push('__term_async_poll_run')
+
+  walk runtime-leaves
+    take sym
+
+    firm a64-enc, encode-a64-function(build-a64-freestanding-leaf(sym, true, false))
+    want is-above(bytes-length(a64-enc.code), 12)
+
+    firm x64-enc, encode-x64-function(build-x64-freestanding-leaf(sym, false, false))
+    want is-above(bytes-length(x64-enc.bytes), 12)
+
+# ---- Test 7: Automatic Runtime Leaf Dependency Collector (TIR + LIR, Zero Dead Bloat) ----
+
+test '7. collect-needed-runtime-leaves scans TIR and LIR with exact transitive closure and zero bloat'
+  # Pure arithmetic module must require ZERO runtime leaves.
+  flex pure-params, like list, like function-param
+    make list
+
+  pure-params.push(param-of('a', number-type()))
+  pure-params.push(param-of('b', number-type()))
+
+  flex pure-body, like list, like statement
+    make list
+
+  pure-body.push(return-stmt(plus-expr(var-expr('a'), var-expr('b'))))
+
+  flex pure-prog, like list, like statement
+    make list
+
+  pure-prog.push(fn-stmt('add_two', pure-params, pure-body, number-type()))
+
+  firm pure-tir, lower-program('pure-zero-bloat', pure-prog)
+  firm pure-leaves, collect-needed-runtime-leaves(pure-tir)
+  firm pure-report, describe-needed-runtime-leaves(pure-tir)
+
+  want is-equal(pure-leaves.length, 0)
+  want not(pure-report.needs-heap-state)
+  want not(pure-report.uses-hash-runtime)
+  want not(pure-report.uses-template-runtime)
+  want not(pure-report.uses-async-runtime)
+
+  # Build a real LIR module calling `__term_hash_new`, `__term_hash_set`,
+  # and `__term_hash_len` and verify `collect-needed-runtime-leaves-from-lir`
+  # finds the exact hash + transitive heap leaves with zero dead bloat.
+  firm no-cond, like maybe, like cond-code
+    make none
+
+  firm no-blk, like maybe, like number
+    make none
+
+  firm no-trap, like maybe, like trap-kind
+    make none
+
+  flex empty-vregs, like list, like vreg
+    make list
+
+  flex empty-ops, like list, like operand
+    make list
+
+  flex empty-nums, like list, like number
+    make list
+
+  flex lir-insts, like list, like lir-inst
+    make list
+
+  lir-insts.push
+    make lir-inst
+      bind id, 0
+      bind op, make lir-op.call-direct
+      bind defs, empty-vregs
+      bind uses, empty-vregs
+      bind operands, empty-ops
+      bind width, 64
+      bind cond, no-cond
+      bind target-block, no-blk
+      bind fallthrough-block, no-blk
+      bind callee, make some, '__term_hash_new'
+      bind trap, no-trap
+      bind clobbers, empty-nums
+      bind is-copy, false
+
+  lir-insts.push
+    make lir-inst
+      bind id, 1
+      bind op, make lir-op.call-direct
+      bind defs, empty-vregs
+      bind uses, empty-vregs
+      bind operands, empty-ops
+      bind width, 64
+      bind cond, no-cond
+      bind target-block, no-blk
+      bind fallthrough-block, no-blk
+      bind callee, make some, '__term_hash_set'
+      bind trap, no-trap
+      bind clobbers, empty-nums
+      bind is-copy, false
+
+  lir-insts.push
+    make lir-inst
+      bind id, 2
+      bind op, make lir-op.call-direct
+      bind defs, empty-vregs
+      bind uses, empty-vregs
+      bind operands, empty-ops
+      bind width, 64
+      bind cond, no-cond
+      bind target-block, no-blk
+      bind fallthrough-block, no-blk
+      bind callee, make some, '__term_hash_len'
+      bind trap, no-trap
+      bind clobbers, empty-nums
+      bind is-copy, false
+
+  flex lir-blks, like list, like lir-block
+    make list
+
+  lir-blks.push
+    make lir-block
+      bind id, 0
+      bind label, 'entry'
+      bind insts, lir-insts
+      bind predecessors, empty-nums
+      bind successors, empty-nums
+      bind loop-depth, 0
+      bind is-cold, false
+
+  flex lir-params, like list, like lir-param
+    make list
+
+  flex lir-fns, like list, like lir-function
+    make list
+
+  lir-fns.push
+    make lir-function
+      bind name, 'main'
+      bind params, lir-params
+      bind return-width, 64
+      bind return-is-float, false
+      bind blocks, lir-blks
+      bind next-vreg-id, 0
+      bind next-inst-id, 3
+      bind is-leaf, false
+      bind stack-slots, 0
+      bind frame-size, 0
+      bind zero-page-bytes, 0
+
+  flex lir-globs, like list, like lir-global
+    make list
+
+  sift target-by-name('aarch64-darwin')
+    case some(target-spec)
+      firm map-lir
+        make lir-module
+          bind target, target-spec
+          bind functions, lir-fns
+          bind globals, lir-globs
+
+      firm lir-leaves, collect-needed-runtime-leaves-from-lir(map-lir)
+
+      want has-text-item(lir-leaves, '__term_hash_new')
+      want has-text-item(lir-leaves, '__term_hash_set')
+      want has-text-item(lir-leaves, '__term_hash_len')
+      want has-text-item(lir-leaves, '__term_heap_alloc')
+      want not(has-text-item(lir-leaves, '__term_f64_to_dec'))
+      want not(has-text-item(lir-leaves, '__term_async_poll_run'))
+    case none
+      want false

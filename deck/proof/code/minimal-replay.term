@@ -1,0 +1,352 @@
+# Standalone Zero-Search Minimal Proof Replay Entrypoint
+# (`@term/proof/minimal-replay`).
+#
+# Strict TCB import boundary: imports ONLY `@term/base/*`,
+# `@term/compiler/check/cert-tcb`,
+# `@term/compiler/check/proof-bundle`, and
+# `@term/compiler/check/kernel/independent-verifier`. Zero
+# tactic search, zero elaborator, and zero solver imports.
+#
+# Fail-closed contract: rejects any bundle with skipped
+# obligations, assumed/baselined ledger items, zero replayed
+# certificates, digest or file-hash drift, failed Lean hygiene,
+# or any failed independent `.tproof` kernel replay.
+mark stable
+
+load @term/base/bytes
+  find bytes
+  find length, name minimal-replay-bytes-length
+  find slice, name minimal-replay-bytes-slice
+  find to-hex, name minimal-replay-bytes-to-hex
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find parse, name minimal-replay-parse-json
+  find is-object
+  find is-text
+  find as-text
+  find get-field
+  find object-keys
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/check/cert-tcb
+  find is-verified-verdict
+  find verification-verdict-name
+
+load @term/compiler/check/proof-bundle
+  find proof-replay-verdict
+  find verify-deck-proof-bundle-strict
+
+load @term/compiler/check/kernel/independent-verifier
+  find independent-audit-report
+  find portable-certificate-bundle
+  find independently-verify-proof-artifact
+
+# Combined fail-closed report from standalone bundle replay and
+# optional independent binary `.tproof` second-kernel audit.
+form minimal-replay-report
+  link ok, like boolean
+  link bundle-verified, like boolean
+  link tproof-verified, like boolean
+  link replayed-count, like number
+  link skipped-count, like number
+  link assumed-count, like number
+  link failure-reasons, like list, like text
+
+# Extract declared `manifest.files` SHA-256 map from a
+# self-contained `deck.proof` JSON payload so offline replay can
+# verify bundle integrity without filesystem access while still
+# failing closed on digest tampering or empty file sets.
+task extract-declared-file-hashes, mark private
+  take bundle-json, like text
+  like hash
+    like text
+    like text
+
+  flex declared
+    like hash
+      like text
+      like text
+    make hash
+
+  fork
+    mark unsafe
+    firm parsed, minimal-replay-parse-json(bundle-json)
+
+    case is-object(parsed)
+      firm manifest-value, get-field(parsed, 'manifest')
+
+      case is-object(manifest-value)
+        firm files-value, get-field(manifest-value, 'files')
+
+        case is-object(files-value)
+          walk object-keys(files-value)
+            take file-path
+            firm digest-value, get-field(files-value, file-path)
+
+            case is-text(digest-value)
+              firm digest-text, as-text(digest-value)
+
+              case is-above(digest-text.length, 0)
+                declared.set(file-path, digest-text)
+
+  halt take
+    take problem
+    firm ignored, 0
+
+  back declared
+
+# Extract the 32-byte kernel ABI hash from `.tproof` header
+# bytes 8..40 (still tamper-sealed by the trailing SHA-256 over
+# the entire payload in `deserialize-tproof`).
+task extract-tproof-header-abi-hash, mark private
+  take raw-tproof-bytes, like bytes
+  like text
+
+  firm total-length, minimal-replay-bytes-length(raw-tproof-bytes)
+
+  case is-below(total-length, 40)
+    back ''
+
+  firm abi-slice, minimal-replay-bytes-slice(raw-tproof-bytes, 8, 40)
+  firm abi-hex, minimal-replay-bytes-to-hex(abi-slice)
+
+  back abi-hex
+
+task evaluate-strict-bundle-verdict, mark private
+  take verdict, like proof-replay-verdict
+  like minimal-replay-report
+
+  flex reasons, like list, like text
+    make list
+
+  walk verdict.errors
+    take err-text
+    reasons.push(err-text)
+
+  flex bundle-ok, verdict.ok
+
+  case is-above(verdict.failed-count, 0)
+    save bundle-ok, false
+
+    case is-equal(reasons.length, 0)
+      reasons.push
+        'strict replay failed: {verdict.failed-count} certificate(s) failed exact cert-tcb verification'
+
+  case is-above(verdict.skipped-count, 0)
+    save bundle-ok, false
+    reasons.push
+      'strict replay failed: {verdict.skipped-count} obligation(s) were skipped'
+
+  case is-above(verdict.assumed-count, 0)
+    save bundle-ok, false
+    reasons.push
+      'strict replay failed: {verdict.assumed-count} obligation(s) rely on assumptions or baseline waivers'
+
+  firm claimed-with-zero-replay
+    and
+      is-above(verdict.total-obligations, 0)
+      is-equal(verdict.replayed-count, 0)
+
+  case claimed-with-zero-replay
+    save bundle-ok, false
+    reasons.push
+      'strict replay failed: bundle claims {verdict.total-obligations} obligation(s) with 0 replayed certificates'
+
+  firm zero-replayed-overall
+    and
+      bundle-ok
+      is-equal(verdict.replayed-count, 0)
+
+  case zero-replayed-overall
+    save bundle-ok, false
+    reasons.push
+      'strict replay failed: bundle replayed 0 certificates'
+
+  firm final-ok, and(bundle-ok, is-equal(reasons.length, 0))
+
+  back
+    make minimal-replay-report
+      bind ok, final-ok
+      bind bundle-verified, final-ok
+      bind tproof-verified, false
+      bind replayed-count, verdict.replayed-count
+      bind skipped-count, verdict.skipped-count
+      bind assumed-count, verdict.assumed-count
+      bind failure-reasons, reasons
+
+# Verify a `deck.proof` JSON bundle against caller-supplied live
+# file SHA-256 hashes under strict fail-closed replay policy.
+task verify-proof-bundle-against-files
+  take bundle-json, like text
+  take live-file-hashes
+    like hash
+      like text
+      like text
+  like minimal-replay-report
+
+  firm verdict
+    verify-deck-proof-bundle-strict(bundle-json, live-file-hashes)
+
+  back evaluate-strict-bundle-verdict(verdict)
+
+# Standalone strict verifier for a serialized `deck.proof` JSON
+# bundle with zero tactic search, zero elaborator, and zero
+# solver invocations.
+task verify-proof-bundle-strictly
+  take bundle-json, like text
+  like minimal-replay-report
+
+  firm declared-hashes, extract-declared-file-hashes(bundle-json)
+
+  back verify-proof-bundle-against-files(bundle-json, declared-hashes)
+
+# Audit an optional binary `.tproof` artifact in an isolated
+# second kernel and combine its result with a bundle report.
+task audit-tproof-artifact, mark private
+  take bundle-report, like minimal-replay-report
+  take raw-tproof-bytes, like bytes
+  take expected-kernel-abi-hash, like text
+  like minimal-replay-report
+
+  flex reasons, like list, like text
+    make list
+
+  walk bundle-report.failure-reasons
+    take prior-reason
+    reasons.push(prior-reason)
+
+  flex resolved-abi, expected-kernel-abi-hash
+
+  case is-equal(resolved-abi, '')
+    save resolved-abi, extract-tproof-header-abi-hash(raw-tproof-bytes)
+
+  firm empty-import-seals
+    like hash
+      like text
+      like text
+    make hash
+  firm empty-certificates, like list, like portable-certificate-bundle
+    make list
+  firm empty-allowed-axioms, like list, like text
+    make list
+  firm audit
+    independently-verify-proof-artifact
+      bind raw-tproof-bytes, raw-tproof-bytes
+      bind expected-kernel-abi-hash, resolved-abi
+      bind expected-import-seals, empty-import-seals
+      bind certificates, empty-certificates
+      bind enforce-pure-constructive, true
+      bind allowed-axioms, empty-allowed-axioms
+
+  flex tproof-ok, true
+
+  case not(audit.kernel-agree)
+    save tproof-ok, false
+
+    fork
+      case is-unequal(audit.error-message, '')
+        reasons.push('tproof verification failed: {audit.error-message}')
+      miss
+        reasons.push('tproof verification failed: independent kernel disagreed')
+
+  case not(is-verified-verdict(audit.verdict))
+    save tproof-ok, false
+    firm verdict-label, verification-verdict-name(audit.verdict)
+
+    reasons.push
+      'tproof verification failed: verdict was "{verdict-label}" instead of "verified"'
+
+  case is-above(audit.axioms.length, 0)
+    save tproof-ok, false
+    reasons.push
+      'tproof verification failed: artifact depends on {audit.axioms.length} axiom(s)'
+
+  case is-above(audit.open-dependencies.length, 0)
+    save tproof-ok, false
+    reasons.push
+      'tproof verification failed: artifact depends on {audit.open-dependencies.length} open claim(s)'
+
+  case is-above(audit.oracle-count, 0)
+    save tproof-ok, false
+    reasons.push
+      'tproof verification failed: artifact relies on {audit.oracle-count} oracle(s)'
+
+  firm empty-theorems
+    and
+      tproof-ok
+      is-equal(audit.verified-theorems, 0)
+
+  case empty-theorems
+    save tproof-ok, false
+    reasons.push
+      'tproof verification failed: artifact verified 0 theorems'
+
+  firm combined-ok
+    and
+      bundle-report.bundle-verified
+      tproof-ok
+      is-equal(reasons.length, 0)
+
+  back
+    make minimal-replay-report
+      bind ok, combined-ok
+      bind bundle-verified, bundle-report.bundle-verified
+      bind tproof-verified, tproof-ok
+      bind replayed-count, bundle-report.replayed-count
+      bind skipped-count, bundle-report.skipped-count
+      bind assumed-count, bundle-report.assumed-count
+      bind failure-reasons, reasons
+
+# Verify both a `deck.proof` bundle and an optional binary
+# `.tproof` proof artifact through dual independent kernels
+# (exact BigInt `cert-tcb` + isolated `.tproof` kernel).
+task verify-dual-kernel-artifacts
+  take bundle-json, like text
+  take tproof-bytes, like maybe, like bytes
+  like minimal-replay-report
+
+  firm bundle-report, verify-proof-bundle-strictly(bundle-json)
+
+  sift tproof-bytes
+    case none
+      back bundle-report
+
+    case some
+      take raw-tproof-bytes
+      back audit-tproof-artifact(bundle-report, raw-tproof-bytes, '')
+
+# Verify both a `deck.proof` bundle against live file hashes and
+# an optional binary `.tproof` artifact pinned to an expected
+# kernel ABI hash.
+task verify-dual-kernel-artifacts-with-hashes
+  take bundle-json, like text
+  take live-file-hashes
+    like hash
+      like text
+      like text
+  take tproof-bytes, like maybe, like bytes
+  take expected-kernel-abi-hash, like text
+  like minimal-replay-report
+
+  firm bundle-report
+    verify-proof-bundle-against-files(bundle-json, live-file-hashes)
+
+  sift tproof-bytes
+    case none
+      back bundle-report
+
+    case some
+      take raw-tproof-bytes
+      back
+        audit-tproof-artifact
+          bundle-report
+          raw-tproof-bytes
+          expected-kernel-abi-hash
