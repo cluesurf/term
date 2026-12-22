@@ -1,0 +1,497 @@
+# Comprehensive end-to-end verification suite for the Universal
+# `host <name>` Configuration and Dependency DSL:
+#   1. Linux GTK4 / XDG Desktop driver (`@term/platform/linux/desktop`)
+#   2. Cross-platform native cask (`@term/native/cask/host`) and `wear`
+#   3. Multi-tenant backend server slot precedence, faults, and `hold`
+#   4. Cloudflare Worker bindings/zones and native build target profiles
+#   5. `tree` / `fuse` macros emitting `need` and `slot` inside `host`
+#   6. 3-way `host` disambiguation alongside plain `host <name>, <expr>`
+load @term/base/hash
+  find hash
+
+load @term/base/host
+  find host-context
+
+load @term/base/list
+  find list
+
+load @term/native/cask/host
+  find native-cask
+
+load @term/platform/linux/desktop
+  find linux-desktop
+  find linux-required-libraries
+
+# Plain module global verifying 3-way `host` disambiguation.
+host plain-global, 42
+
+# Cross-file `wear` composition inheriting `native-cask` requirements.
+host desktop-application-cask
+  head 'Cross-platform ClueSurf desktop shell'
+  wear native-cask
+  bind identifier, 'surf.clue.desktop'
+
+  need 'sqlite3', like library
+    find pkg-config, 'sqlite3'
+
+# Base HTTP host configuration reused by `api-service` via `wear`.
+host base-http-server
+  head 'Shared HTTP port and prefix defaults'
+  bind prefix, 'APP'
+
+  slot port, like number
+    name 'BOOT_BASE_PORT'
+    fall 4000
+    hold and(is-minimum(port, 1), is-maximum(port, 65535))
+      note 'port must be between 1 and 65535'
+
+# Multi-tenant API service host exercising `wear`, required slots,
+# secrets, and production vs development conditional invariants.
+host api-service
+  head 'Multi-tenant HTTP API server'
+  wear base-http-server
+  bind tool-version, '2026-12-01'
+
+  slot database-url, like text
+    mark hide
+
+  slot origin-secret, like text
+    mark hide
+    fall ''
+
+  need 'postgres', like service
+    mark '>= 16'
+
+  want 'valkey', like service
+    fall 'in-memory-lru'
+
+  case is-equal(environment, 'production')
+    bind enforce-gate, true
+    bind bind-address, '0.0.0.0'
+    hold not(is-equal(origin-secret, ''))
+      note 'ORIGIN_SECRET is required in production'
+  miss
+    bind enforce-gate, false
+    bind bind-address, '127.0.0.1'
+
+# Cloudflare Worker deployment configuration.
+host edge-worker
+  head 'Edge Worker runtime configuration'
+  bind runtime, 'cloudflare'
+  bind compatibility-date, '2026-12-01'
+
+  need 'PAGE_CACHE', like binding
+    bind kind, 'kv'
+
+  need 'LINK_ORIGIN_SECRET', like zone
+    mark hide
+
+  case is-equal(environment, 'production')
+    bind route, 'clue.surf/*'
+
+  case is-equal(environment, 'staging')
+    bind route, 'moon.clue.surf/*'
+
+# Native compiler build target profile switching on `build-mode`.
+host rust-target-profile
+  head 'Optimized arm64 macOS native build profile'
+  bind target-triple, 'aarch64-apple-darwin'
+  bind optimization-level, 2
+  bind strip-symbols, false
+
+  need 'cargo', like tool
+    find path, 'cargo'
+    mark '>= 1.85'
+
+  case is-equal(build-mode, 'release')
+    bind optimization-level, 3
+    bind strip-symbols, true
+
+# Compile-time `tree` macro emitting BOTH a `need` and a `slot`
+# inside a `host` block (regression guard for `site` vs `slot`).
+tree library-with-port
+  take soname, like text
+  take package-name, like text
+  take slot-name, like name
+  take default-port, like number
+
+  hook fuse
+    need '{soname}', like library
+      find pkg-config, '{package-name}'
+    slot {slot-name}, like number
+      fall {default-port}
+
+host fused-media-host
+  head 'Media host composed via tree/fuse emitting need and slot'
+  bind service-name, 'media-bridge'
+  fuse library-with-port
+    bind soname, 'libopus.so.0'
+    bind package-name, 'opus'
+    bind slot-name, media-port
+    bind default-port, 7100
+
+# Helper constructing a deterministic `host-context` for tests.
+task make-test-context
+  take operating-system, like text
+    fall 'linux'
+  take architecture, like text
+    fall 'x86_64'
+  take environment, like text
+    fall 'development'
+  take build-mode, like text
+    fall 'debug'
+  take site, like text
+    fall 'clue.surf'
+  like host-context
+
+  flex capabilities, like list, like text
+    make list
+
+  flex variables
+    like hash
+      like text
+      like text
+    make hash
+
+  flex arguments, like list, like text
+    make list
+
+  back
+    make host-context
+      bind operating-system, operating-system
+      bind architecture, architecture
+      bind environment, environment
+      bind build-mode, build-mode
+      bind site, site
+      bind capabilities, capabilities
+      bind variables, variables
+      bind arguments, arguments
+
+test 'linux-desktop declares required GTK4 libraries, probes, portals, and conditional branches'
+  firm libraries, linux-required-libraries()
+  want libraries.contains('libgtk-4.so.1')
+  want libraries.contains('libwebkitgtk-6.0.so.4')
+  want libraries.contains('libgio-2.0.so.0')
+  want libraries.contains('libdbus-1.so.3')
+
+  firm base-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  firm library-requirements, linux-desktop.needs-for(like library, base-context)
+  want is-equal(library-requirements.length, 4)
+
+  firm gtk-requirement, library-requirements.get(0)
+  want is-equal(gtk-requirement.name, 'libgtk-4.so.1')
+  want is-equal(gtk-requirement.version, '>= 4.12')
+  want is-equal(gtk-requirement.probe.method, 'pkg-config')
+  want is-equal(gtk-requirement.probe.target, 'gtk4')
+  want is-equal(gtk-requirement.note, 'Install libgtk-4-dev (Debian/Ubuntu) or gtk4-devel (Fedora)')
+
+  firm portal-wants, linux-desktop.wants-for(like portal, base-context)
+  want is-equal(portal-wants.length, 1)
+  want is-equal(portal-wants.get(0).name, 'org.freedesktop.portal.GlobalShortcuts')
+  want is-equal(portal-wants.get(0).probe.method, 'dbus')
+  want is-equal(portal-wants.get(0).probe.target, 'org.freedesktop.portal.Desktop')
+  want is-equal(portal-wants.get(0).fallback, 'x11-xgrabkey')
+
+  firm tray-wants, linux-desktop.wants-for(like tray, base-context)
+  want is-equal(tray-wants.length, 1)
+  want is-equal(tray-wants.get(0).name, 'org.kde.StatusNotifierItem')
+  want is-equal(tray-wants.get(0).fallback, 'headless-noop')
+
+  # Wayland branch adds xdg-shell protocol and gtk-drop-target-wayland.
+  firm wayland-context, make-test-context('linux', 'aarch64', 'development', 'debug', 'clue.surf')
+  wayland-context.capabilities.push('wayland')
+
+  firm wayland-protocols, linux-desktop.need-names-for(like protocol, wayland-context)
+  want wayland-protocols.contains('xdg-shell')
+
+  sift linux-desktop.load-with-context(wayland-context)
+    case okay
+      take configuration
+      want is-equal(configuration.drag-drop-backend, 'gtk-drop-target-wayland')
+      want is-equal(configuration.render-driver, 'gles3')
+      want is-equal(configuration.desktop-identifier, 'surf.clue.app')
+    case error
+      want false
+
+  # X11 + x86_64 branch adds libX11.so.6, xdnd-v5, and vulkan render driver.
+  firm x11-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  x11-context.capabilities.push('x11')
+
+  firm x11-libraries, linux-desktop.need-names-for(like library, x11-context)
+  want x11-libraries.contains('libX11.so.6')
+
+  sift linux-desktop.load-with-context(x11-context)
+    case okay
+      take configuration
+      want is-equal(configuration.drag-drop-backend, 'xdnd-v5')
+      want is-equal(configuration.render-driver, 'vulkan')
+    case error
+      want false
+
+test 'native-cask and cross-file wear resolve platform requirements across all five OS targets'
+  firm macos-context, make-test-context('macos', 'aarch64', 'development', 'debug', 'clue.surf')
+  firm macos-frameworks, native-cask.need-names-for(like framework, macos-context)
+  firm macos-kernels, native-cask.need-names-for(like kernel, macos-context)
+  want macos-frameworks.contains('AppKit')
+  want macos-frameworks.contains('WebKit')
+  want macos-frameworks.contains('LocalAuthentication')
+  want macos-kernels.contains('metal3')
+
+  firm worn-macos-frameworks, desktop-application-cask.need-names-for(like framework, macos-context)
+  firm worn-macos-libraries, desktop-application-cask.need-names-for(like library, macos-context)
+  want worn-macos-frameworks.contains('AppKit')
+  want worn-macos-libraries.contains('sqlite3')
+
+  firm linux-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  firm linux-libraries, native-cask.need-names-for(like library, linux-context)
+  want linux-libraries.contains('libgtk-4.so.1')
+  want linux-libraries.contains('libwebkitgtk-6.0.so.4')
+
+  firm windows-context, make-test-context('windows', 'x86_64', 'development', 'debug', 'clue.surf')
+  firm windows-libraries, native-cask.need-names-for(like library, windows-context)
+  want windows-libraries.contains('user32.dll')
+  want windows-libraries.contains('WebView2Loader.dll')
+
+  firm ios-context, make-test-context('ios', 'aarch64', 'development', 'debug', 'clue.surf')
+  firm ios-frameworks, native-cask.need-names-for(like framework, ios-context)
+  firm ios-permissions, native-cask.need-names-for(like permission, ios-context)
+  want ios-frameworks.contains('UIKit')
+  want ios-permissions.contains('face-id')
+
+  firm android-context, make-test-context('android', 'aarch64', 'development', 'debug', 'clue.surf')
+  firm android-permissions, native-cask.need-names-for(like permission, android-context)
+  want android-permissions.contains('android.permission.INTERNET')
+  want android-permissions.contains('android.permission.USE_BIOMETRIC')
+
+test 'slot resolution enforces deterministic six-level precedence'
+  # Level 6: fallback default (4000) when no override, CLI flag, or env var is set.
+  firm default-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  default-context.variables.set('DATABASE_URL', 'postgres://localhost/base')
+
+  sift api-service.load-with-context(default-context)
+    case okay
+      take configuration
+      want is-equal(configuration.port, 4000)
+    case error
+      want false
+
+  # Level 5: canonical UPPER_SNAKE env var (`PORT`) beats fallback default.
+  firm canonical-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  canonical-context.variables.set('DATABASE_URL', 'postgres://localhost/base')
+  canonical-context.variables.set('PORT', '5050')
+
+  sift api-service.load-with-context(canonical-context)
+    case okay
+      take configuration
+      want is-equal(configuration.port, 5050)
+    case error
+      want false
+
+  # Level 4: prefixed env var (`APP_PORT`) beats canonical `PORT`.
+  firm prefixed-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  prefixed-context.variables.set('DATABASE_URL', 'postgres://localhost/base')
+  prefixed-context.variables.set('PORT', '5050')
+  prefixed-context.variables.set('APP_PORT', '6060')
+
+  sift api-service.load-with-context(prefixed-context)
+    case okay
+      take configuration
+      want is-equal(configuration.port, 6060)
+    case error
+      want false
+
+  # Level 3: alias env var (`BOOT_BASE_PORT`) beats prefixed `APP_PORT`.
+  firm alias-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  alias-context.variables.set('DATABASE_URL', 'postgres://localhost/base')
+  alias-context.variables.set('PORT', '5050')
+  alias-context.variables.set('APP_PORT', '6060')
+  alias-context.variables.set('BOOT_BASE_PORT', '7070')
+
+  sift api-service.load-with-context(alias-context)
+    case okay
+      take configuration
+      want is-equal(configuration.port, 7070)
+    case error
+      want false
+
+  # Level 2: CLI flag (`--port=8080`) beats alias `BOOT_BASE_PORT`.
+  firm flag-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  flag-context.variables.set('DATABASE_URL', 'postgres://localhost/base')
+  flag-context.variables.set('PORT', '5050')
+  flag-context.variables.set('APP_PORT', '6060')
+  flag-context.variables.set('BOOT_BASE_PORT', '7070')
+  flag-context.arguments.push('--port=8080')
+
+  sift api-service.load-with-context(flag-context)
+    case okay
+      take configuration
+      want is-equal(configuration.port, 8080)
+    case error
+      want false
+
+  # Level 1: explicit caller override (`bind port, 9090`) beats CLI flag.
+  firm override-result
+    api-service.load
+      bind context, flag-context
+      bind port, 9090
+
+  sift override-result
+    case okay
+      take configuration
+      want is-equal(configuration.port, 9090)
+    case error
+      want false
+
+test 'required slots, invalid values, hold invariants, and production branches fail closed'
+  # Missing required slot without `fall` emits `missing-slot` naming `DATABASE_URL`.
+  firm missing-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+
+  sift api-service.load-with-context(missing-context)
+    case okay
+      want false
+    case error
+      take faults
+      want is-equal(faults.length, 1)
+      want is-equal(faults.get(0).code, 'missing-slot')
+      want is-equal(faults.get(0).field, 'database-url')
+      want is-equal(faults.get(0).expected, 'DATABASE_URL')
+
+  # Invalid numeric env value emits `invalid-slot`.
+  firm invalid-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  invalid-context.variables.set('DATABASE_URL', 'postgres://localhost/base')
+  invalid-context.variables.set('PORT', 'not-a-number')
+
+  sift api-service.load-with-context(invalid-context)
+    case okay
+      want false
+    case error
+      take faults
+      want is-equal(faults.length, 1)
+      want is-equal(faults.get(0).code, 'invalid-slot')
+      want is-equal(faults.get(0).field, 'port')
+      want is-equal(faults.get(0).expected, 'number')
+
+  # Out-of-range port emits `invariant-failed` carrying the declared `note`.
+  firm range-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  range-context.variables.set('DATABASE_URL', 'postgres://localhost/base')
+  range-context.variables.set('PORT', '70000')
+
+  sift api-service.load-with-context(range-context)
+    case okay
+      want false
+    case error
+      take faults
+      want is-equal(faults.length, 1)
+      want is-equal(faults.get(0).code, 'invariant-failed')
+      want is-equal(faults.get(0).message, 'port must be between 1 and 65535')
+
+  # Development branch sets enforce-gate false and 127.0.0.1 bind-address.
+  firm development-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  development-context.variables.set('DATABASE_URL', 'postgres://localhost/base')
+
+  sift api-service.load-with-context(development-context)
+    case okay
+      take configuration
+      want not(configuration.enforce-gate)
+      want is-equal(configuration.bind-address, '127.0.0.1')
+    case error
+      want false
+
+  # Production branch rejects empty origin-secret with its declared note.
+  firm production-missing-secret, make-test-context('linux', 'x86_64', 'production', 'release', 'clue.surf')
+  production-missing-secret.variables.set('DATABASE_URL', 'postgres://prod/base')
+
+  sift api-service.load-with-context(production-missing-secret)
+    case okay
+      want false
+    case error
+      take faults
+      want is-equal(faults.length, 1)
+      want is-equal(faults.get(0).code, 'invariant-failed')
+      want is-equal(faults.get(0).message, 'ORIGIN_SECRET is required in production')
+
+  # Production branch succeeds when origin-secret is present.
+  firm production-ready, make-test-context('linux', 'x86_64', 'production', 'release', 'clue.surf')
+  production-ready.variables.set('DATABASE_URL', 'postgres://prod/base')
+  production-ready.variables.set('ORIGIN_SECRET', 'prod-secret-value')
+
+  sift api-service.load-with-context(production-ready)
+    case okay
+      take configuration
+      want configuration.enforce-gate
+      want is-equal(configuration.bind-address, '0.0.0.0')
+    case error
+      want false
+
+test 'Cloudflare Worker zone secrecy and native build target build-mode switching'
+  firm production-context, make-test-context('cloudflare', 'wasm32', 'production', 'release', 'clue.surf')
+  firm staging-context, make-test-context('cloudflare', 'wasm32', 'staging', 'debug', 'clue.surf')
+
+  firm worker-zones, edge-worker.needs-for(like zone, production-context)
+  want is-equal(worker-zones.length, 1)
+  want is-equal(worker-zones.get(0).name, 'LINK_ORIGIN_SECRET')
+  want worker-zones.get(0).hidden
+
+  firm worker-bindings, edge-worker.needs-for(like binding, production-context)
+  want is-equal(worker-bindings.length, 1)
+  want is-equal(worker-bindings.get(0).name, 'PAGE_CACHE')
+  want not(worker-bindings.get(0).hidden)
+
+  sift edge-worker.load-with-context(production-context)
+    case okay
+      take configuration
+      want is-equal(configuration.route, 'clue.surf/*')
+    case error
+      want false
+
+  sift edge-worker.load-with-context(staging-context)
+    case okay
+      take configuration
+      want is-equal(configuration.route, 'moon.clue.surf/*')
+    case error
+      want false
+
+  firm debug-profile-context, make-test-context('macos', 'aarch64', 'development', 'debug', 'clue.surf')
+  firm release-profile-context, make-test-context('macos', 'aarch64', 'production', 'release', 'clue.surf')
+
+  sift rust-target-profile.load-with-context(debug-profile-context)
+    case okay
+      take configuration
+      want is-equal(configuration.optimization-level, 2)
+      want not(configuration.strip-symbols)
+    case error
+      want false
+
+  sift rust-target-profile.load-with-context(release-profile-context)
+    case okay
+      take configuration
+      want is-equal(configuration.optimization-level, 3)
+      want configuration.strip-symbols
+    case error
+      want false
+
+test 'tree/fuse macro emits need and slot inside host with zero site collision'
+  firm default-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  firm fused-libraries, fused-media-host.need-names-for(like library, default-context)
+  want fused-libraries.contains('libopus.so.0')
+
+  sift fused-media-host.load-with-context(default-context)
+    case okay
+      take configuration
+      want is-equal(configuration.service-name, 'media-bridge')
+      want is-equal(configuration.media-port, 7100)
+    case error
+      want false
+
+  firm override-context, make-test-context('linux', 'x86_64', 'development', 'debug', 'clue.surf')
+  override-context.variables.set('MEDIA_PORT', '7200')
+
+  sift fused-media-host.load-with-context(override-context)
+    case okay
+      take configuration
+      want is-equal(configuration.media-port, 7200)
+    case error
+      want false
+
+test 'plain host global coexists cleanly with host configuration blocks'
+  want is-equal(plain-global, 42)
