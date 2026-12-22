@@ -17,6 +17,9 @@
 # asked with incremental-hold's `incremental-ask`, its file
 # reader a Term task over the build's own reading (item
 # term-self-host-001-1746). It docks nothing.
+load @term/base/bytes
+  find bytes
+
 load @term/base/maybe
   find maybe
 
@@ -43,7 +46,9 @@ load @term/base/path
 
 load @term/base/file/blocking
   find exists, name path-exists
+  find list, name prove-gate-list-folder
   find read, name read-text
+  find read-bytes, name prove-gate-read-bytes
   find write-path
 
 load @term/base/cryptography/digest
@@ -64,6 +69,8 @@ load @term/base/json
   find format, name json-stringify
   find get-field
   find is-object
+  find is-text, name prove-gate-json-is-text
+  find as-text, name prove-gate-json-as-text
   find object-keys
   find make-object
   find set-field
@@ -91,6 +98,12 @@ load @term/command/work/hold/project-hold
   find hold-found
   find new-found
   find baseline-keys
+  find read-last-replay-artifacts
+
+load @term/command/work/hold/oracle-gate
+  find oracle-gate-summary
+  find run-oracle-gate, name prove-gate-run-oracle
+  find format-oracle-gate-summary, name prove-gate-format-oracle
 
 # the second checker and the report, ported: the items of the
 # Lean re-check print through this console's own output state
@@ -228,6 +241,15 @@ load @term/compiler/compile/loading-parses
 load @term/compiler/check/sandbox
   find capabilities-for-load
 
+load @term/compiler/parser/token
+  find token-source, name prove-gate-token-source
+
+load @term/compiler/parser/tree
+  find parse, name prove-gate-parse-tree
+
+load @term/compiler/compile/minting
+  find mill, name prove-gate-mill-tree
+
 load @term/compiler/check/cert-tcb
   find replay-artifact
 
@@ -246,6 +268,13 @@ load @term/compiler/check/proof-bundle
   find verify-deck-proof-bundle
   find build-spec-lock-manifest
   find verify-spec-lock
+  find verify-spec-lock-strict, name prove-gate-verify-spec-lock-strict
+
+load @term/proof/minimal-replay
+  find minimal-replay-report
+  find verify-proof-bundle-strictly, name prove-gate-verify-bundle-strictly
+  find verify-proof-bundle-against-files, name prove-gate-verify-bundle-against-files
+  find verify-dual-kernel-artifacts, name prove-gate-verify-dual-kernel
 
 load @term/compiler/check/kernel/tamper
   find differential-outcome
@@ -539,6 +568,10 @@ form hold-ask
     need false
   link agent, like maybe, like boolean
     need false
+  link audit, like boolean
+    fall false
+  link oracle, like boolean
+    fall false
 
 # ---- the JSON `--json` and `--commit` write, as JSON.stringify wrote the host
 # records ----
@@ -775,10 +808,32 @@ task report-object, mark private
 
   back out
 
+task oracle-summary-json-object, mark private
+  take summary, like oracle-gate-summary
+  like dynamic
+
+  flex out, make-object()
+  save out, set-field(out, 'ok', from-boolean(summary.ok))
+  save out
+    set-field(out, 'tasks_checked', from-number(to-decimal(summary.tasks-checked)))
+  save out
+    set-field out
+      'witnesses_verified'
+      from-number(to-decimal(summary.witnesses-verified))
+  save out
+    set-field(out, 'mutants_killed', from-number(to-decimal(summary.mutants-killed)))
+  save out
+    set-field out
+      'mutants_survived'
+      from-number(to-decimal(summary.mutants-survived))
+  save out, set-field(out, 'findings', texts-json(summary.findings))
+
+  back out
+
 # the summary as `--json` prints it: `lean` under --lean,
 # `report` under --report, `strict` under --strict, `coverage`
-# under --coverage, `tcb` under --tcb, and `counterexamples`
-# under --emit-counterexamples
+# under --coverage, `tcb` under --tcb, `counterexamples` under
+# --emit-counterexamples, and `oracle` under --oracle/--audit
 task summary-json, mark private
   take summary, like hold-summary
   take lean, like maybe, like hold-lean
@@ -788,6 +843,8 @@ task summary-json, mark private
   take tcb-audit, like maybe, like project-tcb-audit
   take counterexamples, like maybe, like counterexample-emission-report
   take vacuity-findings, like list, like structured-vacuity-finding
+  take oracle-summary, like maybe, like oracle-gate-summary
+    fall make none
   like text
 
   flex out, summary-object(summary)
@@ -827,6 +884,12 @@ task summary-json, mark private
   sift counterexamples
     case some
       save out, set-field(out, 'counterexamples', counterexample-emission-json-value(value))
+    case none
+      save out, out
+
+  sift oracle-summary
+    case some
+      save out, set-field(out, 'oracle', oracle-summary-json-object(value))
     case none
       save out, out
 
@@ -1475,12 +1538,64 @@ task collect-file-capabilities, mark private
 
   back result
 
+task run-project-oracle-gate
+  take module-sources, like list, like module-source-input
+  like oracle-gate-summary
+
+  firm no-role, like maybe, like text
+    make none
+  flex all-ok, true
+  flex total-tasks, 0
+  flex total-witnesses, 0
+  flex total-killed, 0
+  flex total-survived, 0
+  flex all-findings, like list, like text
+    make list
+
+  walk module-sources
+    take source-entry
+    firm source-input
+      make prove-gate-token-source
+        bind file, source-entry.module-path
+        bind text, source-entry.source-text
+    firm parsed, prove-gate-parse-tree(source-input)
+
+    case parsed.ok
+      firm milled
+        prove-gate-mill-tree(parsed.tree, source-entry.module-path, no-role, false)
+
+      case milled.ok
+        firm file-summary
+          prove-gate-run-oracle(milled.program, source-entry.module-path)
+
+        case not(file-summary.ok)
+          save all-ok, false
+
+        save total-tasks, add(total-tasks, file-summary.tasks-checked)
+        save total-witnesses, add(total-witnesses, file-summary.witnesses-verified)
+        save total-killed, add(total-killed, file-summary.mutants-killed)
+        save total-survived, add(total-survived, file-summary.mutants-survived)
+
+        walk file-summary.findings
+          take finding
+          all-findings.push(finding)
+
+  back
+    make oracle-gate-summary
+      bind ok, all-ok
+      bind tasks-checked, total-tasks
+      bind witnesses-verified, total-witnesses
+      bind mutants-killed, total-killed
+      bind mutants-survived, total-survived
+      bind findings, all-findings
+
 task build-project-assurance-manifest, mark private
   take root, like text
   take files, like list, like text
   take summary, like hold-summary
   take checked, like maybe, like hold-lean
   take lean-snapshot, like lean-lock-snapshot
+  take replay-artifacts, like list, like replay-artifact
   like assurance-manifest
 
   firm file-hashes, collect-file-hashes(root, files)
@@ -1515,21 +1630,18 @@ task build-project-assurance-manifest, mark private
       walk rechecked.claims
         take claim
 
-        fork test, is-equal(claim.verdict, 'checked')
-          hold
-            save checked-count, add(checked-count, 1)
+        case is-equal(claim.verdict, 'checked')
+          save checked-count, add(checked-count, 1)
 
-        fork test, is-equal(claim.verdict, 'refused')
-          hold
-            save refused-count, add(refused-count, 1)
+        case is-equal(claim.verdict, 'refused')
+          save refused-count, add(refused-count, 1)
 
-      fork test, is-above(rechecked.tamper-findings.length, 0)
-        hold
-          save hygiene-ok, false
+      case is-above(rechecked.tamper-findings.length, 0)
+        save hygiene-ok, false
 
-          walk rechecked.tamper-findings
-            take finding
-            hygiene-findings.push(finding)
+        walk rechecked.tamper-findings
+          take finding
+          hygiene-findings.push(finding)
 
     case none
       save checked-count, checked-count
@@ -1543,8 +1655,6 @@ task build-project-assurance-manifest, mark private
       bind definition-hashes, lean-snapshot.definition-hashes
       bind theorem-signatures, lean-snapshot.theorem-signatures
   firm capabilities, collect-file-capabilities(root, files)
-  flex replay-artifacts, like list, like replay-artifact
-    make list
 
   back
     build-assurance-manifest compiler-version()
@@ -1555,7 +1665,7 @@ task build-project-assurance-manifest, mark private
       capabilities
       replay-artifacts
 
-task replay-verdict-json, mark private
+task replay-verdict-json
   take verdict, like proof-replay-verdict
   take bundle-path, like text
   like text
@@ -1567,21 +1677,185 @@ task replay-verdict-json, mark private
   save out
     set-field(out, 'replayedCount', from-number(to-decimal(verdict.replayed-count)))
   save out, set-field(out, 'failedCount', from-number(to-decimal(verdict.failed-count)))
+  save out
+    set-field(out, 'skippedCount', from-number(to-decimal(verdict.skipped-count)))
+  save out
+    set-field(out, 'assumedCount', from-number(to-decimal(verdict.assumed-count)))
   save out, set-field(out, 'errors', texts-json(verdict.errors))
 
   back '{stringify-indented(out, 2)}\n'
+
+task extract-bundle-digest, mark private
+  take bundle-json, like text
+  like text
+
+  flex digest, ''
+
+  fork
+    mark unsafe
+    firm parsed, json-parse(bundle-json)
+
+    case is-object(parsed)
+      firm digest-field, get-field(parsed, 'bundleDigest')
+      firm is-text-value, prove-gate-json-is-text(digest-field)
+
+      case is-text-value
+        firm digest-text, prove-gate-json-as-text(digest-field)
+        save digest, digest-text
+
+  halt take
+    take ignored
+    save digest, ''
+
+  back digest
+
+task find-project-tproof-bytes, mark private
+  take root, like text
+  like maybe, like bytes
+
+  flex candidates, like list, like text
+    make list
+
+  candidates.push(path-join(root, 'deck.tproof'))
+
+  flex hold-parts, like list, like text
+    make list
+
+  hold-parts.push('hold')
+  candidates.push(path-join(project-home(root, hold-parts), 'deck.tproof'))
+
+  flex proof-cache-parts, like list, like text
+    make list
+
+  proof-cache-parts.push('cache')
+  proof-cache-parts.push('proof')
+  firm proof-cache-folder, project-home(root, proof-cache-parts)
+
+  case path-exists(proof-cache-folder)
+    fork
+      mark unsafe
+      firm entries, prove-gate-list-folder(proof-cache-folder)
+
+      walk entries
+        take entry
+        firm is-tproof
+          or
+            text-ends-with(entry.name, '.tproof')
+            text-ends-with(entry.name, '.bin')
+
+        case is-tproof
+          candidates.push(path-join(proof-cache-folder, entry.name))
+
+    halt take
+      take ignored
+      firm skipped-folder, 0
+
+  flex found-bytes, like maybe, like bytes
+    make none
+
+  walk candidates
+    take candidate-path
+
+    sift found-bytes
+      case some
+        void
+      case none
+        case path-exists(candidate-path)
+          fork
+            mark unsafe
+            firm raw-bytes, prove-gate-read-bytes(candidate-path)
+            save found-bytes, make some, raw-bytes
+
+          halt take
+            take ignored
+            firm unreadable, 0
+
+  back found-bytes
+
+task is-some-bytes, mark private
+  take option, like maybe, like bytes
+  like boolean
+
+  sift option
+    case some
+      back true
+    case none
+      back false
+
+task strict-replay-verdict, mark private
+  take bundle-json, like text
+  take live-hashes
+    like hash
+      like text
+      like text
+  like proof-replay-verdict
+
+  firm self-report, prove-gate-verify-bundle-strictly(bundle-json)
+  firm live-report, prove-gate-verify-bundle-against-files(bundle-json, live-hashes)
+  firm bundle-digest, extract-bundle-digest(bundle-json)
+
+  flex errors, like list, like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk self-report.failure-reasons
+    take reason
+
+    case not(seen.has(reason))
+      seen.set(reason, true)
+      errors.push(reason)
+
+  walk live-report.failure-reasons
+    take reason
+
+    case not(seen.has(reason))
+      seen.set(reason, true)
+      errors.push(reason)
+
+  firm ok
+    and
+      self-report.ok
+      live-report.ok
+      is-equal(errors.length, 0)
+  flex failed-count, 0
+
+  case not(ok)
+    save failed-count, errors.length
+
+    case is-equal(failed-count, 0)
+      save failed-count, 1
+
+  back
+    make proof-replay-verdict
+      bind ok, ok
+      bind bundle-digest, bundle-digest
+      bind replayed-count, live-report.replayed-count
+      bind failed-count, failed-count
+      bind skipped-count, live-report.skipped-count
+      bind assumed-count, live-report.assumed-count
+      bind total-obligations, add(live-report.replayed-count, live-report.skipped-count)
+      bind errors, errors
 
 task run-replay-only, mark private
   take root, like text
   take bundle-path, like text
   take files, like list, like text
   take emit-json, like boolean
+  take strict-mode, like boolean
+    fall false
   like void
 
   flex facts, like list, like text
     make list
 
   facts.push('--replay-only')
+
+  case strict-mode
+    facts.push('--strict')
 
   flex opening, like list, like tally
     make list
@@ -1593,44 +1867,50 @@ task run-replay-only, mark private
       bind counts, opening
       bind facts, facts
 
-  fork test, not(path-exists(bundle-path))
-    hold
-      flex missing-errors, like list, like text
-        make list
+  case not(path-exists(bundle-path))
+    flex missing-errors, like list, like text
+      make list
 
-      missing-errors.push('Proof bundle does not exist: {bundle-path}')
+    missing-errors.push('Proof bundle does not exist: {bundle-path}')
 
-      firm missing-verdict
-        make proof-replay-verdict
-          bind ok, false
-          bind bundle-digest, ''
-          bind replayed-count, 0
-          bind failed-count, 1
-          bind errors, missing-errors
+    firm missing-verdict
+      make proof-replay-verdict
+        bind ok, false
+        bind bundle-digest, ''
+        bind replayed-count, 0
+        bind failed-count, 1
+        bind skipped-count, 0
+        bind assumed-count, 0
+        bind total-obligations, 0
+        bind errors, missing-errors
 
-      fork test, emit-json
-        hold
-          print-data(replay-verdict-json(missing-verdict, bundle-path))
+    case emit-json
+      print-data(replay-verdict-json(missing-verdict, bundle-path))
 
-      report-typed
-        make-typed-item
-          make item-input
-            bind glyph, 'failed'
-            bind kind, 'problem'
-            bind verb, 'prove'
-            bind subject, 'Proof bundle does not exist'
-            bind message, missing-errors
-            bind fields, no-item-fields()
-      exit-process
-        close-typed-run(make run-closing, bind(verdict, 'Does not hold'), bind counts, no-tallies())
+    report-typed
+      make-typed-item
+        make item-input
+          bind glyph, 'failed'
+          bind kind, 'problem'
+          bind verb, 'prove'
+          bind subject, 'Proof bundle does not exist'
+          bind message, missing-errors
+          bind fields, no-item-fields()
+    exit-process
+      close-typed-run
+        make run-closing
+          bind verdict, 'Does not hold'
+          bind counts, no-tallies()
 
   firm bundle-json, read-text(bundle-path)
   firm live-hashes, collect-bundle-live-hashes(root, bundle-json, files)
   flex verdict, verify-deck-proof-bundle(bundle-json, live-hashes)
 
-  fork test, emit-json
-    hold
-      print-data(replay-verdict-json(verdict, bundle-path))
+  case strict-mode
+    save verdict, strict-replay-verdict(bundle-json, live-hashes)
+
+  case emit-json
+    print-data(replay-verdict-json(verdict, bundle-path))
 
   flex replay-tallies, like list, like tally
     make list
@@ -1638,25 +1918,33 @@ task run-replay-only, mark private
   replay-tallies.push(count(verdict.replayed-count, 'replayed'))
   replay-tallies.push(count(verdict.failed-count, 'failed'))
 
-  fork test, verdict.ok
-    hold
-      flex done-fields, like list, like item-field
-        make list
+  case is-above(verdict.skipped-count, 0)
+    replay-tallies.push(count(verdict.skipped-count, 'skipped'))
 
-      done-fields.push(field('digest', verdict.bundle-digest))
+  case is-above(verdict.assumed-count, 0)
+    replay-tallies.push(count(verdict.assumed-count, 'assumed'))
 
-      firm done-item
-        make-typed-item
-          make item-input
-            bind glyph, 'done'
-            bind verb, 'prove'
-            bind subject, 'Proof bundle verified offline'
-            bind fields, done-fields
-      save done-item.tallies, replay-tallies
+  case verdict.ok
+    flex done-fields, like list, like item-field
+      make list
 
-      report-typed(done-item)
-      exit-process
-        close-typed-run(make run-closing, bind(verdict, 'Holds'), bind counts, replay-tallies)
+    done-fields.push(field('digest', verdict.bundle-digest))
+
+    firm done-item
+      make-typed-item
+        make item-input
+          bind glyph, 'done'
+          bind verb, 'prove'
+          bind subject, 'Proof bundle verified offline'
+          bind fields, done-fields
+    save done-item.tallies, replay-tallies
+
+    report-typed(done-item)
+    exit-process
+      close-typed-run
+        make run-closing
+          bind verdict, 'Holds'
+          bind counts, replay-tallies
 
   report-typed
     make-typed-item
@@ -1668,7 +1956,10 @@ task run-replay-only, mark private
         bind message, verdict.errors
         bind fields, no-item-fields()
   exit-process
-    close-typed-run(make run-closing, bind(verdict, 'Does not hold'), bind counts, replay-tallies)
+    close-typed-run
+      make run-closing
+        bind verdict, 'Does not hold'
+        bind counts, replay-tallies
 
 task call-hold, mark async
   take input, like hold-ask
@@ -1696,6 +1987,8 @@ task call-hold, mark async
         bind json, input.json
         bind format, input.format
         bind agent, input.agent
+        bind audit, make some, input.audit
+        bind oracle, make some, input.oracle
   firm strict-asked, resolved-flags.strict-enabled
   firm strict-termination-asked, resolved-flags.strict-termination-enabled
   firm strict-zero-baseline-asked, resolved-flags.strict-zero-baseline-enabled
@@ -1705,6 +1998,9 @@ task call-hold, mark async
   firm emit-counterexamples-path, resolved-flags.emit-counterexamples-directory
   firm emit-json, resolved-flags.json-enabled
   firm agent-asked, resolved-flags.agent-enabled
+  firm audit-asked, resolved-flags.audit-enabled
+  firm oracle-asked, resolved-flags.oracle-enabled
+  firm strict-lock-enabled, or(strict-asked, audit-asked)
   firm deep-asked, flag-or-env(input.deep, 'TERM_PROVE_DEEP')
   firm report-asked, or(flag(input.report), english-asked)
   flex replay-only-path, resolve-optional-path(input.replay-only, root, 'deck.proof')
@@ -1721,15 +2017,15 @@ task call-hold, mark async
   # and the build agree on what the project is
   flex files, make list
 
-  fork test, is-above(input.paths.length, 0)
-    hold
+  fork
+    case is-above(input.paths.length, 0)
       save files, collect-tree-files(input.paths, root)
     miss
       save files, find-tree-files(root, 'node', root)
 
   sift replay-only-path
     case some
-      run-replay-only(root, value, files, emit-json)
+      run-replay-only(root, value, files, emit-json, strict-lock-enabled)
 
       back
     case none
@@ -1737,68 +2033,59 @@ task call-hold, mark async
 
   flex facts, make list
 
-  fork test, commit
-    hold
-      facts.push '--write'
+  case commit
+    facts.push('--write')
 
-  fork test, lean-asked
-    hold
-      facts.push '--lean'
+  case lean-asked
+    facts.push('--lean')
 
-  fork test, report-asked
-    hold
-      facts.push '--report'
+  case report-asked
+    facts.push('--report')
 
-  fork test, english-asked
-    hold
-      facts.push '--english'
+  case english-asked
+    facts.push('--english')
 
-  fork test, verify-english-asked
-    hold
-      facts.push '--verify-english'
+  case verify-english-asked
+    facts.push('--verify-english')
 
-  fork test, strict-asked
-    hold
-      facts.push '--strict'
+  case strict-asked
+    facts.push('--strict')
+
+  case audit-asked
+    facts.push('--audit')
+
+  case oracle-asked
+    facts.push('--oracle')
 
   case not(strict-termination-asked)
     facts.push('--no-strict-termination')
 
-  fork test, strict-zero-baseline-asked
-    hold
-      facts.push '--strict-zero-baseline'
+  case strict-zero-baseline-asked
+    facts.push('--strict-zero-baseline')
 
-  fork test, coverage-asked
-    hold
-      facts.push '--coverage'
+  case coverage-asked
+    facts.push('--coverage')
 
-  fork test, tcb-asked
-    hold
-      facts.push '--tcb'
+  case tcb-asked
+    facts.push('--tcb')
 
-  fork test, is-some-path(emit-counterexamples-path)
-    hold
-      facts.push '--emit-counterexamples'
+  case is-some-path(emit-counterexamples-path)
+    facts.push('--emit-counterexamples')
 
-  fork test, is-some-path(emit-proof-path)
-    hold
-      facts.push '--emit-proof'
+  case is-some-path(emit-proof-path)
+    facts.push('--emit-proof')
 
-  fork test, is-some-path(manifest-path)
-    hold
-      facts.push '--manifest'
+  case is-some-path(manifest-path)
+    facts.push('--manifest')
 
-  fork test, is-some-path(lock-specs-path)
-    hold
-      facts.push '--lock-specs'
+  case is-some-path(lock-specs-path)
+    facts.push('--lock-specs')
 
-  fork test, is-some-path(write-lock-path)
-    hold
-      facts.push '--write-lock'
+  case is-some-path(write-lock-path)
+    facts.push('--write-lock')
 
-  fork test, deep-asked
-    hold
-      facts.push '--deep'
+  case deep-asked
+    facts.push('--deep')
 
   flex opening, make list
 
@@ -1852,8 +2139,30 @@ task call-hold, mark async
           bind verdict, 'Nothing to prove'
           bind counts, no-tallies()
 
+  flex use-hold-cache, true
+
+  sift input.cache
+    case some
+      take cached-flag
+      save use-hold-cache, cached-flag
+    case none
+      void
+
+  firm force-hold-fresh, flag(input.force)
+  firm need-live-artifacts
+    or
+      is-some-path(emit-proof-path)
+      is-some-path(manifest-path)
+      audit-asked
+  flex effective-use-cache, use-hold-cache
+
+  case need-live-artifacts
+    save effective-use-cache, false
+
   firm found, new-found()
-  firm summary, hold-project(root, files, found)
+  firm summary
+    hold-project(root, files, found, effective-use-cache, force-hold-fresh)
+  firm collected-replay-artifacts, read-last-replay-artifacts()
 
   # every file that does not compile, each diagnostic a Problem
   # item with its frame
@@ -1973,7 +2282,7 @@ task call-hold, mark async
   save trivial-spec-violations, evaluated.trivial-spec-violations
   save strict-axiom-violations, evaluated.axiom-violations
 
-  case strict-asked
+  case or(strict-asked, audit-asked)
     save strict-evaluation-option, make some, evaluated
 
   flex coverage-option, like maybe, like spec-coverage-report
@@ -1984,21 +2293,93 @@ task call-hold, mark async
       build-project-coverage-report(module-sources, summary, vacuous-violations)
     save coverage-option, make some, covered
 
+  firm needs-lean-snapshot
+    or
+      is-some-path(emit-proof-path)
+      is-some-path(manifest-path)
+      is-some-path(lock-specs-path)
+      is-some-path(write-lock-path)
+      audit-asked
+      tcb-asked
+  flex lean-snapshot, empty-lean-lock-snapshot()
+
+  case needs-lean-snapshot
+    save lean-snapshot, collect-lean-lock-snapshot(root, files)
+
   flex tcb-option, like maybe, like project-tcb-audit
     make none
+  flex dual-kernel-audit-ok, true
+  flex dual-kernel-audit-reasons, like list, like text
+    make list
 
-  case tcb-asked
-    flex dual-kernel-ok, false
+  case or(tcb-asked, audit-asked)
+    flex lean-replayed-ok, false
 
     sift checked
       case some
-        save dual-kernel-ok, and(value.ok, is-equal(summary.uncertified, 0))
+        save lean-replayed-ok, and(value.ok, is-equal(summary.uncertified, 0))
       case none
-        save dual-kernel-ok, false
+        save lean-replayed-ok, false
+
+    firm tproof-bytes-option, find-project-tproof-bytes(root)
+    firm has-tproof-artifact, is-some-bytes(tproof-bytes-option)
+    firm default-proof-path, path-join(root, 'deck.proof')
+    firm has-disk-bundle, path-exists(default-proof-path)
+    flex dual-bundle-json, ''
+
+    fork
+      case has-disk-bundle
+        save dual-bundle-json, read-text(default-proof-path)
+      miss
+        case or(has-tproof-artifact, is-above(collected-replay-artifacts.length, 0))
+          firm dual-manifest
+            build-project-assurance-manifest
+              root
+              files
+              summary
+              checked
+              lean-snapshot
+              collected-replay-artifacts
+          firm dual-bundle, build-deck-proof-bundle(dual-manifest)
+          save dual-bundle-json, encode-deck-proof-bundle(dual-bundle)
+
+    flex tproof-verified, false
+
+    case or(has-tproof-artifact, is-above(dual-bundle-json.length, 0))
+      firm dual-report
+        prove-gate-verify-dual-kernel(dual-bundle-json, tproof-bytes-option)
+      save tproof-verified, dual-report.tproof-verified
+
+      case audit-asked
+        firm tproof-audit-failed
+          and(has-tproof-artifact, not(dual-report.tproof-verified))
+        firm disk-bundle-failed
+          and(has-disk-bundle, not(dual-report.bundle-verified))
+
+        case or(tproof-audit-failed, disk-bundle-failed)
+          save dual-kernel-audit-ok, false
+
+          walk dual-report.failure-reasons
+            take reason
+            dual-kernel-audit-reasons.push(reason)
 
     firm audited
-      build-project-tcb-report(root, module-sources, summary, dual-kernel-ok)
+      build-project-tcb-report
+        root
+        module-sources
+        summary
+        tproof-verified
+        make some, lean-replayed-ok
     save tcb-option, make some, audited
+
+  flex oracle-option, like maybe, like oracle-gate-summary
+    make none
+  flex oracle-ok, true
+
+  case oracle-asked
+    firm oracle-result, run-project-oracle-gate(module-sources)
+    save oracle-option, make some, oracle-result
+    save oracle-ok, oracle-result.ok
 
   flex counterexamples-option, like maybe, like counterexample-emission-report
     make none
@@ -2037,7 +2418,7 @@ task call-hold, mark async
   # with structured diagnostics, counterexample bindings, top-K local lemma
   # suggestions, and vacuity findings (bypassing all human CLI banners).
   case agent-asked
-    firm agent-anti-cheat, audit-project-anti-cheat(root, files, strict-asked)
+    firm agent-anti-cheat, audit-project-anti-cheat(root, files, strict-lock-enabled)
     firm agent-anti-cheat-ok, is-equal(agent-anti-cheat.length, 0)
     flex agent-lean-ok, true
 
@@ -2067,6 +2448,8 @@ task call-hold, mark async
         strict-vacuity-ok
         strict-axioms-ok
         agent-anti-cheat-ok
+        oracle-ok
+        dual-kernel-audit-ok
     firm elapsed-raw-ms, divide(subtract(read-nanoseconds(), start-ns), 1000000)
     flex elapsed-ms, 0
 
@@ -2107,6 +2490,7 @@ task call-hold, mark async
           tcb-option
           counterexamples-option
           vacuity-findings
+          oracle-option
     miss
       sift page
         case some
@@ -2120,9 +2504,37 @@ task call-hold, mark async
         case none
           void
 
-      sift tcb-option
+      case tcb-asked
+        sift tcb-option
+          case some
+            print-data('{value.formatted-text}\n')
+          case none
+            void
+
+      sift oracle-option
         case some
-          print-data('{value.formatted-text}\n')
+          firm oracle-formatted, prove-gate-format-oracle(value)
+          print-data('{oracle-formatted}\n')
+
+          fork
+            case value.ok
+              report-typed
+                make-typed-item
+                  make item-input
+                    bind glyph, 'done'
+                    bind verb, 'oracle'
+                    bind subject, oracle-formatted
+                    bind fields, no-item-fields()
+            miss
+              report-typed
+                make-typed-item
+                  make item-input
+                    bind glyph, 'failed'
+                    bind kind, 'problem'
+                    bind verb, 'oracle'
+                    bind subject, 'Dual-oracle gate detected specification or mutant violations'
+                    bind message, value.findings
+                    bind fields, no-item-fields()
         case none
           void
 
@@ -2420,77 +2832,65 @@ task call-hold, mark async
     case none
       save page-holds, page-holds
 
-  firm needs-lean-snapshot
-    or
-      is-some-path(emit-proof-path)
-      is-some-path(manifest-path)
-      is-some-path(lock-specs-path)
-      is-some-path(write-lock-path)
-  flex lean-snapshot, empty-lean-lock-snapshot()
-
-  fork test, needs-lean-snapshot
-    hold
-      save lean-snapshot, collect-lean-lock-snapshot(root, files)
-
-  fork test
+  case
     or
       is-some-path(manifest-path)
       is-some-path(emit-proof-path)
-    hold
-      firm manifest-record
-        build-project-assurance-manifest(root, files, summary, checked, lean-snapshot)
+    firm manifest-record
+      build-project-assurance-manifest
+        root
+        files
+        summary
+        checked
+        lean-snapshot
+        collected-replay-artifacts
 
-      sift manifest-path
-        case some
-          take out-manifest-path
+    sift manifest-path
+      case some
+        take out-manifest-path
 
-          fork test
-            not
-              write-path(out-manifest-path, '{encode-assurance-manifest(manifest-record)}\n')
-            hold
-              halt refusal
-                bind thing, out-manifest-path
-                bind reason, 'the assurance manifest could not be written'
+        case not(write-path(out-manifest-path, '{encode-assurance-manifest(manifest-record)}\n'))
+          halt refusal
+            bind thing, out-manifest-path
+            bind reason, 'the assurance manifest could not be written'
 
-          report-typed
-            make-typed-item
-              make item-input
-                bind glyph, 'changed'
-                bind kind, 'change'
-                bind verb, 'write'
-                bind subject, relative-path(root, out-manifest-path)
-                bind fields, no-item-fields()
+        report-typed
+          make-typed-item
+            make item-input
+              bind glyph, 'changed'
+              bind kind, 'change'
+              bind verb, 'write'
+              bind subject, relative-path(root, out-manifest-path)
+              bind fields, no-item-fields()
 
-        case none
-          firm out-manifest-skipped, 0
+      case none
+        firm out-manifest-skipped, 0
 
-      sift emit-proof-path
-        case some
-          take out-proof-path
-          firm bundle, build-deck-proof-bundle(manifest-record)
+    sift emit-proof-path
+      case some
+        take out-proof-path
+        firm bundle, build-deck-proof-bundle(manifest-record)
 
-          fork test
-            not(write-path(out-proof-path, '{encode-deck-proof-bundle(bundle)}\n'))
-            hold
-              halt refusal
-                bind thing, out-proof-path
-                bind reason, 'the proof bundle could not be written'
+        case not(write-path(out-proof-path, '{encode-deck-proof-bundle(bundle)}\n'))
+          halt refusal
+            bind thing, out-proof-path
+            bind reason, 'the proof bundle could not be written'
 
-          flex proof-fields, like list, like item-field
-            make list
+        flex proof-fields, like list, like item-field
+          make list
 
-          proof-fields.push(field('digest', bundle.bundle-digest))
-          report-typed
-            make-typed-item
-              make item-input
-                bind glyph, 'changed'
-                bind kind, 'change'
-                bind verb, 'write'
-                bind subject, relative-path(root, out-proof-path)
-                bind fields, proof-fields
+        proof-fields.push(field('digest', bundle.bundle-digest))
+        report-typed
+          make-typed-item
+            make item-input
+              bind glyph, 'changed'
+              bind kind, 'change'
+              bind verb, 'write'
+              bind subject, relative-path(root, out-proof-path)
+              bind fields, proof-fields
 
-        case none
-          firm out-proof-skipped, 0
+      case none
+        firm out-proof-skipped, 0
 
   # Owner-only spec-lock creation is explicit (`--write-lock` /
   # `TERM_WRITE_LOCK`) and strictly separate from read-only
@@ -2504,11 +2904,10 @@ task call-hold, mark async
           lean-snapshot.definition-hashes
           lean-snapshot.theorem-signatures
 
-      fork test, not(write-path(owner-lock-path, '{owner-lock-json}\n'))
-        hold
-          halt refusal
-            bind thing, owner-lock-path
-            bind reason, 'the spec-lock manifest could not be written'
+      case not(write-path(owner-lock-path, '{owner-lock-json}\n'))
+        halt refusal
+          bind thing, owner-lock-path
+          bind reason, 'the spec-lock manifest could not be written'
 
       report-typed
         make-typed-item
@@ -2523,20 +2922,27 @@ task call-hold, mark async
       firm owner-lock-skipped, 0
 
   flex lock-specs-ok, true
+  flex effective-lock-specs-path, lock-specs-path
 
-  sift lock-specs-path
+  case and(audit-asked, not(is-some-path(effective-lock-specs-path)))
+    firm default-lock-file, path-join(root, 'spec-lock.json')
+
+    case path-exists(default-lock-file)
+      save effective-lock-specs-path, make some, default-lock-file
+
+  sift effective-lock-specs-path
     case some
       take lock-path
       firm file-sources, collect-file-sources(root, files)
 
-      fork test, not(path-exists(lock-path))
-        hold
+      fork
+        case not(path-exists(lock-path))
           save lock-specs-ok, false
           flex missing-lock-lines, like list, like text
             make list
 
           missing-lock-lines.push('Spec-lock manifest does not exist: {lock-path}')
-          missing-lock-lines.push 'Create the owner lock manifest explicitly with --write-lock before verifying with --lock-specs.'
+          missing-lock-lines.push('Create the owner lock manifest explicitly with --write-lock before verifying with --lock-specs.')
           report-typed
             make-typed-item
               make item-input
@@ -2547,14 +2953,23 @@ task call-hold, mark async
                 bind message, missing-lock-lines
                 bind fields, no-item-fields()
         miss
-          firm lock-verdict
-            verify-spec-lock read-text(lock-path)
+          firm lock-text, read-text(lock-path)
+          flex lock-verdict
+            verify-spec-lock lock-text
               file-sources
               lean-snapshot.definition-hashes
               lean-snapshot.theorem-signatures
 
-          fork test, lock-verdict.ok
-            hold
+          case strict-lock-enabled
+            save lock-verdict
+              prove-gate-verify-spec-lock-strict
+                lock-text
+                file-sources
+                lean-snapshot.definition-hashes
+                lean-snapshot.theorem-signatures
+
+          fork
+            case lock-verdict.ok
               flex lock-tallies, like list, like tally
                 make list
 
@@ -2586,6 +3001,17 @@ task call-hold, mark async
 
     case none
       save lock-specs-ok, lock-specs-ok
+
+  case not(dual-kernel-audit-ok)
+    report-typed
+      make-typed-item
+        make item-input
+          bind glyph, 'failed'
+          bind kind, 'problem'
+          bind verb, 'prove'
+          bind subject, 'Dual-kernel proof artifact verification failed'
+          bind message, dual-kernel-audit-reasons
+          bind fields, no-item-fields()
 
   flex strict-zero-baseline-ok, true
   firm skipped-count, skipped-obligations-count(summary)
@@ -2760,29 +3186,28 @@ task call-hold, mark async
       void
 
   firm anti-cheat-findings
-    audit-project-anti-cheat(root, files, strict-asked)
+    audit-project-anti-cheat(root, files, strict-lock-enabled)
   firm anti-cheat-ok, is-equal(anti-cheat-findings.length, 0)
 
-  fork test, not(anti-cheat-ok)
-    hold
-      flex anti-cheat-lines, like list, like text
-        make list
+  case not(anti-cheat-ok)
+    flex anti-cheat-lines, like list, like text
+      make list
 
-      walk anti-cheat-findings
-        take cheat-finding
-        anti-cheat-lines.push
-          '{cheat-finding.file}:{cheat-finding.line}:{cheat-finding.column}: {cheat-finding.detail}'
+    walk anti-cheat-findings
+      take cheat-finding
+      anti-cheat-lines.push
+        '{cheat-finding.file}:{cheat-finding.line}:{cheat-finding.column}: {cheat-finding.detail}'
 
-      report-typed
-        make-typed-item
-          make item-input
-            bind glyph, 'failed'
-            bind kind, 'problem'
-            bind verb, 'anti-cheat'
-            bind subject
-              'Proof anti-cheat gate refused {anti-cheat-findings.length} forbidden bypass directive(s)'
-            bind message, anti-cheat-lines
-            bind fields, no-item-fields()
+    report-typed
+      make-typed-item
+        make item-input
+          bind glyph, 'failed'
+          bind kind, 'problem'
+          bind verb, 'anti-cheat'
+          bind subject
+            'Proof anti-cheat gate refused {anti-cheat-findings.length} forbidden bypass directive(s)'
+          bind message, anti-cheat-lines
+          bind fields, no-item-fields()
 
   firm gate
     gate-of summary.proven
@@ -2805,6 +3230,8 @@ task call-hold, mark async
       lock-specs-ok
       deep-verifiers-ok
       anti-cheat-ok
+      oracle-ok
+      dual-kernel-audit-ok
 
   # a gate that passed says so with a ✓ of its own: a run of `·`
   # items closes `·`, which reads as "nothing was done" for the
@@ -2817,6 +3244,8 @@ task call-hold, mark async
       strict-vacuity-ok
       strict-axioms-ok
       anti-cheat-ok
+      oracle-ok
+      dual-kernel-audit-ok
     flex proved, make list
 
     proved.push count(summary.proven, 'proven', '', summary.total)
@@ -2836,9 +3265,11 @@ task call-hold, mark async
   # not
   flex verdict, 'Does not hold'
 
-  fork test, holds
-    hold
-      save verdict, 'Holds'
+  case holds
+    save verdict, 'Holds'
 
   exit-process
-    close-typed-run(make run-closing, bind(verdict, verdict), bind counts, gate.counts)
+    close-typed-run
+      make run-closing
+        bind verdict, verdict
+        bind counts, gate.counts

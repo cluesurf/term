@@ -1,0 +1,266 @@
+# End-to-end verification of:
+# 1. Exact BigInt `cert-tcb` replay artifact collection on live linear obligations
+# 2. Live T012 witness memoization and JSON export/import across fresh compile states
+# 3. Declaration-level incremental cutoff (`only-declarations` / `skip-declarations`)
+#    and output-cache key isolation
+# 4. Lossless `encode-compile-result` / `decode-compile-result` round-trip
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/compiler/check/cert-tcb
+  find replay-artifact
+  find verify-replay-artifact-exact
+
+load @term/compiler/check/hold/state
+  find fresh-hold-state
+  find export-witness-memo-entries
+  find import-witness-memo-entries
+
+load @term/compiler/compile/cache/store
+  find compile-cache
+  find entry-store
+  find make-compile-cache
+  find make-text-hashes
+  find store-cache-io
+
+load @term/compiler/compile/program/entry
+  find compile-result
+  find compile-state
+  find fresh-compile-state
+  find text-request
+  find compile-text
+  find encode-compile-result
+  find decode-compile-result
+
+task all-artifacts-verify
+  take artifacts, like list, like replay-artifact
+  like boolean
+
+  walk artifacts
+    take artifact
+
+    case not(verify-replay-artifact-exact(artifact, artifact.interface-digest))
+      back false
+
+  back true
+
+task make-memory-compile-cache
+  like compile-cache
+
+  firm no-read
+    task
+      take kind, like text
+      take key, like text
+      like maybe, like text
+
+      back make none
+  firm no-write
+    task
+      take kind, like text
+      take key, like text
+      take value, like text
+      like boolean
+
+      back false
+  firm memory-store
+    make entry-store
+      bind present, false
+      bind read, no-read
+      bind write, no-write
+  firm version-for-test
+    task
+      take kind, like text
+      like text
+
+      back 'proof-replay-cutoff-test:{kind}'
+  firm cache-io, store-cache-io(version-for-test, memory-store)
+
+  back
+    make-compile-cache
+      bind io, cache-io
+      bind mill-cap, 64
+      bind output-cap, 64
+      bind hashes, make-text-hashes()
+
+firm valid-linear-source
+  text
+    task positive-increment
+      take value, like number
+      like number
+      lead is-minimum(value, 1)
+      land is-above(back, 0)
+
+      hold is-minimum(add(value, 1), 2)
+      back add(value, 1)
+
+firm mixed-declarations-source
+  text
+    task clean-task
+      take value, like number
+      like number
+      lead is-minimum(value, 1)
+      land is-above(back, 0)
+
+      hold is-minimum(add(value, 1), 2)
+      back add(value, 1)
+
+    task broken-task
+      take value, like number
+      like number
+      lead is-minimum(value, 0)
+      land is-above(back, 10)
+
+      back value
+
+test 'proving linear obligations collects self-verified exact BigInt replay artifacts'
+  firm state, fresh-compile-state()
+  flex request, text-request('linear-replay.term', valid-linear-source)
+  save request.state
+    make some
+      bind value, state
+
+  firm result, compile-text(request)
+
+  want result.ok
+  want is-above(result.replay-artifacts.length, 0)
+  want all-artifacts-verify(result.replay-artifacts)
+  want is-above(result.witness-misses, 0)
+  want is-above(result.witness-stored, 0)
+  want is-equal(result.witness-hits, 0)
+
+test 'imported witness memo replays linear obligations with witness hits across compile states'
+  firm cold-state, fresh-compile-state()
+  flex cold-request, text-request('memo-replay.term', valid-linear-source)
+  save cold-request.state
+    make some
+      bind value, cold-state
+
+  firm cold-result, compile-text(cold-request)
+
+  want cold-result.ok
+  want is-above(cold-result.witness-stored, 0)
+  want is-equal(cold-result.witness-hits, 0)
+
+  firm serialized-witnesses, export-witness-memo-entries(cold-state.driver.holds)
+  firm warm-state, fresh-compile-state()
+  firm imported-count, import-witness-memo-entries(warm-state.driver.holds, serialized-witnesses)
+
+  want is-above(imported-count, 0)
+
+  flex warm-request, text-request('memo-replay.term', valid-linear-source)
+  save warm-request.state
+    make some
+      bind value, warm-state
+
+  firm warm-result, compile-text(warm-request)
+
+  want warm-result.ok
+  want is-above(warm-result.witness-hits, 0)
+  want is-equal(warm-result.witness-misses, 0)
+  want is-above(warm-result.replay-artifacts.length, 0)
+  want all-artifacts-verify(warm-result.replay-artifacts)
+
+test 'import-witness-memo-entries fails closed on corrupt or tampered JSON payloads'
+  firm isolated-holds, fresh-hold-state()
+
+  want is-equal(import-witness-memo-entries(isolated-holds, ''), 0)
+  want is-equal(import-witness-memo-entries(isolated-holds, 'not-json'), 0)
+  want is-equal(import-witness-memo-entries(isolated-holds, '\{"schemaVersion":"wrong/9","entries":[]\}'), 0)
+  want is-equal(import-witness-memo-entries(isolated-holds, '\{"schemaVersion":"witness-memo-store/1","entries":[\{"cacheKey":"bad","goalHash":"g","assumptionHashes":[],"solverId":"omega-lia","featureVersion":"t012-v1","evidenceDigest":"e","linearCertificate":\{"kind":"load-input","rowIndex":0\}\}]\}'), 0)
+
+test 'only-declarations and skip-declarations restrict proof checking cleanly'
+  firm unfiltered-result, compile-text(text-request('cutoff-mixed.term', mixed-declarations-source))
+
+  want not(unfiltered-result.ok)
+
+  flex only-clean-list, like list, like text
+    make list
+  only-clean-list.push('clean-task')
+
+  flex only-clean-request, text-request('cutoff-mixed.term', mixed-declarations-source)
+  save only-clean-request.only-declarations, only-clean-list
+
+  firm only-clean-result, compile-text(only-clean-request)
+
+  want only-clean-result.ok
+  want is-above(only-clean-result.replay-artifacts.length, 0)
+  want all-artifacts-verify(only-clean-result.replay-artifacts)
+
+  flex skip-broken-list, like list, like text
+    make list
+  skip-broken-list.push('broken-task')
+
+  flex skip-broken-request, text-request('cutoff-mixed.term', mixed-declarations-source)
+  save skip-broken-request.skip-declarations, skip-broken-list
+
+  firm skip-broken-result, compile-text(skip-broken-request)
+
+  want skip-broken-result.ok
+  want is-above(skip-broken-result.replay-artifacts.length, 0)
+  want all-artifacts-verify(skip-broken-result.replay-artifacts)
+
+  flex only-broken-list, like list, like text
+    make list
+  only-broken-list.push('broken-task')
+
+  flex only-broken-request, text-request('cutoff-mixed.term', mixed-declarations-source)
+  save only-broken-request.only-declarations, only-broken-list
+
+  firm only-broken-result, compile-text(only-broken-request)
+
+  want not(only-broken-result.ok)
+
+test 'filtered declaration cache entries never pollute unfiltered compile cache lookups'
+  firm shared-cache, make-memory-compile-cache()
+  flex only-clean-list, like list, like text
+    make list
+  only-clean-list.push('clean-task')
+
+  flex filtered-request, text-request('cutoff-cache.term', mixed-declarations-source)
+  save filtered-request.cache
+    make some
+      bind value, shared-cache
+  save filtered-request.only-declarations, only-clean-list
+
+  firm first-filtered, compile-text(filtered-request)
+
+  want first-filtered.ok
+
+  flex unfiltered-request, text-request('cutoff-cache.term', mixed-declarations-source)
+  save unfiltered-request.cache
+    make some
+      bind value, shared-cache
+
+  firm cached-unfiltered, compile-text(unfiltered-request)
+
+  want not(cached-unfiltered.ok)
+
+  firm second-filtered, compile-text(filtered-request)
+
+  want second-filtered.ok
+  want is-above(shared-cache.hits, 0)
+
+test 'encode-compile-result and decode-compile-result round-trip replay artifacts and witness counters'
+  firm original, compile-text(text-request('codec-replay.term', valid-linear-source))
+
+  want original.ok
+  want is-above(original.replay-artifacts.length, 0)
+
+  firm encoded, encode-compile-result(original)
+  firm decoded-option, decode-compile-result(encoded)
+
+  sift decoded-option
+    case none
+      want false
+    case some
+      take decoded
+      want decoded.ok
+      want is-equal(decoded.replay-artifacts.length, original.replay-artifacts.length)
+      want is-equal(decoded.witness-hits, original.witness-hits)
+      want is-equal(decoded.witness-misses, original.witness-misses)
+      want is-equal(decoded.witness-stored, original.witness-stored)
+      want all-artifacts-verify(decoded.replay-artifacts)

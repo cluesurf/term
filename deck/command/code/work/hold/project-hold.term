@@ -160,10 +160,19 @@ load @term/compiler/compile/loading-parses
 load @term/compiler/compile/program/entry
   find caller-hands
   find compile-result
+  find compile-state, name project-hold-compile-state
   find compile-text
+  find fresh-compile-state, name project-hold-fresh-compile-state
 
 load @term/compiler/compile/program/proofs
   find proofs-obligations
+
+load @term/compiler/check/cert-tcb
+  find replay-artifact, name project-hold-replay-artifact
+
+load @term/compiler/check/hold/state
+  find export-witness-memo-entries, name project-hold-export-witness-memo
+  find import-witness-memo-entries, name project-hold-import-witness-memo
 
 load @term/compiler/check/hold/reach
   find failed-obligation
@@ -400,6 +409,14 @@ form hold-cache-stats, mark shared
   link witness-replay-rejected, like number, need false
   link witness-search-milliseconds, like float, need false
   link witness-replay-milliseconds, like float, need false
+  link witness-hits, like number
+    need false
+  link witness-misses, like number
+    need false
+  link witness-stored, like number
+    need false
+  link replay-artifacts, like list, like project-hold-replay-artifact
+    need false
 
 firm last-hold-stats
   make hold-cache-stats
@@ -414,11 +431,20 @@ firm last-hold-stats
     bind witness-replay-rejected, 0
     bind witness-search-milliseconds, 0.0
     bind witness-replay-milliseconds, 0.0
+    bind witness-hits, 0
+    bind witness-misses, 0
+    bind witness-stored, 0
+    bind replay-artifacts, make list
 
 task read-last-hold-stats
   like hold-cache-stats
 
   back last-hold-stats
+
+task read-last-replay-artifacts
+  like list, like project-hold-replay-artifact
+
+  back last-hold-stats.replay-artifacts
 
 # cached per-file proof summary stored beside `obligation-store`
 # verdicts so a verified hit replays exact tier-0, kernel, and
@@ -1714,6 +1740,50 @@ task save-proof-summaries, mark private
     take problem
     firm dropped, 0
 
+task load-witness-memo-disk
+  mark private
+  take folder, like text
+  take state, like project-hold-compile-state
+  like number
+
+  firm memo-file, path-join(folder, 'witness-memo.json')
+
+  case not(path-exists(memo-file))
+    back 0
+
+  flex imported-count, 0
+
+  fork
+    mark unsafe
+    firm payload, read-text(memo-file)
+    save imported-count, project-hold-import-witness-memo(state.driver.holds, payload)
+
+  halt take
+    take ignored
+    save imported-count, 0
+
+  back imported-count
+
+task save-witness-memo-disk
+  mark private
+  take folder, like text
+  take state, like project-hold-compile-state
+  like void
+
+  fork
+    mark unsafe
+    make-folder(folder)
+    firm payload, project-hold-export-witness-memo(state.driver.holds)
+    firm memo-file, path-join(folder, 'witness-memo.json')
+    firm staging-file, '{memo-file}.{read-current().id}.tmp'
+
+    case write-path(staging-file, payload)
+      rename-path(staging-file, memo-file)
+
+  halt take
+    take ignored
+    firm dropped, 0
+
 task hold-project
   take root, like text
   take files, like list, like text
@@ -1789,6 +1859,12 @@ task hold-project
         latest-by-rel.set(entry.rel-path, entry)
 
   flex summaries-dirty, false
+  firm shared-compile-state, project-hold-fresh-compile-state()
+
+  case and(cache-enabled, not(fresh-run))
+    firm loaded-witnesses, load-witness-memo-disk(hold-dir, shared-compile-state)
+    firm ignored-loaded, loaded-witnesses
+
   firm parse-memo, fresh-parse-memo(2048)
   firm walk-hands, memo-hands(resolver, parse-memo)
 
@@ -1802,6 +1878,11 @@ task hold-project
   flex skipped-below-floor, 0
   flex declarations-reused, 0
   flex declarations-rechecked, 0
+  flex total-witness-hits, 0
+  flex total-witness-misses, 0
+  flex total-witness-stored, 0
+  flex collected-replay-artifacts, like list, like project-hold-replay-artifact
+    make list
   flex failed, make list
   flex open, make list
   flex failures, make list
@@ -1971,7 +2052,40 @@ task hold-project
         save prior-analysis-option, make some, analysis
 
     save checked-files, add(checked-files, 1)
-    firm request
+    flex dirty-declaration-list, like list, like text
+      make list
+    flex has-dirty-non-function, false
+
+    sift prior-analysis-option
+      case some
+        take prior-analysis
+
+        case is-above(prior-analysis.reused-count, 0)
+          sift prior-entry-option
+            case some
+              take prior-entry
+
+              walk prior-analysis.dirty-declarations.keys()
+                take dirty-name
+                firm is-directive, starts-with(dirty-name, '__directive_')
+                firm is-prior-non-function
+                  and
+                    prior-entry.declaration-hashes.has(dirty-name)
+                    not(prior-entry.declaration-traces.has(dirty-name))
+
+                fork
+                  case or(is-directive, is-prior-non-function)
+                    save has-dirty-non-function, true
+                  case current-declaration-hashes.has(dirty-name)
+                    dirty-declaration-list.push(dirty-name)
+                  miss
+                    void
+            case none
+              void
+      case none
+        void
+
+    flex request
       build-request file
         text
         resolver
@@ -1981,9 +2095,22 @@ task hold-project
         cache-state
         cache-clean
         make some, parse-memo
+    firm shared-state-option
+      make some
+        bind value, shared-compile-state
+
+    save request.state, shared-state-option
+
+    case and(not(has-dirty-non-function), is-above(dirty-declaration-list.length, 0))
+      save request.only-declarations, dirty-declaration-list
+
     firm check-start, read-nanoseconds()
     firm result, compile-text(request)
     firm elapsed-nanoseconds, subtract(read-nanoseconds(), check-start)
+
+    save total-witness-hits, add(total-witness-hits, result.witness-hits)
+    save total-witness-misses, add(total-witness-misses, result.witness-misses)
+    save total-witness-stored, add(total-witness-stored, result.witness-stored)
 
     fork test, not(result.ok)
       hold
@@ -1995,6 +2122,10 @@ task hold-project
           found.compile.push framed-problem(input, enriched, file)
 
         turn next
+
+    walk result.replay-artifacts
+      take artifact
+      collected-replay-artifacts.push(artifact)
 
     flex file-open-count, 0
 
@@ -2300,6 +2431,9 @@ task hold-project
     saver()
     save-proof-summaries(hold-dir, summaries)
 
+  case and(cache-enabled, is-above(total-witness-stored, 0))
+    save-witness-memo-disk(hold-dir, shared-compile-state)
+
   firm sizer, store.size
 
   save last-hold-stats.checked, checked-files
@@ -2308,6 +2442,12 @@ task hold-project
   save last-hold-stats.store-size, sizer()
   save last-hold-stats.declarations-reused, declarations-reused
   save last-hold-stats.declarations-rechecked, declarations-rechecked
+  save last-hold-stats.witness-hits, total-witness-hits
+  save last-hold-stats.witness-misses, total-witness-misses
+  save last-hold-stats.witness-stored, total-witness-stored
+  save last-hold-stats.witness-replay-hits, total-witness-hits
+  save last-hold-stats.witness-search-count, total-witness-misses
+  save last-hold-stats.replay-artifacts, collected-replay-artifacts
   flex keys, make list
   walk failures
     take failure
