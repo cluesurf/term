@@ -146,6 +146,9 @@ load @term/compiler/compile/target-source
   find rust-workspace-from-source
   find rust-workspace-from-units
   find rust-multi-crate-workspace
+  find rust-lex-state
+  find fresh-rust-lex-state
+  find count-braces-delta-lex
   find is-compiler-runtime-item-line, name compiler-runtime-item-line
   find shim-block-depends-on-user-types, name shim-uses-user-types
 
@@ -1792,65 +1795,8 @@ form shared-shim-split
   link has-worker-dispatch, like boolean
   link shims-source, like text
   link main-body, like text
-
-# Count net `{` minus `}` on one Rust source line outside `//`
-# comments and double-quoted string literals.
-task rust-line-brace-delta, mark private
-  take line, like text
-  like number
-
-  firm total, rune-count(line)
-  flex index, 0
-  flex delta, 0
-  flex in-string, false
-  flex escaped, false
-
-  walk test
-    hook test, is-below(index, total)
-    hook hold
-      firm code, rune-code-at(line, index)
-
-      fork test, in-string
-        hold
-          fork test, escaped
-            hold
-              save escaped, false
-            miss
-              fork test, is-equal(code, 92)
-                hold
-                  save escaped, true
-                miss
-                  fork test, is-equal(code, 34)
-                    hold
-                      save in-string, false
-
-          save index, add(index, 1)
-          turn next
-
-      fork test
-        and
-          is-equal(code, 47)
-          is-below(add(index, 1), total)
-          is-equal(rune-code-at(line, add(index, 1)), 47)
-        hold back delta
-
-      fork test, is-equal(code, 34)
-        hold
-          save in-string, true
-          save index, add(index, 1)
-          turn next
-
-      fork test, is-equal(code, 123)
-        hold
-          save delta, add(delta, 1)
-        miss
-          fork test, is-equal(code, 125)
-            hold
-              save delta, subtract(delta, 1)
-
-      save index, add(index, 1)
-
-  back delta
+  link first-blocking-line, like text
+    fall ''
 
 task is-compiler-runtime-item-line
   take trimmed, like text
@@ -1878,33 +1824,115 @@ task is-top-level-code-item-line, mark private
       starts-with(trimmed, 'pub const ')
       starts-with(trimmed, 'thread_local!')
 
+task is-main-entry-glue-line, mark private
+  take trimmed, like text
+  like boolean
+
+  back
+    or
+      starts-with(trimmed, 'pub fn wake_hive(')
+      starts-with(trimmed, 'fn wake_hive(')
+      starts-with(trimmed, 'pub fn term_melt_raise(')
+      starts-with(trimmed, 'fn term_melt_raise(')
+      starts-with(trimmed, 'pub fn term_fill_raise(')
+      starts-with(trimmed, 'fn term_fill_raise(')
+      starts-with(trimmed, 'pub fn __raise_fill_')
+      starts-with(trimmed, 'fn __raise_fill_')
+      starts-with(trimmed, 'pub fn __raise_melt_')
+      starts-with(trimmed, 'fn __raise_melt_')
+
+task promote-leading-keyword, mark private
+  take line, like text
+  take keyword, like text
+  take promoted, like text
+  like text
+
+  firm at, index-of(line, keyword, 0)
+
+  case is-below(at, 0)
+    back line
+
+  firm before, substring(line, 0, at)
+  firm after, substring(line, add(at, rune-count(keyword)), rune-count(line))
+
+  back '{before}{promoted}{after}'
+
+task promote-thread-local-static, mark private
+  take line, like text
+  like text
+
+  firm open-brace, index-of(line, '\{', 0)
+
+  case is-below(open-brace, 0)
+    back line
+
+  firm crate-at, index-of(line, 'pub(crate) static ', open-brace)
+
+  case is-above(crate-at, open-brace)
+    firm before, substring(line, 0, crate-at)
+    firm after, substring(line, add(crate-at, 18), rune-count(line))
+    back '{before}pub static {after}'
+
+  flex search-from, add(open-brace, 1)
+  firm total, rune-count(line)
+  flex step, 0
+
+  walk case, is-below(step, total)
+    case not(is-below(search-from, total))
+      back line
+
+    firm static-at, index-of(line, 'static ', search-from)
+
+    case is-below(static-at, 0)
+      back line
+
+    firm before, substring(line, 0, static-at)
+    firm boundary-before
+      or
+        ends-with(before, ' ')
+        ends-with(before, '\t')
+        ends-with(before, '\{')
+
+    case boundary-before
+      case ends-with(before, 'pub ')
+        back line
+
+      firm after, substring(line, add(static-at, 7), total)
+      back '{before}pub static {after}'
+
+    save search-from, add(static-at, 7)
+    save step, add(step, 1)
+
+  back line
+
 task promote-rust-visibility, mark private
   take line, like text
   like text
 
   firm trimmed, trim(line)
 
-  fork test, starts-with(trimmed, 'mod ')
-    hold back replace-all(line, 'mod ', 'pub mod ')
-  fork test, starts-with(trimmed, 'fn ')
-    hold back replace-all(line, 'fn ', 'pub fn ')
-  fork test, starts-with(trimmed, 'async fn ')
-    hold back replace-all(line, 'async fn ', 'pub async fn ')
-  fork test, starts-with(trimmed, 'struct ')
-    hold back replace-all(line, 'struct ', 'pub struct ')
-  fork test, starts-with(trimmed, 'trait ')
-    hold back replace-all(line, 'trait ', 'pub trait ')
-  fork test, starts-with(trimmed, 'enum ')
-    hold back replace-all(line, 'enum ', 'pub enum ')
-  fork test, starts-with(trimmed, 'static ')
-    hold back replace-all(line, 'static ', 'pub static ')
-  fork test, starts-with(trimmed, 'const ')
-    hold back replace-all(line, 'const ', 'pub const ')
+  case starts-with(trimmed, 'pub(crate) ')
+    back promote-leading-keyword(line, 'pub(crate) ', 'pub ')
+  case starts-with(trimmed, 'mod ')
+    back promote-leading-keyword(line, 'mod ', 'pub mod ')
+  case starts-with(trimmed, 'fn ')
+    back promote-leading-keyword(line, 'fn ', 'pub fn ')
+  case starts-with(trimmed, 'async fn ')
+    back promote-leading-keyword(line, 'async fn ', 'pub async fn ')
+  case starts-with(trimmed, 'struct ')
+    back promote-leading-keyword(line, 'struct ', 'pub struct ')
+  case starts-with(trimmed, 'trait ')
+    back promote-leading-keyword(line, 'trait ', 'pub trait ')
+  case starts-with(trimmed, 'enum ')
+    back promote-leading-keyword(line, 'enum ', 'pub enum ')
+  case starts-with(trimmed, 'static ')
+    back promote-leading-keyword(line, 'static ', 'pub static ')
+  case starts-with(trimmed, 'const ')
+    back promote-leading-keyword(line, 'const ', 'pub const ')
   case starts-with(trimmed, 'type ')
-    back replace-all(line, 'type ', 'pub type ')
-  fork test
-    and(starts-with(trimmed, 'thread_local!'), text-holds(line, 'static __TERM_'))
-    hold back replace-all(line, 'static __TERM_', 'pub static __TERM_')
+    back promote-leading-keyword(line, 'type ', 'pub type ')
+  case starts-with(trimmed, 'thread_local!')
+    back promote-thread-local-static(line)
 
   back line
 
@@ -1933,6 +1961,19 @@ task worker-dispatch-shim-bridge, mark private
           }
       }
 
+task first-non-empty-trimmed-line, mark private
+  take block-text, like text
+  like text
+
+  walk split(block-text, '\n')
+    take line, like text
+    firm trimmed, trim(line)
+
+    case is-unequal(trimmed, '')
+      back trimmed
+
+  back ''
+
 # Partition `shared-body` (already stripped of `term_runtime`
 # and unit `include!` lines) into extractable docked `@term/base`
 # Rust shims + compiler runtime helpers for `term_shims`, versus
@@ -1947,121 +1988,138 @@ task split-shared-body-shims
   flex pending-attributes, make list
   flex current-block, make list
   flex capture-mode, ''
+  flex lexer-state, fresh-rust-lex-state()
   flex brace-depth, 0
   flex has-blocking-code, false
   flex has-worker-dispatch, false
+  flex first-blocking-line, ''
 
   walk split(shared-body, '\n')
     take line, like text
     firm trimmed, trim(line)
-    firm delta, rust-line-brace-delta(line)
+    firm plain-line-start
+      and
+        is-equal(lexer-state.block-comment-depth, 0)
+        is-below(lexer-state.raw-string-hashes, 0)
+        not(lexer-state.in-string)
+    firm delta, count-braces-delta-lex(line, lexer-state)
+    firm plain-line-end
+      and
+        is-equal(lexer-state.block-comment-depth, 0)
+        is-below(lexer-state.raw-string-hashes, 0)
+        not(lexer-state.in-string)
 
-    fork test, is-unequal(capture-mode, '')
-      hold
-        current-block.push(line)
-        save brace-depth, add(brace-depth, delta)
+    case is-unequal(capture-mode, '')
+      current-block.push(line)
+      save brace-depth, add(brace-depth, delta)
 
-        fork test, is-maximum(brace-depth, 0)
-          hold
-            save brace-depth, 0
-            firm block-text, join(current-block, '\n')
+      case and(is-maximum(brace-depth, 0), plain-line-end)
+        save brace-depth, 0
+        firm block-text, join(current-block, '\n')
 
-            fork test, is-equal(capture-mode, 'mod')
-              hold
-                fork test, shim-block-depends-on-user-types(block-text)
-                  hold
-                    save has-blocking-code, true
-                    main-lines.push(block-text)
-                  miss
-                    shim-blocks.push(block-text)
+        fork
+          case is-equal(capture-mode, 'mod')
+            fork
+              case shim-block-depends-on-user-types(block-text)
+                save has-blocking-code, true
+
+                case is-equal(first-blocking-line, '')
+                  save first-blocking-line, first-non-empty-trimmed-line(block-text)
+
+                main-lines.push(block-text)
               miss
-                fork test, is-equal(capture-mode, 'worker-dispatch')
-                  hold
-                    save has-worker-dispatch, true
-                    main-lines.push(replace-all(block-text, 'fn __term_worker_run(', 'fn __term_worker_run_impl('))
-                  miss
-                    shim-blocks.push(block-text)
+                shim-blocks.push(block-text)
+          miss
+            fork
+              case is-equal(capture-mode, 'worker-dispatch')
+                save has-worker-dispatch, true
+                main-lines.push(replace-all(block-text, 'fn __term_worker_run(', 'fn __term_worker_run_impl('))
+              miss
+                shim-blocks.push(block-text)
 
-            save current-block, make list
-            save capture-mode, ''
+        save current-block, make list
+        save capture-mode, ''
 
-        turn next
+      turn next
 
-    fork test, is-equal(brace-depth, 0)
-      hold
-        fork test, starts-with(trimmed, '#[')
-          hold
-            pending-attributes.push(line)
-            turn next
+    fork
+      case and(is-equal(brace-depth, 0), plain-line-start)
+        case starts-with(trimmed, '#[')
+          pending-attributes.push(line)
+          turn next
 
-        fork test
+        firm is-mod-header
           or
             starts-with(trimmed, 'mod ')
             starts-with(trimmed, 'pub mod ')
-          hold
-            walk pending-attributes
-              take attr, like text
-              current-block.push(attr)
 
-            save pending-attributes, make list
-            current-block.push(promote-rust-visibility(line))
-            save brace-depth, add(brace-depth, delta)
+        case is-mod-header
+          walk pending-attributes
+            take attr, like text
+            current-block.push(attr)
 
-            fork test, is-above(brace-depth, 0)
-              hold
-                save capture-mode, 'mod'
-              miss
-                firm block-text, join(current-block, '\n')
+          save pending-attributes, make list
+          current-block.push(promote-rust-visibility(line))
+          save brace-depth, add(brace-depth, delta)
 
-                fork test, shim-block-depends-on-user-types(block-text)
-                  hold
-                    save has-blocking-code, true
-                    main-lines.push(block-text)
-                  miss
-                    shim-blocks.push(block-text)
+          fork
+            case is-above(brace-depth, 0)
+              save capture-mode, 'mod'
+            miss
+              firm block-text, join(current-block, '\n')
 
-                save current-block, make list
+              fork
+                case shim-block-depends-on-user-types(block-text)
+                  save has-blocking-code, true
 
-            turn next
+                  case is-equal(first-blocking-line, '')
+                    save first-blocking-line, first-non-empty-trimmed-line(block-text)
 
-        fork test, is-compiler-runtime-item-line(trimmed)
-          hold
-            firm is-worker-dispatch, text-holds(trimmed, 'fn __term_worker_run(')
+                  main-lines.push(block-text)
+                miss
+                  shim-blocks.push(block-text)
 
-            walk pending-attributes
-              take attr, like text
-              current-block.push(attr)
+              save current-block, make list
 
-            save pending-attributes, make list
+          turn next
 
-            fork test, is-worker-dispatch
-              hold
-                current-block.push(line)
-              miss
-                current-block.push(promote-rust-visibility(line))
+        case is-compiler-runtime-item-line(trimmed)
+          firm is-worker-dispatch, text-holds(trimmed, 'fn __term_worker_run(')
 
-            save brace-depth, add(brace-depth, delta)
+          walk pending-attributes
+            take attr, like text
+            current-block.push(attr)
 
-            fork test, is-above(brace-depth, 0)
-              hold
-                fork test, is-worker-dispatch
-                  hold
-                    save capture-mode, 'worker-dispatch'
-                  miss
-                    save capture-mode, 'runtime'
-              miss
-                firm block-text, join(current-block, '\n')
+          save pending-attributes, make list
 
-                fork test, is-worker-dispatch
-                  hold
-                    save has-worker-dispatch, true
-                    main-lines.push(replace-all(block-text, 'fn __term_worker_run(', 'fn __term_worker_run_impl('))
-                  miss
-                    shim-blocks.push(block-text)
+          fork
+            case is-worker-dispatch
+              current-block.push(line)
+            miss
+              current-block.push(promote-rust-visibility(line))
 
-                save current-block, make list
+          save brace-depth, add(brace-depth, delta)
 
-            turn next
+          fork
+            case is-above(brace-depth, 0)
+              fork
+                case is-worker-dispatch
+                  save capture-mode, 'worker-dispatch'
+                miss
+                  save capture-mode, 'runtime'
+            miss
+              firm block-text, join(current-block, '\n')
+
+              fork
+                case is-worker-dispatch
+                  save has-worker-dispatch, true
+                  main-lines.push(replace-all(block-text, 'fn __term_worker_run(', 'fn __term_worker_run_impl('))
+                miss
+                  shim-blocks.push(block-text)
+
+              save current-block, make list
+
+          turn next
 
         walk pending-attributes
           take attr, like text
@@ -2069,35 +2127,42 @@ task split-shared-body-shims
 
         save pending-attributes, make list
 
-        fork test, is-top-level-code-item-line(trimmed)
-          hold
-            save has-blocking-code, true
+        case is-main-entry-glue-line(trimmed)
+          main-lines.push(line)
+          save brace-depth, add(brace-depth, delta)
+
+          case is-below(brace-depth, 0)
+            save brace-depth, 0
+
+          turn next
+
+        case is-top-level-code-item-line(trimmed)
+          save has-blocking-code, true
+
+          case is-equal(first-blocking-line, '')
+            save first-blocking-line, trimmed
 
         main-lines.push(line)
         save brace-depth, add(brace-depth, delta)
 
-        fork test, is-below(brace-depth, 0)
-          hold
-            save brace-depth, 0
+        case is-below(brace-depth, 0)
+          save brace-depth, 0
       miss
         main-lines.push(line)
         save brace-depth, add(brace-depth, delta)
 
-        fork test, is-below(brace-depth, 0)
-          hold
-            save brace-depth, 0
+        case is-below(brace-depth, 0)
+          save brace-depth, 0
 
   walk pending-attributes
     take attr, like text
     main-lines.push(attr)
 
-  fork test, is-above(current-block.length, 0)
-    hold
-      main-lines.push(join(current-block, '\n'))
+  case is-above(current-block.length, 0)
+    main-lines.push(join(current-block, '\n'))
 
-  fork test, has-worker-dispatch
-    hold
-      shim-blocks.push(worker-dispatch-shim-bridge())
+  case has-worker-dispatch
+    shim-blocks.push(worker-dispatch-shim-bridge())
 
   back
     make shared-shim-split
@@ -2106,6 +2171,7 @@ task split-shared-body-shims
       bind has-worker-dispatch, has-worker-dispatch
       bind shims-source, join(shim-blocks, '\n\n')
       bind main-body, join(main-lines, '\n')
+      bind first-blocking-line, first-blocking-line
 
 # Insert `import-block` immediately after any leading `#![...]`
 # inner attributes in a Rust crate source.
@@ -2149,30 +2215,31 @@ task rust-shims-crate-manifest, mark private
   take external-crates, like list, like text
   like text
 
-  flex lines, make list
+  firm header
+    text
+      [package]
+      name = "term_shims"
+      version = "0.1.0"
+      edition = "2021"
 
-  lines.push('[package]')
-  lines.push('name = "term_shims"')
-  lines.push('version = "0.1.0"')
-  lines.push('edition = "2021"')
-  lines.push('')
-  lines.push('[lib]')
-  lines.push('path = "src/lib.rs"')
+      [lib]
+      path = "src/lib.rs"
 
-  fork test, or(uses-runtime, is-above(external-crates.length, 0))
-    hold
-      lines.push('')
-      lines.push('[dependencies]')
+  flex dependencies, like list, like text
+    make list
 
-      fork test, uses-runtime
-        hold
-          lines.push('term_runtime = \{ path = "{runtime-path}" \}')
+  case uses-runtime
+    dependencies.push('term_runtime = \{ path = "{runtime-path}" \}')
 
-      walk sort(external-crates, from-texts)
-        take crate-line, like text
-        lines.push(crate-line)
+  walk sort(external-crates, from-texts)
+    take crate-line, like text
+    dependencies.push(crate-line)
 
-  back '{join(lines, '\n')}\n'
+  case is-equal(dependencies.length, 0)
+    back '{header}\n'
+
+  firm dependency-block, join(dependencies, '\n')
+  back '{header}\n\n[dependencies]\n{dependency-block}\n'
 
 task rust-shims-crate-source, mark private
   take uses-runtime, like boolean
@@ -2183,9 +2250,8 @@ task rust-shims-crate-source, mark private
 
   parts.push('#![allow(unused_imports, dead_code, unused_variables, unused_mut, clippy::all)]')
 
-  fork test, uses-runtime
-    hold
-      parts.push('#[allow(unused_imports)]\npub use term_runtime::*;')
+  case uses-runtime
+    parts.push('#[allow(unused_imports)]\npub use term_runtime::*;')
 
   parts.push(shims-source)
   back '{join(parts, '\n\n')}\n'
@@ -2219,45 +2285,38 @@ task multi-crate-member-manifest
     fall '../../term_shims'
   like text
 
-  flex lines, make list
+  firm header
+    text
+      [package]
+      name = "{component.name}"
+      version = "0.1.0"
+      edition = "2021"
 
-  lines.push('[package]')
-  lines.push('name = "{component.name}"')
-  lines.push('version = "0.1.0"')
-  lines.push('edition = "2021"')
-  lines.push('')
-  lines.push('[lib]')
-  lines.push('path = "src/lib.rs"')
+      [lib]
+      path = "src/lib.rs"
 
-  firm has-dependencies
-    or
-      uses-runtime
-      uses-shims
-      is-above(component.dependencies.length, 0)
-      is-above(external-crates.length, 0)
+  flex dependencies, like list, like text
+    make list
 
-  fork test, has-dependencies
-    hold
-      lines.push('')
-      lines.push('[dependencies]')
+  case uses-runtime
+    dependencies.push('term_runtime = \{ path = "{runtime-path}" \}')
 
-      fork test, uses-runtime
-        hold
-          lines.push('term_runtime = \{ path = "{runtime-path}" \}')
+  case uses-shims
+    dependencies.push('term_shims = \{ path = "{shims-path}" \}')
 
-      fork test, uses-shims
-        hold
-          lines.push('term_shims = \{ path = "{shims-path}" \}')
+  walk sort(component.dependencies, from-texts)
+    take dependency, like text
+    dependencies.push('{dependency} = \{ path = "../{dependency}" \}')
 
-      walk sort(component.dependencies, from-texts)
-        take dependency, like text
-        lines.push('{dependency} = \{ path = "../{dependency}" \}')
+  walk sort(external-crates, from-texts)
+    take crate-line, like text
+    dependencies.push(crate-line)
 
-      walk sort(external-crates, from-texts)
-        take crate-line, like text
-        lines.push(crate-line)
+  case is-equal(dependencies.length, 0)
+    back '{header}\n'
 
-  back '{join(lines, '\n')}\n'
+  firm dependency-block, join(dependencies, '\n')
+  back '{header}\n\n[dependencies]\n{dependency-block}\n'
 
 # Render the root `[workspace]` header listing `term_runtime`
 # (when local), `term_shims` (when present), and every
@@ -2271,28 +2330,37 @@ task multi-crate-workspace-section
   like text
 
   firm sorted-components, sort-scc-crates(components)
-  firm lines, like list, like text
+  flex members, like list, like text
     make list
 
-  lines.push('[workspace]')
-  lines.push('members = [')
+  case and(uses-runtime, local-runtime)
+    members.push('  "term_runtime",')
 
-  fork test, and(uses-runtime, local-runtime)
-    hold
-      lines.push('  "term_runtime",')
-
-  fork test, uses-shims
-    hold
-      lines.push('  "term_shims",')
+  case uses-shims
+    members.push('  "term_shims",')
 
   walk sorted-components
     take component, like rust-scc-crate
-    lines.push('  "{component.path}",')
+    members.push('  "{component.path}",')
 
-  lines.push(']')
-  lines.push('resolver = "2"')
+  case is-equal(members.length, 0)
+    firm empty-section
+      text
+        [workspace]
+        members = [
+        ]
+        resolver = "2"
+    back '{empty-section}\n\n'
 
-  back '{join(lines, '\n')}\n\n'
+  firm member-lines, join(members, '\n')
+  firm section
+    text
+      [workspace]
+      members = [
+      {member-lines}
+      ]
+      resolver = "2"
+  back '{section}\n\n'
 
 # Extract the shared main-file body (without unit `include!`
 # lines or the `term_runtime` block) so multi-crate eligibility
@@ -2317,19 +2385,23 @@ task shared-unit-body-for-check, mark private
   back ''
 
 # Return true when `units` has split module files and can safely
-# partition into acyclic Tarjan-SCC member crates (or
-# `force-multi-crate` explicitly overrides the non-runtime
-# shared-body guard).
+# partition into acyclic Tarjan-SCC member crates (never
+# silently bypassing blocking user code even when
+# `force-multi-crate` is set, so `TERM_RUST_MULTI_CRATE=1`
+# fails closed with the exact blocking line).
 task can-plan-multi-crate
   take units, like unit-files
   take force-multi-crate, like boolean
     fall false
   like boolean
 
-  fork test, is-maximum(units.files.length, 1)
-    hold back false
-  fork test, force-multi-crate
-    hold back true
+  case is-maximum(units.files.length, 1)
+    back false
+
+  firm ignored-force, force-multi-crate
+
+  case and(ignored-force, false)
+    back false
 
   firm shared-body, shared-unit-body-for-check(units)
   back not(shared-body-has-non-runtime-code(shared-body))
@@ -2603,6 +2675,173 @@ task derive-unit-dependency-edges, mark private
 
   back sort-module-edges(edges)
 
+task is-synthetic-rust-symbol, mark private
+  take symbol, like text
+  like boolean
+
+  back
+    or
+      starts-with(symbol, '__fill_')
+      starts-with(symbol, '__melt_')
+      starts-with(symbol, '__inspect_')
+      starts-with(symbol, '__raise_fill_')
+      starts-with(symbol, '__raise_melt_')
+      starts-with(symbol, '__term_')
+      starts-with(symbol, 'term_split_')
+      starts-with(symbol, 'term_open_')
+      starts-with(symbol, 'term_box_')
+      is-equal(symbol, 'term_melt_raise')
+      is-equal(symbol, 'term_fill_raise')
+      starts-with(symbol, 'Host')
+      is-equal(symbol, 'Data')
+      is-equal(symbol, 'DataEntry')
+      is-equal(symbol, 'show_text')
+      is-equal(symbol, 'show_integer')
+      is-equal(symbol, 'show_decimal')
+      is-equal(symbol, 'show_flag')
+
+task declared-unit-type-symbol, mark private
+  take trimmed, like text
+  like text
+
+  flex rest, trimmed
+
+  fork
+    case starts-with(rest, 'pub(crate) ')
+      save rest, substring(rest, 11, rune-count(rest))
+    case starts-with(rest, 'pub(super) ')
+      save rest, substring(rest, 11, rune-count(rest))
+    case starts-with(rest, 'pub ')
+      save rest, substring(rest, 4, rune-count(rest))
+
+  case starts-with(rest, 'struct ')
+    back leading-rust-ident(substring(rest, 7, rune-count(rest)))
+
+  case starts-with(rest, 'enum ')
+    back leading-rust-ident(substring(rest, 5, rune-count(rest)))
+
+  back ''
+
+# Augment semantic `unit-edges` with cross-unit dependencies
+# introduced during Rust lowering (box reuse pools, form
+# fill/melt/inspect walkers, parallel preludes, host structs,
+# and exception codecs) without adding lexical false positives
+# from ordinary local variables or field names.
+task augment-semantic-unit-edges, mark private
+  take ordered-units, like unit-files
+  take semantic-edges, like list, like module-edge
+  like list, like module-edge
+
+  firm synthetic-owner
+    like hash
+      like text
+      like text
+    make hash
+  firm type-owner
+    like hash
+      like text
+      like text
+    make hash
+  flex has-synthetic-owners, false
+  flex has-raise-codec, false
+
+  walk ordered-units.files
+    take entry, like file-text
+
+    case is-equal(entry.name, ordered-units.main)
+      turn next
+
+    case text-holds(entry.text, 'fn term_melt_raise(')
+      save has-raise-codec, true
+
+    walk split(entry.text, '\n')
+      take line, like text
+      firm trimmed, trim(line)
+      firm skip-line
+        or
+          is-equal(trimmed, '')
+          starts-with(trimmed, '//')
+          starts-with(trimmed, '#')
+
+      case skip-line
+        turn next
+
+      firm symbol, declared-unit-symbol(trimmed)
+
+      case and(is-unequal(symbol, ''), is-synthetic-rust-symbol(symbol))
+        case not(synthetic-owner.has(symbol))
+          save synthetic-owner.{symbol}, entry.name
+          save has-synthetic-owners, true
+
+      firm type-symbol, declared-unit-type-symbol(trimmed)
+
+      case and(is-unequal(type-symbol, ''), not(type-owner.has(type-symbol)))
+        save type-owner.{type-symbol}, entry.name
+
+  case and(not(has-synthetic-owners), not(has-raise-codec))
+    back semantic-edges
+
+  firm edges, like list, like module-edge
+    make list
+  firm seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk semantic-edges
+    take edge, like module-edge
+    firm edge-key, '{edge.from}->{edge.to}'
+
+    case not(seen.has(edge-key))
+      save seen.{edge-key}, true
+      edges.push(edge)
+
+  walk ordered-units.files
+    take entry, like file-text
+
+    case is-equal(entry.name, ordered-units.main)
+      turn next
+
+    firm is-raise-codec-unit, text-holds(entry.text, 'fn term_melt_raise(')
+    firm scanned, scan-rust-code-identifiers-joined(entry.text)
+
+    case is-equal(scanned, '')
+      turn next
+
+    walk split(scanned, '\n')
+      take token, like text
+
+      case synthetic-owner.has(token)
+        firm target-file, synthetic-owner.get(token)
+
+        case is-unequal(target-file, entry.name)
+          firm edge-key, '{entry.name}->{target-file}'
+
+          case not(seen.has(edge-key))
+            save seen.{edge-key}, true
+
+            edges.push
+              make module-edge
+                bind from, entry.name
+                bind to, target-file
+
+      case and(is-raise-codec-unit, type-owner.has(token))
+        firm target-file, type-owner.get(token)
+
+        case is-unequal(target-file, entry.name)
+          firm edge-key, '{entry.name}->{target-file}'
+
+          case not(seen.has(edge-key))
+            save seen.{edge-key}, true
+
+            edges.push
+              make module-edge
+                bind from, entry.name
+                bind to, target-file
+
+  back sort-module-edges(edges)
+
 # Build a deterministic Tarjan-SCC multi-crate Cargo workspace
 # plan from emitted `unit-files`, sorting units and edges by
 # identifier before condensation so parallel worker arrival
@@ -2622,15 +2861,16 @@ task prepare-rust-multi-crate-plan
   firm marked, marked-source-from-units(ordered-units)
   flex resolved-edges, sort-module-edges(edges)
 
-  fork test, is-equal(resolved-edges.length, 0)
-    hold
+  fork
+    case is-equal(resolved-edges.length, 0)
       save resolved-edges, derive-unit-dependency-edges(ordered-units)
+    miss
+      save resolved-edges, augment-semantic-unit-edges(ordered-units, resolved-edges)
 
   flex effective-crate-target, target-crate-count
 
-  fork test, is-maximum(effective-crate-target, 0)
-    hold
-      save effective-crate-target, rust-crate-target()
+  case is-maximum(effective-crate-target, 0)
+    save effective-crate-target, rust-crate-target()
 
   back
     rust-multi-crate-workspace
@@ -3445,183 +3685,189 @@ task build-native-typed
           fork test, use-workspace-runtime
             hold
               flex emitted-multi-crate, false
+              flex multi-crate-blocking-line, ''
 
-              fork test, and(has-units, not(single-crate-mode))
-                hold
-                  flex umain, input.unit-main
+              case and(has-units, not(single-crate-mode))
+                flex umain, input.unit-main
 
-                  fork test, is-equal(umain, '')
-                    hold
-                      save umain, 'main.rs'
+                case is-equal(umain, '')
+                  save umain, 'main.rs'
 
-                  firm typed-units, unit-files-from-pairs(umain, ordered-unit-files)
+                firm typed-units, unit-files-from-pairs(umain, ordered-unit-files)
+                firm shared-only, shared-unit-body-for-check(typed-units)
+                firm shim-split, split-shared-body-shims(shared-only)
 
-                  fork test, can-plan-multi-crate(typed-units, force-multi-crate)
-                    hold
-                      flex multi-edges, input.unit-edges
+                case shim-split.has-blocking-code
+                  save multi-crate-blocking-line, shim-split.first-blocking-line
 
-                      fork test, is-equal(multi-edges.length, 0)
-                        hold
-                          save multi-edges, derive-unit-dependency-edges(typed-units)
+                case can-plan-multi-crate(typed-units, force-multi-crate)
+                  flex multi-edges, input.unit-edges
 
-                      firm crate-target, rust-crate-target()
-                      firm multi-layout
-                        prepare-rust-multi-crate-plan typed-units
-                          binary
-                          main
-                          multi-edges
-                          crate-target
+                  case is-equal(multi-edges.length, 0)
+                    save multi-edges, derive-unit-dependency-edges(typed-units)
 
-                      fork test, is-above(multi-layout.crates.length, 0)
-                        hold
-                          save emitted-multi-crate, true
-                          flex runtime-relative-path, '../../term_runtime'
-                          flex shims-runtime-path, '../term_runtime'
-                          firm local-runtime, not(use-external-runtime)
+                  firm crate-target, rust-crate-target()
+                  firm multi-layout
+                    prepare-rust-multi-crate-plan
+                      bind units, typed-units
+                      bind binary, binary
+                      bind main-suffix, main
+                      bind edges, multi-edges
+                      bind target-crate-count, crate-target
 
-                          fork test, multi-layout.uses-runtime-crate
-                            hold
-                              fork test, use-external-runtime
-                                hold
-                                  firm runtime-dir
-                                    path-join(effective-target-dir, 'term-runtime')
+                  case is-above(multi-layout.crates.length, 0)
+                    save emitted-multi-crate, true
+                    flex runtime-relative-path, '../../term_runtime'
+                    flex shims-runtime-path, '../term_runtime'
+                    firm local-runtime, not(use-external-runtime)
 
-                                  write-rust-runtime-crate runtime-dir
-                                    multi-layout.runtime-manifest
-                                    multi-layout.runtime-lib
-                                    true
+                    case multi-layout.uses-runtime-crate
+                      fork
+                        case use-external-runtime
+                          firm runtime-dir
+                            path-join(effective-target-dir, 'term-runtime')
 
-                                  save runtime-relative-path, toml-path(runtime-dir)
-                                  save shims-runtime-path, toml-path(runtime-dir)
+                          write-rust-runtime-crate
+                            bind runtime-dir, runtime-dir
+                            bind manifest, multi-layout.runtime-manifest
+                            bind lib-source, multi-layout.runtime-lib
+                            bind atomic, true
 
-                                  dep-lines.push 'term_runtime = \{ path = "{runtime-relative-path}" \}'
-                                miss
-                                  firm runtime-dir, path-join(project, 'term_runtime')
+                          save runtime-relative-path, toml-path(runtime-dir)
+                          save shims-runtime-path, toml-path(runtime-dir)
 
-                                  write-rust-runtime-crate runtime-dir
-                                    multi-layout.runtime-manifest
-                                    multi-layout.runtime-lib
-                                    false
-                                  dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
+                          dep-lines.push 'term_runtime = \{ path = "{runtime-relative-path}" \}'
+                        miss
+                          firm runtime-dir, path-join(project, 'term_runtime')
 
-                          firm shared-only, shared-unit-body-for-check(typed-units)
-                          firm shim-split, split-shared-body-shims(shared-only)
-                          firm uses-shims, shim-split.has-shims
+                          write-rust-runtime-crate
+                            bind runtime-dir, runtime-dir
+                            bind manifest, multi-layout.runtime-manifest
+                            bind lib-source, multi-layout.runtime-lib
+                            bind atomic, false
+                          dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
 
-                          fork test, uses-shims
-                            hold
-                              firm shims-dir, path-join(project, 'term_shims')
-                              firm shims-external
-                                lean-crates
-                                  crates-named(shim-split.shims-source, stdlib-cargo-toml)
-                              firm shims-manifest
-                                rust-shims-crate-manifest multi-layout.uses-runtime-crate
-                                  shims-runtime-path
-                                  shims-external
-                              firm shims-lib
-                                rust-shims-crate-source multi-layout.uses-runtime-crate
-                                  shim-split.shims-source
+                    firm uses-shims, shim-split.has-shims
 
-                              write-rust-runtime-crate shims-dir
-                                shims-manifest
-                                shims-lib
-                                false
-                              dep-lines.push 'term_shims = \{ path = "term_shims" \}'
+                    case uses-shims
+                      firm shims-dir, path-join(project, 'term_shims')
+                      firm shims-external
+                        lean-crates
+                          crates-named(shim-split.shims-source, stdlib-cargo-toml)
+                      firm shims-manifest
+                        rust-shims-crate-manifest
+                          bind uses-runtime, multi-layout.uses-runtime-crate
+                          bind runtime-path, shims-runtime-path
+                          bind external-crates, shims-external
+                      firm shims-lib
+                        rust-shims-crate-source
+                          bind uses-runtime, multi-layout.uses-runtime-crate
+                          bind shims-source, shim-split.shims-source
 
-                          firm sorted-crates, sort-scc-crates(multi-layout.crates)
+                      write-rust-runtime-crate
+                        bind runtime-dir, shims-dir
+                        bind manifest, shims-manifest
+                        bind lib-source, shims-lib
+                        bind atomic, false
+                      dep-lines.push 'term_shims = \{ path = "term_shims" \}'
 
-                          walk sorted-crates
-                            take component, like rust-scc-crate
-                            firm crate-directory, path-join(project, component.path)
-                            firm crate-source-directory
-                              path-join(crate-directory, 'src')
+                    firm sorted-crates, sort-scc-crates(multi-layout.crates)
 
-                            make-folder(crate-source-directory)
+                    walk sorted-crates
+                      take component, like rust-scc-crate
+                      firm crate-directory, path-join(project, component.path)
+                      firm crate-source-directory
+                        path-join(crate-directory, 'src')
 
-                            firm component-external
-                              lean-crates
-                                crates-named(component.source, stdlib-cargo-toml)
-                            firm member-manifest
-                              multi-crate-member-manifest component
-                                multi-layout.uses-runtime-crate
-                                runtime-relative-path
-                                component-external
-                                uses-shims
-                                '../../term_shims'
-                            flex component-lib-source, component.source
+                      make-folder(crate-source-directory)
 
-                            fork test, uses-shims
-                              hold
-                                save component-lib-source
-                                  insert-crate-import component-lib-source
-                                    '#[allow(unused_imports)]\npub use term_shims::*;'
+                      firm component-external
+                        lean-crates
+                          crates-named(component.source, stdlib-cargo-toml)
+                      firm member-manifest
+                        multi-crate-member-manifest
+                          bind component, component
+                          bind uses-runtime, multi-layout.uses-runtime-crate
+                          bind runtime-path, runtime-relative-path
+                          bind external-crates, component-external
+                          bind uses-shims, uses-shims
+                          bind shims-path, '../../term_shims'
+                      flex component-lib-source, component.source
 
-                            write-text-if-changed
-                              path-join(crate-directory, 'Cargo.toml')
-                              member-manifest
-                            write-text-if-changed
-                              path-join(crate-source-directory, 'lib.rs')
-                              component-lib-source
-                            dep-lines.push '{component.name} = \{ path = "{component.path}" \}'
+                      case uses-shims
+                        save component-lib-source
+                          insert-crate-import
+                            bind source, component-lib-source
+                            bind import-block, '#[allow(unused_imports)]\npub use term_shims::*;'
 
-                          save workspace-section
-                            multi-crate-workspace-section multi-layout.uses-runtime-crate
-                              local-runtime
-                              sorted-crates
-                              uses-shims
+                      write-text-if-changed
+                        path-join(crate-directory, 'Cargo.toml')
+                        member-manifest
+                      write-text-if-changed
+                        path-join(crate-source-directory, 'lib.rs')
+                        component-lib-source
+                      dep-lines.push '{component.name} = \{ path = "{component.path}" \}'
 
-                          flex final-main-source, multi-layout.main-source
+                    save workspace-section
+                      multi-crate-workspace-section
+                        bind uses-runtime, multi-layout.uses-runtime-crate
+                        bind local-runtime, local-runtime
+                        bind components, sorted-crates
+                        bind uses-shims, uses-shims
 
-                          fork test, uses-shims
-                            hold
-                              flex main-rebuilt, make list
+                    flex final-main-source, multi-layout.main-source
 
-                              main-rebuilt.push('#![allow(unused_imports, dead_code, unused_variables, unused_mut)]')
+                    case uses-shims
+                      flex main-rebuilt, make list
 
-                              fork test, is-unequal(trim(shim-split.main-body), '')
-                                hold
-                                  main-rebuilt.push(shim-split.main-body)
+                      main-rebuilt.push('#![allow(unused_imports, dead_code, unused_variables, unused_mut)]')
 
-                              main-rebuilt.push('#[allow(unused_imports)]\npub use term_shims::*;')
-                              main-rebuilt.push('#[allow(unused_imports)]')
+                      case is-unequal(trim(shim-split.main-body), '')
+                        main-rebuilt.push(shim-split.main-body)
 
-                              walk sorted-crates
-                                take component, like rust-scc-crate
-                                main-rebuilt.push('pub use {component.name}::*;')
+                      main-rebuilt.push('#[allow(unused_imports)]\npub use term_shims::*;')
+                      main-rebuilt.push('#[allow(unused_imports)]')
 
-                              flex main-entry-code, main
+                      walk sorted-crates
+                        take component, like rust-scc-crate
+                        main-rebuilt.push('pub use {component.name}::*;')
 
-                              fork test, shim-split.has-worker-dispatch
-                                hold
-                                  save main-entry-code
-                                    replace-all main-entry-code
-                                      'fn main() \{'
-                                      'fn main() \{\n    __term_register_worker_dispatch(__term_worker_run_impl);'
+                      flex main-entry-code, main
 
-                              main-rebuilt.push(main-entry-code)
-                              save final-main-source, '{join(main-rebuilt, '\n\n')}\n'
+                      case shim-split.has-worker-dispatch
+                        save main-entry-code
+                          replace-all main-entry-code
+                            'fn main() \{'
+                            'fn main() \{\n    __term_register_worker_dispatch(__term_worker_run_impl);'
 
-                          write-text-if-changed path-join(source-dir, 'main.rs')
-                            final-main-source
+                      main-rebuilt.push(main-entry-code)
+                      save final-main-source, '{join(main-rebuilt, '\n\n')}\n'
 
-                          flex workspace-crate-count, sorted-crates.length
+                    write-text-if-changed path-join(source-dir, 'main.rs')
+                      final-main-source
 
-                          case and(multi-layout.uses-runtime-crate, local-runtime)
-                            save workspace-crate-count, add(workspace-crate-count, 1)
+                    flex workspace-crate-count, sorted-crates.length
 
-                          case uses-shims
-                            save workspace-crate-count, add(workspace-crate-count, 1)
+                    case and(multi-layout.uses-runtime-crate, local-runtime)
+                      save workspace-crate-count, add(workspace-crate-count, 1)
 
-                          firm trace-workspace
-                            or(force-multi-crate, cargo-flag-enabled('TERM_BUILD_TRACE'))
+                    case uses-shims
+                      save workspace-crate-count, add(workspace-crate-count, 1)
 
-                          case trace-workspace
-                            write-build-notice('rust workspace: {workspace-crate-count} member crates ({sorted-crates.length} scc crates)')
+                    firm trace-workspace
+                      or(force-multi-crate, cargo-flag-enabled('TERM_BUILD_TRACE'))
+
+                    case trace-workspace
+                      write-build-notice('rust workspace: {workspace-crate-count} member crates ({sorted-crates.length} scc crates)')
 
               firm multi-crate-fallback
                 and(force-multi-crate, not(emitted-multi-crate))
 
               case multi-crate-fallback
+                case is-unequal(multi-crate-blocking-line, '')
+                  back
+                    refused-build('TERM_RUST_MULTI_CRATE=1 required a multi-crate Cargo workspace, but can-plan-multi-crate returned false (first blocking line: {multi-crate-blocking-line})')
+
                 back
                   refused-build('TERM_RUST_MULTI_CRATE=1 required a multi-crate Cargo workspace, but build fell back to single-crate (units={ordered-unit-files.length})')
 

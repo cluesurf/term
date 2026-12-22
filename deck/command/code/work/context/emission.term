@@ -65,6 +65,11 @@ load @term/base/list
   find list
   find join
   find get
+  find sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
 
 load @term/base/maybe
   find maybe
@@ -78,6 +83,8 @@ load @term/base/text
   find contains
   find substring
   find to-upper-case
+  find to-lower-case
+  find trim
   find rune-count
 
 load @term/base/path
@@ -89,6 +96,7 @@ load @term/base/path
 load @term/base/file/blocking
   find read, name read-whole
   find exists, name path-exists
+  find stat, name emission-path-stat
 
 load @term/base/file/create
   find make-folder
@@ -141,6 +149,16 @@ load @term/compiler/compile/target-source
   find native-target-name
   find unit-files
   find file-text
+  find module-edge
+  find module-edges-from-program
+
+load @term/compiler/compile/loading
+  find walked-module
+
+load @term/compiler/compile/loading-parses
+  find parse-memo
+  find fresh-one-shot-parse-memo
+  find release-one-shot-parses
 
 load @term/compiler/compile/native-env
   find native-env
@@ -189,6 +207,18 @@ load ../build/deck-finding
 
 load ../build/project/compiling
   find build-request
+
+load ../build/separate/compiling
+  find rust-unit-file-name
+
+load ../build/graph
+  find make-build-graph
+
+load ../build/host-faces
+  find face-build-session
+
+load ../workers/unit/pool
+  find compile-rust-units-parallel
 
 load ../build/project/search
   find running-stdlib-base
@@ -316,6 +346,8 @@ load @term/compiler/ir/shader
 form units-emitted
   link main, like text
   link files, like list, like list, like text
+  link edges, like list, like module-edge
+    fall make list
 
 # what an emit answers: the program's source, and its files when
 # it was cut by module, or, when it was refused, every
@@ -395,6 +427,8 @@ form program-emit
   link output-file, like text, fall ''
   link skip-format, like boolean, fall false
   link stage-filter, like text, fall ''
+  link one-shot, like boolean
+    fall false
 
 # an option's text, the empty text when the line did not name it
 task given, mark private
@@ -799,23 +833,53 @@ task emitted-text, mark private
       bind source, source
       bind errors, make list
 
-# the program compiled from `file` for `env` through the
-# project's resolver and persistent compile cache
-task compile-entry, mark private
+form compiled-entry-bundle
+  link result, like compile-result
+  link walked
+    like hash
+      like text
+      like walked-module
+
+# Whether opt-in multi-core per-unit pre-compilation is enabled
+# via `TERM_PARALLEL_UNITS=1`.
+task parallel-units-enabled
+  like boolean
+
+  case not(has-variable('TERM_PARALLEL_UNITS'))
+    back false
+
+  firm raw, to-lower-case(trim(variable('TERM_PARALLEL_UNITS')))
+
+  back or(is-equal(raw, '1'), is-equal(raw, 'true'))
+
+# Compile `file` for `env` through the project resolver and
+# persistent compile cache, capturing the walked module closure
+# in the same pass so downstream digest and semantic edge
+# extraction never re-read the module graph from disk.
+task compile-entry-with-graph
+  mark private
   take root, like text
   take file, like text
   take text, like text
   take env, like text
-  take keep-pending, like boolean, fall false
-  like compile-result
+  take keep-pending, like boolean
+    fall false
+  take one-shot, like boolean
+    fall false
+  like compiled-entry-bundle
 
-  # the original read its own folder, `host/` in the bundle: the
-  # running install's host/ (decision 006)
   firm finder, make-deck-finder()
   firm resolver-root, standalone-root-for(finder, root, file)
   firm install-root, find-project-root(path-join(find-install-root(), 'host'))
   firm reader, make-role-reader(resolver-root)
   firm host-cache, process-cache(root)
+  flex one-shot-memo, like maybe, like parse-memo
+    make none
+
+  case one-shot
+    firm bounded-memo, fresh-one-shot-parse-memo(64)
+    save one-shot-memo, make some, bounded-memo
+
   firm request
     build-request
       bind file, file
@@ -826,30 +890,76 @@ task compile-entry, mark private
       bind finder, finder
       bind cache, compile-cache-state(host-cache)
       bind clean, compile-cache-clean(host-cache)
-      bind memo, make none
+      bind memo, one-shot-memo
 
-  fork test, or(keep-pending, compile-memo-disabled())
-    hold
-      save request.cache, make none
+  flex walked-closure
+    like hash
+      like text
+      like walked-module
+    make hash
+
+  sift request.hands
+    case some
+      take handed
+      save handed.keeps-walked, true
+      save walked-closure, handed.walked
+      save request.hands, make some, handed
+    case none
+      firm no-hands, 0
+
+  case or(keep-pending, compile-memo-disabled())
+    save request.cache, make none
 
   flex had-emit-flag, has-variable('TERM_EMIT_BUILD')
   flex previous-emit-flag, ''
 
-  fork test, had-emit-flag
-    hold
-      save previous-emit-flag, variable('TERM_EMIT_BUILD')
+  case had-emit-flag
+    save previous-emit-flag, variable('TERM_EMIT_BUILD')
 
   set-variable('TERM_EMIT_BUILD', '1')
 
   firm compiled, compile-text(request)
 
-  fork test, had-emit-flag
-    hold
+  sift one-shot-memo
+    case some
+      take bounded-memo
+      release-one-shot-parses(bounded-memo, '')
+    case none
+      firm keep-parses, 0
+
+  fork
+    case had-emit-flag
       set-variable('TERM_EMIT_BUILD', previous-emit-flag)
     miss
       remove-variable('TERM_EMIT_BUILD')
 
-  back compiled
+  back
+    make compiled-entry-bundle
+      bind result, compiled
+      bind walked, walked-closure
+
+# the program compiled from `file` for `env` through the
+# project's resolver and persistent compile cache
+task compile-entry, mark private
+  take root, like text
+  take file, like text
+  take text, like text
+  take env, like text
+  take keep-pending, like boolean
+    fall false
+  like compile-result
+
+  firm bundle
+    compile-entry-with-graph
+      bind root, root
+      bind file, file
+      bind text, text
+      bind env, env
+      bind keep-pending, keep-pending
+      bind one-shot, false
+
+  bundle.walked.clear()
+  back bundle.result
 
 # the main file's text of a program cut by module, or the empty
 # text
@@ -900,14 +1010,76 @@ task shift-source-map-lines, mark private
 
   back json-stringify(updated)
 
+form closure-stat-entry
+  link stamp, like text
+  link digest, like text
+
+firm closure-stat-cache
+  like hash
+    like text
+    like closure-stat-entry
+  make hash
+
+task stat-cached-file-digest
+  mark private
+  take module-file, like text
+  like text
+
+  case not(path-exists(module-file))
+    back 'virtual'
+
+  flex stamp, ''
+
+  fork
+    mark unsafe
+    firm file-stat, emission-path-stat(module-file)
+    save stamp, '{file-stat.size}:{file-stat.changed}'
+
+  halt take
+    take ignored
+    save stamp, ''
+
+  case and(is-unequal(stamp, ''), closure-stat-cache.has(module-file))
+    firm cached, closure-stat-cache.get(module-file)
+
+    case is-equal(cached.stamp, stamp)
+      back cached.digest
+
+  flex digest, 'unreadable'
+
+  fork
+    mark unsafe
+    save digest, hash-text(read-whole(module-file))
+
+    case is-unequal(stamp, '')
+      firm fresh-entry
+        make closure-stat-entry
+          bind stamp, stamp
+          bind digest, digest
+
+      closure-stat-cache.set(module-file, fresh-entry)
+
+  halt take
+    take ignored
+    save digest, 'unreadable'
+
+  back digest
+
 # Compute a deterministic digest over the entry file and every
 # module file contributing statements to `program` so Salsa
 # `--units` reuse invalidates whenever either the entry or any
-# imported file changes.
-task program-closure-digest, mark private
+# imported file changes. Reuses the already-walked module source
+# texts in memory (zero second disk read) with a lightweight
+# stat+hash fallback for files outside the walk map.
+task program-closure-digest
+  mark private
   take entry-file, like text
   take entry-text, like text
   take program, like list, like statement
+  take walked-closure
+    like hash
+      like text
+      like walked-module
   like text
 
   flex seen
@@ -915,10 +1087,11 @@ task program-closure-digest, mark private
       like text
       like boolean
     make hash
-  flex parts, make list
+  flex parts, like list, like text
+    make list
 
   seen.set(entry-file, true)
-  push(parts, '{entry-file}={hash-text(entry-text)}')
+  parts.push('{entry-file}={hash-text(entry-text)}')
 
   walk program
     take item, like statement
@@ -931,24 +1104,170 @@ task program-closure-digest, mark private
       case none
         save module-file, ''
 
-    fork test, and(is-unequal(module-file, ''), not(seen.has(module-file)))
-      hold
-        seen.set(module-file, true)
+    case and(is-unequal(module-file, ''), not(seen.has(module-file)))
+      seen.set(module-file, true)
 
-        fork test, path-exists(module-file)
-          hold
-            fork
-              mark unsafe
-              push(parts, '{module-file}={hash-text(read-whole(module-file))}')
+      fork
+        case walked-closure.has(module-file)
+          firm walked-entry, walked-closure.get(module-file)
+          parts.push('{module-file}={hash-text(walked-entry.text)}')
+        miss
+          parts.push('{module-file}={stat-cached-file-digest(module-file)}')
 
-            halt take
-              take problem
-              push(parts, '{module-file}=unreadable')
-          miss
-            push(parts, '{module-file}=virtual')
-
-  push(parts, '#count:{program.length}')
+  parts.push('#count:{program.length}')
   back hash-text(join(parts, '\n'))
+
+task compare-emission-module-edge
+  mark private
+  take left, like module-edge
+  take right, like module-edge
+  like ordering
+
+  firm from-order, from-texts(left.from, right.from)
+
+  sift from-order
+    case equal
+      back from-texts(left.to, right.to)
+    miss
+      back from-order
+
+task map-unit-edge-endpoint
+  mark private
+  take file-path, like text
+  take map-to-rust-unit, like boolean
+  like text
+
+  case map-to-rust-unit
+    back rust-unit-file-name(file-path)
+
+  back file-path
+
+# Extract real semantic inter-unit dependency edges from the
+# resolved module import graph (`walked-closure`) and checked IR
+# (`program`), mapped to emitted unit file names for `target`.
+# Never performs lexical scanning over emitted Rust text.
+task extract-semantic-unit-edges
+  take walked-closure
+    like hash
+      like text
+      like walked-module
+  take program, like list, like statement
+  take target, like text
+  take known-unit-files
+    like hash
+      like text
+      like boolean
+  like list, like module-edge
+
+  firm map-to-rust-unit, is-equal(target, 'rust')
+  firm filter-known, is-above(known-unit-files.length(), 0)
+  flex collected, like list, like module-edge
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk sort(walked-closure.keys(), from-texts)
+    take from-file
+    firm walked-entry, walked-closure.get(from-file)
+    firm from-unit, map-unit-edge-endpoint(from-file, map-to-rust-unit)
+
+    walk walked-entry.edges
+      take to-file
+      firm to-unit, map-unit-edge-endpoint(to-file, map-to-rust-unit)
+      firm endpoints-allowed
+        and
+          is-unequal(from-unit, to-unit)
+          or(not(filter-known), and(known-unit-files.has(from-unit), known-unit-files.has(to-unit)))
+
+      case endpoints-allowed
+        firm edge-key, '{from-unit}->{to-unit}'
+
+        case not(seen.has(edge-key))
+          seen.set(edge-key, true)
+
+          firm edge
+            make module-edge
+              bind from, from-unit
+              bind to, to-unit
+
+          collected.push(edge)
+
+  walk module-edges-from-program(program)
+    take ir-edge
+    firm from-unit, map-unit-edge-endpoint(ir-edge.from, map-to-rust-unit)
+    firm to-unit, map-unit-edge-endpoint(ir-edge.to, map-to-rust-unit)
+    firm endpoints-allowed
+      and
+        is-unequal(from-unit, to-unit)
+        or(not(filter-known), and(known-unit-files.has(from-unit), known-unit-files.has(to-unit)))
+
+    case endpoints-allowed
+      firm edge-key, '{from-unit}->{to-unit}'
+
+      case not(seen.has(edge-key))
+        seen.set(edge-key, true)
+
+        firm edge
+          make module-edge
+            bind from, from-unit
+            bind to, to-unit
+
+        collected.push(edge)
+
+  back sort(collected, compare-emission-module-edge)
+
+task filter-unit-edges-for-emitted
+  mark private
+  take units, like units-emitted
+  take raw-edges, like list, like module-edge
+  like units-emitted
+
+  flex known-files
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk units.files
+    take pair, like list, like text
+
+    case is-above(pair.length, 0)
+      firm file-name, pair.get(0)
+
+      case is-unequal(file-name, units.main)
+        known-files.set(file-name, true)
+
+  flex kept, like list, like module-edge
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk raw-edges
+    take edge
+    firm valid-edge
+      and
+        is-unequal(edge.from, edge.to)
+        known-files.has(edge.from)
+        known-files.has(edge.to)
+
+    case valid-edge
+      firm edge-key, '{edge.from}->{edge.to}'
+
+      case not(seen.has(edge-key))
+        seen.set(edge-key, true)
+        kept.push(edge)
+
+  back
+    make units-emitted
+      bind main, units.main
+      bind files, units.files
+      bind edges, sort(kept, compare-emission-module-edge)
 
 firm unit-disk-stores
   like hash
@@ -996,10 +1315,22 @@ task encode-units-emitted, mark private
       save row, push-item(row, body-json)
       save encoded-files, push-item(encoded-files, row)
 
+  flex encoded-edges, make-array()
+
+  walk units.edges
+    take edge, like module-edge
+    flex edge-row, make-array()
+    firm from-json, json-text(edge.from)
+    firm to-json, json-text(edge.to)
+    save edge-row, push-item(edge-row, from-json)
+    save edge-row, push-item(edge-row, to-json)
+    save encoded-edges, push-item(encoded-edges, edge-row)
+
   flex payload, make-object()
   firm main-json, json-text(units.main)
   save payload, json-set(payload, 'main', main-json)
   save payload, json-set(payload, 'files', encoded-files)
+  save payload, json-set(payload, 'edges', encoded-edges)
   back json-stringify(payload)
 
 task decode-units-emitted, mark private
@@ -1009,6 +1340,8 @@ task decode-units-emitted, mark private
   flex parsed-ok, true
   flex decoded-main, ''
   flex decoded-files, like list, like list, like text
+    make list
+  flex decoded-edges, like list, like module-edge
     make list
 
   fork
@@ -1049,6 +1382,31 @@ task decode-units-emitted, mark private
                 save parsed-ok, false
 
             save index, add(index, 1)
+
+          firm edges-node, json-field(root, 'edges')
+
+          case is-array(edges-node)
+            firm edge-total, array-size(edges-node)
+            flex edge-index, 0
+
+            walk case, is-below(edge-index, edge-total)
+              firm edge-row, array-item(edges-node, edge-index)
+
+              case and(is-array(edge-row), is-minimum(array-size(edge-row), 2))
+                firm from-node, array-item(edge-row, 0)
+                firm to-node, array-item(edge-row, 1)
+
+                case and(json-is-text(from-node), json-is-text(to-node))
+                  firm edge-from, json-as-text(from-node)
+                  firm edge-to, json-as-text(to-node)
+                  firm edge-item
+                    make module-edge
+                      bind from, edge-from
+                      bind to, edge-to
+
+                  decoded-edges.push(edge-item)
+
+              save edge-index, add(edge-index, 1)
         miss
           save parsed-ok, false
 
@@ -1069,6 +1427,7 @@ task decode-units-emitted, mark private
     make units-emitted
       bind main, decoded-main
       bind files, decoded-files
+      bind edges, decoded-edges
 
   back make some, rebuilt
 
@@ -1086,139 +1445,186 @@ task emit-program
 
   firm text, read-whole(file)
   firm env, input.target
-  firm result, compile-entry(input.root, file, text, env, input.source-map)
+  firm bundle
+    compile-entry-with-graph
+      bind root, input.root
+      bind file, file
+      bind text, text
+      bind env, env
+      bind keep-pending, input.source-map
+      bind one-shot, input.one-shot
+  firm result, bundle.result
+  firm walked-closure, bundle.walked
 
-  fork test, not(result.ok)
-    hold back refused(result.diagnostics, file, text)
+  case not(result.ok)
+    walked-closure.clear()
+    back refused(result.diagnostics, file, text)
 
   # a data file or a stylesheet compiles to no program, and
   # there is nothing a backend could run
   firm program, result.program
 
-  fork test, is-equal(program.length, 0)
-    hold
-      back
-        refused-with '{input.file} is not a program (data or a stylesheet), so it has no {env} source'
+  case is-equal(program.length, 0)
+    walked-closure.clear()
+    back
+      refused-with '{input.file} is not a program (data or a stylesheet), so it has no {env} source'
 
   # every bind the emitted program calls has a case for this
   # backend (check/binds.tree)
   firm checked, check-bind-targets(program, file, env)
   firm unbound, checked.errors
 
-  fork test, is-above(unbound.length, 0)
-    hold back refused(unbound, file, text)
+  case is-above(unbound.length, 0)
+    walked-closure.clear()
+    back refused(unbound, file, text)
 
   # the entry's own warnings, with its text for their code
   # frames (item term-self-host-001-1572)
   firm warnings, entry-warnings(result.warnings, file, text)
 
-  fork test, and(input.units, is-unequal(env, 'node'))
-    hold
-      firm database, emission-salsa-state.database
-      flex format-tag, 'formatted'
+  case and(input.units, is-unequal(env, 'node'))
+    flex format-tag, 'formatted'
 
-      fork test, input.skip-format
-        hold
-          save format-tag, 'raw'
+    case input.skip-format
+      save format-tag, 'raw'
 
-      firm input-key, 'emit-units-input:{env}:{format-tag}:{file}'
-      firm query-key, 'emit-units-output:{env}:{format-tag}:{file}'
-      firm source-digest, program-closure-digest(file, text, program)
-      firm unit-version, safe-unit-version('unit')
-      firm disk-key, hash-text('{unit-version}|{env}|{format-tag}|{file}|{source-digest}')
-      firm use-disk-cache, not(compile-memo-disabled())
+    firm source-digest, program-closure-digest(file, text, program, walked-closure)
+    flex unfiltered-known
+      like hash
+        like text
+        like boolean
+      make hash
+    firm semantic-edges
+      extract-semantic-unit-edges
+        bind walked-closure, walked-closure
+        bind program, program
+        bind target, env
+        bind known-unit-files, unfiltered-known
 
-      advance-revision(database)
-      set-query-input(database, input-key, source-digest, source-digest)
+    # Drop all walked source texts immediately before target emission
+    # so peak native heap does not hold 1,000+ raw sources alongside
+    # emitted unit buffers.
+    walked-closure.clear()
 
-      firm rust-unit-emitter, emit-rust-units
+    firm unit-version, safe-unit-version('unit')
+    firm disk-key, hash-text('{unit-version}|{env}|{format-tag}|{file}|{source-digest}')
+    firm use-disk-cache, not(compile-memo-disabled())
+    firm rust-unit-emitter, emit-rust-units
+    flex chosen-rust-units, rust-unit-emitter
 
-      flex chosen-rust-units, rust-unit-emitter
+    case input.skip-format
+      save chosen-rust-units, emit-rust-units-raw
 
-      case input.skip-format
-        save chosen-rust-units, emit-rust-units-raw
+    flex caught-unit-error, ''
+    firm compute-units-direct
+      task
+        like units-emitted
 
-      flex caught-unit-error, ''
-      firm compute-units
-        task
-          take state, like query-database
-          like dynamic
+        case use-disk-cache
+          firm store, unit-disk-store-for(input.root)
 
-          read-query-input(state, input-key)
+          sift load-entry(store, 'unit', disk-key)
+            case some
+              take cached-raw
 
-          case use-disk-cache
-            firm store, unit-disk-store-for(input.root)
+              sift decode-units-emitted(cached-raw)
+                case some
+                  take cached-units
+                  back filter-unit-edges-for-emitted(cached-units, semantic-edges)
+                case none
+                  firm cache-corrupt, 0
+            case none
+              firm cache-miss, 0
 
-            sift load-entry(store, 'unit', disk-key)
-              case some
-                take cached-raw
+        flex built-units
+          make units-emitted
+            bind main, ''
+            bind files, make list
 
-                sift decode-units-emitted(cached-raw)
-                  case some
-                    take cached-units
-                    back cached-units
-                  case none
-                    firm cache-corrupt, 0
-              case none
-                firm cache-miss, 0
+        fork
+          mark unsafe
+          firm written
+            emit-target-units
+              bind program, program
+              bind target, native-target-of(env)
+              bind prelude-of, prelude-for-units
+              bind emit-rust, chosen-rust-units
+              bind emit-swift, emit-swift-units
+              bind emit-kotlin, emit-kotlin-units
+              bind hoist-imports, hoist-kotlin-imports
 
-          flex built-units
-            make units-emitted
-              bind main, ''
-              bind files, make list
+          save built-units, filter-unit-edges-for-emitted(units-from-files(written), semantic-edges)
 
-          fork
-            mark unsafe
-            firm written
-              emit-target-units
-                bind program, program
-                bind target, native-target-of(env)
-                bind prelude-of, prelude-for-units
-                bind emit-rust, chosen-rust-units
-                bind emit-swift, emit-swift-units
-                bind emit-kotlin, emit-kotlin-units
-                bind hoist-imports, hoist-kotlin-imports
+        halt take
+          take problem
+          save caught-unit-error, '{problem}'
 
-            save built-units, units-from-files(written)
+        firm save-to-disk
+          and
+            use-disk-cache
+            is-equal(caught-unit-error, '')
+            is-above(built-units.files.length, 0)
 
-          halt take
-            take problem
-            save caught-unit-error, '{problem}'
+        case save-to-disk
+          firm store, unit-disk-store-for(input.root)
+          save-entry(store, 'unit', disk-key, encode-units-emitted(built-units))
 
-          firm save-to-disk
-            and
-              use-disk-cache
-              is-equal(caught-unit-error, '')
-              is-above(built-units.files.length, 0)
+        back built-units
 
-          case save-to-disk
-            firm store, unit-disk-store-for(input.root)
-            save-entry(store, 'unit', disk-key, encode-units-emitted(built-units))
+    flex units
+      make units-emitted
+        bind main, ''
+        bind files, make list
 
-          back built-units
-      firm outcome
-        query-memo(database, query-key, compute-units, hash-units-emitted)
-      firm units, as-units-emitted(outcome.value)
+    # One-shot CLI emits bypass indefinite process-global Salsa
+    # retention so emitted multi-MB unit buffers drop immediately.
+    fork
+      case input.one-shot
+        save units, compute-units-direct()
+      miss
+        firm database, emission-salsa-state.database
+        firm input-key, 'emit-units-input:{env}:{format-tag}:{file}'
+        firm query-key, 'emit-units-output:{env}:{format-tag}:{file}'
 
-      fork test, is-unequal(caught-unit-error, '')
-        hold
-          flex unit-errors, make list
-          push(unit-errors, caught-unit-error)
-          back
-            make emitted
-              bind ok, false
-              bind source, ''
-              bind files, make none
-              bind errors, unit-errors
-              bind warnings, warnings
+        advance-revision(database)
+        set-query-input(database, input-key, source-digest, source-digest)
+
+        firm compute-units
+          task
+            take state, like query-database
+            like dynamic
+
+            read-query-input(state, input-key)
+            back compute-units-direct()
+
+        firm outcome
+          query-memo(database, query-key, compute-units, hash-units-emitted)
+        firm memo-units, as-units-emitted(outcome.value)
+
+        save units, filter-unit-edges-for-emitted(memo-units, semantic-edges)
+
+    case is-unequal(caught-unit-error, '')
+      flex unit-errors, like list, like text
+        make list
+      unit-errors.push(caught-unit-error)
 
       back
         make emitted
-          bind ok, true
-          bind source, main-source(units)
-          bind files, make some, units
-          bind errors, make list
+          bind ok, false
+          bind source, ''
+          bind files, make none
+          bind errors, unit-errors
           bind warnings, warnings
+
+    back
+      make emitted
+        bind ok, true
+        bind source, main-source(units)
+        bind files, make some, units
+        bind errors, make list
+        bind warnings, warnings
+
+  walked-closure.clear()
 
   flex ts-source, ''
   flex source-map-json, like maybe, like text
@@ -2173,6 +2579,7 @@ task call-through-rust
         bind file, given(input.file)
         bind target, 'rust'
         bind skip-format, true
+        bind one-shot, true
 
   fork test, not(emitted.ok)
     hold
@@ -2355,7 +2762,9 @@ task write-units, mark private
 
 # node, rust, swift or kotlin: the program's source, or one file
 # per module, or built and run
-task call-native, mark private
+task call-native
+  mark async
+  mark private
   take input, like emit-call-ask
   like void
 
@@ -2408,6 +2817,44 @@ task call-native, mark private
         'term make --emit rust <file.term> --out <folder> --units'
 
   firm started, now-instant().to-epoch-milliseconds()
+  firm run-parallel-units
+    and
+      input.units
+      is-equal(target, 'rust')
+      parallel-units-enabled()
+
+  case run-parallel-units
+    firm entry-path, resolve-path(input.root, given(input.file))
+
+    case path-exists(entry-path)
+      firm parallel-graph, make-build-graph(input.root)
+      firm parallel-session, face-build-session(parallel-graph.session)
+      flex parallel-files, like list, like text
+        make list
+      parallel-files.push(entry-path)
+
+      firm parallel-stream-directory
+        path-join(project-cache-dir(input.root), 'rust-units')
+
+      fork
+        mark unsafe
+        firm parallel-summary
+          compile-rust-units-parallel
+            bind root, input.root
+            bind files, parallel-files
+            bind session-raw, parallel-session
+            bind profile, input.profile
+            bind concurrency, 0
+            bind stream-output-directory, parallel-stream-directory
+            wait true
+        firm warmed-units, parallel-summary.built
+        case is-below(warmed-units, 0)
+          firm ignore-warm-count, 0
+
+      halt take
+        take ignored-parallel-error
+        firm fallback-to-whole-emit, 0
+
   firm emitted
     emit-program
       make program-emit
@@ -2418,6 +2865,7 @@ task call-native, mark private
         bind source-map, input.source-map
         bind output-file, given(input.out)
         bind skip-format, wants-build
+        bind one-shot, true
 
   # a check error refuses: every problem drawn, nothing written,
   # exit 1
@@ -2474,6 +2922,7 @@ task build-native-units, mark private
       bind profile, input.profile
       bind unit-files, units.files
       bind unit-main, units.main
+      bind unit-edges, units.edges
   flex built, build-native-typed(asked)
 
   fork test, not(built.ok)
@@ -2594,4 +3043,4 @@ task call-emit, mark async
       call-through-rust(input, wait true)
 
     miss
-      call-native(input)
+      call-native(input, wait true)

@@ -1,0 +1,599 @@
+# Multi-crate Rust Cargo workspace regression tests:
+#
+# 1. `split-shared-body-shims` extracts runtime/shim items
+#    (`__TermBoxPool`, `__TermPool`, `TermInspectSeq`,
+#    `__TermWorkerDone`, `IntrusiveDropQueue`, docked `mod`
+#    shims), keeps entry-level `wake_hive`, `term_melt_raise`,
+#    and `term_fill_raise` non-blocking, and never corrupts
+#    function-pointer parameter types during visibility promotion
+# 2. `split-shared-body-shims` and `can-plan-multi-crate` fail
+#    closed on leaked unmarked user code and surface the exact
+#    first blocking line even when `force-multi-crate` is true
+# 3. `prepare-rust-multi-crate-plan` produces multiple parallel
+#    Cargo workspace crates (> 2 members) from explicit semantic
+#    `unit-edges` over a multi-layer module graph
+# 4. `rust-crate-target` defaults to 24
+# 5. `split-shared-body-shims` and `can-plan-multi-crate` preserve
+#    brace balance across Rust raw strings (`r"\\?\UNC\"`), char
+#    and byte literals (`'"'`, `'{'`, `'}'`, `'\\'`, `'\''`),
+#    multi-line double-quoted strings, and nested `mod` `use
+#    super::` imports while still rejecting top-level `use super::`
+#    dependencies on user types
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+  find replace-all
+
+load @term/compiler/compile/target-source
+  find file-text
+  find unit-files
+  find module-edge
+  find promote-rust-visibility
+
+load @term/compiler/compile/rust/assemble
+  find rust-runtime-crate-source
+
+load @term/compiler/compile/rust/emit
+  find new-rust-state
+  find wrap-dock-ffi-call
+  find append-float-guard-if-needed
+
+load @term/compiler/compile/rust/program
+  find emit-rust
+
+load @term/command/work/native/building
+  find split-shared-body-shims
+  find can-plan-multi-crate
+  find prepare-rust-multi-crate-plan
+  find rust-crate-target
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+
+task make-unit-entry, mark private
+  take file-name, like text
+  take body-text, like text
+  like file-text
+
+  back
+    make file-text
+      bind name, file-name
+      bind text, body-text
+
+task make-edge, mark private
+  take source-unit, like text
+  take target-unit, like text
+  like module-edge
+
+  back
+    make module-edge
+      bind from, source-unit
+      bind to, target-unit
+
+test 'split-shared-body-shims accepts runtime pools, inspect trait, worker trait, and entry glue without blocking'
+  firm shared-body
+    text
+      #[allow(unused_imports)]
+      pub use term_runtime::*;
+
+      #[allow(dead_code, clippy::vec_box)]
+      pub struct __TermBoxPool<T> \{ spare: std::cell::Cell<Option<T>>, more: std::cell::RefCell<Vec<T>> \}
+      #[allow(dead_code)]
+      impl<T> __TermBoxPool<T> \{
+          pub const fn new() -> Self \{
+              Self \{ spare: std::cell::Cell::new(None), more: std::cell::RefCell::new(Vec::new()) \}
+          \}
+      \}
+
+      struct __TermPool \{ cap: usize \}
+      impl __TermPool \{ fn cap(&self) -> usize \{ self.cap \} \}
+
+      trait TermInspectSeq \{ type Item; fn term_each(&self, f: &mut dyn FnMut(&Self::Item)); \}
+      impl<T> TermInspectSeq for Vec<T> \{ type Item = T; fn term_each(&self, f: &mut dyn FnMut(&T)) \{ for x in self.iter() \{ f(x) \} \} \}
+
+      trait __TermWorkerDone \{ fn __term_worker_done(self) -> String; \}
+      impl __TermWorkerDone for () \{ fn __term_worker_done(self) -> String \{ String::new() \} \}
+
+      #[allow(dead_code)]
+      fn __term_parallel_run(turn: fn(&[u8], i64) -> i64) -> i64 \{ turn(&[], 0) \}
+
+      mod regex \{
+          pub fn ready() -> bool \{ true \}
+      \}
+
+      pub fn wake_hive() \{
+          let _ = 0;
+      \}
+
+      fn term_melt_raise(raised: &TermException) -> Data \{
+          let _ = raised;
+          Data::Blank
+      \}
+
+      fn term_fill_raise(value: Data) -> Result<TermException, TermException> \{
+          let _ = value;
+          Err(term_fail("none"))
+      \}
+  firm split, split-shared-body-shims(shared-body)
+
+  want not(split.has-blocking-code)
+  want is-equal(split.first-blocking-line, '')
+  want split.has-shims
+  want contains(split.shims-source, 'pub struct __TermBoxPool<T>')
+  want contains(split.shims-source, 'pub struct __TermPool')
+  want contains(split.shims-source, 'pub trait TermInspectSeq')
+  want contains(split.shims-source, 'pub trait __TermWorkerDone')
+  want contains(split.shims-source, 'pub mod regex')
+  want contains(split.shims-source, 'pub fn __term_parallel_run(turn: fn(&[u8], i64) -> i64)')
+  want not(contains(split.shims-source, 'turn: pub fn('))
+  want contains(split.main-body, 'pub fn wake_hive()')
+  want not(contains(split.shims-source, 'wake_hive'))
+  want contains(split.main-body, 'fn term_melt_raise(')
+  want contains(split.main-body, 'fn term_fill_raise(')
+
+test 'split-shared-body-shims and can-plan-multi-crate fail closed with exact first blocking line on leaked user code'
+  firm leaked-shared
+    text
+      #[allow(unused_imports)]
+      pub use term_runtime::*;
+
+      #[derive(Clone)]
+      pub struct LeakedHostRecord \{ pub value: i64 \}
+  firm split, split-shared-body-shims(leaked-shared)
+
+  want split.has-blocking-code
+  want is-equal(split.first-blocking-line, 'pub struct LeakedHostRecord \{ pub value: i64 \}')
+
+  firm files, like list, like file-text
+    make list
+
+  files.push(make-unit-entry('main.rs', leaked-shared))
+  files.push(make-unit-entry('u_alpha.rs', 'fn alpha() -> i64 \{ 1 \}'))
+  files.push(make-unit-entry('u_beta.rs', 'fn beta() -> i64 \{ 2 \}'))
+
+  firm units
+    make unit-files
+      bind main, 'main.rs'
+      bind files, files
+
+  want not(can-plan-multi-crate(units, false))
+  want not(can-plan-multi-crate(units, true))
+
+test 'prepare-rust-multi-crate-plan builds parallel workspace crates from semantic unit edges'
+  firm shared-main
+    text
+      #![allow(dead_code)]
+      // __TERM_RUNTIME_START__
+      pub struct TermMap;
+      // __TERM_RUNTIME_END__
+      include!("u_base_a.rs");
+      include!("u_base_b.rs");
+      include!("u_mid_a.rs");
+      include!("u_mid_b.rs");
+      include!("u_top_a.rs");
+      include!("u_top_b.rs");
+  firm files, like list, like file-text
+    make list
+
+  files.push(make-unit-entry('main.rs', shared-main))
+  files.push(make-unit-entry('u_base_a.rs', 'pub(crate) fn base_a() -> i64 \{ 10 \}'))
+  files.push(make-unit-entry('u_base_b.rs', 'fn base_b() -> i64 \{ 20 \}'))
+  files.push(make-unit-entry('u_mid_a.rs', 'fn mid_a() -> i64 \{ base_a() + 1 \}'))
+  files.push(make-unit-entry('u_mid_b.rs', 'fn mid_b() -> i64 \{ base_b() + 2 \}'))
+  files.push(make-unit-entry('u_top_a.rs', 'fn top_a() -> i64 \{ mid_a() + base_b() \}'))
+  files.push(make-unit-entry('u_top_b.rs', 'fn top_b() -> i64 \{ mid_b() + base_a() \}'))
+
+  firm units
+    make unit-files
+      bind main, 'main.rs'
+      bind files, files
+
+  want can-plan-multi-crate(units, false)
+
+  firm semantic-edges, like list, like module-edge
+    make list
+
+  semantic-edges.push(make-edge('u_mid_a.rs', 'u_base_a.rs'))
+  semantic-edges.push(make-edge('u_mid_b.rs', 'u_base_b.rs'))
+  semantic-edges.push(make-edge('u_top_a.rs', 'u_mid_a.rs'))
+  semantic-edges.push(make-edge('u_top_a.rs', 'u_base_b.rs'))
+  semantic-edges.push(make-edge('u_top_b.rs', 'u_mid_b.rs'))
+  semantic-edges.push(make-edge('u_top_b.rs', 'u_base_a.rs'))
+
+  firm plan
+    prepare-rust-multi-crate-plan
+      bind units, units
+      bind binary, 'multi_demo'
+      bind main-suffix, 'fn main() \{ println!("\{\}", top_a() + top_b()); \}'
+      bind edges, semantic-edges
+      bind target-crate-count, 24
+
+  want plan.uses-runtime-crate
+  want is-above(plan.crates.length, 2)
+  want is-equal(plan.crates.length, 6)
+  want is-minimum(plan.parallel-waves.length, 3)
+  want is-equal(plan.edge-source, 'explicit')
+  want contains(plan.workspace-manifest, '[workspace]')
+  want contains(plan.workspace-manifest, '"term_runtime"')
+  want is-minimum(rust-crate-target(), 1)
+
+  flex promoted-base-a, false
+
+  walk plan.crates
+    take component
+    case contains(component.source, 'pub fn base_a()')
+      save promoted-base-a, true
+
+  want promoted-base-a
+
+test 'prepare-rust-multi-crate-plan augments semantic edges for compiler-synthesized form helpers'
+  firm shared-main
+    text
+      #![allow(dead_code)]
+      include!("u_data.rs");
+      include!("u_form.rs");
+      include!("u_app.rs");
+  firm files, like list, like file-text
+    make list
+
+  files.push(make-unit-entry('u_data.rs', 'pub enum Data \{ Blank \}\nfn __term_entries(v: Data) -> i64 \{ let _ = v; 1 \}'))
+  files.push(make-unit-entry('u_form.rs', 'pub struct Item \{ pub x: i64 \}\nfn __fill_item(v: Data) -> Item \{ Item \{ x: __term_entries(v) \} \}'))
+  files.push(make-unit-entry('u_app.rs', 'fn load_item(v: Data) -> Item \{ __fill_item(v) \}'))
+  files.push(make-unit-entry('main.rs', shared-main))
+
+  firm units
+    make unit-files
+      bind main, 'main.rs'
+      bind files, files
+  firm semantic-edges, like list, like module-edge
+    make list
+
+  # `u_form.rs` did not import `u_data.rs` in Term source; only
+  # `u_app.rs` imported both `u_form.rs` and `u_data.rs`.
+  semantic-edges.push(make-edge('u_app.rs', 'u_form.rs'))
+  semantic-edges.push(make-edge('u_app.rs', 'u_data.rs'))
+
+  firm plan
+    prepare-rust-multi-crate-plan
+      bind units, units
+      bind binary, 'synth_demo'
+      bind main-suffix, 'fn main() \{ let _ = load_item(Data::Blank); \}'
+      bind edges, semantic-edges
+      bind target-crate-count, 24
+
+  want is-equal(plan.crates.length, 3)
+
+  flex form-depends-on-data, false
+
+  walk plan.crates
+    take component
+    case and(contains(component.source, 'pub fn __fill_item('), is-above(component.dependencies.length, 0))
+      save form-depends-on-data, true
+
+  want form-depends-on-data
+
+test 'split-shared-body-shims preserves brace balance across Rust raw strings, char literals, multi-line strings, and nested super imports'
+  firm tricky-shims
+    text
+      #[allow(unused_imports)]
+      pub use term_runtime::*;
+
+      mod current \{
+          fn plain_path(path: std::path::PathBuf) -> String \{
+              let text = path.to_string_lossy().to_string();
+              #[cfg(windows)]
+              \{
+                  if let Some(rest) = text.strip_prefix(r"\\\\?\\UNC\\") \{
+                      return format!(r"\\\\\{\}", rest);
+                  \}
+                  if let Some(rest) = text.strip_prefix(r"\\\\?\\") \{
+                      return rest.replace('\\\\', "/");
+                  \}
+                  return text.replace('\\\\', "/");
+              \}
+              #[cfg(not(windows))]
+              text
+          \}
+
+          pub fn directory() -> String \{
+              std::env::current_dir().map(plain_path).unwrap_or_default()
+          \}
+      \}
+
+      mod json \{
+          pub fn quote(text: &str) -> String \{
+              let mut out = String::new();
+              out.push('"');
+              out.push('\{');
+              for byte in text.as_bytes() \{
+                  match *byte \{
+                      b'"' => out.push_str("\\\\\\""),
+                      b'\\\\' => out.push_str("\\\\\\\\"),
+                      b'\\'' => out.push('\\''),
+                      _ => out.push(*byte as char),
+                  \}
+              \}
+              out.push('\}');
+              out.push('"');
+              out
+          \}
+      \}
+
+      mod cask \{
+          fn quote(text: &str) -> String \{ text.to_string() \}
+
+          fn bridge_shim(post: &str) -> String \{
+              format!(
+                  "(function () \{\{\\n\\
+                    var term = \{\{ post: function () \{\{ \{post\} \}\} \}\};\\n\\
+                  \}\})();\\n"
+              )
+          \}
+
+          mod imp \{
+              use super::\{bridge_shim, quote\};
+
+              pub fn ready() -> String \{
+                  quote(&bridge_shim("ok"))
+              \}
+          \}
+      \}
+  want contains(tricky-shims, 'UNC\\")')
+  want contains(tricky-shims, 'out.push(\'"\')')
+  want contains(tricky-shims, 'out.push(\'\{\')')
+
+  firm split, split-shared-body-shims(tricky-shims)
+
+  want not(split.has-blocking-code)
+  want is-equal(split.first-blocking-line, '')
+  want split.has-shims
+  want contains(split.shims-source, 'pub mod current')
+  want contains(split.shims-source, 'pub fn directory() -> String')
+  want contains(split.shims-source, 'pub mod json')
+  want contains(split.shims-source, 'pub mod cask')
+  want not(contains(split.main-body, 'pub fn directory()'))
+
+  firm files, like list, like file-text
+    make list
+
+  files.push(make-unit-entry('main.rs', '{tricky-shims}\n\ninclude!("u_env.rs");\ninclude!("u_app.rs");\n'))
+  files.push(make-unit-entry('u_env.rs', 'fn directory_text() -> String \{ current::directory() \}'))
+  files.push(make-unit-entry('u_app.rs', 'fn run_app() -> String \{ json::quote(&directory_text()) \}'))
+
+  firm units
+    make unit-files
+      bind main, 'main.rs'
+      bind files, files
+
+  want can-plan-multi-crate(units, false)
+  want can-plan-multi-crate(units, true)
+
+  firm user-dep-shim
+    text
+      #[allow(unused_imports)]
+      pub use term_runtime::*;
+
+      mod custom_bridge \{
+          use super::UserRecord;
+
+          pub fn wrap(value: UserRecord) -> UserRecord \{ value \}
+      \}
+  firm blocked, split-shared-body-shims(user-dep-shim)
+
+  want blocked.has-blocking-code
+  want is-equal(blocked.first-blocking-line, 'pub mod custom_bridge \{')
+
+task emit-failure-callback, mark private
+  take reason, like text
+  like boolean
+
+  halt '{reason}'
+
+test 'promote-rust-visibility promotes top-level thread_local statics across crates without touching function locals'
+  firm raw-unit
+    text
+      thread_local! \{ static MODULE_CATEGORY_NAMES: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new()); \}
+      thread_local! \{ #[allow(dead_code)] static __TERM_CATCHING: std::cell::Cell<bool> = const \{ std::cell::Cell::new(false) \}; \}
+      thread_local! \{
+          static MODULE_FOLD_TABLE: std::cell::Cell<i64> = const \{ std::cell::Cell::new(0) \};
+      \}
+      thread_local! \{ pub static ALREADY_PUBLIC: std::cell::Cell<i64> = const \{ std::cell::Cell::new(1) \}; \}
+      fn helper() -> i64 \{
+          thread_local! \{ static __CAP_CACHE: std::cell::Cell<i64> = const \{ std::cell::Cell::new(2) \}; \}
+          __CAP_CACHE.with(|cell| cell.get())
+      \}
+  firm promoted, promote-rust-visibility(raw-unit)
+
+  want contains(promoted, 'thread_local! \{ pub static MODULE_CATEGORY_NAMES:')
+  want contains(promoted, 'thread_local! \{ #[allow(dead_code)] pub static __TERM_CATCHING:')
+  want contains(promoted, '    pub static MODULE_FOLD_TABLE:')
+  want contains(promoted, 'thread_local! \{ pub static ALREADY_PUBLIC:')
+  want not(contains(promoted, 'pub pub static'))
+  want contains(promoted, '    thread_local! \{ static __CAP_CACHE:')
+  want not(contains(promoted, 'pub static __CAP_CACHE'))
+
+  firm shared-thread-local
+    text
+      #[allow(unused_imports)]
+      pub use term_runtime::*;
+
+      thread_local! \{ #[allow(dead_code)] static __TERM_JOB_RAISED: std::cell::RefCell<Option<TermException>> = const \{ std::cell::RefCell::new(None) \}; \}
+  firm split, split-shared-body-shims(shared-thread-local)
+
+  want not(split.has-blocking-code)
+  want contains(split.shims-source, 'pub static __TERM_JOB_RAISED:')
+
+test 'TermFloatStateGuard is exported from term_runtime and never duplicated per unit'
+  firm runtime-source, rust-runtime-crate-source()
+
+  want contains(runtime-source, 'pub struct TermFloatStateGuard')
+  want contains(runtime-source, 'pub fn enter() -> Self')
+  want contains(runtime-source, 'impl Drop for TermFloatStateGuard')
+
+  flex rust-state, new-rust-state()
+  firm guarded-call, wrap-dock-ffi-call('foreign_math::step(value)', rust-state)
+  firm unit-one, append-float-guard-if-needed('fn first(value: i64) -> i64 \{ {guarded-call} \}', rust-state)
+  firm unit-two, append-float-guard-if-needed('fn second() -> i64 \{ 1 \}', rust-state)
+
+  want contains(guarded-call, 'TermFloatStateGuard::enter()')
+  want not(contains(unit-one, 'struct TermFloatStateGuard'))
+  want not(contains(unit-two, 'struct TermFloatStateGuard'))
+
+test 'caught-prop and caught-prop-by-key dispatch via prop_reader without cross-crate exception downcasts'
+  firm exception-program
+    role term
+      load @term/base/exception
+        find exception
+
+      form alpha-failure
+        like exception
+          bind note, 'alpha failed'
+          link detail, like text
+
+      form beta-failure
+        like exception
+          bind note, 'beta failed'
+          link detail, like text
+          link retries, like number
+
+      task raise-alpha
+        like number
+        halt alpha-failure
+          bind detail, 'from-alpha'
+
+      task raise-beta
+        like number
+        halt beta-failure
+          bind detail, 'from-beta'
+          bind retries, 3
+
+      task read-static-prop
+        like text
+        flex answer, ''
+        fork
+          mark unsafe
+          flex value, raise-alpha()
+          save answer, 'ok'
+        halt take
+          take problem
+          save answer, problem.link.detail
+        back answer
+
+      task read-dynamic-prop
+        take prop-key, like text
+        like text
+        flex answer, ''
+        fork
+          mark unsafe
+          flex value, raise-beta()
+          save answer, 'ok'
+        halt take
+          take problem
+          flex dynamic-value, problem.link.\{prop-key\}
+          sift dynamic-value
+            case text
+              save answer, dynamic-value
+            miss
+              save answer, 'other'
+        back answer
+
+  firm compiled
+    compile-text exception-program
+      make compile-choice
+        bind file, 'caught-prop-reader.term'
+        bind stdlib, 'rust'
+        bind env, 'rust'
+
+  want compiled.ok
+
+  flex no-wake, make list
+  firm rust-code, emit-rust(compiled.program, no-wake, true, emit-failure-callback)
+  firm compact-rust, replace-all(replace-all(rust-code, '\n', ''), ' ', '')
+  firm runtime-source, rust-runtime-crate-source()
+
+  want contains(runtime-source, 'pub prop_reader: fn(&dyn std::any::Any, &str)')
+  want contains(runtime-source, 'pub fn __term_no_kink_prop')
+  want contains(compact-rust, '(__carrier.prop_reader)(&*__carrier.base,"detail")')
+  want contains(compact-rust, '(__carrier.prop_reader)(&*__carrier.base,&__key)')
+  want contains(rust-code, 'prop_reader: |__base: &dyn std::any::Any, __key: &str|')
+  want not(contains(rust-code, '__carrier.base.downcast_ref::<AlphaFailure>()'))
+  want not(contains(rust-code, '__carrier.base.downcast_ref::<BetaFailure>()'))
+
+test 'sift arm boxed-variant destructuring shadowing a borrowed str parameter emits &name at borrowed call sites'
+  firm shadow-program
+    role term
+      load @term/base/list
+        find list
+
+      form syntax-node
+        case leaf
+        case func
+          link name, like text
+          link body, like list, like syntax-node
+          link exported, like boolean
+          link arity, like number
+
+      task check-label
+        take label, like text
+        like boolean
+        flex matched, false
+        case is-equal(label, 'ok')
+          save matched, true
+        case is-equal(label, 'yes')
+          save matched, true
+        case is-equal(label, 'ready')
+          save matched, true
+        case is-equal(label, 'done')
+          save matched, true
+        case is-equal(label, 'pass')
+          save matched, true
+        back matched
+
+      task inspect-node
+        take node, like syntax-node
+        take name, like text
+        take sink, like list, like syntax-node
+        like boolean
+        sink.push(node)
+        sift node
+          case func
+            back check-label(name)
+          case leaf
+            back check-label(name)
+
+      task main
+        flex sink, like list, like syntax-node
+          make list
+        flex body, like list, like syntax-node
+          make list
+        firm item
+          make func
+            bind name, 'ok'
+            bind body, body
+            bind exported, true
+            bind arity, 1
+        firm hit, inspect-node(item, 'yes', sink)
+        case hit
+          firm done, 1
+
+  firm compiled
+    compile-text shadow-program
+      make compile-choice
+        bind file, 'sift-shadow-borrow.term'
+        bind stdlib, 'rust'
+        bind env, 'rust'
+
+  want compiled.ok
+
+  flex no-wake, make list
+  firm rust-code, emit-rust(compiled.program, no-wake, false, emit-failure-callback)
+
+  want contains(rust-code, 'fn inspect_node(')
+  want contains(rust-code, 'fn check_label(label: &str)')
+  want contains(rust-code, 'name: &str')
+  want contains(rust-code, 'check_label(&name)')
+  want contains(rust-code, 'check_label(name)')

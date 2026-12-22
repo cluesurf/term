@@ -159,6 +159,7 @@ load ./names
   find rust-char
   find json-text
   find rust-inspect-of
+  find rust-prop-reader-expr
   find fill-of
   find melt-of
   find collect-vars
@@ -1157,76 +1158,6 @@ task is-dock-ffi-callee
 
     miss back false
 
-task rust-float-state-guard-definition
-  like text
-
-  back
-    role rust
-      #[allow(dead_code)]
-      struct TermFloatStateGuard {
-          #[cfg(target_arch = "x86_64")]
-          saved_state: u32,
-          #[cfg(target_arch = "aarch64")]
-          saved_state: u64,
-      }
-
-      impl TermFloatStateGuard {
-          #[inline]
-          #[allow(dead_code)]
-          fn enter() -> Self {
-              #[cfg(target_arch = "x86_64")]
-              {
-                  let mut saved_state: u32 = 0;
-                  unsafe {
-                      core::arch::asm!(
-                          "stmxcsr [{}]",
-                          in(reg) &mut saved_state,
-                          options(nostack, preserves_flags),
-                      );
-                  }
-                  Self { saved_state }
-              }
-              #[cfg(target_arch = "aarch64")]
-              {
-                  let saved_state: u64;
-                  unsafe {
-                      core::arch::asm!(
-                          "mrs {}, fpcr",
-                          out(reg) saved_state,
-                          options(nomem, nostack, preserves_flags),
-                      );
-                  }
-                  Self { saved_state }
-              }
-              #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-              {
-                  Self {}
-              }
-          }
-      }
-
-      impl Drop for TermFloatStateGuard {
-          #[inline]
-          fn drop(&mut self) {
-              #[cfg(target_arch = "x86_64")]
-              unsafe {
-                  core::arch::asm!(
-                      "ldmxcsr [{}]",
-                      in(reg) &self.saved_state,
-                      options(nostack, preserves_flags),
-                  );
-              }
-              #[cfg(target_arch = "aarch64")]
-              unsafe {
-                  core::arch::asm!(
-                      "msr fpcr, {}",
-                      in(reg) self.saved_state,
-                      options(nomem, nostack, preserves_flags),
-                  );
-              }
-          }
-      }
-
 task wrap-dock-ffi-call
   take call-expression, like text
   take st, like rust-state
@@ -1235,20 +1166,13 @@ task wrap-dock-ffi-call
   save st.float-guard-used, true
   back '\{ let _term_fp_guard = TermFloatStateGuard::enter(); {call-expression} \}'
 
+# `TermFloatStateGuard` is emitted once in the shared `term_runtime`
+# prelude (`rust/assemble.term`) so every crate in a multi-crate
+# Cargo workspace imports it without per-unit duplicate definitions.
 task append-float-guard-if-needed
   take emitted, like text
   take st, like rust-state
   like text
-
-  fork test
-    and
-      st.float-guard-used
-      not(st.float-guard-emitted)
-    hold
-      save st.float-guard-emitted, true
-      flex definition, rust-float-state-guard-definition()
-
-      back '{emitted}\n\n{definition}'
 
   back emitted
 
@@ -8050,73 +7974,69 @@ task caught-prop
   like text
   mark private
 
-  flex arms, make list
+  flex found-prop, false
   flex spelled, ''
 
   walk facts.exception-forms.keys()
     take form
 
-    fork test, facts.record-fields.has(form)
-      hold
-        walk facts.record-fields.get(form)
-          take field
+    case facts.record-fields.has(form)
+      walk facts.record-fields.get(form)
+        take field
 
-          fork test, is-equal(field.name, 'link')
-            hold
-              flex link-form, named-of make some, field.type
+        case is-equal(field.name, 'link')
+          flex link-form, named-of(make some, field.type)
 
-              fork test, facts.record-fields.has(link-form)
-                hold
-                  walk facts.record-fields.get(link-form)
-                    take inner
+          case facts.record-fields.has(link-form)
+            walk facts.record-fields.get(link-form)
+              take inner
 
-                    fork test, is-equal(inner.name, prop)
-                      hold
-                        flex this
-                          spell
-                            make some, inner.type
-                            facts
+              case is-equal(inner.name, prop)
+                flex this
+                  spell
+                    make some, inner.type
+                    facts
 
-                        fork test
-                          or
-                            is-equal(spelled, '')
-                            is-equal(spelled, this)
-                          hold
-                            save spelled, this
+                case or(is-equal(spelled, ''), is-equal(spelled, this))
+                  save spelled, this
+                  save found-prop, true
 
-                            push arms
-                              'if let Some(__raised) = __carrier.base.downcast_ref::<{pascal(form)}\>() \{ __raised.link.{snake(prop)}.clone() \}'
+  case not(found-prop)
+    halt 'no exception the program raises has a prop "{prop}" on its link'
 
-  fork test, is-equal(spelled, 'String')
-    hold
-      push arms
-        'if let Some(__map) = __carrier.link.downcast_ref::<std::collections::HashMap<String, String>>() \{ __map.get("{prop}").cloned().unwrap_or_default() \}'
+  flex arms, like list, like text
+    make list
+  firm prop-key, json-text(prop)
 
-  fork test, is-equal(arms.length, 0)
-    hold
-      halt 'no exception the program raises has a prop "{prop}" on its link'
+  fork
+    case is-equal(spelled, 'std::rc::Rc<dyn std::any::Any>')
+      arms.push
+        'if let std::option::Option::Some(__val) = (__carrier.prop_reader)(&*__carrier.base, {prop-key}) \{ __val \}'
+    miss
+      arms.push
+        'if let std::option::Option::Some(__val) = (__carrier.prop_reader)(&*__carrier.base, {prop-key}).and_then(|__v| __v.downcast_ref::<{spelled}\>().cloned()) \{ __val \}'
+
+  case is-equal(spelled, 'String')
+    arms.push
+      'if let std::option::Option::Some(__map) = __carrier.link.downcast_ref::<std::collections::HashMap<String, String>>() \{ __map.get({prop-key}).cloned().unwrap_or_default() \}'
 
   flex empty, 'Default::default()'
+  firm has-default
+    or
+      is-equal(spelled, 'String')
+      is-equal(spelled, 'i64')
+      is-equal(spelled, 'f64')
+      is-equal(spelled, 'bool')
 
-  fork test
-    not
-      or
-        or
-          is-equal(spelled, 'String')
-          is-equal(spelled, 'i64')
-        or
-          is-equal(spelled, 'f64')
-          is-equal(spelled, 'bool')
-    hold
-      save empty, 'panic!("defect: the caught exception has no prop {prop}")'
+  case not(has-default)
+    save empty, 'panic!("defect: the caught exception has no prop {prop}")'
 
   back '(\{ let __carrier = &{carrier}; {join-texts(arms, ' else ')} else \{ {empty} \} \})'
 
 # one prop of a caught value's link named at run time,
-# `problem/link/{key}`: the same forms, the prop found by its
-# name. Its type depends on the form raised, so the answer is
-# the boxed dynamic. No such prop reads null, as it reads
-# undefined on TypeScript
+# `problem/link/{key}`: reads through the carrier's raise-site
+# `prop_reader` function pointer so lower crates never reference
+# unrelated exception form types
 task caught-prop-by-key
   take carrier, like text
   take key, like text
@@ -8126,46 +8046,8 @@ task caught-prop-by-key
 
   flex boxed, 'std::rc::Rc<dyn std::any::Any>'
   flex absent, '(std::rc::Rc::new(()) as {boxed})'
-  flex arms, make list
 
-  walk facts.exception-forms.keys()
-    take form
-
-    fork test, facts.record-fields.has(form)
-      hold
-        walk facts.record-fields.get(form)
-          take field
-
-          fork test, is-equal(field.name, 'link')
-            hold
-              flex link-form, named-of make some, field.type
-
-              fork test, facts.record-fields.has(link-form)
-                hold
-                  flex props, make list
-
-                  walk facts.record-fields.get(link-form)
-                    take inner
-
-                    flex held, '__raised.link.{snake(inner.name)}.clone()'
-                    flex inner-kind, kind-of make some, inner.type
-
-                    fork test
-                      and
-                        is-unequal(inner-kind, 'unknown')
-                        is-unequal(inner-kind, 'dynamic')
-                      hold
-                        save held, '(std::rc::Rc::new({held}) as {boxed})'
-
-                    push(props, '"{inner.name}" => {held},')
-
-                  push arms
-                    'if let Some(__raised) = __carrier.base.downcast_ref::<{pascal(form)}\>() \{ match __key.as_str() \{ {join-texts(props, ' ')} _ => {absent} \} \}'
-
-  push arms
-    'if let Some(__map) = __carrier.link.downcast_ref::<std::collections::HashMap<String, String>>() \{ match __map.get(&__key) \{ Some(__found) => (std::rc::Rc::new(__found.clone()) as {boxed}), None => {absent} \} \}'
-
-  back '(\{ let __carrier = &{carrier}; let __key = ({key}).to_string(); {join-texts(arms, ' else ')} else \{ {absent} \} \})'
+  back '(\{ let __carrier = &{carrier}; let __key = ({key}).to_string(); if let std::option::Option::Some(__found) = (__carrier.prop_reader)(&*__carrier.base, &__key) \{ __found \} else if let std::option::Option::Some(__map) = __carrier.link.downcast_ref::<std::collections::HashMap<String, String>>() \{ match __map.get(&__key) \{ std::option::Option::Some(__found) => (std::rc::Rc::new(__found.clone()) as {boxed}), std::option::Option::None => {absent} \} \} else \{ {absent} \} \})'
 
 task emit-member
   take node, like expression
@@ -8984,6 +8866,148 @@ task shadow-cells
       save st.cell-vars, copy
 
   back previous
+
+form rust-local-binding-scope
+  link borrowed-names
+    like hash
+      like text
+      like boolean
+  link slice-names
+    like hash
+      like text
+      like boolean
+  link lent-names
+    like hash
+      like text
+      like text
+  link owned-names
+    like hash
+      like text
+      like boolean
+  link owned-maps
+    like hash
+      like text
+      like boolean
+  link stack-names
+    like hash
+      like text
+      like boolean
+
+# remove outer borrowed/slice/lent/owned/map/stack tags for
+# names rebound by a match arm, loop item, or catch clause,
+# returning the outer maps for restoration after the inner block
+task shadow-local-bindings
+  take names, like list, like text
+  take st, like rust-state
+  like rust-local-binding-scope
+  mark private
+
+  firm scope
+    make rust-local-binding-scope
+      bind borrowed-names, st.borrowed-names
+      bind slice-names, st.slice-names
+      bind lent-names, st.lent-names
+      bind owned-names, st.owned-names
+      bind owned-maps, st.owned-maps
+      bind stack-names, st.stack-names
+
+  flex hit-borrowed, false
+  flex hit-slice, false
+  flex hit-lent, false
+  flex hit-owned, false
+  flex hit-owned-map, false
+  flex hit-stack, false
+
+  walk names
+    take name
+
+    case is-unequal(name, '')
+      case st.borrowed-names.has(name)
+        save hit-borrowed, true
+      case st.slice-names.has(name)
+        save hit-slice, true
+      case st.lent-names.has(name)
+        save hit-lent, true
+      case st.owned-names.has(name)
+        save hit-owned, true
+      case st.owned-maps.has(name)
+        save hit-owned-map, true
+      case st.stack-names.has(name)
+        save hit-stack, true
+
+  case hit-borrowed
+    flex next-borrowed, copy-flags(st.borrowed-names)
+
+    walk names
+      take name
+      case is-unequal(name, '')
+        next-borrowed.delete(name)
+
+    save st.borrowed-names, next-borrowed
+
+  case hit-slice
+    flex next-slice, copy-flags(st.slice-names)
+
+    walk names
+      take name
+      case is-unequal(name, '')
+        next-slice.delete(name)
+
+    save st.slice-names, next-slice
+
+  case hit-lent
+    flex next-lent, copy-texts(st.lent-names)
+
+    walk names
+      take name
+      case is-unequal(name, '')
+        next-lent.delete(name)
+
+    save st.lent-names, next-lent
+
+  case hit-owned
+    flex next-owned, copy-booleans(st.owned-names)
+
+    walk names
+      take name
+      case is-unequal(name, '')
+        next-owned.delete(name)
+
+    save st.owned-names, next-owned
+
+  case hit-owned-map
+    flex next-owned-maps, copy-flags(st.owned-maps)
+
+    walk names
+      take name
+      case is-unequal(name, '')
+        next-owned-maps.delete(name)
+
+    save st.owned-maps, next-owned-maps
+
+  case hit-stack
+    flex next-stack, copy-flags(st.stack-names)
+
+    walk names
+      take name
+      case is-unequal(name, '')
+        next-stack.delete(name)
+
+    save st.stack-names, next-stack
+
+  back scope
+
+task restore-local-bindings
+  take scope, like rust-local-binding-scope
+  take st, like rust-state
+  mark private
+
+  save st.borrowed-names, scope.borrowed-names
+  save st.slice-names, scope.slice-names
+  save st.lent-names, scope.lent-names
+  save st.owned-names, scope.owned-names
+  save st.owned-maps, scope.owned-maps
+  save st.stack-names, scope.stack-names
 
 task emit-closure
   take node, like expression
@@ -12420,7 +12444,7 @@ task host-check
     'let __link: std::collections::HashMap<String, String> = [("thing".to_string(), "host value".to_string()), ("path".to_string(), "{name}".to_string()), ("reason".to_string(), format!("is \{\} where {wanted} belongs", __found))].into_iter().collect();'
 
   flex raised
-    'let __raised = TermException(Box::new(TermRaised \{ host: "@term/data".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: 0, mark: 400, link: std::rc::Rc::new(__link), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "" \}));'
+    'let __raised = TermException(Box::new(TermRaised \{ host: "@term/data".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: 0, mark: 400, link: std::rc::Rc::new(__link), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "", prop_reader: __term_no_kink_prop \}));'
 
   # the value as the host gave it: boxed (`Rc<dyn Any>`) or,
   # from a module Rust types, already concrete, so both are read
@@ -14184,10 +14208,11 @@ task told
 task carrier-of-raised
   take rendered, like text
   take kind, like text
+  take prop-reader, like text
   like text
   mark private
 
-  back '\{ let raised = {rendered}; TermException(Box::new(TermRaised \{ host: raised.host.clone(), form: raised.form.clone(), note: raised.note.clone(), code: raised.code.clone(), time: raised.time, mark: raised.mark, link: std::rc::Rc::new(raised.link.clone()), base: std::rc::Rc::new(raised), flow: Vec::new(), kind: {json-text(kind)} \})) \}'
+  back '\{ let raised = {rendered}; TermException(Box::new(TermRaised \{ host: raised.host.clone(), form: raised.form.clone(), note: raised.note.clone(), code: raised.code.clone(), time: raised.time, mark: raised.mark, link: std::rc::Rc::new(raised.link.clone()), base: std::rc::Rc::new(raised), flow: Vec::new(), kind: {json-text(kind)}, prop_reader: {prop-reader} \})) \}'
 
 # the raised form's identity, `''` for a raise that names no
 # declared form (item term-self-host-001-1942)
@@ -14237,19 +14262,27 @@ task emit-throw
           note-clone(expression-type(throw-value), st, facts)
 
           flex exception, false
+          flex exception-form-name, ''
 
           sift throw-value
             case record
               take name, name record-name
               save exception, facts.exception-forms.has(record-name)
-            miss flex nothing, 0
+              save exception-form-name, record-name
+            miss
+              firm idle, 0
 
-          fork test, exception
-            hold
-              save carrier
-                told
-                  carrier-of-raised(emit-expr(throw-value, st, facts), rust-raise-identity(node))
-                  facts
+          fork
+            case exception
+              firm prop-reader
+                rust-prop-reader-expr(exception-form-name, facts.record-fields)
+              firm raised-carrier
+                carrier-of-raised
+                  bind rendered, emit-expr(throw-value, st, facts)
+                  bind kind, rust-raise-identity(node)
+                  bind prop-reader, prop-reader
+
+              save carrier, told(raised-carrier, facts)
             miss
               save carrier, '({emit-expr(throw-value, st, facts)}).clone()'
 
@@ -14509,11 +14542,15 @@ task emit-guard
 
           st.caught-names.set(clause.name, true)
 
-          flex catch-shadow, make list
-          push(catch-shadow, clause.name)
+          flex catch-shadow, like list, like text
+            make list
+
+          catch-shadow.push(clause.name)
 
           flex outer-cells, shadow-cells(catch-shadow, st)
+          firm outer-bindings, shadow-local-bindings(catch-shadow, st)
           flex handler-body, emit-block(clause.body, add(depth, 2), st, facts)
+          restore-local-bindings(outer-bindings, st)
           save st.cell-vars, outer-cells
 
           fork test, not(had-caught)
@@ -15435,9 +15472,6 @@ task emit-seq-for-each
         hold
           save lent-as, st.lent-names.get(walked-name)
 
-      flex outer-lent, st.lent-names
-      flex outer-owned, st.owned-names
-
       # an inner list of a list of lists that owns it, only read
       # in the walk: read in place when iterated by reference
       flex inner, facts.owns-inner-walk(node)
@@ -15460,163 +15494,132 @@ task emit-seq-for-each
       # cell it failed rustc (E0599 no method `borrow` on
       # `&Vec<&str>`, printer.tree fail-raised-run and the
       # lowered console's run, term-self-host-001-1873)
-      fork test, is-caught-flow(for-each-iterable)
-        hold
-          flex frames, member-path(for-each-iterable, st, facts)
-          flex each, '__item in {frames}.iter()'
+      case is-caught-flow(for-each-iterable)
+        flex frames, member-path(for-each-iterable, st, facts)
+        flex each, '__item in {frames}.iter()'
 
-          fork test, has-index
-            hold
-              save each, '(__at, __item) in {frames}.iter().enumerate()'
+        case has-index
+          save each, '(__at, __item) in {frames}.iter().enumerate()'
 
-          clear-loop-item(for-each-item, outer-lent, outer-owned, st)
+        flex outer-cells, shadow-cells(loop-cell-shadows, st)
+        firm outer-bindings, shadow-local-bindings(loop-cell-shadows, st)
+        flex walked, emit-block(for-each-body, add(depth, 1), st, facts)
+        restore-local-bindings(outer-bindings, st)
+        save st.cell-vars, outer-cells
 
-          flex outer-cells, shadow-cells(loop-cell-shadows, st)
-          flex walked, emit-block(for-each-body, add(depth, 1), st, facts)
-          save st.cell-vars, outer-cells
+        flex loop-lines, like list, like text
+          make list
 
-          restore-loop-scope(outer-lent, outer-owned, st)
+        loop-lines.push('{named}for {each} \{')
+        loop-lines.push
+          '{pad(add(depth, 1))}let {item-mut}{vname(for-each-item)} = __item.to_string(); {index}'
+        loop-lines.push('{trace-line}{budget}{walked}')
+        loop-lines.push('{pad(depth)}\}')
 
-          flex loop-lines, make list
-
-          push(loop-lines, '{named}for {each} \{')
-
-          push loop-lines
-            '{pad(add(depth, 1))}let {item-mut}{vname(for-each-item)} = __item.to_string(); {index}'
-
-          push(loop-lines, '{trace-line}{budget}{walked}')
-          push(loop-lines, '{pad(depth)}\}')
-
-          back join-texts(loop-lines, '\n')
+        back join-texts(loop-lines, '\n')
 
       flex path, owned-path(for-each-iterable, facts)
-
-      fork test
+      firm iter-walk
         or
           and
             or(is-equal(lent-as, 'read'), untouched)
             is-unequal(walked-name, '')
           path
-        hold
-          flex source, ''
 
-          fork test, is-unequal(walked-name, '')
-            hold
-              save source, vname(walked-name)
-            miss
-              save source, member-path(for-each-iterable, st, facts)
+      case iter-walk
+        flex source, ''
 
-          flex each, '__item in {source}.iter()'
+        fork
+          case is-unequal(walked-name, '')
+            save source, vname(walked-name)
+          miss
+            save source, member-path(for-each-iterable, st, facts)
 
-          fork test, has-index
-            hold
-              save each, '(__at, __item) in {source}.iter().enumerate()'
+        flex each, '__item in {source}.iter()'
 
-          # an item only handed to tasks that take it borrowed,
-          # or read for a field, is the element by reference
-          flex by-ref, inner
+        case has-index
+          save each, '(__at, __item) in {source}.iter().enumerate()'
 
-          fork test, and(not(by-ref), is-unequal(element, '*__item'))
-            hold
-              save by-ref, only-borrowed(for-each-body, for-each-item, facts)
+        # an item only handed to tasks that take it borrowed,
+        # or read for a field, is the element by reference
+        flex by-ref, inner
 
-          fork test, item-written
-            hold
-              save by-ref, false
+        case and(not(by-ref), is-unequal(element, '*__item'))
+          save by-ref, only-borrowed(for-each-body, for-each-item, facts)
 
-          flex outer-borrowed, st.borrowed-names
+        case item-written
+          save by-ref, false
 
-          fork test, and(by-ref, not(inner))
-            hold
-              flex widened, copy-flags(st.borrowed-names)
+        firm outer-bindings, shadow-local-bindings(loop-cell-shadows, st)
 
-              widened.set(for-each-item, true)
+        case and(by-ref, not(inner))
+          flex widened, copy-flags(st.borrowed-names)
 
-              save st.borrowed-names, widened
+          widened.set(for-each-item, true)
+          save st.borrowed-names, widened
 
-          fork test, and(inner, by-ref)
-            hold
-              flex next-lent, copy-texts(outer-lent)
+        case and(inner, by-ref)
+          flex next-lent, copy-texts(st.lent-names)
 
-              next-lent.set(for-each-item, 'read')
+          next-lent.set(for-each-item, 'read')
+          save st.lent-names, next-lent
 
-              save st.lent-names, next-lent
+          case is-unequal(lent-as, 'read')
+            flex next-owned, copy-flags(st.owned-names)
 
-              fork test, is-unequal(lent-as, 'read')
-                hold
-                  flex next-owned, copy-flags(outer-owned)
+            next-owned.set(for-each-item, false)
+            save st.owned-names, next-owned
 
-                  next-owned.set(for-each-item, false)
+        flex outer-cells, shadow-cells(loop-cell-shadows, st)
+        flex walked, emit-block(for-each-body, add(depth, 1), st, facts)
+        save st.cell-vars, outer-cells
+        restore-local-bindings(outer-bindings, st)
 
-                  save st.owned-names, next-owned
-            miss
-              clear-loop-item(for-each-item, outer-lent, outer-owned, st)
+        flex bound, element
 
-          flex outer-cells, shadow-cells(loop-cell-shadows, st)
-          flex walked, emit-block(for-each-body, add(depth, 1), st, facts)
-          save st.cell-vars, outer-cells
+        case by-ref
+          save bound, '__item'
 
-          restore-loop-scope(outer-lent, outer-owned, st)
+        flex loop-lines, like list, like text
+          make list
 
-          save st.borrowed-names, outer-borrowed
-          flex bound, element
+        loop-lines.push('{named}for {each} \{')
+        loop-lines.push
+          '{pad(add(depth, 1))}let {item-mut}{vname(for-each-item)} = {bound}; {index}'
+        loop-lines.push('{trace-line}{budget}{walked}')
+        loop-lines.push('{pad(depth)}\}')
 
-          fork test, by-ref
-            hold
-              save bound, '__item'
-
-          flex loop-lines, make list
-
-          push(loop-lines, '{named}for {each} \{')
-
-          push loop-lines
-            '{pad(add(depth, 1))}let {item-mut}{vname(for-each-item)} = {bound}; {index}'
-
-          push(loop-lines, '{trace-line}{budget}{walked}')
-          push(loop-lines, '{pad(depth)}\}')
-
-          back join-texts(loop-lines, '\n')
+        back join-texts(loop-lines, '\n')
 
       # the element at `__at` of a list's storage, copied or
       # cloned out, each read its own statement
       flex suffix, '.clone()'
 
-      fork test, is-equal(element, '*__item')
-        hold
-          save suffix, ''
+      case is-equal(element, '*__item')
+        save suffix, ''
 
       # a list lent for writing is walked by position on the Vec
       # itself
-      fork test
-        and
-          is-equal(lent-as, 'write')
-          is-unequal(walked-name, '')
-        hold
-          flex list, vname(walked-name)
+      case and(is-equal(lent-as, 'write'), is-unequal(walked-name, ''))
+        flex list, vname(walked-name)
+        flex outer-cells, shadow-cells(loop-cell-shadows, st)
+        firm outer-bindings, shadow-local-bindings(loop-cell-shadows, st)
+        flex walked-body, emit-block(for-each-body, add(depth, 1), st, facts)
+        restore-local-bindings(outer-bindings, st)
+        save st.cell-vars, outer-cells
 
-          clear-loop-item(for-each-item, outer-lent, outer-owned, st)
-
-          flex outer-cells, shadow-cells(loop-cell-shadows, st)
-          flex walked-body, emit-block(for-each-body, add(depth, 1), st, facts)
-          save st.cell-vars, outer-cells
-
-          restore-loop-scope(outer-lent, outer-owned, st)
-          back '\{ let mut __at: usize = 0; {named}while __at < {list}.len() \{ let {item-mut}{vname(for-each-item)} = {list}[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}'
+        back '\{ let mut __at: usize = 0; {named}while __at < {list}.len() \{ let {item-mut}{vname(for-each-item)} = {list}[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}'
 
       flex walked, emit-expr(for-each-iterable, st, facts)
       flex bind-iter, needs-target-temp(for-each-iterable, st, facts)
-
-      clear-loop-item(for-each-item, outer-lent, outer-owned, st)
-
       flex outer-cells, shadow-cells(loop-cell-shadows, st)
+      firm outer-bindings, shadow-local-bindings(loop-cell-shadows, st)
       flex walked-body, emit-block(for-each-body, add(depth, 1), st, facts)
+      restore-local-bindings(outer-bindings, st)
       save st.cell-vars, outer-cells
 
-      restore-loop-scope(outer-lent, outer-owned, st)
-
-      fork test, bind-iter
-        hold
-          back '\{ let __iter = ({walked}).clone(); let mut __at: usize = 0; {named}while __at < __iter.borrow().len() \{ let {item-mut}{vname(for-each-item)} = __iter.borrow()[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}'
+      case bind-iter
+        back '\{ let __iter = ({walked}).clone(); let mut __at: usize = 0; {named}while __at < __iter.borrow().len() \{ let {item-mut}{vname(for-each-item)} = __iter.borrow()[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}'
 
       back '\{ let __iter = &({walked}); let mut __at: usize = 0; {named}while __at < __iter.borrow().len() \{ let {item-mut}{vname(for-each-item)} = __iter.borrow()[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}'
 
@@ -15625,7 +15628,9 @@ task emit-seq-for-each
   flex iterable, emit-expr(for-each-iterable, st, facts)
   flex bind-iter, needs-target-temp(for-each-iterable, st, facts)
   flex outer-cells, shadow-cells(loop-cell-shadows, st)
+  firm outer-bindings, shadow-local-bindings(loop-cell-shadows, st)
   flex body-rendered, emit-block(for-each-body, add(depth, 1), st, facts)
+  restore-local-bindings(outer-bindings, st)
   save st.cell-vars, outer-cells
 
   fork test, has-index
@@ -15641,45 +15646,6 @@ task emit-seq-for-each
       back '\{ let __iter = {iterable}; {named}for {item-mut}{vname(for-each-item)} in __iter \{\n{trace-line}{budget}{body-rendered}\n{pad(depth)}\} \}'
 
   back '{named}for {item-mut}{vname(for-each-item)} in {iterable} \{\n{trace-line}{budget}{body-rendered}\n{pad(depth)}\}'
-
-task clear-loop-item
-  take name, like text
-  take outer-lent
-    like hash
-      like text
-      like text
-  take outer-owned
-    like hash
-      like text
-      like boolean
-  take st, like rust-state
-  mark private
-
-  flex next-lent, copy-texts(outer-lent)
-
-  next-lent.delete(name)
-
-  save st.lent-names, next-lent
-  flex next-owned, copy-flags(outer-owned)
-
-  next-owned.delete(name)
-
-  save st.owned-names, next-owned
-
-task restore-loop-scope
-  take outer-lent
-    like hash
-      like text
-      like text
-  take outer-owned
-    like hash
-      like text
-      like boolean
-  take st, like rust-state
-  mark private
-
-  save st.lent-names, outer-lent
-  save st.owned-names, outer-owned
 
 task emit-if
   take node, like statement
@@ -15868,7 +15834,9 @@ task emit-type-arms
           '{pad(add(depth, 2))}let {narrow-local} = {out};\n'
 
     flex outer-cells, shadow-cells(arm-shadow, st)
+    firm outer-bindings, shadow-local-bindings(arm-shadow, st)
     flex inner, emit-block(branch.body, add(depth, 2), st, facts)
+    restore-local-bindings(outer-bindings, st)
     save st.cell-vars, outer-cells
     save st.narrowed-type-paths, outer-narrowed-type-paths
 
@@ -15983,7 +15951,9 @@ task emit-exception-arms
       push(arm-cell-shadows, local.local)
 
     flex outer-cells, shadow-cells(arm-cell-shadows, st)
+    firm outer-bindings, shadow-local-bindings(arm-cell-shadows, st)
     flex body-text, emit-block(branch.body, add(depth, 2), st, facts)
+    restore-local-bindings(outer-bindings, st)
     save st.cell-vars, outer-cells
     flex lines, make list
 
@@ -16856,91 +16826,58 @@ task emit-case-arm
                         push derefs
                           '{pad(add(depth, 2))}let {local-mut}{vname(local.local)} = {vname(local.local)}.clone();'
 
-  flex outer-borrowed, st.borrowed-names
+  # shadow outer borrowed/slice/lent/owned/map/stack tags for
+  # every local bound by this arm before applying this arm's own
+  # `arm-borrowed` records and `field-lists`
+  flex arm-local-names, like list, like text
+    make list
 
-  fork test, is-above(arm-borrowed.length, 0)
-    hold
-      flex widened, copy-flags(st.borrowed-names)
+  walk locals
+    take local
+    arm-local-names.push(local.local)
 
-      walk arm-borrowed
-        take one
+  firm outer-bindings, shadow-local-bindings(arm-local-names, st)
 
-        widened.set(one, true)
+  case is-above(arm-borrowed.length, 0)
+    flex widened, copy-flags(st.borrowed-names)
 
-      save st.borrowed-names, widened
+    walk arm-borrowed
+      take one
+
+      widened.set(one, true)
+
+    save st.borrowed-names, widened
 
   # its local is the list itself: a reference under a borrowed
   # or referenced subject, the `Vec` otherwise
-  flex outer-lent, st.lent-names
-  flex outer-owned, st.owned-names
-  flex lists, make list
+  flex lists, like list, like text
+    make list
 
   walk locals
     take local
 
-    fork test, facts.field-lists.has('{label}/{local.field}')
-      hold
-        push(lists, local.local)
+    case facts.field-lists.has('{label}/{local.field}')
+      lists.push(local.local)
 
-  fork test, is-above(lists.length, 0)
-    hold
-      flex lent, copy-texts(st.lent-names)
+  case is-above(lists.length, 0)
+    flex lent, copy-texts(st.lent-names)
+
+    walk lists
+      take one
+
+      lent.set(one, 'read')
+
+    save st.lent-names, lent
+
+    case and(not(scene.borrowed-subject), not(scene.referenced))
+      flex owned-copy, copy-booleans(st.owned-names)
 
       walk lists
         take one
 
-        lent.set(one, 'read')
+        owned-copy.set(one, false)
 
-      save st.lent-names, lent
-
-      fork test
-        and
-          not(scene.borrowed-subject)
-          not(scene.referenced)
-        hold
-          flex owned-copy, copy-booleans(st.owned-names)
-
-          walk lists
-            take one
-
-            owned-copy.set(one, false)
-
-          save st.owned-names, owned-copy
-
-  # AN ARM FIELD NAMED LIKE AN OUTER LIST is a new local, the
-  # field's own shared list: the outer name's lending and owning
-  # end in the arm. Kept, `walk generics` over a statement's
-  # `generics` field, inside an arm over the lent parameter
-  # `generics`, was written `generics.iter()` on the
-  # `Rc<RefCell<Vec>>` (E0599, node-rewrite's specialized-call,
-  # term-self-host-001-2149)
-  flex shadowed, make list
-
-  walk locals
-    take local
-
-    fork test
-      and
-        not(facts.field-lists.has('{label}/{local.field}'))
-        or
-          st.lent-names.has(local.local)
-          st.owned-names.has(local.local)
-      hold
-        push(shadowed, local.local)
-
-  fork test, is-above(shadowed.length, 0)
-    hold
-      flex unlent, copy-texts(st.lent-names)
-      flex unowned, copy-booleans(st.owned-names)
-
-      walk shadowed
-        take one
-
-        unlent.delete(one)
-        unowned.delete(one)
-
-      save st.lent-names, unlent
-      save st.owned-names, unowned
+      save st.owned-names, owned-copy
 
   # the fields the arm binds are its locals, so a closure in the
   # arm that reads one clones it before its `move`: an async
@@ -16948,22 +16885,18 @@ task emit-case-arm
   # (supervisor.tree child-work, term-compiler-0029)
   flex outer-local-names, st.local-names
   flex arm-names, copy-flags(st.local-names)
-  flex arm-cell-shadows, make list
 
   walk locals
     take local
 
     arm-names.set(local.local, true)
-    push(arm-cell-shadows, local.local)
 
   save st.local-names, arm-names
-  flex outer-cells, shadow-cells(arm-cell-shadows, st)
+  flex outer-cells, shadow-cells(arm-local-names, st)
   flex body, emit-block(branch.body, add(depth, 2), st, facts)
   save st.cell-vars, outer-cells
   save st.local-names, outer-local-names
-  save st.borrowed-names, outer-borrowed
-  save st.lent-names, outer-lent
-  save st.owned-names, outer-owned
+  restore-local-bindings(outer-bindings, st)
   save st.narrowed-fields, outer-narrowed-fields
   save st.written-arm-fields, outer-written-arm-fields
 
