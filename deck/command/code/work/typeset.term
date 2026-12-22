@@ -1,0 +1,320 @@
+# CLI handlers for `term typeset` and `term convert --from latex`.
+# Pure Term over `@term/book`, `@term/base/file`, `@term/base/file/blocking`,
+# and `@term/base/file/create`. Every internal helper is prefixed with
+# `typeset-cli-` to prevent whole-program symbol collisions.
+
+load @term/base/bytes
+  find bytes
+  find length, name typeset-cli-bytes-length
+
+load @term/base/file
+  find write-bytes, name typeset-cli-write-bytes
+
+load @term/base/file/blocking
+  find exists, name typeset-cli-path-exists
+  find write-path, name typeset-cli-write-text
+
+load @term/base/file/create
+  find make-folder, name typeset-cli-make-folder
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/path
+  find directory, name typeset-cli-directory
+  find file-extension, name typeset-cli-extension
+  find join, name typeset-cli-path-join
+  find resolve-path, name typeset-cli-resolve-path
+
+load @term/base/process
+  find exit, name typeset-cli-exit
+
+load @term/base/text
+  find ends-with, name typeset-cli-ends-with
+  find rune-count, name typeset-cli-rune-count
+  find substring, name typeset-cli-substring
+  find to-lower-case, name typeset-cli-lower
+  find trim, name typeset-cli-trim
+
+load @term/book/base
+  find book-from-latex-file
+  find book-from-term
+  find compiled-book
+  find emit-book-term
+  find emit-html-document
+  find emit-latex-bundle
+  find emit-pdf-bytes
+  find latex-bundle
+  find typeset-file
+  find verify-book
+
+load @term/book/check
+  find check-finding
+  find check-report
+  find check-severity
+
+load @term/command/work/home
+  find root, name typeset-cli-project-root
+
+load @term/command/work/output/printer
+  find print-data, name typeset-cli-print-data
+
+load @term/command/work/tint
+  find format-error, name typeset-cli-format-error
+  find log-fail, name typeset-cli-log-fail
+  find log-good, name typeset-cli-log-good
+  find log-warn, name typeset-cli-log-warn
+
+# ---- Prefixed internal helpers ----
+
+task typeset-cli-unwrap-text, mark private
+  take value, like maybe, like text
+  like text
+
+  sift value
+    case some
+      take value, name inner
+      back inner
+    case none
+      back ''
+
+task typeset-cli-parse-multiple, mark private
+  take raw, like text
+  like number
+
+  sift typeset-cli-trim(raw)
+    case '2'
+      back 2
+    case '4'
+      back 4
+    case '8'
+      back 8
+    case '12'
+      back 12
+    case '16'
+      back 16
+    miss back 0
+
+task typeset-cli-strip-extension, mark private
+  take file-path, like text
+  like text
+
+  firm ext, typeset-cli-extension(file-path)
+  firm ext-len, typeset-cli-rune-count(ext)
+  firm total-len, typeset-cli-rune-count(file-path)
+
+  case and(is-above(ext-len, 0), is-above(total-len, ext-len))
+    back typeset-cli-substring(file-path, 0, subtract(total-len, ext-len))
+
+  back file-path
+
+task typeset-cli-ensure-parent, mark private
+  take file-path, like text
+  like void
+
+  firm parent, typeset-cli-directory(file-path)
+  case and(is-unequal(parent, ''), is-unequal(parent, '.'))
+    typeset-cli-make-folder(parent)
+
+task typeset-cli-report-findings, mark private
+  take report, like check-report
+  like void
+
+  walk report.findings
+    take finding
+
+    sift finding.severity
+      case error
+        typeset-cli-log-fail '[{finding.code}] {finding.location}: {finding.message}'
+      case warning
+        typeset-cli-log-warn '[{finding.code}] {finding.location}: {finding.message}'
+
+task typeset-cli-output-path, mark private
+  take root, like text
+  take output-text, like text
+  take fallback-path, like text
+  like text
+
+  flex chosen, fallback-path
+
+  case is-unequal(output-text, '')
+    save chosen, typeset-cli-resolve-path(root, output-text)
+
+  back chosen
+
+task typeset-cli-write-latex-bundle
+  mark private
+  mark async
+  take bundle, like latex-bundle
+  take target-dir, like text
+  like void
+
+  typeset-cli-make-folder(target-dir)
+  typeset-cli-write-text(typeset-cli-path-join(target-dir, 'main.tex'), bundle.main-tex)
+  typeset-cli-write-text(typeset-cli-path-join(target-dir, 'preamble.tex'), bundle.preamble-tex)
+  typeset-cli-write-text(typeset-cli-path-join(target-dir, 'macros.tex'), bundle.macros-tex)
+
+  walk bundle.sections
+    take section-file
+    firm dest, typeset-cli-path-join(target-dir, section-file.path)
+    typeset-cli-ensure-parent(dest)
+    typeset-cli-write-text(dest, section-file.content)
+
+  walk bundle.figures
+    take figure-pdf
+    firm dest, typeset-cli-path-join(target-dir, figure-pdf.path)
+    typeset-cli-ensure-parent(dest)
+    typeset-cli-write-bytes(dest, figure-pdf.content, wait true)
+
+  walk bundle.figure-sources
+    take figure-tex
+    firm dest, typeset-cli-path-join(target-dir, figure-tex.path)
+    typeset-cli-ensure-parent(dest)
+    typeset-cli-write-text(dest, figure-tex.content)
+
+  case is-unequal(typeset-cli-trim(bundle.references-bib), '')
+    typeset-cli-write-text(typeset-cli-path-join(target-dir, 'references.bib'), bundle.references-bib)
+
+# ---- Public `term typeset` CLI entrypoint ----
+
+# Typeset a `.term` book DSL file or `.tex` paper to native `%PDF-2.0`,
+# multi-file arXiv LaTeX, semantic HTML5 + MathML, or all three.
+task run-typeset, mark async
+  take file, like text
+  take format, like text
+  take output, like maybe, like text
+  take style, like maybe, like text
+  take page-multiple, like maybe, like text
+  take check, like boolean
+  like void
+
+  firm root, typeset-cli-project-root()
+  firm resolved-input, typeset-cli-resolve-path(root, file)
+
+  case not(typeset-cli-path-exists(resolved-input))
+    typeset-cli-log-fail 'typeset input file not found: {resolved-input}'
+    typeset-cli-exit(1)
+    back
+
+  firm style-text, typeset-cli-unwrap-text(style)
+  firm multiple-num, typeset-cli-parse-multiple(typeset-cli-unwrap-text(page-multiple))
+  firm chosen-format, typeset-cli-lower(typeset-cli-trim(format))
+  firm output-text, typeset-cli-trim(typeset-cli-unwrap-text(output))
+
+  fork
+    mark unsafe
+    firm compiled, typeset-file(resolved-input, style-text, multiple-num)
+    typeset-cli-report-findings(compiled.report)
+
+    case check
+      fork
+        case compiled.report.ok
+          typeset-cli-log-good 'typeset check passed ({compiled.laid-out.pages.length} pages, {compiled.report.warning-count} warnings)'
+        miss
+          typeset-cli-log-fail 'typeset check failed ({compiled.report.error-count} errors, {compiled.report.warning-count} warnings)'
+          typeset-cli-exit(1)
+      back
+
+    firm base-stem, typeset-cli-strip-extension(resolved-input)
+
+    sift chosen-format
+      case 'pdf'
+        firm pdf-path, typeset-cli-output-path(root, output-text, '{base-stem}.pdf')
+        firm pdf-bytes, emit-pdf-bytes(compiled.laid-out)
+        typeset-cli-ensure-parent(pdf-path)
+        typeset-cli-write-bytes(pdf-path, pdf-bytes, wait true)
+        typeset-cli-log-good 'wrote {pdf-path} ({compiled.laid-out.pages.length} pages, {typeset-cli-bytes-length(pdf-bytes)} bytes)'
+      case 'latex'
+        firm latex-dir, typeset-cli-output-path(root, output-text, '{base-stem}-latex')
+        firm bundle, emit-latex-bundle(compiled.resolved, compiled.style)
+        typeset-cli-write-latex-bundle(bundle, latex-dir, wait true)
+        typeset-cli-log-good 'wrote LaTeX bundle to {latex-dir} ({bundle.sections.length} sections, {bundle.figures.length} figures)'
+      case 'html'
+        firm html-path, typeset-cli-output-path(root, output-text, '{base-stem}.html')
+        firm html-text, emit-html-document(compiled.resolved, compiled.style)
+        typeset-cli-ensure-parent(html-path)
+        typeset-cli-write-text(html-path, html-text)
+        typeset-cli-log-good 'wrote {html-path}'
+      case 'all'
+        firm out-dir, typeset-cli-output-path(root, output-text, '{base-stem}-typeset')
+        typeset-cli-make-folder(out-dir)
+
+        firm pdf-path, typeset-cli-path-join(out-dir, 'document.pdf')
+        firm pdf-bytes, emit-pdf-bytes(compiled.laid-out)
+        typeset-cli-write-bytes(pdf-path, pdf-bytes, wait true)
+
+        firm latex-dir, typeset-cli-path-join(out-dir, 'latex')
+        firm bundle, emit-latex-bundle(compiled.resolved, compiled.style)
+        typeset-cli-write-latex-bundle(bundle, latex-dir, wait true)
+
+        firm html-path, typeset-cli-path-join(out-dir, 'document.html')
+        firm html-text, emit-html-document(compiled.resolved, compiled.style)
+        typeset-cli-write-text(html-path, html-text)
+
+        typeset-cli-log-good 'wrote pdf, latex, and html artifacts to {out-dir}'
+      miss
+        typeset-cli-log-fail 'unsupported typeset format: {chosen-format} (expected pdf, latex, html, or all)'
+        typeset-cli-exit(1)
+
+  halt take
+    take error
+
+    typeset-cli-log-fail typeset-cli-format-error error
+    typeset-cli-exit(1)
+
+# ---- `term convert --from latex` handler ----
+
+task run-convert-latex
+  mark async
+  take file, like maybe, like text
+  take output, like maybe, like text
+  take check, like boolean
+  like void
+
+  firm input-text, typeset-cli-trim(typeset-cli-unwrap-text(file))
+
+  case is-equal(input-text, '')
+    typeset-cli-log-fail 'Name a .tex file to convert with --from latex'
+    typeset-cli-exit(1)
+    back
+
+  firm root, typeset-cli-project-root()
+  firm resolved-input, typeset-cli-resolve-path(root, input-text)
+
+  case not(typeset-cli-path-exists(resolved-input))
+    typeset-cli-log-fail 'LaTeX source file not found: {resolved-input}'
+    typeset-cli-exit(1)
+    back
+
+  fork
+    mark unsafe
+    firm doc, book-from-latex-file(resolved-input)
+    firm term-source, emit-book-term(doc)
+
+    case check
+      firm roundtripped, book-from-term(term-source, resolved-input)
+      firm compiled, verify-book(roundtripped)
+      typeset-cli-report-findings(compiled.report)
+      case not(compiled.report.ok)
+        typeset-cli-exit(1)
+      back
+
+    firm out-text, typeset-cli-trim(typeset-cli-unwrap-text(output))
+
+    fork
+      case is-unequal(out-text, '')
+        firm resolved-out, typeset-cli-resolve-path(root, out-text)
+        typeset-cli-ensure-parent(resolved-out)
+        typeset-cli-write-text(resolved-out, term-source)
+        typeset-cli-log-good 'converted {resolved-input} -> {resolved-out}'
+      miss
+        typeset-cli-print-data(term-source)
+
+  halt take
+    take error
+
+    typeset-cli-log-fail typeset-cli-format-error error
+    typeset-cli-exit(1)
