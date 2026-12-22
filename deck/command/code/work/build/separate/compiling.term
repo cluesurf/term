@@ -34,9 +34,28 @@ load @term/base/text
   find split
   find trim
   find starts-with
+  find ends-with
+  find index-of
   find substring
   find rune-count
   find rune-code-at
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/text/number
+  find to-radix
+
+load @term/base/file/blocking
+  find exists, name separate-path-exists
+  find read, name separate-read-file
+  find write-path, name separate-write-path
+
+load @term/base/file/create
+  find make-folder, name separate-make-folder
+
+load @term/base/path
+  find join, name separate-path-join
 
 load @term/base/bit
   find bitwise-exclusive-or
@@ -73,6 +92,7 @@ load @term/base/json
   find make-array, name json-make-array
   find push-item, name json-push-item
   find from-text, name json-from-text
+  find from-number, name separate-json-number
   find from-boolean, name json-from-boolean
   find make-null, name json-make-null
 
@@ -168,6 +188,7 @@ load @term/compiler/compile/node
   find bind-import
   find bind-target
   find statement
+  find statement-span
   find view-attribute
   find view-branch
   find view-node
@@ -233,7 +254,20 @@ load @term/compiler/compile/loading
 
 load @term/compiler/compile/loading-parses
   find fresh-parse-memo
+  find fresh-one-shot-parse-memo
   find parse-remembered
+
+load @term/compiler/fixing
+  find units-of
+
+load @term/compiler/term/hash
+  find hash-text
+
+load @term/compiler/compile/rust/program
+  find emit-rust
+
+load @term/compiler/compile/program/warnings
+  find wake-group
 
 load @term/compiler/compile/program/entry
   find milled-module
@@ -353,6 +387,17 @@ form separate-entry-options
   link answer-as-import, like boolean
   link answer-under-proof, like boolean
   link is-clean, like dynamic
+  link target, like text
+    fall ''
+  link stream-output-directory, like text
+    fall ''
+
+# Compact metadata for a Rust unit emitted directly to disk
+# without retaining multi-MB source text in worker memory.
+form streamed-rust-unit
+  link output-path, like text
+  link interface-hash, like text
+  link byte-count, like number
 
 form walked-holder, mark shared
   link sources, like list, like token-source
@@ -5654,10 +5699,365 @@ bind host-box-separate-answer
     role kotlin
       ({answer} as Any)
 
+# ---- Rust unit naming and disk-streamed separate emission ----
+task separate-deck-prefix-of
+  mark private
+  take module-file, like text
+  like text
+
+  firm deck-marker, '/deck/'
+  firm deck-at, index-of(module-file, deck-marker, 0)
+
+  case is-minimum(deck-at, 0)
+    firm after, substring(module-file, add(deck-at, deck-marker.length), module-file.length)
+    firm slash, index-of(after, '/', 0)
+    flex deck-name, after
+
+    case is-above(slash, 0)
+      save deck-name, substring(after, 0, slash)
+
+    case is-unequal(deck-name, '')
+      back 'term_{deck-name}'
+
+  case starts-with(module-file, 'deck/')
+    firm after, substring(module-file, 5, module-file.length)
+    firm slash, index-of(after, '/', 0)
+    flex deck-name, after
+
+    case is-above(slash, 0)
+      save deck-name, substring(after, 0, slash)
+
+    case is-unequal(deck-name, '')
+      back 'term_{deck-name}'
+
+  case starts-with(module-file, 'u_')
+    firm after, substring(module-file, 2, module-file.length)
+    firm under, index-of(after, '_', 0)
+
+    case is-above(under, 0)
+      firm stem, substring(after, 0, under)
+      firm known-deck
+        or
+          is-equal(stem, 'base')
+          is-equal(stem, 'grammar')
+          is-equal(stem, 'compiler')
+          is-equal(stem, 'command')
+          is-equal(stem, 'package')
+          is-equal(stem, 'proof')
+          is-equal(stem, 'test')
+          is-equal(stem, 'machine')
+          is-equal(stem, 'book')
+          is-equal(stem, 'data')
+          is-equal(stem, 'math')
+
+      case known-deck
+        back 'term_{stem}'
+
+  back 'term_other'
+
+task separate-identifier-unit
+  mark private
+  take unit, like number
+  like text
+
+  case and(is-minimum(unit, 48), is-maximum(unit, 57))
+    back rune-to-text(unit)
+
+  case and(is-minimum(unit, 65), is-maximum(unit, 90))
+    back rune-to-text(unit)
+
+  case and(is-minimum(unit, 97), is-maximum(unit, 122))
+    back rune-to-text(unit)
+
+  back '_'
+
+# Deterministic Rust unit file name (`u_<stem>_<hash>.rs`),
+# matching `target-source`'s `emit-target-units` naming exactly.
+task rust-unit-file-name
+  take file, like text
+  like text
+
+  flex stripped, file
+  firm has-term-extension
+    or
+      ends-with(file, '.term')
+      ends-with(file, '.tree')
+
+  case has-term-extension
+    save stripped, substring(file, 0, subtract(file.length, 5))
+
+  firm parts, split(stripped, '/')
+  flex first, 0
+
+  case is-above(parts.length, 3)
+    save first, subtract(parts.length, 3)
+
+  flex kept, like list, like text
+    make list
+  firm deck-tag, separate-deck-prefix-of(file)
+
+  case is-unequal(deck-tag, 'term_other')
+    firm short-deck, substring(deck-tag, 5, deck-tag.length)
+    flex already-prefixed, false
+
+    case is-below(first, parts.length)
+      case is-equal(parts.get(first), short-deck)
+        save already-prefixed, true
+
+    case not(already-prefixed)
+      kept.push(short-deck)
+
+  flex at, first
+
+  walk case, is-below(at, parts.length)
+    kept.push(parts.get(at))
+    save at, add(at, 1)
+
+  flex pieces, like list, like text
+    make list
+
+  walk units-of(join(kept, '_'))
+    take unit
+
+    pieces.push(separate-identifier-unit(unit))
+
+  flex hash-value, 5381
+
+  walk units-of(file)
+    take unit
+
+    firm product, modulo(multiply(hash-value, 33), 4294967296)
+    save hash-value, bitwise-exclusive-or(product, unit)
+
+  back 'u_{join(pieces, '')}_{to-radix(hash-value, 36)}.rs'
+
+# Encode compact JSON metadata for a disk-streamed Rust unit so
+# multi-MB source text is never retained in memory or sent over IPC.
+task encode-streamed-rust-metadata
+  take summary, like streamed-rust-unit
+  like text
+
+  firm payload, json-make-object()
+  firm output-json, json-from-text(summary.output-path)
+  firm hash-json, json-from-text(summary.interface-hash)
+  firm bytes-json, separate-json-number(to-decimal(summary.byte-count))
+
+  json-set-field(payload, 'streamed', json-from-boolean(true))
+  json-set-field(payload, 'outputPath', output-json)
+  json-set-field(payload, 'interfaceHash', hash-json)
+  json-set-field(payload, 'byteCount', bytes-json)
+
+  back json-stringify(payload)
+
+# Decode compact JSON metadata produced by
+# `encode-streamed-rust-metadata`, returning `none` for ordinary
+# source strings in O(1).
+task decode-streamed-rust-metadata
+  take raw, like text
+  like maybe, like streamed-rust-unit
+
+  case not(starts-with(raw, '\{'))
+    back make none
+
+  case not(contains(raw, '"streamed":true'))
+    back make none
+
+  flex parsed-ok, false
+  flex output-path, ''
+  flex interface-hash, ''
+  flex byte-count, 0
+
+  fork
+    mark unsafe
+    firm root, parse-json(raw)
+
+    case json-is-object(root)
+      firm streamed-val, json-field(root, 'streamed')
+      firm path-val, json-field(root, 'outputPath')
+      firm hash-val, json-field(root, 'interfaceHash')
+      firm bytes-val, json-field(root, 'byteCount')
+      firm fields-valid
+        and
+          json-is-boolean(streamed-val)
+          json-as-boolean(streamed-val)
+          json-is-text(path-val)
+          json-is-text(hash-val)
+
+      case fields-valid
+        save parsed-ok, true
+        save output-path, json-as-text(path-val)
+        save interface-hash, json-as-text(hash-val)
+        firm bytes-is-numeric
+          and
+            not(json-is-null(bytes-val))
+            not(json-is-text(bytes-val))
+            not(json-is-boolean(bytes-val))
+            not(json-is-array(bytes-val))
+            not(json-is-object(bytes-val))
+
+        case bytes-is-numeric
+          save byte-count, to-number(json-as-number(bytes-val))
+
+  halt take
+    take ignored
+    save parsed-ok, false
+
+  case not(parsed-ok)
+    back make none
+
+  firm summary
+    make streamed-rust-unit
+      bind output-path, output-path
+      bind interface-hash, interface-hash
+      bind byte-count, byte-count
+
+  back make some, summary
+
+# Stream a Rust unit directly to disk under `directory`, skipping
+# redundant writes when the existing file is byte-identical, and
+# returning compact metadata without retaining the source text.
+task write-streamed-rust-unit
+  take directory, like text
+  take file-path, like text
+  take rust-source, like text
+  like streamed-rust-unit
+
+  separate-make-folder(directory)
+
+  firm unit-file-name, rust-unit-file-name(file-path)
+  firm output-path, separate-path-join(directory, unit-file-name)
+  flex should-write, true
+
+  case separate-path-exists(output-path)
+    fork
+      mark unsafe
+      firm existing-text, separate-read-file(output-path)
+
+      case is-equal(existing-text, rust-source)
+        save should-write, false
+
+    halt take
+      take ignored
+      save should-write, true
+
+  case should-write
+    separate-write-path(output-path, rust-source)
+
+  firm interface-hash, hash-text(rust-source)
+
+  back
+    make streamed-rust-unit
+      bind output-path, output-path
+      bind interface-hash, interface-hash
+      bind byte-count, rust-source.length
+
+task separate-rust-emit-fail
+  mark private
+  take reason, like text
+  like boolean
+
+  halt '{reason}'
+
+task attach-rust-unit-modules
+  mark private
+  take base-compiled, like separate-compiled
+  take files, like list, like text
+  take checked-as, like text
+  take stream-output-directory, like text
+  like separate-compiled
+
+  flex owned-files
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk files
+    take file-entry
+
+    owned-files.set(file-entry, true)
+
+  flex unit-statements, like list, like statement
+    make list
+
+  walk base-compiled.program
+    take item
+
+    sift statement-span(item).file
+      case some
+        take owner-file
+
+        case owned-files.has(owner-file)
+          unit-statements.push(item)
+      case none
+        firm skip-unowned, 0
+
+  firm empty-wake, like list, like wake-group
+    make list
+  firm rust-source
+    emit-rust
+      bind handed, unit-statements
+      bind wake, empty-wake
+      bind units, true
+      bind fail, separate-rust-emit-fail
+      bind format-output, false
+
+  flex unit-modules, like list, like unit-file
+    make list
+  flex empty-imports, like list, like text
+    make list
+
+  fork
+    case is-unequal(stream-output-directory, '')
+      firm streamed
+        write-streamed-rust-unit
+          bind directory, stream-output-directory
+          bind file-path, checked-as
+          bind rust-source, rust-source
+      firm compact-code, encode-streamed-rust-metadata(streamed)
+      firm compact-module
+        make emitted-module
+          bind code, compact-code
+          bind imports, empty-imports
+          bind is-zone, false
+      firm entry-file
+        make unit-file
+          bind file, checked-as
+          bind emit, compact-module
+
+      unit-modules.push(entry-file)
+    miss
+      firm rust-module
+        make emitted-module
+          bind code, rust-source
+          bind imports, empty-imports
+          bind is-zone, false
+      firm entry-file
+        make unit-file
+          bind file, checked-as
+          bind emit, rust-module
+
+      unit-modules.push(entry-file)
+
+  back
+    make separate-compiled
+      bind ok, base-compiled.ok
+      bind diagnostics, base-compiled.diagnostics
+      bind program, base-compiled.program
+      bind checked, base-compiled.checked
+      bind modules, unit-modules
+      bind warnings, base-compiled.warnings
+      bind roll, base-compiled.roll
+      bind open-claims, base-compiled.open-claims
+      bind obligations, base-compiled.obligations
+      bind trace, base-compiled.trace
+
 task separate-result-of, mark private
   take answer, like separate-answer
   take keep, like boolean
   take proved, like list, like text
+  take entry-file, like text
+    fall ''
   like dynamic
 
   fork test, not(host-is-js())
@@ -5729,6 +6129,24 @@ task separate-result-of, mark private
 
       json-set-field(out, 'rolls', rolls-arr)
 
+      case and(is-unequal(entry-file, ''), answer.modules.has(entry-file))
+        firm entry-emit, answer.modules.get(entry-file)
+        firm entry-code, host-text-or(json-field(entry-emit, 'code'), '')
+
+        sift decode-streamed-rust-metadata(entry-code)
+          case some
+            take summary
+            firm path-json, json-from-text(summary.output-path)
+            firm hash-json, json-from-text(summary.interface-hash)
+            firm bytes-json, separate-json-number(to-decimal(summary.byte-count))
+
+            json-set-field(out, 'streamed', json-from-boolean(true))
+            json-set-field(out, 'outputPath', path-json)
+            json-set-field(out, 'interfaceHash', hash-json)
+            json-set-field(out, 'byteCount', bytes-json)
+          case none
+            firm not-streamed, 0
+
       fork test, keep
         hold
           json-set-field(out, 'surface', answer.surface)
@@ -5773,6 +6191,8 @@ task compile-separate-entry
   flex answer-as-import, false
   flex answer-under-proof, false
   flex is-clean-raw, json-make-null()
+  flex target-text, ''
+  flex stream-output-directory, ''
 
   sift options
     case separate-entry-options
@@ -5791,6 +6211,8 @@ task compile-separate-entry
       save answer-as-import, options.answer-as-import
       save answer-under-proof, options.answer-under-proof
       save is-clean-raw, options.is-clean
+      save target-text, options.target
+      save stream-output-directory, options.stream-output-directory
 
     miss
       save resolve-fn, json-field(options, 'resolve')
@@ -5808,17 +6230,35 @@ task compile-separate-entry
       save answer-as-import, host-flag(options, 'answerAsImport')
       save answer-under-proof, host-flag(options, 'answerUnderProof')
       save is-clean-raw, json-field(options, 'isClean')
+      save target-text, host-text-or(json-field(options, 'target'), '')
+      flex stream-directory-raw, json-field(options, 'streamOutputDirectory')
+
+      case not(json-is-text(stream-directory-raw))
+        save stream-directory-raw, json-field(options, 'stream-output-directory')
+
+      save stream-output-directory, host-text-or(stream-directory-raw, '')
 
   firm has-env, json-is-text(env-raw)
   firm env-text, host-text-or(env-raw, '')
+  flex effective-target, target-text
 
-  # parse memo: caller's, or a fresh one for this call
+  case and(is-equal(effective-target, ''), is-equal(env-text, 'rust'))
+    save effective-target, 'rust'
+
+  firm is-rust-target, is-equal(effective-target, 'rust')
+  firm emit-has-modules, not(is-rust-target)
+
+  # parse memo: caller's, or a bounded fresh one for this call
   flex parsed-fn, parsed-raw
 
-  fork test, not(host-is-present(parsed-raw))
-    hold
-      firm fresh-memo, fresh-parse-memo(2048)
-      save parsed-fn, make-fresh-parse-fn(fresh-memo)
+  case not(host-is-present(parsed-raw))
+    fork
+      case is-rust-target
+        firm one-shot-memo, fresh-one-shot-parse-memo(64)
+        save parsed-fn, make-fresh-parse-fn(one-shot-memo)
+      miss
+        firm fresh-memo, fresh-parse-memo(2048)
+        save parsed-fn, make-fresh-parse-fn(fresh-memo)
 
   # cache + clean view + held dirty entries (decision 098 rule
   # 6)
@@ -6166,7 +6606,7 @@ task compile-separate-entry
               bind has-roots, false
               bind roots, no-roots
               bind merged, true
-              bind has-modules, true
+              bind has-modules, emit-has-modules
               bind raw, false
               bind env, env-text
               bind has-env, has-env
@@ -6187,10 +6627,20 @@ task compile-separate-entry
 
           fork
             mark unsafe
-            back
+            firm base-compiled
               compiled-from-driver run-program(input, driver-in)
                 plain-roll-fn
                 module-of
+
+            case and(is-rust-target, base-compiled.ok)
+              back
+                attach-rust-unit-modules
+                  bind base-compiled, base-compiled
+                  bind files, files
+                  bind checked-as, checked-as
+                  bind stream-output-directory, stream-output-directory
+
+            back base-compiled
 
           halt take
             take ignored
@@ -6651,4 +7101,4 @@ task compile-separate-entry
     case some
       firm nothing, 0
 
-  back separate-result-of(answer, keep-program, no-proved)
+  back separate-result-of(answer, keep-program, no-proved, source.file)

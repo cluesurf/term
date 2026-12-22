@@ -122,6 +122,7 @@ load ../unit/milling
 
 load ../node/normalize
   find freeze-if-verify-immutable
+  find verify-immutable-enabled
 
 load ../node
   find type
@@ -276,8 +277,15 @@ form compile-cache, mark shared
   # native backends); the in-memory LRU already holds the fresh
   # entry immediately
   link async-write, like boolean
+  # whether `milled-unit` transfers ownership directly without
+  # deep-cloning or retaining milled ASTs in memory (streaming
+  # one-shot CLI emit path)
+  link single-consumer, like boolean
+    need false
 
-firm text-hash-cap, 67108864
+firm default-mill-cap, 256
+firm default-unit-cap, 512
+firm text-hash-cap, 8388608
 
 # THE CACHE FORMAT EPOCH, the first part of every kind's version
 # (call/code/work/cache/compile-store.tree `compiler-version`).
@@ -291,7 +299,8 @@ task cache-epoch
 
   back '28'
 
-task make-text-hashes
+task make-text-hashes-with-cap
+  take cap, like number
   like text-hashes
 
   back
@@ -300,12 +309,18 @@ task make-text-hashes
       bind size, 0
       bind canonical, make hash
       bind canonical-size, 0
-      bind cap, text-hash-cap
+      bind cap, cap
 
-task make-compile-cache
+task make-text-hashes
+  like text-hashes
+
+  back make-text-hashes-with-cap(text-hash-cap)
+
+task make-compile-cache-with-unit-cap
   take io, like cache-io
   take mill-cap, like number
   take output-cap, like number
+  take unit-cap, like number
   take hashes, like text-hashes
   like compile-cache
 
@@ -321,11 +336,49 @@ task make-compile-cache
       bind disk-hits, 0
       bind mill-cap, mill-cap
       bind output-cap, output-cap
-      bind unit-cap, 4096
+      bind unit-cap, unit-cap
       bind io, io
       bind hashes, hashes
       bind held, false
       bind async-write, default-async-write()
+      bind single-consumer, false
+
+task make-compile-cache
+  take io, like cache-io
+  take mill-cap, like number
+  take output-cap, like number
+  take hashes, like text-hashes
+  like compile-cache
+
+  back
+    make-compile-cache-with-unit-cap
+      bind io, io
+      bind mill-cap, mill-cap
+      bind output-cap, output-cap
+      bind unit-cap, default-unit-cap
+      bind hashes, hashes
+
+# Override in-memory LRU caps on an existing compile cache (for
+# LSP or long-lived server sessions needing larger limits).
+task set-cache-caps
+  take cache, like compile-cache
+  take mill-cap, like number
+  take output-cap, like number
+  take unit-cap, like number
+  like void
+
+  save cache.mill-cap, mill-cap
+  save cache.output-cap, output-cap
+  save cache.unit-cap, unit-cap
+
+# Enable or disable single-consumer zero-clone ownership moves
+# for `milled-unit` during streaming one-shot CLI builds.
+task set-single-consumer
+  take cache, like compile-cache
+  take enabled, like boolean
+  like void
+
+  save cache.single-consumer, enabled
 
 # enable or disable non-blocking async write-back on cache miss
 # writes
@@ -1947,11 +2000,12 @@ task write-back
 
   back write-entry(kind, key, value)
 
-# THE MILLED UNIT FOR (file, text): from memory, then the store,
-# then built, and stored on a build. Handed back as a fresh
-# clone, so the caller may annotate or rewrite the program (the
-# checker does) without changing the cached copy
-task milled-unit
+# Single-consumer move read for streaming one-shot emits: pops a
+# cached memory entry without deep-cloning (unless
+# `TERM_VERIFY_IMMUTABLE=1` froze it), returns disk hits without
+# retaining or cloning, and flushes misses synchronously before
+# handing the fresh AST directly to the caller with zero clone.
+task milled-unit-take
   take cache, like compile-cache
   take file, like text
   take text, like text
@@ -1969,28 +2023,71 @@ task milled-unit
         file
         content-hash(cache.hashes, text)
 
-  fork test, has(cache.mills, key)
-    hold
-      flex cached, get-or(cache.mills, key, make void)
+  case cache.mills.has(key)
+    flex cached, get-or(cache.mills, key, make void)
 
-      bump-hits(cache)
+    bump-hits(cache)
 
+    case verify-immutable-enabled()
       save cache.mills, touch(cache.mills, key, cached)
       back clone-unit(cached)
+
+    cache.mills.remove(key)
+    back cached
+
+  sift read-entry('mill', key, 'mill')
+    case some
+      take unit
+      bump-disk-hits(cache)
+      back unit
+
+    case none
+      bump-misses(cache)
+
+      flex fresh, build()
+
+      case not(cache.held)
+        write-entry('mill', key, fresh)
+
+      back fresh
+
+# Non-cloning read-only lookup for callers that inspect a milled
+# module without mutating its AST nodes.
+task milled-unit-borrowed
+  take cache, like compile-cache
+  take file, like text
+  take text, like text
+  take build, like task, like unknown
+  like unknown
+
+  flex io, cache.io
+  flex read-entry, io.read-entry
+  flex write-entry, io.write-entry
+  flex key
+    hash-fields
+      make list
+        version-for(cache, 'mill')
+        file
+        content-hash(cache.hashes, text)
+
+  case cache.mills.has(key)
+    flex cached, get-or(cache.mills, key, make void)
+
+    bump-hits(cache)
+    save cache.mills, touch(cache.mills, key, cached)
+    back cached
 
   sift read-entry('mill', key, 'mill')
     case some
       take unit
       bump-disk-hits(cache)
 
-      fork test, is-above(cache.mill-cap, 0)
-        hold
-          flex stored, freeze-if-verify-immutable(unit)
+      case is-above(cache.mill-cap, 0)
+        flex stored, freeze-if-verify-immutable(unit)
 
-          cache.mills.set(key, stored)
-
-          save cache.mills, evict-to(cache.mills, cache.mill-cap)
-          back clone-unit(stored)
+        cache.mills.set(key, stored)
+        save cache.mills, evict-to(cache.mills, cache.mill-cap)
+        back stored
 
       back unit
 
@@ -1999,23 +2096,85 @@ task milled-unit
 
       flex fresh, build()
 
-      fork test, is-above(cache.mill-cap, 0)
-        hold
-          flex stored, freeze-if-verify-immutable(fresh)
+      case is-above(cache.mill-cap, 0)
+        flex stored, freeze-if-verify-immutable(fresh)
 
-          cache.mills.set(key, stored)
+        cache.mills.set(key, stored)
+        save cache.mills, evict-to(cache.mills, cache.mill-cap)
+        write-back(cache, write-entry, 'mill', key, stored)
+        back stored
 
-          save cache.mills, evict-to(cache.mills, cache.mill-cap)
+      write-back(cache, write-entry, 'mill', key, fresh)
+      back fresh
 
-          write-back(cache, write-entry, 'mill', key, stored)
-          back clone-unit(stored)
+# THE MILLED UNIT FOR (file, text): from memory, then the store,
+# then built, and stored on a build. Handed back as a fresh
+# clone when cached for reuse, or moved directly without cloning
+# when `cache.single-consumer` is enabled.
+task milled-unit
+  take cache, like compile-cache
+  take file, like text
+  take text, like text
+  take build, like task, like unknown
+  like unknown
 
-      fork test, and(cache.async-write, not(cache.held))
-        hold
-          flex stored, freeze-if-verify-immutable(fresh)
+  case cache.single-consumer
+    back milled-unit-take(cache, file, text, build)
 
-          write-back(cache, write-entry, 'mill', key, stored)
-          back clone-unit(stored)
+  flex io, cache.io
+  flex clone-unit, io.clone-unit
+  flex read-entry, io.read-entry
+  flex write-entry, io.write-entry
+  flex key
+    hash-fields
+      make list
+        version-for(cache, 'mill')
+        file
+        content-hash(cache.hashes, text)
+
+  case cache.mills.has(key)
+    flex cached, get-or(cache.mills, key, make void)
+
+    bump-hits(cache)
+
+    save cache.mills, touch(cache.mills, key, cached)
+    back clone-unit(cached)
+
+  sift read-entry('mill', key, 'mill')
+    case some
+      take unit
+      bump-disk-hits(cache)
+
+      case is-above(cache.mill-cap, 0)
+        flex stored, freeze-if-verify-immutable(unit)
+
+        cache.mills.set(key, stored)
+
+        save cache.mills, evict-to(cache.mills, cache.mill-cap)
+        back clone-unit(stored)
+
+      back unit
+
+    case none
+      bump-misses(cache)
+
+      flex fresh, build()
+
+      case is-above(cache.mill-cap, 0)
+        flex stored, freeze-if-verify-immutable(fresh)
+
+        cache.mills.set(key, stored)
+
+        save cache.mills, evict-to(cache.mills, cache.mill-cap)
+
+        write-back(cache, write-entry, 'mill', key, stored)
+        back clone-unit(stored)
+
+      case and(cache.async-write, not(cache.held))
+        flex stored, freeze-if-verify-immutable(fresh)
+
+        write-back(cache, write-entry, 'mill', key, stored)
+        back clone-unit(stored)
 
       write-back(cache, write-entry, 'mill', key, fresh)
       back fresh

@@ -1,0 +1,364 @@
+# Parallel unit compilation pool: bounded worker caches, multi-core
+# concurrency sizing up to 16 workers, disk-streamed Rust unit
+# metadata, real semantic `unit-edges` extraction on multi-module
+# graphs, and zero global Salsa retention on one-shot CLI emits.
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find contains
+
+load @term/base/path
+  find join, name pool-test-path-join
+
+load @term/base/file/blocking
+  find exists, name pool-test-path-exists
+  find read, name pool-test-read-file
+  find resolve-real, name pool-test-resolve-real
+  find write-path
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/compiler/compile/target-source
+  find module-edge
+
+load @term/command/work/workers/unit/worker
+  find worker-mills
+  find worker-units
+  find worker-parse-memo-cap
+  find worker-cache-limits
+
+load @term/command/work/workers/unit/pool
+  find default-worker-cap
+  find resolve-pool-worker-count
+  find collect-semantic-unit-edges
+
+load @term/command/work/build/separate/compiling
+  find rust-unit-file-name
+  find streamed-rust-unit
+  find encode-streamed-rust-metadata
+  find decode-streamed-rust-metadata
+  find write-streamed-rust-unit
+
+load @term/command/work/context/emission
+  find emit-program
+  find program-emit
+  find reset-emission-query-database
+  find emission-query-stats
+
+task has-module-edge
+  take edges, like list, like module-edge
+  take from-unit, like text
+  take to-unit, like text
+  like boolean
+
+  walk edges
+    take edge
+
+    case and(is-equal(edge.from, from-unit), is-equal(edge.to, to-unit))
+      back true
+
+  back false
+
+test 'worker cache caps stay strictly bounded for multi-core native workers'
+  firm budget, worker-cache-limits()
+
+  want is-above(worker-mills, 0)
+  want is-maximum(worker-mills, 128)
+  want is-above(worker-units, 0)
+  want is-maximum(worker-units, 256)
+  want is-above(worker-parse-memo-cap, 0)
+  want is-maximum(worker-parse-memo-cap, 64)
+  want is-equal(budget.mills, worker-mills)
+  want is-equal(budget.units, worker-units)
+  want is-equal(budget.parse-memo, worker-parse-memo-cap)
+
+test 'worker pool concurrency scales with cores and caps at 16'
+  want is-equal(default-worker-cap, 16)
+
+  firm single-core
+    resolve-pool-worker-count
+      bind unit-count, 32
+      bind available-cores, 1
+      bind requested-workers, 0
+      bind minimum-units, 4
+
+  want is-equal(single-core, 1)
+
+  firm below-floor
+    resolve-pool-worker-count
+      bind unit-count, 3
+      bind available-cores, 16
+      bind requested-workers, 0
+      bind minimum-units, 4
+
+  want is-equal(below-floor, 1)
+
+  firm eight-cores
+    resolve-pool-worker-count
+      bind unit-count, 32
+      bind available-cores, 8
+      bind requested-workers, 0
+      bind minimum-units, 4
+
+  want is-equal(eight-cores, 7)
+
+  firm sixteen-cores
+    resolve-pool-worker-count
+      bind unit-count, 64
+      bind available-cores, 16
+      bind requested-workers, 0
+      bind minimum-units, 4
+
+  want is-equal(sixteen-cores, 15)
+
+  firm thirty-two-cores
+    resolve-pool-worker-count
+      bind unit-count, 64
+      bind available-cores, 32
+      bind requested-workers, 0
+      bind minimum-units, 4
+
+  want is-equal(thirty-two-cores, 16)
+
+  firm clamped-by-units
+    resolve-pool-worker-count
+      bind unit-count, 10
+      bind available-cores, 32
+      bind requested-workers, 0
+      bind minimum-units, 4
+
+  want is-equal(clamped-by-units, 10)
+
+  firm clamped-requested
+    resolve-pool-worker-count
+      bind unit-count, 64
+      bind available-cores, 32
+      bind requested-workers, 24
+      bind minimum-units, 4
+
+  want is-equal(clamped-requested, 16)
+
+  firm explicit-requested
+    resolve-pool-worker-count
+      bind unit-count, 64
+      bind available-cores, 32
+      bind requested-workers, 6
+      bind minimum-units, 4
+
+  want is-equal(explicit-requested, 6)
+
+test 'collect-semantic-unit-edges maps resolved import graph to deterministic Rust unit names'
+  firm model-path, '/project/deck/base/code/model.term'
+  firm service-path, '/project/deck/compiler/code/service.term'
+  firm entry-path, '/project/deck/command/code/entry.term'
+  flex module-list, like list, like text
+    make list
+
+  module-list.push(entry-path)
+  module-list.push(service-path)
+  module-list.push(model-path)
+
+  flex entry-imports, like list, like text
+    make list
+  entry-imports.push(service-path)
+  entry-imports.push(model-path)
+  entry-imports.push(service-path)
+  entry-imports.push(entry-path)
+
+  flex service-imports, like list, like text
+    make list
+  service-imports.push(model-path)
+
+  flex model-imports, like list, like text
+    make list
+
+  flex resolved-edges
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  resolved-edges.set(entry-path, entry-imports)
+  resolved-edges.set(service-path, service-imports)
+  resolved-edges.set(model-path, model-imports)
+
+  firm rust-edges
+    collect-semantic-unit-edges
+      bind modules, module-list
+      bind resolved-edges, resolved-edges
+      bind target, 'rust'
+  firm entry-unit, rust-unit-file-name(entry-path)
+  firm service-unit, rust-unit-file-name(service-path)
+  firm model-unit, rust-unit-file-name(model-path)
+
+  want starts-with(entry-unit, 'u_command_')
+  want ends-with(entry-unit, '.rs')
+  want starts-with(service-unit, 'u_compiler_')
+  want starts-with(model-unit, 'u_base_')
+  want is-equal(rust-edges.length, 3)
+  want has-module-edge(rust-edges, entry-unit, service-unit)
+  want has-module-edge(rust-edges, entry-unit, model-unit)
+  want has-module-edge(rust-edges, service-unit, model-unit)
+  want not(has-module-edge(rust-edges, entry-unit, entry-unit))
+
+  firm node-edges
+    collect-semantic-unit-edges
+      bind modules, module-list
+      bind resolved-edges, resolved-edges
+      bind target, 'node'
+
+  want is-equal(node-edges.length, 3)
+  want has-module-edge(node-edges, entry-path, service-path)
+  want has-module-edge(node-edges, service-path, model-path)
+
+test 'streamed Rust unit writer persists source on disk and encodes compact metadata'
+  firm scratch, temp-folder('parallel-unit-stream-')
+  firm sample-module, '/project/deck/compiler/code/sample.term'
+  firm sample-rust, 'pub fn compute_answer() -> i64 \{ 42 \}\n'
+  firm written
+    write-streamed-rust-unit
+      bind directory, scratch
+      bind file-path, sample-module
+      bind rust-source, sample-rust
+
+  want pool-test-path-exists(written.output-path)
+  want is-equal(pool-test-read-file(written.output-path), sample-rust)
+  want is-equal(written.byte-count, sample-rust.length)
+  want is-unequal(written.interface-hash, '')
+
+  firm encoded, encode-streamed-rust-metadata(written)
+
+  want not(contains(encoded, 'compute_answer'))
+
+  sift decode-streamed-rust-metadata(encoded)
+    case some
+      take decoded
+      want is-equal(decoded.output-path, written.output-path)
+      want is-equal(decoded.interface-hash, written.interface-hash)
+      want is-equal(decoded.byte-count, written.byte-count)
+    case none
+      want false
+
+  sift decode-streamed-rust-metadata(sample-rust)
+    case some
+      want false
+    case none
+      want true
+
+  remove-all(scratch)
+
+test 'emit-program collects semantic unit-edges on multi-module graph and skips global Salsa on one-shot'
+  firm scratch, temp-folder('parallel-unit-edges-')
+  firm real-scratch, pool-test-resolve-real(scratch)
+  firm leaf-file, pool-test-path-join(real-scratch, 'leaf.term')
+  firm middle-file, pool-test-path-join(real-scratch, 'middle.term')
+  firm main-file, pool-test-path-join(real-scratch, 'main.term')
+  firm leaf-source
+    text
+      form leaf-total
+        link amount, like number
+
+      task leaf-accumulate
+        take limit, like number
+        like leaf-total
+
+        flex total, 0
+        flex index, 0
+
+        walk case, is-below(index, limit)
+          save total, add(total, index)
+          save index, add(index, 1)
+
+        back
+          make leaf-total
+            bind amount, total
+  firm middle-source
+    text
+      load ./leaf
+        find leaf-total
+        find leaf-accumulate
+
+      task middle-accumulate
+        take limit, like number
+        like number
+
+        flex sum, 0
+        flex step, 1
+
+        walk case, is-below(step, limit)
+          firm partial, leaf-accumulate(step)
+          save sum, add(sum, partial.amount)
+          save step, add(step, 1)
+
+        back sum
+  firm main-source
+    text
+      load ./middle
+        find middle-accumulate
+
+      task run
+        take limit, like number
+        like number
+
+        back middle-accumulate(limit)
+
+  write-path(leaf-file, leaf-source)
+  write-path(middle-file, middle-source)
+  write-path(main-file, main-source)
+  reset-emission-query-database()
+
+  firm result
+    emit-program
+      make program-emit
+        bind root, real-scratch
+        bind file, 'main.term'
+        bind target, 'rust'
+        bind units, true
+        bind skip-format, true
+        bind one-shot, true
+  firm stats-after, emission-query-stats()
+
+  want result.ok
+  want is-equal(stats-after.computes, 0)
+  want is-equal(stats-after.reuses, 0)
+
+  sift result.files
+    case some
+      take emitted-units
+      flex emitted-file-set
+        like hash
+          like text
+          like boolean
+        make hash
+
+      walk emitted-units.files
+        take pair
+
+        case is-above(pair.length, 0)
+          emitted-file-set.set(pair.get(0), true)
+
+      firm main-unit, rust-unit-file-name(main-file)
+      firm middle-unit, rust-unit-file-name(middle-file)
+      firm leaf-unit, rust-unit-file-name(leaf-file)
+
+      want is-minimum(emitted-units.edges.length, 2)
+      want has-module-edge(emitted-units.edges, main-unit, middle-unit)
+      want has-module-edge(emitted-units.edges, middle-unit, leaf-unit)
+
+      walk emitted-units.edges
+        take edge
+
+        want emitted-file-set.has(edge.from)
+        want emitted-file-set.has(edge.to)
+    case none
+      want false
+
+  remove-all(scratch)

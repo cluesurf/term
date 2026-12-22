@@ -61,6 +61,9 @@ load ../node
   find function-param
   find field-value
 
+load ../unit/split
+  find mark-unit
+
 load ../node/children
   find node-handle
   find node-children
@@ -73,6 +76,7 @@ load ../backend/shapes
   find is-text
   find collection-call
   find collection-op
+  find record-field
   find form-spec
   find union-spec
   find spec-field
@@ -281,7 +285,7 @@ task lower-or-digit
 # rust-program.tree), so prefixing them would split one enum in
 # two
 firm rust-prelude-taken-set
-  word-set-of 'Option Result Vec String Box ToString ToOwned Clone Copy Send Sync Sized Unpin Drop Fn FnMut FnOnce Default Eq PartialEq Ord PartialOrd Iterator IntoIterator DoubleEndedIterator ExactSizeIterator Extend From Into TryFrom TryInto AsRef AsMut TermMap TermShared TermException TermRaised TermSendRaised TermKey FxHasher DataEntry IntrusiveDropQueue'
+  word-set-of 'Option Result Vec String Box ToString ToOwned Clone Copy Send Sync Sized Unpin Drop Fn FnMut FnOnce Default Eq PartialEq Ord PartialOrd Iterator IntoIterator DoubleEndedIterator ExactSizeIterator Extend From Into TryFrom TryInto AsRef AsMut TermMap TermShared TermException TermRaised TermSendRaised TermFloatStateGuard TermKey FxHasher DataEntry IntrusiveDropQueue'
 
 firm pascal-name-cache, create-rust-name-cache()
 
@@ -4170,65 +4174,86 @@ task rust-form-walk
     like hash
       like text
       like boolean
+  take form-files
+    like hash
+      like text
+      like text
+    fall make hash
   like list, like text
 
-  flex out, make list
+  flex out, like list, like text
+    make list
 
-  fork test
+  firm no-walkers
     and
       is-equal(fills.length, 0)
       is-equal(melts.length, 0)
-    hold back out
 
-  push(out, rust-form-helpers())
+  case no-walkers
+    back out
+
+  flex data-file, ''
+
+  case form-files.has('data')
+    save data-file, form-files.get('data')
+
+  out.push(mark-unit(data-file, rust-form-helpers()))
 
   walk fills
     take spec
     flex form-name, snake(spec.form)
     flex form-type, pascal(spec.form)
+    flex owner-file, ''
+
+    case form-files.has(spec.form)
+      save owner-file, form-files.get(spec.form)
 
     sift spec.union
       case some
         take held
-        push(out, union-fill(spec.form, held, payloads, boxed-forms))
+        out.push(mark-unit(owner-file, union-fill(spec.form, held, payloads, boxed-forms)))
 
       case none
         flex known, fill-known(spec.fields)
         flex fields, fill-inits(spec.fields)
         flex fill-lines, make list
 
-        push fill-lines
+        fill-lines.push
           'fn __fill_{form-name}(value: Data, path: String) -> Result<{form-type}, TermException> \{'
-        push(fill-lines, '    let entries = __term_entries(value, path.clone())?;')
-        push(fill-lines, '    let known: &[&str] = &[{join-texts(known, ', ')}];')
-        push fill-lines
+        fill-lines.push('    let entries = __term_entries(value, path.clone())?;')
+        fill-lines.push('    let known: &[&str] = &[{join-texts(known, ', ')}];')
+        fill-lines.push
           '    for e in entries.borrow().iter() \{ if !known.contains(&e.name.as_str()) \{ return Err(__term_mismatch(__term_path(&path, &e.name), "is not in the form".to_string())); \} \}'
-        push fill-lines
+        fill-lines.push
           '    let find = |name: &str| -> Option<Data> \{ entries.borrow().iter().find(|e| e.name == name).map(|e| e.base.clone()) \};'
-        push(fill-lines, '    Ok({form-type} \{ {join-texts(fields, ', ')} \})')
-        push(fill-lines, '\}')
-        push(out, join-texts(fill-lines, '\n'))
+        fill-lines.push('    Ok({form-type} \{ {join-texts(fields, ', ')} \})')
+        fill-lines.push('\}')
+        out.push(mark-unit(owner-file, join-texts(fill-lines, '\n')))
 
   walk melts
     take spec
+    flex owner-file, ''
+
+    case form-files.has(spec.form)
+      save owner-file, form-files.get(spec.form)
 
     sift spec.union
       case some
         take held
-        push(out, union-melt(spec.form, held, payloads))
+        out.push(mark-unit(owner-file, union-melt(spec.form, held, payloads)))
 
       case none
         flex lines, melt-lines(spec.fields, 'value.', '    ')
         flex melt-out, make list
 
-        push melt-out
+        melt-out.push
           'fn __melt_{snake(spec.form)}(value: &{pascal(spec.form)}) -> Data \{'
-        push(melt-out, '    let mut list: Vec<DataEntry> = Vec::new();')
-        push(melt-out, join-texts(lines, '\n'))
-        push melt-out
+        melt-out.push('    let mut list: Vec<DataEntry> = Vec::new();')
+        melt-out.push(join-texts(lines, '\n'))
+        melt-out.push
           '    Data::Hash \{ list: std::rc::Rc::new(std::cell::RefCell::new(list)) \}'
-        push(melt-out, '\}')
-        push(out, join-texts(melt-out, '\n'))
+        melt-out.push('\}')
+        out.push(mark-unit(owner-file, join-texts(melt-out, '\n')))
 
   back out
 
@@ -4453,6 +4478,69 @@ task union-melt
 
   back join-texts(out, '\n')
 
+task is-boxed-any-type
+  take field-type, like type
+  like boolean
+  mark private
+
+  sift field-type
+    case unknown
+      back true
+    case dynamic
+      back true
+    miss
+      back false
+
+# non-capturing `prop_reader` function pointer for a declared
+# exception form so catch sites in lower crates never depend on
+# higher crates' exception structs
+task rust-prop-reader-expr
+  take form-name, like text
+  take record-fields
+    like hash
+      like text
+      like list, like record-field
+  like text
+
+  case or(is-equal(form-name, ''), not(record-fields.has(form-name)))
+    back '__term_no_kink_prop'
+
+  flex link-form, ''
+
+  walk record-fields.get(form-name)
+    take field
+
+    case is-equal(field.name, 'link')
+      sift field.type
+        case named
+          take name, name named-link
+          save link-form, named-link
+        miss
+          firm idle, 0
+
+  case or(is-equal(link-form, ''), not(record-fields.has(link-form)))
+    back '__term_no_kink_prop'
+
+  firm boxed, 'std::rc::Rc<dyn std::any::Any>'
+  flex arms, like list, like text
+    make list
+
+  walk record-fields.get(link-form)
+    take inner
+    firm raw-held, '__raised.link.{snake(inner.name)}.clone()'
+    flex entry-held, raw-held
+
+    case not(is-boxed-any-type(inner.type))
+      save entry-held, '(std::rc::Rc::new({raw-held}) as {boxed})'
+
+    arms.push('{json-text(inner.name)} => std::option::Option::Some({entry-held}),')
+
+  case is-equal(arms.length, 0)
+    back '__term_no_kink_prop'
+
+  firm record, pascal(form-name)
+  back '|__base: &dyn std::any::Any, __key: &str| -> std::option::Option<{boxed}\> \{ let __raised = __base.downcast_ref::<{record}\>()?; match __key \{ {join-texts(arms, ' ')} _ => std::option::Option::None \} \}'
+
 # A value that does not fit RAISES `data-mismatch`, the
 # package's own exception, with the fields TypeScript gives it,
 # so a guard or a `sift` catches it as it does there. Every
@@ -4461,13 +4549,13 @@ task rust-form-helpers
   like text
 
   back
-    role rust
+    role code
       #[cold]
       #[inline(never)]
       fn __term_mismatch(path: String, reason: String) -> TermException {
           let path = if path.is_empty() { ".".to_string() } else { path };
           let link: std::collections::HashMap<String, String> = [("thing".to_string(), "data".to_string()), ("path".to_string(), path), ("reason".to_string(), reason)].into_iter().collect();
-          TermException(Box::new(TermRaised { host: "@term/data".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0), mark: 400, link: std::rc::Rc::new(link), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "" }))
+          TermException(Box::new(TermRaised { host: "@term/data".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0), mark: 400, link: std::rc::Rc::new(link), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "", prop_reader: __term_no_kink_prop }))
       }
       fn __term_path(path: &str, key: &str) -> String { if path.is_empty() { key.to_string() } else { format!("{}/{}", path, key) } }
       fn __term_kind(value: &Data) -> &'static str {

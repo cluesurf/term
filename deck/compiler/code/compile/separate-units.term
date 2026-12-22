@@ -117,6 +117,10 @@ load ../parser/words
   find head-word
 
 load ./node
+  find type
+  find form-field
+  find form-variant
+  find variant-field
   find statement
   find statement-span
   find twin
@@ -291,12 +295,58 @@ form unit-stubs
   link file, like text
   link statements, like list, like statement
 
+# Compact exported form layout for a compiled Rust unit: field
+# names, variant names, recursive box-bit, shared/sole/text
+# flags, and worn trait masks.
+form rust-form-layout
+  link name, like text
+  link exported, like text
+  link file, like text
+  link field-names, like list, like text
+  link variant-names, like list, like text
+  link boxed, like boolean
+  link shared, like boolean
+  link sole, like boolean
+  link text-form, like boolean
+  link worn-traits, like list, like text
+
+# Compact exported task signature for a compiled Rust unit:
+# exported name, parameter count, async flag, and closed raise
+# exception set for cross-unit Rust ABI code generation.
+form rust-task-signature
+  link name, like text
+  link exported, like text
+  link file, like text
+  link parameter-count, like number
+  link is-async, like boolean
+  link raises, like list, like text
+  link is-private, like boolean
+
+# Compact cross-unit Rust interface extracted once per compiled
+# unit: form layouts (with box-bit and trait flags), trait mask
+# names, and task raise/async signatures.
+form rust-unit-interface
+  link unit-label, like text
+  link interface-hash, like text
+  link forms, like list, like rust-form-layout
+  link traits, like list, like text
+  link tasks, like list, like rust-task-signature
+
+# Streaming output sink called as each unit commits so completed
+# unit file payloads flush immediately and clear `build.files`.
+form unit-emit-sink
+  link on-unit
+    like task
+      take label, like text
+      take files, like list, like unit-file
+      like boolean
+
 # ONE UNIT'S BUILD: its own modules' emits, its public stub
 # surface for dependents, its fingerprint, each stub definition
 # as the name-level cutoff reads it, its routes and commands
 # (`dock` statements, which no stub carries), the roll of its
-# own definitions, and its warnings. A field a stored entry may
-# lack is a maybe
+# own definitions, its compact Rust unit interface, and its
+# warnings. A field a stored entry may lack is a maybe
 form unit-build
   link files, like list, like unit-file
   link stubs, like list, like unit-stubs
@@ -307,6 +357,8 @@ form unit-build
   link warnings, like list, like diagnostic
   link open-claims, like maybe, like list, like text
   link obligations, like maybe, like dynamic
+  link rust-interface, like maybe, like rust-unit-interface
+    need false
 
 # a unit's answer: its build, or what refused it
 form unit-answer
@@ -507,6 +559,10 @@ form separate-given
   # checker switches is reused automatically
   link query-database, like maybe, like query-database
     need false
+  # optional streaming output sink: when present, completed unit
+  # files flush immediately on commit and clear `build.files`
+  link stream-sink, like maybe, like unit-emit-sink
+    need false
 
 # process-shared registry of persistent Red-Green Salsa query
 # databases keyed by build environment and checker switches
@@ -631,6 +687,9 @@ form separate-run, mark shared
       like text
       like list, like def-at
   link unit-defs, like list, like list, like name-def
+  # pre-filed stub statements per committed unit, parallel to
+  # `unit-defs` for O(reached) indexed stub lookup in `make-unit`
+  link unit-stubs, like list, like list, like statement
   # each carried shape and body of the units answered so far, by
   # locator, and how many units that covers
   link carried
@@ -1810,57 +1869,466 @@ task defs-of
 
   back name-defs(surface, run.tasks.outward)
 
-# the build's name index grown to hold every committed unit
-# before `up-to` (capped at `run.builds.length` so independent
-# units in the same wave never touch uncommitted siblings)
+task filed-unit-stubs
+  mark private
+  take build, like unit-build
+  like list, like statement
+
+  flex out, like list, like statement
+    make list
+
+  walk build.stubs
+    take group
+
+    walk group.statements
+      take one
+      out.push(filed-in(one, group.file))
+
+  back out
+
+# the build's name index and shared pre-filed stub table grown
+# to hold every committed unit before `up-to` (capped at
+# `run.builds.length` so independent units in the same wave
+# never touch uncommitted siblings)
 task index-names
+  mark private
   take run, like separate-run
   take up-to, like number
   like boolean
-  mark private
 
   flex limit, up-to
 
-  fork test, is-above(limit, run.builds.length)
-    hold
-      save limit, run.builds.length
+  case is-above(limit, run.builds.length)
+    save limit, run.builds.length
 
-  walk test
-    hook test, is-below(run.unit-defs.length, limit)
-    hook hold
-      flex unit, run.unit-defs.length
-      flex defs, defs-of(run, get(run.builds, unit))
+  walk case, is-below(run.unit-defs.length, limit)
+    flex unit, run.unit-defs.length
+    firm build, run.builds.get(unit)
+    firm defs, defs-of(run, build)
+    firm filed-stubs, filed-unit-stubs(build)
 
-      push(run.unit-defs, defs)
+    run.unit-defs.push(defs)
+    run.unit-stubs.push(filed-stubs)
 
-      flex place, 0
+    flex place, 0
 
-      walk defs
-        take def
+    walk defs
+      take def
 
-        walk def.gives
-          take name
-          flex placed
-            make def-at
-              bind unit, unit
-              bind at, place
+      walk def.gives
+        take name
+        firm placed
+          make def-at
+            bind unit, unit
+            bind at, place
 
-          fork test, run.name-index.has(name)
-            hold
-              flex places, run.name-index.get(name)
+        fork
+          case run.name-index.has(name)
+            flex places, run.name-index.get(name)
 
-              push(places, placed)
+            places.push(placed)
+            save run.name-index.{name}, places
+          miss
+            flex places, like list, like def-at
+              make list
 
-              save run.name-index.{name}, places
-            miss
-              flex places, make list
-              push(places, placed)
+            places.push(placed)
+            save run.name-index.{name}, places
 
-              save run.name-index.{name}, places
-
-        save place, add(place, 1)
+      save place, add(place, 1)
 
   back true
+
+form indexed-stub-selection
+  link statements, like list, like statement
+  link pruned, like boolean
+
+# Select only the transitive dependency stubs reachable from
+# `used` (plus wildcard `*` trait instances) using the shared
+# per-unit `name-index`, `unit-defs`, and pre-filed `unit-stubs`
+# so transitive stub assembly scales in O(reached) instead of
+# deep-copying every reachable unit.
+task select-reached-stubs
+  take name-index
+    like hash
+      like text
+      like list, like def-at
+  take unit-defs, like list, like list, like name-def
+  take unit-stubs, like list, like list, like statement
+  take reach-set
+    like hash
+      like number
+      like boolean
+  take used, like list, like text
+  like indexed-stub-selection
+
+  flex named
+    like hash
+      like text
+      like boolean
+    make hash
+  flex queue, like list, like text
+    make list
+  flex selected-map
+    like hash
+      like number
+      like statement
+    make hash
+  flex empty-places, like list, like def-at
+    make list
+
+  named.set('*', true)
+  queue.push('*')
+
+  walk used
+    take name
+
+    case not(named.has(name))
+      named.set(name, true)
+      queue.push(name)
+
+  walk case, is-above(queue.length, 0)
+    firm name, queue.pop()
+
+    walk get-or(name-index, name, empty-places)
+      take place
+
+      case reach-set.has(place.unit)
+        case is-below(place.unit, unit-stubs.length)
+          firm unit-list, unit-stubs.get(place.unit)
+
+          case is-below(place.at, unit-list.length)
+            firm slot-key, add(multiply(place.unit, 1000000), place.at)
+
+            case not(selected-map.has(slot-key))
+              selected-map.set(slot-key, unit-list.get(place.at))
+
+              case is-below(place.unit, unit-defs.length)
+                firm unit-def-list, unit-defs.get(place.unit)
+
+                case is-below(place.at, unit-def-list.length)
+                  firm def, unit-def-list.get(place.at)
+
+                  walk def.reads
+                    take read-name
+
+                    case not(named.has(read-name))
+                      named.set(read-name, true)
+                      queue.push(read-name)
+
+  flex ordered, like list, like statement
+    make list
+
+  walk sort(selected-map.keys(), from-numbers)
+    take slot-key
+    ordered.push(selected-map.get(slot-key))
+
+  flex total-available, 0
+
+  walk reach-set.keys()
+    take unit-index
+
+    case is-below(unit-index, unit-stubs.length)
+      save total-available, add(total-available, unit-stubs.get(unit-index).length)
+
+  back
+    make indexed-stub-selection
+      bind statements, ordered
+      bind pruned, is-below(ordered.length, total-available)
+
+task collect-all-stubs
+  mark private
+  take run, like separate-run
+  take state, like unit-state
+  like list, like statement
+
+  index-names(run, state.at)
+
+  flex out, like list, like statement
+    make list
+
+  walk reach-sorted(run, state.at)
+    take unit-index
+
+    case is-below(unit-index, run.unit-stubs.length)
+      walk run.unit-stubs.get(unit-index)
+        take one
+        out.push(one)
+
+  back out
+
+task collect-indexed-stubs
+  mark private
+  take run, like separate-run
+  take state, like unit-state
+  like indexed-stub-selection
+
+  index-names(run, state.at)
+
+  flex aligned, true
+
+  walk reach-sorted(run, state.at)
+    take unit-index
+
+    case
+      or
+        not(is-below(unit-index, run.unit-defs.length))
+        not(is-below(unit-index, run.unit-stubs.length))
+        is-unequal(run.unit-defs.get(unit-index).length, run.unit-stubs.get(unit-index).length)
+      save aligned, false
+      halt
+
+  case not(aligned)
+    back
+      make indexed-stub-selection
+        bind statements, collect-all-stubs(run, state)
+        bind pruned, false
+
+  firm reach-set, run.reach.get(state.at)
+
+  back
+    select-reached-stubs
+      bind name-index, run.name-index
+      bind unit-defs, run.unit-defs
+      bind unit-stubs, run.unit-stubs
+      bind reach-set, reach-set
+      bind used, used-of(run, state)
+
+task type-mentions-local-form
+  mark private
+  # roam-reason: walks recursive type argument trees bounded by explicit depth (initially 16)
+  mark roam
+  take type-node, like type
+  take local-forms
+    like hash
+      like text
+      like boolean
+  take depth, like number
+  like boolean
+
+  case is-maximum(depth, 0)
+    back false
+
+  sift type-node
+    case named
+      take name
+      take args
+
+      case local-forms.has(name)
+        back true
+
+      walk args
+        take argument
+
+        case type-mentions-local-form(argument, local-forms, subtract(depth, 1))
+          back true
+
+      back false
+    miss
+      back false
+
+task form-is-recursive-local
+  mark private
+  take fields, like list, like form-field
+  take variants, like list, like form-variant
+  take local-forms
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  walk fields
+    take field
+
+    case type-mentions-local-form(field.type, local-forms, 16)
+      back true
+
+  walk variants
+    take variant
+
+    walk variant.fields
+      take field
+
+      case type-mentions-local-form(field.type, local-forms, 16)
+        back true
+
+  back false
+
+# Build the compact cross-unit Rust interface directly from a
+# unit's checked stub groups: form layouts (with recursive
+# box-bit and worn trait flags), trait mask names, and task
+# raise/async signatures.
+task build-rust-unit-interface
+  take unit-label, like text
+  take interface-hash, like text
+  take stubbed, like list, like unit-stubs
+  like rust-unit-interface
+
+  flex local-forms
+    like hash
+      like text
+      like boolean
+    make hash
+  flex seen-traits
+    like hash
+      like text
+      like boolean
+    make hash
+  flex traits, like list, like text
+    make list
+  flex worn-by-form
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex worn-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk stubbed
+    take group
+
+    walk group.statements
+      take one
+
+      sift one
+        case record-type
+          take name
+          local-forms.set(name, true)
+        case mask
+          take name
+
+          case not(seen-traits.has(name))
+            seen-traits.set(name, true)
+            traits.push(name)
+        case instance
+          take mask
+          take target
+          firm seen-key, '{target}:{mask}'
+
+          case not(worn-seen.has(seen-key))
+            worn-seen.set(seen-key, true)
+
+            fork
+              case worn-by-form.has(target)
+                flex current, worn-by-form.get(target)
+
+                current.push(mask)
+                worn-by-form.set(target, current)
+              miss
+                flex created, like list, like text
+                  make list
+
+                created.push(mask)
+                worn-by-form.set(target, created)
+        miss
+          firm ignored-pass, 0
+
+  flex forms, like list, like rust-form-layout
+    make list
+  flex tasks, like list, like rust-task-signature
+    make list
+  flex empty-traits, like list, like text
+    make list
+
+  walk stubbed
+    take group
+
+    walk group.statements
+      take one
+
+      sift one
+        case record-type
+          take name
+          take fields
+          take variants
+          take shared
+          take sole
+          take text, name is-text-form
+          take stub-export
+          flex field-names, like list, like text
+            make list
+
+          walk fields
+            take field
+            field-names.push(field.name)
+
+          flex variant-names, like list, like text
+            make list
+
+          walk variants
+            take variant
+            variant-names.push(variant.name)
+
+          flex exported, name
+
+          case is-unequal(stub-export, '')
+            save exported, stub-export
+
+          firm worn-traits, get-or(worn-by-form, name, empty-traits)
+          firm is-boxed
+            and
+              not(shared)
+              form-is-recursive-local(fields, variants, local-forms)
+          firm layout
+            make rust-form-layout
+              bind name, name
+              bind exported, exported
+              bind file, group.file
+              bind field-names, field-names
+              bind variant-names, variant-names
+              bind boxed, is-boxed
+              bind shared, shared
+              bind sole, sole
+              bind text-form, is-text-form
+              bind worn-traits, worn-traits
+
+          forms.push(layout)
+        case function
+          take name
+          take params
+          take async, name is-async
+          take private, name is-private
+          take raises
+          take stub-raises
+          take stub-export
+          flex exported, name
+
+          case is-unequal(stub-export, '')
+            save exported, stub-export
+
+          flex effective-raises, raises
+
+          sift stub-raises
+            case some
+              take closed
+              save effective-raises, closed
+            case none
+              firm ignored-raises, 0
+
+          firm signature
+            make rust-task-signature
+              bind name, name
+              bind exported, exported
+              bind file, group.file
+              bind parameter-count, params.length
+              bind is-async, is-async
+              bind raises, effective-raises
+              bind is-private, is-private
+
+          tasks.push(signature)
+        miss
+          firm ignored-declaration, 0
+
+  back
+    make rust-unit-interface
+      bind unit-label, unit-label
+      bind interface-hash, interface-hash
+      bind forms, forms
+      bind traits, traits
+      bind tasks, tasks
 
 # the names the unit's own modules write, and the names their
 # loads find. A module that does not mill uses nothing
@@ -2786,43 +3254,69 @@ task grounded-key
   flex at, statement-span(one)
   back '{statement-file(one)}:{at.start.line}:{at.start.column}:{name}'
 
+task record-used-from-own
+  mark private
+  take run, like separate-run
+  take state, like unit-state
+  take own-statements, like list, like statement
+  like void
+
+  sift state.used
+    case some
+      back
+    case none
+      flex seen
+        like hash
+          like text
+          like boolean
+        make hash
+      flex out, like list, like text
+        make list
+
+      walk names-used(own-statements)
+        take name
+
+        case not(seen.has(name))
+          seen.set(name, true)
+          out.push(name)
+
+      walk state.files
+        take file
+
+        case run.collected.scope.has(file)
+          firm scope-here, run.collected.scope.get(file)
+
+          walk scope-here.finds.keys()
+            take name
+
+            case not(seen.has(name))
+              seen.set(name, true)
+              out.push(name)
+
+      save state.used, make some, out
+
 # THE UNIT BUILT, checked as `checked-as`
 task make-unit
+  mark private
   take run, like separate-run
   take state, like unit-state
   take checked-as, like text
   like unit-answer
-  mark private
 
   flex given, run.given
   flex milled, given.milled
   flex compile-unit, given.compile-unit
   save state.trace, make list
 
-  fork test, given.ledger
-    hold
-      flex ledger-open, given.ledger-open
+  case given.ledger
+    flex ledger-open, given.ledger-open
 
-      ledger-open()
+    ledger-open()
 
-  # the stubs of every reachable unit, dependency order
-  # preserved, copied
-  flex program, make list
-
-  walk reach-sorted(run, state.at)
-    take d
-
-    walk get(run.builds, d).stubs
-      take group
-
-      # deep-copied: the checker annotates what it is handed,
-      # and one unit's stubs are read by every unit after it
-      walk copy-program(group.statements)
-        take one
-        push(program, filed-in(one, group.file))
-
-  flex own-statements, make list
-  flex twins, make list
+  flex own-statements, like list, like statement
+    make list
+  flex twins, like list, like twin
+    make list
 
   walk state.files
     take file
@@ -2830,32 +3324,55 @@ task make-unit
     flex one-milled
       milled(unit, run.template-set.templates, run.template-set.template-key)
 
-    fork test, not(one-milled.ok)
-      hold
-        # read, never written: the mill cache holds this answer
-        flex mill-errors, make list
-        walk one-milled.diagnostics
-          take mill-error
-          push(mill-errors, mill-error)
+    case not(one-milled.ok)
+      # read, never written: the mill cache holds this answer
+      flex mill-errors, like list, like diagnostic
+        make list
 
-        back refused-unit(mill-errors)
+      walk one-milled.diagnostics
+        take mill-error
+        mill-errors.push(mill-error)
+
+      back refused-unit(mill-errors)
 
     walk one-milled.program
       take one
       flex filed, filed-in(one, unit.file)
 
-      push(program, filed)
-      push(own-statements, filed)
+      own-statements.push(filed)
 
     walk one-milled.twins
       take one-twin
       save one-twin.span.file, make some, unit.file
 
-      push(twins, one-twin)
+      twins.push(one-twin)
+
+  # Populate `state.used` directly from the milled own statements
+  # so indexed stub lookup never re-mills `state.files`.
+  record-used-from-own(run, state, own-statements)
+
+  # Shared indexed per-unit stub lookup: copy ONLY the O(reached)
+  # pre-filed stubs reachable from this unit's used names instead
+  # of deep-copying every reachable unit's full stub surface.
+  firm indexed, collect-indexed-stubs(run, state)
+  flex program, like list, like statement
+    make list
+
+  walk copy-program(indexed.statements)
+    take one
+    program.push(one)
+
+  walk own-statements
+    take one
+    program.push(one)
 
   # pre-typecheck AST generation for `mark twin`, `mark ext`,
   # `mark simp` on this unit's own files
-  flex derive-own, make hash
+  flex derive-own
+    like hash
+      like text
+      like boolean
+    make hash
 
   walk state.files
     take file
@@ -2866,22 +3383,65 @@ task make-unit
 
   walk derived.generated
     take gen
-    push(own-statements, gen)
+    own-statements.push(gen)
 
   # ONE NAMING PER UNIT, whichever entry reached it: the unit's
   # own (first) file keeps its names, as the merged build keeps
   # the entry's
-  flex naming, get(state.files, 0)
+  flex naming, state.files.get(0)
   flex result
     compile-unit(program, checked-as, scope-of(run, state.at), naming, state.files)
+
+  # On refusal after pruned stub lookup, retry once against the
+  # full pre-filed stub surface so diagnostics, unknown-name
+  # suggestions, and rare implicit bindings match full transitive
+  # checking identically.
+  case and(not(result.ok), indexed.pruned)
+    flex retry-program, like list, like statement
+      make list
+    flex retry-own, like list, like statement
+      make list
+
+    walk copy-program(collect-all-stubs(run, state))
+      take one
+      retry-program.push(one)
+
+    walk state.files
+      take file
+      flex retry-unit, get-or(run.by-file, file, run.source)
+      flex retry-milled
+        milled(retry-unit, run.template-set.templates, run.template-set.template-key)
+
+      walk retry-milled.program
+        take one
+        firm retry-filed, filed-in(one, retry-unit.file)
+
+        retry-program.push(retry-filed)
+        retry-own.push(retry-filed)
+
+    firm retry-derived, derive-marks(retry-program, derive-own)
+
+    walk retry-derived.generated
+      take gen
+      retry-own.push(gen)
+
+    save program, retry-derived.program
+    save own-statements, retry-own
+    save result
+      compile-unit
+        retry-derived.program
+        checked-as
+        scope-of(run, state.at)
+        naming
+        state.files
+
   save state.trace, result.trace
 
-  fork test, given.ledger
-    hold
-      ledger-check(run, state)
+  case given.ledger
+    ledger-check(run, state)
 
-  fork test, not(result.ok)
-    hold back refused-unit(result.diagnostics)
+  case not(result.ok)
+    back refused-unit(result.diagnostics)
 
   fork test
     and
@@ -3004,6 +3564,8 @@ task make-unit
   flex interface-hash, surface-hash(surface, run.tasks.outward)
   flex surface-defs, name-defs(surface, run.tasks.outward)
   flex routed, exported-route-calls(own-docks, result.program, own, given)
+  firm rust-interface
+    build-rust-unit-interface(state.label, interface-hash, stubbed)
   flex made
     make unit-build
       bind files, files-out
@@ -3015,6 +3577,7 @@ task make-unit
       bind warnings, result.warnings
       bind open-claims, open-claims
       bind obligations, obligations
+      bind rust-interface, make some, rust-interface
 
   back
     make unit-answer
@@ -4681,6 +5244,27 @@ task every-proving
 
   back out
 
+task retained-unit-build
+  mark private
+  take build, like unit-build
+  like unit-build
+
+  flex empty-files, like list, like unit-file
+    make list
+
+  back
+    make unit-build
+      bind files, empty-files
+      bind stubs, build.stubs
+      bind interface-hash, build.interface-hash
+      bind defs, build.defs
+      bind docks, build.docks
+      bind roll, build.roll
+      bind warnings, build.warnings
+      bind open-claims, build.open-claims
+      bind obligations, build.obligations
+      bind rust-interface, build.rust-interface
+
 # THE SEPARATE BUILD of `source`'s closure
 task compile-separate
   take source, like token-source
@@ -4782,6 +5366,7 @@ task compile-separate
       bind builds, make list
       bind name-index, make hash
       bind unit-defs, make list
+      bind unit-stubs, make list
       bind carried, make hash
       bind carried-grown, 0
       bind entry-program, make none
@@ -5022,15 +5607,38 @@ task compile-separate
             miss
               push(reused, label)
 
-          push(run.builds, build)
+          # Flush emitted files through the streaming sink when
+          # enabled, or copy into `all-modules`, and strip `files`
+          # from the retained `run.builds` entry so completed unit
+          # outputs do not accumulate across downstream waves.
+          sift given.stream-sink
+            case some
+              take sink
+              firm flush-unit, sink.on-unit
+
+              flush-unit(label, build.files)
+              save build.files, make list
+            case none
+              walk build.files
+                take emitted
+                save all-modules.{emitted.file}, emitted.emit
+
+              case not(given.has-units)
+                save build.files, make list
+
+          run.builds.push(retained-unit-build(build))
           set-query-input run.query-database
             'unit-surface:{label}'
             build.interface-hash
             build.interface-hash
 
-          walk build.files
-            take emitted
-            save all-modules.{emitted.file}, emitted.emit
+          # Drop raw source texts for every file in this completed
+          # unit so `run.by-file` shrinks to zero as waves progress
+          # (unless `verify-twice` replays `make-unit` at the end).
+          case not(given.verify-twice)
+            walk prepared.group
+              take milled-file
+              run.by-file.remove(milled-file)
 
           sift build.docks
             case some
