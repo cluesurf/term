@@ -20,10 +20,26 @@ load @term/base/boolean
 
 load @term/base/bytes
   find bytes
+  find from-text
+  find length, name bytes-length
   find to-byte-list
+  find to-hex
+
+load @term/base/cryptography/digest
+  find sha256-sync
 
 load @term/base/hash
   find hash
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u32-le
+  find write-u64-le
+  find write-u8
+  find write-utf8
 
 load @term/base/list
   find list
@@ -732,7 +748,9 @@ task verify-x86-64
 
   firm octets, to-byte-list(code)
   firm total, octets.length
-  firm findings, make finding-sink, bind items, make list
+  firm findings
+    make finding-sink
+      bind items, make list
 
   flex steps, like list, like decoded-step
     make list
@@ -2621,7 +2639,9 @@ task verify-aarch64
 
   firm octets, to-byte-list(code)
   firm total, octets.length
-  firm findings, make finding-sink, bind items, make list
+  firm findings
+    make finding-sink
+      bind items, make list
 
   flex steps, like list, like decoded-step
     make list
@@ -3195,3 +3215,562 @@ task verify-machine-code
       back verify-x86-64(code, policy)
     case aarch64
       back verify-aarch64(code, policy)
+
+# ---- Constant-Time SIMD Taint Verifier (DOITM Model) ----
+
+# Target SIMD architecture for constant-time taint verification.
+form constant-time-simd-architecture
+  case aarch64-neon
+  case x86-64-avx
+
+# Classified instruction operations for per-register / per-lane
+# secret taint tracking under the DOITM (Data Operand Independent
+# Timing Mode) model across ARM64 NEON and x86-64 SSE/AVX2/AVX-512.
+form constant-time-simd-op
+  case simd-xor
+  case simd-and
+  case simd-or
+  case simd-add
+  case simd-sub
+  case simd-mul
+  case simd-shift-immediate
+  case simd-permute
+  case simd-masked-select
+  case simd-compare-mask
+  case scalar-move
+  case scalar-xor
+  case scalar-add
+  case scalar-cmov
+  case compare-set-flags
+  case memory-load
+  case memory-store
+  case simd-table-gather
+  case conditional-branch
+  case indirect-branch
+  case integer-divide
+  case float-divide-or-sqrt
+  case variable-shift
+
+# Single instruction node handed to `verify-constant-time-simd`.
+# `lane-mask` is a 16-bit bitmask of active SIMD lanes (`65535` =
+# all lanes; `0` = clear/zeroed).
+form constant-time-simd-instruction
+  link offset, like number
+  link operation, like constant-time-simd-op
+  link destination, like text
+  link source-a, like text
+  link source-b, like text
+  link source-c, like text
+  link lane-mask, like number
+  link marks-secret, like boolean
+
+# Function descriptor checked by `verify-constant-time-simd`.
+form constant-time-simd-function
+  link name, like text
+  link architecture, like constant-time-simd-architecture
+  link cryptosafe, like boolean
+  link secret-input-registers, like list, like text
+  link instructions, like list, like constant-time-simd-instruction
+
+# Structured report returned by `verify-constant-time-simd`.
+form constant-time-simd-report
+  link passed, like boolean
+  link function-name, like text
+  link architecture, like text
+  link checked-cryptosafe, like boolean
+  link instruction-count, like number
+  link tainted-register-count, like number
+  link findings, like list, like verify-finding
+
+# Shared mutable per-register secret taint table so value-semantics
+# backends observe every taint write identically.
+form constant-time-taint-state, mark shared
+  mark hide
+  link registers
+    like hash
+      like text
+      like number
+
+# Read the current lane taint mask for `register-name` (0 = public).
+task constant-time-read-taint, mark private
+  take state, like constant-time-taint-state
+  take register-name, like text
+  like number
+
+  case is-equal(register-name, '')
+    back 0
+
+  case state.registers.has(register-name)
+    back state.registers.get(register-name)
+
+  back 0
+
+# Write `mask` into `state` for `register-name` when non-empty.
+task constant-time-write-taint, mark private
+  take state, like constant-time-taint-state
+  take register-name, like text
+  take mask, like number
+  like void
+
+  case is-equal(register-name, '')
+    back
+
+  state.registers.set(register-name, bitwise-and(mask, 65535))
+
+# Convert `constant-time-simd-architecture` to canonical label text.
+task constant-time-architecture-label, mark private
+  take architecture, like constant-time-simd-architecture
+  like text
+
+  sift architecture
+    case aarch64-neon
+      back 'aarch64-neon'
+    case x86-64-avx
+      back 'x86-64-avx'
+
+# Verify constant-time DOITM taint invariants across ARM64 NEON and
+# x86-64 SSE/AVX2/AVX-512 instructions for functions marked
+# `cryptosafe`. Tracks per-register / per-lane secret taint and hard-
+# rejects secret-dependent branches, secret-dependent memory
+# addresses or table gathers, and variable-latency instructions
+# (`sdiv`/`udiv`/`idiv`/secret-indexed shifts).
+task verify-constant-time-simd
+  take function-descriptor, like constant-time-simd-function
+  like constant-time-simd-report
+
+  firm architecture-label, constant-time-architecture-label(function-descriptor.architecture)
+  firm findings
+    make finding-sink
+      bind items, make list
+
+  case not(function-descriptor.cryptosafe)
+    back
+      make constant-time-simd-report
+        bind passed, true
+        bind function-name, function-descriptor.name
+        bind architecture, architecture-label
+        bind checked-cryptosafe, false
+        bind instruction-count, function-descriptor.instructions.length
+        bind tainted-register-count, 0
+        bind findings, findings.items
+
+  flex register-map
+    like hash
+      like text
+      like number
+    make hash
+
+  firm taint-map
+    make constant-time-taint-state
+      bind registers, register-map
+
+  flex tracked-registers, like list, like text
+    make list
+
+  flex seen-register
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk function-descriptor.secret-input-registers
+    take register-name
+
+    case is-unequal(register-name, '')
+      constant-time-write-taint(taint-map, register-name, 65535)
+
+      case not(seen-register.has(register-name))
+        seen-register.set(register-name, true)
+        tracked-registers.push(register-name)
+
+  walk function-descriptor.instructions
+    take instruction
+
+    firm active-mask
+      fork
+        case is-above(instruction.lane-mask, 0)
+          bitwise-and(instruction.lane-mask, 65535)
+        miss
+          65535
+
+    firm taint-a, constant-time-read-taint(taint-map, instruction.source-a)
+    firm taint-b, constant-time-read-taint(taint-map, instruction.source-b)
+    firm taint-c, constant-time-read-taint(taint-map, instruction.source-c)
+    firm flags-taint, constant-time-read-taint(taint-map, 'flags')
+
+    case and(is-unequal(instruction.destination, ''), not(seen-register.has(instruction.destination)))
+      seen-register.set(instruction.destination, true)
+      tracked-registers.push(instruction.destination)
+
+    sift instruction.operation
+      case simd-xor
+        firm combined, bitwise-and(bitwise-or(taint-a, taint-b), active-mask)
+        constant-time-write-taint(taint-map, instruction.destination, combined)
+
+      case simd-and
+        firm combined, bitwise-and(bitwise-or(taint-a, taint-b), active-mask)
+        constant-time-write-taint(taint-map, instruction.destination, combined)
+
+      case simd-or
+        firm combined, bitwise-and(bitwise-or(taint-a, taint-b), active-mask)
+        constant-time-write-taint(taint-map, instruction.destination, combined)
+
+      case simd-add
+        firm combined, bitwise-and(bitwise-or(taint-a, taint-b), active-mask)
+        constant-time-write-taint(taint-map, instruction.destination, combined)
+
+      case simd-sub
+        firm combined, bitwise-and(bitwise-or(taint-a, taint-b), active-mask)
+        constant-time-write-taint(taint-map, instruction.destination, combined)
+
+      case simd-mul
+        firm combined, bitwise-and(bitwise-or(taint-a, taint-b), active-mask)
+        constant-time-write-taint(taint-map, instruction.destination, combined)
+
+      case simd-shift-immediate
+        constant-time-write-taint(taint-map, instruction.destination, bitwise-and(taint-a, active-mask))
+
+      case simd-permute
+        # Constant-index permute/shuffle preserves secret taint across
+        # active lanes whenever any input lane is secret.
+        firm propagated
+          fork
+            case is-above(taint-a, 0)
+              active-mask
+            miss
+              0
+
+        constant-time-write-taint(taint-map, instruction.destination, propagated)
+
+      case simd-masked-select
+        # Constant-time bitselect/blend (`bsl`/`vpblendvb`): destination
+        # taint is the union of mask (`source-a`) and both data inputs
+        # (`source-b`, `source-c`), with zero side-channel leak.
+        firm union-taint, bitwise-or(bitwise-or(taint-a, taint-b), taint-c)
+        constant-time-write-taint(taint-map, instruction.destination, bitwise-and(union-taint, active-mask))
+
+      case simd-compare-mask
+        firm combined, bitwise-and(bitwise-or(taint-a, taint-b), active-mask)
+        constant-time-write-taint(taint-map, instruction.destination, combined)
+
+      case scalar-move
+        firm value-taint
+          fork
+            case instruction.marks-secret
+              active-mask
+            miss
+              taint-a
+
+        constant-time-write-taint(taint-map, instruction.destination, value-taint)
+
+      case scalar-xor
+        constant-time-write-taint(taint-map, instruction.destination, bitwise-or(taint-a, taint-b))
+
+      case scalar-add
+        constant-time-write-taint(taint-map, instruction.destination, bitwise-or(taint-a, taint-b))
+
+      case scalar-cmov
+        firm union-taint, bitwise-or(bitwise-or(taint-a, taint-b), flags-taint)
+        constant-time-write-taint(taint-map, instruction.destination, union-taint)
+
+      case compare-set-flags
+        constant-time-write-taint(taint-map, 'flags', bitwise-or(taint-a, taint-b))
+
+      case memory-load
+        # `source-a` = base pointer, `source-b` = index register.
+        case is-above(bitwise-or(taint-a, taint-b), 0)
+          record-finding
+            bind sink, findings
+            bind offset, instruction.offset
+            bind kind, 'secret-dependent-memory-address'
+            bind message
+              'secret-tainted base or index register used in memory load in cryptosafe function'
+
+        firm loaded-taint
+          fork
+            case instruction.marks-secret
+              active-mask
+            miss
+              0
+
+        constant-time-write-taint(taint-map, instruction.destination, loaded-taint)
+
+      case memory-store
+        # `source-a` = base pointer, `source-b` = index register, `source-c` = stored value.
+        case is-above(bitwise-or(taint-a, taint-b), 0)
+          record-finding
+            bind sink, findings
+            bind offset, instruction.offset
+            bind kind, 'secret-dependent-memory-address'
+            bind message
+              'secret-tainted base or index register used in memory store in cryptosafe function'
+
+      case simd-table-gather
+        # `source-a` = base table pointer, `source-b` = SIMD index vector.
+        case is-above(bitwise-or(taint-a, taint-b), 0)
+          record-finding
+            bind sink, findings
+            bind offset, instruction.offset
+            bind kind, 'secret-dependent-table-gather'
+            bind message
+              'secret-tainted SIMD gather or lookup table index disallowed under DOITM'
+
+        firm gathered-taint
+          fork
+            case or(instruction.marks-secret, is-above(bitwise-or(taint-a, taint-b), 0))
+              active-mask
+            miss
+              0
+
+        constant-time-write-taint(taint-map, instruction.destination, gathered-taint)
+
+      case conditional-branch
+        # `source-a` = explicit branch operand (optional); also checks `flags`.
+        case is-above(bitwise-or(taint-a, flags-taint), 0)
+          record-finding
+            bind sink, findings
+            bind offset, instruction.offset
+            bind kind, 'secret-dependent-branch'
+            bind message
+              'branch condition depends on secret-tainted register or flags in cryptosafe function'
+
+      case indirect-branch
+        case is-above(taint-a, 0)
+          record-finding
+            bind sink, findings
+            bind offset, instruction.offset
+            bind kind, 'secret-dependent-branch'
+            bind message
+              'indirect branch target depends on secret-tainted register in cryptosafe function'
+
+      case integer-divide
+        record-finding
+          bind sink, findings
+          bind offset, instruction.offset
+          bind kind, 'variable-latency-instruction'
+          bind message
+            'variable-latency integer division (sdiv/udiv/idiv) disallowed in cryptosafe DOITM function'
+
+        constant-time-write-taint(taint-map, instruction.destination, bitwise-or(taint-a, taint-b))
+
+      case float-divide-or-sqrt
+        record-finding
+          bind sink, findings
+          bind offset, instruction.offset
+          bind kind, 'variable-latency-instruction'
+          bind message
+            'variable-latency floating-point divide or sqrt disallowed in cryptosafe DOITM function'
+
+        constant-time-write-taint(taint-map, instruction.destination, bitwise-or(taint-a, taint-b))
+
+      case variable-shift
+        # `source-a` = value shifted, `source-b` = shift-count register.
+        case is-above(taint-b, 0)
+          record-finding
+            bind sink, findings
+            bind offset, instruction.offset
+            bind kind, 'secret-dependent-shift'
+            bind message
+              'secret-indexed variable shift count disallowed in cryptosafe DOITM function'
+
+        constant-time-write-taint(taint-map, instruction.destination, bitwise-and(bitwise-or(taint-a, taint-b), active-mask))
+
+  flex tainted-count, 0
+
+  walk tracked-registers
+    take register-name
+
+    case is-above(constant-time-read-taint(taint-map, register-name), 0)
+      save tainted-count, add(tainted-count, 1)
+
+  back
+    make constant-time-simd-report
+      bind passed, is-equal(findings.items.length, 0)
+      bind function-name, function-descriptor.name
+      bind architecture, architecture-label
+      bind checked-cryptosafe, true
+      bind instruction-count, function-descriptor.instructions.length
+      bind tainted-register-count, tainted-count
+      bind findings, findings.items
+
+# ---- Entry-Bound Cryptographic Callee Summaries ----
+
+# Verified interprocedural summary for one callee function.
+form callee-verification-summary
+  link symbol-name, like text
+  link entry-offset, like number
+  link code-size, like number
+  link architecture, like text
+  link stack-balanced, like boolean
+  link max-stack-depth, like number
+  link is-constant-time, like boolean
+  link clobbered-registers, like list, like text
+  link code-sha256, like text
+
+# Cryptographically bound callee summary tying every verified claim
+# to exact `(symbol-name, entry-offset, code-sha256)`.
+form entry-bound-callee-summary
+  link summary, like callee-verification-summary
+  link binding-digest, like text
+
+# Verification verdict for checking an `entry-bound-callee-summary`
+# at a concrete call site.
+form entry-bound-summary-check
+  link passed, like boolean
+  link reason, like text
+  link expected-digest, like text
+  link actual-digest, like text
+
+# Encode canonical length-delimited binary bytes for a
+# `callee-verification-summary` and return its SHA-256 hex digest.
+task compute-callee-summary-digest, mark private
+  take summary, like callee-verification-summary
+  like text
+
+  firm sink, make-byte-sink()
+  write-utf8(sink, 'TERM-ENTRY-SUMMARY-V1')
+
+  firm symbol-bytes, from-text(summary.symbol-name)
+  write-u16-le(sink, bytes-length(symbol-bytes))
+  write-bytes(sink, symbol-bytes)
+
+  write-u64-le(sink, summary.entry-offset)
+  write-u64-le(sink, summary.code-size)
+
+  firm architecture-bytes, from-text(summary.architecture)
+  write-u16-le(sink, bytes-length(architecture-bytes))
+  write-bytes(sink, architecture-bytes)
+
+  firm stack-flag
+    fork
+      case summary.stack-balanced
+        1
+      miss
+        0
+
+  firm constant-time-flag
+    fork
+      case summary.is-constant-time
+        1
+      miss
+        0
+
+  write-u8(sink, stack-flag)
+  write-u32-le(sink, summary.max-stack-depth)
+  write-u8(sink, constant-time-flag)
+
+  firm code-hash-bytes, from-text(summary.code-sha256)
+  write-u16-le(sink, bytes-length(code-hash-bytes))
+  write-bytes(sink, code-hash-bytes)
+
+  write-u16-le(sink, summary.clobbered-registers.length)
+
+  walk summary.clobbered-registers
+    take register-name
+
+    firm register-bytes, from-text(register-name)
+    write-u16-le(sink, bytes-length(register-bytes))
+    write-bytes(sink, register-bytes)
+
+  back to-hex(sha256-sync(finish-bytes(sink)))
+
+# Cryptographically bind a callee's verification summary to its exact
+# entry symbol name, entry byte offset, and `.text` machine-code hash
+# so the proof summary can never be replayed at another symbol or a
+# mid-function entry offset.
+task bind-callee-summary
+  take symbol-name, like text
+  take entry-offset, like number
+  take code, like bytes
+  take report, like machine-verify-report
+  take is-constant-time, like boolean
+  take clobbered-registers, like list, like text
+  like entry-bound-callee-summary
+
+  firm code-digest, to-hex(sha256-sync(code))
+
+  firm summary
+    make callee-verification-summary
+      bind symbol-name, symbol-name
+      bind entry-offset, entry-offset
+      bind code-size, bytes-length(code)
+      bind architecture, report.architecture
+      bind stack-balanced, report.passed
+      bind max-stack-depth, report.max-stack-depth
+      bind is-constant-time, is-constant-time
+      bind clobbered-registers, clobbered-registers
+      bind code-sha256, code-digest
+
+  firm digest, compute-callee-summary-digest(summary)
+
+  back
+    make entry-bound-callee-summary
+      bind summary, summary
+      bind binding-digest, digest
+
+# Verify an `entry-bound-callee-summary` against the expected callee
+# symbol name, exact entry offset, and actual `.text` bytes. Fails
+# closed on symbol mismatch, entry-offset mismatch (mid-function
+# replay), code modification, or forged summary digest.
+task verify-entry-bound-callee-summary
+  take bound-summary, like entry-bound-callee-summary
+  take expected-symbol-name, like text
+  take expected-entry-offset, like number
+  take actual-code, like bytes
+  like entry-bound-summary-check
+
+  firm actual-digest, compute-callee-summary-digest(bound-summary.summary)
+
+  case is-unequal(bound-summary.binding-digest, actual-digest)
+    back
+      make entry-bound-summary-check
+        bind passed, false
+        bind reason, 'callee summary binding digest mismatch (forged or mutated summary)'
+        bind expected-digest, bound-summary.binding-digest
+        bind actual-digest, actual-digest
+
+  case is-unequal(bound-summary.summary.symbol-name, expected-symbol-name)
+    back
+      make entry-bound-summary-check
+        bind passed, false
+        bind reason
+          'callee summary symbol mismatch: expected {expected-symbol-name}, got {bound-summary.summary.symbol-name}'
+        bind expected-digest, bound-summary.binding-digest
+        bind actual-digest, actual-digest
+
+  case is-unequal(bound-summary.summary.entry-offset, expected-entry-offset)
+    back
+      make entry-bound-summary-check
+        bind passed, false
+        bind reason
+          'callee summary entry-offset mismatch: expected {expected-entry-offset}, got {bound-summary.summary.entry-offset}'
+        bind expected-digest, bound-summary.binding-digest
+        bind actual-digest, actual-digest
+
+  firm actual-code-size, bytes-length(actual-code)
+
+  case is-unequal(bound-summary.summary.code-size, actual-code-size)
+    back
+      make entry-bound-summary-check
+        bind passed, false
+        bind reason
+          'callee code size mismatch: expected {bound-summary.summary.code-size}, got {actual-code-size}'
+        bind expected-digest, bound-summary.binding-digest
+        bind actual-digest, actual-digest
+
+  firm actual-code-hash, to-hex(sha256-sync(actual-code))
+
+  case is-unequal(bound-summary.summary.code-sha256, actual-code-hash)
+    back
+      make entry-bound-summary-check
+        bind passed, false
+        bind reason, 'callee machine-code SHA-256 digest mismatch'
+        bind expected-digest, bound-summary.binding-digest
+        bind actual-digest, actual-digest
+
+  back
+    make entry-bound-summary-check
+      bind passed, true
+      bind reason, ''
+      bind expected-digest, bound-summary.binding-digest
+      bind actual-digest, actual-digest

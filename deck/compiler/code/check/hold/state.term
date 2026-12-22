@@ -94,11 +94,40 @@ load @term/base/ordering
   find ordering
   find from-texts
 
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/integer/big
+  find big-integer
+
+load @term/base/json
+  find parse, name state-json-parse
+  find format, name state-json-format
+  find make-object, name state-json-object
+  find set-field, name state-json-set
+  find make-array, name state-json-array
+  find push-item, name state-json-push
+  find from-text, name state-json-text
+  find from-number, name state-json-number
+  find get-field, name state-json-field
+  find is-object, name state-json-is-object
+  find is-array, name state-json-is-array
+  find is-text, name state-json-is-text
+  find json-kind, name state-json-kind
+  find as-text, name state-json-as-text
+  find as-number, name state-json-as-number
+  find array-size, name state-json-size
+  find array-item, name state-json-item
+  find object-keys, name state-json-keys
+
 load @term/base/cryptography/digest
   find digest-sha256-text
 
 load ../cert-tcb
   find cutting-plane-step
+  find parse-exact-big-integer
+  find replay-artifact
   find verified-certificate
 
 load ../checker-switches
@@ -392,6 +421,18 @@ form hold-state, mark shared
       like text
       like cached-proof-witness
   link replay-telemetry, like proof-replay-telemetry
+  link collected-replay-artifacts, like list, like replay-artifact
+    need false
+  link witness-hits, like number
+    need false
+  link witness-misses, like number
+    need false
+  link witness-stored, like number
+    need false
+  link only-declarations, like list, like text
+    need false
+  link skip-declarations, like list, like text
+    need false
 
 # cached proof search witness keyed canonically by
 # `(goal-hash, sorted-assumption-hashes, solver-id, feature-version)`
@@ -488,23 +529,522 @@ task record-witness-entry
   take state, like hold-state
   take entry, like cached-proof-witness
 
-  fork test, is-minimum(state.witness-memo.keys().length, 50000)
-    hold
-      save state.witness-memo, witness-table()
+  case is-minimum(state.witness-memo.keys().length, 50000)
+    save state.witness-memo, witness-table()
 
   state.witness-memo.set(entry.cache-key, entry)
+
+  firm next-stored, add(state.witness-stored, 1)
+  save state.witness-stored, next-stored
 
 task clear-witness-memo
   take state, like hold-state
 
   save state.witness-memo, witness-table()
   save state.replay-telemetry, fresh-proof-replay-telemetry()
+  save state.witness-hits, 0
+  save state.witness-misses, 0
+  save state.witness-stored, 0
 
 task witness-memo-telemetry
   take state, like hold-state
   like proof-replay-telemetry
 
   back state.replay-telemetry
+
+# append a verified exact BigInt replay artifact collected during
+# the active proof run
+task record-replay-artifact
+  take state, like hold-state
+  take artifact, like replay-artifact
+
+  state.collected-replay-artifacts.push(artifact)
+
+# drop replay artifacts from any previous run on a shared state
+task clear-collected-replay-artifacts
+  take state, like hold-state
+
+  save state.collected-replay-artifacts, replay-artifact-list()
+
+# return a detached copy of all replay artifacts collected during
+# the active proof run
+task collected-replay-artifacts-of
+  take state, like hold-state
+  like list, like replay-artifact
+
+  flex copied, like list, like replay-artifact
+    make list
+
+  walk state.collected-replay-artifacts
+    take artifact
+    copied.push(artifact)
+
+  back copied
+
+# reset per-compile proof collection and proven-theorem tables on
+# a shared hold state before starting a fresh compile proofs pass
+task reset-run-proof-state
+  take state, like hold-state
+
+  save state.collected-replay-artifacts, replay-artifact-list()
+  save state.proven-theorems, proven-table()
+  save state.kernel-only, flag-table()
+
+task replay-artifact-list
+  mark private
+  like list, like replay-artifact
+
+  back make list
+
+# ---- witness memo JSON persistence (schema `witness-memo-store/1`) ----
+task encode-cutting-plane-step-json
+  mark roam
+  mark private
+  take current-step, like cutting-plane-step
+  like dynamic
+
+  flex output, state-json-object()
+
+  sift current-step
+    case load-input
+      take row-index
+      save output, state-json-set(output, 'kind', state-json-text('load-input'))
+      save output, state-json-set(output, 'rowIndex', state-json-number(to-decimal(row-index)))
+      back output
+
+    case combine-rows
+      take first
+      take second
+      take first-weight
+      take second-weight
+      save output, state-json-set(output, 'kind', state-json-text('combine-rows'))
+      save output, state-json-set(output, 'first', encode-cutting-plane-step-json(first))
+      save output, state-json-set(output, 'second', encode-cutting-plane-step-json(second))
+      save output, state-json-set(output, 'firstWeight', state-json-text(first-weight.text()))
+      save output, state-json-set(output, 'secondWeight', state-json-text(second-weight.text()))
+      back output
+
+    case gomory-cut
+      take inner
+      take divisor
+      save output, state-json-set(output, 'kind', state-json-text('gomory-cut'))
+      save output, state-json-set(output, 'inner', encode-cutting-plane-step-json(inner))
+      save output, state-json-set(output, 'divisor', state-json-text(divisor.text()))
+      back output
+
+    case integer-split
+      take terms
+      take bound
+      take low-branch
+      take high-branch
+      save output, state-json-set(output, 'kind', state-json-text('integer-split'))
+
+      flex terms-object, state-json-object()
+      firm sorted-variables, sort(terms.keys(), compare-hash-texts)
+
+      walk sorted-variables
+        take variable
+        firm coefficient, terms.get(variable)
+        save terms-object
+          state-json-set(terms-object, variable, state-json-text(coefficient.text()))
+
+      save output, state-json-set(output, 'terms', terms-object)
+      save output, state-json-set(output, 'bound', state-json-text(bound.text()))
+      save output, state-json-set(output, 'lowBranch', encode-cutting-plane-step-json(low-branch))
+      save output, state-json-set(output, 'highBranch', encode-cutting-plane-step-json(high-branch))
+      back output
+
+task decode-cutting-plane-step-json
+  mark roam
+  mark private
+  take raw, like dynamic
+  take depth, like number
+  like maybe, like cutting-plane-step
+
+  case is-above(depth, 10000)
+    back make none
+
+  case not(state-json-is-object(raw))
+    back make none
+
+  firm kind-value, state-json-field(raw, 'kind')
+
+  case not(state-json-is-text(kind-value))
+    back make none
+
+  firm kind-text, state-json-as-text(kind-value)
+
+  sift kind-text
+    case 'load-input'
+      firm index-value, state-json-field(raw, 'rowIndex')
+
+      case is-unequal(state-json-kind(index-value), 'number')
+        back make none
+
+      firm row-index, to-number(state-json-as-number(index-value))
+      firm step-node
+        make cutting-plane-step.load-input
+          bind row-index, row-index
+
+      back
+        make some
+          bind value, step-node
+
+    case 'combine-rows'
+      firm first-weight-value, state-json-field(raw, 'firstWeight')
+      firm second-weight-value, state-json-field(raw, 'secondWeight')
+      firm bad-weights
+        or
+          not(state-json-is-text(first-weight-value))
+          not(state-json-is-text(second-weight-value))
+
+      case bad-weights
+        back make none
+
+      firm first-weight-option, parse-exact-big-integer(state-json-as-text(first-weight-value))
+      firm second-weight-option, parse-exact-big-integer(state-json-as-text(second-weight-value))
+      firm first-step-option, decode-cutting-plane-step-json(state-json-field(raw, 'first'), add(depth, 1))
+      firm second-step-option, decode-cutting-plane-step-json(state-json-field(raw, 'second'), add(depth, 1))
+
+      sift first-weight-option
+        case none
+          back make none
+
+        case some
+          take first-weight
+
+          sift second-weight-option
+            case none
+              back make none
+
+            case some
+              take second-weight
+
+              sift first-step-option
+                case none
+                  back make none
+
+                case some
+                  take first-step
+
+                  sift second-step-option
+                    case none
+                      back make none
+
+                    case some
+                      take second-step
+                      firm combined-node
+                        make cutting-plane-step.combine-rows
+                          bind first, first-step
+                          bind second, second-step
+                          bind first-weight, first-weight
+                          bind second-weight, second-weight
+
+                      back
+                        make some
+                          bind value, combined-node
+
+    case 'gomory-cut'
+      firm divisor-value, state-json-field(raw, 'divisor')
+
+      case not(state-json-is-text(divisor-value))
+        back make none
+
+      firm divisor-option, parse-exact-big-integer(state-json-as-text(divisor-value))
+      firm inner-option, decode-cutting-plane-step-json(state-json-field(raw, 'inner'), add(depth, 1))
+
+      sift divisor-option
+        case none
+          back make none
+
+        case some
+          take divisor
+
+          sift inner-option
+            case none
+              back make none
+
+            case some
+              take inner-step
+              firm cut-node
+                make cutting-plane-step.gomory-cut
+                  bind inner, inner-step
+                  bind divisor, divisor
+
+              back
+                make some
+                  bind value, cut-node
+
+    case 'integer-split'
+      firm terms-value, state-json-field(raw, 'terms')
+      firm bound-value, state-json-field(raw, 'bound')
+      firm bad-split
+        or
+          not(state-json-is-object(terms-value))
+          not(state-json-is-text(bound-value))
+
+      case bad-split
+        back make none
+
+      firm bound-option, parse-exact-big-integer(state-json-as-text(bound-value))
+
+      sift bound-option
+        case none
+          back make none
+
+        case some
+          take bound
+          flex terms-map
+            like hash
+              like text
+              like big-integer
+            make hash
+          firm term-keys, state-json-keys(terms-value)
+
+          walk term-keys
+            take variable
+            firm coefficient-value, state-json-field(terms-value, variable)
+
+            case not(state-json-is-text(coefficient-value))
+              back make none
+
+            firm coefficient-option, parse-exact-big-integer(state-json-as-text(coefficient-value))
+
+            sift coefficient-option
+              case none
+                back make none
+
+              case some
+                take coefficient
+                terms-map.set(variable, coefficient)
+
+          firm low-option, decode-cutting-plane-step-json(state-json-field(raw, 'lowBranch'), add(depth, 1))
+          firm high-option, decode-cutting-plane-step-json(state-json-field(raw, 'highBranch'), add(depth, 1))
+
+          sift low-option
+            case none
+              back make none
+
+            case some
+              take low-step
+
+              sift high-option
+                case none
+                  back make none
+
+                case some
+                  take high-step
+                  firm split-node
+                    make cutting-plane-step.integer-split
+                      bind terms, terms-map
+                      bind bound, bound
+                      bind low-branch, low-step
+                      bind high-branch, high-step
+
+                  back
+                    make some
+                      bind value, split-node
+
+    miss
+      back make none
+
+# serialize all memoized linear cutting-plane proof witnesses in
+# `state.witness-memo` to deterministic JSON text for cross-run
+# disk persistence
+task export-witness-memo-entries
+  take state, like hold-state
+  like text
+
+  firm sorted-keys, sort(state.witness-memo.keys(), compare-hash-texts)
+  flex entries-array, state-json-array()
+
+  walk sorted-keys
+    take cache-key
+    firm entry, state.witness-memo.get(cache-key)
+
+    sift entry.linear-certificate
+      case none
+        turn next
+
+      case some
+        take certificate
+        flex assumptions-array, state-json-array()
+
+        walk entry.assumption-hashes
+          take item-hash
+          save assumptions-array, state-json-push(assumptions-array, state-json-text(item-hash))
+
+        flex item-object, state-json-object()
+        save item-object, state-json-set(item-object, 'cacheKey', state-json-text(entry.cache-key))
+        save item-object, state-json-set(item-object, 'goalHash', state-json-text(entry.goal-hash))
+        save item-object, state-json-set(item-object, 'assumptionHashes', assumptions-array)
+        save item-object, state-json-set(item-object, 'solverId', state-json-text(entry.solver-id))
+        save item-object, state-json-set(item-object, 'featureVersion', state-json-text(entry.feature-version))
+        save item-object, state-json-set(item-object, 'evidenceDigest', state-json-text(entry.evidence-digest))
+        save item-object, state-json-set(item-object, 'searchMilliseconds', state-json-number(entry.search-milliseconds))
+        save item-object
+          state-json-set
+            bind value, item-object
+            bind key, 'linearCertificate'
+            bind field, encode-cutting-plane-step-json(certificate)
+
+        save entries-array, state-json-push(entries-array, item-object)
+
+  flex root-object, state-json-object()
+  save root-object, state-json-set(root-object, 'schemaVersion', state-json-text('witness-memo-store/1'))
+  save root-object, state-json-set(root-object, 'entries', entries-array)
+
+  back state-json-format(root-object)
+
+# deserialize witness entries from `export-witness-memo-entries`
+# JSON and load valid entries into `state.witness-memo`.
+# Fail-closed on corrupt JSON or malformed entries; every loaded
+# witness is still independently replayed via `cert-tcb` on hit.
+task import-witness-memo-entries
+  take state, like hold-state
+  take payload, like text
+  like number
+
+  case is-equal(payload, '')
+    back 0
+
+  flex parsed, state-json-object()
+  flex parse-ok, false
+
+  fork
+    mark unsafe
+    save parsed, state-json-parse(payload)
+    save parse-ok, true
+
+  halt take
+    take ignored
+    save parse-ok, false
+
+  case or(not(parse-ok), not(state-json-is-object(parsed)))
+    back 0
+
+  firm version-value, state-json-field(parsed, 'schemaVersion')
+  firm entries-value, state-json-field(parsed, 'entries')
+  firm bad-header
+    or
+      not(state-json-is-text(version-value))
+      not(state-json-is-array(entries-value))
+
+  case bad-header
+    back 0
+
+  case is-unequal(state-json-as-text(version-value), 'witness-memo-store/1')
+    back 0
+
+  firm count, state-json-size(entries-value)
+  flex index, 0
+  flex imported, 0
+
+  walk case, is-below(index, count)
+    firm raw-item, state-json-item(entries-value, index)
+    save index, add(index, 1)
+
+    case not(state-json-is-object(raw-item))
+      turn next
+
+    firm key-value, state-json-field(raw-item, 'cacheKey')
+    firm goal-value, state-json-field(raw-item, 'goalHash')
+    firm assumptions-value, state-json-field(raw-item, 'assumptionHashes')
+    firm solver-value, state-json-field(raw-item, 'solverId')
+    firm feature-value, state-json-field(raw-item, 'featureVersion')
+    firm evidence-value, state-json-field(raw-item, 'evidenceDigest')
+    firm bad-fields
+      or
+        not(state-json-is-text(key-value))
+        not(state-json-is-text(goal-value))
+        not(state-json-is-array(assumptions-value))
+        not(state-json-is-text(solver-value))
+        not(state-json-is-text(feature-value))
+        not(state-json-is-text(evidence-value))
+
+    case bad-fields
+      turn next
+
+    firm cache-key, state-json-as-text(key-value)
+    firm goal-hash, state-json-as-text(goal-value)
+    firm solver-id, state-json-as-text(solver-value)
+    firm feature-version, state-json-as-text(feature-value)
+    firm evidence-digest, state-json-as-text(evidence-value)
+    firm missing-identifier
+      or
+        is-equal(cache-key, '')
+        is-equal(goal-hash, '')
+        is-equal(solver-id, '')
+        is-equal(feature-version, '')
+
+    case missing-identifier
+      turn next
+
+    flex assumption-hashes, like list, like text
+      make list
+    firm assumption-count, state-json-size(assumptions-value)
+    flex assumption-index, 0
+    flex assumptions-valid, true
+
+    walk case, is-below(assumption-index, assumption-count)
+      firm hash-item, state-json-item(assumptions-value, assumption-index)
+      save assumption-index, add(assumption-index, 1)
+
+      fork
+        case state-json-is-text(hash-item)
+          assumption-hashes.push(state-json-as-text(hash-item))
+        miss
+          save assumptions-valid, false
+
+    case not(assumptions-valid)
+      turn next
+
+    firm expected-key
+      canonical-witness-key
+        bind goal-hash, goal-hash
+        bind assumption-hashes, assumption-hashes
+        bind solver-id, solver-id
+        bind feature-version, feature-version
+
+    case is-unequal(cache-key, expected-key)
+      turn next
+
+    firm certificate-option, decode-cutting-plane-step-json(state-json-field(raw-item, 'linearCertificate'), 0)
+
+    sift certificate-option
+      case none
+        turn next
+
+      case some
+        take certificate
+        flex search-milliseconds, 0.0
+        firm milliseconds-value, state-json-field(raw-item, 'searchMilliseconds')
+
+        case is-equal(state-json-kind(milliseconds-value), 'number')
+          save search-milliseconds, state-json-as-number(milliseconds-value)
+
+        case is-minimum(state.witness-memo.keys().length, 50000)
+          save state.witness-memo, witness-table()
+
+        firm wrapped-certificate
+          make some
+            bind value, certificate
+        firm entry
+          make cached-proof-witness
+            bind cache-key, cache-key
+            bind goal-hash, goal-hash
+            bind assumption-hashes, assumption-hashes
+            bind solver-id, solver-id
+            bind feature-version, feature-version
+            bind evidence-digest, evidence-digest
+            bind linear-certificate, wrapped-certificate
+            bind envelope, make none
+            bind search-milliseconds, search-milliseconds
+
+        state.witness-memo.set(entry.cache-key, entry)
+        save imported, add(imported, 1)
+
+  back imported
 
 # what a kept walk added to the tally: replayed when the same
 # task is asked the same question
@@ -519,6 +1059,8 @@ form hold-delta
   # the carried shapes and bodies the kept walk consulted
   # (decision 103), told again when the walk is replayed
   link trace, like list, like text
+  link replay-artifacts, like list, like replay-artifact
+    need false
 
 form delta-count
   link total, like number
@@ -590,6 +1132,12 @@ task fresh-hold-state
       bind key-texts, fresh-key-memo()
       bind witness-memo, witness-table()
       bind replay-telemetry, fresh-proof-replay-telemetry()
+      bind collected-replay-artifacts, replay-artifact-list()
+      bind witness-hits, 0
+      bind witness-misses, 0
+      bind witness-stored, 0
+      bind only-declarations, make list
+      bind skip-declarations, make list
 
 # THE RULES THIS PASS HAS PROVEN SO FAR, and how: the
 # measurement behind "every certificate holds over any ordered

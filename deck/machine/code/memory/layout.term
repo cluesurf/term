@@ -10,6 +10,12 @@
 # `owned-heap` / `perceus-rc`) with strict `alloc 0`
 # enforcement.
 
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
 load @term/base/hash
   find hash
 
@@ -1386,3 +1392,656 @@ task classify-function-memory
       bind owned-heap-count, owned-heap-count
       bind perceus-rc-count, perceus-rc-count
       bind total-stack-bytes, total-stack-bytes
+
+# ---- Automatic padding-optimal field reordering report ----
+
+form field-reorder-report
+  link struct-name, like text
+  link respected-repr-c, like boolean
+  link reordered, like boolean
+  link original-layout, like machine-struct-layout
+  link optimized-layout, like machine-struct-layout
+  link original-size-bytes, like number
+  link optimized-size-bytes, like number
+  link bytes-saved, like number
+  link padding-eliminated-bytes, like number
+  link field-order-before, like list, like text
+  link field-order-after, like list, like text
+
+# Reorder fields of a non-`repr(C)` struct by descending natural
+# alignment (and descending size on ties) to minimize interior
+# and trailing padding, returning both layouts and exact bytes
+# saved. Respects `repr-c` and `packed` invariants strictly.
+task reorder-fields-minimal-padding, mark roam
+  take spec, like machine-struct-spec
+  take model, like machine-abi-model
+  like field-reorder-report
+
+  firm declared-spec
+    make machine-struct-spec
+      bind name, spec.name
+      bind fields, spec.fields
+      bind packed, spec.packed
+      bind repr-c, true
+      bind minimum-alignment, spec.minimum-alignment
+
+  firm original-layout, compute-struct-abi-layout(declared-spec, model)
+
+  firm optimized-layout
+    fork
+      case or(spec.repr-c, spec.packed)
+        original-layout
+      miss
+        compute-struct-abi-layout(spec, model)
+
+  flex names-before, like list, like text
+    make list
+
+  walk original-layout.fields
+    take field-entry
+    names-before.push(field-entry.name)
+
+  flex names-after, like list, like text
+    make list
+
+  walk optimized-layout.fields
+    take field-entry
+    names-after.push(field-entry.name)
+
+  firm saved-size
+    tir-larger-number(subtract(original-layout.total-size, optimized-layout.total-size), 0)
+
+  firm original-padding
+    add(original-layout.internal-padding, original-layout.trailing-padding)
+
+  firm optimized-padding
+    add(optimized-layout.internal-padding, optimized-layout.trailing-padding)
+
+  firm saved-padding
+    tir-larger-number(subtract(original-padding, optimized-padding), 0)
+
+  back
+    make field-reorder-report
+      bind struct-name, spec.name
+      bind respected-repr-c, spec.repr-c
+      bind reordered, optimized-layout.reordered
+      bind original-layout, original-layout
+      bind optimized-layout, optimized-layout
+      bind original-size-bytes, original-layout.total-size
+      bind optimized-size-bytes, optimized-layout.total-size
+      bind bytes-saved, saved-size
+      bind padding-eliminated-bytes, saved-padding
+      bind field-order-before, names-before
+      bind field-order-after, names-after
+
+# ---- AoSoA (Array of Structures of Arrays) cache-line tile planner ----
+
+form aosoa-field-slice
+  link field-name, like text
+  link element-bytes, like number
+  link slice-offset-bytes, like number
+  link slice-bytes, like number
+  link alignment, like number
+
+form aosoa-layout-plan
+  link struct-name, like text
+  link lane-width, like number
+  link cache-line-bytes, like number
+  link element-count, like number
+  link tile-count, like number
+  link tile-raw-bytes, like number
+  link tile-stride-bytes, like number
+  link total-buffer-bytes, like number
+  link field-slices, like list, like aosoa-field-slice
+  link contiguous-simd-loads, like boolean
+  link valid, like boolean
+  link diagnostic, like text
+
+task aosoa-valid-lane-width, mark private
+  take lane-width, like number
+  like boolean
+
+  back
+    or
+      is-equal(lane-width, 4)
+      is-equal(lane-width, 8)
+      is-equal(lane-width, 16)
+
+# Pack `lane-width` (`4`, `8`, or `16`) struct instances per
+# cache-line-aligned AoSoA tile so every field slice is a
+# contiguous SIMD vector load while keeping all fields of a
+# tile hot in L1 cache.
+task plan-aosoa-layout, mark roam
+  take spec, like machine-struct-spec
+  take model, like machine-abi-model
+  take lane-width, like number
+  take element-count, like number
+  take cache-line-bytes, like number
+  like aosoa-layout-plan
+
+  flex empty-slices, like list, like aosoa-field-slice
+    make list
+
+  case not(aosoa-valid-lane-width(lane-width))
+    back
+      make aosoa-layout-plan
+        bind struct-name, spec.name
+        bind lane-width, lane-width
+        bind cache-line-bytes, cache-line-bytes
+        bind element-count, element-count
+        bind tile-count, 0
+        bind tile-raw-bytes, 0
+        bind tile-stride-bytes, 0
+        bind total-buffer-bytes, 0
+        bind field-slices, empty-slices
+        bind contiguous-simd-loads, false
+        bind valid, false
+        bind diagnostic, 'aosoa lane-width must be 4, 8, or 16'
+
+  case is-below(element-count, 0)
+    back
+      make aosoa-layout-plan
+        bind struct-name, spec.name
+        bind lane-width, lane-width
+        bind cache-line-bytes, cache-line-bytes
+        bind element-count, element-count
+        bind tile-count, 0
+        bind tile-raw-bytes, 0
+        bind tile-stride-bytes, 0
+        bind total-buffer-bytes, 0
+        bind field-slices, empty-slices
+        bind contiguous-simd-loads, false
+        bind valid, false
+        bind diagnostic, 'aosoa element-count must be non-negative'
+
+  firm effective-cache-line
+    fork
+      case is-above(cache-line-bytes, 0)
+        cache-line-bytes
+      miss
+        64
+
+  firm ordered-fields
+    fork
+      case spec.repr-c
+        spec.fields
+      miss
+        reorder-fields-descending(spec.fields, model)
+
+  firm simd-align, abi-simd-alignment(model)
+  flex slices, like list, like aosoa-field-slice
+    make list
+
+  flex tile-cursor, 0
+  flex max-slice-align, simd-align
+
+  walk ordered-fields
+    take field-spec
+    firm metrics, layout-type-metrics(field-spec.field-type, model)
+    firm slice-bytes, multiply(metrics.byte-size, lane-width)
+    firm slice-align, tir-larger-number(metrics.alignment, simd-align)
+    firm aligned-offset, tir-align-up(tile-cursor, slice-align)
+
+    slices.push
+      make aosoa-field-slice
+        bind field-name, field-spec.name
+        bind element-bytes, metrics.byte-size
+        bind slice-offset-bytes, aligned-offset
+        bind slice-bytes, slice-bytes
+        bind alignment, slice-align
+
+    save tile-cursor, add(aligned-offset, slice-bytes)
+    save max-slice-align, tir-larger-number(max-slice-align, slice-align)
+
+  firm tile-align, tir-larger-number(max-slice-align, effective-cache-line)
+  firm tile-stride, tir-align-up(tile-cursor, tile-align)
+
+  firm tile-count
+    fork
+      case is-equal(element-count, 0)
+        0
+      miss
+        divide(add(element-count, subtract(lane-width, 1)), lane-width)
+
+  firm total-bytes, multiply(tile-count, tile-stride)
+
+  back
+    make aosoa-layout-plan
+      bind struct-name, spec.name
+      bind lane-width, lane-width
+      bind cache-line-bytes, effective-cache-line
+      bind element-count, element-count
+      bind tile-count, tile-count
+      bind tile-raw-bytes, tile-cursor
+      bind tile-stride-bytes, tile-stride
+      bind total-buffer-bytes, total-bytes
+      bind field-slices, slices
+      bind contiguous-simd-loads, is-above(slices.length, 0)
+      bind valid, true
+      bind diagnostic, ''
+
+# Compute exact O(1) byte address offset for `(field-name, element-index)`
+# inside an AoSoA buffer. Returns `-1` if the field is absent or
+# `element-index` is out of range.
+task aosoa-element-byte-offset
+  take plan, like aosoa-layout-plan
+  take field-name, like text
+  take element-index, like number
+  like number
+
+  case
+    or
+      not(plan.valid)
+      is-below(element-index, 0)
+      is-minimum(element-index, plan.element-count)
+
+    back subtract(0, 1)
+
+  walk plan.field-slices
+    take slice
+
+    case is-equal(slice.field-name, field-name)
+      firm tile-index, divide(element-index, plan.lane-width)
+      firm lane-index, modulo(element-index, plan.lane-width)
+      firm tile-base, multiply(tile-index, plan.tile-stride-bytes)
+      firm lane-offset, multiply(lane-index, slice.element-bytes)
+      back add(add(tile-base, slice.slice-offset-bytes), lane-offset)
+
+  back subtract(0, 1)
+
+# ---- Taichi-style hierarchical sparse spatial SNode layouts & Morton encoding ----
+
+form snode-level-kind
+  mark tag, name kind
+  case snode-dense
+  case snode-bitmasked
+  case snode-pointer
+
+form snode-level-spec
+  link name, like text
+  link kind, like snode-level-kind
+  link branching-extent, like number
+
+form snode-level-layout
+  link name, like text
+  link kind, like snode-level-kind
+  link dimensions, like number
+  link branching-extent, like number
+  link cells-per-block, like number
+  link bitmask-words, like number
+  link bitmask-offset-bytes, like number
+  link payload-offset-bytes, like number
+  link child-stride-bytes, like number
+  link block-total-bytes, like number
+
+form sparse-snode-layout-plan
+  link name, like text
+  link dimensions, like number
+  link leaf-payload-bytes, like number
+  link levels, like list, like snode-level-layout
+  link total-virtual-extent-per-axis, like number
+  link total-virtual-cells, like number
+  link root-block-bytes, like number
+  link valid, like boolean
+  link diagnostic, like text
+
+form snode-coord-2d
+  link x, like number
+  link y, like number
+
+form snode-coord-3d
+  link x, like number
+  link y, like number
+  link z, like number
+
+form snode-coord-4d
+  link x, like number
+  link y, like number
+  link z, like number
+  link w, like number
+
+task snode-is-power-of-two, mark private
+  take value, like number
+  like boolean
+
+  case is-below(value, 2)
+    back false
+
+  back is-equal(bitwise-and(value, subtract(value, 1)), 0)
+
+task snode-integer-power, mark private
+  take base-value, like number
+  take exponent-value, like number
+  like number
+
+  flex result, 1
+  flex step, 0
+
+  walk case, is-below(step, exponent-value)
+    save result, multiply(result, base-value)
+    save step, add(step, 1)
+
+  back result
+
+# Plan a Taichi-style multi-level sparse spatial hierarchy
+# (`dense -> bitmasked -> pointer`) from outermost root level to
+# innermost leaf level, computing exact bitmask word counts,
+# bitmask and payload offsets, child strides, and 64-byte
+# cache-line aligned block footprints.
+task plan-sparse-snode-layout, mark roam
+  take name, like text
+  take dimensions, like number
+  take leaf-payload-bytes, like number
+  take level-specs, like list, like snode-level-spec
+  take model, like machine-abi-model
+  like sparse-snode-layout-plan
+
+  flex empty-levels, like list, like snode-level-layout
+    make list
+
+  case
+    or
+      is-below(dimensions, 2)
+      is-above(dimensions, 4)
+
+    back
+      make sparse-snode-layout-plan
+        bind name, name
+        bind dimensions, dimensions
+        bind leaf-payload-bytes, leaf-payload-bytes
+        bind levels, empty-levels
+        bind total-virtual-extent-per-axis, 0
+        bind total-virtual-cells, 0
+        bind root-block-bytes, 0
+        bind valid, false
+        bind diagnostic, 'sparse snode dimensions must be 2, 3, or 4'
+
+  case is-equal(level-specs.length, 0)
+    back
+      make sparse-snode-layout-plan
+        bind name, name
+        bind dimensions, dimensions
+        bind leaf-payload-bytes, leaf-payload-bytes
+        bind levels, empty-levels
+        bind total-virtual-extent-per-axis, 0
+        bind total-virtual-cells, 0
+        bind root-block-bytes, 0
+        bind valid, false
+        bind diagnostic, 'sparse snode requires at least one hierarchy level'
+
+  case is-below(leaf-payload-bytes, 1)
+    back
+      make sparse-snode-layout-plan
+        bind name, name
+        bind dimensions, dimensions
+        bind leaf-payload-bytes, leaf-payload-bytes
+        bind levels, empty-levels
+        bind total-virtual-extent-per-axis, 0
+        bind total-virtual-cells, 0
+        bind root-block-bytes, 0
+        bind valid, false
+        bind diagnostic, 'sparse snode leaf-payload-bytes must be positive'
+
+  walk level-specs
+    take spec-item
+
+    case not(snode-is-power-of-two(spec-item.branching-extent))
+      back
+        make sparse-snode-layout-plan
+          bind name, name
+          bind dimensions, dimensions
+          bind leaf-payload-bytes, leaf-payload-bytes
+          bind levels, empty-levels
+          bind total-virtual-extent-per-axis, 0
+          bind total-virtual-cells, 0
+          bind root-block-bytes, 0
+          bind valid, false
+          bind diagnostic
+            'snode level "{spec-item.name}" branching-extent must be a power of two >= 2'
+
+  firm pointer-bytes, abi-pointer-size(model)
+  firm level-count, level-specs.length
+
+  # Compute bottom-up (leaf -> root) so each parent knows its
+  # exact child block stride.
+  flex reversed-layouts, like list, like snode-level-layout
+    make list
+
+  flex child-block-bytes, leaf-payload-bytes
+  flex virtual-extent, 1
+  flex rev-idx, subtract(level-count, 1)
+
+  walk case, is-minimum(rev-idx, 0)
+    firm spec-item, level-specs.get(rev-idx)
+    firm cells, snode-integer-power(spec-item.branching-extent, dimensions)
+    save virtual-extent, multiply(virtual-extent, spec-item.branching-extent)
+
+    flex bitmask-words, 0
+    flex bitmask-offset, 0
+    flex payload-offset, 0
+    flex entry-stride, child-block-bytes
+
+    sift spec-item.kind
+      case snode-dense
+        save bitmask-words, 0
+        save bitmask-offset, 0
+        save payload-offset, 0
+        save entry-stride, child-block-bytes
+
+      case snode-bitmasked
+        save bitmask-words, divide(add(cells, 63), 64)
+        save bitmask-offset, 0
+        firm mask-bytes, multiply(bitmask-words, 8)
+        save payload-offset, tir-align-up(mask-bytes, 64)
+        save entry-stride, child-block-bytes
+
+      case snode-pointer
+        save bitmask-words, divide(add(cells, 63), 64)
+        save bitmask-offset, 0
+        firm mask-bytes, multiply(bitmask-words, 8)
+        save payload-offset, tir-align-up(mask-bytes, 64)
+        save entry-stride, pointer-bytes
+
+    firm raw-block-bytes
+      add(payload-offset, multiply(cells, entry-stride))
+
+    firm aligned-block-bytes, tir-align-up(raw-block-bytes, 64)
+
+    reversed-layouts.push
+      make snode-level-layout
+        bind name, spec-item.name
+        bind kind, spec-item.kind
+        bind dimensions, dimensions
+        bind branching-extent, spec-item.branching-extent
+        bind cells-per-block, cells
+        bind bitmask-words, bitmask-words
+        bind bitmask-offset-bytes, bitmask-offset
+        bind payload-offset-bytes, payload-offset
+        bind child-stride-bytes, entry-stride
+        bind block-total-bytes, aligned-block-bytes
+
+    save child-block-bytes, aligned-block-bytes
+    save rev-idx, subtract(rev-idx, 1)
+
+  # Restore root-to-leaf order.
+  flex ordered-layouts, like list, like snode-level-layout
+    make list
+
+  flex fwd-idx, subtract(reversed-layouts.length, 1)
+
+  walk case, is-minimum(fwd-idx, 0)
+    ordered-layouts.push(reversed-layouts.get(fwd-idx))
+    save fwd-idx, subtract(fwd-idx, 1)
+
+  firm root-bytes, ordered-layouts.get(0).block-total-bytes
+  firm virtual-cells, snode-integer-power(virtual-extent, dimensions)
+
+  back
+    make sparse-snode-layout-plan
+      bind name, name
+      bind dimensions, dimensions
+      bind leaf-payload-bytes, leaf-payload-bytes
+      bind levels, ordered-layouts
+      bind total-virtual-extent-per-axis, virtual-extent
+      bind total-virtual-cells, virtual-cells
+      bind root-block-bytes, root-bytes
+      bind valid, true
+      bind diagnostic, ''
+
+# Spread low 16 bits of `value` with 1 zero bit between each
+# bit (for O(1) 2D Morton / Z-order encoding).
+task snode-part1-by1, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 65535)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 8)), 16711935)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 4)), 252645135)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 2)), 858993459)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 1)), 1431655765)
+  back v
+
+task snode-compact1-by1, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 1431655765)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 1)), 858993459)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 2)), 252645135)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 4)), 16711935)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 8)), 65535)
+  back v
+
+# Spread low 10 bits of `value` with 2 zero bits between each
+# bit (for O(1) 3D Morton / Z-order encoding up to 1024^3).
+task snode-part1-by2, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 1023)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 16)), 50331903)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 8)), 50393103)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 4)), 51130563)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 2)), 153391689)
+  back v
+
+task snode-compact1-by2, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 153391689)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 2)), 51130563)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 4)), 50393103)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 8)), 50331903)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 16)), 1023)
+  back v
+
+# Spread low 8 bits of `value` with 3 zero bits between each
+# bit (for O(1) 4D Morton / Z-order encoding up to 256^4).
+task snode-part1-by3, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 255)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 12)), 983055)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 6)), 50529027)
+  save v, bitwise-and(bitwise-or(v, shift-left(v, 3)), 286331153)
+  back v
+
+task snode-compact1-by3, mark private
+  take value, like number
+  like number
+
+  flex v, bitwise-and(value, 286331153)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 3)), 50529027)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 6)), 983055)
+  save v, bitwise-and(bitwise-or(v, unsigned-shift-right(v, 12)), 255)
+  back v
+
+# O(1) 2D Morton / Z-order coordinate encoder.
+task snode-morton-encode-2d
+  take x, like number
+  take y, like number
+  like number
+
+  back bitwise-or(snode-part1-by1(x), shift-left(snode-part1-by1(y), 1))
+
+# O(1) 2D Morton / Z-order coordinate decoder.
+task snode-morton-decode-2d
+  take code, like number
+  like snode-coord-2d
+
+  back
+    make snode-coord-2d
+      bind x, snode-compact1-by1(code)
+      bind y, snode-compact1-by1(unsigned-shift-right(code, 1))
+
+# O(1) 3D Morton / Z-order coordinate encoder.
+task snode-morton-encode-3d
+  take x, like number
+  take y, like number
+  take z, like number
+  like number
+
+  firm xy, bitwise-or(snode-part1-by2(x), shift-left(snode-part1-by2(y), 1))
+  back bitwise-or(xy, shift-left(snode-part1-by2(z), 2))
+
+# O(1) 3D Morton / Z-order coordinate decoder.
+task snode-morton-decode-3d
+  take code, like number
+  like snode-coord-3d
+
+  back
+    make snode-coord-3d
+      bind x, snode-compact1-by2(code)
+      bind y, snode-compact1-by2(unsigned-shift-right(code, 1))
+      bind z, snode-compact1-by2(unsigned-shift-right(code, 2))
+
+# O(1) 4D Morton / Z-order coordinate encoder.
+task snode-morton-encode-4d
+  take x, like number
+  take y, like number
+  take z, like number
+  take w, like number
+  like number
+
+  firm xy, bitwise-or(snode-part1-by3(x), shift-left(snode-part1-by3(y), 1))
+  firm xyz, bitwise-or(xy, shift-left(snode-part1-by3(z), 2))
+  back bitwise-or(xyz, shift-left(snode-part1-by3(w), 3))
+
+# O(1) 4D Morton / Z-order coordinate decoder.
+task snode-morton-decode-4d
+  take code, like number
+  like snode-coord-4d
+
+  back
+    make snode-coord-4d
+      bind x, snode-compact1-by3(code)
+      bind y, snode-compact1-by3(unsigned-shift-right(code, 1))
+      bind z, snode-compact1-by3(unsigned-shift-right(code, 2))
+      bind w, snode-compact1-by3(unsigned-shift-right(code, 3))
+
+# Compute the O(1) Morton local cell index inside a spatial
+# SNode block of `branching-extent^dimensions`.
+task snode-local-cell-index
+  take x, like number
+  take y, like number
+  take z, like number
+  take w, like number
+  take dimensions, like number
+  take branching-extent, like number
+  like number
+
+  firm mask, subtract(branching-extent, 1)
+  firm lx, bitwise-and(x, mask)
+  firm ly, bitwise-and(y, mask)
+  firm lz, bitwise-and(z, mask)
+  firm lw, bitwise-and(w, mask)
+
+  case is-equal(dimensions, 2)
+    back snode-morton-encode-2d(lx, ly)
+
+  case is-equal(dimensions, 3)
+    back snode-morton-encode-3d(lx, ly, lz)
+
+  back snode-morton-encode-4d(lx, ly, lz, lw)

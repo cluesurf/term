@@ -84,6 +84,8 @@ form secondary-wasm-report
   link data-summaries, like list, like text
   link has-data-count, like boolean
   link data-count, like number
+  link has-gc-types, like boolean
+    fall false
   link errors, like list, like text
 
 # Internal bounded byte stream for Phase 2 decoding.
@@ -93,6 +95,7 @@ form secondary-stream
   link buffer, like bytes
   link position, like number
   link boundary, like number
+  link has-gc-types, like boolean
   link errors, like list, like text
 
 # Arithmetic base-128 LEB128 result.
@@ -465,6 +468,38 @@ task decode-utf8-string, mark private
 
       back ''
 
+task secondary-heap-type-label, mark private
+  take heap-type, like number
+  like text
+
+  case is-minimum(heap-type, 0)
+    back '{heap-type}'
+
+  firm positive-code, subtract(0, heap-type)
+
+  sift positive-code
+    case 16
+      back 'func'
+    case 17
+      back 'extern'
+    case 18
+      back 'any'
+    case 19
+      back 'eq'
+    case 20
+      back 'i31'
+    case 21
+      back 'struct'
+    case 22
+      back 'array'
+    case 15
+      back 'none'
+    case 14
+      back 'noextern'
+    case 13
+      back 'nofunc'
+    miss back '{heap-type}'
+
 task value-type-label, mark private
   take stream, like secondary-stream
   take octet, like number
@@ -486,6 +521,29 @@ task value-type-label, mark private
       back 'funcref'
     case 111
       back 'externref'
+    case 110
+      save stream.has-gc-types, true
+      back 'anyref'
+    case 109
+      save stream.has-gc-types, true
+      back 'eqref'
+    case 108
+      save stream.has-gc-types, true
+      back 'i31ref'
+    case 107
+      save stream.has-gc-types, true
+      back 'structref'
+    case 106
+      save stream.has-gc-types, true
+      back 'arrayref'
+    case 99
+      save stream.has-gc-types, true
+      firm heap-read, decode-signed-32-arithmetic(stream)
+      back '(ref null {secondary-heap-type-label(heap-read.value)})'
+    case 100
+      save stream.has-gc-types, true
+      firm heap-read, decode-signed-32-arithmetic(stream)
+      back '(ref {secondary-heap-type-label(heap-read.value)})'
 
     case 64
       case allow-void
@@ -501,6 +559,213 @@ task value-type-label, mark private
         'secondary decoder rejected unknown value type {octet}'
 
       back 'unknown'
+
+task decode-secondary-field-label, mark private
+  take stream, like secondary-stream
+  like text
+
+  firm storage-octet, next-octet(stream)
+  flex storage-text, ''
+
+  sift storage-octet
+    case 120
+      save storage-text, 'i8'
+    case 119
+      save storage-text, 'i16'
+    miss
+      save storage-text, value-type-label(stream, storage-octet, false)
+
+  firm mutability, next-octet(stream)
+
+  firm invalid-mut
+    and
+      is-unequal(mutability, 0)
+      is-unequal(mutability, 1)
+
+  case invalid-mut
+    add-secondary-error stream
+      'secondary decoder invalid WasmGC field mutability {mutability}'
+
+  case is-equal(mutability, 1)
+    back 'mut:{storage-text}'
+
+  back storage-text
+
+task decode-secondary-composite-signature, mark private
+  take stream, like secondary-stream
+  take tag, like number
+  like text
+
+  sift tag
+    case 96
+      firm parameter-count, decode-unsigned-32-arithmetic(stream)
+
+      flex parameter-labels, like list, like text
+        make list
+
+      flex parameter-index, 0
+
+      walk case
+        and
+          is-below(parameter-index, parameter-count.value)
+          is-below(stream.position, stream.boundary)
+
+        parameter-labels.push
+          value-type-label(stream, next-octet(stream), false)
+
+        save parameter-index, add(parameter-index, 1)
+
+      firm result-count, decode-unsigned-32-arithmetic(stream)
+
+      flex result-labels, like list, like text
+        make list
+
+      flex result-index, 0
+
+      walk case
+        and
+          is-below(result-index, result-count.value)
+          is-below(stream.position, stream.boundary)
+
+        result-labels.push
+          value-type-label(stream, next-octet(stream), false)
+
+        save result-index, add(result-index, 1)
+
+      firm parameters-joined, parameter-labels.join(',')
+      firm results-joined, result-labels.join(',')
+
+      back '({parameters-joined})->({results-joined})'
+
+    case 95
+      save stream.has-gc-types, true
+      firm field-count, decode-unsigned-32-arithmetic(stream)
+
+      flex field-labels, like list, like text
+        make list
+
+      flex field-index, 0
+
+      walk case
+        and
+          is-below(field-index, field-count.value)
+          is-below(stream.position, stream.boundary)
+
+        field-labels.push(decode-secondary-field-label(stream))
+        save field-index, add(field-index, 1)
+
+      firm fields-joined, field-labels.join(',')
+
+      back 'struct({fields-joined})'
+
+    case 94
+      save stream.has-gc-types, true
+      firm element-label, decode-secondary-field-label(stream)
+
+      back 'array({element-label})'
+
+    miss
+      add-secondary-error stream
+        'secondary decoder expected composite type tag 0x60/0x5F/0x5E, found {tag}'
+
+      back '()->()'
+
+task decode-secondary-gc-op, mark private
+  take stream, like secondary-stream
+  take start-offset, like number
+  like secondary-instruction-record
+
+  firm sub-read, decode-unsigned-32-arithmetic(stream)
+
+  flex mnemonic, 'unknown'
+  flex immediates, ''
+
+  sift sub-read.value
+    case 0
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'struct.new'
+      save immediates, 't={type-read.value}'
+    case 1
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'struct.new_default'
+      save immediates, 't={type-read.value}'
+    case 2
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      firm field-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'struct.get'
+      save immediates, 't={type-read.value},f={field-read.value}'
+    case 3
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      firm field-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'struct.get_s'
+      save immediates, 't={type-read.value},f={field-read.value}'
+    case 4
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      firm field-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'struct.get_u'
+      save immediates, 't={type-read.value},f={field-read.value}'
+    case 5
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      firm field-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'struct.set'
+      save immediates, 't={type-read.value},f={field-read.value}'
+    case 6
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'array.new'
+      save immediates, 't={type-read.value}'
+    case 7
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'array.new_default'
+      save immediates, 't={type-read.value}'
+    case 8
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      firm count-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'array.new_fixed'
+      save immediates, 't={type-read.value},n={count-read.value}'
+    case 11
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'array.get'
+      save immediates, 't={type-read.value}'
+    case 12
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'array.get_s'
+      save immediates, 't={type-read.value}'
+    case 13
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'array.get_u'
+      save immediates, 't={type-read.value}'
+    case 14
+      firm type-read, decode-unsigned-32-arithmetic(stream)
+      save mnemonic, 'array.set'
+      save immediates, 't={type-read.value}'
+    case 15
+      save mnemonic, 'array.len'
+    case 20
+      firm heap-read, decode-signed-32-arithmetic(stream)
+      save mnemonic, 'ref.test'
+      save immediates, 'nonnull,ht={heap-read.value}'
+    case 21
+      firm heap-read, decode-signed-32-arithmetic(stream)
+      save mnemonic, 'ref.test'
+      save immediates, 'null,ht={heap-read.value}'
+    case 22
+      firm heap-read, decode-signed-32-arithmetic(stream)
+      save mnemonic, 'ref.cast'
+      save immediates, 'nonnull,ht={heap-read.value}'
+    case 23
+      firm heap-read, decode-signed-32-arithmetic(stream)
+      save mnemonic, 'ref.cast'
+      save immediates, 'null,ht={heap-read.value}'
+    miss
+      add-secondary-error stream
+        'secondary decoder unsupported 0xFB GC sub-opcode {sub-read.value}'
+
+  back
+    make secondary-instruction-record
+      bind byte-offset, start-offset
+      bind byte-length, subtract(stream.position, start-offset)
+      bind mnemonic, mnemonic
+      bind immediates, immediates
 
 task decode-memarg-summary, mark private
   take stream, like secondary-stream
@@ -818,6 +1083,8 @@ task decode-secondary-instruction
   firm start-offset, stream.position
   firm opcode, next-octet(stream)
 
+  case is-equal(opcode, 251)
+    back decode-secondary-gc-op(stream, start-offset)
   case is-equal(opcode, 252)
     back decode-secondary-bulk-op(stream, start-offset)
   case is-equal(opcode, 253)
@@ -1248,6 +1515,11 @@ task decode-secondary-instruction
       save mnemonic, 'f32.reinterpret_i32'
     case 191
       save mnemonic, 'f64.reinterpret_i64'
+    case 208
+      save mnemonic, 'ref.null'
+      save immediates, 'ht={decode-signed-32-arithmetic(stream).value}'
+    case 209
+      save mnemonic, 'ref.is_null'
     miss
       add-secondary-error stream
         'secondary decoder unknown opcode {opcode} at offset {start-offset}'
@@ -1400,6 +1672,7 @@ task decode-wasm-secondary, mark roam
   flex start-index, 0
   flex has-data-count, false
   flex data-count, 0
+  flex has-gc-types, false
 
   case is-below(total-bytes, 8)
     errors.push('secondary decoder binary shorter than 8 bytes')
@@ -1424,6 +1697,7 @@ task decode-wasm-secondary, mark roam
         bind data-summaries, data-summaries
         bind has-data-count, false
         bind data-count, 0
+        bind has-gc-types, false
         bind errors, errors
 
   firm magic-valid
@@ -1441,6 +1715,7 @@ task decode-wasm-secondary, mark roam
       bind buffer, binary
       bind position, 4
       bind boundary, total-bytes
+      bind has-gc-types, false
       bind errors, errors
 
   firm version, read-little-endian-word(top-stream)
@@ -1510,6 +1785,7 @@ task decode-wasm-secondary, mark roam
         bind buffer, binary
         bind position, section.payload-offset
         bind boundary, add(section.payload-offset, section.payload-size)
+        bind has-gc-types, false
         bind errors, errors
 
     sift section.section-id
@@ -1529,48 +1805,27 @@ task decode-wasm-secondary, mark roam
 
           firm tag, next-octet(slice-stream)
 
-          case is-unequal(tag, 96)
-            add-secondary-error slice-stream
-              'secondary decoder expected 0x60 function type tag'
+          fork
+            case is-equal(tag, 78)
+              save slice-stream.has-gc-types, true
+              firm member-count, decode-unsigned-32-arithmetic(slice-stream)
+              flex member-index, 0
 
-          firm parameter-count, decode-unsigned-32-arithmetic(slice-stream)
+              walk case
+                and
+                  is-below(member-index, member-count.value)
+                  is-below(slice-stream.position, slice-stream.boundary)
 
-          flex parameter-labels, like list, like text
-            make list
+                firm member-tag, next-octet(slice-stream)
 
-          flex parameter-index, 0
+                type-signatures.push
+                  decode-secondary-composite-signature(slice-stream, member-tag)
 
-          walk case
-            and
-              is-below(parameter-index, parameter-count.value)
-              is-below(slice-stream.position, slice-stream.boundary)
+                save member-index, add(member-index, 1)
 
-            parameter-labels.push
-              value-type-label(slice-stream, next-octet(slice-stream), false)
-
-            save parameter-index, add(parameter-index, 1)
-
-          firm result-count, decode-unsigned-32-arithmetic(slice-stream)
-
-          flex result-labels, like list, like text
-            make list
-
-          flex result-index, 0
-
-          walk case
-            and
-              is-below(result-index, result-count.value)
-              is-below(slice-stream.position, slice-stream.boundary)
-
-            result-labels.push
-              value-type-label(slice-stream, next-octet(slice-stream), false)
-
-            save result-index, add(result-index, 1)
-
-          firm parameters-joined, parameter-labels.join(',')
-          firm results-joined, result-labels.join(',')
-
-          type-signatures.push('({parameters-joined})->({results-joined})')
+            miss
+              type-signatures.push
+                decode-secondary-composite-signature(slice-stream, tag)
 
           save index, add(index, 1)
 
@@ -1831,6 +2086,7 @@ task decode-wasm-secondary, mark roam
                 bind buffer, binary
                 bind position, body-offset
                 bind boundary, body-end
+                bind has-gc-types, false
                 bind errors, errors
 
             firm local-group-count, decode-unsigned-32-arithmetic(body-stream)
@@ -1869,6 +2125,9 @@ task decode-wasm-secondary, mark roam
                 bind body-size, size-read.value
                 bind local-summary, local-parts.join(',')
                 bind instructions, body-instructions
+
+            case body-stream.has-gc-types
+              save slice-stream.has-gc-types, true
 
             save slice-stream.position, body-end
 
@@ -1916,6 +2175,9 @@ task decode-wasm-secondary, mark roam
 
       miss save slice-stream.position, slice-stream.boundary
 
+    case slice-stream.has-gc-types
+      save has-gc-types, true
+
     case is-unequal(slice-stream.position, slice-stream.boundary)
       add-secondary-error slice-stream
         'secondary decoder left trailing bytes in section {section.section-id}'
@@ -1950,4 +2212,5 @@ task decode-wasm-secondary, mark roam
       bind data-summaries, data-summaries
       bind has-data-count, has-data-count
       bind data-count, data-count
+      bind has-gc-types, has-gc-types
       bind errors, errors

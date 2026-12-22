@@ -78,6 +78,7 @@ load ../lace/emit
   find lace-target
   find emit-lace-rust
   find emit-lace-call-code
+  find with-lace-merged-signature
 
 load ../command/form
   find command-target
@@ -3311,6 +3312,50 @@ task view
 
   back '{emit-expr(target, st, facts)}.{word}()'
 
+# whether a list expression is already held directly as a lent
+# slice (`&[T]`), lent mutable `Vec`, owned `Vec`, or a plain
+# record's owned `Vec` field (never wrapped in `Rc<RefCell<...>>`)
+task is-direct-list-expr
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      case st.cell-vars.has(variable-name)
+        back false
+
+      back
+        or
+          or
+            st.lent-names.has(variable-name)
+            st.slice-names.has(variable-name)
+          or
+            st.owned-names.has(variable-name)
+            st.owned-maps.has(variable-name)
+
+    miss back owned-path(target, facts)
+
+# render a direct list expression (`&[T]`, `&mut Vec<T>`, or
+# `Vec<T>`) without `.borrow()`
+task direct-list-expr
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+  mark private
+
+  sift target
+    case variable
+      take name, name variable-name
+      back vname(variable-name)
+
+    miss back view(target, false, st, facts)
+
 # live read of a field off a match subject whose field is
 # written inside the arm (`arm-write`): reads the updated
 # subject rather than the destructured local (which held the
@@ -4534,58 +4579,36 @@ task collection-expr
     hold
       back '{data}.iter().rposition(|e| *e == {first}).map(|i| i as i64).unwrap_or(-1)'
 
-  case is-equal(name, 'concat')
-    firm left-direct
-      and
-        is-unequal(list-target-name, '')
-        not(st.cell-vars.has(list-target-name))
-        or
-          st.owned-names.has(list-target-name)
-          st.stack-names.has(list-target-name)
-          st.slice-names.has(list-target-name)
-          st.lent-names.has(list-target-name)
-    flex left-bind, 'let __a = {data};'
+  fork test, is-equal(name, 'concat')
+    hold
+      flex direct-target, is-direct-list-expr(op-target, st, facts)
+      flex target-bind, 'let __a = {data};'
+      flex target-slice, '&__a'
 
-    fork
-      case left-direct
-        save left-bind, 'let __a = &{vname(list-target-name)}[..];'
-      case owned-path(op-target, facts)
-        save left-bind, 'let __a = &({data})[..];'
-      miss
-        firm keep-left-borrow, 0
+      case direct-target
+        save target-bind
+          'let __a = &({direct-list-expr(op-target, st, facts)})[..];'
+        save target-slice, '__a'
 
-    flex right-bind, 'let __b = {first}; let __b = __b.borrow();'
+      case and(not(direct-target), bind-target)
+        save target-bind
+          'let __a_target = ({target}).clone(); let __a = __a_target.borrow();'
 
-    case is-above(args.length, 0)
-      firm other-node, args.get(0)
-      firm other-name, variable-name-of(other-node)
-      firm other-direct
-        and
-          is-unequal(other-name, '')
-          not(st.cell-vars.has(other-name))
-          or
-            st.owned-names.has(other-name)
-            st.stack-names.has(other-name)
-            st.slice-names.has(other-name)
-            st.lent-names.has(other-name)
+      flex direct-other, false
+      flex other-bind, 'let __b = {first}; let __b = __b.borrow();'
+      flex other-slice, '&__b'
 
-      fork
-        case other-direct
-          save right-bind, 'let __b = &{vname(other-name)}[..];'
-        case owned-path(other-node, facts)
-          firm other-view
-            view
-              bind target, other-node
-              bind write, false
-              bind st, st
-              bind facts, facts
+      case is-above(args.length, 0)
+        firm other-arg, get(args, 0)
+        save direct-other, is-direct-list-expr(other-arg, st, facts)
 
-          save right-bind, 'let __b = &({other-view})[..];'
-        miss
-          firm keep-right-borrow, 0
+        case direct-other
+          save other-bind
+            'let __b = &({direct-list-expr(other-arg, st, facts)})[..];'
+          save other-slice, '__b'
 
-    back
-      wrap-list '\{ {left-bind} {right-bind} let mut __v = Vec::with_capacity(__a.len() + __b.len()); __v.extend_from_slice(&*__a); __v.extend_from_slice(&*__b); __v \}'
+      back
+        wrap-list '\{ {target-bind} {other-bind} let mut __v = Vec::with_capacity(__a.len() + __b.len()); __v.extend_from_slice({target-slice}); __v.extend_from_slice({other-slice}); __v \}'
 
   fork test, is-equal(name, 'slice')
     hold
@@ -4594,6 +4617,10 @@ task collection-expr
       fork test, is-above(arg.length, 1)
         hold
           save upper, get(arg, 1)
+
+      case and(not(is-direct-list-expr(op-target, st, facts)), bind-target)
+        back
+          wrap-list '\{ let __target = ({target}).clone(); let __d = __target.borrow(); let __n = __d.len() as i64; let __x = ({first}).max(0).min(__n) as usize; let __y = ({upper}).max(0).min(__n) as usize; if __x < __y \{ __d[__x..__y].to_vec() \} else \{ Vec::new() \} \}'
 
       back
         wrap-list '\{ let __d = {data}; let __n = __d.len() as i64; let __x = ({first}).max(0).min(__n) as usize; let __y = ({upper}).max(0).min(__n) as usize; if __x < __y \{ __d[__x..__y].to_vec() \} else \{ Vec::new() \} \}'
@@ -7098,8 +7125,8 @@ task is-task-read-again
 
       fork test, is-unequal(rendered, vname(variable-name))
         hold back false
-      fork test, st.cell-vars.has(variable-name)
-        hold back false
+      case st.cell-vars.has(variable-name)
+        back false
 
       fork test
         and
@@ -10516,8 +10543,16 @@ task emit-call
               flex lace-arg-texts, make list
               walk call-args
                 take arg-item
+                firm emitted-arg, emit-expr(arg-item, st, facts)
+                firm arg-kind, kind-of(expression-type(arg-item))
 
-                push(lace-arg-texts, emit-expr(arg-item, st, facts))
+                fork
+                  case or(is-equal(arg-kind, 'string'), or(is-equal(arg-kind, 'bytes'), is-equal(arg-kind, 'named')))
+                    lace-arg-texts.push('&({emitted-arg})')
+                  case is-equal(arg-kind, 'array')
+                    lace-arg-texts.push('&*({emitted-arg}).borrow()')
+                  miss
+                    lace-arg-texts.push(emitted-arg)
 
               flex writer-code, like maybe, like text
                 make none
@@ -18285,7 +18320,8 @@ task emit-function
       sift fn-lace-spec
         case some
           take lace-decl
-          back emit-lace-rust(lace-decl)
+          firm merged-lace, with-lace-merged-signature(lace-decl, fn-name, fn-params)
+          back emit-lace-rust(merged-lace)
         case none
           flex ignored-lace, 0
 

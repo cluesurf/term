@@ -88,9 +88,13 @@ load @term/base/path
   find directory, name path-directory
   find resolve-path
 
+load @term/base/file
+  find write-bytes, name building-write-bytes
+
 load @term/base/file/blocking
   find exists, name path-exists
   find read, name read-file
+  find read-bytes, name building-read-bytes
   find stat, name path-stat
   find write-path
   find rename-path
@@ -202,6 +206,9 @@ load @term/command/work/host-probe
   find host-probe-entry
   find host-link-flags
   find collect-host-link-flags
+
+load @term/machine/wasm/dce
+  find strip-wasm-custom-sections
 
 # run a built program synchronously with inherited stdio,
 # passing its exit code through (1 when unavailable)
@@ -863,9 +870,8 @@ task cargo-manifest-text
 
   flex lto-value, '"{lto-mode}"'
 
-  fork test, is-equal(lto-mode, 'false')
-    hold
-      save lto-value, 'false'
+  case or(is-equal(lto-mode, 'false'), is-equal(lto-mode, 'true'))
+    save lto-value, lto-mode
 
   flex lib-section, ''
 
@@ -882,6 +888,8 @@ task cargo-manifest-text
   fork test, is-equal(profile, 'standard')
     hold
       back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.standard]\ninherits = "dev"\nopt-level = 1\nlto = false\nincremental = true\ncodegen-units = 16\ndebug = 0\npanic = "{panic-mode}"\n'
+  case is-equal(profile, 'wasm-release')
+    back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "z"\nlto = true\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n'
   fork test, or(is-equal(profile, 'distro'), cargo-flag-enabled('TERM_RUST_DISTRO'))
     hold
       back '{workspace-section}[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n{lib-section}\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = {lto-value}\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n'
@@ -1143,15 +1151,31 @@ task resolve-requested-wasm-mode, mark private
 
   back trim(variable-or('TERM_WASM_MODE', ''))
 
-# write execution manifest and (only when `wasmtime` is absent)
-# Node fallback wrapper for a compiled `.wasm` module
-task finish-wasm-build, mark private
+# strip custom sections on release builds, write execution
+# manifest, and (only when `wasmtime` is absent) Node fallback
+# wrapper for a compiled `.wasm` module
+task finish-wasm-build
+  mark async
+  mark private
   take stem, like text
   take name, like text
   take module, like text
   take wasm-target, like text
   take wasmtime-bin, like text
+  take strip-custom-sections, like boolean
+    fall true
   like built
+
+  case and(strip-custom-sections, path-exists(module))
+    firm raw-wasm, building-read-bytes(module)
+    firm stripped-wasm, strip-wasm-custom-sections(raw-wasm)
+
+    case
+      and
+        is-minimum(bytes-length(stripped-wasm), 8)
+        is-below(bytes-length(stripped-wasm), bytes-length(raw-wasm))
+
+      building-write-bytes(module, stripped-wasm, wait true)
 
   firm has-wasmtime, is-unequal(wasmtime-bin, '')
   firm runner-path, '{stem}.mjs'
@@ -3202,7 +3226,7 @@ task building-cst-eval-text, mark private
   take build-mode, like text
   take site-name, like text
   like maybe
-    head text
+    suit text
 
   sift one
     case text
@@ -4663,7 +4687,7 @@ task list-directory-names, mark private
 # the IR (`llvm`) or the module (`wasm`) of the program's Rust
 # source, written to `folder`, built and runnable when the tools
 # are there
-task build-through-rust
+task build-through-rust, mark async
   take input, like dynamic
   like built
 
@@ -4679,9 +4703,9 @@ task build-through-rust
       bind wasm-mode, field-text(input, 'wasm-mode', '')
       bind profile, field-text(input, 'profile', '')
 
-  back build-through-rust-typed(asked)
+  back build-through-rust-typed(asked, wait true)
 
-task build-through-rust-typed
+task build-through-rust-typed, mark async
   take input, like rust-build-ask
   like built
 
@@ -4767,17 +4791,22 @@ task build-through-rust-typed
       firm panic-mode, 'abort'
       flex lto-mode, 'thin'
       flex crate-kind, 'bin'
+      flex manifest-profile, profile
 
       fork test, wasm-bare
         hold
           save crate-kind, 'cdylib'
+
+      case and(is-wasm, not(is-dev))
+        save lto-mode, 'true'
+        save manifest-profile, 'wasm-release'
 
       fork test, is-equal(target, 'llvm')
         hold
           save lto-mode, 'false'
 
       write-text-if-changed path-join(project, 'Cargo.toml')
-        cargo-manifest-text(binary, listed, panic-mode, lto-mode, crate-kind, profile)
+        cargo-manifest-text(binary, listed, panic-mode, lto-mode, crate-kind, manifest-profile)
 
       fork test, wasm-bare
         hold
@@ -4831,7 +4860,15 @@ task build-through-rust-typed
           firm module, '{stem}.wasm'
 
           copy-path(built-wasm, module)
-          back finish-wasm-build(stem, name, module, wasm-target, wasmtime-bin)
+          back
+            finish-wasm-build
+              bind stem, stem
+              bind name, name
+              bind module, module
+              bind wasm-target, wasm-target
+              bind wasmtime-bin, wasmtime-bin
+              bind strip-custom-sections, not(is-dev)
+              wait true
 
       # llvm with crates: emit LLVM IR and link through
       # `cargo rustc [--release] -- -A warnings
@@ -4924,7 +4961,14 @@ task build-through-rust-typed
           args.push('-C')
           args.push('incremental={inc-dir}')
         miss
-          args.push('-O')
+          args.push('-C')
+          args.push('opt-level=z')
+          args.push('-C')
+          args.push('lto=fat')
+          args.push('-C')
+          args.push('codegen-units=1')
+          args.push('-C')
+          args.push('strip=symbols')
 
       args.push('-C')
       args.push('panic=abort')
@@ -4947,7 +4991,15 @@ task build-through-rust-typed
       fork test, is-unequal(failed, '')
         hold back refused-build(failed)
 
-      back finish-wasm-build(stem, name, module, wasm-target, wasmtime-bin)
+      back
+        finish-wasm-build
+          bind stem, stem
+          bind name, name
+          bind module, module
+          bind wasm-target, wasm-target
+          bind wasmtime-bin, wasmtime-bin
+          bind strip-custom-sections, not(is-dev)
+          wait true
 
   # llvm: the IR, always; built only when asked
   firm ir, '{stem}.ll'

@@ -1163,35 +1163,36 @@ task check-mixed-member-path
               'member, method, index, and qualified variant access use ".", while "/" is reserved for paths, imports, routes, globs, and division'
 
 # `read a/b/c` is a member chain rooted at a variable, and
-# `read x/{k}` a dynamic index
+# `read x/{k}` a dynamic index. A trailing separator (`foo.`,
+# `a.b.`) preserves the receiver AST as `named-member(receiver, '', where)`
+# so draft recovery and LSP completion read the receiver's type.
 task read-path
   take path, like text
   take where, like span
   like expression
 
-  flex parts, split-member-path(path)
-  flex built, variable-at(get(parts, 0), where)
+  firm parts, split-member-path(path)
+  firm root-segment, parts.get(0)
+  firm last-index, subtract(parts.length, 1)
+  flex built, variable-at(root-segment, where)
   flex index, 0
 
   walk parts
     take part
 
-    fork test, is-above(index, 0)
-      hold
-        flex count, rune-count(part)
+    case is-above(index, 0)
+      firm count, rune-count(part)
 
-        fork test
-          and
-            is-minimum(count, 2)
-            and
-              starts-with(part, '\{')
-              ends-with(part, '\}')
-          hold
-            flex inner, substring(part, 1, subtract(count, 1))
-            flex key, variable-at(inner, where)
-            save built, index-member(built, key, where)
-          miss
-            save built, named-member(built, part, where)
+      fork
+        case is-equal(count, 0)
+          case and(is-equal(index, last-index), is-unequal(root-segment, ''))
+            save built, named-member(built, '', where)
+        case and(is-minimum(count, 2), and(starts-with(part, '\{'), ends-with(part, '\}')))
+          firm inner, substring(part, 1, subtract(count, 1))
+          firm key, variable-at(inner, where)
+          save built, index-member(built, key, where)
+        miss
+          save built, named-member(built, part, where)
 
     save index, add(index, 1)
 
@@ -1286,28 +1287,39 @@ task dynamic-path-of-name
   flex built, no-expression()
   flex seen-dot, false
   flex seen-slash, false
+  firm parts, parts-of(head)
+  firm last-part-index, subtract(parts.length, 1)
+  flex part-index, 0
 
-  walk parts-of(head)
+  walk parts
     take part
 
     sift part
       case chunk
         take text, name chunk-text
 
-        fork test, contains(chunk-text, '.')
-          hold
-            save seen-dot, true
+        case contains(chunk-text, '.')
+          save seen-dot, true
 
-        fork test, contains(chunk-text, '/')
-          hold
-            save seen-slash, true
+        case contains(chunk-text, '/')
+          save seen-slash, true
 
         walk split-member-path(chunk-text)
           take segment
 
-          fork test, is-above(rune-count(segment), 0)
-            hold
-              save built, step-path(built, segment, where)
+          case is-above(rune-count(segment), 0)
+            save built, step-path(built, segment, where)
+
+        # Preserve a trailing dot after a dynamic/call receiver (`foo().`, `items.{k}.`)
+        case and(is-equal(part-index, last-part-index), ends-with(chunk-text, '.'))
+          sift built
+            case some
+              take receiver
+              save built
+                make some
+                  bind value, named-member(receiver, '', where)
+            case none
+              firm nothing, 0
 
       case interpolation
         take depth, name braced-depth
@@ -1317,31 +1329,34 @@ task dynamic-path-of-name
           case some
             take group
 
-            fork test, is-group(braced-group)
-              hold
-                flex read, expression-from-node(state, group, span-of-whole(group))
+            case is-group(braced-group)
+              flex read, expression-from-node(state, group, span-of-whole(group))
 
-                sift read
-                  case none
-                    back make none
+              sift read
+                case none
+                  back make none
 
-                  case some
-                    take inner
+                case some
+                  take inner
 
-                    sift built
-                      case none
-                        save built, read
+                  sift built
+                    case none
+                      save built, read
 
-                      case some
-                        take target
+                    case some
+                      take target
 
-                        flex next, index-member(target, inner, where)
-                        save built, make some, next
+                      firm next, index-member(target, inner, where)
+                      save built
+                        make some
+                          bind value, next
 
           case none
             flex nothing, 0
 
       miss flex nothing, 0
+
+    save part-index, add(part-index, 1)
 
   flex raw-path, text-or-empty(word-of(head))
 
@@ -1446,6 +1461,79 @@ task has-empty-parens
 
     case none
       back false
+
+# a word followed directly by an unclosed `(` (like `add(` in draft recovery)
+task has-open-paren
+  take one, like node
+  like boolean
+  mark private
+
+  flex name, make none
+
+  sift one
+    case name
+      save name
+        make some
+          bind value, one
+
+    case group
+      case is-equal(nodes.length, 1)
+        firm first, nodes.get(0)
+
+        sift first
+          case name
+            save name
+              make some
+                bind value, first
+          miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  sift name
+    case some
+      take known
+
+      firm parts, parts-of(known)
+
+      case is-equal(parts.length, 0)
+        back false
+
+      firm last, parts.get(subtract(parts.length, 1))
+
+      sift last
+        case chunk
+          take text, name chunk-text
+          take span, name chunk-span
+          take follows, name chunk-follows
+
+          sift chunk-follows
+            case some
+              take follows-word
+              back is-unequal(to-text(follows-word), 'empty-parens')
+            case none
+              back false
+
+        miss back false
+
+    case none
+      back false
+
+task missing-argument-hole
+  take where, like span
+  take callee-name, like text
+  like expression
+  mark private
+
+  back
+    make expression.hole
+      bind name, 'draft-hole'
+      bind span, where
+      bind type, make none
+      bind deferred, true
+      bind place-row, 0
+      bind hole-code, 'missing-argument'
+      bind hole-message, 'missing argument in call to "{callee-name}"'
+      bind hole-hint, 'supply the missing argument'
 
 # a word written with a parenthesis straight after it, `host(`
 task opens-paren
@@ -4418,59 +4506,65 @@ task word-expression
       back make some, nothing-value
 
   # `f()` is a call with no arguments: the parentheses survive
-  # only in the token stream
+  # only in the token stream. Under recovery mode, an unclosed
+  # zero-argument call `f(` also stays a call expression.
   sift from
     case some
       take one
 
-      fork test, has-empty-parens(one)
-        hold
-          flex dynamic-callee, no-expression()
+      firm empty-call, has-empty-parens(one)
+      firm unclosed-call, and(state.recover, has-open-paren(one))
 
-          sift name-node-of(from)
-            case some
-              take head
+      case or(empty-call, unclosed-call)
+        flex dynamic-callee, no-expression()
 
-              fork test, has-interpolation(parts-of(head))
-                hold
-                  save dynamic-callee, dynamic-path(state, value, where)
+        sift name-node-of(from)
+          case some
+            take head
 
-            case none
-              flex nothing, 0
+            case has-interpolation(parts-of(head))
+              save dynamic-callee, dynamic-path(state, value, where)
 
-          flex callee, unit-at(where)
+          case none
+            flex nothing, 0
 
-          sift dynamic-callee
-            case some
-              take built
-              save callee, built
+        flex callee, unit-at(where)
 
-            case none
-              flex plain, plain-name(word)
+        sift dynamic-callee
+          case some
+            take built
+            save callee, built
 
-              check-mixed-member-path(state, plain, where)
+          case none
+            flex plain, plain-name(word)
 
-              fork test
-                and
-                  or(is-equal(plain, 'and'), is-equal(plain, 'or'))
-                  and
-                    not(state.own-tasks.has(plain))
-                    and
-                      not(state.named.has(plain))
-                      not(in-scope(state, plain))
-                hold
-                  push-problem state
-                    where
-                    '`{plain}` expects at least 2 boolean operands, got 0'
-                    make none
+            check-mixed-member-path(state, plain, where)
 
-                  firm fallback, boolean-at(false, where)
-                  back make some, fallback
+            case unclosed-call
+              sift fold-builtin(state, plain, no-args(), where)
+                case some
+                  take recovered-builtin
+                  back
+                    make some
+                      bind value, recovered-builtin
+                case none
+                  firm nothing, 0
 
-              save callee, read-path(plain, where)
+            case and(or(is-equal(plain, 'and'), is-equal(plain, 'or')), and(not(state.own-tasks.has(plain)), and(not(state.named.has(plain)), not(in-scope(state, plain)))))
+              push-problem state
+                where
+                '`{plain}` expects at least 2 boolean operands, got 0'
+                make none
 
-          flex called, plain-call(callee, no-args(), where)
-          back make some, called
+              firm fallback, boolean-at(false, where)
+              back
+                make some
+                  bind value, fallback
+
+            save callee, read-path(plain, where)
+
+        flex called, plain-call(callee, no-args(), where)
+        back make some, called
 
     case none
       flex nothing, 0
@@ -7097,6 +7191,17 @@ task fold-builtin
             '`{name}` expects at least 2 boolean operands, got {args.length}'
             make none
 
+          case and(state.recover, is-equal(args.length, 1))
+            firm recovered-logic
+              binary-at
+                binary-builtin-op(name)
+                args.get(0)
+                missing-argument-hole(where, name)
+                where
+            back
+              make some
+                bind value, recovered-logic
+
           firm fallback, boolean-at(false, where)
           back make some, fallback
 
@@ -7111,6 +7216,26 @@ task fold-builtin
         binary-at(binary-builtin-op(name), get(args, 0), get(args, 1), where)
 
       back make some, folded
+
+  case and(state.recover, and(is-binary-builtin(name), is-below(args.length, 2)))
+    case and(not(state.named.has(name)), not(in-scope(state, name)))
+      push-problem state
+        where
+        '`{name}` expects 2 arguments, got {args.length}'
+        make none
+
+      flex left-operand, missing-argument-hole(where, name)
+
+      case is-equal(args.length, 1)
+        save left-operand, args.get(0)
+
+      firm right-operand, missing-argument-hole(where, name)
+      firm recovered-binary
+        binary-at(binary-builtin-op(name), left-operand, right-operand, where)
+
+      back
+        make some
+          bind value, recovered-binary
 
   fork test, is-equal(args.length, 1)
     hold
@@ -7137,5 +7262,38 @@ task fold-builtin
         hold
           flex folded, not-at(get(args, 0), where)
           back make some, folded
+
+  case and(state.recover, is-equal(args.length, 0))
+    case and(not(state.named.has(name)), not(in-scope(state, name)))
+      case or(is-equal(name, 'increment'), or(is-equal(name, 'decrement'), is-equal(name, 'not')))
+        push-problem state
+          where
+          '`{name}` expects 1 argument, got 0'
+          make none
+
+        firm missing-operand, missing-argument-hole(where, name)
+        firm one-literal
+          make integer
+            bind value, 1
+            bind span, where
+
+        case is-equal(name, 'increment')
+          firm plus-op, make plus
+          firm recovered-increment, binary-at(plus-op, missing-operand, one-literal, where)
+          back
+            make some
+              bind value, recovered-increment
+
+        case is-equal(name, 'decrement')
+          firm minus-op, make minus
+          firm recovered-decrement, binary-at(minus-op, missing-operand, one-literal, where)
+          back
+            make some
+              bind value, recovered-decrement
+
+        firm recovered-not, not-at(missing-operand, where)
+        back
+          make some
+            bind value, recovered-not
 
   back make none

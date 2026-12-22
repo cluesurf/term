@@ -433,6 +433,10 @@ load ../context/emission
   find emit-program
   find program-emit
 
+load ../build/emit-machine
+  find machine-emit-outcome
+  find prepare-machine-run-binary
+
 # ---- the module's state ----
 # what the last build through units built and read, for the
 # step's test (test/call/boot-units.ts)
@@ -502,6 +506,8 @@ form boot-ask
     fall make list
   link dry-run, like boolean, fall false
   link record, like text, fall ''
+  link profile, like text
+    fall ''
 
 # live dev SSE HMR hub: holds connected browsers on `/__hmr`,
 # serves the HMR client at `/__hmr/client.mjs`, answers
@@ -2847,6 +2853,7 @@ task call-boot
           bind allow, input.allow
           bind dry-run, input.dry-run
           bind record, input.record
+          bind profile, input.profile
 
       fork
         mark unsafe
@@ -2946,6 +2953,7 @@ task boot-entry
               bind allow, input.allow
               bind dry-run, input.dry-run
               bind record, input.record
+              bind profile, input.profile
 
   fork test, there
     hold
@@ -3297,6 +3305,80 @@ task try-run-native-boot
   run-native-command-line(run, built.command, built.artifact)
   back true
 
+task is-machine-boot-environment, mark private
+  take env, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(env))
+
+  back
+    or
+      is-equal(lowered, 'machine')
+      is-equal(lowered, 'direct')
+
+task resolve-machine-boot-tier, mark private
+  take profile, like text
+  take dev, like boolean
+  like number
+
+  firm lowered, to-lower-case(trim(profile))
+
+  fork
+    case is-equal(lowered, 'release')
+      back 1
+    case or(is-equal(lowered, 'dev'), is-equal(lowered, 'fast'))
+      back 0
+    case not(dev)
+      back 1
+    miss
+      back 0
+
+# Compile (or reuse cached) native executable directly through
+# `@term/machine` (`emit-machine.term`) with zero `cargo`,
+# `rustc`, or `node` subprocesses, and execute it with
+# forwarded arguments and exact exit code propagation.
+task try-run-machine-boot
+  take run, like boot-run
+  like void
+  mark async
+  mark private
+
+  firm tier, resolve-machine-boot-tier(run.input.profile, run.dev)
+  firm outcome, prepare-machine-run-binary(run.project-root, run.entry, tier, wait true)
+
+  case not(outcome.ok)
+    fork
+      case is-above(outcome.problems.length, 0)
+        report-problems(outcome.problems, run.cwd)
+      miss
+        walk outcome.errors
+          take message, like text
+          report-typed
+            make-typed-item
+              make item-input
+                bind glyph, 'failed'
+                bind kind, 'problem'
+                bind verb, 'check'
+                bind subject, message
+                bind fields, no-item-fields()
+
+    case not(run.owned)
+      halt '{shown-entry(run)} did not build'
+
+    finish(run, 'Build failed')
+    end-boot(1)
+    back
+
+  case run.input.dry-run
+    report-boot-dry-run(run, outcome.output-path)
+    back
+
+  flex command-list, like list, like text
+    make list
+
+  command-list.push(outcome.output-path)
+  run-native-command-line(run, command-list, outcome.output-path)
+
 task boot-found
   take input, like boot-ask
   take owned, like boolean
@@ -3432,6 +3514,36 @@ task boot-found
         case none
           flex nothing, 0
 
+  # Direct native machine backend (`--environment machine|direct`):
+  # skip Node/resolver/compile-store setup completely on warm
+  # cache hits so cached native binaries start in <5 ms with zero
+  # `cargo`, `rustc`, or `node` subprocesses.
+  case is-machine-boot-environment(env)
+    flex machine-dev, not(boot-production())
+    firm machine-tier, resolve-machine-boot-tier(input.profile, machine-dev)
+    firm machine-fast-eligible
+      and
+        not(is-boot-sandboxed(input))
+        and(not(input.dry-run), is-equal(input.record, ''))
+
+    case machine-fast-eligible
+      firm prepared
+        prepare-machine-run-binary(project-root, entry, machine-tier, wait true)
+
+      case prepared.ok
+        case owned
+          close-typed-run
+            make run-closing
+              bind verdict, 'built'
+              bind counts, no-tallies()
+              bind silent, true
+
+        firm fast-exit
+          run-on-terminal(prepared.output-path, input.args, input.root)
+
+        end-boot(fast-exit)
+        back
+
   # warm the local cache from a remote (Tier 5) before
   # compiling, so a cold machine or CI reuses shared artifacts
   flex cache-dir, boot-cache-dir-for(project-root, script-home)
@@ -3531,6 +3643,10 @@ task boot-found
       bind hmr, make none
       bind stops, make list
       bind address, address
+
+  case is-machine-boot-environment(env)
+    try-run-machine-boot(run)
+    back
 
   fork test, is-native-execution-backend(env)
     hold
@@ -3742,9 +3858,11 @@ task report-boot-dry-run
   flex input, run.input
   flex runtime-executable, run-path
 
-  fork test, not(is-native-execution-backend(run.env))
-    hold
-      save runtime-executable, resolve-node-executable()
+  case
+    and
+      not(is-native-execution-backend(run.env))
+      not(is-machine-boot-environment(run.env))
+    save runtime-executable, resolve-node-executable()
 
   flex policy, boot-sandbox-policy(input, run-path, run.cwd, runtime-executable)
   flex required, audit-entry-capabilities(run.entry)

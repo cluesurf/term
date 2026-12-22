@@ -73,6 +73,10 @@ load ../isa/x86-64/form
   find x64-shift-op
   find x64-width
 
+load ../driver/runtime-emit
+  find build-a64-runtime-leaf
+  find build-x64-runtime-leaf
+
 load ./parallel
   find describe-thread-runtime
   find os-thread-descriptor
@@ -344,6 +348,82 @@ task list-freestanding-leaf-specs
 
   specs.push
     make-leaf-spec('__term_unwind_clear', 'unwind-clear', 0, false, false, false, true, false)
+
+  # Extended UTF-8 string formatting & core runtime leaves
+  specs.push
+    make-leaf-spec-with-deps('__term_text_concat', 'text-concat', 4, false, heap-dep)
+
+  specs.push
+    make-leaf-spec('__term_bool_to_text', 'bool-to-text', 2, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_f64_to_dec', 'f64-to-dec', 2, true, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_i64_to_dec', 'i64-to-dec', 2, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_memcpy', 'memcpy', 3, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_memcmp', 'memcmp', 3, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_str_eq', 'str-eq', 4, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_arena_alloc', 'arena-alloc', 2, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_rc_inc', 'rc-inc', 1, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_rc_dec_unique', 'rc-dec-unique', 1, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_closure_call', 'closure-call', 2, false, false, false, false, false)
+
+  # Dynamic heap-backed Robin Hood hash map leaves (7 leaves)
+  specs.push
+    make-leaf-spec-with-deps('__term_hash_new', 'hash-new', 0, false, heap-dep)
+
+  specs.push
+    make-leaf-spec-with-deps('__term_hash_set', 'hash-set', 3, false, heap-dep)
+
+  specs.push
+    make-leaf-spec('__term_hash_get', 'hash-get', 2, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_hash_has', 'hash-has', 2, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_hash_remove', 'hash-remove', 2, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_hash_delete', 'hash-delete', 2, false, false, false, false, false)
+
+  specs.push
+    make-leaf-spec('__term_hash_len', 'hash-len', 1, false, false, false, false, false)
+
+  flex hash-keys-deps, like list, like text
+    make list
+
+  hash-keys-deps.push('__term_list_new')
+  hash-keys-deps.push('__term_list_push')
+  hash-keys-deps.push('__term_heap_alloc')
+
+  specs.push
+    make-leaf-spec-with-deps('__term_hash_keys', 'hash-keys', 1, false, hash-keys-deps)
+
+  # Boxed error cell and stackless async coroutine runtime leaves
+  specs.push
+    make-leaf-spec-with-deps('__term_box_error', 'box-error', 2, false, heap-dep)
+
+  specs.push
+    make-leaf-spec-with-deps('__term_async_frame_alloc', 'async-frame-alloc', 1, false, heap-dep)
+
+  specs.push
+    make-leaf-spec('__term_async_poll_run', 'async-poll-run', 2, false, false, false, false, false)
 
   back specs
 
@@ -2295,6 +2375,1882 @@ task build-a64-heap-alloc-leaf, mark private
       bind destination, reg-x(0)
       bind immediate, 0
       bind shift, 0
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# ---- AArch64 Dynamic Robin Hood Hash Map, Boxed Error, & Async Leaves ----
+
+# Fast 64-bit integer avalanche mixer (shared across hash leaves):
+# `dst = ((key ^ (key >> 16)) * 0x45d9f3b); dst ^= (dst >> 16)`.
+task emit-a64-hash-mix, mark private
+  take out, like list, like a64-inst
+  take key-reg, like a64-reg
+  take dst-reg, like a64-reg
+  take scratch-reg, like a64-reg
+  like list, like a64-inst
+
+  out.push
+    make a64-inst.lsr-imm
+      bind destination, scratch-reg
+      bind source, key-reg
+      bind amount, 16
+
+  out.push
+    make a64-inst.eor-reg
+      bind destination, dst-reg
+      bind left, key-reg
+      bind right, scratch-reg
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.movz
+      bind destination, scratch-reg
+      bind immediate, 40763
+      bind shift, 0
+
+  out.push
+    make a64-inst.movk
+      bind destination, scratch-reg
+      bind immediate, 1117
+      bind shift, 16
+
+  out.push
+    make a64-inst.mul
+      bind destination, dst-reg
+      bind left, dst-reg
+      bind right, scratch-reg
+
+  out.push
+    make a64-inst.lsr-imm
+      bind destination, scratch-reg
+      bind source, dst-reg
+      bind amount, 16
+
+  out.push
+    make a64-inst.eor-reg
+      bind destination, dst-reg
+      bind left, dst-reg
+      bind right, scratch-reg
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  back out
+
+# Compute `slot_ptr = base_reg + index_reg * 24` into `dst_reg`.
+task emit-a64-hash-slot-ptr, mark private
+  take out, like list, like a64-inst
+  take dst-reg, like a64-reg
+  take base-reg, like a64-reg
+  take index-reg, like a64-reg
+  like list, like a64-inst
+
+  out.push
+    make a64-inst.lsl-imm
+      bind destination, dst-reg
+      bind source, index-reg
+      bind amount, 4
+
+  out.push
+    make a64-inst.add-reg
+      bind destination, dst-reg
+      bind left, dst-reg
+      bind right, index-reg
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 3
+
+  out.push
+    make a64-inst.add-reg
+      bind destination, dst-reg
+      bind left, base-reg
+      bind right, dst-reg
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  back out
+
+# `__term_hash_new() -> x0 = map_ptr`
+# Header `[+0: entries_ptr, +8: len=0, +16: cap=16, +24: mask=15]`.
+# Each slot is 24 bytes: `[+0: state (0=empty, psl+1), +8: key, +16: val]`.
+task build-a64-hash-new-leaf, mark private
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, '__term_hash_new'
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, subtract(0, 32)
+      bind mode, make a64-index-mode.index-pre
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 32
+      bind shift, 0
+
+  out.push make a64-inst.bl, bind target, '__term_heap_alloc'
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_hnew_oom'
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(0)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  # Allocate 16 * 24 = 384 bytes for initial bucket array.
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 384
+      bind shift, 0
+
+  out.push make a64-inst.bl, bind target, '__term_heap_alloc'
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_hnew_oom'
+
+  # Zero all 16 slot state words (`[entries + i*24] = 0`).
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(1)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_a64_hnew_zero'
+
+  out.push
+    make a64-inst.cmp-imm
+      bind source, reg-x(1)
+      bind immediate, 16
+      bind shift-12, false
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.ge
+      bind target, '.L_a64_hnew_init'
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(2), reg-x(0), reg-x(1))
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-xzr()
+      bind base, reg-x(2)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(1)
+      bind source, reg-x(1)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_a64_hnew_zero'
+  out.push make a64-inst.label, bind name, '.L_a64_hnew_init'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(1)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(0)
+      bind base, reg-x(1)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-xzr()
+      bind base, reg-x(1)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(2)
+      bind immediate, 16
+      bind shift, 0
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(2)
+      bind base, reg-x(1)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(2)
+      bind immediate, 15
+      bind shift, 0
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(2)
+      bind base, reg-x(1)
+      bind offset, 24
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+
+  out.push make a64-inst.label, bind name, '.L_a64_hnew_oom'
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make a64-index-mode.index-post
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# `__term_hash_set(x0 = map_ptr, x1 = key, x2 = val) -> x0 = new_len`
+# True Robin Hood open addressing with automatic >75% load-factor
+# capacity doubling & rehash over `__term_heap_alloc`.
+task build-a64-hash-set-leaf, mark private
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, '__term_hash_set'
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_hset_null'
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, subtract(0, 80)
+      bind mode, make a64-index-mode.index-pre
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-x(21)
+      bind second, reg-x(22)
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-x(23)
+      bind second, reg-x(24)
+      bind base, reg-sp()
+      bind offset, 48
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-x(25)
+      bind second, reg-x(26)
+      bind base, reg-sp()
+      bind offset, 64
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(19)
+      bind source, reg-x(0)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(20)
+      bind source, reg-x(1)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(21)
+      bind source, reg-x(2)
+
+  # Check load factor: `(len + 1) * 4 > cap * 3` triggers growth.
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(3)
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(4)
+      bind base, reg-x(19)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(5)
+      bind source, reg-x(3)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.lsl-imm
+      bind destination, reg-x(5)
+      bind source, reg-x(5)
+      bind amount, 2
+
+  out.push
+    make a64-inst.add-reg
+      bind destination, reg-x(6)
+      bind left, reg-x(4)
+      bind right, reg-x(4)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 1
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(5)
+      bind right, reg-x(6)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.le
+      bind target, '.L_a64_hset_insert'
+
+  # Grow capacity: `new_cap = old_cap * 2`, allocate `new_cap * 24`.
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(22)
+      bind base, reg-x(19)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(23)
+      bind source, reg-x(4)
+
+  out.push
+    make a64-inst.lsl-imm
+      bind destination, reg-x(24)
+      bind source, reg-x(4)
+      bind amount, 1
+
+  out.push
+    make a64-inst.lsl-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(24)
+      bind amount, 4
+
+  out.push
+    make a64-inst.add-reg
+      bind destination, reg-x(0)
+      bind left, reg-x(0)
+      bind right, reg-x(24)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 3
+
+  out.push make a64-inst.bl, bind target, '__term_heap_alloc'
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_hset_done_zero'
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(25)
+      bind source, reg-x(0)
+
+  # Zero `state` word of all `new_cap` slots.
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(1)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_a64_hset_zero'
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(1)
+      bind right, reg-x(24)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.ge
+      bind target, '.L_a64_hset_rehash_init'
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(2), reg-x(25), reg-x(1))
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-xzr()
+      bind base, reg-x(2)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(1)
+      bind source, reg-x(1)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_a64_hset_zero'
+  out.push make a64-inst.label, bind name, '.L_a64_hset_rehash_init'
+
+  # Install new bucket table (`len = 0`, `cap = new_cap`, `mask = new_cap - 1`).
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(25)
+      bind base, reg-x(19)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-xzr()
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(24)
+      bind base, reg-x(19)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.sub-imm
+      bind destination, reg-x(1)
+      bind source, reg-x(24)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(1)
+      bind base, reg-x(19)
+      bind offset, 24
+      bind width, make a64-mem-width.width-64
+
+  # Re-insert every occupied entry from `old_entries[0..old_cap-1]`.
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(26)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_a64_hset_rehash_outer'
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(26)
+      bind right, reg-x(23)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.ge
+      bind target, '.L_a64_hset_insert'
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(2), reg-x(22), reg-x(26))
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(3)
+      bind base, reg-x(2)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(3)
+      bind target, '.L_a64_hset_rehash_next'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(4)
+      bind base, reg-x(2)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(5)
+      bind base, reg-x(2)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(6)
+      bind base, reg-x(19)
+      bind offset, 24
+      bind width, make a64-mem-width.width-64
+
+  save out, emit-a64-hash-mix(out, reg-x(4), reg-x(7), reg-x(8))
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(7)
+      bind left, reg-x(7)
+      bind right, reg-x(6)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(9)
+      bind immediate, 1
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_a64_hset_rehash_probe'
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(10), reg-x(25), reg-x(7))
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(11)
+      bind base, reg-x(10)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(11)
+      bind target, '.L_a64_hset_rehash_place'
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(11)
+      bind right, reg-x(9)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.ge
+      bind target, '.L_a64_hset_rehash_step'
+
+  # Robin Hood swap during rehash.
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(12)
+      bind base, reg-x(10)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(13)
+      bind base, reg-x(10)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(9)
+      bind base, reg-x(10)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(4)
+      bind base, reg-x(10)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(5)
+      bind base, reg-x(10)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(9)
+      bind source, reg-x(11)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(4)
+      bind source, reg-x(12)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(5)
+      bind source, reg-x(13)
+
+  out.push make a64-inst.label, bind name, '.L_a64_hset_rehash_step'
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(7)
+      bind source, reg-x(7)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(7)
+      bind left, reg-x(7)
+      bind right, reg-x(6)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(9)
+      bind source, reg-x(9)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_a64_hset_rehash_probe'
+  out.push make a64-inst.label, bind name, '.L_a64_hset_rehash_place'
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(9)
+      bind base, reg-x(10)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(4)
+      bind base, reg-x(10)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(5)
+      bind base, reg-x(10)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(14)
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(14)
+      bind source, reg-x(14)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(14)
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.label, bind name, '.L_a64_hset_rehash_next'
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(26)
+      bind source, reg-x(26)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_a64_hset_rehash_outer'
+
+  # Main Robin Hood insertion of `(x20 = key, x21 = val)` into `x19`.
+  out.push make a64-inst.label, bind name, '.L_a64_hset_insert'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(3)
+      bind base, reg-x(19)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(6)
+      bind base, reg-x(19)
+      bind offset, 24
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(4)
+      bind source, reg-x(20)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(5)
+      bind source, reg-x(21)
+
+  save out, emit-a64-hash-mix(out, reg-x(4), reg-x(7), reg-x(8))
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(7)
+      bind left, reg-x(7)
+      bind right, reg-x(6)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(9)
+      bind immediate, 1
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_a64_hset_probe'
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(10), reg-x(3), reg-x(7))
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(11)
+      bind base, reg-x(10)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(11)
+      bind target, '.L_a64_hset_place_new'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(12)
+      bind base, reg-x(10)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(12)
+      bind right, reg-x(4)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.eq
+      bind target, '.L_a64_hset_update_existing'
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(11)
+      bind right, reg-x(9)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.ge
+      bind target, '.L_a64_hset_step'
+
+  # Robin Hood displacement swap.
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(13)
+      bind base, reg-x(10)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(9)
+      bind base, reg-x(10)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(4)
+      bind base, reg-x(10)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(5)
+      bind base, reg-x(10)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(9)
+      bind source, reg-x(11)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(4)
+      bind source, reg-x(12)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(5)
+      bind source, reg-x(13)
+
+  out.push make a64-inst.label, bind name, '.L_a64_hset_step'
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(7)
+      bind source, reg-x(7)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(7)
+      bind left, reg-x(7)
+      bind right, reg-x(6)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(9)
+      bind source, reg-x(9)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_a64_hset_probe'
+  out.push make a64-inst.label, bind name, '.L_a64_hset_update_existing'
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(5)
+      bind base, reg-x(10)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(0)
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.b, bind target, '.L_a64_hset_epilogue'
+  out.push make a64-inst.label, bind name, '.L_a64_hset_place_new'
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(9)
+      bind base, reg-x(10)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(4)
+      bind base, reg-x(10)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(5)
+      bind base, reg-x(10)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(0)
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(0)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(0)
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.b, bind target, '.L_a64_hset_epilogue'
+  out.push make a64-inst.label, bind name, '.L_a64_hset_done_zero'
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_a64_hset_epilogue'
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-x(25)
+      bind second, reg-x(26)
+      bind base, reg-sp()
+      bind offset, 64
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-x(23)
+      bind second, reg-x(24)
+      bind base, reg-sp()
+      bind offset, 48
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-x(21)
+      bind second, reg-x(22)
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 80
+      bind mode, make a64-index-mode.index-post
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  out.push make a64-inst.label, bind name, '.L_a64_hset_null'
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# Shared parametric Robin Hood lookup for `__term_hash_get`
+# (`return-presence = false`) and `__term_hash_has`
+# (`return-presence = true`).
+task build-a64-hash-lookup-leaf, mark private
+  take symbol-name, like text
+  take return-presence, like boolean
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, symbol-name
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_{symbol-name}_miss'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(2)
+      bind base, reg-x(0)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(3)
+      bind base, reg-x(0)
+      bind offset, 24
+      bind width, make a64-mem-width.width-64
+
+  save out, emit-a64-hash-mix(out, reg-x(1), reg-x(4), reg-x(5))
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(4)
+      bind left, reg-x(4)
+      bind right, reg-x(3)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(6)
+      bind immediate, 1
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_{symbol-name}_probe'
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(7), reg-x(2), reg-x(4))
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(8)
+      bind base, reg-x(7)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(8)
+      bind target, '.L_{symbol-name}_miss'
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(8)
+      bind right, reg-x(6)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.lt
+      bind target, '.L_{symbol-name}_miss'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(9)
+      bind base, reg-x(7)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(9)
+      bind right, reg-x(1)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.eq
+      bind target, '.L_{symbol-name}_hit'
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(4)
+      bind source, reg-x(4)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(4)
+      bind left, reg-x(4)
+      bind right, reg-x(3)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(6)
+      bind source, reg-x(6)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_{symbol-name}_probe'
+  out.push make a64-inst.label, bind name, '.L_{symbol-name}_hit'
+
+  fork
+    case return-presence
+      out.push
+        make a64-inst.movz
+          bind destination, reg-x(0)
+          bind immediate, 1
+          bind shift, 0
+    miss
+      out.push
+        make a64-inst.ldr-imm
+          bind target, reg-x(0)
+          bind base, reg-x(7)
+          bind offset, 16
+          bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  out.push make a64-inst.label, bind name, '.L_{symbol-name}_miss'
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# `__term_hash_remove(x0 = map_ptr, x1 = key) -> x0 = 1 | 0`
+# Backward-shift deletion preserving exact Robin Hood invariant
+# with zero tombstones.
+task build-a64-hash-remove-leaf, mark private
+  take symbol-name, like text
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, symbol-name
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_{symbol-name}_miss'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(2)
+      bind base, reg-x(0)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(3)
+      bind base, reg-x(0)
+      bind offset, 24
+      bind width, make a64-mem-width.width-64
+
+  save out, emit-a64-hash-mix(out, reg-x(1), reg-x(4), reg-x(5))
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(4)
+      bind left, reg-x(4)
+      bind right, reg-x(3)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(6)
+      bind immediate, 1
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_{symbol-name}_probe'
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(7), reg-x(2), reg-x(4))
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(8)
+      bind base, reg-x(7)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(8)
+      bind target, '.L_{symbol-name}_miss'
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(8)
+      bind right, reg-x(6)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.lt
+      bind target, '.L_{symbol-name}_miss'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(9)
+      bind base, reg-x(7)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(9)
+      bind right, reg-x(1)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.eq
+      bind target, '.L_{symbol-name}_found'
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(4)
+      bind source, reg-x(4)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(4)
+      bind left, reg-x(4)
+      bind right, reg-x(3)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(6)
+      bind source, reg-x(6)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_{symbol-name}_probe'
+  out.push make a64-inst.label, bind name, '.L_{symbol-name}_found'
+
+  # Decrement `len`.
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(8)
+      bind base, reg-x(0)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.sub-imm
+      bind destination, reg-x(8)
+      bind source, reg-x(8)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(8)
+      bind base, reg-x(0)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  # Backward-shift loop: shift any following slot with `state > 1`.
+  out.push make a64-inst.label, bind name, '.L_{symbol-name}_shift'
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(5)
+      bind source, reg-x(4)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.and-reg
+      bind destination, reg-x(5)
+      bind left, reg-x(5)
+      bind right, reg-x(3)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(9), reg-x(2), reg-x(5))
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(10)
+      bind base, reg-x(9)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cmp-imm
+      bind source, reg-x(10)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.le
+      bind target, '.L_{symbol-name}_clear_tail'
+
+  out.push
+    make a64-inst.sub-imm
+      bind destination, reg-x(10)
+      bind source, reg-x(10)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(11)
+      bind base, reg-x(9)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(12)
+      bind base, reg-x(9)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(10)
+      bind base, reg-x(7)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(11)
+      bind base, reg-x(7)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(12)
+      bind base, reg-x(7)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(4)
+      bind source, reg-x(5)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(7)
+      bind source, reg-x(9)
+
+  out.push make a64-inst.b, bind target, '.L_{symbol-name}_shift'
+  out.push make a64-inst.label, bind name, '.L_{symbol-name}_clear_tail'
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-xzr()
+      bind base, reg-x(7)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 1
+      bind shift, 0
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  out.push make a64-inst.label, bind name, '.L_{symbol-name}_miss'
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# `__term_hash_len(x0 = map_ptr) -> x0 = len`
+task build-a64-hash-len-leaf, mark private
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, '__term_hash_len'
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_hlen_done'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(0)
+      bind base, reg-x(0)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.label, bind name, '.L_a64_hlen_done'
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# `__term_hash_keys(x0 = map_ptr) -> x0 = list_ptr`
+task build-a64-hash-keys-leaf, mark private
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, '__term_hash_keys'
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, subtract(0, 64)
+      bind mode, make a64-index-mode.index-pre
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-x(21)
+      bind second, reg-x(22)
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(23)
+      bind base, reg-sp()
+      bind offset, 48
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(19)
+      bind source, reg-x(0)
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 8
+      bind shift, 0
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(19)
+      bind target, '.L_a64_hkeys_alloc'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(0)
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.label, bind name, '.L_a64_hkeys_alloc'
+  out.push make a64-inst.bl, bind target, '__term_list_new'
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(20)
+      bind source, reg-x(0)
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(19)
+      bind target, '.L_a64_hkeys_done'
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(20)
+      bind target, '.L_a64_hkeys_done'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(21)
+      bind base, reg-x(19)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(22)
+      bind base, reg-x(19)
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(23)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_a64_hkeys_loop'
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(23)
+      bind right, reg-x(22)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.ge
+      bind target, '.L_a64_hkeys_done'
+
+  save out, emit-a64-hash-slot-ptr(out, reg-x(2), reg-x(21), reg-x(23))
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(3)
+      bind base, reg-x(2)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(3)
+      bind target, '.L_a64_hkeys_next'
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(0)
+      bind source, reg-x(20)
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(1)
+      bind base, reg-x(2)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.bl, bind target, '__term_list_push'
+  out.push make a64-inst.label, bind name, '.L_a64_hkeys_next'
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(23)
+      bind source, reg-x(23)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_a64_hkeys_loop'
+  out.push make a64-inst.label, bind name, '.L_a64_hkeys_done'
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(0)
+      bind source, reg-x(20)
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(23)
+      bind base, reg-sp()
+      bind offset, 48
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-x(21)
+      bind second, reg-x(22)
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 64
+      bind mode, make a64-index-mode.index-post
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# `__term_box_error(x0 = tag, x1 = payload_ptr) -> x0 = cell_ptr`
+task build-a64-box-error-leaf, mark private
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, '__term_box_error'
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, subtract(0, 32)
+      bind mode, make a64-index-mode.index-pre
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(0)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(1)
+      bind base, reg-sp()
+      bind offset, 24
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(0)
+      bind immediate, 16
+      bind shift, 0
+
+  out.push make a64-inst.bl, bind target, '__term_heap_alloc'
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_boxerr_done'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(1)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(2)
+      bind base, reg-sp()
+      bind offset, 24
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(1)
+      bind base, reg-x(0)
+      bind offset, 0
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(2)
+      bind base, reg-x(0)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.label, bind name, '.L_a64_boxerr_done'
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make a64-index-mode.index-post
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# `__term_async_frame_alloc(x0 = byte_size) -> x0 = zeroed_frame_ptr`
+task build-a64-async-frame-alloc-leaf, mark private
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, '__term_async_frame_alloc'
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, subtract(0, 32)
+      bind mode, make a64-index-mode.index-pre
+
+  out.push
+    make a64-inst.str-imm
+      bind source, reg-x(0)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push make a64-inst.bl, bind target, '__term_heap_alloc'
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_aframe_done'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(1)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.movz
+      bind destination, reg-x(2)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make a64-inst.label, bind name, '.L_a64_aframe_zero'
+
+  out.push
+    make a64-inst.cmp-reg
+      bind left, reg-x(2)
+      bind right, reg-x(1)
+      bind shift-kind, make a64-shift.shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make a64-inst.b-cond
+      bind condition, make a64-cond.ge
+      bind target, '.L_a64_aframe_done'
+
+  out.push
+    make a64-inst.str-reg
+      bind source, make a64-reg.wzr
+      bind base, reg-x(0)
+      bind index, reg-x(2)
+      bind extend, make a64-extend.extend-lsl
+      bind scaled, false
+      bind width, make a64-mem-width.width-8
+
+  out.push
+    make a64-inst.add-imm
+      bind destination, reg-x(2)
+      bind source, reg-x(2)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make a64-inst.b, bind target, '.L_a64_aframe_zero'
+  out.push make a64-inst.label, bind name, '.L_a64_aframe_done'
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make a64-index-mode.index-post
+
+  out.push make a64-inst.ret, bind target, reg-lr()
+  back out
+
+# `__term_async_poll_run(x0 = frame_ptr, x1 = poll_fn_ptr) -> x0 = result`
+# Drives cooperative stackless coroutine `poll_fn(frame_ptr) -> 0|1`
+# until ready, then returns `[frame_ptr + 8]`.
+task build-a64-async-poll-run-leaf, mark private
+  like list, like a64-inst
+
+  flex out, like list, like a64-inst
+    make list
+
+  out.push make a64-inst.label, bind name, '__term_async_poll_run'
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, subtract(0, 32)
+      bind mode, make a64-index-mode.index-pre
+
+  out.push
+    make a64-inst.stp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(19)
+      bind source, reg-x(0)
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(20)
+      bind source, reg-x(1)
+
+  out.push make a64-inst.label, bind name, '.L_a64_apoll_loop'
+
+  out.push
+    make a64-inst.mov
+      bind destination, reg-x(0)
+      bind source, reg-x(19)
+
+  out.push make a64-inst.blr, bind target, reg-x(20)
+
+  out.push
+    make a64-inst.cbz
+      bind source, reg-x(0)
+      bind target, '.L_a64_apoll_loop'
+
+  out.push
+    make a64-inst.ldr-imm
+      bind target, reg-x(0)
+      bind base, reg-x(19)
+      bind offset, 8
+      bind width, make a64-mem-width.width-64
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-x(19)
+      bind second, reg-x(20)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-offset
+
+  out.push
+    make a64-inst.ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make a64-index-mode.index-post
 
   out.push make a64-inst.ret, bind target, reg-lr()
   back out
@@ -4367,20 +6323,47 @@ task build-a64-freestanding-leaf, mark roam
       out.push make a64-inst.ret, bind target, reg-lr()
       back out
 
+    case '__term_hash_new'
+      back build-a64-hash-new-leaf()
+    case '__term_hash_set'
+      back build-a64-hash-set-leaf()
+    case '__term_hash_get'
+      back build-a64-hash-lookup-leaf('__term_hash_get', true)
+    case '__term_hash_has'
+      back build-a64-hash-lookup-leaf('__term_hash_has', false)
+    case '__term_hash_remove'
+      back build-a64-hash-remove-leaf('__term_hash_remove')
+    case '__term_hash_delete'
+      back build-a64-hash-remove-leaf('__term_hash_delete')
+    case '__term_hash_len'
+      back build-a64-hash-len-leaf()
+    case '__term_hash_keys'
+      back build-a64-hash-keys-leaf()
+    case '__term_box_error'
+      back build-a64-box-error-leaf()
+    case '__term_async_frame_alloc'
+      back build-a64-async-frame-alloc-leaf()
+    case '__term_async_poll_run'
+      back build-a64-async-poll-run-leaf()
+
     miss
-      flex fallback, like list, like a64-inst
-        make list
+      sift build-a64-runtime-leaf(canonical-symbol)
+        case some(runtime-instructions)
+          back runtime-instructions
+        case none
+          flex fallback, like list, like a64-inst
+            make list
 
-      fallback.push make a64-inst.label, bind name, canonical-symbol
+          fallback.push make a64-inst.label, bind name, canonical-symbol
 
-      fallback.push
-        make a64-inst.movz
-          bind destination, reg-x(0)
-          bind immediate, 0
-          bind shift, 0
+          fallback.push
+            make a64-inst.movz
+              bind destination, reg-x(0)
+              bind immediate, 0
+              bind shift, 0
 
-      fallback.push make a64-inst.ret, bind target, reg-lr()
-      back fallback
+          fallback.push make a64-inst.ret, bind target, reg-lr()
+          back fallback
 
 # ---- Internal x86-64 Helper Builders ----
 
@@ -4414,7 +6397,7 @@ task emit-x64-f64-bits, mark private
   take low-32, like number
   like list, like x64-inst
 
-  firm no-symbol, like maybe, head text
+  firm no-symbol, like maybe, like text
     make none
 
   out.push
@@ -5157,7 +7140,7 @@ task build-x64-trig-leaf, mark private
       bind destination, make x64-reg.rax
       bind source, make x64-reg.xmm0
 
-  firm no-sym, like maybe, head text
+  firm no-sym, like maybe, like text
     make none
 
   out.push
@@ -5759,7 +7742,7 @@ task build-x64-log-leaf, mark private
       bind destination, make x64-reg.rax
       bind count, 12
 
-  firm no-sym, like maybe, head text
+  firm no-sym, like maybe, like text
     make none
 
   out.push
@@ -6093,7 +8076,7 @@ task build-x64-pow-leaf, mark private
   flex out, like list, like x64-inst
     make list
 
-  firm no-symbol, like maybe, head text
+  firm no-symbol, like maybe, like text
     make none
 
   out.push make x64-inst.label, bind name, '__term_pow'
@@ -6783,6 +8766,1917 @@ task build-x64-heap-alloc-leaf, mark private
   out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
   out.push make x64-inst.ret
 
+  back out
+
+# ---- x86-64 Robin Hood Hash Map, Error Boxing & Async Leaves ----
+
+# Mix a 64-bit integer key into a table bucket index:
+#   h = (key ^ (key >> 16)) * 73244475
+#   h = h ^ (h >> 16)
+#   idx = h & mask
+task emit-x64-hash-mix, mark private
+  take out, like list, like x64-inst
+  take key-reg, like x64-reg
+  take mask-reg, like x64-reg
+  take result-reg, like x64-reg
+  take scratch-reg, like x64-reg
+  like list, like x64-inst
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, result-reg
+      bind source, key-reg
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, scratch-reg
+      bind source, result-reg
+
+  out.push
+    make x64-inst.shift-ri
+      bind operation, make x64-shift-op.op-shr
+      bind width, make x64-width.w64
+      bind destination, scratch-reg
+      bind count, 16
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w64
+      bind destination, result-reg
+      bind source, scratch-reg
+
+  out.push
+    make x64-inst.imul-rri
+      bind width, make x64-width.w64
+      bind destination, result-reg
+      bind source, result-reg
+      bind immediate, 73244475
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, scratch-reg
+      bind source, result-reg
+
+  out.push
+    make x64-inst.shift-ri
+      bind operation, make x64-shift-op.op-shr
+      bind width, make x64-width.w64
+      bind destination, scratch-reg
+      bind count, 16
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w64
+      bind destination, result-reg
+      bind source, scratch-reg
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, result-reg
+      bind source, mask-reg
+
+  back out
+
+# Compute `result-reg = entries-reg + idx-reg * 24`.
+task emit-x64-hash-slot-ptr, mark private
+  take out, like list, like x64-inst
+  take entries-reg, like x64-reg
+  take idx-reg, like x64-reg
+  take result-reg, like x64-reg
+  like list, like x64-inst
+
+  out.push
+    make x64-inst.lea
+      bind destination, result-reg
+      bind memory
+        make x64-mem.indexed
+          bind base, idx-reg
+          bind index, make some, idx-reg
+          bind scale, 2
+          bind displacement, 0
+
+  out.push
+    make x64-inst.shift-ri
+      bind operation, make x64-shift-op.op-shl
+      bind width, make x64-width.w64
+      bind destination, result-reg
+      bind count, 3
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, result-reg
+      bind source, entries-reg
+
+  back out
+
+# `__term_hash_new() -> ptr` (x86-64 System V).
+task build-x64-hash-new-leaf, mark private
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  out.push make x64-inst.label, bind name, '__term_hash_new'
+  out.push make x64-inst.push-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.push-r, bind register, make x64-reg.r12
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 8
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rdi
+      bind immediate, 32
+
+  out.push make x64-inst.call-label, bind target, '__term_heap_alloc'
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_hnew_oom'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rdi
+      bind immediate, 384
+
+  out.push make x64-inst.call-label, bind target, '__term_heap_alloc'
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_hnew_oom'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.rcx
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rdx
+
+  out.push make x64-inst.label, bind name, '.L_x64_hnew_zero'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind immediate, 384
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ge
+      bind target, '.L_x64_hnew_init'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory
+        make x64-mem.indexed
+          bind base, make x64-reg.r12
+          bind index, make some, make x64-reg.rcx
+          bind scale, 1
+          bind displacement, 0
+      bind source, make x64-reg.rdx
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind immediate, 8
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hnew_zero'
+  out.push make x64-inst.label, bind name, '.L_x64_hnew_init'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rbx, 0)
+      bind source, make x64-reg.r12
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rbx, 8)
+      bind source, make x64-reg.rdx
+
+  out.push
+    make x64-inst.mov-mi
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rbx, 16)
+      bind immediate, 16
+
+  out.push
+    make x64-inst.mov-mi
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rbx, 24)
+      bind immediate, 15
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rbx
+
+  out.push make x64-inst.label, bind name, '.L_x64_hnew_oom'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 8
+
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r12
+  out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.ret
+  back out
+
+# `__term_hash_set(map_ptr=rdi, key=rsi, val=rdx) -> map_ptr`
+# Dynamic Robin Hood insertion with automatic >75% load-factor
+# 2x growth and rehash over `__term_heap_alloc`.
+task build-x64-hash-set-leaf, mark private
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  firm reg-r10, make x64-reg.r10
+  firm reg-r15, make x64-reg.r15
+  firm reg-r8, make x64-reg.r8
+  firm reg-r9, make x64-reg.r9
+
+  out.push make x64-inst.label, bind name, '__term_hash_set'
+  out.push make x64-inst.push-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.push-r, bind register, make x64-reg.r12
+  out.push make x64-inst.push-r, bind register, make x64-reg.r13
+  out.push make x64-inst.push-r, bind register, make x64-reg.r14
+  out.push make x64-inst.push-r, bind register, make x64-reg.r15
+
+  # 5 pushes (40B) + 8B ret = 48B; sub 48B -> 96B (16-byte aligned).
+  # Spill layout:
+  #   [rsp+0]:  new_entries
+  #   [rsp+8]:  old_entries
+  #   [rsp+16]: old_cap
+  #   [rsp+24]: new_mask
+  #   [rsp+32]: saved_key
+  #   [rsp+40]: saved_val
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 48
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rdi
+      bind right, make x64-reg.rdi
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ne
+      bind target, '.L_x64_hset_nonnull'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hset_epilogue'
+  out.push make x64-inst.label, bind name, '.L_x64_hset_nonnull'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind source, make x64-reg.rdi
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.rsi
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r13
+      bind source, make x64-reg.rdx
+
+  # Load-factor check: (len + 1) * 4 > cap * 3
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(register-rbx, 8)
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  out.push
+    make x64-inst.shift-ri
+      bind operation, make x64-shift-op.op-shl
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind count, 2
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind memory, mem-base-disp(register-rbx, 16)
+
+  out.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rdx
+      bind memory
+        make x64-mem.indexed
+          bind base, make x64-reg.rcx
+          bind index, make some, make x64-reg.rcx
+          bind scale, 2
+          bind displacement, 0
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rdx
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.le
+      bind target, '.L_x64_hset_insert_main'
+
+  # Save original key & value, old_entries, old_cap.
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rsp, 32)
+      bind source, make x64-reg.r12
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rsp, 40)
+      bind source, make x64-reg.r13
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(register-rbx, 0)
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rsp, 8)
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rsp, 16)
+      bind source, make x64-reg.rcx
+
+  # new_cap = old_cap << 1 in r14; new_bytes = new_cap * 24 in rdi.
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r14
+      bind source, make x64-reg.rcx
+
+  out.push
+    make x64-inst.shift-ri
+      bind operation, make x64-shift-op.op-shl
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r14
+      bind count, 1
+
+  out.push
+    make x64-inst.lea
+      bind destination, make x64-reg.rdi
+      bind memory
+        make x64-mem.indexed
+          bind base, make x64-reg.r14
+          bind index, make some, make x64-reg.r14
+          bind scale, 2
+          bind displacement, 0
+
+  out.push
+    make x64-inst.shift-ri
+      bind operation, make x64-shift-op.op-shl
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind count, 3
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r15
+      bind source, make x64-reg.rdi
+
+  out.push make x64-inst.call-label, bind target, '__term_heap_alloc'
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_hset_done'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rsp, 0)
+      bind source, make x64-reg.rax
+
+  # Zero new_entries (r15 bytes).
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.rcx
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rdx
+
+  out.push make x64-inst.label, bind name, '.L_x64_hset_zero'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.r15
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ge
+      bind target, '.L_x64_hset_zero_done'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory
+        make x64-mem.indexed
+          bind base, make x64-reg.rax
+          bind index, make some, make x64-reg.rcx
+          bind scale, 1
+          bind displacement, 0
+      bind source, make x64-reg.rdx
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind immediate, 8
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hset_zero'
+  out.push make x64-inst.label, bind name, '.L_x64_hset_zero_done'
+
+  # Update header: entries = new_entries, cap = new_cap (r14), mask = new_cap - 1.
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rbx, 0)
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rbx, 16)
+      bind source, make x64-reg.r14
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r14
+      bind immediate, 1
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rbx, 24)
+      bind source, make x64-reg.r14
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rsp, 24)
+      bind source, make x64-reg.r14
+
+  # Rehash all old slots into new_entries.
+  # rcx = old_idx, r8 = new_entries, r9 = new_mask.
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.rcx
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind source, make x64-reg.r14
+
+  out.push make x64-inst.label, bind name, '.L_x64_hset_rehash_outer'
+
+  out.push
+    make x64-inst.alu-rm
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind memory, mem-base-disp(register-rsp, 16)
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ge
+      bind target, '.L_x64_hset_rehash_done'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind memory, mem-base-disp(register-rsp, 8)
+
+  save out, emit-x64-hash-slot-ptr(out, register-rdi, register-rcx, reg-r10)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-r10, 0)
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_hset_rehash_next'
+
+  # Load entry (r12=key, r13=val, r14=1) and Robin Hood insert into r8/r9.
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind memory, mem-base-disp(reg-r10, 8)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r13
+      bind memory, mem-base-disp(reg-r10, 16)
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.r14
+      bind immediate, 1
+
+  save out, emit-x64-hash-mix(out, register-r12, reg-r9, reg-r15, register-rax)
+
+  out.push make x64-inst.label, bind name, '.L_x64_hset_rehash_probe'
+  save out, emit-x64-hash-slot-ptr(out, reg-r8, reg-r15, reg-r10)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r11
+      bind memory, mem-base-disp(reg-r10, 0)
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.r11
+      bind right, make x64-reg.r11
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ne
+      bind target, '.L_x64_hset_rehash_occ'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 0)
+      bind source, make x64-reg.r14
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 8)
+      bind source, make x64-reg.r12
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 16)
+      bind source, make x64-reg.r13
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hset_rehash_next'
+  out.push make x64-inst.label, bind name, '.L_x64_hset_rehash_occ'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r11
+      bind source, make x64-reg.r14
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ge
+      bind target, '.L_x64_hset_rehash_step'
+
+  # Robin Hood swap during rehash.
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsi
+      bind memory, mem-base-disp(reg-r10, 8)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(reg-r10, 16)
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 0)
+      bind source, make x64-reg.r14
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 8)
+      bind source, make x64-reg.r12
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 16)
+      bind source, make x64-reg.r13
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r14
+      bind source, make x64-reg.r11
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.rsi
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r13
+      bind source, make x64-reg.rdx
+
+  out.push make x64-inst.label, bind name, '.L_x64_hset_rehash_step'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r15
+      bind immediate, 1
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r15
+      bind source, make x64-reg.r9
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r14
+      bind immediate, 1
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hset_rehash_probe'
+  out.push make x64-inst.label, bind name, '.L_x64_hset_rehash_next'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind immediate, 1
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hset_rehash_outer'
+  out.push make x64-inst.label, bind name, '.L_x64_hset_rehash_done'
+
+  # Restore original key and value.
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind memory, mem-base-disp(register-rsp, 32)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r13
+      bind memory, mem-base-disp(register-rsp, 40)
+
+  # Main Robin Hood insertion of (r12, r13).
+  out.push make x64-inst.label, bind name, '.L_x64_hset_insert_main'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind memory, mem-base-disp(register-rbx, 0)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind memory, mem-base-disp(register-rbx, 24)
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.r14
+      bind immediate, 1
+
+  save out, emit-x64-hash-mix(out, register-r12, reg-r9, reg-r15, register-rax)
+
+  out.push make x64-inst.label, bind name, '.L_x64_hset_probe'
+  save out, emit-x64-hash-slot-ptr(out, reg-r8, reg-r15, reg-r10)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r11
+      bind memory, mem-base-disp(reg-r10, 0)
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.r11
+      bind right, make x64-reg.r11
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ne
+      bind target, '.L_x64_hset_occ'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 0)
+      bind source, make x64-reg.r14
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 8)
+      bind source, make x64-reg.r12
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 16)
+      bind source, make x64-reg.r13
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(register-rbx, 8)
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rbx, 8)
+      bind source, make x64-reg.rax
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hset_done'
+  out.push make x64-inst.label, bind name, '.L_x64_hset_occ'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsi
+      bind memory, mem-base-disp(reg-r10, 8)
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsi
+      bind source, make x64-reg.r12
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ne
+      bind target, '.L_x64_hset_check_swap'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 16)
+      bind source, make x64-reg.r13
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hset_done'
+  out.push make x64-inst.label, bind name, '.L_x64_hset_check_swap'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r11
+      bind source, make x64-reg.r14
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ge
+      bind target, '.L_x64_hset_step'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(reg-r10, 16)
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 0)
+      bind source, make x64-reg.r14
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 8)
+      bind source, make x64-reg.r12
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r10, 16)
+      bind source, make x64-reg.r13
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r14
+      bind source, make x64-reg.r11
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.rsi
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r13
+      bind source, make x64-reg.rdx
+
+  out.push make x64-inst.label, bind name, '.L_x64_hset_step'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r15
+      bind immediate, 1
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r15
+      bind source, make x64-reg.r9
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r14
+      bind immediate, 1
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hset_probe'
+  out.push make x64-inst.label, bind name, '.L_x64_hset_done'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rbx
+
+  out.push make x64-inst.label, bind name, '.L_x64_hset_epilogue'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 48
+
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r15
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r14
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r13
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r12
+  out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.ret
+  back out
+
+# Shared Robin Hood lookup for `__term_hash_get` / `__term_hash_has` (x86-64).
+task build-x64-hash-lookup-leaf, mark private
+  take symbol-name, like text
+  take return-value, like boolean
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  firm reg-r8, make x64-reg.r8
+  firm reg-r9, make x64-reg.r9
+  firm reg-r11, make x64-reg.r11
+
+  out.push make x64-inst.label, bind name, symbol-name
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rdi
+      bind right, make x64-reg.rdi
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_{symbol-name}_miss'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind memory, mem-base-disp(register-rdi, 0)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind memory, mem-base-disp(register-rdi, 24)
+
+  save out, emit-x64-hash-mix(out, register-rsi, reg-r9, register-rcx, register-rax)
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.r10
+      bind immediate, 1
+
+  out.push make x64-inst.label, bind name, '.L_x64_{symbol-name}_loop'
+  save out, emit-x64-hash-slot-ptr(out, reg-r8, register-rcx, reg-r11)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-r11, 0)
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_{symbol-name}_miss'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.r10
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.l
+      bind target, '.L_x64_{symbol-name}_miss'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(reg-r11, 8)
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rsi
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_{symbol-name}_hit'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind immediate, 1
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.r9
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r10
+      bind immediate, 1
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_{symbol-name}_loop'
+  out.push make x64-inst.label, bind name, '.L_x64_{symbol-name}_hit'
+
+  fork
+    case return-value
+      out.push
+        make x64-inst.mov-rm
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rax
+          bind memory, mem-base-disp(reg-r11, 16)
+    miss
+      out.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w32
+          bind destination, make x64-reg.rax
+          bind immediate, 1
+
+  out.push make x64-inst.ret
+  out.push make x64-inst.label, bind name, '.L_x64_{symbol-name}_miss'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  out.push make x64-inst.ret
+  back out
+
+# `__term_hash_remove` / `__term_hash_delete` with backward-shift
+# deletion (zero tombstones, x86-64).
+task build-x64-hash-remove-leaf, mark private
+  take symbol-name, like text
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  firm reg-r8, make x64-reg.r8
+  firm reg-r9, make x64-reg.r9
+  firm reg-r10, make x64-reg.r10
+  firm reg-r11, make x64-reg.r11
+  firm reg-rdx, make x64-reg.rdx
+
+  out.push make x64-inst.label, bind name, symbol-name
+  out.push make x64-inst.push-r, bind register, make x64-reg.rbx
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rdi
+      bind right, make x64-reg.rdi
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_{symbol-name}_miss'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind memory, mem-base-disp(register-rdi, 0)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r9
+      bind memory, mem-base-disp(register-rdi, 24)
+
+  save out, emit-x64-hash-mix(out, register-rsi, reg-r9, register-rcx, register-rax)
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.r10
+      bind immediate, 1
+
+  out.push make x64-inst.label, bind name, '.L_x64_{symbol-name}_probe'
+  save out, emit-x64-hash-slot-ptr(out, reg-r8, register-rcx, reg-r11)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-r11, 0)
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_{symbol-name}_miss'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.r10
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.l
+      bind target, '.L_x64_{symbol-name}_miss'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind memory, mem-base-disp(reg-r11, 8)
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rsi
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_{symbol-name}_found'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind immediate, 1
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.r9
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r10
+      bind immediate, 1
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_{symbol-name}_probe'
+  out.push make x64-inst.label, bind name, '.L_x64_{symbol-name}_found'
+
+  # Decrement len.
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(register-rdi, 8)
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rdi, 8)
+      bind source, make x64-reg.rax
+
+  # Backward-shift loop: rcx = cur_idx, r11 = cur_slot.
+  out.push make x64-inst.label, bind name, '.L_x64_{symbol-name}_shift'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rcx
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind immediate, 1
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.r9
+
+  save out, emit-x64-hash-slot-ptr(out, reg-r8, reg-rdx, reg-r10)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-r10, 0)
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.le
+      bind target, '.L_x64_{symbol-name}_clear'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r11, 0)
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind memory, mem-base-disp(reg-r10, 8)
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r11, 8)
+      bind source, make x64-reg.rbx
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind memory, mem-base-disp(reg-r10, 16)
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r11, 16)
+      bind source, make x64-reg.rbx
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.rdx
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r11
+      bind source, make x64-reg.r10
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_{symbol-name}_shift'
+  out.push make x64-inst.label, bind name, '.L_x64_{symbol-name}_clear'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r11, 0)
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r11, 8)
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(reg-r11, 16)
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind immediate, 1
+
+  out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.ret
+  out.push make x64-inst.label, bind name, '.L_x64_{symbol-name}_miss'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.ret
+  back out
+
+# `__term_hash_len(map_ptr=rdi) -> i64` (x86-64).
+task build-x64-hash-len-leaf, mark private
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  out.push make x64-inst.label, bind name, '__term_hash_len'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rdi
+      bind right, make x64-reg.rdi
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_hlen_done'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(register-rdi, 8)
+
+  out.push make x64-inst.label, bind name, '.L_x64_hlen_done'
+  out.push make x64-inst.ret
+  back out
+
+# `__term_hash_keys(map_ptr=rdi) -> list_ptr` (x86-64).
+task build-x64-hash-keys-leaf, mark private
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  firm reg-r8, make x64-reg.r8
+  firm reg-r9, make x64-reg.r9
+  firm reg-r13, make x64-reg.r13
+
+  out.push make x64-inst.label, bind name, '__term_hash_keys'
+  out.push make x64-inst.push-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.push-r, bind register, make x64-reg.r12
+  out.push make x64-inst.push-r, bind register, make x64-reg.r13
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind source, make x64-reg.rdi
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rbx
+      bind right, make x64-reg.rbx
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ne
+      bind target, '.L_x64_hkeys_alloc'
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rdi
+      bind immediate, 8
+
+  out.push make x64-inst.call-label, bind target, '__term_list_new'
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hkeys_ret'
+  out.push make x64-inst.label, bind name, '.L_x64_hkeys_alloc'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind memory, mem-base-disp(register-rbx, 8)
+
+  out.push make x64-inst.call-label, bind target, '__term_list_new'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.r12
+      bind right, make x64-reg.r12
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_hkeys_ret'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.r13
+      bind source, make x64-reg.r13
+
+  out.push make x64-inst.label, bind name, '.L_x64_hkeys_loop'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(register-rbx, 16)
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r13
+      bind source, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ge
+      bind target, '.L_x64_hkeys_done'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r8
+      bind memory, mem-base-disp(register-rbx, 0)
+
+  save out, emit-x64-hash-slot-ptr(out, reg-r8, reg-r13, reg-r9)
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(reg-r9, 0)
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_hkeys_next'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind source, make x64-reg.r12
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsi
+      bind memory, mem-base-disp(reg-r9, 8)
+
+  out.push make x64-inst.call-label, bind target, '__term_list_push'
+  out.push make x64-inst.label, bind name, '.L_x64_hkeys_next'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r13
+      bind immediate, 1
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_hkeys_loop'
+  out.push make x64-inst.label, bind name, '.L_x64_hkeys_done'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind source, make x64-reg.r12
+
+  out.push make x64-inst.label, bind name, '.L_x64_hkeys_ret'
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r13
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r12
+  out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.ret
+  back out
+
+# `__term_box_error(tag=rdi, payload_ptr=rsi) -> ptr` (x86-64).
+task build-x64-box-error-leaf, mark private
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  out.push make x64-inst.label, bind name, '__term_box_error'
+  out.push make x64-inst.push-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.push-r, bind register, make x64-reg.r12
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 8
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind source, make x64-reg.rdi
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.rsi
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rdi
+      bind immediate, 16
+
+  out.push make x64-inst.call-label, bind target, '__term_heap_alloc'
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_boxerr_oom'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rax, 0)
+      bind source, make x64-reg.rbx
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory, mem-base-disp(register-rax, 8)
+      bind source, make x64-reg.r12
+
+  out.push make x64-inst.label, bind name, '.L_x64_boxerr_oom'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 8
+
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r12
+  out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.ret
+  back out
+
+# `__term_async_frame_alloc(byte_size=rdi) -> ptr` (x86-64).
+task build-x64-async-frame-alloc-leaf, mark private
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  out.push make x64-inst.label, bind name, '__term_async_frame_alloc'
+  out.push make x64-inst.push-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.push-r, bind register, make x64-reg.r12
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 8
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind immediate, 16
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ge
+      bind target, '.L_x64_aframe_align'
+
+  out.push
+    make x64-inst.mov-ri
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rdi
+      bind immediate, 16
+
+  out.push make x64-inst.label, bind name, '.L_x64_aframe_align'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind immediate, 7
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-and
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind immediate, -8
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind source, make x64-reg.rdi
+
+  out.push make x64-inst.call-label, bind target, '__term_heap_alloc'
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_aframe_oom'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.rcx
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-xor
+      bind width, make x64-width.w32
+      bind destination, make x64-reg.rdx
+      bind source, make x64-reg.rdx
+
+  out.push make x64-inst.label, bind name, '.L_x64_aframe_zero'
+
+  out.push
+    make x64-inst.alu-rr
+      bind operation, make x64-alu-op.op-cmp
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind source, make x64-reg.rbx
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.ge
+      bind target, '.L_x64_aframe_oom'
+
+  out.push
+    make x64-inst.mov-mr
+      bind width, make x64-width.w64
+      bind memory
+        make x64-mem.indexed
+          bind base, make x64-reg.rax
+          bind index, make some, make x64-reg.rcx
+          bind scale, 1
+          bind displacement, 0
+      bind source, make x64-reg.rdx
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rcx
+      bind immediate, 8
+
+  out.push make x64-inst.jmp-label, bind target, '.L_x64_aframe_zero'
+  out.push make x64-inst.label, bind name, '.L_x64_aframe_oom'
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 8
+
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r12
+  out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.ret
+  back out
+
+# `__term_async_poll_run(poll_fn=rdi, frame_ptr=rsi) -> i64` (x86-64).
+task build-x64-async-poll-run-leaf, mark private
+  like list, like x64-inst
+
+  flex out, like list, like x64-inst
+    make list
+
+  out.push make x64-inst.label, bind name, '__term_async_poll_run'
+  out.push make x64-inst.push-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.push-r, bind register, make x64-reg.r12
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-sub
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 8
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rbx
+      bind source, make x64-reg.rdi
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.r12
+      bind source, make x64-reg.rsi
+
+  out.push make x64-inst.label, bind name, '.L_x64_apoll_loop'
+
+  out.push
+    make x64-inst.mov-rr
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rdi
+      bind source, make x64-reg.r12
+
+  out.push make x64-inst.call-r, bind target, make x64-reg.rbx
+
+  out.push
+    make x64-inst.test-rr
+      bind width, make x64-width.w64
+      bind left, make x64-reg.rax
+      bind right, make x64-reg.rax
+
+  out.push
+    make x64-inst.jcc-label
+      bind condition, make x64-cond.e
+      bind target, '.L_x64_apoll_loop'
+
+  out.push
+    make x64-inst.mov-rm
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rax
+      bind memory, mem-base-disp(register-r12, 8)
+
+  out.push
+    make x64-inst.alu-ri
+      bind operation, make x64-alu-op.op-add
+      bind width, make x64-width.w64
+      bind destination, make x64-reg.rsp
+      bind immediate, 8
+
+  out.push make x64-inst.pop-r, bind register, make x64-reg.r12
+  out.push make x64-inst.pop-r, bind register, make x64-reg.rbx
+  out.push make x64-inst.ret
   back out
 
 # Build the complete x86-64 instruction list for any
@@ -8268,7 +12162,9 @@ task build-x64-freestanding-leaf, mark roam
       flex out, like list, like x64-inst
         make list
 
-      firm no-symbol, like maybe, head text
+      firm no-symbol
+        like maybe
+          suit text
         make none
 
       out.push make x64-inst.label, bind name, '__term_panic'
@@ -8676,21 +12572,48 @@ task build-x64-freestanding-leaf, mark roam
       out.push make x64-inst.ret
       back out
 
+    case '__term_hash_new'
+      back build-x64-hash-new-leaf()
+    case '__term_hash_set'
+      back build-x64-hash-set-leaf()
+    case '__term_hash_get'
+      back build-x64-hash-lookup-leaf('__term_hash_get', true)
+    case '__term_hash_has'
+      back build-x64-hash-lookup-leaf('__term_hash_has', false)
+    case '__term_hash_remove'
+      back build-x64-hash-remove-leaf('__term_hash_remove')
+    case '__term_hash_delete'
+      back build-x64-hash-remove-leaf('__term_hash_delete')
+    case '__term_hash_len'
+      back build-x64-hash-len-leaf()
+    case '__term_hash_keys'
+      back build-x64-hash-keys-leaf()
+    case '__term_box_error'
+      back build-x64-box-error-leaf()
+    case '__term_async_frame_alloc'
+      back build-x64-async-frame-alloc-leaf()
+    case '__term_async_poll_run'
+      back build-x64-async-poll-run-leaf()
+
     miss
-      flex fallback, like list, like x64-inst
-        make list
+      sift build-x64-runtime-leaf(canonical-symbol)
+        case some(runtime-instructions)
+          back runtime-instructions
+        case none
+          flex fallback, like list, like x64-inst
+            make list
 
-      fallback.push make x64-inst.label, bind name, canonical-symbol
+          fallback.push make x64-inst.label, bind name, canonical-symbol
 
-      fallback.push
-        make x64-inst.alu-rr
-          bind operation, make x64-alu-op.op-xor
-          bind width, make x64-width.w32
-          bind destination, make x64-reg.rax
-          bind source, make x64-reg.rax
+          fallback.push
+            make x64-inst.alu-rr
+              bind operation, make x64-alu-op.op-xor
+              bind width, make x64-width.w32
+              bind destination, make x64-reg.rax
+              bind source, make x64-reg.rax
 
-      fallback.push make x64-inst.ret
-      back fallback
+          fallback.push make x64-inst.ret
+          back fallback
 
 # ---- Windows x86-64 (Win64 ABI + PE32+ kernel32.dll IAT) Leaves ----
 
@@ -9762,7 +13685,9 @@ task build-x64-win64-freestanding-leaf
       flex out, like list, like x64-inst
         make list
 
-      firm no-symbol, like maybe, head text
+      firm no-symbol
+        like maybe
+          suit text
         make none
 
       out.push make x64-inst.label, bind name, '__term_panic'

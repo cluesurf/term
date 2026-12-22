@@ -5,6 +5,7 @@
 
 load @term/base/bit
   find bitwise-and
+  find bitwise-exclusive-or
   find bitwise-or
   find shift-left
   find unsigned-shift-right
@@ -17,6 +18,9 @@ load @term/base/bytes
   find byte-at-or
   find from-text
   find length, name bytes-length
+
+load @term/base/hash
+  find hash
 
 load @term/base/lace/bytes
   find byte-sink
@@ -31,6 +35,9 @@ load @term/base/lace/bytes
 
 load @term/base/list
   find list
+
+load @term/base/maybe
+  find maybe
 
 # Supported ELF CPU architectures (`EM_*` values).
 form elf-machine
@@ -101,6 +108,12 @@ form elf-image-input
   link relocations, like list, like elf-relocation
   link tiny-mode, like boolean
     fall false
+  link dynamic-imports, like list, like text
+    fall make list
+  link needed-libraries, like list, like text
+    fall make list
+  link eh-frame-bytes, like maybe, like bytes
+    fall make none
 
 # Output bundle carrying the emitted ELF binary and resolved
 # addresses.
@@ -111,6 +124,16 @@ form elf-emit-result
   link rodata-address, like number
   link data-address, like number
   link is-64-bit, like boolean
+  link plt-address, like number
+    fall 0
+  link got-plt-address, like number
+    fall 0
+  link dynamic-address, like number
+    fall 0
+  link eh-frame-address, like number
+    fall 0
+  link dynamic-import-count, like number
+    fall 0
   link ok, like boolean
     fall true
   link diagnostics, like list, like text
@@ -127,6 +150,12 @@ firm elf-type-exec, 2
 firm elf-type-dyn, 3
 
 firm elf-pt-load, 1
+
+firm elf-pt-dynamic, 2
+
+firm elf-pt-interp, 3
+
+firm elf-pt-phdr, 6
 
 firm elf-pt-gnu-stack, 1685382481
 
@@ -154,13 +183,53 @@ firm elf-sht-symtab, 2
 
 firm elf-sht-strtab, 3
 
+firm elf-sht-rela, 4
+
+firm elf-sht-hash, 5
+
+firm elf-sht-dynamic, 6
+
 firm elf-sht-nobits, 8
+
+firm elf-sht-dynsym, 11
 
 firm elf-shf-write, 1
 
 firm elf-shf-alloc, 2
 
 firm elf-shf-execinstr, 4
+
+firm elf-shf-info-link, 64
+
+firm elf-dt-null, 0
+
+firm elf-dt-needed, 1
+
+firm elf-dt-pltrelsz, 2
+
+firm elf-dt-pltgot, 3
+
+firm elf-dt-hash, 4
+
+firm elf-dt-strtab, 5
+
+firm elf-dt-symtab, 6
+
+firm elf-dt-strsz, 10
+
+firm elf-dt-syment, 11
+
+firm elf-dt-pltrel, 20
+
+firm elf-dt-jmprel, 23
+
+firm elf-dt-rela, 7
+
+firm elf-r-x86-64-jump-slot, 7
+
+firm elf-r-aarch64-jump-slot, 1026
+
+firm elf-r-riscv-jump-slot, 5
 
 # Round `value` upward to a multiple of `alignment`.
 task elf-align-up, mark private
@@ -712,6 +781,9 @@ task emit-elf64-wx, mark private
   firm text-length, bytes-length(input.text-bytes)
   firm rodata-length, bytes-length(input.rodata-bytes)
   firm data-length, bytes-length(input.data-bytes)
+  firm eh-frame-payload, elf-unwrap-eh-frame(input.eh-frame-bytes)
+  firm eh-frame-length, bytes-length(eh-frame-payload)
+  firm has-eh-frame, is-above(eh-frame-length, 0)
   firm has-data-segment
     or
       is-above(data-length, 0)
@@ -725,7 +797,14 @@ task emit-elf64-wx, mark private
   firm headers-end, add(64, multiply(phdr-count, 56))
   firm rodata-offset, elf-align-up(headers-end, 16)
   firm rodata-address, add(base-address, rodata-offset)
-  firm seg0-filesz, add(rodata-offset, rodata-length)
+  firm eh-frame-offset, elf-align-up(add(rodata-offset, rodata-length), 8)
+  firm eh-frame-address, add(base-address, eh-frame-offset)
+  firm seg0-filesz
+    fork
+      case has-eh-frame
+        add(eh-frame-offset, eh-frame-length)
+      miss
+        add(rodata-offset, rodata-length)
   firm text-offset, elf-align-up(seg0-filesz, elf-page-size)
   firm text-address, add(base-address, text-offset)
   firm entry-address, add(text-address, input.entry-offset)
@@ -817,12 +896,18 @@ task emit-elf64-wx, mark private
 
   firm strtab-bytes, finish-bytes(strtab-sink)
 
-  # Section indices: 0: null, 1: .rodata, 2: .text, [3: .data,
-  # 4: .bss], symtab, strtab, shstrtab
+  # Section indices: 0: null, 1: .rodata, [optional .eh_frame],
+  # .text, [optional .data, .bss], symtab, strtab, shstrtab
   firm rodata-section-index, 1
-  firm text-section-index, 2
+  firm eh-frame-inc
+    fork
+      case has-eh-frame
+        1
+      miss
+        0
+  firm text-section-index, add(2, eh-frame-inc)
 
-  flex next-section-index, 3
+  flex next-section-index, add(3, eh-frame-inc)
   flex data-section-index, 0
   flex bss-section-index, 0
 
@@ -897,6 +982,13 @@ task emit-elf64-wx, mark private
 
   write-utf8(shstrtab-sink, '.rodata')
   write-u8(shstrtab-sink, 0)
+
+  flex shname-eh-frame, 0
+
+  case has-eh-frame
+    save shname-eh-frame, shstrtab-sink.offset
+    write-utf8(shstrtab-sink, '.eh_frame')
+    write-u8(shstrtab-sink, 0)
 
   firm shname-text, shstrtab-sink.offset
 
@@ -1023,6 +1115,11 @@ task emit-elf64-wx, mark private
   # Segment payloads
   pad-sink-to(sink, rodata-offset)
   write-bytes(sink, input.rodata-bytes)
+
+  case has-eh-frame
+    pad-sink-to(sink, eh-frame-offset)
+    write-bytes(sink, eh-frame-payload)
+
   pad-sink-to(sink, text-offset)
   write-bytes(sink, patched-text)
 
@@ -1068,7 +1165,22 @@ task emit-elf64-wx, mark private
     bind address-align, 16
     bind entry-size, 0
 
-  # [2] .text
+  # Optional .eh_frame
+  case has-eh-frame
+    write-elf64-shdr
+      bind sink, sink
+      bind name-offset, shname-eh-frame
+      bind section-type, elf-sht-progbits
+      bind section-flags, elf-shf-alloc
+      bind virtual-address, eh-frame-address
+      bind file-offset, eh-frame-offset
+      bind section-size, eh-frame-length
+      bind section-link, 0
+      bind section-info, 0
+      bind address-align, 8
+      bind entry-size, 0
+
+  # .text
   write-elf64-shdr
     bind sink, sink
     bind name-offset, shname-text
@@ -1152,6 +1264,13 @@ task emit-elf64-wx, mark private
     bind address-align, 1
     bind entry-size, 0
 
+  firm reported-eh-frame-address
+    fork
+      case has-eh-frame
+        eh-frame-address
+      miss
+        0
+
   back
     make elf-emit-result
       bind binary, finish-bytes(sink)
@@ -1160,6 +1279,7 @@ task emit-elf64-wx, mark private
       bind rodata-address, rodata-address
       bind data-address, data-address
       bind is-64-bit, true
+      bind eh-frame-address, reported-eh-frame-address
 
 # Emit a strict W^X 32-bit ELF32 executable or static PIE
 # (`EM_386`, `EM_ARM`, `EM_RISCV`).
@@ -1319,8 +1439,1414 @@ task emit-elf32-wx, mark private
       bind data-address, data-address
       bind is-64-bit, false
 
-# Public entry point: emit an ELF64 or ELF32 binary according to
-# `input.machine` and `input.tiny-mode`.
+# Unwrap optional `.eh_frame` bytes from `elf-image-input`.
+task elf-unwrap-eh-frame, mark private
+  take maybe-bytes, like maybe, like bytes
+  like bytes
+
+  sift maybe-bytes
+    case some
+      take value
+      back value
+    case none
+      back from-text('')
+
+# Return the Linux ELF64 dynamic linker interpreter path for
+# `machine`.
+task elf-interpreter-path
+  take machine, like elf-machine
+  like text
+
+  sift machine
+    case aarch64
+      back '/lib/ld-linux-aarch64.so.1'
+    case riscv64
+      back '/lib/ld-linux-riscv64-lp64d.so.1'
+    miss back '/lib64/ld-linux-x86-64.so.2'
+
+# Return the `R_*_JUMP_SLOT` relocation type for `machine`.
+task elf-jump-slot-reloc-type, mark private
+  take machine, like elf-machine
+  like number
+
+  sift machine
+    case aarch64
+      back elf-r-aarch64-jump-slot
+    case riscv64
+      back elf-r-riscv-jump-slot
+    miss back elf-r-x86-64-jump-slot
+
+# Return `.plt[0]` header byte size for `machine`.
+task elf-plt-header-size, mark private
+  take machine, like elf-machine
+  like number
+
+  sift machine
+    case x86-64
+      back 16
+    miss back 32
+
+# Deduplicate a list of ELF symbol or library names preserving
+# first-seen order.
+task elf-deduplicate-names, mark private
+  take items, like list, like text
+  like list, like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex unique, like list, like text
+    make list
+
+  walk items
+    take item
+
+    case and(is-unequal(item, ''), not(seen.has(item)))
+      seen.set(item, true)
+      unique.push(item)
+
+  back unique
+
+# Compute the classic SysV ELF symbol hash (`elf_hash`).
+task elf-sysv-hash
+  take symbol-name, like text
+  like number
+
+  firm raw, from-text(symbol-name)
+  firm len, bytes-length(raw)
+  flex hash-val, 0
+  flex index, 0
+
+  walk case, is-below(index, len)
+    firm octet, byte-at-or(raw, index, 0)
+
+    save hash-val, bitwise-and(add(shift-left(hash-val, 4), octet), 4294967295)
+
+    firm high-nibble, bitwise-and(hash-val, 4026531840)
+
+    case is-unequal(high-nibble, 0)
+      save hash-val
+        bitwise-exclusive-or(hash-val, unsigned-shift-right(high-nibble, 24))
+
+    save hash-val, bitwise-and(hash-val, 268435455)
+    save index, add(index, 1)
+
+  back hash-val
+
+# Build a SysV `.hash` (`SHT_HASH`) table for `import-names`
+# (corresponding to `.dynsym` indices `1 .. import-names.length`).
+task build-elf-sysv-hash-table, mark private
+  take import-names, like list, like text
+  like bytes
+
+  firm sym-count, import-names.length
+  firm nbucket
+    fork
+      case is-above(sym-count, 0)
+        sym-count
+      miss
+        1
+  firm nchain, add(sym-count, 1)
+
+  flex buckets, like list, like number
+    make list
+  flex b-init, 0
+
+  walk case, is-below(b-init, nbucket)
+    buckets.push(0)
+    save b-init, add(b-init, 1)
+
+  flex chains, like list, like number
+    make list
+  flex c-init, 0
+
+  walk case, is-below(c-init, nchain)
+    chains.push(0)
+    save c-init, add(c-init, 1)
+
+  flex sym-idx, 0
+
+  walk case, is-below(sym-idx, sym-count)
+    firm dynsym-idx, add(sym-idx, 1)
+    firm bucket-idx, modulo(elf-sysv-hash(import-names.get(sym-idx)), nbucket)
+    firm prev-head, buckets.get(bucket-idx)
+
+    chains.set(dynsym-idx, prev-head)
+    buckets.set(bucket-idx, dynsym-idx)
+    save sym-idx, add(sym-idx, 1)
+
+  firm sink, make-byte-sink()
+
+  write-u32-le(sink, nbucket)
+  write-u32-le(sink, nchain)
+
+  walk buckets
+    take bucket-val
+    write-u32-le(sink, bucket-val)
+
+  walk chains
+    take chain-val
+    write-u32-le(sink, chain-val)
+
+  back finish-bytes(sink)
+
+# Encode an AArch64 `ADRP x16, target@PAGE` instruction word.
+task elf-encode-a64-adrp-x16, mark private
+  take pc-addr, like number
+  take target-addr, like number
+  like number
+
+  firm pc-page, subtract(pc-addr, modulo(pc-addr, 4096))
+  firm target-page, subtract(target-addr, modulo(target-addr, 4096))
+  firm page-delta, divide(subtract(target-page, pc-page), 4096)
+  firm delta-u21, modulo(add(modulo(page-delta, 2097152), 2097152), 2097152)
+  firm immlo, modulo(delta-u21, 4)
+  firm immhi, divide(delta-u21, 4)
+
+  back add(2415919120, add(multiply(immlo, 536870912), multiply(immhi, 32)))
+
+# Build `.plt` stub bytes for x86-64, aarch64, or riscv64 ELF64.
+task build-elf64-plt-bytes, mark private
+  take machine, like elf-machine
+  take plt-vaddr, like number
+  take got-plt-vaddr, like number
+  take import-count, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  flex idx, 0
+
+  sift machine
+    case aarch64
+      # .plt[0] (32 bytes): standard AArch64 lazy resolver stub
+      firm got2-addr, add(got-plt-vaddr, 16)
+      firm got2-page-off, modulo(got2-addr, 4096)
+      firm got2-ldr-imm, divide(got2-page-off, 8)
+
+      write-u32-le(sink, 2847898608)
+      write-u32-le(sink, elf-encode-a64-adrp-x16(add(plt-vaddr, 4), got2-addr))
+      write-u32-le(sink, add(4181721617, multiply(got2-ldr-imm, 1024)))
+      write-u32-le(sink, add(2432696848, multiply(got2-page-off, 1024)))
+      write-u32-le(sink, 3592356384)
+      write-u32-le(sink, 3573751839)
+      write-u32-le(sink, 3573751839)
+      write-u32-le(sink, 3573751839)
+
+      # .plt[1 + i] (16 bytes each)
+      walk case, is-below(idx, import-count)
+        firm stub-addr, add(add(plt-vaddr, 32), multiply(idx, 16))
+        firm slot-addr, add(got-plt-vaddr, multiply(add(idx, 3), 8))
+        firm page-off, modulo(slot-addr, 4096)
+        firm ldr-imm, divide(page-off, 8)
+
+        write-u32-le(sink, elf-encode-a64-adrp-x16(stub-addr, slot-addr))
+        write-u32-le(sink, add(4181721617, multiply(ldr-imm, 1024)))
+        write-u32-le(sink, add(2432696848, multiply(page-off, 1024)))
+        write-u32-le(sink, 3592356384)
+        save idx, add(idx, 1)
+
+    miss
+      # .plt[0] (16 bytes): x86-64 push [got+8]; jmp [got+16]; nop4
+      firm disp-got1, bitwise-and(subtract(add(got-plt-vaddr, 8), add(plt-vaddr, 6)), 4294967295)
+      firm disp-got2, bitwise-and(subtract(add(got-plt-vaddr, 16), add(plt-vaddr, 12)), 4294967295)
+
+      write-u8(sink, 255)
+      write-u8(sink, 53)
+      write-u32-le(sink, disp-got1)
+      write-u8(sink, 255)
+      write-u8(sink, 37)
+      write-u32-le(sink, disp-got2)
+      write-u8(sink, 15)
+      write-u8(sink, 31)
+      write-u8(sink, 64)
+      write-u8(sink, 0)
+
+      # .plt[1 + i] (16 bytes each): jmp [got_slot]; push i; jmp .plt[0]
+      walk case, is-below(idx, import-count)
+        firm stub-addr, add(add(plt-vaddr, 16), multiply(idx, 16))
+        firm slot-addr, add(got-plt-vaddr, multiply(add(idx, 3), 8))
+        firm jmp-disp, bitwise-and(subtract(slot-addr, add(stub-addr, 6)), 4294967295)
+        firm back-disp, bitwise-and(subtract(plt-vaddr, add(stub-addr, 16)), 4294967295)
+
+        write-u8(sink, 255)
+        write-u8(sink, 37)
+        write-u32-le(sink, jmp-disp)
+        write-u8(sink, 104)
+        write-u32-le(sink, idx)
+        write-u8(sink, 233)
+        write-u32-le(sink, back-disp)
+        save idx, add(idx, 1)
+
+  back finish-bytes(sink)
+
+# Build `.got.plt` bytes (3 reserved ABI slots + 1 slot per import).
+task build-elf64-got-plt-bytes, mark private
+  take machine, like elf-machine
+  take dynamic-vaddr, like number
+  take plt-vaddr, like number
+  take import-count, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-u64-le(sink, dynamic-vaddr)
+  write-u64-le(sink, 0)
+  write-u64-le(sink, 0)
+
+  flex idx, 0
+
+  walk case, is-below(idx, import-count)
+    firm lazy-target
+      sift machine
+        case x86-64
+          add(add(plt-vaddr, 16), add(multiply(idx, 16), 6))
+        miss plt-vaddr
+
+    write-u64-le(sink, lazy-target)
+    save idx, add(idx, 1)
+
+  back finish-bytes(sink)
+
+# Build `.rela.plt` entries (`Elf64_Rela`, 24 bytes each).
+task build-elf64-rela-plt-bytes, mark private
+  take machine, like elf-machine
+  take got-plt-vaddr, like number
+  take import-count, like number
+  like bytes
+
+  firm reloc-type, elf-jump-slot-reloc-type(machine)
+  firm sink, make-byte-sink()
+  flex idx, 0
+
+  walk case, is-below(idx, import-count)
+    firm slot-vaddr, add(got-plt-vaddr, multiply(add(idx, 3), 8))
+    firm dynsym-idx, add(idx, 1)
+
+    write-u64-le(sink, slot-vaddr)
+    write-u32-le(sink, reloc-type)
+    write-u32-le(sink, dynsym-idx)
+    write-u64-le(sink, 0)
+    save idx, add(idx, 1)
+
+  back finish-bytes(sink)
+
+# Build `.dynamic` entries (`Elf64_Dyn`, 16 bytes each).
+task build-elf64-dynamic-bytes, mark private
+  take lib-name-offsets, like list, like number
+  take hash-vaddr, like number
+  take dynstr-vaddr, like number
+  take dynsym-vaddr, like number
+  take dynstr-size, like number
+  take got-plt-vaddr, like number
+  take rela-plt-size, like number
+  take rela-plt-vaddr, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk lib-name-offsets
+    take lib-off
+    write-u64-le(sink, elf-dt-needed)
+    write-u64-le(sink, lib-off)
+
+  write-u64-le(sink, elf-dt-hash)
+  write-u64-le(sink, hash-vaddr)
+  write-u64-le(sink, elf-dt-strtab)
+  write-u64-le(sink, dynstr-vaddr)
+  write-u64-le(sink, elf-dt-symtab)
+  write-u64-le(sink, dynsym-vaddr)
+  write-u64-le(sink, elf-dt-strsz)
+  write-u64-le(sink, dynstr-size)
+  write-u64-le(sink, elf-dt-syment)
+  write-u64-le(sink, 24)
+  write-u64-le(sink, elf-dt-pltgot)
+  write-u64-le(sink, got-plt-vaddr)
+  write-u64-le(sink, elf-dt-pltrelsz)
+  write-u64-le(sink, rela-plt-size)
+  write-u64-le(sink, elf-dt-pltrel)
+  write-u64-le(sink, elf-dt-rela)
+  write-u64-le(sink, elf-dt-jmprel)
+  write-u64-le(sink, rela-plt-vaddr)
+  write-u64-le(sink, elf-dt-null)
+  write-u64-le(sink, 0)
+
+  back finish-bytes(sink)
+
+# Internal bundle holding `.dynstr`, `.dynsym`, and `DT_NEEDED`
+# string offsets for `emit-elf64-dynamic`.
+form elf64-dyn-tables, mark hide
+  link dynstr-bytes, like bytes
+  link dynsym-bytes, like bytes
+  link lib-name-offsets, like list, like number
+
+# Build `.dynstr` and `.dynsym` for dynamic libraries and
+# undefined imported functions.
+task build-elf64-dyn-tables, mark private
+  take libraries, like list, like text
+  take imports, like list, like text
+  like elf64-dyn-tables
+
+  firm str-sink, make-byte-sink()
+
+  write-u8(str-sink, 0)
+
+  flex lib-offsets, like list, like number
+    make list
+
+  walk libraries
+    take lib-name
+    lib-offsets.push(str-sink.offset)
+    write-utf8(str-sink, lib-name)
+    write-u8(str-sink, 0)
+
+  flex sym-offsets, like list, like number
+    make list
+
+  walk imports
+    take imp-name
+    sym-offsets.push(str-sink.offset)
+    write-utf8(str-sink, imp-name)
+    write-u8(str-sink, 0)
+
+  firm sym-sink, make-byte-sink()
+
+  # Entry 0: STN_UNDEF
+  write-zero-padding(sym-sink, 24)
+
+  # Entries 1..N: STB_GLOBAL | STT_FUNC (0x12 = 18), SHN_UNDEF (0)
+  walk sym-offsets
+    take name-off
+    write-u32-le(sym-sink, name-off)
+    write-u8(sym-sink, 18)
+    write-u8(sym-sink, 0)
+    write-u16-le(sym-sink, 0)
+    write-u64-le(sym-sink, 0)
+    write-u64-le(sym-sink, 0)
+
+  back
+    make elf64-dyn-tables
+      bind dynstr-bytes, finish-bytes(str-sink)
+      bind dynsym-bytes, finish-bytes(sym-sink)
+      bind lib-name-offsets, lib-offsets
+
+# Internal layout bundle for `emit-elf64-dynamic`.
+form elf64-dynamic-layout, mark hide
+  link file-type, like number
+  link base-address, like number
+  link phdr-count, like number
+  link has-eh-frame, like boolean
+  link has-data-segment, like boolean
+  link interp-offset, like number
+  link interp-size, like number
+  link interp-vaddr, like number
+  link hash-offset, like number
+  link hash-size, like number
+  link hash-vaddr, like number
+  link dynsym-offset, like number
+  link dynsym-size, like number
+  link dynsym-vaddr, like number
+  link dynstr-offset, like number
+  link dynstr-size, like number
+  link dynstr-vaddr, like number
+  link rela-plt-offset, like number
+  link rela-plt-size, like number
+  link rela-plt-vaddr, like number
+  link rodata-offset, like number
+  link rodata-length, like number
+  link rodata-vaddr, like number
+  link eh-frame-offset, like number
+  link eh-frame-length, like number
+  link eh-frame-vaddr, like number
+  link seg0-filesz, like number
+  link plt-header-size, like number
+  link plt-size, like number
+  link plt-offset, like number
+  link plt-vaddr, like number
+  link text-offset, like number
+  link text-length, like number
+  link text-vaddr, like number
+  link entry-address, like number
+  link seg1-filesz, like number
+  link dynamic-size, like number
+  link dynamic-offset, like number
+  link dynamic-vaddr, like number
+  link got-plt-offset, like number
+  link got-plt-size, like number
+  link got-plt-vaddr, like number
+  link data-offset, like number
+  link data-length, like number
+  link data-vaddr, like number
+  link bss-vaddr, like number
+  link rw-content-end, like number
+  link seg2-filesz, like number
+  link seg2-memsz, like number
+  link dynsym-shndx, like number
+  link dynstr-shndx, like number
+  link rodata-shndx, like number
+  link plt-shndx, like number
+  link text-shndx, like number
+  link dynamic-shndx, like number
+  link got-plt-shndx, like number
+  link data-shndx, like number
+  link bss-shndx, like number
+  link symtab-shndx, like number
+  link strtab-shndx, like number
+  link shstrtab-shndx, like number
+  link section-count, like number
+
+# Write the ELF64 header and 7 program headers for a dynamic image.
+task write-elf64-dynamic-phdrs, mark private
+  take sink, like byte-sink
+  take machine, like elf-machine
+  take layout, like elf64-dynamic-layout
+  take shdr-offset, like number
+  like byte-sink
+
+  # 64-byte Elf64_Ehdr
+  write-u8(sink, 127)
+  write-u8(sink, 69)
+  write-u8(sink, 76)
+  write-u8(sink, 70)
+  write-u8(sink, 2)
+  write-u8(sink, 1)
+  write-u8(sink, 1)
+  write-u8(sink, 0)
+  write-zero-padding(sink, 8)
+  write-u16-le(sink, layout.file-type)
+  write-u16-le(sink, elf-machine-code(machine))
+  write-u32-le(sink, 1)
+  write-u64-le(sink, layout.entry-address)
+  write-u64-le(sink, 64)
+  write-u64-le(sink, shdr-offset)
+  write-u32-le(sink, elf-machine-flags(machine))
+  write-u16-le(sink, 64)
+  write-u16-le(sink, 56)
+  write-u16-le(sink, layout.phdr-count)
+  write-u16-le(sink, 64)
+  write-u16-le(sink, layout.section-count)
+  write-u16-le(sink, layout.shstrtab-shndx)
+
+  # 7 Program Headers
+  write-elf64-phdr
+    bind sink, sink
+    bind segment-type, elf-pt-phdr
+    bind segment-flags, elf-pf-read
+    bind file-offset, 64
+    bind virtual-address, add(layout.base-address, 64)
+    bind file-size, multiply(layout.phdr-count, 56)
+    bind memory-size, multiply(layout.phdr-count, 56)
+    bind alignment, 8
+  write-elf64-phdr
+    bind sink, sink
+    bind segment-type, elf-pt-interp
+    bind segment-flags, elf-pf-read
+    bind file-offset, layout.interp-offset
+    bind virtual-address, layout.interp-vaddr
+    bind file-size, layout.interp-size
+    bind memory-size, layout.interp-size
+    bind alignment, 1
+  write-elf64-phdr
+    bind sink, sink
+    bind segment-type, elf-pt-load
+    bind segment-flags, elf-pf-read
+    bind file-offset, 0
+    bind virtual-address, layout.base-address
+    bind file-size, layout.seg0-filesz
+    bind memory-size, layout.seg0-filesz
+    bind alignment, elf-page-size
+  write-elf64-phdr
+    bind sink, sink
+    bind segment-type, elf-pt-load
+    bind segment-flags, elf-pf-read-execute
+    bind file-offset, layout.plt-offset
+    bind virtual-address, layout.plt-vaddr
+    bind file-size, layout.seg1-filesz
+    bind memory-size, layout.seg1-filesz
+    bind alignment, elf-page-size
+  write-elf64-phdr
+    bind sink, sink
+    bind segment-type, elf-pt-load
+    bind segment-flags, elf-pf-read-write
+    bind file-offset, layout.dynamic-offset
+    bind virtual-address, layout.dynamic-vaddr
+    bind file-size, layout.seg2-filesz
+    bind memory-size, layout.seg2-memsz
+    bind alignment, elf-page-size
+  write-elf64-phdr
+    bind sink, sink
+    bind segment-type, elf-pt-dynamic
+    bind segment-flags, elf-pf-read-write
+    bind file-offset, layout.dynamic-offset
+    bind virtual-address, layout.dynamic-vaddr
+    bind file-size, layout.dynamic-size
+    bind memory-size, layout.dynamic-size
+    bind alignment, 8
+  write-elf64-phdr
+    bind sink, sink
+    bind segment-type, elf-pt-gnu-stack
+    bind segment-flags, elf-pf-read-write
+    bind file-offset, 0
+    bind virtual-address, 0
+    bind file-size, 0
+    bind memory-size, 0
+    bind alignment, 16
+
+  back sink
+
+# Internal bundle holding `.shstrtab` and every section name offset.
+form elf64-dyn-shstrtab, mark hide
+  link data, like bytes
+  link sh-interp, like number
+  link sh-hash, like number
+  link sh-dynsym, like number
+  link sh-dynstr, like number
+  link sh-rela-plt, like number
+  link sh-rodata, like number
+  link sh-eh-frame, like number
+  link sh-plt, like number
+  link sh-text, like number
+  link sh-dynamic, like number
+  link sh-got-plt, like number
+  link sh-data, like number
+  link sh-bss, like number
+  link sh-symtab, like number
+  link sh-strtab, like number
+  link sh-shstrtab, like number
+
+# Build `.shstrtab` for `emit-elf64-dynamic`.
+task build-elf64-dyn-shstrtab, mark private
+  take has-eh-frame, like boolean
+  take has-data-segment, like boolean
+  like elf64-dyn-shstrtab
+
+  firm shstr-sink, make-byte-sink()
+
+  write-u8(shstr-sink, 0)
+
+  firm sh-interp, shstr-sink.offset
+  write-utf8(shstr-sink, '.interp')
+  write-u8(shstr-sink, 0)
+
+  firm sh-hash, shstr-sink.offset
+  write-utf8(shstr-sink, '.hash')
+  write-u8(shstr-sink, 0)
+
+  firm sh-dynsym, shstr-sink.offset
+  write-utf8(shstr-sink, '.dynsym')
+  write-u8(shstr-sink, 0)
+
+  firm sh-dynstr, shstr-sink.offset
+  write-utf8(shstr-sink, '.dynstr')
+  write-u8(shstr-sink, 0)
+
+  firm sh-rela-plt, shstr-sink.offset
+  write-utf8(shstr-sink, '.rela.plt')
+  write-u8(shstr-sink, 0)
+
+  firm sh-rodata, shstr-sink.offset
+  write-utf8(shstr-sink, '.rodata')
+  write-u8(shstr-sink, 0)
+
+  flex sh-eh-frame, 0
+  case has-eh-frame
+    save sh-eh-frame, shstr-sink.offset
+    write-utf8(shstr-sink, '.eh_frame')
+    write-u8(shstr-sink, 0)
+
+  firm sh-plt, shstr-sink.offset
+  write-utf8(shstr-sink, '.plt')
+  write-u8(shstr-sink, 0)
+
+  firm sh-text, shstr-sink.offset
+  write-utf8(shstr-sink, '.text')
+  write-u8(shstr-sink, 0)
+
+  firm sh-dynamic, shstr-sink.offset
+  write-utf8(shstr-sink, '.dynamic')
+  write-u8(shstr-sink, 0)
+
+  firm sh-got-plt, shstr-sink.offset
+  write-utf8(shstr-sink, '.got.plt')
+  write-u8(shstr-sink, 0)
+
+  flex sh-data, 0
+  flex sh-bss, 0
+  case has-data-segment
+    save sh-data, shstr-sink.offset
+    write-utf8(shstr-sink, '.data')
+    write-u8(shstr-sink, 0)
+    save sh-bss, shstr-sink.offset
+    write-utf8(shstr-sink, '.bss')
+    write-u8(shstr-sink, 0)
+
+  firm sh-symtab, shstr-sink.offset
+  write-utf8(shstr-sink, '.symtab')
+  write-u8(shstr-sink, 0)
+
+  firm sh-strtab, shstr-sink.offset
+  write-utf8(shstr-sink, '.strtab')
+  write-u8(shstr-sink, 0)
+
+  firm sh-shstrtab, shstr-sink.offset
+  write-utf8(shstr-sink, '.shstrtab')
+  write-u8(shstr-sink, 0)
+
+  back
+    make elf64-dyn-shstrtab
+      bind data, finish-bytes(shstr-sink)
+      bind sh-interp, sh-interp
+      bind sh-hash, sh-hash
+      bind sh-dynsym, sh-dynsym
+      bind sh-dynstr, sh-dynstr
+      bind sh-rela-plt, sh-rela-plt
+      bind sh-rodata, sh-rodata
+      bind sh-eh-frame, sh-eh-frame
+      bind sh-plt, sh-plt
+      bind sh-text, sh-text
+      bind sh-dynamic, sh-dynamic
+      bind sh-got-plt, sh-got-plt
+      bind sh-data, sh-data
+      bind sh-bss, sh-bss
+      bind sh-symtab, sh-symtab
+      bind sh-strtab, sh-strtab
+      bind sh-shstrtab, sh-shstrtab
+
+# Write all section headers for a dynamic ELF64 binary.
+task write-elf64-dynamic-shdrs, mark private
+  take sink, like byte-sink
+  take layout, like elf64-dynamic-layout
+  take shstr, like elf64-dyn-shstrtab
+  take bss-size, like number
+  take symtab-offset, like number
+  take symtab-size, like number
+  take first-global-index, like number
+  take strtab-offset, like number
+  take strtab-size, like number
+  take shstrtab-offset, like number
+  take shstrtab-size, like number
+  like byte-sink
+
+  # [0] SHT_NULL
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, 0
+    bind section-type, elf-sht-null
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, 0
+    bind section-size, 0
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 0
+    bind entry-size, 0
+
+  # [1] .interp
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-interp
+    bind section-type, elf-sht-progbits
+    bind section-flags, elf-shf-alloc
+    bind virtual-address, layout.interp-vaddr
+    bind file-offset, layout.interp-offset
+    bind section-size, layout.interp-size
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 1
+    bind entry-size, 0
+
+  # [2] .hash
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-hash
+    bind section-type, elf-sht-hash
+    bind section-flags, elf-shf-alloc
+    bind virtual-address, layout.hash-vaddr
+    bind file-offset, layout.hash-offset
+    bind section-size, layout.hash-size
+    bind section-link, layout.dynsym-shndx
+    bind section-info, 0
+    bind address-align, 8
+    bind entry-size, 4
+
+  # [3] .dynsym
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-dynsym
+    bind section-type, elf-sht-dynsym
+    bind section-flags, elf-shf-alloc
+    bind virtual-address, layout.dynsym-vaddr
+    bind file-offset, layout.dynsym-offset
+    bind section-size, layout.dynsym-size
+    bind section-link, layout.dynstr-shndx
+    bind section-info, 1
+    bind address-align, 8
+    bind entry-size, 24
+
+  # [4] .dynstr
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-dynstr
+    bind section-type, elf-sht-strtab
+    bind section-flags, elf-shf-alloc
+    bind virtual-address, layout.dynstr-vaddr
+    bind file-offset, layout.dynstr-offset
+    bind section-size, layout.dynstr-size
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 1
+    bind entry-size, 0
+
+  # [5] .rela.plt
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-rela-plt
+    bind section-type, elf-sht-rela
+    bind section-flags, bitwise-or(elf-shf-alloc, elf-shf-info-link)
+    bind virtual-address, layout.rela-plt-vaddr
+    bind file-offset, layout.rela-plt-offset
+    bind section-size, layout.rela-plt-size
+    bind section-link, layout.dynsym-shndx
+    bind section-info, layout.got-plt-shndx
+    bind address-align, 8
+    bind entry-size, 24
+
+  # [6] .rodata
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-rodata
+    bind section-type, elf-sht-progbits
+    bind section-flags, elf-shf-alloc
+    bind virtual-address, layout.rodata-vaddr
+    bind file-offset, layout.rodata-offset
+    bind section-size, layout.rodata-length
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 16
+    bind entry-size, 0
+
+  # Optional .eh_frame
+  case layout.has-eh-frame
+    write-elf64-shdr
+      bind sink, sink
+      bind name-offset, shstr.sh-eh-frame
+      bind section-type, elf-sht-progbits
+      bind section-flags, elf-shf-alloc
+      bind virtual-address, layout.eh-frame-vaddr
+      bind file-offset, layout.eh-frame-offset
+      bind section-size, layout.eh-frame-length
+      bind section-link, 0
+      bind section-info, 0
+      bind address-align, 8
+      bind entry-size, 0
+
+  # .plt
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-plt
+    bind section-type, elf-sht-progbits
+    bind section-flags, bitwise-or(elf-shf-alloc, elf-shf-execinstr)
+    bind virtual-address, layout.plt-vaddr
+    bind file-offset, layout.plt-offset
+    bind section-size, layout.plt-size
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 16
+    bind entry-size, 16
+
+  # .text
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-text
+    bind section-type, elf-sht-progbits
+    bind section-flags, bitwise-or(elf-shf-alloc, elf-shf-execinstr)
+    bind virtual-address, layout.text-vaddr
+    bind file-offset, layout.text-offset
+    bind section-size, layout.text-length
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 16
+    bind entry-size, 0
+
+  # .dynamic
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-dynamic
+    bind section-type, elf-sht-dynamic
+    bind section-flags, bitwise-or(elf-shf-write, elf-shf-alloc)
+    bind virtual-address, layout.dynamic-vaddr
+    bind file-offset, layout.dynamic-offset
+    bind section-size, layout.dynamic-size
+    bind section-link, layout.dynstr-shndx
+    bind section-info, 0
+    bind address-align, 8
+    bind entry-size, 16
+
+  # .got.plt
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-got-plt
+    bind section-type, elf-sht-progbits
+    bind section-flags, bitwise-or(elf-shf-write, elf-shf-alloc)
+    bind virtual-address, layout.got-plt-vaddr
+    bind file-offset, layout.got-plt-offset
+    bind section-size, layout.got-plt-size
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 8
+    bind entry-size, 8
+
+  # Optional .data and .bss
+  case layout.has-data-segment
+    write-elf64-shdr
+      bind sink, sink
+      bind name-offset, shstr.sh-data
+      bind section-type, elf-sht-progbits
+      bind section-flags, bitwise-or(elf-shf-write, elf-shf-alloc)
+      bind virtual-address, layout.data-vaddr
+      bind file-offset, layout.data-offset
+      bind section-size, layout.data-length
+      bind section-link, 0
+      bind section-info, 0
+      bind address-align, 8
+      bind entry-size, 0
+    write-elf64-shdr
+      bind sink, sink
+      bind name-offset, shstr.sh-bss
+      bind section-type, elf-sht-nobits
+      bind section-flags, bitwise-or(elf-shf-write, elf-shf-alloc)
+      bind virtual-address, layout.bss-vaddr
+      bind file-offset, add(layout.data-offset, layout.data-length)
+      bind section-size, bss-size
+      bind section-link, 0
+      bind section-info, 0
+      bind address-align, 8
+      bind entry-size, 0
+
+  # .symtab
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-symtab
+    bind section-type, elf-sht-symtab
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, symtab-offset
+    bind section-size, symtab-size
+    bind section-link, layout.strtab-shndx
+    bind section-info, first-global-index
+    bind address-align, 8
+    bind entry-size, 24
+
+  # .strtab
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-strtab
+    bind section-type, elf-sht-strtab
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, strtab-offset
+    bind section-size, strtab-size
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 1
+    bind entry-size, 0
+
+  # .shstrtab
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, shstr.sh-shstrtab
+    bind section-type, elf-sht-strtab
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, shstrtab-offset
+    bind section-size, shstrtab-size
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 1
+    bind entry-size, 0
+
+  back sink
+
+# Compute complete dynamic ELF64 section and segment offsets.
+task compute-elf64-dynamic-layout, mark private
+  take input, like elf-image-input
+  take interp-size, like number
+  take hash-size, like number
+  take dynsym-size, like number
+  take dynstr-size, like number
+  take eh-frame-length, like number
+  take import-count, like number
+  take lib-count, like number
+  like elf64-dynamic-layout
+
+  firm is-pie
+    sift input.kind
+      case executable
+        false
+      case static-pie
+        true
+  firm file-type
+    fork
+      case is-pie
+        elf-type-dyn
+      miss
+        elf-type-exec
+  firm base-address
+    fork
+      case is-pie
+        0
+      miss
+        elf-exec-base-64
+
+  firm has-eh-frame, is-above(eh-frame-length, 0)
+  firm text-length, bytes-length(input.text-bytes)
+  firm rodata-length, bytes-length(input.rodata-bytes)
+  firm data-length, bytes-length(input.data-bytes)
+  firm has-data-segment, or(is-above(data-length, 0), is-above(input.bss-size, 0))
+
+  firm phdr-count, 7
+  firm headers-end, add(64, multiply(phdr-count, 56))
+  firm interp-offset, elf-align-up(headers-end, 8)
+  firm interp-vaddr, add(base-address, interp-offset)
+  firm hash-offset, elf-align-up(add(interp-offset, interp-size), 8)
+  firm hash-vaddr, add(base-address, hash-offset)
+  firm dynsym-offset, elf-align-up(add(hash-offset, hash-size), 8)
+  firm dynsym-vaddr, add(base-address, dynsym-offset)
+  firm dynstr-offset, add(dynsym-offset, dynsym-size)
+  firm dynstr-vaddr, add(base-address, dynstr-offset)
+  firm rela-plt-offset, elf-align-up(add(dynstr-offset, dynstr-size), 8)
+  firm rela-plt-size, multiply(import-count, 24)
+  firm rela-plt-vaddr, add(base-address, rela-plt-offset)
+  firm rodata-offset, elf-align-up(add(rela-plt-offset, rela-plt-size), 16)
+  firm rodata-vaddr, add(base-address, rodata-offset)
+  firm eh-frame-offset, elf-align-up(add(rodata-offset, rodata-length), 8)
+  firm eh-frame-vaddr, add(base-address, eh-frame-offset)
+  firm seg0-filesz
+    fork
+      case has-eh-frame
+        add(eh-frame-offset, eh-frame-length)
+      miss
+        add(rodata-offset, rodata-length)
+
+  firm plt-header-size, elf-plt-header-size(input.machine)
+  firm plt-size, add(plt-header-size, multiply(import-count, 16))
+  firm plt-offset, elf-align-up(seg0-filesz, elf-page-size)
+  firm plt-vaddr, add(base-address, plt-offset)
+  firm text-offset, elf-align-up(add(plt-offset, plt-size), 16)
+  firm text-vaddr, add(base-address, text-offset)
+  firm entry-address, add(text-vaddr, input.entry-offset)
+  firm seg1-filesz, subtract(add(text-offset, text-length), plt-offset)
+
+  firm dynamic-size, multiply(add(lib-count, 10), 16)
+  firm dynamic-offset, elf-align-up(add(text-offset, text-length), elf-page-size)
+  firm dynamic-vaddr, add(base-address, dynamic-offset)
+  firm got-plt-offset, elf-align-up(add(dynamic-offset, dynamic-size), 8)
+  firm got-plt-size, multiply(add(import-count, 3), 8)
+  firm got-plt-vaddr, add(base-address, got-plt-offset)
+  firm data-offset, elf-align-up(add(got-plt-offset, got-plt-size), 8)
+  firm data-vaddr, add(base-address, data-offset)
+  firm bss-vaddr, add(data-vaddr, data-length)
+  firm rw-content-end
+    fork
+      case has-data-segment
+        add(data-offset, data-length)
+      miss
+        add(got-plt-offset, got-plt-size)
+  firm seg2-filesz, subtract(rw-content-end, dynamic-offset)
+  firm seg2-memsz
+    fork
+      case has-data-segment
+        add(seg2-filesz, input.bss-size)
+      miss
+        seg2-filesz
+
+  firm eh-inc
+    fork
+      case has-eh-frame
+        1
+      miss
+        0
+  firm plt-shndx, add(7, eh-inc)
+  firm text-shndx, add(plt-shndx, 1)
+  firm dynamic-shndx, add(text-shndx, 1)
+  firm got-plt-shndx, add(dynamic-shndx, 1)
+  firm data-inc
+    fork
+      case has-data-segment
+        2
+      miss
+        0
+  firm symtab-shndx, add(add(got-plt-shndx, 1), data-inc)
+  firm strtab-shndx, add(symtab-shndx, 1)
+  firm shstrtab-shndx, add(strtab-shndx, 1)
+
+  back
+    make elf64-dynamic-layout
+      bind file-type, file-type
+      bind base-address, base-address
+      bind phdr-count, phdr-count
+      bind has-eh-frame, has-eh-frame
+      bind has-data-segment, has-data-segment
+      bind interp-offset, interp-offset
+      bind interp-size, interp-size
+      bind interp-vaddr, interp-vaddr
+      bind hash-offset, hash-offset
+      bind hash-size, hash-size
+      bind hash-vaddr, hash-vaddr
+      bind dynsym-offset, dynsym-offset
+      bind dynsym-size, dynsym-size
+      bind dynsym-vaddr, dynsym-vaddr
+      bind dynstr-offset, dynstr-offset
+      bind dynstr-size, dynstr-size
+      bind dynstr-vaddr, dynstr-vaddr
+      bind rela-plt-offset, rela-plt-offset
+      bind rela-plt-size, rela-plt-size
+      bind rela-plt-vaddr, rela-plt-vaddr
+      bind rodata-offset, rodata-offset
+      bind rodata-length, rodata-length
+      bind rodata-vaddr, rodata-vaddr
+      bind eh-frame-offset, eh-frame-offset
+      bind eh-frame-length, eh-frame-length
+      bind eh-frame-vaddr, eh-frame-vaddr
+      bind seg0-filesz, seg0-filesz
+      bind plt-header-size, plt-header-size
+      bind plt-size, plt-size
+      bind plt-offset, plt-offset
+      bind plt-vaddr, plt-vaddr
+      bind text-offset, text-offset
+      bind text-length, text-length
+      bind text-vaddr, text-vaddr
+      bind entry-address, entry-address
+      bind seg1-filesz, seg1-filesz
+      bind dynamic-size, dynamic-size
+      bind dynamic-offset, dynamic-offset
+      bind dynamic-vaddr, dynamic-vaddr
+      bind got-plt-offset, got-plt-offset
+      bind got-plt-size, got-plt-size
+      bind got-plt-vaddr, got-plt-vaddr
+      bind data-offset, data-offset
+      bind data-length, data-length
+      bind data-vaddr, data-vaddr
+      bind bss-vaddr, bss-vaddr
+      bind rw-content-end, rw-content-end
+      bind seg2-filesz, seg2-filesz
+      bind seg2-memsz, seg2-memsz
+      bind dynsym-shndx, 3
+      bind dynstr-shndx, 4
+      bind rodata-shndx, 6
+      bind plt-shndx, plt-shndx
+      bind text-shndx, text-shndx
+      bind dynamic-shndx, dynamic-shndx
+      bind got-plt-shndx, got-plt-shndx
+      bind data-shndx, add(got-plt-shndx, 1)
+      bind bss-shndx, add(got-plt-shndx, 2)
+      bind symtab-shndx, symtab-shndx
+      bind strtab-shndx, strtab-shndx
+      bind shstrtab-shndx, shstrtab-shndx
+      bind section-count, add(shstrtab-shndx, 1)
+
+# Internal bundle holding `.symtab` and `.strtab` for dynamic ELF64.
+form elf64-dyn-symtab-bundle, mark hide
+  link symtab-bytes, like bytes
+  link strtab-bytes, like bytes
+  link first-global-index, like number
+
+# Build `.symtab` and `.strtab` for defined symbols of a dynamic ELF64 image.
+task build-elf64-dyn-symtab, mark private
+  take layout, like elf64-dynamic-layout
+  take all-symbols, like list, like elf-symbol
+  take first-global-index, like number
+  like elf64-dyn-symtab-bundle
+
+  firm strtab-sink, make-byte-sink()
+
+  write-u8(strtab-sink, 0)
+
+  flex sym-name-offsets, like list, like number
+    make list
+
+  walk all-symbols
+    take sym
+    sym-name-offsets.push(strtab-sink.offset)
+    write-utf8(strtab-sink, sym.name)
+    write-u8(strtab-sink, 0)
+
+  firm strtab-bytes, finish-bytes(strtab-sink)
+  firm symtab-sink, make-byte-sink()
+
+  write-zero-padding(symtab-sink, 24)
+
+  flex sym-idx, 0
+  firm sym-total, all-symbols.length
+
+  walk case, is-below(sym-idx, sym-total)
+    firm sym, all-symbols.get(sym-idx)
+    firm name-off, sym-name-offsets.get(sym-idx)
+    firm sym-vaddr
+      resolve-elf-symbol-address
+        bind symbol, sym
+        bind text-address, layout.text-vaddr
+        bind rodata-address, layout.rodata-vaddr
+        bind data-address, layout.data-vaddr
+        bind bss-address, layout.bss-vaddr
+    firm sym-section, sym.section
+    firm shndx
+      sift sym-section
+        case text
+          layout.text-shndx
+        case rodata
+          layout.rodata-shndx
+        case data
+          layout.data-shndx
+        case bss
+          layout.bss-shndx
+    firm sym-type
+      sift sym-section
+        case text
+          2
+        miss 1
+    firm sym-binding
+      fork
+        case sym.is-global
+          1
+        miss
+          0
+    firm st-info, bitwise-or(shift-left(sym-binding, 4), sym-type)
+
+    write-u32-le(symtab-sink, name-off)
+    write-u8(symtab-sink, st-info)
+    write-u8(symtab-sink, 0)
+    write-u16-le(symtab-sink, shndx)
+    write-u64-le(symtab-sink, sym-vaddr)
+    write-u64-le(symtab-sink, sym.size)
+    save sym-idx, add(sym-idx, 1)
+
+  back
+    make elf64-dyn-symtab-bundle
+      bind symtab-bytes, finish-bytes(symtab-sink)
+      bind strtab-bytes, strtab-bytes
+      bind first-global-index, first-global-index
+
+# Emit a full dynamically linked strict W^X ELF64 binary with
+# `PT_PHDR`, `PT_INTERP`, `PT_LOAD` (`PF_R`, `PF_R|PF_X`,
+# `PF_R|PF_W`), `PT_DYNAMIC`, `PT_GNU_STACK`, `.interp`, `.hash`,
+# `.dynsym`, `.dynstr`, `.rela.plt`, `.plt`, `.got.plt`,
+# `.dynamic`, optional `.eh_frame`, and complete section headers.
+task emit-elf64-dynamic
+  take input, like elf-image-input
+  like elf-emit-result
+
+  firm unique-imports, elf-deduplicate-names(input.dynamic-imports)
+  firm import-count, unique-imports.length
+  flex raw-libs, elf-deduplicate-names(input.needed-libraries)
+
+  case is-equal(raw-libs.length, 0)
+    raw-libs.push('libc.so.6')
+
+  firm interp-sink, make-byte-sink()
+
+  write-utf8(interp-sink, elf-interpreter-path(input.machine))
+  write-u8(interp-sink, 0)
+
+  firm interp-bytes, finish-bytes(interp-sink)
+  firm dyn-tables, build-elf64-dyn-tables(raw-libs, unique-imports)
+  firm hash-bytes, build-elf-sysv-hash-table(unique-imports)
+  firm eh-frame-payload, elf-unwrap-eh-frame(input.eh-frame-bytes)
+
+  firm layout
+    compute-elf64-dynamic-layout
+      bind input, input
+      bind interp-size, bytes-length(interp-bytes)
+      bind hash-size, bytes-length(hash-bytes)
+      bind dynsym-size, bytes-length(dyn-tables.dynsym-bytes)
+      bind dynstr-size, bytes-length(dyn-tables.dynstr-bytes)
+      bind eh-frame-length, bytes-length(eh-frame-payload)
+      bind import-count, import-count
+      bind lib-count, raw-libs.length
+
+  firm rela-plt-bytes
+    build-elf64-rela-plt-bytes(input.machine, layout.got-plt-vaddr, import-count)
+  firm plt-bytes
+    build-elf64-plt-bytes(input.machine, layout.plt-vaddr, layout.got-plt-vaddr, import-count)
+  firm got-plt-bytes
+    build-elf64-got-plt-bytes(input.machine, layout.dynamic-vaddr, layout.plt-vaddr, import-count)
+  firm dynamic-bytes
+    build-elf64-dynamic-bytes
+      bind lib-name-offsets, dyn-tables.lib-name-offsets
+      bind hash-vaddr, layout.hash-vaddr
+      bind dynstr-vaddr, layout.dynstr-vaddr
+      bind dynsym-vaddr, layout.dynsym-vaddr
+      bind dynstr-size, layout.dynstr-size
+      bind got-plt-vaddr, layout.got-plt-vaddr
+      bind rela-plt-size, layout.rela-plt-size
+      bind rela-plt-vaddr, layout.rela-plt-vaddr
+
+  flex local-symbols, like list, like elf-symbol
+    make list
+  flex global-symbols, like list, like elf-symbol
+    make list
+  flex has-entry-symbol, false
+
+  walk input.symbols
+    take sym
+    case is-equal(sym.name, input.entry-symbol-name)
+      save has-entry-symbol, true
+    fork
+      case sym.is-global
+        global-symbols.push(sym)
+      miss
+        local-symbols.push(sym)
+
+  case not(has-entry-symbol)
+    global-symbols.push
+      make elf-symbol
+        bind name, input.entry-symbol-name
+        bind section, make text
+        bind offset, input.entry-offset
+        bind size, layout.text-length
+        bind is-global, true
+
+  firm first-global-index, add(1, local-symbols.length)
+  flex all-symbols, like list, like elf-symbol
+    make list
+
+  walk local-symbols
+    take local-sym
+    all-symbols.push(local-sym)
+
+  walk global-symbols
+    take global-sym
+    all-symbols.push(global-sym)
+
+  flex reloc-symbols, like list, like elf-symbol
+    make list
+
+  walk all-symbols
+    take defined-sym
+    reloc-symbols.push(defined-sym)
+
+  flex imp-idx, 0
+
+  walk case, is-below(imp-idx, import-count)
+    firm stub-vaddr, add(add(layout.plt-vaddr, layout.plt-header-size), multiply(imp-idx, 16))
+
+    reloc-symbols.push
+      make elf-symbol
+        bind name, unique-imports.get(imp-idx)
+        bind section, make text
+        bind offset, subtract(stub-vaddr, layout.text-vaddr)
+        bind size, 16
+        bind is-global, false
+    save imp-idx, add(imp-idx, 1)
+
+  firm relocation-result
+    apply-elf-relocations
+      bind text-bytes, input.text-bytes
+      bind text-address, layout.text-vaddr
+      bind rodata-address, layout.rodata-vaddr
+      bind data-address, layout.data-vaddr
+      bind bss-address, layout.bss-vaddr
+      bind symbols, reloc-symbols
+      bind relocations, input.relocations
+
+  case is-above(relocation-result.diagnostics.length, 0)
+    back
+      make elf-emit-result
+        bind binary, from-text('')
+        bind entry-address, layout.entry-address
+        bind text-address, layout.text-vaddr
+        bind rodata-address, layout.rodata-vaddr
+        bind data-address, layout.data-vaddr
+        bind is-64-bit, true
+        bind ok, false
+        bind diagnostics, relocation-result.diagnostics
+
+  firm symtab-bundle, build-elf64-dyn-symtab(layout, all-symbols, first-global-index)
+  firm shstr, build-elf64-dyn-shstrtab(layout.has-eh-frame, layout.has-data-segment)
+  firm symtab-offset, elf-align-up(layout.rw-content-end, 8)
+  firm strtab-offset, add(symtab-offset, bytes-length(symtab-bundle.symtab-bytes))
+  firm shstrtab-offset, add(strtab-offset, bytes-length(symtab-bundle.strtab-bytes))
+  firm shdr-offset, elf-align-up(add(shstrtab-offset, bytes-length(shstr.data)), 8)
+
+  firm sink, make-byte-sink()
+
+  write-elf64-dynamic-phdrs(sink, input.machine, layout, shdr-offset)
+
+  pad-sink-to(sink, layout.interp-offset)
+  write-bytes(sink, interp-bytes)
+  pad-sink-to(sink, layout.hash-offset)
+  write-bytes(sink, hash-bytes)
+  pad-sink-to(sink, layout.dynsym-offset)
+  write-bytes(sink, dyn-tables.dynsym-bytes)
+  pad-sink-to(sink, layout.dynstr-offset)
+  write-bytes(sink, dyn-tables.dynstr-bytes)
+  pad-sink-to(sink, layout.rela-plt-offset)
+  write-bytes(sink, rela-plt-bytes)
+  pad-sink-to(sink, layout.rodata-offset)
+  write-bytes(sink, input.rodata-bytes)
+
+  case layout.has-eh-frame
+    pad-sink-to(sink, layout.eh-frame-offset)
+    write-bytes(sink, eh-frame-payload)
+
+  pad-sink-to(sink, layout.plt-offset)
+  write-bytes(sink, plt-bytes)
+  pad-sink-to(sink, layout.text-offset)
+  write-bytes(sink, relocation-result.patched-text)
+  pad-sink-to(sink, layout.dynamic-offset)
+  write-bytes(sink, dynamic-bytes)
+  pad-sink-to(sink, layout.got-plt-offset)
+  write-bytes(sink, got-plt-bytes)
+
+  case layout.has-data-segment
+    pad-sink-to(sink, layout.data-offset)
+    write-bytes(sink, input.data-bytes)
+
+  pad-sink-to(sink, symtab-offset)
+  write-bytes(sink, symtab-bundle.symtab-bytes)
+  write-bytes(sink, symtab-bundle.strtab-bytes)
+  write-bytes(sink, shstr.data)
+  pad-sink-to(sink, shdr-offset)
+
+  write-elf64-dynamic-shdrs
+    bind sink, sink
+    bind layout, layout
+    bind shstr, shstr
+    bind bss-size, input.bss-size
+    bind symtab-offset, symtab-offset
+    bind symtab-size, bytes-length(symtab-bundle.symtab-bytes)
+    bind first-global-index, symtab-bundle.first-global-index
+    bind strtab-offset, strtab-offset
+    bind strtab-size, bytes-length(symtab-bundle.strtab-bytes)
+    bind shstrtab-offset, shstrtab-offset
+    bind shstrtab-size, bytes-length(shstr.data)
+
+  firm reported-eh-addr
+    fork
+      case layout.has-eh-frame
+        layout.eh-frame-vaddr
+      miss
+        0
+
+  back
+    make elf-emit-result
+      bind binary, finish-bytes(sink)
+      bind entry-address, layout.entry-address
+      bind text-address, layout.text-vaddr
+      bind rodata-address, layout.rodata-vaddr
+      bind data-address, layout.data-vaddr
+      bind is-64-bit, true
+      bind plt-address, layout.plt-vaddr
+      bind got-plt-address, layout.got-plt-vaddr
+      bind dynamic-address, layout.dynamic-vaddr
+      bind eh-frame-address, reported-eh-addr
+      bind dynamic-import-count, import-count
+
+# Public entry point: emit an ELF64 (dynamic, strict W^X, or tiny
+# static PIE) or ELF32 binary according to `input.machine`,
+# `input.tiny-mode`, and `input.dynamic-imports`.
 task emit-elf-executable
   take input, like elf-image-input
   like elf-emit-result
@@ -1329,7 +2855,12 @@ task emit-elf-executable
     hold
       fork test, input.tiny-mode
         hold back emit-elf64-tiny(input)
-        miss back emit-elf64-wx(input)
+        miss
+          fork
+            case is-above(input.dynamic-imports.length, 0)
+              back emit-elf64-dynamic(input)
+            miss
+              back emit-elf64-wx(input)
     miss back emit-elf32-wx(input)
 
 # Self-audit any emitted ELF64 or ELF32 binary for strict W^X
@@ -1407,3 +2938,44 @@ task verify-elf-wx-invariants
       save index, add(index, 1)
 
   back and(saw-load, saw-gnu-stack)
+
+# Self-audit any emitted dynamic ELF64 binary for strict W^X plus
+# valid `PT_INTERP`, `PT_DYNAMIC`, and `PT_GNU_STACK` program headers.
+task verify-elf64-dynamic-invariants
+  take binary, like bytes
+  like boolean
+
+  case not(verify-elf-wx-invariants(binary))
+    back false
+
+  firm total, bytes-length(binary)
+
+  case is-below(total, 64)
+    back false
+
+  case is-unequal(byte-at-or(binary, 4, 0), 2)
+    back false
+
+  firm phoff, read-u32-le-at(binary, 32)
+  firm phentsize, read-u16-le-at(binary, 54)
+  firm phnum, read-u16-le-at(binary, 56)
+
+  case is-above(add(phoff, multiply(phnum, phentsize)), total)
+    back false
+
+  flex saw-interp, false
+  flex saw-dynamic, false
+  flex index, 0
+
+  walk case, is-below(index, phnum)
+    firm cursor, add(phoff, multiply(index, phentsize))
+    firm segment-type, read-u32-le-at(binary, cursor)
+
+    case is-equal(segment-type, elf-pt-interp)
+      save saw-interp, true
+    case is-equal(segment-type, elf-pt-dynamic)
+      save saw-dynamic, true
+
+    save index, add(index, 1)
+
+  back and(saw-interp, saw-dynamic)

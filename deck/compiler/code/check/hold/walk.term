@@ -179,6 +179,7 @@ load ../alias
   find transparent-aliases
 
 load ../nonlinear
+  find has-float-expression
   find unconstrained-call
   find plain-path
 
@@ -204,6 +205,7 @@ load ../inequality
   find signed-remainders
   find assumption-inequalities
   find condition-facts
+  find goal-inequalities
   find goal-provable
   find goal-verdict
   find linearly-provable
@@ -250,6 +252,7 @@ load ./state
   find cached-proof-witness
   find proof-replay-telemetry
   find canonical-witness-key
+  find record-replay-artifact
   find record-witness-entry
   find witness-memo-telemetry
 
@@ -1715,6 +1718,196 @@ task is-proven
       back true
     miss back false
 
+# tighten a strict integer linear goal `L(x) + c < 0` into the
+# equivalent non-strict integer goal `L(x) + (c + 1) <= 0` so
+# `collect-replay-artifact-for` certifies both strict and
+# non-strict linear obligations without rounding
+task tighten-integer-goal-for-replay
+  mark private
+  take goal, like inequality
+  like maybe, like inequality
+
+  case not(goal.strict)
+    back
+      make some
+        bind value, goal
+
+  firm constant-value, goal.linear.constant
+  firm exact-constant
+    and
+      is-finite(constant-value)
+      is-equal(truncate(constant-value), constant-value)
+
+  case not(exact-constant)
+    back make none
+
+  firm tightened-constant, add(constant-value, 1.0)
+
+  case is-above(absolute(tightened-constant), 9007199254740991.0)
+    back make none
+
+  firm tightened-goal
+    make inequality
+      bind linear
+        make linear
+          bind terms, goal.linear.terms
+          bind constant, tightened-constant
+      bind strict, false
+
+  back
+    make some
+      bind value, tightened-goal
+
+# collect and self-verify exact BigInt `cert-tcb` replay
+# artifacts for a proved list of linear goals into `state`
+task collect-linear-replay-artifacts
+  mark private
+  take state, like hold-state
+  take walk, like hold-walk
+  take task-name, like text
+  take assumptions, like list, like inequality
+  take goals, like list, like inequality
+
+  walk goals
+    take goal
+
+    sift tighten-integer-goal-for-replay(goal)
+      case none
+        turn next
+
+      case some
+        take replay-goal
+        firm goal-digest, canonical-inequality-hash(goal)
+        firm interface-digest
+          'sha256:{digest-sha256-text('{walk.file}|{task-name}|{goal-digest}')}'
+
+        sift collect-replay-artifact-for(assumptions, replay-goal, interface-digest)
+          case some
+            take artifact
+            record-replay-artifact(state, artifact)
+          case none
+            void
+
+task integer-assumptions-only
+  mark private
+  take assumptions, like list, like inequality
+  like list, like inequality
+
+  flex out, facts()
+
+  walk assumptions
+    take item
+
+    sift inequality-to-sparse-row(item)
+      case some
+        out.push(item)
+      case none
+        void
+
+  back out
+
+task collect-linear-replay-artifacts-for-expression
+  mark private
+  take state, like hold-state
+  take calls, like hold-calls
+  take expr, like expression
+  take given, like list, like inequality
+  take walk, like hold-walk
+  take task-name, like text
+
+  firm skip-collect
+    or
+      is-above(state.universal-hypotheses.length, 0)
+      has-float-expression(expr)
+
+  case skip-collect
+    back
+
+  flex side, facts()
+
+  sift goal-inequalities(state, calls, expr, side)
+    case none
+      back
+
+    case some
+      take goals
+
+      case is-equal(goals.length, 0)
+        back
+
+      firm known, both-facts(given, side)
+      firm extra-remainders, signed-remainders(state, calls, known, goals)
+      firm all-assumptions, integer-assumptions-only(both-facts(known, extra-remainders))
+
+      collect-linear-replay-artifacts
+        bind state, state
+        bind walk, walk
+        bind task-name, task-name
+        bind assumptions, all-assumptions
+        bind goals, goals
+
+# live witness-memoized linear proof path: proves integer linear
+# goals through `prove-linear-with-witness-memo` (skipping proof
+# search via `cert-tcb` replay on cache hits) and records exact
+# BigInt replay artifacts for every proved obligation
+task try-prove-linear-with-witness-memo
+  mark private
+  take state, like hold-state
+  take calls, like hold-calls
+  take expr, like expression
+  take given, like list, like inequality
+  take walk, like hold-walk
+  take task-name, like text
+  take record-artifacts, like boolean
+  like boolean
+
+  firm outside-integer-linear
+    or
+      is-above(state.universal-hypotheses.length, 0)
+      has-float-expression(expr)
+
+  case outside-integer-linear
+    back false
+
+  flex side, facts()
+
+  sift goal-inequalities(state, calls, expr, side)
+    case none
+      back false
+
+    case some
+      take goals
+
+      case is-equal(goals.length, 0)
+        back false
+
+      firm known, both-facts(given, side)
+      firm extra-remainders, signed-remainders(state, calls, known, goals)
+      firm all-assumptions, integer-assumptions-only(both-facts(known, extra-remainders))
+
+      walk goals
+        take goal
+
+        firm proved-one
+          prove-linear-with-witness-memo
+            bind state, state
+            bind assumptions, all-assumptions
+            bind goal, goal
+            bind feature-version, 't012-v1'
+
+        case not(proved-one)
+          back false
+
+      case record-artifacts
+        collect-linear-replay-artifacts
+          bind state, state
+          bind walk, walk
+          bind task-name, task-name
+          bind assumptions, all-assumptions
+          bind goals, goals
+
+      back true
+
 # a theorem's goal is asked the fast path first: a yes there is
 # a yes
 task decide-goal
@@ -1732,6 +1925,45 @@ task decide-goal
         hold back make goal-verdict.proven
 
   back goal-provable(state, calls, expr, given)
+
+task decide-goal-for-walk
+  mark private
+  take state, like hold-state
+  take calls, like hold-calls
+  take theorem, like boolean
+  take expr, like expression
+  take given, like list, like inequality
+  take walk, like hold-walk
+  take task-name, like text
+  take record-artifacts, like boolean
+  like goal-verdict
+
+  firm memo-proved
+    try-prove-linear-with-witness-memo
+      bind state, state
+      bind calls, calls
+      bind expr, expr
+      bind given, given
+      bind walk, walk
+      bind task-name, task-name
+      bind record-artifacts, record-artifacts
+
+  case memo-proved
+    back make goal-verdict.proven
+
+  firm verdict, decide-goal(state, calls, theorem, expr, given)
+  firm should-collect, and(is-proven(verdict), record-artifacts)
+
+  case should-collect
+    collect-linear-replay-artifacts-for-expression
+      bind state, state
+      bind calls, calls
+      bind expr, expr
+      bind given, given
+      bind walk, walk
+      bind task-name, task-name
+
+  back verdict
 
 task unsplit-message
   take stopped, like boolean
@@ -1994,7 +2226,16 @@ task check-hold
                     universal-induction(state, calls, expr, given, induction, general)
               save verdict, proven-verdict(with-universals(state, more, run))
             miss
-              save verdict, decide-goal(state, calls, theorem, expr, given)
+              save verdict
+                decide-goal-for-walk
+                  bind state, state
+                  bind calls, calls
+                  bind theorem, theorem
+                  bind expr, expr
+                  bind given, given
+                  bind walk, walk
+                  bind task-name, task-name
+                  bind record-artifacts, citations-held
 
       # AND ONCE MORE THROUGH THE DEFINITIONS, when the goal
       # names a task the provers read as an atom
@@ -2008,9 +2249,19 @@ task check-hold
           fork test
             is-unequal(print-expression(unfolded, 0), print-expression(expr, 0))
             hold
-              fork test, is-proven(decide-goal(state, calls, theorem, unfolded, given))
-                hold
-                  save verdict, make goal-verdict.proven
+              firm unfolded-verdict
+                decide-goal-for-walk
+                  bind state, state
+                  bind calls, calls
+                  bind theorem, theorem
+                  bind expr, unfolded
+                  bind given, given
+                  bind walk, walk
+                  bind task-name, task-name
+                  bind record-artifacts, citations-held
+
+              case is-proven(unfolded-verdict)
+                save verdict, make goal-verdict.proven
 
       # A CALL NO FACT SPEAKS OF is an unknown the goal cannot
       # be decided over
@@ -5268,6 +5519,10 @@ task replay-holds
 
       save at, add(at, 1)
 
+  walk delta.replay-artifacts
+    take artifact
+    record-replay-artifact(state, artifact)
+
   sift given.tally
     case some
       take tally
@@ -5549,6 +5804,7 @@ task check-program-holds
   like list, like diagnostic
 
   save state.switches, given.switches
+  firm before-program-artifacts, state.collected-replay-artifacts.length
   flex diagnostics, diagnostic-list()
   flex program, given.program
   flex tables
@@ -5774,6 +6030,17 @@ task check-program-holds
         walk-holds(state, calls, one, facts(), module-walk)
 
       miss flex nothing, 0
+
+  sift given.replay-artifacts
+    case some
+      take collected-target
+      flex artifact-index, before-program-artifacts
+
+      walk case, is-below(artifact-index, state.collected-replay-artifacts.length)
+        collected-target.push(state.collected-replay-artifacts.get(artifact-index))
+        save artifact-index, add(artifact-index, 1)
+    case none
+      void
 
   back diagnostics
 
@@ -6159,6 +6426,7 @@ task check-task
       flex before-proven, tally-proven(given)
       flex before-kinds, tally-kinds(given)
       flex before-uncertified, calls.provers.refine.uncertified
+      firm before-artifacts, state.collected-replay-artifacts.length
 
       # a theorem's quantified functions are pure applications,
       # not locals that may hold anything
@@ -6221,6 +6489,14 @@ task check-task
             case none
               flex nothing, 0
 
+          flex task-artifacts, like list, like replay-artifact
+            make list
+          flex artifact-cursor, before-artifacts
+
+          walk case, is-below(artifact-cursor, state.collected-replay-artifacts.length)
+            task-artifacts.push(state.collected-replay-artifacts.get(artifact-cursor))
+            save artifact-cursor, add(artifact-cursor, 1)
+
           flex delta
             make hold-delta
               bind total, subtract(tally-total(given), before-total)
@@ -6229,6 +6505,7 @@ task check-task
               bind uncertified
                 subtract(calls.provers.refine.uncertified, before-uncertified)
               bind trace, traced
+              bind replay-artifacts, task-artifacts
 
           remember-holds(state, key, delta)
 
@@ -6677,10 +6954,11 @@ task prove-linear-with-witness-memo
               save telemetry.replay-milliseconds
                 add(telemetry.replay-milliseconds, replay-elapsed)
 
-          fork test, replay-ok
-            hold
-              save telemetry.replay-hit-count, add(telemetry.replay-hit-count, 1)
-              back true
+          case replay-ok
+            save telemetry.replay-hit-count, add(telemetry.replay-hit-count, 1)
+            firm next-witness-hits, add(state.witness-hits, 1)
+            save state.witness-hits, next-witness-hits
+            back true
 
           # tampered or invalidated witness: count rejection,
           # evict, and re-search cleanly
@@ -6696,6 +6974,8 @@ task prove-linear-with-witness-memo
   # 2. Search path on cache miss
   save telemetry.replay-miss-count, add(telemetry.replay-miss-count, 1)
   save telemetry.search-count, add(telemetry.search-count, 1)
+  firm next-witness-misses, add(state.witness-misses, 1)
+  save state.witness-misses, next-witness-misses
   flex negated-terms, make hash
 
   walk goal.linear.terms.keys()
@@ -6778,10 +7058,11 @@ task prove-certificate-with-witness-memo
               save telemetry.replay-milliseconds
                 add(telemetry.replay-milliseconds, replay-elapsed)
 
-          fork test, replay-ok
-            hold
-              save telemetry.replay-hit-count, add(telemetry.replay-hit-count, 1)
-              back true
+          case replay-ok
+            save telemetry.replay-hit-count, add(telemetry.replay-hit-count, 1)
+            firm next-certificate-hits, add(state.witness-hits, 1)
+            save state.witness-hits, next-certificate-hits
+            back true
 
           save telemetry.replay-rejected-count, add(telemetry.replay-rejected-count, 1)
 
@@ -6794,6 +7075,8 @@ task prove-certificate-with-witness-memo
 
   save telemetry.replay-miss-count, add(telemetry.replay-miss-count, 1)
   save telemetry.search-count, add(telemetry.search-count, 1)
+  firm next-certificate-misses, add(state.witness-misses, 1)
+  save state.witness-misses, next-certificate-misses
   flex search-start, hold-clock()
   flex found-cert, search()
   flex search-elapsed, subtract(hold-clock(), search-start)

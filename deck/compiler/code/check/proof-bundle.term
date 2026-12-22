@@ -27,6 +27,7 @@ load @term/base/float
   find to-number
 
 load @term/base/text
+  find contains
   find trim
   find replace-all
 
@@ -166,6 +167,8 @@ form spec-lock-verdict
   link locked-count, like number
   link checked-count, like number
   link drifts, like list, like text
+  link unlocked-count, like number
+    fall 0
 
 # ---- deterministic sorting and JSON encoding helpers ----
 task sort-text-list, mark private
@@ -1306,6 +1309,78 @@ task cst-second-word, mark private
       back ''
     miss back ''
 
+task is-plain-word-node, mark private
+  take item, like node
+  like boolean
+
+  sift item
+    case name
+      back true
+    case group
+      take nodes, name group-nodes
+
+      case is-equal(group-nodes.length, 1)
+        sift group-nodes.get(0)
+          case name
+            back true
+          miss back false
+
+      back false
+    miss back false
+
+task is-hold-subclause-keyword, mark private
+  take head, like text
+  like boolean
+
+  back
+    or
+      is-equal(head, 'lead')
+      is-equal(head, 'land')
+      is-equal(head, 'fall')
+      is-equal(head, 'halt')
+
+task is-spec-declaration-head, mark private
+  take head, like text
+  like boolean
+
+  back
+    or
+      is-equal(head, 'rule')
+      is-equal(head, 'claim')
+      is-equal(head, 'theorem')
+      is-equal(head, 'axiom')
+
+task is-axiom-marker-node, mark private
+  take item, like node
+  like boolean
+
+  firm head, cst-node-head(item)
+  firm second, cst-second-word(item)
+
+  back
+    or
+      and
+        is-equal(head, 'mark')
+        or
+          is-equal(second, 'axiom')
+          is-equal(second, 'base')
+      and
+        is-equal(head, 'base')
+        is-equal(second, 'true')
+
+task is-bare-hold-goal-node, mark private
+  take item, like node
+  like boolean
+
+  firm head, cst-node-head(item)
+
+  case is-unequal(head, 'hold')
+    back false
+
+  firm second, cst-second-word(item)
+
+  back not(is-hold-subclause-keyword(second))
+
 task is-rule-spec-clause, mark private
   take head, like text
   like boolean
@@ -1313,10 +1388,18 @@ task is-rule-spec-clause, mark private
   back
     or
       is-equal(head, 'head')
+      is-equal(head, 'suit')
       is-equal(head, 'seat')
+      is-equal(head, 'take')
+      is-equal(head, 'like')
       is-equal(head, 'have')
-      is-equal(head, 'show')
+      is-equal(head, 'lead')
+      is-equal(head, 'land')
+      is-equal(head, 'fall')
+      is-equal(head, 'hold')
+      is-equal(head, 'lack')
       is-equal(head, 'mark')
+      is-equal(head, 'base')
 
 task is-task-signature-clause, mark private
   take head, like text
@@ -1325,11 +1408,13 @@ task is-task-signature-clause, mark private
   back
     or
       is-equal(head, 'head')
+      is-equal(head, 'suit')
       is-equal(head, 'take')
       is-equal(head, 'slot')
       is-equal(head, 'like')
       is-equal(head, 'need')
       is-equal(head, 'mark')
+      is-equal(head, 'base')
 
 task is-form-shape-clause, mark private
   take head, like text
@@ -1338,11 +1423,24 @@ task is-form-shape-clause, mark private
   back
     or
       is-equal(head, 'head')
+      is-equal(head, 'suit')
       is-equal(head, 'like')
       is-equal(head, 'link')
       is-equal(head, 'slot')
       is-equal(head, 'case')
       is-equal(head, 'mark')
+
+task is-form-invariant-clause, mark private
+  take head, like text
+  like boolean
+
+  back
+    or
+      is-equal(head, 'lead')
+      is-equal(head, 'land')
+      is-equal(head, 'have')
+      is-equal(head, 'must')
+      is-equal(head, 'hold')
 
 # `mark shared` collector for extracted spec hashes (D1
 # value-semantics safe)
@@ -1364,15 +1462,15 @@ task collect-specs-from-file, mark private
       bind text, source-text
   flex parsed, parse-term(source)
 
-  fork test, not(parsed.ok)
-    hold
-      firm fallback-key, '{file-path}::__unparseable__'
-      save sink.entries.{fallback-key}
-        digest-sha256-text(trim(replace-all(source-text, '\r', '')))
+  case not(parsed.ok)
+    firm fallback-key, '{file-path}::__unparseable__'
 
-      back
+    sink.entries.set(fallback-key, digest-sha256-text(trim(replace-all(source-text, '\r', ''))))
 
-  flex rule-counter, 0
+    back
+
+  flex declaration-counter, 0
+  flex standalone-axiom-counter, 0
 
   sift parsed.tree
     case root
@@ -1382,144 +1480,350 @@ task collect-specs-from-file, mark private
         take top
         firm top-head, cst-node-head(top)
 
-        # 1. Rules: lock the rule statement (`head`, `seat`, `have`, `show`, `mark`)
-        #    separately from agent-editable proof body steps (`fold`, `step`, `use`, `cite`)
-        fork test, is-equal(top-head, 'rule')
-          hold
-            flex rule-name, cst-second-word(top)
+        # 1. Rules, claims, theorems, and axioms: lock the
+        #    specification clauses (`head`, `suit`, `seat`, `take`,
+        #    `like`, `have`, `lead`, `land`, `fall`, `hold`, `lack`,
+        #    `mark`, `base`, plus legacy `show` goals) separately
+        #    from agent-editable proof tactics. Also emit explicit
+        #    `::axiom::` keys whenever `axiom`, `mark axiom`,
+        #    `mark base`, or `base true` is present.
+        case is-spec-declaration-head(top-head)
+          flex declaration-name, cst-second-word(top)
 
-            fork test, is-equal(rule-name, '')
-              hold
-                save rule-name, 'rule_{rule-counter}'
+          case is-equal(declaration-name, '')
+            save declaration-name, '{top-head}_{declaration-counter}'
 
-            save rule-counter, add(rule-counter, 1)
-            flex statement-parts, like list, like text
+          save declaration-counter, add(declaration-counter, 1)
+
+          flex statement-parts, like list, like text
+            make list
+
+          statement-parts.push('{top-head}:{declaration-name}')
+
+          flex has-hold-goal, false
+          flex is-axiom-declaration, is-equal(top-head, 'axiom')
+
+          sift top
+            case group
+              take nodes, name declaration-nodes
+              flex scan-index, 2
+
+              walk case, is-below(scan-index, declaration-nodes.length)
+                firm scanned-child, declaration-nodes.get(scan-index)
+
+                case is-bare-hold-goal-node(scanned-child)
+                  save has-hold-goal, true
+
+                case is-axiom-marker-node(scanned-child)
+                  save is-axiom-declaration, true
+
+                save scan-index, add(scan-index, 1)
+
+              flex child-index, 2
+
+              walk case, is-below(child-index, declaration-nodes.length)
+                firm child, declaration-nodes.get(child-index)
+                firm child-head, cst-node-head(child)
+
+                fork
+                  case is-rule-spec-clause(child-head)
+                    statement-parts.push(cst-canonical-node(child))
+                  case is-equal(child-head, 'show')
+                    firm show-second, cst-second-word(child)
+                    firm is-legacy-show-goal
+                      or
+                        not(has-hold-goal)
+                        is-equal(show-second, 'hold')
+                        is-equal(show-second, 'miss')
+
+                    case is-legacy-show-goal
+                      statement-parts.push(cst-canonical-node(child))
+                  miss
+                    void
+
+                save child-index, add(child-index, 1)
+
+            miss
+              void
+
+          firm declaration-digest, digest-sha256-text(join(statement-parts, '|'))
+          firm declaration-key, '{file-path}::{top-head}::{declaration-name}'
+
+          sink.entries.set(declaration-key, declaration-digest)
+
+          firm needs-axiom-entry
+            and
+              is-axiom-declaration
+              is-unequal(top-head, 'axiom')
+
+          case needs-axiom-entry
+            firm axiom-key, '{file-path}::axiom::{declaration-name}'
+
+            sink.entries.set(axiom-key, declaration-digest)
+
+        # 2. Standalone top-level `mark axiom` / `mark base` / `base true`
+        case is-axiom-marker-node(top)
+          firm standalone-key, '{file-path}::axiom::mark-{standalone-axiom-counter}'
+
+          sink.entries.set(standalone-key, digest-sha256-text(cst-canonical-node(top)))
+          save standalone-axiom-counter, add(standalone-axiom-counter, 1)
+
+        # 3. Forms: lock field, slot, variant case, type parameter,
+        #    mark shapes, and Term 4.0 / legacy invariants
+        #    (`lead`/`land`/`have`/`must`/`hold`) separately from
+        #    `wear` method implementation bodies.
+        case is-equal(top-head, 'form')
+          firm form-name, cst-second-word(top)
+
+          case is-unequal(form-name, '')
+            flex shape-parts, like list, like text
               make list
 
-            statement-parts.push('rule:{rule-name}')
+            shape-parts.push('form:{form-name}')
+
+            flex invariant-index, 0
 
             sift top
               case group
-                take nodes, name rule-nodes
+                take nodes, name form-nodes
                 flex child-index, 2
 
-                walk test
-                  hook test, is-below(child-index, rule-nodes.length)
-                  hook hold
-                    firm child, get(rule-nodes, child-index)
-                    firm child-head, cst-node-head(child)
+                walk case, is-below(child-index, form-nodes.length)
+                  firm child, form-nodes.get(child-index)
+                  firm child-head, cst-node-head(child)
 
-                    fork test, is-rule-spec-clause(child-head)
-                      hold
-                        statement-parts.push(cst-canonical-node(child))
+                  fork
+                    case is-form-shape-clause(child-head)
+                      shape-parts.push(cst-canonical-node(child))
+                    case is-form-invariant-clause(child-head)
+                      firm canonical-invariant, cst-canonical-node(child)
 
-                    save child-index, add(child-index, 1)
+                      shape-parts.push(canonical-invariant)
 
-              miss firm no-rule-group, 0
+                      firm invariant-key
+                        '{file-path}::form::{form-name}::invariant[{invariant-index}]'
 
-            firm key, '{file-path}::rule::{rule-name}'
-            save sink.entries.{key}, digest-sha256-text(join(statement-parts, '|'))
+                      sink.entries.set(invariant-key, digest-sha256-text(canonical-invariant))
+                      save invariant-index, add(invariant-index, 1)
+                    miss
+                      void
 
-        # 2. Forms: lock field, slot, variant case, type parameter, and mark shapes
-        #    separately from `wear` method implementation bodies
-        fork test, is-equal(top-head, 'form')
-          hold
-            firm form-name, cst-second-word(top)
+                  save child-index, add(child-index, 1)
 
-            fork test, is-unequal(form-name, '')
-              hold
-                flex shape-parts, like list, like text
-                  make list
+              miss
+                void
 
-                shape-parts.push('form:{form-name}')
+            firm form-key, '{file-path}::form::{form-name}'
 
-                sift top
-                  case group
-                    take nodes, name form-nodes
-                    flex child-index, 2
+            sink.entries.set(form-key, digest-sha256-text(join(shape-parts, '|')))
 
-                    walk test
-                      hook test, is-below(child-index, form-nodes.length)
-                      hook hold
-                        firm child, get(form-nodes, child-index)
-                        firm child-head, cst-node-head(child)
+            case is-above(invariant-index, 0)
+              firm invariant-counts-key, '{file-path}::form::{form-name}::invariant-counts'
 
-                        fork test, is-form-shape-clause(child-head)
-                          hold
-                            shape-parts.push(cst-canonical-node(child))
+              sink.entries.set(invariant-counts-key, digest-sha256-text('invariants={invariant-index}'))
 
-                        save child-index, add(child-index, 1)
+        # 4. Tasks: lock task signature (`head`/`suit`/`take`/`slot`/
+        #    `like`/`need`/`mark`/`base`), every legacy (`have`/`must`/
+        #    `down`) and Term 4.0 (`lead`/`land`/`fall`/`hold` plus
+        #    nested `hold lead`/`hold land`/`hold fall`) contract
+        #    clause, exact clause counts, and any `mark axiom` /
+        #    `mark base` axiom marker separately from executable body
+        #    statements.
+        case is-equal(top-head, 'task')
+          flex task-name, cst-second-word(top)
 
-                  miss firm no-form-group, 0
+          case is-equal(task-name, '')
+            save task-name, 'anonymous'
 
-                firm key, '{file-path}::form::{form-name}'
-                save sink.entries.{key}, digest-sha256-text(join(shape-parts, '|'))
+          sift top
+            case group
+              take nodes, name task-nodes
+              flex signature-parts, like list, like text
+                make list
 
-        # 3. Tasks: lock task signature (`head`/`take`/`slot`/`like`/`need`/`mark`),
-        #    every `have`/`must`/`down` contract clause, AND the exact clause counts
-        #    separately from executable body statements
-        fork test, is-equal(top-head, 'task')
-          hold
-            flex task-name, cst-second-word(top)
+              signature-parts.push('task:{task-name}')
 
-            fork test, is-equal(task-name, '')
-              hold
-                save task-name, 'anonymous'
+              flex have-index, 0
+              flex must-index, 0
+              flex down-index, 0
+              flex lead-index, 0
+              flex land-index, 0
+              flex fall-index, 0
+              flex hold-index, 0
+              flex task-is-axiom, false
+              flex child-index, 2
 
-            sift top
-              case group
-                take nodes, name task-nodes
-                flex signature-parts, like list, like text
-                  make list
+              walk case, is-below(child-index, task-nodes.length)
+                firm child, task-nodes.get(child-index)
+                firm child-head, cst-node-head(child)
 
-                signature-parts.push('task:{task-name}')
+                case is-axiom-marker-node(child)
+                  save task-is-axiom, true
 
-                flex have-index, 0
-                flex must-index, 0
-                flex down-index, 0
-                flex child-index, 2
+                case is-task-signature-clause(child-head)
+                  signature-parts.push(cst-canonical-node(child))
 
-                walk test
-                  hook test, is-below(child-index, task-nodes.length)
-                  hook hold
-                    firm child, get(task-nodes, child-index)
-                    firm child-head, cst-node-head(child)
+                sift child-head
+                  case 'have'
+                    firm have-key, '{file-path}::task::{task-name}::have[{have-index}]'
 
-                    fork test, is-task-signature-clause(child-head)
-                      hold
-                        signature-parts.push(cst-canonical-node(child))
+                    sink.entries.set(have-key, digest-sha256-text(cst-canonical-node(child)))
+                    save have-index, add(have-index, 1)
 
-                    fork test, is-equal(child-head, 'have')
-                      hold
-                        firm key, '{file-path}::task::{task-name}::have[{have-index}]'
-                        save sink.entries.{key}
-                          digest-sha256-text(cst-canonical-node(child))
-                        save have-index, add(have-index, 1)
+                  case 'must'
+                    firm must-key, '{file-path}::task::{task-name}::must[{must-index}]'
 
-                    fork test, is-equal(child-head, 'must')
-                      hold
-                        firm key, '{file-path}::task::{task-name}::must[{must-index}]'
-                        save sink.entries.{key}
-                          digest-sha256-text(cst-canonical-node(child))
-                        save must-index, add(must-index, 1)
+                    sink.entries.set(must-key, digest-sha256-text(cst-canonical-node(child)))
+                    save must-index, add(must-index, 1)
 
-                    fork test, is-equal(child-head, 'down')
-                      hold
-                        firm key, '{file-path}::task::{task-name}::down[{down-index}]'
-                        save sink.entries.{key}
-                          digest-sha256-text(cst-canonical-node(child))
-                        save down-index, add(down-index, 1)
+                  case 'down'
+                    firm down-key, '{file-path}::task::{task-name}::down[{down-index}]'
 
-                    save child-index, add(child-index, 1)
+                    sink.entries.set(down-key, digest-sha256-text(cst-canonical-node(child)))
+                    save down-index, add(down-index, 1)
 
-                firm signature-key, '{file-path}::task::{task-name}::signature'
-                save sink.entries.{signature-key}
-                  digest-sha256-text(join(signature-parts, '|'))
-                firm counts-key, '{file-path}::task::{task-name}::contract-counts'
-                save sink.entries.{counts-key}
-                  digest-sha256-text 'have={have-index}|must={must-index}|down={down-index}'
+                  case 'lead'
+                    firm lead-key, '{file-path}::task::{task-name}::lead[{lead-index}]'
 
-              miss save task-name, task-name
+                    sink.entries.set(lead-key, digest-sha256-text(cst-canonical-node(child)))
+                    save lead-index, add(lead-index, 1)
+
+                  case 'land'
+                    firm land-key, '{file-path}::task::{task-name}::land[{land-index}]'
+
+                    sink.entries.set(land-key, digest-sha256-text(cst-canonical-node(child)))
+                    save land-index, add(land-index, 1)
+
+                  case 'fall'
+                    firm fall-key, '{file-path}::task::{task-name}::fall[{fall-index}]'
+
+                    sink.entries.set(fall-key, digest-sha256-text(cst-canonical-node(child)))
+                    save fall-index, add(fall-index, 1)
+
+                  case 'hold'
+                    sift child
+                      case group
+                        take nodes, name hold-nodes
+
+                        flex handled-nested-hold, false
+
+                        case is-above(hold-nodes.length, 1)
+                          firm second-node, hold-nodes.get(1)
+                          firm second-head, cst-node-head(second-node)
+
+                          fork
+                            case and(is-plain-word-node(second-node), is-hold-subclause-keyword(second-head))
+                              save handled-nested-hold, true
+
+                              sift second-head
+                                case 'lead'
+                                  firm hold-lead-key, '{file-path}::task::{task-name}::lead[{lead-index}]'
+
+                                  sink.entries.set(hold-lead-key, digest-sha256-text(cst-canonical-node(child)))
+                                  save lead-index, add(lead-index, 1)
+
+                                case 'land'
+                                  firm hold-land-key, '{file-path}::task::{task-name}::land[{land-index}]'
+
+                                  sink.entries.set(hold-land-key, digest-sha256-text(cst-canonical-node(child)))
+                                  save land-index, add(land-index, 1)
+
+                                case 'fall'
+                                  firm hold-fall-key, '{file-path}::task::{task-name}::fall[{fall-index}]'
+
+                                  sink.entries.set(hold-fall-key, digest-sha256-text(cst-canonical-node(child)))
+                                  save fall-index, add(fall-index, 1)
+
+                                miss
+                                  firm hold-halt-key, '{file-path}::task::{task-name}::hold[{hold-index}]'
+
+                                  sink.entries.set(hold-halt-key, digest-sha256-text(cst-canonical-node(child)))
+                                  save hold-index, add(hold-index, 1)
+
+                            miss
+                              flex all-subclauses, true
+                              flex sub-check-index, 1
+
+                              walk case, is-below(sub-check-index, hold-nodes.length)
+                                firm sub-node, hold-nodes.get(sub-check-index)
+                                firm sub-head, cst-node-head(sub-node)
+
+                                case not(is-hold-subclause-keyword(sub-head))
+                                  save all-subclauses, false
+
+                                save sub-check-index, add(sub-check-index, 1)
+
+                              case all-subclauses
+                                save handled-nested-hold, true
+
+                                flex sub-index, 1
+
+                                walk case, is-below(sub-index, hold-nodes.length)
+                                  firm sub-node, hold-nodes.get(sub-index)
+                                  firm sub-head, cst-node-head(sub-node)
+
+                                  sift sub-head
+                                    case 'lead'
+                                      firm nested-lead-key, '{file-path}::task::{task-name}::lead[{lead-index}]'
+
+                                      sink.entries.set(nested-lead-key, digest-sha256-text(cst-canonical-node(sub-node)))
+                                      save lead-index, add(lead-index, 1)
+
+                                    case 'land'
+                                      firm nested-land-key, '{file-path}::task::{task-name}::land[{land-index}]'
+
+                                      sink.entries.set(nested-land-key, digest-sha256-text(cst-canonical-node(sub-node)))
+                                      save land-index, add(land-index, 1)
+
+                                    case 'fall'
+                                      firm nested-fall-key, '{file-path}::task::{task-name}::fall[{fall-index}]'
+
+                                      sink.entries.set(nested-fall-key, digest-sha256-text(cst-canonical-node(sub-node)))
+                                      save fall-index, add(fall-index, 1)
+
+                                    miss
+                                      firm nested-hold-key, '{file-path}::task::{task-name}::hold[{hold-index}]'
+
+                                      sink.entries.set(nested-hold-key, digest-sha256-text(cst-canonical-node(sub-node)))
+                                      save hold-index, add(hold-index, 1)
+
+                                  save sub-index, add(sub-index, 1)
+
+                        case not(handled-nested-hold)
+                          firm bare-hold-key, '{file-path}::task::{task-name}::hold[{hold-index}]'
+
+                          sink.entries.set(bare-hold-key, digest-sha256-text(cst-canonical-node(child)))
+                          save hold-index, add(hold-index, 1)
+
+                      miss
+                        firm leaf-hold-key, '{file-path}::task::{task-name}::hold[{hold-index}]'
+
+                        sink.entries.set(leaf-hold-key, digest-sha256-text(cst-canonical-node(child)))
+                        save hold-index, add(hold-index, 1)
+
+                  miss
+                    void
+
+                save child-index, add(child-index, 1)
+
+              firm signature-digest, digest-sha256-text(join(signature-parts, '|'))
+              firm signature-key, '{file-path}::task::{task-name}::signature'
+
+              sink.entries.set(signature-key, signature-digest)
+
+              firm counts-key, '{file-path}::task::{task-name}::contract-counts'
+              firm counts-payload
+                'have={have-index}|must={must-index}|down={down-index}|lead={lead-index}|land={land-index}|fall={fall-index}|hold={hold-index}'
+
+              sink.entries.set(counts-key, digest-sha256-text(counts-payload))
+
+              case task-is-axiom
+                firm task-axiom-key, '{file-path}::axiom::{task-name}'
+
+                sink.entries.set(task-axiom-key, signature-digest)
+
+            miss
+              void
 
 task extract-spec-hashes
   take file-sources
@@ -1530,7 +1834,9 @@ task extract-spec-hashes
     like text
     like text
 
-  firm sink, make spec-hash-sink, bind entries, make hash
+  firm sink
+    make spec-hash-sink
+      bind entries, make hash
 
   walk sort-text-list(file-sources.keys())
     take file-path
@@ -1647,7 +1953,7 @@ task build-spec-lock-manifest
       bind lean-definition-hashes, lean-definition-hashes
       bind theorem-signatures, theorem-signatures
 
-task verify-spec-lock
+task verify-spec-lock-with-policy, mark private
   take lock-json, like text
   take live-file-sources
     like hash
@@ -1661,6 +1967,7 @@ task verify-spec-lock
     like hash
       like text
       like text
+  take require-strict, like boolean
   like spec-lock-verdict
 
   flex drifts, like list, like text
@@ -1677,16 +1984,16 @@ task verify-spec-lock
     take problem
     save parse-ok, false
 
-  fork test, or(not(parse-ok), not(is-object(parsed)))
-    hold
-      drifts.push('invalid spec-lock manifest JSON')
+  case or(not(parse-ok), not(is-object(parsed)))
+    drifts.push('invalid spec-lock manifest JSON')
 
-      back
-        make spec-lock-verdict
-          bind ok, false
-          bind locked-count, 0
-          bind checked-count, 0
-          bind drifts, drifts
+    back
+      make spec-lock-verdict
+        bind ok, false
+        bind locked-count, 0
+        bind checked-count, 0
+        bind drifts, drifts
+        bind unlocked-count, 0
 
   firm locked-specs, decode-text-map(get-field(parsed, 'specHashes'))
   firm locked-definitions, decode-text-map(get-field(parsed, 'leanDefinitionHashes'))
@@ -1694,18 +2001,18 @@ task verify-spec-lock
   firm locked-immutable, decode-text-map(get-field(parsed, 'immutableFileHashes'))
   firm claimed-digest-value, get-field(parsed, 'lockDigest')
 
-  fork test, is-text(claimed-digest-value)
-    hold
+  fork
+    case is-text(claimed-digest-value)
       firm claimed-digest, as-text(claimed-digest-value)
       firm expected-digest
-        compute-spec-lock-digest locked-specs
-          locked-definitions
-          locked-signatures
-          locked-immutable
+        compute-spec-lock-digest
+          bind spec-hashes, locked-specs
+          bind lean-definition-hashes, locked-definitions
+          bind theorem-signatures, locked-signatures
+          bind immutable-file-hashes, locked-immutable
 
-      fork test, is-unequal(claimed-digest, expected-digest)
-        hold
-          drifts.push 'spec-lock digest mismatch: claimed {claimed-digest}, recomputed {expected-digest}'
+      case is-unequal(claimed-digest, expected-digest)
+        drifts.push('spec-lock digest mismatch: claimed {claimed-digest}, recomputed {expected-digest}')
     miss
       drifts.push('spec-lock manifest is missing lockDigest')
 
@@ -1713,80 +2020,122 @@ task verify-spec-lock
 
   flex locked-count, 0
   flex checked-count, 0
+  flex unlocked-count, 0
 
-  # 1. Human-owned `have` / `must` / `down` / `rule` / task signature / form shape AST hashes
+  # 1. Human-owned legacy & Term 4.0 contract, invariant, rule,
+  #    claim, theorem, axiom, task signature, and form shape hashes
   walk sort-text-list(locked-specs.keys())
     take key
+
     save locked-count, add(locked-count, 1)
     save checked-count, add(checked-count, 1)
     firm expected, locked-specs.get(key)
 
-    fork test, not(live-specs.has(key))
-      hold
+    fork
+      case not(live-specs.has(key))
         drifts.push('spec missing: {key}')
       miss
         firm actual, live-specs.get(key)
 
-        fork test, is-unequal(actual, expected)
-          hold
-            drifts.push('spec drift on {key}: expected {expected}, got {actual}')
+        case is-unequal(actual, expected)
+          drifts.push('spec drift on {key}: expected {expected}, got {actual}')
 
-  # 2. Human-owned immutable file digests (separate from agent-editable proof bodies)
+  # 2. Human-owned immutable file digests (separate from
+  #    agent-editable proof bodies)
   walk sort-text-list(locked-immutable.keys())
     take file-path
+
     save locked-count, add(locked-count, 1)
     save checked-count, add(checked-count, 1)
     firm expected, locked-immutable.get(file-path)
 
-    fork test, not(live-file-sources.has(file-path))
-      hold
+    fork
+      case not(live-file-sources.has(file-path))
         drifts.push('immutable spec file missing: {file-path}')
       miss
         firm normalized, replace-all(live-file-sources.get(file-path), '\r', '')
         firm actual, digest-sha256-text(normalized)
 
-        fork test, is-unequal(actual, expected)
-          hold
-            drifts.push 'immutable spec file drift on {file-path}: expected {expected}, got {actual}'
+        case is-unequal(actual, expected)
+          drifts.push('immutable spec file drift on {file-path}: expected {expected}, got {actual}')
 
   # 3. Lean definition SHA-256 hashes
   walk sort-text-list(locked-definitions.keys())
     take key
+
     save locked-count, add(locked-count, 1)
     save checked-count, add(checked-count, 1)
     firm expected, locked-definitions.get(key)
 
-    fork test, not(live-lean-definition-hashes.has(key))
-      hold
+    fork
+      case not(live-lean-definition-hashes.has(key))
         drifts.push('lean definition missing: {key}')
       miss
         firm actual, live-lean-definition-hashes.get(key)
 
-        fork test, is-unequal(actual, expected)
-          hold
-            drifts.push 'lean definition hash drift on {key}: expected {expected}, got {actual}'
+        case is-unequal(actual, expected)
+          drifts.push('lean definition hash drift on {key}: expected {expected}, got {actual}')
 
   # 4. Theorem signature locks
   walk sort-text-list(locked-signatures.keys())
     take key
+
     save locked-count, add(locked-count, 1)
     save checked-count, add(checked-count, 1)
     firm expected, locked-signatures.get(key)
 
-    fork test, not(live-theorem-signatures.has(key))
-      hold
+    fork
+      case not(live-theorem-signatures.has(key))
         drifts.push('theorem signature missing: {key}')
       miss
         firm actual, live-theorem-signatures.get(key)
 
-        fork test, is-unequal(actual, expected)
-          hold
-            drifts.push 'theorem signature drift on {key}: expected "{expected}", got "{actual}"'
+        case is-unequal(actual, expected)
+          drifts.push('theorem signature drift on {key}: expected "{expected}", got "{actual}"')
 
-  # 5. Refuse empty expected lock sets (fail-closed)
-  fork test, is-equal(locked-count, 0)
-    hold
-      drifts.push 'spec-lock manifest contains an empty expected lock set (0 locked items)'
+  # 5. Reject newly introduced unlocked axioms unconditionally,
+  #    and reject any newly introduced unlocked spec under strict
+  #    spec-lock verification
+  walk sort-text-list(live-specs.keys())
+    take key
+
+    case not(locked-specs.has(key))
+      firm is-axiom-key, contains(key, '::axiom::')
+
+      fork
+        case is-axiom-key
+          save unlocked-count, add(unlocked-count, 1)
+          save checked-count, add(checked-count, 1)
+          drifts.push('unlocked axiom introduced: {key}')
+        case require-strict
+          save unlocked-count, add(unlocked-count, 1)
+          save checked-count, add(checked-count, 1)
+          drifts.push('unlocked spec introduced: {key}')
+        miss
+          void
+
+  # 6. Under strict mode, also flag unlocked Lean definitions and
+  #    theorem signatures not present in the lockfile
+  case require-strict
+    walk sort-text-list(live-lean-definition-hashes.keys())
+      take key
+
+      case not(locked-definitions.has(key))
+        save unlocked-count, add(unlocked-count, 1)
+        save checked-count, add(checked-count, 1)
+        drifts.push('unlocked lean definition introduced: {key}')
+
+    walk sort-text-list(live-theorem-signatures.keys())
+      take key
+
+      case not(locked-signatures.has(key))
+        save unlocked-count, add(unlocked-count, 1)
+        save checked-count, add(checked-count, 1)
+        drifts.push('unlocked theorem signature introduced: {key}')
+
+  # 7. Refuse empty expected lock sets (fail-closed)
+  case is-equal(locked-count, 0)
+    drifts.push('spec-lock manifest contains an empty expected lock set (0 locked items)')
 
   back
     make spec-lock-verdict
@@ -1794,6 +2143,58 @@ task verify-spec-lock
       bind locked-count, locked-count
       bind checked-count, checked-count
       bind drifts, drifts
+      bind unlocked-count, unlocked-count
+
+task verify-spec-lock
+  take lock-json, like text
+  take live-file-sources
+    like hash
+      like text
+      like text
+  take live-lean-definition-hashes
+    like hash
+      like text
+      like text
+  take live-theorem-signatures
+    like hash
+      like text
+      like text
+  like spec-lock-verdict
+
+  back
+    verify-spec-lock-with-policy
+      bind lock-json, lock-json
+      bind live-file-sources, live-file-sources
+      bind live-lean-definition-hashes, live-lean-definition-hashes
+      bind live-theorem-signatures, live-theorem-signatures
+      bind require-strict, false
+
+# Strict spec-lock verifier that additionally flags any newly
+# introduced unlocked spec, axiom, Lean definition, or theorem
+# signature not present in the lockfile
+task verify-spec-lock-strict
+  take lock-json, like text
+  take live-file-sources
+    like hash
+      like text
+      like text
+  take live-lean-definition-hashes
+    like hash
+      like text
+      like text
+  take live-theorem-signatures
+    like hash
+      like text
+      like text
+  like spec-lock-verdict
+
+  back
+    verify-spec-lock-with-policy
+      bind lock-json, lock-json
+      bind live-file-sources, live-file-sources
+      bind live-lean-definition-hashes, live-lean-definition-hashes
+      bind live-theorem-signatures, live-theorem-signatures
+      bind require-strict, true
 
 # ---- Redactable Proof Bundles (Zero-Disclosure External Replay) ----
 #

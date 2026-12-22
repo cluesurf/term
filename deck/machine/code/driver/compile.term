@@ -29,6 +29,9 @@ load @term/base/bytes
   find from-text
   find length, name bytes-length
 
+load @term/base/clock
+  find read-nanoseconds
+
 load @term/base/list
   find list
 
@@ -62,8 +65,10 @@ load ../lir/legalize
   find legalize-function
 
 load ../lir/abi
+  find compute-max-outgoing-arg-slots
   find lower-abi-prologue-epilogue
   find plan-function-frame
+  find rewrite-mutual-tail-calls
 
 load ../regalloc/linear-scan
   find alloc-result
@@ -106,6 +111,10 @@ load ../emit/pe
   find pe-subsystem
   find verify-pe-headers
 
+load ../emit/slots
+  find rebase-slot-table
+  find slot-table
+
 load ../wasm/profile
   find wasm-target-profile
 
@@ -133,10 +142,59 @@ load ./emit-x86-64
   find x64-os-kind
 
 # ---- public compiler option & result forms ----
-# Configuration controlling target triple, register-allocation
-# tier, entry symbol, assembly text generation, hot-patch slot
-# padding, tiny static PIE ELF emission, and optional two-axis
-# compiler specialization profile.
+# Compilation speed vs optimization mode:
+# - `fast` (Tier 0 TPDE-style single-pass dev mode): skips
+#   expensive TIR optimization passes (SROA-loop, GVN, loop-opt,
+#   vectorization) and Tier-1 coalescing, running lean linear-time
+#   selection + linear-scan regalloc + direct encoding.
+# - `release` (Tier 1 full optimization pipeline): runs full
+#   Region-SSA optimizations and Tier-1 coalescing allocation.
+form compile-mode
+  case fast
+  case release
+
+# Per-phase microsecond telemetry captured during one native
+# compilation run.
+form compile-timing
+  link optimize-microseconds, like number
+  link select-microseconds, like number
+  link allocate-microseconds, like number
+  link emit-microseconds, like number
+  link link-microseconds, like number
+  link total-microseconds, like number
+
+# Return a zeroed `compile-timing` record.
+task empty-compile-timing
+  like compile-timing
+
+  back
+    make compile-timing
+      bind optimize-microseconds, 0
+      bind select-microseconds, 0
+      bind allocate-microseconds, 0
+      bind emit-microseconds, 0
+      bind link-microseconds, 0
+      bind total-microseconds, 0
+
+# Parse a CLI mode flag string (`fast`/`dev`/`debug` vs
+# `release`/`opt`) into a typed `compile-mode`.
+task compile-mode-from-name
+  take mode-name, like text
+  like compile-mode
+
+  sift mode-name
+    case 'fast'
+      back make compile-mode.fast
+    case 'dev'
+      back make compile-mode.fast
+    case 'debug'
+      back make compile-mode.fast
+    miss back make compile-mode.release
+
+# Configuration controlling target triple, compile mode,
+# register-allocation tier, entry symbol, assembly text
+# generation, hot-patch slot padding, tiny static PIE ELF
+# emission, and optional two-axis compiler specialization profile.
 form machine-compile-options
   link target-name, like text
     fall 'aarch64-darwin'
@@ -159,6 +217,9 @@ form machine-compile-options
   link profile, like maybe, like compiler-profile
     fall make none
 
+  link mode, like compile-mode
+    fall make compile-mode.release
+
 # Complete output of a native machine compilation run.
 form machine-compile-result
   link ok, like boolean
@@ -170,6 +231,12 @@ form machine-compile-result
   link proof-elided-checks, like number
   link audit-passed, like boolean
   link diagnostics, like list, like text
+
+  link timing, like compile-timing
+    fall empty-compile-timing()
+
+  link slot-table, like maybe, like slot-table
+    fall make none
 
 # Construct default `machine-compile-options` for `target-name`.
 task default-machine-compile-options
@@ -188,6 +255,48 @@ task default-machine-compile-options
       bind hot-patch-slots, false
       bind tiny-elf, false
       bind profile, no-profile
+      bind mode, make compile-mode.release
+
+# Construct TPDE-style fast single-pass dev `machine-compile-options`
+# (`--mode fast`, Tier 0 LSRA, hot-patch slots enabled, assembly
+# printing disabled for minimum latency).
+task fast-machine-compile-options
+  take target-name, like text
+  like machine-compile-options
+
+  firm no-profile, like maybe, like compiler-profile
+    make none
+
+  back
+    make machine-compile-options
+      bind target-name, target-name
+      bind tier, 0
+      bind entry-name, 'main'
+      bind emit-asm, false
+      bind hot-patch-slots, true
+      bind tiny-elf, false
+      bind profile, no-profile
+      bind mode, make compile-mode.fast
+
+# Construct full release-mode `machine-compile-options`
+# (`--mode release`, Tier 1 coalescing regalloc).
+task release-machine-compile-options
+  take target-name, like text
+  like machine-compile-options
+
+  firm no-profile, like maybe, like compiler-profile
+    make none
+
+  back
+    make machine-compile-options
+      bind target-name, target-name
+      bind tier, 1
+      bind entry-name, 'main'
+      bind emit-asm, true
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+      bind profile, no-profile
+      bind mode, make compile-mode.release
 
 # Construct `machine-compile-options` specialized with an
 # explicit two-axis `compiler-profile`.
@@ -205,12 +314,79 @@ task compile-options-with-profile
       bind hot-patch-slots, false
       bind tiny-elf, false
       bind profile, make some, bind value, profile
+      bind mode, make compile-mode.release
 
 # ---- internal helpers ----
+task elapsed-microseconds-since, mark private
+  take start-ns, like number
+  like number
+
+  firm diff, subtract(read-nanoseconds(), start-ns)
+
+  case is-below(diff, 0)
+    back 0
+
+  back divide(diff, 1000)
+
+task is-fast-compile-mode, mark private
+  take mode, like compile-mode
+  like boolean
+
+  sift mode
+    case fast
+      back true
+    case release
+      back false
+
+task rebase-maybe-slot-table, mark private
+  take raw-table, like maybe, like slot-table
+  take file-offset-delta, like number
+  take virtual-address-delta, like number
+  like maybe, like slot-table
+
+  sift raw-table
+    case some
+      take value, name table
+      firm rebased
+        rebase-slot-table
+          bind table, table
+          bind file-offset-delta, file-offset-delta
+          bind virtual-address-delta, virtual-address-delta
+
+      back make some, bind value, rebased
+
+    case none
+      firm empty-table, like maybe, like slot-table
+        make none
+
+      back empty-table
+
+task with-compile-timing, mark private
+  take result, like machine-compile-result
+  take timing, like compile-timing
+  like machine-compile-result
+
+  back
+    make machine-compile-result
+      bind ok, result.ok
+      bind binary, result.binary
+      bind assembly, result.assembly
+      bind entry-symbol, result.entry-symbol
+      bind code-size, result.code-size
+      bind binary-size, result.binary-size
+      bind proof-elided-checks, result.proof-elided-checks
+      bind audit-passed, result.audit-passed
+      bind diagnostics, result.diagnostics
+      bind timing, timing
+      bind slot-table, result.slot-table
+
 task make-error-result, mark private
   take diagnostics, like list, like text
   take proof-elided, like number
   like machine-compile-result
+
+  firm no-slots, like maybe, like slot-table
+    make none
 
   back
     make machine-compile-result
@@ -223,11 +399,14 @@ task make-error-result, mark private
       bind proof-elided-checks, proof-elided
       bind audit-passed, false
       bind diagnostics, diagnostics
+      bind timing, empty-compile-timing()
+      bind slot-table, no-slots
 
-# Run legalization, ABI parameter/return lowering, and Tier 0/1
-# register allocation over every function in `lir-mod`, failing
-# closed if any interference conflict or clobber violation
-# occurs.
+# Run legalization, mutual tail-call rewriting, exact outgoing
+# stack-argument planning, ABI parameter/return lowering, and
+# Tier 0/1 register allocation over every function in `lir-mod`,
+# failing closed if any interference conflict or clobber
+# violation occurs.
 task allocate-lir-module
   mark private
   mark roam
@@ -245,19 +424,21 @@ task allocate-lir-module
     take func
 
     firm leg-res, legalize-function(func, target)
+    firm tco-fn, rewrite-mutual-tail-calls(leg-res.function, target)
+    firm outgoing-slots, compute-max-outgoing-arg-slots(tco-fn, target)
     flex empty-callee, make list
 
     firm frame-plan
       plan-function-frame
-        bind func, leg-res.function
+        bind func, tco-fn
         bind target, target
         bind used-regs, empty-callee
         bind spill-slots, 0
-        bind outgoing-arg-slots, 0
+        bind outgoing-arg-slots, outgoing-slots
         bind zero-page-base, 0
 
     firm abi-fn
-      lower-abi-prologue-epilogue(leg-res.function, target, frame-plan)
+      lower-abi-prologue-epilogue(tco-fn, target, frame-plan)
 
     flex alloc, allocate-linear-scan(abi-fn, target)
 
@@ -415,6 +596,13 @@ task link-a64-macho
       audit.passed
       is-equal(diagnostics.length, 0)
 
+  firm text-file-offset, subtract(macho-res.entry-file-offset, emitted.entry-offset)
+  firm rebased-slots
+    rebase-maybe-slot-table
+      bind raw-table, emitted.slot-table
+      bind file-offset-delta, text-file-offset
+      bind virtual-address-delta, macho-res.text-virtual-address
+
   back
     make machine-compile-result
       bind ok, passed
@@ -426,6 +614,8 @@ task link-a64-macho
       bind proof-elided-checks, proof-elided
       bind audit-passed, and(sig-ok, audit.passed)
       bind diagnostics, diagnostics
+      bind timing, empty-compile-timing()
+      bind slot-table, rebased-slots
 
 # Convert AArch64 emitted symbols & relocations and wrap into a
 # strict W^X or tiny static PIE Linux AArch64 ELF64 executable.
@@ -529,6 +719,19 @@ task link-a64-elf
 
   firm passed, and(audit-ok, is-equal(diagnostics.length, 0))
 
+  firm elf-text-file-offset
+    fork
+      case tiny-elf
+        subtract(elf-res.text-address, 4194304)
+      miss
+        4096
+
+  firm rebased-slots
+    rebase-maybe-slot-table
+      bind raw-table, emitted.slot-table
+      bind file-offset-delta, elf-text-file-offset
+      bind virtual-address-delta, elf-res.text-address
+
   back
     make machine-compile-result
       bind ok, passed
@@ -540,6 +743,8 @@ task link-a64-elf
       bind proof-elided-checks, proof-elided
       bind audit-passed, audit-ok
       bind diagnostics, diagnostics
+      bind timing, empty-compile-timing()
+      bind slot-table, rebased-slots
 
 # Convert x86-64 emitted symbols & relocations and wrap into a
 # strict W^X or tiny static PIE Linux x86-64 ELF64 executable.
@@ -649,6 +854,19 @@ task link-x64-elf
 
   firm passed, and(audit-ok, is-equal(diagnostics.length, 0))
 
+  firm elf-text-file-offset
+    fork
+      case tiny-elf
+        subtract(elf-res.text-address, 4194304)
+      miss
+        4096
+
+  firm rebased-slots
+    rebase-maybe-slot-table
+      bind raw-table, emitted.slot-table
+      bind file-offset-delta, elf-text-file-offset
+      bind virtual-address-delta, elf-res.text-address
+
   back
     make machine-compile-result
       bind ok, passed
@@ -660,6 +878,8 @@ task link-x64-elf
       bind proof-elided-checks, proof-elided
       bind audit-passed, audit-ok
       bind diagnostics, diagnostics
+      bind timing, empty-compile-timing()
+      bind slot-table, rebased-slots
 
 # Convert x86-64 emitted symbols & relocations and wrap into a
 # signed macOS x86-64 Mach-O executable.
@@ -758,6 +978,13 @@ task link-x64-macho
       audit.passed
       is-equal(diagnostics.length, 0)
 
+  firm text-file-offset, subtract(macho-res.entry-file-offset, emitted.entry-offset)
+  firm rebased-slots
+    rebase-maybe-slot-table
+      bind raw-table, emitted.slot-table
+      bind file-offset-delta, text-file-offset
+      bind virtual-address-delta, macho-res.text-virtual-address
+
   back
     make machine-compile-result
       bind ok, passed
@@ -769,6 +996,8 @@ task link-x64-macho
       bind proof-elided-checks, proof-elided
       bind audit-passed, and(sig-ok, audit.passed)
       bind diagnostics, diagnostics
+      bind timing, empty-compile-timing()
+      bind slot-table, rebased-slots
 
 # Wrap pre-linked Windows x86-64 `.text` into a PE32+ executable
 # with a minimal `kernel32.dll` IAT and verify headers +
@@ -838,11 +1067,13 @@ task link-x64-pe
 # ---- public compilation entry points ----
 # Compile a Region-SSA `tir-module` end to end into a standalone
 # verified native executable (Mach-O, ELF64, or PE32+) plus
-# optional `.s` assembly.
+# optional `.s` assembly and per-phase microsecond telemetry.
 task compile-tir-to-machine, mark roam
   take mod, like tir-module
   take opts, like machine-compile-options
   like machine-compile-result
+
+  firm total-start-ns, read-nanoseconds()
 
   flex diagnostics, like list, like text
     make list
@@ -856,8 +1087,21 @@ task compile-tir-to-machine, mark roam
 
       back make-error-result(diagnostics, mod.elided-checks)
 
-  firm opt-res, optimize-tir-module-with-report(mod)
-  firm opt-mod, opt-res.module
+  firm fast-mode, is-fast-compile-mode(opts.mode)
+  firm opt-start-ns, read-nanoseconds()
+  flex opt-mod, mod
+
+  case not(fast-mode)
+    firm opt-res, optimize-tir-module-with-report(mod)
+    save opt-mod, opt-res.module
+
+  firm optimize-us
+    fork
+      case fast-mode
+        0
+      miss
+        elapsed-microseconds-since(opt-start-ns)
+
   firm proof-elided, opt-mod.elided-checks
 
   firm active-profile
@@ -885,6 +1129,7 @@ task compile-tir-to-machine, mark roam
       save diagnostics, diagnostics
 
   case is-equal(opts.target-name, 'wasm32')
+    firm emit-start-ns, read-nanoseconds()
     firm base-wasm-opts
       default-wasm-compile-options(make wasm-target-profile.wasm32-core)
 
@@ -901,8 +1146,13 @@ task compile-tir-to-machine, mark roam
         bind include-math-leaves, base-wasm-opts.include-math-leaves
         bind include-bump-allocator, base-wasm-opts.include-bump-allocator
         bind include-wasi-write, base-wasm-opts.include-wasi-write
+        bind release-mode, base-wasm-opts.release-mode
+        bind enable-gc, base-wasm-opts.enable-gc
+        bind dead-code-eliminate, base-wasm-opts.dead-code-eliminate
+        bind stackify-locals, base-wasm-opts.stackify-locals
 
     firm wasm-res, compile-tir-module-to-wasm(opt-mod, wasm-opts)
+    firm wasm-emit-us, elapsed-microseconds-since(emit-start-ns)
 
     walk wasm-res.diagnostics
       take message
@@ -910,6 +1160,17 @@ task compile-tir-to-machine, mark roam
       diagnostics.push(message)
 
     firm wasm-ok, and(wasm-res.ok, is-equal(diagnostics.length, 0))
+    firm wasm-timing
+      make compile-timing
+        bind optimize-microseconds, optimize-us
+        bind select-microseconds, 0
+        bind allocate-microseconds, 0
+        bind emit-microseconds, wasm-emit-us
+        bind link-microseconds, 0
+        bind total-microseconds, elapsed-microseconds-since(total-start-ns)
+
+    firm no-wasm-slots, like maybe, like slot-table
+      make none
 
     back
       make machine-compile-result
@@ -922,6 +1183,8 @@ task compile-tir-to-machine, mark roam
         bind proof-elided-checks, proof-elided
         bind audit-passed, wasm-ok
         bind diagnostics, diagnostics
+        bind timing, wasm-timing
+        bind slot-table, no-wasm-slots
 
   firm maybe-target, target-by-name(opts.target-name)
 
@@ -933,8 +1196,20 @@ task compile-tir-to-machine, mark roam
     case some
       take value, name target
 
+      firm select-start-ns, read-nanoseconds()
       firm lir-mod, select-tir-module-to-lir(opt-mod, target)
-      firm allocated, allocate-lir-module(lir-mod, opts.tier, diagnostics)
+      firm select-us, elapsed-microseconds-since(select-start-ns)
+
+      firm effective-tier
+        fork
+          case fast-mode
+            0
+          miss
+            opts.tier
+
+      firm alloc-start-ns, read-nanoseconds()
+      firm allocated, allocate-lir-module(lir-mod, effective-tier, diagnostics)
+      firm allocate-us, elapsed-microseconds-since(alloc-start-ns)
 
       fork test, is-above(diagnostics.length, 0)
         hold back make-error-result(diagnostics, proof-elided)
@@ -943,6 +1218,8 @@ task compile-tir-to-machine, mark roam
 
       sift opts.target-name
         case 'aarch64-darwin'
+          firm emit-start-ns, read-nanoseconds()
+
           firm emitted
             emit-a64-module
               bind functions, allocated
@@ -951,14 +1228,31 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back
+          firm emit-us, elapsed-microseconds-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+
+          firm linked
             link-a64-macho
               bind emitted, emitted
               bind rodata-bytes, rodata-bytes
               bind proof-elided, proof-elided
               bind diagnostics, diagnostics
 
+          firm link-us, elapsed-microseconds-since(link-start-ns)
+          firm timing
+            make compile-timing
+              bind optimize-microseconds, optimize-us
+              bind select-microseconds, select-us
+              bind allocate-microseconds, allocate-us
+              bind emit-microseconds, emit-us
+              bind link-microseconds, link-us
+              bind total-microseconds, elapsed-microseconds-since(total-start-ns)
+
+          back with-compile-timing(linked, timing)
+
         case 'aarch64-linux'
+          firm emit-start-ns, read-nanoseconds()
+
           firm emitted
             emit-a64-module
               bind functions, allocated
@@ -967,7 +1261,10 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back
+          firm emit-us, elapsed-microseconds-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+
+          firm linked
             link-a64-elf
               bind emitted, emitted
               bind rodata-bytes, rodata-bytes
@@ -975,8 +1272,21 @@ task compile-tir-to-machine, mark roam
               bind proof-elided, proof-elided
               bind diagnostics, diagnostics
 
+          firm link-us, elapsed-microseconds-since(link-start-ns)
+          firm timing
+            make compile-timing
+              bind optimize-microseconds, optimize-us
+              bind select-microseconds, select-us
+              bind allocate-microseconds, allocate-us
+              bind emit-microseconds, emit-us
+              bind link-microseconds, link-us
+              bind total-microseconds, elapsed-microseconds-since(total-start-ns)
+
+          back with-compile-timing(linked, timing)
+
         case 'x86-64-linux'
           firm os-linux, make x64-os-kind.linux
+          firm emit-start-ns, read-nanoseconds()
 
           firm emitted
             emit-x64-module
@@ -987,7 +1297,10 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back
+          firm emit-us, elapsed-microseconds-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+
+          firm linked
             link-x64-elf
               bind emitted, emitted
               bind rodata-bytes, rodata-bytes
@@ -995,8 +1308,21 @@ task compile-tir-to-machine, mark roam
               bind proof-elided, proof-elided
               bind diagnostics, diagnostics
 
+          firm link-us, elapsed-microseconds-since(link-start-ns)
+          firm timing
+            make compile-timing
+              bind optimize-microseconds, optimize-us
+              bind select-microseconds, select-us
+              bind allocate-microseconds, allocate-us
+              bind emit-microseconds, emit-us
+              bind link-microseconds, link-us
+              bind total-microseconds, elapsed-microseconds-since(total-start-ns)
+
+          back with-compile-timing(linked, timing)
+
         case 'x86-64-darwin'
           firm os-macos, make x64-os-kind.macos
+          firm emit-start-ns, read-nanoseconds()
 
           firm emitted
             emit-x64-module
@@ -1007,15 +1333,31 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back
+          firm emit-us, elapsed-microseconds-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+
+          firm linked
             link-x64-macho
               bind emitted, emitted
               bind rodata-bytes, rodata-bytes
               bind proof-elided, proof-elided
               bind diagnostics, diagnostics
 
+          firm link-us, elapsed-microseconds-since(link-start-ns)
+          firm timing
+            make compile-timing
+              bind optimize-microseconds, optimize-us
+              bind select-microseconds, select-us
+              bind allocate-microseconds, allocate-us
+              bind emit-microseconds, emit-us
+              bind link-microseconds, link-us
+              bind total-microseconds, elapsed-microseconds-since(total-start-ns)
+
+          back with-compile-timing(linked, timing)
+
         case 'x86-64-windows'
           firm os-win, make x64-os-kind.windows
+          firm emit-start-ns, read-nanoseconds()
 
           firm emitted
             emit-x64-module
@@ -1026,12 +1368,27 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back
+          firm emit-us, elapsed-microseconds-since(emit-start-ns)
+          firm link-start-ns, read-nanoseconds()
+
+          firm linked
             link-x64-pe
               bind emitted, emitted
               bind rodata-bytes, rodata-bytes
               bind proof-elided, proof-elided
               bind diagnostics, diagnostics
+
+          firm link-us, elapsed-microseconds-since(link-start-ns)
+          firm timing
+            make compile-timing
+              bind optimize-microseconds, optimize-us
+              bind select-microseconds, select-us
+              bind allocate-microseconds, allocate-us
+              bind emit-microseconds, emit-us
+              bind link-microseconds, link-us
+              bind total-microseconds, elapsed-microseconds-since(total-start-ns)
+
+          back with-compile-timing(linked, timing)
 
         miss
           diagnostics.push 'target "{opts.target-name}" does not have a native executable emitter wired in driver/compile'
