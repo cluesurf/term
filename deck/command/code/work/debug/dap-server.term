@@ -140,6 +140,15 @@ load ./time-travel
   find reverse-continue, name time-travel-reverse-continue
   find dap-stack-frames-response
 
+load @term/machine/emit/dwarf5
+  find dwarf5-bundle
+  find verify-dwarf5-bundle
+
+load ./dwarf-debug
+  find build-native-debugger-launch
+  find resolve-address-to-source
+  find resolve-source-to-address
+
 # ---- Public Forms ----
 form dap-frame-result
   link frames, like list, like text
@@ -296,6 +305,12 @@ form dap-session, mark shared
     fall ''
   link time-travel, like time-travel-log
     fall make-time-travel-log(10000)
+  link dwarf-bundle, like maybe, like dwarf5-bundle
+    fall make none
+  link dwarf-enabled, like boolean
+    fall false
+  link native-debugger, like text
+    fall 'lldb-dap'
 
 # ---- 1. DAP Content-Length Wire Framing ----
 task is-header-space, mark private
@@ -1714,6 +1729,19 @@ task make-dap-session
       bind trace-active, false
       bind trace, make-execution-trace(10000)
 
+# Attach a verified DWARF5 debug bundle to a native DAP session so
+# breakpoints and stack frames resolve directly against `.debug_line`
+# and `.debug_info`.
+task register-dap-dwarf5-bundle
+  take session, like dap-session
+  take bundle, like dwarf5-bundle
+  like void
+
+  save session.dwarf-bundle
+    make some
+      bind value, bundle
+  save session.dwarf-enabled, true
+
 # Load a JSONL execution trace into the DAP session and activate
 # trace projection.
 task load-dap-trace-jsonl
@@ -2086,7 +2114,17 @@ task handle-launch, mark private
     opt-json-text
       bind obj, args-obj
       bind key, 'target'
-      bind fallback, 'node'
+      bind fallback, session.target
+  firm dwarf-flag
+    opt-json-boolean
+      bind obj, args-obj
+      bind key, 'dwarf'
+      bind fallback, session.dwarf-enabled
+  firm chosen-debugger
+    opt-json-text
+      bind obj, args-obj
+      bind key, 'debugger'
+      bind fallback, session.native-debugger
   firm cwd
     opt-json-text
       bind obj, args-obj
@@ -2149,6 +2187,8 @@ task handle-launch, mark private
   save session.stop-on-entry, stop-entry
   save session.record-trace, record-trace
   save session.trace-file, trace-file-path
+  save session.dwarf-enabled, or(dwarf-flag, is-equal(target, 'native'))
+  save session.native-debugger, chosen-debugger
   save session.launched, true
 
   fork test, is-unequal(replay-dir, '')
@@ -2169,8 +2209,38 @@ task handle-launch, mark private
     miss
       save session.state, 'running'
 
-  fork test, is-equal(target, 'rust')
-    hold
+  fork
+    case is-equal(target, 'native')
+      firm native-spec
+        build-native-debugger-launch
+          bind binary-path, program
+          bind program-arguments, prog-args
+          bind preferred-debugger, chosen-debugger
+          bind stop-on-entry, stop-entry
+          bind dwarf-enabled, session.dwarf-enabled
+
+      flex native-cmd, like list, like text
+        make list
+
+      native-cmd.push(native-spec.executable)
+
+      walk native-spec.arguments
+        take adapter-argument
+
+        native-cmd.push(adapter-argument)
+
+      save session.launch-command, native-cmd
+
+      flex init-args, json-object()
+      save init-args, json-set(init-args, 'adapterID', json-text(native-spec.debugger))
+      build-lldb-dap-frame(session, 'initialize', init-args)
+
+      flex native-launch, json-object()
+      save native-launch, json-set(native-launch, 'program', json-text(program))
+      save native-launch, json-set(native-launch, 'stopOnEntry', json-boolean(stop-entry))
+      save native-launch, json-set(native-launch, 'dwarf5', json-boolean(session.dwarf-enabled))
+      build-lldb-dap-frame(session, 'launch', native-launch)
+    case is-equal(target, 'rust')
       firm spec, build-lldb-dap-command(program, prog-args)
       firm cmd, make list, spec.executable
 
@@ -2188,12 +2258,11 @@ task handle-launch, mark private
       save lldb-launch, json-set(lldb-launch, 'program', json-text(program))
       save lldb-launch, json-set(lldb-launch, 'stopOnEntry', json-boolean(stop-entry))
 
-      fork test, is-unequal(session.replay-directory, '')
-        hold
-          flex env-obj, json-object()
-          save env-obj
-            json-set(env-obj, 'TERM_REPLAY_DIR', json-text(session.replay-directory))
-          save lldb-launch, json-set(lldb-launch, 'env', env-obj)
+      case is-unequal(session.replay-directory, '')
+        flex env-obj, json-object()
+        save env-obj
+          json-set(env-obj, 'TERM_REPLAY_DIR', json-text(session.replay-directory))
+        save lldb-launch, json-set(lldb-launch, 'env', env-obj)
 
       build-lldb-dap-frame(session, 'launch', lldb-launch)
     miss
@@ -2202,11 +2271,35 @@ task handle-launch, mark private
       build-cdp-request(session, 'Debugger.enable', json-object())
       build-cdp-request(session, 'Runtime.enable', json-object())
 
-  fork test, is-unequal(inline-map, '')
-    hold
-      register-source-map-json(session, inline-map)
+  case is-unequal(inline-map, '')
+    register-source-map-json(session, inline-map)
 
   try-load-sibling-source-maps(session, program, map-path)
+
+  # Seed an entry frame from DWARF5 metadata when launching a native target
+  # with an attached DWARF5 bundle and no runtime frames reported yet.
+  case and(is-equal(session.frames.length, 0), is-equal(target, 'native'))
+    sift session.dwarf-bundle
+      case some
+        take bundle
+        firm verified, verify-dwarf5-bundle(bundle)
+
+        case is-above(verified.line-rows.length, 0)
+          firm first-row, verified.line-rows.get(0)
+          flex entry-name, 'main'
+
+          case is-above(verified.subprograms.length, 0)
+            save entry-name, verified.subprograms.get(0).name
+
+          session.frames.push
+            make generated-frame
+              bind id, 1
+              bind name, entry-name
+              bind generated-file, '<native>'
+              bind generated-line, first-row.address
+              bind generated-column, first-row.column
+      case none
+        save session.dwarf-enabled, session.dwarf-enabled
 
   # Seed an entry frame from the first mapped segment when no
   # runtime frames have been reported yet.
@@ -2365,27 +2458,56 @@ task handle-set-breakpoints, mark private
                   json-from-number(to-decimal(loc.column))
 
             case none
-              firm stored
-                make dap-breakpoint
-                  bind id, bp-id
-                  bind source-file, tree-file
-                  bind source-line, req-line
-                  bind generated-file, ''
-                  bind generated-line, 0
-                  bind generated-column, 0
-                  bind verified, false
-                  bind condition, cond
-                  bind log-message, log-msg
+              flex dwarf-resolved-address, like maybe, like number
+                make none
 
-              push(kept, stored)
+              sift session.dwarf-bundle
+                case some
+                  take bundle
+                  save dwarf-resolved-address, resolve-source-to-address(bundle, tree-file, req-line)
+                case none
+                  save dwarf-resolved-address, make none
 
-              save bp-json, json-set(bp-json, 'verified', json-boolean(false))
-              save bp-json
-                json-set(bp-json, 'line', json-from-number(to-decimal(req-line)))
-              save bp-json
-                json-set bp-json
-                  'message'
-                  json-text('No source map entry for {tree-file}')
+              sift dwarf-resolved-address
+                case some
+                  take native-address
+                  firm stored
+                    make dap-breakpoint
+                      bind id, bp-id
+                      bind source-file, tree-file
+                      bind source-line, req-line
+                      bind generated-file, '<native>'
+                      bind generated-line, native-address
+                      bind generated-column, 1
+                      bind verified, true
+                      bind condition, cond
+                      bind log-message, log-msg
+
+                  kept.push(stored)
+                  save bp-json, json-set(bp-json, 'verified', json-boolean(true))
+                  save bp-json, json-set(bp-json, 'line', json-from-number(to-decimal(req-line)))
+                  save bp-json, json-set(bp-json, 'instructionReference', json-text('{native-address}'))
+                case none
+                  firm stored
+                    make dap-breakpoint
+                      bind id, bp-id
+                      bind source-file, tree-file
+                      bind source-line, req-line
+                      bind generated-file, ''
+                      bind generated-line, 0
+                      bind generated-column, 0
+                      bind verified, false
+                      bind condition, cond
+                      bind log-message, log-msg
+
+                  kept.push(stored)
+                  save bp-json, json-set(bp-json, 'verified', json-boolean(false))
+                  save bp-json
+                    json-set(bp-json, 'line', json-from-number(to-decimal(req-line)))
+                  save bp-json
+                    json-set bp-json
+                      'message'
+                      json-text('No source map entry for {tree-file}')
 
           save resp-bps, json-push(resp-bps, bp-json)
           save idx, add(idx, 1)
@@ -2469,9 +2591,9 @@ task handle-set-breakpoints, mark private
 
   # Forward verified breakpoints to the active backend bridge
   # (CDP `Debugger.setBreakpointByUrl` for Node, Content-Length
-  # DAP `setBreakpoints` frame for `lldb-dap`).
-  fork test, is-equal(session.target, 'rust')
-    hold
+  # DAP `setBreakpoints` frame for `lldb-dap` / native DWARF5).
+  fork
+    case or(is-equal(session.target, 'rust'), is-equal(session.target, 'native'))
       flex lldb-source, json-object()
       save lldb-source, json-set(lldb-source, 'path', json-text(tree-file))
       flex lldb-bps, json-array()
@@ -2479,26 +2601,24 @@ task handle-set-breakpoints, mark private
       walk kept
         take stored-bp
 
-        fork test, source-file-matches(stored-bp.source-file, tree-file)
-          hold
-            flex entry, json-object()
-            flex mapped-line, stored-bp.source-line
+        case source-file-matches(stored-bp.source-file, tree-file)
+          flex entry, json-object()
+          flex mapped-line, stored-bp.source-line
 
-            sift
-              map-line-directive-to-generated session
-                stored-bp.source-file
-                stored-bp.source-line
-              case some
-                take generated-line
-                save mapped-line, generated-line
-              case none
-                fork test, is-above(stored-bp.generated-line, 0)
-                  hold
-                    save mapped-line, stored-bp.generated-line
+          sift
+            map-line-directive-to-generated session
+              stored-bp.source-file
+              stored-bp.source-line
+            case some
+              take generated-line
+              save mapped-line, generated-line
+            case none
+              case and(is-unequal(stored-bp.generated-file, '<native>'), is-above(stored-bp.generated-line, 0))
+                save mapped-line, stored-bp.generated-line
 
-            save entry
-              json-set(entry, 'line', json-from-number(to-decimal(mapped-line)))
-            save lldb-bps, json-push(lldb-bps, entry)
+          save entry
+            json-set(entry, 'line', json-from-number(to-decimal(mapped-line)))
+          save lldb-bps, json-push(lldb-bps, entry)
 
       flex lldb-args, json-object()
       save lldb-args, json-set(lldb-args, 'source', lldb-source)
@@ -2740,6 +2860,22 @@ task handle-stack-trace, mark private
 
             case none
               save out-name, frame.name
+
+              case is-equal(frame.generated-file, '<native>')
+                sift session.dwarf-bundle
+                  case some
+                    take bundle
+                    firm resolved, resolve-address-to-source(bundle, frame.generated-line)
+
+                    case resolved.found
+                      save out-file, resolved.file-path
+                      save out-line, resolved.line
+                      save out-col, resolved.column
+
+                      case is-unequal(resolved.function-name, '')
+                        save out-name, resolved.function-name
+                  case none
+                    save out-name, frame.name
 
           flex src, json-object()
           save src, json-set(src, 'name', json-text(path-file-name(out-file)))

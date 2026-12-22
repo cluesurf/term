@@ -30,10 +30,13 @@ load @term/base/maybe
   find maybe
 
 load ../isa/wasm/encode
+  find wasm-field-type
   find wasm-instruction
+  find wasm-storage-type
   find wasm-value-type
 
 load ../isa/wasm/module
+  find wasm-composite-type
   find wasm-data-segment
   find wasm-element-segment
   find wasm-export
@@ -47,6 +50,7 @@ load ../isa/wasm/module
   find wasm-memory-spec
   find wasm-module-spec
   find wasm-table-spec
+  find wasm-type-entry
 
 # Metadata for one decoded top-level WebAssembly binary section.
 form decoded-wasm-section
@@ -90,6 +94,10 @@ form decoded-wasm-module
   link all-function-slots-padded-5, like boolean
   link code-section-size-padded-5, like boolean
   link custom-section-count, like number
+  link has-gc-types, like boolean
+    fall false
+  link composite-types, like list, like wasm-composite-type
+    fall make list
   link errors, like list, like text
 
 # Internal mutable byte cursor for primary decoding.
@@ -100,6 +108,7 @@ form primary-cursor
   link length, like number
   link offset, like number
   link has-non-minimal-leb, like boolean
+  link has-gc-types, like boolean
   link errors, like list, like text
 
 # Result of reading one LEB128 integer.
@@ -544,6 +553,7 @@ task read-utf8-name, mark private
 
 task decode-value-type-byte, mark private
   take cursor, like primary-cursor
+  take limit, like number
   take octet, like number
   take allow-void, like boolean
   like wasm-value-type
@@ -563,6 +573,29 @@ task decode-value-type-byte, mark private
       back make wasm-value-type.wasm-funcref
     case 111
       back make wasm-value-type.wasm-externref
+    case 110
+      save cursor.has-gc-types, true
+      back make wasm-value-type.wasm-anyref
+    case 109
+      save cursor.has-gc-types, true
+      back make wasm-value-type.wasm-eqref
+    case 108
+      save cursor.has-gc-types, true
+      back make wasm-value-type.wasm-i31ref
+    case 107
+      save cursor.has-gc-types, true
+      back make wasm-value-type.wasm-structref
+    case 106
+      save cursor.has-gc-types, true
+      back make wasm-value-type.wasm-arrayref
+    case 99
+      save cursor.has-gc-types, true
+      firm heap-read, read-sleb128-32(cursor, limit)
+      back make wasm-value-type.wasm-ref-null, bind heap-type, heap-read.value
+    case 100
+      save cursor.has-gc-types, true
+      firm heap-read, read-sleb128-32(cursor, limit)
+      back make wasm-value-type.wasm-ref, bind heap-type, heap-read.value
 
     case 64
       case allow-void
@@ -576,6 +609,240 @@ task decode-value-type-byte, mark private
     miss
       record-primary-error(cursor, 'invalid wasm value type byte {octet}')
       back make wasm-value-type.wasm-i32
+
+task decode-storage-type, mark private
+  take cursor, like primary-cursor
+  take limit, like number
+  like wasm-storage-type
+
+  firm octet, read-u8-checked(cursor, limit)
+
+  sift octet
+    case 120
+      back make wasm-storage-type.storage-i8
+    case 119
+      back make wasm-storage-type.storage-i16
+    miss
+      firm value-type, decode-value-type-byte(cursor, limit, octet, false)
+      back make wasm-storage-type.storage-value, bind value-type, value-type
+
+task decode-field-type, mark private
+  take cursor, like primary-cursor
+  take limit, like number
+  like wasm-field-type
+
+  firm storage-type, decode-storage-type(cursor, limit)
+  firm mutability, read-u8-checked(cursor, limit)
+
+  firm invalid-mut
+    and
+      is-unequal(mutability, 0)
+      is-unequal(mutability, 1)
+
+  case invalid-mut
+    record-primary-error cursor
+      'invalid WasmGC field mutability byte {mutability}'
+
+  back
+    make wasm-field-type
+      bind storage-type, storage-type
+      bind is-mutable, is-equal(mutability, 1)
+
+task decode-composite-type, mark private
+  take cursor, like primary-cursor
+  take payload-end, like number
+  take form-tag, like number
+  like wasm-composite-type
+
+  sift form-tag
+    case 96
+      firm param-count, read-uleb128-32(cursor, payload-end, false)
+
+      flex parameters, like list, like wasm-value-type
+        make list
+
+      flex param-index, 0
+
+      walk case
+        and
+          is-below(param-index, param-count.value)
+          is-below(cursor.offset, payload-end)
+
+        firm octet, read-u8-checked(cursor, payload-end)
+
+        parameters.push(decode-value-type-byte(cursor, payload-end, octet, false))
+        save param-index, add(param-index, 1)
+
+      firm result-count, read-uleb128-32(cursor, payload-end, false)
+
+      flex results, like list, like wasm-value-type
+        make list
+
+      flex result-index, 0
+
+      walk case
+        and
+          is-below(result-index, result-count.value)
+          is-below(cursor.offset, payload-end)
+
+        firm octet, read-u8-checked(cursor, payload-end)
+
+        results.push(decode-value-type-byte(cursor, payload-end, octet, false))
+        save result-index, add(result-index, 1)
+
+      firm function-type
+        make wasm-function-type
+          bind parameters, parameters
+          bind results, results
+
+      back make wasm-composite-type.composite-func, bind function-type, function-type
+
+    case 95
+      save cursor.has-gc-types, true
+      firm field-count, read-uleb128-32(cursor, payload-end, false)
+
+      flex fields, like list, like wasm-field-type
+        make list
+
+      flex field-index, 0
+
+      walk case
+        and
+          is-below(field-index, field-count.value)
+          is-below(cursor.offset, payload-end)
+
+        fields.push(decode-field-type(cursor, payload-end))
+        save field-index, add(field-index, 1)
+
+      back make wasm-composite-type.composite-struct, bind fields, fields
+
+    case 94
+      save cursor.has-gc-types, true
+      firm element-field, decode-field-type(cursor, payload-end)
+
+      back make wasm-composite-type.composite-array, bind element, element-field
+
+    miss
+      record-primary-error cursor
+        'expected composite type tag 0x60/0x5F/0x5E, found {form-tag}'
+
+      firm empty-func
+        make wasm-function-type
+          bind parameters, make list
+          bind results, make list
+
+      back make wasm-composite-type.composite-func, bind function-type, empty-func
+
+task decode-gc-instruction, mark private
+  take cursor, like primary-cursor
+  take limit, like number
+  like wasm-instruction
+
+  firm sub-read, read-uleb128-32(cursor, limit, false)
+
+  case not(sub-read.ok)
+    back make wasm-instruction.op-unreachable
+
+  sift sub-read.value
+    case 0
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      back make wasm-instruction.op-struct-new, bind type-index, type-read.value
+    case 1
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      back make wasm-instruction.op-struct-new-default, bind type-index, type-read.value
+    case 2
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      firm field-read, read-uleb128-32(cursor, limit, false)
+
+      back
+        make wasm-instruction.op-struct-get
+          bind type-index, type-read.value
+          bind field-index, field-read.value
+    case 3
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      firm field-read, read-uleb128-32(cursor, limit, false)
+
+      back
+        make wasm-instruction.op-struct-get-s
+          bind type-index, type-read.value
+          bind field-index, field-read.value
+    case 4
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      firm field-read, read-uleb128-32(cursor, limit, false)
+
+      back
+        make wasm-instruction.op-struct-get-u
+          bind type-index, type-read.value
+          bind field-index, field-read.value
+    case 5
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      firm field-read, read-uleb128-32(cursor, limit, false)
+
+      back
+        make wasm-instruction.op-struct-set
+          bind type-index, type-read.value
+          bind field-index, field-read.value
+    case 6
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      back make wasm-instruction.op-array-new, bind type-index, type-read.value
+    case 7
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      back make wasm-instruction.op-array-new-default, bind type-index, type-read.value
+    case 8
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      firm count-read, read-uleb128-32(cursor, limit, false)
+
+      back
+        make wasm-instruction.op-array-new-fixed
+          bind type-index, type-read.value
+          bind element-count, count-read.value
+    case 11
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      back make wasm-instruction.op-array-get, bind type-index, type-read.value
+    case 12
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      back make wasm-instruction.op-array-get-s, bind type-index, type-read.value
+    case 13
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      back make wasm-instruction.op-array-get-u, bind type-index, type-read.value
+    case 14
+      firm type-read, read-uleb128-32(cursor, limit, false)
+      back make wasm-instruction.op-array-set, bind type-index, type-read.value
+    case 15
+      back make wasm-instruction.op-array-len
+    case 20
+      firm heap-read, read-sleb128-32(cursor, limit)
+
+      back
+        make wasm-instruction.op-ref-test
+          bind heap-type, heap-read.value
+          bind nullable, false
+    case 21
+      firm heap-read, read-sleb128-32(cursor, limit)
+
+      back
+        make wasm-instruction.op-ref-test
+          bind heap-type, heap-read.value
+          bind nullable, true
+    case 22
+      firm heap-read, read-sleb128-32(cursor, limit)
+
+      back
+        make wasm-instruction.op-ref-cast
+          bind heap-type, heap-read.value
+          bind nullable, false
+    case 23
+      firm heap-read, read-sleb128-32(cursor, limit)
+
+      back
+        make wasm-instruction.op-ref-cast
+          bind heap-type, heap-read.value
+          bind nullable, true
+    miss
+      record-primary-error cursor
+        'unsupported 0xFB GC sub-opcode {sub-read.value}'
+
+      back make wasm-instruction.op-unreachable
 
 task read-memarg-pair, mark private
   take cursor, like primary-cursor
@@ -930,21 +1197,21 @@ task decode-single-instruction
 
       back
         make wasm-instruction.op-block
-          bind block-type, decode-value-type-byte(cursor, block-byte, true)
+          bind block-type, decode-value-type-byte(cursor, limit, block-byte, true)
 
     case 3
       firm block-byte, read-u8-checked(cursor, limit)
 
       back
         make wasm-instruction.op-loop
-          bind block-type, decode-value-type-byte(cursor, block-byte, true)
+          bind block-type, decode-value-type-byte(cursor, limit, block-byte, true)
 
     case 4
       firm block-byte, read-u8-checked(cursor, limit)
 
       back
         make wasm-instruction.op-if
-          bind block-type, decode-value-type-byte(cursor, block-byte, true)
+          bind block-type, decode-value-type-byte(cursor, limit, block-byte, true)
 
     case 5
       back make wasm-instruction.op-else
@@ -1484,6 +1751,13 @@ task decode-single-instruction
       back make wasm-instruction.op-f32-reinterpret-i32
     case 191
       back make wasm-instruction.op-f64-reinterpret-i64
+    case 208
+      firm heap-read, read-sleb128-32(cursor, limit)
+      back make wasm-instruction.op-ref-null, bind heap-type, heap-read.value
+    case 209
+      back make wasm-instruction.op-ref-is-null
+    case 251
+      back decode-gc-instruction(cursor, limit)
     case 252
       back decode-bulk-memory-instruction(cursor, limit)
     case 253
@@ -1650,12 +1924,19 @@ task decode-wasm-primary, mark roam
       bind length, total-length
       bind offset, 0
       bind has-non-minimal-leb, false
+      bind has-gc-types, false
       bind errors, errors
 
   flex sections, like list, like decoded-wasm-section
     make list
 
   flex types, like list, like wasm-function-type
+    make list
+
+  flex type-entries, like list, like wasm-type-entry
+    make list
+
+  flex composite-types, like list, like wasm-composite-type
     make list
 
   flex imports, like list, like wasm-import
@@ -1728,6 +2009,8 @@ task decode-wasm-primary, mark roam
         bind all-function-slots-padded-5, false
         bind code-section-size-padded-5, false
         bind custom-section-count, 0
+        bind has-gc-types, false
+        bind composite-types, composite-types
         bind errors, cursor.errors
 
   firm magic-0, byte-at-or(binary, 0, 0)
@@ -1816,50 +2099,59 @@ task decode-wasm-primary, mark roam
 
             firm form-tag, read-u8-checked(cursor, payload-end)
 
-            case is-unequal(form-tag, 96)
-              record-primary-error cursor
-                'expected function type tag 0x60, found {form-tag}'
+            fork
+              case is-equal(form-tag, 78)
+                save cursor.has-gc-types, true
+                firm member-count, read-uleb128-32(cursor, payload-end, false)
 
-            firm param-count, read-uleb128-32(cursor, payload-end, false)
+                flex members, like list, like wasm-composite-type
+                  make list
 
-            flex parameters, like list, like wasm-value-type
-              make list
+                flex member-index, 0
 
-            flex param-index, 0
+                walk case
+                  and
+                    is-below(member-index, member-count.value)
+                    is-below(cursor.offset, payload-end)
 
-            walk case
-              and
-                is-below(param-index, param-count.value)
-                is-below(cursor.offset, payload-end)
+                  firm member-tag, read-u8-checked(cursor, payload-end)
+                  firm composite, decode-composite-type(cursor, payload-end, member-tag)
 
-              firm octet, read-u8-checked(cursor, payload-end)
+                  members.push(composite)
+                  composite-types.push(composite)
 
-              parameters.push(decode-value-type-byte(cursor, octet, false))
+                  sift composite
+                    case composite-func
+                      take function-type
+                      types.push(function-type)
+                    miss
+                      types.push
+                        make wasm-function-type
+                          bind parameters, make list
+                          bind results, make list
 
-              save param-index, add(param-index, 1)
+                  save member-index, add(member-index, 1)
 
-            firm result-count, read-uleb128-32(cursor, payload-end, false)
+                type-entries.push
+                  make wasm-type-entry.rec-group, bind members, members
 
-            flex results, like list, like wasm-value-type
-              make list
+              miss
+                firm composite, decode-composite-type(cursor, payload-end, form-tag)
 
-            flex result-index, 0
+                composite-types.push(composite)
 
-            walk case
-              and
-                is-below(result-index, result-count.value)
-                is-below(cursor.offset, payload-end)
+                type-entries.push
+                  make wasm-type-entry.single-type, bind composite, composite
 
-              firm octet, read-u8-checked(cursor, payload-end)
-
-              results.push(decode-value-type-byte(cursor, octet, false))
-
-              save result-index, add(result-index, 1)
-
-            types.push
-              make wasm-function-type
-                bind parameters, parameters
-                bind results, results
+                sift composite
+                  case composite-func
+                    take function-type
+                    types.push(function-type)
+                  miss
+                    types.push
+                      make wasm-function-type
+                        bind parameters, make list
+                        bind results, make list
 
             save type-index, add(type-index, 1)
 
@@ -1890,7 +2182,7 @@ task decode-wasm-primary, mark roam
 
               case 1
                 firm elem-byte, read-u8-checked(cursor, payload-end)
-                firm elem-type, decode-value-type-byte(cursor, elem-byte, false)
+                firm elem-type, decode-value-type-byte(cursor, payload-end, elem-byte, false)
                 firm limits, read-limits-spec(cursor, payload-end, 4294967295)
 
                 imports.push
@@ -1918,7 +2210,7 @@ task decode-wasm-primary, mark roam
 
               case 3
                 firm value-byte, read-u8-checked(cursor, payload-end)
-                firm value-type, decode-value-type-byte(cursor, value-byte, false)
+                firm value-type, decode-value-type-byte(cursor, payload-end, value-byte, false)
                 firm mutability, read-u8-checked(cursor, payload-end)
 
                 case
@@ -1969,7 +2261,7 @@ task decode-wasm-primary, mark roam
               is-below(cursor.offset, payload-end)
 
             firm elem-byte, read-u8-checked(cursor, payload-end)
-            firm elem-type, decode-value-type-byte(cursor, elem-byte, false)
+            firm elem-type, decode-value-type-byte(cursor, payload-end, elem-byte, false)
             firm limits, read-limits-spec(cursor, payload-end, 4294967295)
 
             tables.push
@@ -2004,7 +2296,7 @@ task decode-wasm-primary, mark roam
               is-below(cursor.offset, payload-end)
 
             firm value-byte, read-u8-checked(cursor, payload-end)
-            firm value-type, decode-value-type-byte(cursor, value-byte, false)
+            firm value-type, decode-value-type-byte(cursor, payload-end, value-byte, false)
             firm mutability, read-u8-checked(cursor, payload-end)
 
             case
@@ -2172,7 +2464,7 @@ task decode-wasm-primary, mark roam
                   make wasm-local-decl
                     bind count, local-count.value
                     bind value-type
-                      decode-value-type-byte(cursor, local-type-byte, false)
+                      decode-value-type-byte(cursor, body-end, local-type-byte, false)
 
                 save local-group-index, add(local-group-index, 1)
 
@@ -2299,9 +2591,16 @@ task decode-wasm-primary, mark roam
   case is-equal(function-bodies.length, 0)
     save all-slots-padded-5, false
 
+  flex exported-entries, like list, like wasm-type-entry
+    make list
+
+  case cursor.has-gc-types
+    save exported-entries, type-entries
+
   firm module-spec
     make wasm-module-spec
       bind types, types
+      bind type-entries, exported-entries
       bind imports, imports
       bind tables, tables
       bind memories, memories
@@ -2327,4 +2626,6 @@ task decode-wasm-primary, mark roam
       bind all-function-slots-padded-5, all-slots-padded-5
       bind code-section-size-padded-5, code-section-size-padded-5
       bind custom-section-count, custom-section-count
+      bind has-gc-types, cursor.has-gc-types
+      bind composite-types, composite-types
       bind errors, cursor.errors

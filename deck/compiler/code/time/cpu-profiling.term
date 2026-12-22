@@ -90,6 +90,14 @@ form cpu-run
   link ok, like boolean
   link diagnostics, like list, like diagnostic
   link result, like maybe, like cpu-result
+  link raw-profile, like maybe, like v8-profile
+    fall make none
+
+# Internal capture returning both the flat top-N summary and the
+# full parent-to-child V8 profile tree for call-stack folding.
+form cpu-profile-capture, mark hide
+  link summary, like cpu-result
+  link raw-profile, like v8-profile
 
 # the program's `time-*` tasks, the ones `term time` times, each
 # called over and over for `ms` milliseconds, so the profile is
@@ -207,6 +215,7 @@ task decode-v8-profile, mark private
                 make profile-node
                   bind id, json-int-field(one, 'id')
                   bind call-frame, frame
+                  bind children, json-int-list(get-field(one, 'children'))
 
           save at, add(at, 1)
 
@@ -218,6 +227,53 @@ task decode-v8-profile, mark private
       bind samples, json-int-list(get-field(raw, 'samples'))
       bind time-deltas, json-int-list(get-field(raw, 'timeDeltas'))
 
+# Parse a raw V8 `.cpuprofile` JSON string into a typed `v8-profile`
+# preserving node `children` edges for call-stack reconstruction.
+task parse-v8-profile-json
+  take raw-json, like text
+  like v8-profile
+
+  back decode-v8-profile(parse(raw-json))
+
+# Run the child under the V8 profiler and return both the summarized
+# hotspots and the complete V8 profile tree.
+task profile-in-capture, mark private
+  take directory, like text
+  take script, like text
+  take name, like text
+  take top, like number
+  like cpu-profile-capture
+
+  write-file(join-path(directory, 'harness.mjs'), script)
+
+  flex arguments, make list
+
+  arguments.push('--cpu-prof')
+  arguments.push('--cpu-prof-dir')
+  arguments.push(directory)
+  arguments.push('--cpu-prof-name')
+  arguments.push('run.cpuprofile')
+  arguments.push('harness.mjs')
+
+  firm done, run-process('node', arguments, directory)
+
+  case is-unequal(done.code, 0)
+    flex said, trim(done.error)
+
+    case is-equal(said, '')
+      halt 'node exited with code {done.code}'
+
+    halt '{said}'
+
+  firm raw, read-file(join-path(directory, 'run.cpuprofile'))
+  firm decoded, decode-v8-profile(parse(raw))
+  firm summary, summarize(decoded, name, top)
+
+  back
+    make cpu-profile-capture
+      bind summary, summary
+      bind raw-profile, decoded
+
 # the child under the profiler, in the folder, and the profile
 # it wrote, summarized
 task profile-in
@@ -227,30 +283,8 @@ task profile-in
   take top, like number
   like cpu-result
 
-  write-file(join-path(dir, 'harness.mjs'), script)
-
-  flex arguments, make list
-
-  arguments.push('--cpu-prof')
-  arguments.push('--cpu-prof-dir')
-  arguments.push(dir)
-  arguments.push('--cpu-prof-name')
-  arguments.push('run.cpuprofile')
-  arguments.push('harness.mjs')
-
-  firm done, run-process('node', arguments, dir)
-
-  fork test, is-unequal(done.code, 0)
-    hold
-      flex said, trim(done.error)
-
-      fork test, is-equal(said, '')
-        hold halt 'node exited with code {done.code}'
-
-      halt '{said}'
-
-  firm raw, read-file(join-path(dir, 'run.cpuprofile'))
-  back summarize(decode-v8-profile(parse(raw)), name, top)
+  firm captured, profile-in-capture(dir, script, name, top)
+  back captured.summary
 
 task run-cpu-profile
   take text, like text
@@ -271,28 +305,32 @@ task run-cpu-profile
 
   firm built, compile-benchmarks(text, file, resolve, '')
 
-  fork test, not(built.ok)
-    hold
-      back
-        make cpu-run
-          bind ok, false
-          bind diagnostics, built.diagnostics
-          bind result, make none
-  fork test, is-equal(built.benchmarks.length, 0)
-    hold
-      halt 'There is no `time-*` task to profile: the profile runs each one, as `term time` times them'
+  case not(built.ok)
+    back
+      make cpu-run
+        bind ok, false
+        bind diagnostics, built.diagnostics
+        bind result, make none
+        bind raw-profile, make none
+
+  case is-equal(built.benchmarks.length, 0)
+    halt 'There is no `time-*` task to profile: the profile runs each one, as `term time` times them'
 
   firm dir, prepare-module-dir(root, built.code, 'cpu', transform)
 
   flex failed, false
   flex said, ''
-  flex result, make none
+  flex result, like maybe, like cpu-result
+    make none
+  flex raw-profile, like maybe, like v8-profile
+    make none
 
   fork
     mark unsafe
-    firm profiled
-      profile-in(dir, build-cpu-harness(built.benchmarks, spend), name, top)
-    save result, make some, profiled
+    firm captured
+      profile-in-capture(dir, build-cpu-harness(built.benchmarks, spend), name, top)
+    save result, make some, captured.summary
+    save raw-profile, make some, captured.raw-profile
 
   halt take
     take problem
@@ -302,11 +340,12 @@ task run-cpu-profile
   # the folder is scratch, as the timing run's is
   cleanup-dir(dir)
 
-  fork test, failed
-    hold halt '{said}'
+  case failed
+    halt '{said}'
 
   back
     make cpu-run
       bind ok, true
       bind diagnostics, make list
       bind result, result
+      bind raw-profile, raw-profile

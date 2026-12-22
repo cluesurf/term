@@ -161,6 +161,9 @@ load ../lean/nest
 load ../checker-switches
   find refuses-ambiguous
 
+load ../draft-holes
+  find is-draft-recovery-mode
+
 load ../substitution
   find holds-loose-clash
   find is-width-clash
@@ -1248,6 +1251,50 @@ task names-receiver
         save found, true
   back found
 
+task make-missing-argument-hole
+  mark private
+  take call-span, like span
+  take message-text, like text
+  like expression
+
+  back
+    make expression.hole
+      bind name, 'draft-hole'
+      bind span, call-span
+      bind type, make none
+      bind deferred, true
+      bind place-row, 0
+      bind hole-code, 'missing-argument'
+      bind hole-message, message-text
+      bind hole-hint, 'supply the missing argument'
+
+task draft-under-arity-candidates
+  mark private
+  take st, like infer-state
+  take candidates, like list, like text
+  take total-arity, like number
+  like list, like text
+
+  flex matched, make list
+
+  case not(is-draft-recovery-mode())
+    back matched
+
+  case is-unequal(candidates.length, 1)
+    back matched
+
+  firm only-candidate, candidates.get(0)
+
+  case not(st.functions.has(only-candidate))
+    back matched
+
+  firm candidate-signature, st.functions.get(only-candidate)
+
+  case is-below(total-arity, candidate-signature.min-args)
+    matched.push(only-candidate)
+
+  back matched
+
 # a call's arguments put in the callee's declared positions, its defaults filled,
 # its lean labels placed (part 6)
 task arrange-arguments
@@ -1639,14 +1686,21 @@ task arrange-arguments
                 fork test, is-below(at, filled)
                   hold
                     flex needed, text-at(signature.names, at)
+                    firm missing-message, '"{callee}" needs "{needed}", which this call leaves out'
                     say-left-out st
                       call-span
-                      '"{callee}" needs "{needed}", which this call leaves out'
+                      missing-message
                       args
-                    # the positions kept aligned for the rest of the check: the
-                    # refusal already stops the build
+                    # the positions kept aligned for the rest of the check: in
+                    # draft recovery mode pad a deferred typed hole so its
+                    # parameter type unifies cleanly instead of leaving a unit
                     save filled-at, flags-with(filled-at, at, true)
-                    push(left-out, at)
+                    fork
+                      case is-draft-recovery-mode()
+                        firm missing-hole, make-missing-argument-hole(call-span, missing-message)
+                        save ordered, expressions-with(ordered, at, missing-hole)
+                      miss
+                        push(left-out, at)
     save at, add(at, 1)
   # Recompute `filled` now that trailing `fall` defaults may have populated later
   # positions, and fill any newly exposed interior optional gaps before checking
@@ -1697,12 +1751,18 @@ task arrange-arguments
         fork test, not(flag-at(signature.optional, at))
           hold
             flex needed, text-at(signature.names, at)
+            firm missing-message, '"{callee}" needs "{needed}", which this call leaves out'
             say-left-out st
               call-span
-              '"{callee}" needs "{needed}", which this call leaves out'
+              missing-message
               args
             save filled-at, flags-with(filled-at, at, true)
-            push(left-out, at)
+            fork
+              case is-draft-recovery-mode()
+                firm missing-hole, make-missing-argument-hole(call-span, missing-message)
+                save ordered, expressions-with(ordered, at, missing-hole)
+              miss
+                push(left-out, at)
           miss
             sift empty-value(held-param, call-span)
               case some
@@ -2919,6 +2979,8 @@ task resolve-member-method
             filter-candidates-by-arity st
               self-candidates
               total-arity
+          case is-equal(candidates.length, 0)
+            save candidates, draft-under-arity-candidates(st, self-candidates, total-arity)
           fork test, is-above(candidates.length, 1)
             hold
               flex joined-ids, format-candidate-ids(st, candidates)
@@ -3008,6 +3070,8 @@ task resolve-member-method
         filter-candidates-by-arity st
           self-candidates
           total-arity
+      case is-equal(form-candidates.length, 0)
+        save form-candidates, draft-under-arity-candidates(st, self-candidates, total-arity)
       fork test, is-above(form-candidates.length, 1)
         hold
           flex joined-ids, format-candidate-ids(st, form-candidates)
@@ -10940,37 +11004,39 @@ task infer-expression
     case hole
       take name, name hole-written
       take span, name hole-span
-      # A TYPED HOLE the resolver found: a fresh variable, so the place it stands in
-      # decides its type, reported once
-      # every body is checked. Any other hole (a dictionary the rewrite could not
-      # supply, `trait-<mask>`) is gradual
-      fork test, is-equal(hole-written, hole-name())
-        hold
-          flex found-type, fresh-variable(st)
+      take deferred, name hole-deferred
+      take hole-code, name hole-code
+      # A TYPED HOLE the resolver found, or a deferred recovery/draft
+      # hole emitted for a partial expression: allocate a fresh type
+      # variable and capture the local environment snapshot so the
+      # surrounding scope decides its type instead of falling through
+      # to `unknown-type()`.
+      case or(is-equal(hole-written, hole-name()), or(hole-deferred, is-unequal(hole-code, '')))
+        firm found-type, fresh-variable(st)
 
-          fork test, st.in-body
-            hold
-              flex met
-                make hole
-                  bind span, hole-span
-                  bind type, found-type
-                  bind env, snapshot-local-env(st, env)
-                  bind file, st.current-file
-                  bind names, st.current-generic-names
-                  bind local-only, true
-              push(st.holes, met)
-            miss
-              flex met
-                make hole
-                  bind span, hole-span
-                  bind type, found-type
-                  bind env, copy-env(env)
-                  bind file, st.current-file
-                  bind names, st.current-generic-names
-                  bind local-only, false
-              push(st.holes, met)
+        fork
+          case st.in-body
+            firm met
+              make hole
+                bind span, hole-span
+                bind type, found-type
+                bind env, snapshot-local-env(st, env)
+                bind file, st.current-file
+                bind names, st.current-generic-names
+                bind local-only, true
+            st.holes.push(met)
+          miss
+            firm met
+              make hole
+                bind span, hole-span
+                bind type, found-type
+                bind env, copy-env(env)
+                bind file, st.current-file
+                bind names, st.current-generic-names
+                bind local-only, false
+            st.holes.push(met)
 
-          back inferred-of(found-type, with-type(node, found-type))
+        back inferred-of(found-type, with-type(node, found-type))
       flex found-type, unknown-type()
       back inferred-of(found-type, with-type(node, found-type))
     case variable
@@ -12543,6 +12609,12 @@ task infer-member
           save has-index, true
         case none
           flex nothing, 0
+      # Trailing dot recovery (`foo.`, `a.b.`): `node.target` already
+      # holds the inferred receiver expression and type; return a fresh
+      # type variable and suppress the cascade `"<T>" has no field ""`.
+      case and(is-equal(member-name, ''), not(has-index))
+        firm recovered-type, fresh-variable(st)
+        back inferred-of(recovered-type, with-type(node, recovered-type))
       sift target-type
         case named
           take name, name target-name
@@ -13933,18 +14005,17 @@ task infer-call-with
               flex receiver, resolve-held(st, known-target)
               sift receiver
                 case string
-                  fork test, not(is-string-method(host-method(member-name)))
-                    hold
-                      flex named, 'this value'
-                      sift member-target
-                        case variable
-                          take name, name target-name
-                          save named, '"{target-name}"'
-                        miss flex nothing, 0
-                      say st
-                        make unknown-name
-                        member-span
-                        '{named} is a text, which has no method "{member-name}". Call a task that takes the text instead: `call {member-name}` with it as the first argument'
+                  case and(is-unequal(member-name, ''), not(is-string-method(host-method(member-name))))
+                    flex named, 'this value'
+                    sift member-target
+                      case variable
+                        take name, name target-name
+                        save named, '"{target-name}"'
+                      miss flex nothing, 0
+                    say st
+                      make unknown-name
+                      member-span
+                      '{named} is a text, which has no method "{member-name}". Call a task that takes the text instead: `call {member-name}` with it as the first argument'
                 miss flex nothing, 0
             case none
               flex nothing, 0
@@ -14444,6 +14515,7 @@ task infer-call-with
               save signature, reused-signature
             case none
               save signature, signature
+      flex arity-recovered, false
       fork test
         or is-below(arg-types.length, signature.min-args)
           is-above(arg-types.length, signature.params.length)
@@ -14456,69 +14528,79 @@ task infer-call-with
               fork test, is-equal(signature.min-args, signature.params.length)
                 hold
                   save wanted, '{signature.params.length}'
+          firm arity-message, '"{name}" expects {wanted} arguments, found {arg-types.length}'
           say st
             make type-mismatch
             call-span
-            '"{name}" expects {wanted} arguments, found {arg-types.length}'
-          flex poisoned, error-type()
-          back inferred-of(poisoned, with-type(current, poisoned))
+            arity-message
+          fork
+            case and(is-draft-recovery-mode(), is-below(arg-types.length, signature.min-args))
+              walk case, is-below(arg-types.length, signature.min-args)
+                firm missing-hole, make-missing-argument-hole(call-span, arity-message)
+                firm missing-found, infer-expression(st, missing-hole, env)
+                args.push(missing-found.node)
+                arg-types.push(missing-found.type)
+              save current, with-arguments(current, args)
+              save arity-recovered, true
+            miss
+              flex poisoned, error-type()
+              back inferred-of(poisoned, with-type(current, poisoned))
         miss
-          flex call-value-bindings, make hash
-          flex bind-at, 0
-          walk args
-            take call-argument
-            fork test
-              and(not(contains(left-out, bind-at)), is-below(bind-at, signature.names.length))
-              hold
-                save call-value-bindings.{get(signature.names, bind-at)}, call-argument
-            save bind-at, add(bind-at, 1)
-          flex at, 0
-          walk arg-types
-            take arg-type
-            fork test, not(contains(left-out, at))
-              hold
-                flex expected-param
-                  substitute-type-value-args(get(signature.params, at), call-value-bindings)
-                flex raw-why
-                  raw-entry-refusal st
-                    get(args, at)
+          save arity-recovered, true
+      case arity-recovered
+        flex call-value-bindings, make hash
+        flex bind-at, 0
+        walk args
+          take call-argument
+          case and(not(contains(left-out, bind-at)), is-below(bind-at, signature.names.length))
+            save call-value-bindings.{signature.names.get(bind-at)}, call-argument
+          save bind-at, add(bind-at, 1)
+        flex at, 0
+        walk arg-types
+          take arg-type
+          case not(contains(left-out, at))
+            firm expected-param
+              substitute-type-value-args(signature.params.get(at), call-value-bindings)
+            firm raw-why
+              raw-entry-refusal st
+                args.get(at)
+                expected-param
+                name
+            fork
+              case is-equal(raw-why, '')
+                sift
+                  try-coerce-cast st
+                    args.get(at)
+                    arg-type
                     expected-param
-                    name
-                fork test, is-equal(raw-why, '')
-                  hold
+                    expression-span(args.get(at))
+                  case some
+                    take coerced
+                    save args.{at}, coerced
+                    save current, with-arguments(current, args)
+                  case none
                     sift
-                      try-coerce-cast st
-                        get(args, at)
+                      try-coerce-mold-upcast st
+                        args.get(at)
                         arg-type
                         expected-param
-                        expression-span(get(args, at))
+                        expression-span(args.get(at))
                       case some
-                        take coerced
-                        save args.{at}, coerced
+                        take upcast
+                        save args.{at}, upcast
                         save current, with-arguments(current, args)
                       case none
-                        sift
-                          try-coerce-mold-upcast st
-                            get(args, at)
-                            arg-type
-                            expected-param
-                            expression-span(get(args, at))
-                          case some
-                            take upcast
-                            save args.{at}, upcast
-                            save current, with-arguments(current, args)
-                          case none
-                            expect st
-                              arg-type
-                              expected-param
-                              expression-span(get(args, at))
-                              'argument'
-                  miss
-                    say st
-                      make type-mismatch
-                      expression-span(get(args, at))
-                      raw-why
-            save at, add(at, 1)
+                        expect st
+                          arg-type
+                          expected-param
+                          expression-span(args.get(at))
+                          'argument'
+              miss
+                say st
+                  make type-mismatch
+                  expression-span(args.get(at))
+                  raw-why
+          save at, add(at, 1)
       # INSTANCE RESOLUTION (tabled, cycle-checked, supporting multi-parent masks,
       # conditional suits, out/semi-out, priority)
       verify-trait-bounds(st, signature.bounds, st.current-bounds, call-span)
@@ -14628,12 +14710,23 @@ task infer-call-with
             save leading-fixed, add(leading-fixed, 1)
           fork test, is-below(leading-fixed, fixed-count)
             hold
+              firm rest-arity-message, 'this function expects at least {fixed-count} arguments, found {leading-fixed}'
               say st
                 make type-mismatch
                 call-span
-                'this function expects at least {fixed-count} arguments, found {leading-fixed}'
-              flex poisoned, error-type()
-              back inferred-of(poisoned, with-type(without-spreads(current), poisoned))
+                rest-arity-message
+              fork
+                case and(is-draft-recovery-mode(), not(has-any-spread(current)))
+                  walk case, is-below(arg-types.length, fixed-count)
+                    firm missing-hole, make-missing-argument-hole(call-span, rest-arity-message)
+                    firm missing-found, infer-expression(st, missing-hole, env)
+                    args.push(missing-found.node)
+                    arg-types.push(missing-found.type)
+                  save leading-fixed, fixed-count
+                  save current, with-arguments(current, args)
+                miss
+                  flex poisoned, error-type()
+                  back inferred-of(poisoned, with-type(without-spreads(current), poisoned))
           flex rest-parameter-type, get(fn-params, fixed-count)
           flex resolved-rest-parameter, unfold-held(st, resolve-held(st, rest-parameter-type))
           flex rest-element-type, unknown-type()
@@ -14685,35 +14778,49 @@ task infer-call-with
         hold
           refuse-unexpected-spreads(st, args, call-spreads(current), 'this function')
           save current, without-spreads(current)
+      flex function-arity-recovered, false
       fork test, is-unequal(arg-types.length, fn-params.length)
         hold
+          firm function-arity-message, 'this function expects {fn-params.length} arguments, found {arg-types.length}'
           say st
             make type-mismatch
             call-span
-            'this function expects {fn-params.length} arguments, found {arg-types.length}'
-          flex poisoned, error-type()
-          back inferred-of(poisoned, with-type(current, poisoned))
+            function-arity-message
+          fork
+            case and(is-draft-recovery-mode(), is-below(arg-types.length, fn-params.length))
+              walk case, is-below(arg-types.length, fn-params.length)
+                firm missing-hole, make-missing-argument-hole(call-span, function-arity-message)
+                firm missing-found, infer-expression(st, missing-hole, env)
+                args.push(missing-found.node)
+                arg-types.push(missing-found.type)
+              save current, with-arguments(current, args)
+              save function-arity-recovered, true
+            miss
+              flex poisoned, error-type()
+              back inferred-of(poisoned, with-type(current, poisoned))
         miss
-          flex at, 0
-          walk arg-types
-            take arg-type
-            sift
-              try-coerce-mold-upcast st
-                get(args, at)
+          save function-arity-recovered, true
+      case function-arity-recovered
+        flex at, 0
+        walk arg-types
+          take arg-type
+          sift
+            try-coerce-mold-upcast st
+              get(args, at)
+              arg-type
+              get(fn-params, at)
+              expression-span(get(args, at))
+            case some
+              take upcast
+              save args.{at}, upcast
+              save current, with-arguments(current, args)
+            case none
+              expect st
                 arg-type
                 get(fn-params, at)
                 expression-span(get(args, at))
-              case some
-                take upcast
-                save args.{at}, upcast
-                save current, with-arguments(current, args)
-              case none
-                expect st
-                  arg-type
-                  get(fn-params, at)
-                  expression-span(get(args, at))
-                  'argument'
-            save at, add(at, 1)
+                'argument'
+          save at, add(at, 1)
       back inferred-of(fn-result, with-type(current, fn-result))
     case dynamic
       # a host function: what it returns is the host's too

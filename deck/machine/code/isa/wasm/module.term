@@ -26,16 +26,35 @@ load @term/base/list
 load ./encode
   find encode-wasm-into
   find wasm-encode-error
+  find wasm-field-type
   find wasm-instruction
   find wasm-value-type
   find wasm-value-type-byte
   find write-uleb128
   find write-uleb128-padded-5
+  find write-wasm-field-type
+  find write-wasm-value-type
 
 # Function signature `(params...) -> (results...)` for the Type section.
 form wasm-function-type
   link parameters, like list, like wasm-value-type
   link results, like list, like wasm-value-type
+
+# Single concrete composite type (`0x60` func, `0x5F` struct, `0x5E` array).
+form wasm-composite-type
+  case composite-func
+    link function-type, like wasm-function-type
+  case composite-struct
+    link fields, like list, like wasm-field-type
+  case composite-array
+    link element, like wasm-field-type
+
+# Top-level Type section entry: standalone composite type or `0x4E` rec group.
+form wasm-type-entry
+  case single-type
+    link composite, like wasm-composite-type
+  case rec-group
+    link members, like list, like wasm-composite-type
 
 # Linear memory specification for the Memory section.
 form wasm-memory-spec
@@ -116,6 +135,8 @@ form wasm-data-segment
 # Complete WebAssembly binary module specification.
 form wasm-module-spec
   link types, like list, like wasm-function-type
+  link type-entries, like list, like wasm-type-entry
+    fall make list
   link imports, like list, like wasm-import
     fall make list
   link tables, like list, like wasm-table-spec
@@ -199,7 +220,7 @@ task encode-body-payload, mark private
     take local-decl
 
     write-uleb128(body-sink, local-decl.count)
-    write-u8(body-sink, wasm-value-type-byte(local-decl.value-type))
+    write-wasm-value-type(body-sink, local-decl.value-type)
 
   walk instructions
     take instruction
@@ -207,6 +228,78 @@ task encode-body-payload, mark private
     encode-wasm-into(body-sink, instruction)
 
   back finish-bytes(body-sink)
+
+# Encode one composite type (`0x60` func, `0x5F` struct, or `0x5E` array).
+task write-composite-type, mark private
+  take sink, like byte-sink
+  take composite, like wasm-composite-type
+  like byte-sink
+
+  sift composite
+    case composite-func
+      take function-type
+
+      write-u8(sink, 96)
+      write-uleb128(sink, function-type.parameters.length)
+
+      walk function-type.parameters
+        take parameter-type
+
+        write-wasm-value-type(sink, parameter-type)
+
+      write-uleb128(sink, function-type.results.length)
+
+      walk function-type.results
+        take result-type
+
+        write-wasm-value-type(sink, result-type)
+
+    case composite-struct
+      take fields
+
+      write-u8(sink, 95)
+      write-uleb128(sink, fields.length)
+
+      walk fields
+        take field-type
+
+        write-wasm-field-type(sink, field-type)
+
+    case composite-array
+      take element
+
+      write-u8(sink, 94)
+      write-wasm-field-type(sink, element)
+
+  back sink
+
+# Encode a WasmGC Type section payload supporting `0x60` func,
+# `0x5F` struct, `0x5E` array, and `0x4E` recursive type groups.
+task build-type-entries-section, mark private
+  take entries, like list, like wasm-type-entry
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-uleb128(sink, entries.length)
+
+  walk entries
+    take entry
+
+    sift entry
+      case single-type
+        take composite
+        write-composite-type(sink, composite)
+      case rec-group
+        take members
+        write-u8(sink, 78)
+        write-uleb128(sink, members.length)
+
+        walk members
+          take member
+
+          write-composite-type(sink, member)
+
+  back finish-bytes(sink)
 
 # Encode the Type section payload (id `1`).
 task build-type-section, mark private
@@ -225,14 +318,14 @@ task build-type-section, mark private
     walk function-type.parameters
       take parameter-type
 
-      write-u8(sink, wasm-value-type-byte(parameter-type))
+      write-wasm-value-type(sink, parameter-type)
 
     write-uleb128(sink, function-type.results.length)
 
     walk function-type.results
       take result-type
 
-      write-u8(sink, wasm-value-type-byte(result-type))
+      write-wasm-value-type(sink, result-type)
 
   back finish-bytes(sink)
 
@@ -258,7 +351,7 @@ task build-import-section, mark private
       case import-table
         take table
         write-u8(sink, 1)
-        write-u8(sink, wasm-value-type-byte(table.element-type))
+        write-wasm-value-type(sink, table.element-type)
 
         fork
           case table.has-maximum
@@ -284,7 +377,7 @@ task build-import-section, mark private
         take value-type
         take is-mutable
         write-u8(sink, 3)
-        write-u8(sink, wasm-value-type-byte(value-type))
+        write-wasm-value-type(sink, value-type)
 
         fork
           case is-mutable
@@ -320,7 +413,7 @@ task build-table-section, mark private
   walk tables
     take table-spec
 
-    write-u8(sink, wasm-value-type-byte(table-spec.element-type))
+    write-wasm-value-type(sink, table-spec.element-type)
 
     fork
       case table-spec.has-maximum
@@ -366,7 +459,7 @@ task build-global-section, mark private
   walk globals
     take global-spec
 
-    write-u8(sink, wasm-value-type-byte(global-spec.value-type))
+    write-wasm-value-type(sink, global-spec.value-type)
 
     fork
       case global-spec.is-mutable
@@ -532,8 +625,11 @@ task write-pre-code-sections, mark private
   take module-spec, like wasm-module-spec
   like byte-sink
 
-  case is-above(module-spec.types.length, 0)
-    write-section(sink, 1, build-type-section(module-spec.types))
+  fork
+    case is-above(module-spec.type-entries.length, 0)
+      write-section(sink, 1, build-type-entries-section(module-spec.type-entries))
+    case is-above(module-spec.types.length, 0)
+      write-section(sink, 1, build-type-section(module-spec.types))
 
   case is-above(module-spec.imports.length, 0)
     write-section(sink, 2, build-import-section(module-spec.imports))

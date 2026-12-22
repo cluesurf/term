@@ -20,10 +20,13 @@ load @term/base/list
   find list
 
 load ../isa/wasm/encode
+  find wasm-field-type
   find wasm-instruction
+  find wasm-storage-type
   find wasm-value-type
 
 load ../isa/wasm/module
+  find wasm-composite-type
   find wasm-data-segment
   find wasm-export-kind
   find wasm-function-type
@@ -32,6 +35,7 @@ load ../isa/wasm/module
   find wasm-memory-spec
 
 load ../isa/wasm/print
+  find wasm-storage-type-text
   find wasm-value-type-text
 
 load ./decode-primary
@@ -52,7 +56,7 @@ load ./decode-secondary
 
 load ./profile
   find is-import-allowed-for-profile
-  find is-instruction-allowed-for-profile
+  find is-instruction-allowed-for-profile-with-gc
   find wasm-instruction-immediate-summary
   find wasm-instruction-mnemonic
   find wasm-profile-contract-for
@@ -70,6 +74,9 @@ form wasm-validation-options
     fall false
 
   link require-zero-custom-sections, like boolean
+    fall false
+
+  link allow-gc, like boolean
     fall false
 
 # Complete validation outcome combining primary, secondary,
@@ -93,12 +100,15 @@ task default-wasm-validation-options
   take profile, like wasm-target-profile
   like wasm-validation-options
 
+  firm contract, wasm-profile-contract-for(profile)
+
   back
     make wasm-validation-options
       bind profile, profile
       bind require-padded-slots, false
       bind strict-minimal-leb, false
       bind require-zero-custom-sections, false
+      bind allow-gc, contract.allow-gc
 
 task minimal-uleb-width, mark private
   take value, like number
@@ -139,6 +149,96 @@ task format-primary-type-signature, mark private
   firm right, results.join(',')
 
   back '({left})->({right})'
+
+task format-primary-field-label, mark private
+  take field-type, like wasm-field-type
+  like text
+
+  firm storage-text, wasm-storage-type-text(field-type.storage-type)
+
+  case field-type.is-mutable
+    back 'mut:{storage-text}'
+
+  back storage-text
+
+task format-primary-composite-signature, mark private
+  take composite, like wasm-composite-type
+  like text
+
+  sift composite
+    case composite-func
+      take function-type
+      back format-primary-type-signature(function-type)
+    case composite-struct
+      take fields
+
+      flex field-labels, like list, like text
+        make list
+
+      walk fields
+        take field-type
+
+        field-labels.push(format-primary-field-label(field-type))
+
+      firm joined, field-labels.join(',')
+
+      back 'struct({joined})'
+    case composite-array
+      take element
+      back 'array({format-primary-field-label(element)})'
+
+task check-gc-struct-field, mark private
+  take composite-types, like list, like wasm-composite-type
+  take type-index, like number
+  take field-index, like number
+  take require-mutable, like boolean
+  take body-index, like number
+  take mnemonic, like text
+  take errors, like list, like text
+  like void
+
+  case is-minimum(type-index, composite-types.length)
+    errors.push 'function {body-index}: {mnemonic} type {type-index} out of bounds'
+    back
+
+  sift composite-types.get(type-index)
+    case composite-struct
+      take fields
+
+      fork
+        case is-minimum(field-index, fields.length)
+          errors.push 'function {body-index}: {mnemonic} field {field-index} out of bounds for type {type-index}'
+        miss
+          firm field-def, fields.get(field-index)
+
+          case and(require-mutable, not(field-def.is-mutable))
+            errors.push 'function {body-index}: {mnemonic} targets immutable field {field-index} on type {type-index}'
+
+    miss
+      errors.push 'function {body-index}: {mnemonic} type {type-index} is not a struct type'
+
+task check-gc-array-type, mark private
+  take composite-types, like list, like wasm-composite-type
+  take type-index, like number
+  take require-mutable, like boolean
+  take body-index, like number
+  take mnemonic, like text
+  take errors, like list, like text
+  like void
+
+  case is-minimum(type-index, composite-types.length)
+    errors.push 'function {body-index}: {mnemonic} type {type-index} out of bounds'
+    back
+
+  sift composite-types.get(type-index)
+    case composite-array
+      take element
+
+      case and(require-mutable, not(element.is-mutable))
+        errors.push 'function {body-index}: {mnemonic} targets immutable array type {type-index}'
+
+    miss
+      errors.push 'function {body-index}: {mnemonic} type {type-index} is not an array type'
 
 task format-primary-limits, mark private
   take minimum-value, like number
@@ -237,17 +337,36 @@ task compare-primary-and-secondary
 
   firm spec, primary.module-spec
 
-  case is-unequal(spec.types.length, secondary.type-signatures.length)
-    disagreements.push 'type count mismatch: primary {spec.types.length} vs secondary {secondary.type-signatures.length}'
+  case is-unequal(primary.has-gc-types, secondary.has-gc-types)
+    disagreements.push 'gc type presence mismatch: primary {primary.has-gc-types} vs secondary {secondary.has-gc-types}'
+
+  firm primary-type-count
+    fork
+      case is-above(primary.composite-types.length, 0)
+        primary.composite-types.length
+      miss
+        spec.types.length
+
+  case is-unequal(primary-type-count, secondary.type-signatures.length)
+    disagreements.push 'type count mismatch: primary {primary-type-count} vs secondary {secondary.type-signatures.length}'
 
   flex type-index, 0
 
   walk case
     and
-      is-below(type-index, spec.types.length)
+      is-below(type-index, primary-type-count)
       is-below(type-index, secondary.type-signatures.length)
 
-    firm left-sig, format-primary-type-signature(spec.types.get(type-index))
+    flex left-sig, ''
+
+    fork
+      case is-above(primary.composite-types.length, 0)
+        save left-sig
+          format-primary-composite-signature(primary.composite-types.get(type-index))
+      miss
+        save left-sig
+          format-primary-type-signature(spec.types.get(type-index))
+
     firm right-sig, secondary.type-signatures.get(type-index)
 
     case is-unequal(left-sig, right-sig)
@@ -511,6 +630,11 @@ task validate-decoded-pair
 
     errors.push 'module contains {primary.custom-section-count} custom sections under zero-custom policy'
 
+  firm gc-allowed, or(contract.allow-gc, options.allow-gc)
+
+  case and(primary.has-gc-types, not(gc-allowed))
+    errors.push 'module uses WasmGC types disallowed by profile {contract.name}'
+
   case
     and
       primary.ok
@@ -672,6 +796,15 @@ task validate-decoded-pair
       case is-minimum(function-def.type-index, spec.types.length)
         errors.push 'function {body-index} references out-of-bounds type {function-def.type-index}'
 
+      firm has-composites, is-below(function-def.type-index, primary.composite-types.length)
+
+      case has-composites
+        sift primary.composite-types.get(function-def.type-index)
+          case composite-func
+            save body-index, body-index
+          miss
+            errors.push 'function {body-index} references non-function GC type {function-def.type-index}'
+
       flex total-locals, 0
 
       case is-below(function-def.type-index, spec.types.length)
@@ -691,7 +824,7 @@ task validate-decoded-pair
         firm instruction, decoded-inst.instruction
 
         case
-          not(is-instruction-allowed-for-profile(options.profile, instruction))
+          not(is-instruction-allowed-for-profile-with-gc(options.profile, instruction, gc-allowed))
           errors.push 'function {body-index} offset {decoded-inst.byte-offset}: instruction "{wasm-instruction-mnemonic(instruction)}" disallowed by profile {contract.name}'
 
         sift instruction
@@ -812,6 +945,194 @@ task validate-decoded-pair
 
             case is-minimum(data-index, spec.data-segments.length)
               errors.push 'function {body-index}: data.drop data index {data-index} out of bounds'
+
+          case op-struct-new
+            take type-index
+
+            fork
+              case is-minimum(type-index, primary.composite-types.length)
+                errors.push 'function {body-index}: struct.new type {type-index} out of bounds'
+              miss
+                sift primary.composite-types.get(type-index)
+                  case composite-struct
+                    save control-depth, control-depth
+                  miss
+                    errors.push 'function {body-index}: struct.new type {type-index} is not a struct type'
+
+          case op-struct-new-default
+            take type-index
+
+            fork
+              case is-minimum(type-index, primary.composite-types.length)
+                errors.push 'function {body-index}: struct.new_default type {type-index} out of bounds'
+              miss
+                sift primary.composite-types.get(type-index)
+                  case composite-struct
+                    save control-depth, control-depth
+                  miss
+                    errors.push 'function {body-index}: struct.new_default type {type-index} is not a struct type'
+
+          case op-struct-get
+            take type-index
+            take field-index
+
+            check-gc-struct-field
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind field-index, field-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'struct.get'
+              bind errors, errors
+
+          case op-struct-get-s
+            take type-index
+            take field-index
+
+            check-gc-struct-field
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind field-index, field-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'struct.get_s'
+              bind errors, errors
+
+          case op-struct-get-u
+            take type-index
+            take field-index
+
+            check-gc-struct-field
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind field-index, field-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'struct.get_u'
+              bind errors, errors
+
+          case op-struct-set
+            take type-index
+            take field-index
+
+            check-gc-struct-field
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind field-index, field-index
+              bind require-mutable, true
+              bind body-index, body-index
+              bind mnemonic, 'struct.set'
+              bind errors, errors
+
+          case op-array-new
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.new'
+              bind errors, errors
+
+          case op-array-new-default
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.new_default'
+              bind errors, errors
+
+          case op-array-new-fixed
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.new_fixed'
+              bind errors, errors
+
+          case op-array-get
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.get'
+              bind errors, errors
+
+          case op-array-get-s
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.get_s'
+              bind errors, errors
+
+          case op-array-get-u
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, false
+              bind body-index, body-index
+              bind mnemonic, 'array.get_u'
+              bind errors, errors
+
+          case op-array-set
+            take type-index
+
+            check-gc-array-type
+              bind composite-types, primary.composite-types
+              bind type-index, type-index
+              bind require-mutable, true
+              bind body-index, body-index
+              bind mnemonic, 'array.set'
+              bind errors, errors
+
+          case op-ref-test
+            take heap-type
+
+            firm oob-ref-test
+              and
+                is-minimum(heap-type, 0)
+                is-minimum(heap-type, spec.types.length)
+
+            case oob-ref-test
+              errors.push 'function {body-index}: ref.test heap type {heap-type} out of bounds'
+
+          case op-ref-cast
+            take heap-type
+
+            firm oob-ref-cast
+              and
+                is-minimum(heap-type, 0)
+                is-minimum(heap-type, spec.types.length)
+
+            case oob-ref-cast
+              errors.push 'function {body-index}: ref.cast heap type {heap-type} out of bounds'
+
+          case op-ref-null
+            take heap-type
+
+            firm oob-ref-null
+              and
+                is-minimum(heap-type, 0)
+                is-minimum(heap-type, spec.types.length)
+
+            case oob-ref-null
+              errors.push 'function {body-index}: ref.null heap type {heap-type} out of bounds'
 
           miss save control-depth, control-depth
 

@@ -1,0 +1,623 @@
+# Incremental native LSP daemon: persistent compile/parse caches,
+# live unsaved cross-file overlays, inline `term fix` quick-actions
+# and `source.fixAll`, `$/term/proofGoal` cursor snapshots,
+# `term/proofState` push notifications, hover counterexamples,
+# typed-hole hover, and chained/imported member completion.
+
+load @term/command/work/serve/lsp
+  find make-native-lsp
+  find handle-lsp-message
+
+load @term/base/list
+  find list
+  find contains
+
+load @term/base/boolean
+  find not
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find read, name read-file-text
+  find write-path
+
+load @term/base/file/directory
+  find make, name make-directory
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/json
+  find parse, name json-parse
+  find format, name json-stringify
+  find make-object, name json-object
+  find make-array, name json-array
+  find set-field, name json-set
+  find push-item, name json-push
+  find from-text, name json-text
+  find from-number, name json-number
+  find from-boolean, name json-boolean
+  find get-field, name json-field
+  find is-object, name json-is-object
+  find is-array, name json-is-array
+  find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
+  find object-keys, name json-keys
+  find array-size, name json-array-size
+  find array-item, name json-array-item
+
+load ../support/cli
+  find term-root, name repository-root
+
+task fixture-source
+  take file-name, like text
+  like text
+
+  firm folder
+    path-join(repository-root(), 'test/call/fixture/serve-lsp-incremental')
+
+  back read-file-text(path-join(folder, file-name))
+
+task build-request
+  take request-id, like number
+  take method, like text
+  take parameters, like dynamic
+  like text
+
+  flex packet, json-object()
+  save packet, json-set(packet, 'jsonrpc', json-text('2.0'))
+  save packet, json-set(packet, 'id', json-number(to-decimal(request-id)))
+  save packet, json-set(packet, 'method', json-text(method))
+  save packet, json-set(packet, 'params', parameters)
+
+  back json-stringify(packet)
+
+task build-notification
+  take method, like text
+  take parameters, like dynamic
+  like text
+
+  flex packet, json-object()
+  save packet, json-set(packet, 'jsonrpc', json-text('2.0'))
+  save packet, json-set(packet, 'method', json-text(method))
+  save packet, json-set(packet, 'params', parameters)
+
+  back json-stringify(packet)
+
+task json-has-key
+  take object, like dynamic
+  take key, like text
+  like boolean
+
+  case not(json-is-object(object))
+    back false
+
+  walk json-keys(object)
+    take existing
+
+    case is-equal(existing, key)
+      back true
+
+  back false
+
+task document-identifier
+  take uri, like text
+  like dynamic
+
+  firm item, json-object()
+
+  back json-set(item, 'uri', json-text(uri))
+
+task position-object
+  take line, like number
+  take character, like number
+  like dynamic
+
+  flex point, json-object()
+  save point, json-set(point, 'line', json-number(to-decimal(line)))
+
+  back json-set(point, 'character', json-number(to-decimal(character)))
+
+task range-object
+  take start-line, like number
+  take start-character, like number
+  take end-line, like number
+  take end-character, like number
+  like dynamic
+
+  flex bounds, json-object()
+  save bounds, json-set(bounds, 'start', position-object(start-line, start-character))
+
+  back json-set(bounds, 'end', position-object(end-line, end-character))
+
+task open-document-parameters
+  take uri, like text
+  take content, like text
+  take version, like number
+  like dynamic
+
+  flex text-document, json-object()
+  save text-document, json-set(text-document, 'uri', json-text(uri))
+  save text-document, json-set(text-document, 'languageId', json-text('term'))
+  save text-document
+    json-set(text-document, 'version', json-number(to-decimal(version)))
+  save text-document, json-set(text-document, 'text', json-text(content))
+  flex parameters, json-object()
+
+  back json-set(parameters, 'textDocument', text-document)
+
+task full-change-parameters
+  take uri, like text
+  take content, like text
+  take version, like number
+  like dynamic
+
+  flex text-document, json-object()
+  save text-document, json-set(text-document, 'uri', json-text(uri))
+  save text-document
+    json-set(text-document, 'version', json-number(to-decimal(version)))
+  flex change, json-object()
+  save change, json-set(change, 'text', json-text(content))
+  flex changes, json-array()
+  save changes, json-push(changes, change)
+  flex parameters, json-object()
+  save parameters, json-set(parameters, 'textDocument', text-document)
+
+  back json-set(parameters, 'contentChanges', changes)
+
+task cursor-parameters
+  take uri, like text
+  take line, like number
+  take character, like number
+  like dynamic
+
+  flex parameters, json-object()
+  save parameters, json-set(parameters, 'textDocument', document-identifier(uri))
+
+  back json-set(parameters, 'position', position-object(line, character))
+
+task code-action-parameters
+  take uri, like text
+  take start-line, like number
+  take end-line, like number
+  take only-kind, like text
+  like dynamic
+
+  flex parameters, json-object()
+  save parameters, json-set(parameters, 'textDocument', document-identifier(uri))
+  save parameters, json-set(parameters, 'range', range-object(start-line, 0, end-line, 0))
+  flex context, json-object()
+
+  case is-unequal(only-kind, '')
+    flex only-array, json-array()
+    save only-array, json-push(only-array, json-text(only-kind))
+    save context, json-set(context, 'only', only-array)
+
+  back json-set(parameters, 'context', context)
+
+task make-incremental-workspace
+  like text
+
+  firm workspace, temp-folder('term-lsp-inc-')
+
+  make-directory(path-join(workspace, 'code'))
+  write-path(path-join(workspace, 'deck.term'), fixture-source('deck.txt'))
+
+  back workspace
+
+task count-error-diagnostics
+  take items, like dynamic
+  like number
+
+  flex count, 0
+  flex index, 0
+  firm total, json-array-size(items)
+
+  walk case, is-below(index, total)
+    firm entry, json-array-item(items, index)
+    firm severity-value, to-number(json-as-number(json-field(entry, 'severity')))
+
+    case is-equal(severity-value, 1)
+      save count, add(count, 1)
+
+    save index, add(index, 1)
+
+  back count
+
+task collect-completion-labels
+  take items, like dynamic
+  like list, like text
+
+  flex labels, like list, like text
+    make list
+  flex index, 0
+  firm total, json-array-size(items)
+
+  walk case, is-below(index, total)
+    firm entry, json-array-item(items, index)
+    labels.push(json-as-text(json-field(entry, 'label')))
+    save index, add(index, 1)
+
+  back labels
+
+# ---- 1. Persistent Cache Reuse & Workspace Invalidation ----
+
+test 'repeated didChange edits reuse cached unchanged imports and didSave/watchedFiles invalidate workspace caches'
+  firm workspace, make-incremental-workspace()
+  firm helper-path, path-join(workspace, 'code/helper.term')
+  firm main-path, path-join(workspace, 'code/main.term')
+  firm main-uri, 'file://{main-path}'
+
+  write-path(helper-path, fixture-source('helper-disk.txt'))
+  write-path(main-path, fixture-source('main-initial.txt'))
+
+  firm server, make-native-lsp(workspace)
+
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didOpen'
+      open-document-parameters(main-uri, fixture-source('main-initial.txt'), 1)
+
+  firm hits-after-open, server.cache.cache-hits
+  firm epoch-before-save, server.cache.workspace-epoch
+
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didChange'
+      full-change-parameters(main-uri, fixture-source('main-edited.txt'), 2)
+
+  firm hits-after-edit, server.cache.cache-hits
+  firm last-edit-hits, server.cache.last-compile-hits
+  firm parse-memo-kept-count, server.cache.parse-memo.kept.length()
+
+  flex save-parameters, json-object()
+  save save-parameters, json-set(save-parameters, 'textDocument', document-identifier(main-uri))
+
+  handle-lsp-message(server, build-notification('textDocument/didSave', save-parameters))
+
+  firm epoch-after-save, server.cache.workspace-epoch
+
+  flex watched-parameters, json-object()
+  save watched-parameters, json-set(watched-parameters, 'changes', json-array())
+
+  handle-lsp-message
+    server
+    build-notification('workspace/didChangeWatchedFiles', watched-parameters)
+
+  firm epoch-after-watch, server.cache.workspace-epoch
+
+  want is-above(last-edit-hits, 0)
+  want is-above(hits-after-edit, hits-after-open)
+  want is-above(parse-memo-kept-count, 0)
+  want is-above(epoch-after-save, epoch-before-save)
+  want is-above(epoch-after-watch, epoch-after-save)
+
+# ---- 2. Unsaved Cross-File Overlay Visibility ----
+
+test 'unsaved didChange on open helper buffer immediately resolves imports in open consumer without saving'
+  firm workspace, make-incremental-workspace()
+  firm helper-path, path-join(workspace, 'code/helper.term')
+  firm main-path, path-join(workspace, 'code/main.term')
+  firm helper-uri, 'file://{helper-path}'
+  firm main-uri, 'file://{main-path}'
+
+  write-path(helper-path, fixture-source('helper-disk.txt'))
+  write-path(main-path, fixture-source('main-overlay.txt'))
+
+  firm server, make-native-lsp(workspace)
+
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didOpen'
+      open-document-parameters(helper-uri, fixture-source('helper-disk.txt'), 1)
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didOpen'
+      open-document-parameters(main-uri, fixture-source('main-overlay.txt'), 1)
+
+  flex pull-parameters, json-object()
+  save pull-parameters, json-set(pull-parameters, 'textDocument', document-identifier(main-uri))
+  firm before-replies
+    handle-lsp-message(server, build-request(10, 'textDocument/diagnostic', pull-parameters))
+  firm before-items, json-field(json-field(json-parse(before-replies.get(0)), 'result'), 'items')
+  firm errors-before, count-error-diagnostics(before-items)
+
+  # Edit helper.term in memory WITHOUT saving to disk.
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didChange'
+      full-change-parameters(helper-uri, fixture-source('helper-unsaved.txt'), 2)
+
+  firm after-replies
+    handle-lsp-message(server, build-request(11, 'textDocument/diagnostic', pull-parameters))
+  firm after-items, json-field(json-field(json-parse(after-replies.get(0)), 'result'), 'items')
+  firm errors-after, count-error-diagnostics(after-items)
+  firm disk-text, read-file-text(helper-path)
+
+  want is-above(errors-before, 0)
+  want is-equal(errors-after, 0)
+  want not(text-contains(disk-text, 'triple-value'))
+
+# ---- 3. Inline `term fix` Quick-Actions, `context.only`, `source.fixAll`, and `data.fixes` ----
+
+test 'codeAction surfaces repair-source-text quickfixes, filters context.only, runs source.fixAll, and preserves diagnostic data.fixes'
+  firm workspace, make-incremental-workspace()
+  firm legacy-path, path-join(workspace, 'code/legacy.term')
+  firm legacy-uri, 'file://{legacy-path}'
+  firm typo-path, path-join(workspace, 'code/typo.term')
+  firm typo-uri, 'file://{typo-path}'
+  firm server, make-native-lsp(workspace)
+
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didOpen'
+      open-document-parameters(legacy-uri, fixture-source('legacy-fix.txt'), 1)
+
+  firm quickfix-replies
+    handle-lsp-message
+      server
+      build-request(20, 'textDocument/codeAction', code-action-parameters(legacy-uri, 4, 6, 'quickfix'))
+  firm quickfix-actions, json-field(json-parse(quickfix-replies.get(0)), 'result')
+  flex saw-preferred-quickfix, false
+  flex saw-fix-all-in-quickfix, false
+  flex quickfix-index, 0
+
+  walk case, is-below(quickfix-index, json-array-size(quickfix-actions))
+    firm action, json-array-item(quickfix-actions, quickfix-index)
+    firm kind, json-as-text(json-field(action, 'kind'))
+
+    case is-equal(kind, 'quickfix')
+      case json-has-key(action, 'isPreferred')
+        case json-as-boolean(json-field(action, 'isPreferred'))
+          save saw-preferred-quickfix, true
+
+    case is-equal(kind, 'source.fixAll')
+      save saw-fix-all-in-quickfix, true
+
+    save quickfix-index, add(quickfix-index, 1)
+
+  firm fix-all-replies
+    handle-lsp-message
+      server
+      build-request(21, 'textDocument/codeAction', code-action-parameters(legacy-uri, 0, 10, 'source.fixAll'))
+  firm fix-all-actions, json-field(json-parse(fix-all-replies.get(0)), 'result')
+  flex saw-fix-all-action, false
+  flex fix-all-modernized, false
+  flex fix-all-index, 0
+
+  walk case, is-below(fix-all-index, json-array-size(fix-all-actions))
+    firm action, json-array-item(fix-all-actions, fix-all-index)
+    firm kind, json-as-text(json-field(action, 'kind'))
+
+    case is-equal(kind, 'source.fixAll')
+      save saw-fix-all-action, true
+      firm changes, json-field(json-field(action, 'edit'), 'changes')
+      firm document-edits, json-field(changes, legacy-uri)
+      firm replacement, json-as-text(json-field(json-array-item(document-edits, 0), 'newText'))
+
+      case and(text-contains(replacement, 'case flag'), not(text-contains(replacement, 'fork test')))
+        save fix-all-modernized, true
+
+    save fix-all-index, add(fix-all-index, 1)
+
+  # Verify diagnostic data.fixes metadata is preserved on typo diagnostics.
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didOpen'
+      open-document-parameters(typo-uri, fixture-source('typo-fix.txt'), 1)
+
+  flex typo-pull, json-object()
+  save typo-pull, json-set(typo-pull, 'textDocument', document-identifier(typo-uri))
+  firm typo-replies
+    handle-lsp-message(server, build-request(22, 'textDocument/diagnostic', typo-pull))
+  firm typo-items, json-field(json-field(json-parse(typo-replies.get(0)), 'result'), 'items')
+  flex saw-diagnostic-fixes, false
+  flex typo-index, 0
+
+  walk case, is-below(typo-index, json-array-size(typo-items))
+    firm item, json-array-item(typo-items, typo-index)
+
+    case json-has-key(item, 'data')
+      firm metadata, json-field(item, 'data')
+
+      case json-has-key(metadata, 'fixes')
+        firm stored-fixes, json-field(metadata, 'fixes')
+
+        case and(json-is-array(stored-fixes), is-above(json-array-size(stored-fixes), 0))
+          save saw-diagnostic-fixes, true
+
+    save typo-index, add(typo-index, 1)
+
+  want saw-preferred-quickfix
+  want not(saw-fix-all-in-quickfix)
+  want saw-fix-all-action
+  want fix-all-modernized
+  want saw-diagnostic-fixes
+
+# ---- 4. Live Proof View (`term/proofState` Push & `$/term/proofGoal`) ----
+
+test 'didOpen pushes term/proofState for rule files and $/term/proofGoal returns cursor-line goal snapshots and counterexamples'
+  firm workspace, make-incremental-workspace()
+  firm proofs-path, path-join(workspace, 'code/proofs.term')
+  firm proofs-uri, 'file://{proofs-path}'
+  firm server, make-native-lsp(workspace)
+  firm open-replies
+    handle-lsp-message
+      server
+      build-notification
+        'textDocument/didOpen'
+        open-document-parameters(proofs-uri, fixture-source('proofs.txt'), 1)
+
+  flex pushed-proof-state, false
+  flex pushed-total, 0
+  flex pushed-solved, 0
+  flex pushed-has-counterexample, false
+  flex reply-index, 0
+
+  walk case, is-below(reply-index, open-replies.length)
+    firm packet, json-parse(open-replies.get(reply-index))
+    firm method, json-as-text(json-field(packet, 'method'))
+
+    case is-equal(method, 'term/proofState')
+      save pushed-proof-state, true
+      firm payload, json-field(packet, 'params')
+      save pushed-total, to-number(json-as-number(json-field(payload, 'total')))
+      save pushed-solved, to-number(json-as-number(json-field(payload, 'solved')))
+      firm goals, json-field(payload, 'goals')
+      flex goal-index, 0
+
+      walk case, is-below(goal-index, json-array-size(goals))
+        firm goal-entry, json-array-item(goals, goal-index)
+
+        case json-has-key(goal-entry, 'counterexample')
+          firm witnesses, json-field(goal-entry, 'counterexample')
+
+          case and(json-is-array(witnesses), is-above(json-array-size(witnesses), 0))
+            save pushed-has-counterexample, true
+
+        save goal-index, add(goal-index, 1)
+
+    save reply-index, add(reply-index, 1)
+
+  # Query $/term/proofGoal on the proved rule (line 2).
+  firm proved-goal-replies
+    handle-lsp-message
+      server
+      build-request(30, '$/term/proofGoal', cursor-parameters(proofs-uri, 2, 4))
+  firm proved-goal, json-field(json-parse(proved-goal-replies.get(0)), 'result')
+  firm proved-found, json-as-boolean(json-field(proved-goal, 'found'))
+  firm proved-rule, json-as-text(json-field(proved-goal, 'rule'))
+  firm proved-status, json-as-text(json-field(proved-goal, 'status'))
+  firm proved-hypotheses, json-field(proved-goal, 'hypotheses')
+  firm proved-history, json-field(proved-goal, 'tacticHistory')
+
+  # Query $/term/proofGoal on the refuted rule (line 6).
+  firm refuted-goal-replies
+    handle-lsp-message
+      server
+      build-request(31, '$/term/proofGoal', cursor-parameters(proofs-uri, 6, 4))
+  firm refuted-goal, json-field(json-parse(refuted-goal-replies.get(0)), 'result')
+  firm refuted-found, json-as-boolean(json-field(refuted-goal, 'found'))
+  firm refuted-rule, json-as-text(json-field(refuted-goal, 'rule'))
+  firm refuted-status, json-as-text(json-field(refuted-goal, 'status'))
+  flex refuted-witness-matches, false
+
+  case json-has-key(refuted-goal, 'counterexample')
+    firm witnesses, json-field(refuted-goal, 'counterexample')
+
+    case is-above(json-array-size(witnesses), 0)
+      firm first-witness, json-array-item(witnesses, 0)
+      firm witness-variable, json-as-text(json-field(first-witness, 'variable'))
+      firm witness-value, json-as-text(json-field(first-witness, 'value'))
+
+      case and(is-equal(witness-variable, 'amount'), is-equal(witness-value, '0'))
+        save refuted-witness-matches, true
+
+  want pushed-proof-state
+  want is-equal(pushed-total, 2)
+  want is-equal(pushed-solved, 1)
+  want pushed-has-counterexample
+  want proved-found
+  want is-equal(proved-rule, 'double-at-least-self')
+  want is-equal(proved-status, 'proved')
+  want is-above(json-array-size(proved-hypotheses), 0)
+  want is-above(json-array-size(proved-history), 0)
+  want refuted-found
+  want is-equal(refuted-rule, 'broken-bound')
+  want is-equal(refuted-status, 'refuted')
+  want refuted-witness-matches
+
+# ---- 5. Hover Counterexamples, Typed-Hole Hover, & Chained/Imported Completion ----
+
+test 'hover shows counterexamples on refuted rules and expected types on typed holes, and completion resolves chained imported fields'
+  firm workspace, make-incremental-workspace()
+  firm helper-path, path-join(workspace, 'code/helper.term')
+  firm main-path, path-join(workspace, 'code/main.term')
+  firm proofs-path, path-join(workspace, 'code/proofs.term')
+  firm hole-path, path-join(workspace, 'code/typed-hole.term')
+  firm main-uri, 'file://{main-path}'
+  firm proofs-uri, 'file://{proofs-path}'
+  firm hole-uri, 'file://{hole-path}'
+
+  write-path(helper-path, fixture-source('helper-disk.txt'))
+  write-path(main-path, fixture-source('main-initial.txt'))
+
+  firm server, make-native-lsp(workspace)
+
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didOpen'
+      open-document-parameters(proofs-uri, fixture-source('proofs.txt'), 1)
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didOpen'
+      open-document-parameters(hole-uri, fixture-source('typed-hole.txt'), 1)
+  handle-lsp-message
+    server
+    build-notification
+      'textDocument/didOpen'
+      open-document-parameters(main-uri, fixture-source('main-initial.txt'), 1)
+
+  # Hover on refuted rule name `broken-bound` at line 4, column 7.
+  firm rule-hover-replies
+    handle-lsp-message
+      server
+      build-request(40, 'textDocument/hover', cursor-parameters(proofs-uri, 4, 7))
+  firm rule-hover-text
+    json-as-text
+      json-field(json-field(json-field(json-parse(rule-hover-replies.get(0)), 'result'), 'contents'), 'value')
+
+  # Hover on typed `hole` at line 4, column 19 (`back add(count, hole)`).
+  firm hole-hover-replies
+    handle-lsp-message
+      server
+      build-request(41, 'textDocument/hover', cursor-parameters(hole-uri, 4, 19))
+  firm hole-hover-text
+    json-as-text
+      json-field(json-field(json-field(json-parse(hole-hover-replies.get(0)), 'result'), 'contents'), 'value')
+
+  # Imported form member completion on `holder.nested` (line 8, col 35)
+  # and chained member completion on `holder.nested.score` (line 8, col 42).
+  firm imported-completion-replies
+    handle-lsp-message
+      server
+      build-request(42, 'textDocument/completion', cursor-parameters(main-uri, 8, 35))
+  firm imported-items
+    json-field(json-field(json-parse(imported-completion-replies.get(0)), 'result'), 'items')
+  firm imported-labels, collect-completion-labels(imported-items)
+
+  firm chained-completion-replies
+    handle-lsp-message
+      server
+      build-request(43, 'textDocument/completion', cursor-parameters(main-uri, 8, 42))
+  firm chained-items
+    json-field(json-field(json-parse(chained-completion-replies.get(0)), 'result'), 'items')
+  firm chained-labels, collect-completion-labels(chained-items)
+
+  want text-contains(rule-hover-text, 'refuted')
+  want text-contains(rule-hover-text, 'amount = 0')
+  want text-contains(hole-hover-text, 'Expected type:')
+  want text-contains(hole-hover-text, 'number')
+  want text-contains(hole-hover-text, 'count')
+  want contains(imported-labels, 'nested')
+  want contains(chained-labels, 'score')

@@ -72,7 +72,7 @@ task wasm-abi
       bind has-simd-v128, true
       bind padded-leb128-bytes, 5
 
-# WebAssembly 1.0/2.0 value and block result types.
+# WebAssembly 1.0/2.0/GC value and block result types.
 form wasm-value-type
   case wasm-i32
   case wasm-i64
@@ -81,9 +81,30 @@ form wasm-value-type
   case wasm-v128
   case wasm-funcref
   case wasm-externref
+  case wasm-anyref
+  case wasm-eqref
+  case wasm-i31ref
+  case wasm-structref
+  case wasm-arrayref
+  case wasm-ref-null
+    link heap-type, like number
+  case wasm-ref
+    link heap-type, like number
   case wasm-void
 
-# Encode a `wasm-value-type` to its canonical binary opcode byte.
+# Storage type for WasmGC struct and array fields (`valtype`, packed `i8`, or packed `i16`).
+form wasm-storage-type
+  case storage-value
+    link value-type, like wasm-value-type
+  case storage-i8
+  case storage-i16
+
+# WasmGC struct or array field descriptor `(storage-type, mutability)`.
+form wasm-field-type
+  link storage-type, like wasm-storage-type
+  link is-mutable, like boolean
+
+# Encode a `wasm-value-type` to its canonical binary leading opcode byte.
 task wasm-value-type-byte
   take value-type, like wasm-value-type
   like number
@@ -103,6 +124,20 @@ task wasm-value-type-byte
       back 112
     case wasm-externref
       back 111
+    case wasm-anyref
+      back 110
+    case wasm-eqref
+      back 109
+    case wasm-i31ref
+      back 108
+    case wasm-structref
+      back 107
+    case wasm-arrayref
+      back 106
+    case wasm-ref-null
+      back 99
+    case wasm-ref
+      back 100
     case wasm-void
       back 64
 
@@ -162,6 +197,60 @@ task write-sleb128
           write-u8(sink, bitwise-or(chunk, 128))
 
       save group-index, add(group-index, 1)
+
+  back sink
+
+# Write a complete WebAssembly value/reference type (including
+# `s33` heap-type immediate for WasmGC `0x63` / `0x64` refs).
+task write-wasm-value-type
+  take sink, like byte-sink
+  take value-type, like wasm-value-type
+  like byte-sink
+
+  sift value-type
+    case wasm-ref-null
+      take heap-type
+      write-u8(sink, 99)
+      write-sleb128(sink, heap-type)
+    case wasm-ref
+      take heap-type
+      write-u8(sink, 100)
+      write-sleb128(sink, heap-type)
+    miss
+      write-u8(sink, wasm-value-type-byte(value-type))
+
+  back sink
+
+# Write a WasmGC storage type (`valtype`, packed `i8` = `0x78`, or packed `i16` = `0x77`).
+task write-wasm-storage-type
+  take sink, like byte-sink
+  take storage-type, like wasm-storage-type
+  like byte-sink
+
+  sift storage-type
+    case storage-i8
+      write-u8(sink, 120)
+    case storage-i16
+      write-u8(sink, 119)
+    case storage-value
+      take value-type
+      write-wasm-value-type(sink, value-type)
+
+  back sink
+
+# Write a WasmGC field descriptor `(storage-type, mutability)`.
+task write-wasm-field-type
+  take sink, like byte-sink
+  take field-type, like wasm-field-type
+  like byte-sink
+
+  write-wasm-storage-type(sink, field-type.storage-type)
+
+  fork
+    case field-type.is-mutable
+      write-u8(sink, 1)
+    miss
+      write-u8(sink, 0)
 
   back sink
 
@@ -634,6 +723,48 @@ form wasm-instruction
   case op-f64x2-sub
   case op-f64x2-mul
   case op-f64x2-div
+  # WebAssembly GC (`0xFB` prefix) & reference instructions
+  case op-ref-null
+    link heap-type, like number
+  case op-ref-is-null
+  case op-struct-new
+    link type-index, like number
+  case op-struct-new-default
+    link type-index, like number
+  case op-struct-get
+    link type-index, like number
+    link field-index, like number
+  case op-struct-get-s
+    link type-index, like number
+    link field-index, like number
+  case op-struct-get-u
+    link type-index, like number
+    link field-index, like number
+  case op-struct-set
+    link type-index, like number
+    link field-index, like number
+  case op-array-new
+    link type-index, like number
+  case op-array-new-default
+    link type-index, like number
+  case op-array-new-fixed
+    link type-index, like number
+    link element-count, like number
+  case op-array-get
+    link type-index, like number
+  case op-array-get-s
+    link type-index, like number
+  case op-array-get-u
+    link type-index, like number
+  case op-array-set
+    link type-index, like number
+  case op-array-len
+  case op-ref-test
+    link heap-type, like number
+    link nullable, like boolean
+  case op-ref-cast
+    link heap-type, like number
+    link nullable, like boolean
 
 # Emit a `memarg` pair (`align` as log2 alignment + `offset`).
 task write-memarg, mark private
@@ -658,7 +789,18 @@ task write-simd-op, mark private
 
   back sink
 
-# Emit a single WebAssembly 1.0/2.0 instruction into `sink`.
+# Emit a `0xFB` WasmGC opcode followed by its uleb128 sub-opcode.
+task write-gc-op, mark private
+  take sink, like byte-sink
+  take gc-opcode, like number
+  like byte-sink
+
+  write-u8(sink, 251)
+  write-uleb128(sink, gc-opcode)
+
+  back sink
+
+# Emit a single WebAssembly 1.0/2.0/GC instruction into `sink`.
 task encode-wasm-into
   take sink, like byte-sink
   take instruction, like wasm-instruction
@@ -672,15 +814,15 @@ task encode-wasm-into
     case op-block
       take block-type
       write-u8(sink, 2)
-      write-u8(sink, wasm-value-type-byte(block-type))
+      write-wasm-value-type(sink, block-type)
     case op-loop
       take block-type
       write-u8(sink, 3)
-      write-u8(sink, wasm-value-type-byte(block-type))
+      write-wasm-value-type(sink, block-type)
     case op-if
       take block-type
       write-u8(sink, 4)
-      write-u8(sink, wasm-value-type-byte(block-type))
+      write-wasm-value-type(sink, block-type)
     case op-else
       write-u8(sink, 5)
     case op-end
@@ -1347,6 +1489,98 @@ task encode-wasm-into
       write-simd-op(sink, 242)
     case op-f64x2-div
       write-simd-op(sink, 243)
+    case op-ref-null
+      take heap-type
+      write-u8(sink, 208)
+      write-sleb128(sink, heap-type)
+    case op-ref-is-null
+      write-u8(sink, 209)
+    case op-struct-new
+      take type-index
+      write-gc-op(sink, 0)
+      write-uleb128(sink, type-index)
+    case op-struct-new-default
+      take type-index
+      write-gc-op(sink, 1)
+      write-uleb128(sink, type-index)
+    case op-struct-get
+      take type-index
+      take field-index
+      write-gc-op(sink, 2)
+      write-uleb128(sink, type-index)
+      write-uleb128(sink, field-index)
+    case op-struct-get-s
+      take type-index
+      take field-index
+      write-gc-op(sink, 3)
+      write-uleb128(sink, type-index)
+      write-uleb128(sink, field-index)
+    case op-struct-get-u
+      take type-index
+      take field-index
+      write-gc-op(sink, 4)
+      write-uleb128(sink, type-index)
+      write-uleb128(sink, field-index)
+    case op-struct-set
+      take type-index
+      take field-index
+      write-gc-op(sink, 5)
+      write-uleb128(sink, type-index)
+      write-uleb128(sink, field-index)
+    case op-array-new
+      take type-index
+      write-gc-op(sink, 6)
+      write-uleb128(sink, type-index)
+    case op-array-new-default
+      take type-index
+      write-gc-op(sink, 7)
+      write-uleb128(sink, type-index)
+    case op-array-new-fixed
+      take type-index
+      take element-count
+      write-gc-op(sink, 8)
+      write-uleb128(sink, type-index)
+      write-uleb128(sink, element-count)
+    case op-array-get
+      take type-index
+      write-gc-op(sink, 11)
+      write-uleb128(sink, type-index)
+    case op-array-get-s
+      take type-index
+      write-gc-op(sink, 12)
+      write-uleb128(sink, type-index)
+    case op-array-get-u
+      take type-index
+      write-gc-op(sink, 13)
+      write-uleb128(sink, type-index)
+    case op-array-set
+      take type-index
+      write-gc-op(sink, 14)
+      write-uleb128(sink, type-index)
+    case op-array-len
+      write-gc-op(sink, 15)
+    case op-ref-test
+      take heap-type
+      take nullable
+
+      fork
+        case nullable
+          write-gc-op(sink, 21)
+        miss
+          write-gc-op(sink, 20)
+
+      write-sleb128(sink, heap-type)
+    case op-ref-cast
+      take heap-type
+      take nullable
+
+      fork
+        case nullable
+          write-gc-op(sink, 23)
+        miss
+          write-gc-op(sink, 22)
+
+      write-sleb128(sink, heap-type)
 
   back sink
 

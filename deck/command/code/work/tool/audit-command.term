@@ -45,6 +45,9 @@ load @term/base/truth
 load @term/base/file
   find write, name write-file-text
 
+load @term/base/file/blocking
+  find write-path, name audit-write-path
+
 load @term/base/json
   find make-object
   find set-field
@@ -67,6 +70,15 @@ load @term/audit/zero-panic-gate
   find format-zero-panic-report
   find zero-panic-report-to-json
   find zero-panic-report
+
+load @term/audit/capability-firewall
+  find audit-capability-firewall
+  find firewall-options
+  find firewall-report
+  find firewall-report-to-json
+  find firewall-report-to-sarif-json
+  find format-firewall-table
+  find make-firewall-options
 
 load @term/audit/scan/reporting
   find to-json
@@ -285,6 +297,21 @@ form seek-ask
 
   link strict-directories, like list, like text
     fall make list
+  link firewall, like boolean
+    fall false
+  link capabilities, like boolean
+    fall false
+  link policy-path, like text
+    fall ''
+  link baseline-path, like text
+    fall ''
+
+form firewall-command-outcome
+  link ok, like boolean
+  link exit-code, like number
+  link format, like text
+  link output, like text
+  link report, like firewall-report
 
 # Audit the 6-layer architectural DAG for a workspace root
 task run-layer-audit, mark private
@@ -443,11 +470,166 @@ task run-zero-panic-audit, mark private
       bind verdict, verdict
       bind counts, counts
 
+# Execute the capability-audited package firewall and render the
+# requested output format (`table`, `json`, or `sarif`) without
+# mutating global process exit state (for both CLI and tests).
+task execute-firewall-audit
+  take input, like seek-ask
+  like firewall-command-outcome
+
+  flex mode, ''
+
+  case is-truthy(input.firewall)
+    save mode, 'strict'
+
+  firm base-options, make-firewall-options()
+
+  firm options
+    make firewall-options
+      bind mode, mode
+      bind policy-path, input.policy-path
+      bind baseline-path, input.baseline-path
+      bind include-development, base-options.include-development
+      bind check-binaries, base-options.check-binaries
+
+  firm report, audit-capability-firewall(input.root, options)
+
+  flex format, 'table'
+
+  case is-truthy(input.format)
+    save format, input.format
+
+  flex rendered, ''
+
+  sift format
+    case 'json'
+      save rendered, firewall-report-to-json(report)
+    case 'sarif'
+      save rendered, firewall-report-to-sarif-json(report)
+    miss
+      save rendered, format-firewall-table(report)
+
+  case is-truthy(input.sarif)
+    audit-write-path(input.sarif, firewall-report-to-sarif-json(report))
+
+  flex exit-code, 0
+
+  case not(report.passed)
+    save exit-code, 1
+
+  back
+    make firewall-command-outcome
+      bind ok, report.passed
+      bind exit-code, exit-code
+      bind format, format
+      bind output, rendered
+      bind report, report
+
+task run-firewall-audit, mark private
+  take input, like seek-ask
+  like void
+
+  firm root, input.root
+  flex facts, like list, like text
+    make list
+
+  case is-truthy(input.firewall)
+    facts.push('--firewall')
+
+  case is-truthy(input.capabilities)
+    facts.push('--capabilities')
+
+  open-typed-run
+    make run-opening
+      bind verb, 'audit'
+      bind root, root
+      bind counts, no-tallies()
+      bind facts, facts
+
+  fork
+    mark unsafe
+    firm outcome, execute-firewall-audit(input)
+    firm report, outcome.report
+
+    case is-truthy(input.sarif)
+      flex written-facts, like list, like text
+        make list
+
+      written-facts.push('SARIF 2.1.0')
+
+      firm written-item, make-event('done', 'write', input.sarif)
+      save written-item.facts, written-facts
+      report-typed(written-item)
+
+    fork
+      case or(is-equal(outcome.format, 'json'), is-equal(outcome.format, 'sarif'))
+        print-data('{outcome.output}\n')
+      case is-equal(outcome.format, 'table')
+        print-data('{outcome.output}')
+      miss
+        print-data('{outcome.output}')
+
+    walk report.violations
+      take violation
+      flex violation-fields, like list, like item-field
+        make list
+
+      violation-fields.push(field('dependency', violation.dependency))
+
+      case is-unequal(violation.capability, '')
+        violation-fields.push(field('capability', violation.capability))
+
+      case is-unequal(violation.module, '')
+        violation-fields.push(location('{violation.module}:{violation.line}:{violation.column}'))
+
+      case is-unequal(violation.hint, '')
+        violation-fields.push(field('fix', violation.hint))
+
+      flex violation-facts, like list, like text
+        make list
+
+      violation-facts.push(violation.severity)
+      violation-facts.push(violation.kind)
+
+      firm item, make-event('failed', 'firewall', violation.message)
+      save item.kind, 'problem'
+      save item.facts, violation-facts
+      save item.fields, violation-fields
+      report-typed(item)
+
+    case not(outcome.ok)
+      set-exit-code(outcome.exit-code)
+
+    flex verdict, 'Capability firewall passed'
+
+    case not(outcome.ok)
+      save verdict, '{report.violations.length} capability firewall violation(s)'
+
+    flex counts, like list, like tally
+      make list
+
+    counts.push(count(report.package-count, 'packages', 'package'))
+    counts.push(count(report.pure-count, 'pure'))
+    counts.push(count(report.privileged-count, 'privileged'))
+
+    close-typed-run
+      make run-closing
+        bind verdict, verdict
+        bind counts, counts
+
+  halt take
+    take error
+    fail-raised-run(error, root)
+
 task call-seek, mark async
   take input, like seek-ask
   like void
 
   firm root, input.root
+
+  case or(is-truthy(input.firewall), is-truthy(input.capabilities))
+    run-firewall-audit(input)
+    back
 
   fork test, is-truthy(input.zero-panic)
     hold
@@ -561,6 +743,10 @@ task run-audit
   mark private
   take input, like seek-ask
   like void
+
+  case or(is-truthy(input.firewall), is-truthy(input.capabilities))
+    run-firewall-audit(input)
+    back
 
   firm root, input.root
   flex format, 'human'
