@@ -5,7 +5,18 @@
 // (entries added over the inherited one) shape the child; a directory that is not there fails the spawn, as a missing
 // command does. Reached only through the public run API.
 mod runner {
-    use super::RunResult;
+    #[derive(Clone)]
+    pub struct RawRunResult {
+        pub code: i64,
+        pub output: String,
+        pub error: String,
+        pub signal: i64,
+    }
+
+    pub fn result_code(raw: RawRunResult) -> i64 { raw.code }
+    pub fn result_output(raw: RawRunResult) -> String { raw.output }
+    pub fn result_error(raw: RawRunResult) -> String { raw.error }
+    pub fn result_signal(raw: RawRunResult) -> i64 { raw.signal }
 
     type Environment = std::rc::Rc<std::cell::RefCell<crate::TermMap<String, String>>>;
 
@@ -49,9 +60,9 @@ mod runner {
         (status.code().unwrap_or(0) as i64, 0)
     }
 
-    fn answered(out: std::process::Output) -> RunResult {
+    fn answered(out: std::process::Output) -> RawRunResult {
         let (code, signal) = finished(out.status);
-        RunResult {
+        RawRunResult {
             code,
             output: String::from_utf8_lossy(&out.stdout).to_string(),
             error: String::from_utf8_lossy(&out.stderr).to_string(),
@@ -59,8 +70,8 @@ mod runner {
         }
     }
 
-    fn refused(cause: std::io::Error) -> RunResult {
-        RunResult { code: -1, output: String::new(), error: cause.to_string(), signal: 0 }
+    fn refused(cause: std::io::Error) -> RawRunResult {
+        RawRunResult { code: -1, output: String::new(), error: cause.to_string(), signal: 0 }
     }
 
     // a signal sent to the child, or to its whole group when it leads one, with no crate (the numbers are the same on
@@ -166,7 +177,7 @@ mod runner {
     // a captured run under a limit above 0: stdout and stderr each read on a thread, stdin written on a thread, the
     // child waited by a poll and ended at the limit, and the answer taken once both readers are done or 500 ms after
     // the exit (a grandchild may hold a pipe). Code -2 when the limit ended it
-    fn captured_limited(mut shaped: std::process::Command, input: Option<String>, limit: i64, group: bool) -> RunResult {
+    fn captured_limited(mut shaped: std::process::Command, input: Option<String>, limit: i64, group: bool) -> RawRunResult {
         let spawned = shaped
             .stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
             .stdout(std::process::Stdio::piped())
@@ -197,7 +208,7 @@ mod runner {
             Some(status) => finished(status),
             None => (-1, 0),
         };
-        RunResult { code, output: read_text(&output), error: read_text(&error), signal }
+        RawRunResult { code, output: read_text(&output), error: read_text(&error), signal }
     }
 
     // `argument_list` arrives as the seed list representation (a reference-counted mutable vec); borrow it on the main
@@ -210,7 +221,7 @@ mod runner {
         environment: Environment,
         limit: i64,
         group: bool,
-    ) -> RunResult {
+    ) -> RawRunResult {
         let mut cmd = shaped(&command, &argument_list, &directory, &environment, group);
         crate::__term_hand_back(move || {
             if limit > 0 {
@@ -347,7 +358,7 @@ mod runner {
         environment: Environment,
         limit: i64,
         group: bool,
-    ) -> RunResult {
+    ) -> RawRunResult {
         let mut cmd = shaped(&command, &argument_list, &directory, &environment, group);
         crate::__term_hand_back(move || {
             if limit > 0 {

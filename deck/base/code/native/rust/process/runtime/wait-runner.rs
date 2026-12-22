@@ -6,7 +6,18 @@
 // `spawn <command> <code>`, the code the errno's name as libuv gives it (ruling 1705 3A). Reached only through the
 // public process/run-wait API.
 mod wait_runner {
-    use super::WaitResult;
+    #[derive(Clone)]
+    pub struct RawWaitResult {
+        pub code: i64,
+        pub output: Vec<u8>,
+        pub error: Vec<u8>,
+        pub signal: i64,
+    }
+
+    pub fn result_code(raw: RawWaitResult) -> i64 { raw.code }
+    pub fn result_output(raw: RawWaitResult) -> Vec<u8> { raw.output }
+    pub fn result_error(raw: RawWaitResult) -> Vec<u8> { raw.error }
+    pub fn result_signal(raw: RawWaitResult) -> i64 { raw.signal }
 
     type Environment = std::rc::Rc<std::cell::RefCell<crate::TermMap<String, String>>>;
 
@@ -44,8 +55,8 @@ mod wait_runner {
         }
     }
 
-    fn refused(command: &str, cause: std::io::Error) -> WaitResult {
-        WaitResult {
+    fn refused(command: &str, cause: std::io::Error) -> RawWaitResult {
+        RawWaitResult {
             code: -1,
             output: Vec::new(),
             error: format!("spawn {} {}", command, refusal_code(&cause)).into_bytes(),
@@ -73,7 +84,7 @@ mod wait_runner {
         input: String,
         directory: String,
         environment: Environment,
-    ) -> WaitResult {
+    ) -> RawWaitResult {
         use std::io::Write;
         let mut shaped = std::process::Command::new(&command);
         shaped.args(argument_list.borrow().iter());
@@ -105,7 +116,7 @@ mod wait_runner {
         match out {
             Ok(out) => {
                 let (code, signal) = finished(out.status);
-                WaitResult { code, output: out.stdout, error: out.stderr, signal }
+                RawWaitResult { code, output: out.stdout, error: out.stderr, signal }
             }
             Err(cause) => refused(&command, cause),
         }

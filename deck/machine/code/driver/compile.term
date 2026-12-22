@@ -25,6 +25,7 @@ load @term/audit/dock-audit
 
 load @term/base/bytes
   find bytes
+  find from-byte-list
   find from-text
   find length, name bytes-length
 
@@ -40,9 +41,14 @@ load @term/compiler/compile/node
 load ../tir/form
   find tir-find-function
   find tir-module
+  find tir-rodata-blob
 
 load ../tir/lower
   find lower-program
+
+load ../tir/lower-closures
+  find lower-closures-in-module
+  find lower-templates-and-collections
 
 load ../tir/pass
   find optimize-tir-module-with-report
@@ -276,12 +282,50 @@ task allocate-lir-module
 
   back allocated
 
+# Pack module read-only data blobs into a contiguous aligned
+# byte buffer for container `.rodata` / `__const` / `.rdata`
+# linking.
+task pack-rodata-bytes
+  mark private
+  take blobs, like list, like tir-rodata-blob
+  like bytes
+
+  case is-equal(blobs.length, 0)
+    back from-text('')
+
+  flex raw, like list, like number
+    make list
+
+  walk blobs
+    take blob
+
+    case is-above(blob.alignment, 1)
+      firm rem, modulo(raw.length, blob.alignment)
+
+      case is-above(rem, 0)
+        firm pad-count, subtract(blob.alignment, rem)
+        flex pad-index, 0
+
+        walk case, is-below(pad-index, pad-count)
+          raw.push(0)
+          save pad-index, add(pad-index, 1)
+
+    walk blob.octets
+      take octet
+      raw.push(octet)
+
+  case is-equal(raw.length, 0)
+    back from-text('')
+
+  back from-byte-list(raw)
+
 # Convert AArch64 emitted symbols & relocations and wrap into a
 # signed 64-bit Apple Silicon Mach-O executable.
 task link-a64-macho
   mark private
   mark roam
   take emitted, like emitted-a64-module
+  take rodata-bytes, like bytes
   take proof-elided, like number
   take diagnostics, like list, like text
   like machine-compile-result
@@ -335,7 +379,7 @@ task link-a64-macho
         bind architecture, make macho-architecture.aarch64
         bind identifier, 'term-machine'
         bind text-bytes, emitted.text-bytes
-        bind const-bytes, empty-bytes
+        bind const-bytes, rodata-bytes
         bind cstring-bytes, empty-bytes
         bind data-bytes, empty-bytes
         bind bss-size, 0
@@ -389,6 +433,7 @@ task link-a64-elf
   mark private
   mark roam
   take emitted, like emitted-a64-module
+  take rodata-bytes, like bytes
   take tiny-elf, like boolean
   take proof-elided, like number
   take diagnostics, like list, like text
@@ -448,7 +493,7 @@ task link-a64-elf
         bind machine, make elf-machine.aarch64
         bind kind, file-kind
         bind text-bytes, emitted.text-bytes
-        bind rodata-bytes, empty-bytes
+        bind rodata-bytes, rodata-bytes
         bind data-bytes, empty-bytes
         bind bss-size, 0
         bind entry-offset, emitted.entry-offset
@@ -502,6 +547,7 @@ task link-x64-elf
   mark private
   mark roam
   take emitted, like emitted-x64-module
+  take rodata-bytes, like bytes
   take tiny-elf, like boolean
   take proof-elided, like number
   take diagnostics, like list, like text
@@ -567,7 +613,7 @@ task link-x64-elf
         bind machine, make elf-machine.x86-64
         bind kind, file-kind
         bind text-bytes, emitted.text-bytes
-        bind rodata-bytes, empty-bytes
+        bind rodata-bytes, rodata-bytes
         bind data-bytes, empty-bytes
         bind bss-size, 0
         bind entry-offset, emitted.entry-offset
@@ -621,6 +667,7 @@ task link-x64-macho
   mark private
   mark roam
   take emitted, like emitted-x64-module
+  take rodata-bytes, like bytes
   take proof-elided, like number
   take diagnostics, like list, like text
   like machine-compile-result
@@ -675,7 +722,7 @@ task link-x64-macho
         bind architecture, make macho-architecture.x86-64
         bind identifier, 'term-machine'
         bind text-bytes, emitted.text-bytes
-        bind const-bytes, empty-bytes
+        bind const-bytes, rodata-bytes
         bind cstring-bytes, empty-bytes
         bind data-bytes, empty-bytes
         bind bss-size, 0
@@ -730,6 +777,7 @@ task link-x64-pe
   mark private
   mark roam
   take emitted, like emitted-x64-module
+  take rodata-bytes, like bytes
   take proof-elided, like number
   take diagnostics, like list, like text
   like machine-compile-result
@@ -745,7 +793,7 @@ task link-x64-pe
         bind architecture, make pe-architecture.x86-64
         bind subsystem, make pe-subsystem.console
         bind text-bytes, emitted.text-bytes
-        bind rdata-bytes, empty-bytes
+        bind rdata-bytes, rodata-bytes
         bind data-bytes, empty-bytes
         bind entry-offset, emitted.entry-offset
         bind import-dll, 'kernel32.dll'
@@ -891,6 +939,8 @@ task compile-tir-to-machine, mark roam
       fork test, is-above(diagnostics.length, 0)
         hold back make-error-result(diagnostics, proof-elided)
 
+      firm rodata-bytes, pack-rodata-bytes(opt-mod.rodata)
+
       sift opts.target-name
         case 'aarch64-darwin'
           firm emitted
@@ -901,7 +951,12 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back link-a64-macho(emitted, proof-elided, diagnostics)
+          back
+            link-a64-macho
+              bind emitted, emitted
+              bind rodata-bytes, rodata-bytes
+              bind proof-elided, proof-elided
+              bind diagnostics, diagnostics
 
         case 'aarch64-linux'
           firm emitted
@@ -912,7 +967,13 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back link-a64-elf(emitted, opts.tiny-elf, proof-elided, diagnostics)
+          back
+            link-a64-elf
+              bind emitted, emitted
+              bind rodata-bytes, rodata-bytes
+              bind tiny-elf, opts.tiny-elf
+              bind proof-elided, proof-elided
+              bind diagnostics, diagnostics
 
         case 'x86-64-linux'
           firm os-linux, make x64-os-kind.linux
@@ -926,7 +987,13 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back link-x64-elf(emitted, opts.tiny-elf, proof-elided, diagnostics)
+          back
+            link-x64-elf
+              bind emitted, emitted
+              bind rodata-bytes, rodata-bytes
+              bind tiny-elf, opts.tiny-elf
+              bind proof-elided, proof-elided
+              bind diagnostics, diagnostics
 
         case 'x86-64-darwin'
           firm os-macos, make x64-os-kind.macos
@@ -940,7 +1007,12 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back link-x64-macho(emitted, proof-elided, diagnostics)
+          back
+            link-x64-macho
+              bind emitted, emitted
+              bind rodata-bytes, rodata-bytes
+              bind proof-elided, proof-elided
+              bind diagnostics, diagnostics
 
         case 'x86-64-windows'
           firm os-win, make x64-os-kind.windows
@@ -954,19 +1026,53 @@ task compile-tir-to-machine, mark roam
               bind hot-patch-slots, opts.hot-patch-slots
               bind emit-asm, opts.emit-asm
 
-          back link-x64-pe(emitted, proof-elided, diagnostics)
+          back
+            link-x64-pe
+              bind emitted, emitted
+              bind rodata-bytes, rodata-bytes
+              bind proof-elided, proof-elided
+              bind diagnostics, diagnostics
 
         miss
           diagnostics.push 'target "{opts.target-name}" does not have a native executable emitter wired in driver/compile'
           back make-error-result(diagnostics, proof-elided)
 
 # Compile a Term AST (`list<statement>`) directly into a
-# standalone verified native executable via `lower-program` and
-# `compile-tir-to-machine`.
+# standalone verified native executable via closure conversion,
+# template/collection lowering, and `compile-tir-to-machine`.
 task compile-statements-to-machine, mark roam
   take stmts, like list, like statement
   take opts, like machine-compile-options
   like machine-compile-result
 
-  firm tir-mod, lower-program('main', stmts)
+  firm closure-res, lower-closures-in-module(stmts)
+  firm lowered
+    lower-templates-and-collections('main', closure-res.statements)
+  firm base-tir, lowered.tir-module
+  firm template-blobs, lowered.template-builder-tir.rodata
+
+  case is-equal(template-blobs.length, 0)
+    back compile-tir-to-machine(base-tir, opts)
+
+  flex merged-rodata, like list, like tir-rodata-blob
+    make list
+
+  walk base-tir.rodata
+    take blob
+    merged-rodata.push(blob)
+
+  walk template-blobs
+    take blob
+    merged-rodata.push(blob)
+
+  firm tir-mod
+    make tir-module
+      bind name, base-tir.name
+      bind rodata, merged-rodata
+      bind globals, base-tir.globals
+      bind records, base-tir.records
+      bind functions, base-tir.functions
+      bind fragment-gaps, base-tir.fragment-gaps
+      bind elided-checks, base-tir.elided-checks
+
   back compile-tir-to-machine(tir-mod, opts)

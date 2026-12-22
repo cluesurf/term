@@ -12,9 +12,19 @@
 // `crate::__term_hand_back`. tokio::net::UdpSocket needed a tokio reactor, which Term's own loop does not have
 // (item 1152).
 mod udp {
-    use super::Datagram;
     use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
     use std::sync::Arc;
+
+    #[derive(Clone)]
+    pub struct RawDatagram {
+        pub data: String,
+        pub host: String,
+        pub port: i64,
+    }
+
+    pub fn datagram_data(raw: RawDatagram) -> String { raw.data }
+    pub fn datagram_host(raw: RawDatagram) -> String { raw.host }
+    pub fn datagram_port(raw: RawDatagram) -> i64 { raw.port }
 
     // the longest a quiet socket waits between two attempts, in microseconds
     #[cfg(not(unix))]
@@ -125,16 +135,16 @@ mod udp {
             .unwrap_or(0)
     }
 
-    pub async fn receive(socket: Arc<UdpSocket>) -> Datagram {
+    pub async fn receive(socket: Arc<UdpSocket>) -> RawDatagram {
         let mut buffer = vec![0u8; 65536];
         let answer = attempt(descriptor(&socket), false, || socket.recv_from(&mut buffer)).await;
         match answer {
-            Ok((count, address)) => Datagram {
+            Ok((count, address)) => RawDatagram {
                 data: String::from_utf8_lossy(&buffer[..count]).to_string(),
                 host: address.ip().to_string(),
                 port: address.port() as i64,
             },
-            Err(_) => Datagram {
+            Err(_) => RawDatagram {
                 data: String::new(),
                 host: String::new(),
                 port: 0,

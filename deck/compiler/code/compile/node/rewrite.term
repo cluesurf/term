@@ -318,7 +318,7 @@ form form-group
   link files, like list, like text
   link renamed, like list, like renamed-file
 
-form form-binding
+form form-binding, mark shared
   link groups, like list, like form-group
   # the file of the statement being rewritten, `<>` for none
   link file, like text
@@ -329,6 +329,11 @@ form form-binding
   # every task's and method's name in the program: a lean call
   # to one is a call, never a construction
   link tasks, like list, like text
+  # local value bindings in scope (take parameters, closure
+  # parameters, let/firm/flex, for-each, match, catch): a lean
+  # call to one invokes the local value, never a split form
+  link local-shadowed, like list, like text
+    fall make list
 
 form shared-case
   link name, like text
@@ -469,14 +474,26 @@ task rewrite-block
   like list, like statement
   mark private
 
-  fork test, steps-blocks(rule)
-    hold back rewrite-stepped(block, rule)
+  case steps-blocks(rule)
+    back rewrite-stepped(block, rule)
 
-  flex out, make list
+  flex out, like list, like statement
+    make list
+  flex added-shadows, 0
+
   walk block
     take one
-    push(out, rewrite-statement(one, rule))
+    firm rewritten, rewrite-statement(one, rule)
 
+    out.push(rewritten)
+
+    sift rewritten
+      case let
+        save added-shadows, add(added-shadows, enter-local-shadow(rule, name))
+      miss
+        firm ignored, 0
+
+  leave-local-shadows(rule, added-shadows)
   back out
 
 # whether a rule is asked of the rest of a block before each
@@ -681,19 +698,25 @@ task rewrite-expression
       save given.expr, rewrite-expression(expr, rule)
 
     case closure
+      flex closure-shadows, 0
+
+      walk params
+        take param
+        save closure-shadows, add(closure-shadows, enter-local-shadow(rule, param.name))
+
       save given.body, rewrite-block(body, rule)
+      leave-local-shadows(rule, closure-shadows)
 
-      fork test, rewrites-types(rule)
-        hold
-          save given.params, rewrite-closure-params(params, rule)
+      case rewrites-types(rule)
+        save given.params, rewrite-closure-params(params, rule)
 
-          sift result
-            case some
-              take result-type
-              flex written-result, rewrite-type(result-type, rule)
-              save given.result, make some, written-result
-            case none
-              flex nothing, 0
+        sift result
+          case some
+            take result-type
+            flex written-result, rewrite-type(result-type, rule)
+            save given.result, make some, written-result
+          case none
+            flex nothing, 0
 
     case conditional
       flex branches-out, make list
@@ -782,26 +805,32 @@ task rewrite-statement
 
     case match
       save one.subject, rewrite-expression(subject, rule)
-      flex cases-out, make list
+      flex cases-out, like list, like match-case
+        make list
 
       walk cases
         take arm
 
-        fork test, not(stops-at-arm(arm, rule))
-          hold
-            save arm.body, rewrite-block(arm.body, rule)
+        case not(stops-at-arm(arm, rule))
+          flex arm-shadows, 0
 
-            fork test, enters-arm-types(rule)
-              hold
-                sift arm.type
-                  case some
-                    take arm-type
-                    flex written-arm, rewrite-type(arm-type, rule)
-                    save arm.type, make some, written-arm
-                  case none
-                    flex nothing, 0
+          walk arm.binds
+            take bound-name
+            save arm-shadows, add(arm-shadows, enter-local-shadow(rule, bound-name))
 
-        push(cases-out, arm)
+          save arm.body, rewrite-block(arm.body, rule)
+          leave-local-shadows(rule, arm-shadows)
+
+          case enters-arm-types(rule)
+            sift arm.type
+              case some
+                take arm-type
+                flex written-arm, rewrite-type(arm-type, rule)
+                save arm.type, make some, written-arm
+              case none
+                flex nothing, 0
+
+        cases-out.push(arm)
 
       save one.cases, cases-out
 
@@ -813,17 +842,25 @@ task rewrite-statement
 
     case for-each
       save one.iterable, rewrite-expression(iterable, rule)
+
+      flex loop-shadows, 0
+      save loop-shadows, add(loop-shadows, enter-local-shadow(rule, item))
+      save loop-shadows, add(loop-shadows, enter-local-shadow(rule, index))
+
       save one.body, rewrite-block(body, rule)
 
-      fork test, is-above(read(must).length, 0)
-        hold
-          flex must-out, make list
-          walk
-            read must
-            take one-value
-            push(must-out, rewrite-expression(one-value, rule))
+      case is-above(read(must).length, 0)
+        flex must-out, like list, like expression
+          make list
 
-          save one.must, must-out
+        walk
+          read must
+          take one-value
+          must-out.push(rewrite-expression(one-value, rule))
+
+        save one.must, must-out
+
+      leave-local-shadows(rule, loop-shadows)
 
     case return
       sift value
@@ -870,7 +907,8 @@ task rewrite-statement
           save one.proof, steps-out
 
     case function
-      flex params-out, make list
+      flex params-out, like list, like function-param
+        make list
 
       walk params
         take param
@@ -881,10 +919,18 @@ task rewrite-statement
           case none
             flex nothing, 0
 
-        push(params-out, param)
+        params-out.push(param)
 
       save one.params, params-out
+
+      flex param-shadows, 0
+
+      walk params-out
+        take param
+        save param-shadows, add(param-shadows, enter-local-shadow(rule, param.name))
+
       save one.body, rewrite-block(body, rule)
+      leave-local-shadows(rule, param-shadows)
 
       fork test, is-above(universals.length, 0)
         hold
@@ -1635,6 +1681,38 @@ task reads-alias
 
   back false
 
+task enter-local-shadow
+  take rule, like rewrite-rule
+  take name, like text
+  like number
+  mark private
+
+  case is-equal(name, '')
+    back 0
+
+  sift rule
+    case bind-forms
+      binding.local-shadowed.push(name)
+      back 1
+    miss back 0
+
+task leave-local-shadows
+  take rule, like rewrite-rule
+  take count, like number
+  mark private
+
+  case is-maximum(count, 0)
+    back
+
+  sift rule
+    case bind-forms
+      flex remaining, count
+
+      walk case, is-above(remaining, 0)
+        binding.local-shadowed.pop()
+        save remaining, subtract(remaining, 1)
+    miss back
+
 # a guard's handler binds its caught exception to `name` for the
 # handler's body
 task enter-catch
@@ -1644,7 +1722,9 @@ task enter-catch
 
   sift rule
     case separate-case
-      push(apart.caught, name)
+      apart.caught.push(name)
+    case bind-forms
+      binding.local-shadowed.push(name)
     miss back
 
 task leave-catch
@@ -1654,6 +1734,8 @@ task leave-catch
   sift rule
     case separate-case
       apart.caught.pop()
+    case bind-forms
+      binding.local-shadowed.pop()
     miss back
 
 # a type and every type and expression inside it, rewritten
@@ -4505,21 +4587,22 @@ task bind-expression
     # it: a bare call to a name that is both means the task
     # (check/scope.ts `rewrite`, 2026-10-13)
     case call
-      fork test, lean
-        hold
-          flex written, callee-name(callee)
+      case lean
+        flex written, callee-name(callee)
+        firm should-rebind
+          and
+            is-unequal(written, '')
+            not(has-text(binding.tasks, written))
+            not(has-text(binding.local-shadowed, written))
+            file-names-form(binding, written)
 
-          fork test
-            and
-              is-unequal(written, '')
-              not(has-text(binding.tasks, written))
-            hold
-              sift rebind-form(binding, written, make none)
-                case some
-                  take bound
-                  save given.callee, callee-renamed(callee, bound)
-                case none
-                  flex nothing, 0
+        case should-rebind
+          sift rebind-form(binding, written, make none)
+            case some
+              take bound
+              save given.callee, callee-renamed(callee, bound)
+            case none
+              flex nothing, 0
 
     miss flex nothing, 0
 

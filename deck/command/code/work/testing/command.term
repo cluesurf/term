@@ -296,12 +296,19 @@ load ../need/running-install
 load @term/compiler/compile/cache/store
   find read-only-store
 
+load @term/command/work/output/agent-report
+  find agent-test-failure
+  find agent-test-report
+  find render-agent-test-report
+
 load @term/command/work/output/printer
   find count
   find field
   find location
   find output-options
   find output-standard
+  find print-data
+  find set-exit-code
   find show-path
   find run-opening
   find open-typed-run
@@ -454,6 +461,11 @@ form manifest-plan
       like text
       like text
 
+form agent-test-collector, mark shared
+  link enabled, like boolean
+  link files, like list, like text
+  link failures, like list, like agent-test-failure
+
 form test-context
   link root, like text
   link base, like text
@@ -493,6 +505,7 @@ form test-context
   link simulation-environment, like list, like environment-pair
   link force-bundle, like boolean
   link report-log, like report-event-log
+  link agent-collector, like agent-test-collector
   link temporary-directories
     like hash
       like text
@@ -716,6 +729,10 @@ form test-ask
   # force monolithic esbuild bundling instead of shared
   # unit-linked ESM modules (`--bundle`)
   link bundle, like boolean
+    need false
+  # emit compact single-line JSON output with zero ANSI escapes
+  # (`--agent`)
+  link agent, like boolean
     need false
 
 task simulation-text-option
@@ -2782,6 +2799,80 @@ task names-test-script
   back false
 
 # ---- the command ----
+task record-agent-file, mark private
+  take collector, like agent-test-collector
+  take relative-file, like text
+  like void
+
+  case not(collector.enabled)
+    back
+
+  case not(contains(collector.files, relative-file))
+    collector.files.push(relative-file)
+
+task record-agent-failure, mark private
+  take collector, like agent-test-collector
+  take relative-file, like text
+  take test-name, like text
+  take failure-message, like text
+  like void
+
+  case not(collector.enabled)
+    back
+
+  collector.failures.push
+    make agent-test-failure
+      bind file, relative-file
+      bind name, test-name
+      bind message, failure-message
+
+task emit-agent-test-json, mark private
+  take ok, like boolean
+  take passed, like number
+  take failed, like number
+  take files, like list, like text
+  take failures, like list, like agent-test-failure
+  take exit-code, like number
+  like void
+
+  firm rendered
+    render-agent-test-report
+      make agent-test-report
+        bind ok, ok
+        bind passed, passed
+        bind failed, failed
+        bind files, files
+        bind failures, failures
+
+  print-data('{rendered}\n')
+
+  case is-unequal(exit-code, 0)
+    set-exit-code(exit-code)
+
+task emit-agent-test-refusal, mark private
+  take reason, like text
+  take exit-code, like number
+  like void
+
+  flex empty-files, like list, like text
+    make list
+  flex single-failure, like list, like agent-test-failure
+    make list
+
+  single-failure.push
+    make agent-test-failure
+      bind file, ''
+      bind name, 'test'
+      bind message, reason
+
+  emit-agent-test-json
+    bind ok, false
+    bind passed, 0
+    bind failed, 1
+    bind files, empty-files
+    bind failures, single-failure
+    bind exit-code, exit-code
+
 task call-test
   take input, like test-ask
   like void
@@ -2793,7 +2884,11 @@ task call-test
 
   halt take
     take problem
-    fail-raised-run(problem, input.root)
+    fork
+      case simulation-boolean-option(input.agent)
+        emit-agent-test-refusal(problem.note, 1)
+      miss
+        fail-raised-run(problem, input.root)
 
 task test-manifest-path
   take root, like text
@@ -2838,6 +2933,7 @@ task test-with-root
       bind manifest, input.manifest
       bind report-file, input.report-file
       bind bundle, input.bundle
+      bind agent, input.agent
 
 task test-project
   take input, like test-ask
@@ -3598,13 +3694,16 @@ task run-turn
   halt take
     take problem
     save tally.broken, add(tally.broken, 1)
+    record-agent-file(context.agent-collector, rel)
+    record-agent-failure(context.agent-collector, rel, rel, problem.note)
     flex message, make list
 
     message.push(problem.note)
 
     flex no-facts, make list
 
-    file-item('failed', rel, turn, no-facts, message)
+    case not(context.agent-collector.enabled)
+      file-item('failed', rel, turn, no-facts, message)
     emit-suite-end context.report-log
       rel
       'broken'
@@ -3786,28 +3885,34 @@ task run-file
 
       flex verdict, run-control(context, file, source)
 
-      fork test, verdict.broken
-        hold
-          save tally.broken, add(tally.broken, 1)
+      record-agent-file(context.agent-collector, rel)
 
-          report-problems(problems-of(verdict.others, file, source), context.base)
+      fork
+        case verdict.broken
+          save tally.broken, add(tally.broken, 1)
+          record-agent-failure(context.agent-collector, rel, rel, verdict.fact)
+
+          case not(context.agent-collector.enabled)
+            report-problems(problems-of(verdict.others, file, source), context.base)
         miss
-          fork test, verdict.held
-            hold
+          fork
+            case verdict.held
               save tally.controls, add(tally.controls, 1)
             miss
               save tally.fail, add(tally.fail, 1)
+              record-agent-failure(context.agent-collector, rel, rel, verdict.fact)
 
       flex glyph, 'failed'
 
-      fork test, verdict.held
-        hold
-          save glyph, 'done'
+      case verdict.held
+        save glyph, 'done'
 
       flex facts, make list
 
       facts.push(verdict.fact)
-      file-item(glyph, rel, turn, facts, no-message)
+
+      case not(context.agent-collector.enabled)
+        file-item(glyph, rel, turn, facts, no-message)
 
       fork test, verdict.broken
         hold
@@ -3863,27 +3968,31 @@ task run-file
     hold
       flex hit, context.verdict-cache.hits.get(file)
 
-      fork test, hit.proved
-        hold
-          save tally.proved, add(tally.proved, 1)
-          flex facts, make list
+      record-agent-file(context.agent-collector, rel)
 
-          facts.push('proofs checked')
+      case hit.proved
+        save tally.proved, add(tally.proved, 1)
+        flex facts, make list
+
+        facts.push('proofs checked')
+
+        case not(context.agent-collector.enabled)
           file-item('done', rel, turn, facts, no-message)
-          emit-suite-end context.report-log
-            rel
-            'pass'
-            turn-ms(turn)
-            'proofs checked'
-            1
-            1
-            1
-            0
-            0
-            0
-            true
 
-          back
+        emit-suite-end context.report-log
+          rel
+          'pass'
+          turn-ms(turn)
+          'proofs checked'
+          1
+          1
+          1
+          0
+          0
+          0
+          true
+
+        back
 
       save tally.pass, add(tally.pass, hit.held)
       flex counts, make list
@@ -3903,7 +4012,8 @@ task run-file
       save hit-item.tallies, counts
       save hit-item.quote, hit.printed
 
-      report-typed(hit-item)
+      case not(context.agent-collector.enabled)
+        report-typed(hit-item)
 
       walk hit.cases
         take cached-case-line
@@ -3943,10 +4053,14 @@ task run-file
     case unreadable
       take why
       save tally.broken, add(tally.broken, 1)
+      record-agent-file(context.agent-collector, rel)
+      record-agent-failure(context.agent-collector, rel, rel, why)
       flex facts, make list
 
       facts.push(why)
-      file-item('failed', rel, turn, facts, no-message)
+
+      case not(context.agent-collector.enabled)
+        file-item('failed', rel, turn, facts, no-message)
       emit-suite-end context.report-log
         rel
         'broken'
@@ -4305,33 +4419,38 @@ task run-file
       save written, write-snapshots(file, stored, taken, phrases)
       save recorded, true
 
-  fork test, is-unequal(ran.failure, '')
-    hold
-      save tally.broken, add(tally.broken, 1)
+  case is-unequal(ran.failure, '')
+    save tally.broken, add(tally.broken, 1)
+    record-agent-file(context.agent-collector, rel)
 
-      # the compile diagnostics or the unproven holds, each a
-      # Problem item with its frame
+    # the compile diagnostics or the unproven holds, each a
+    # Problem item with its frame
+    case not(context.agent-collector.enabled)
       report-problems(problems-of(ran.diagnostics, file, ran.text), context.base)
 
-      flex facts, make list
-      flex failure-message, failure-fact(ran.failure)
+    flex facts, make list
+    flex failure-message, failure-fact(ran.failure)
 
-      facts.push(failure-message)
+    record-agent-failure(context.agent-collector, rel, rel, failure-message)
+    facts.push(failure-message)
+
+    case not(context.agent-collector.enabled)
       file-item('failed', rel, turn, facts, no-message)
-      emit-suite-end context.report-log
-        rel
-        'broken'
-        turn-ms(turn)
-        failure-message
-        0
-        0
-        0
-        0
-        0
-        1
-        false
 
-      back
+    emit-suite-end context.report-log
+      rel
+      'broken'
+      turn-ms(turn)
+      failure-message
+      0
+      0
+      0
+      0
+      0
+      1
+      false
+
+    back
 
   flex total, ran.results.length
 
@@ -4440,10 +4559,13 @@ task run-file
           save context.verdict-cache.dirty, true
 
       save tally.proved, add(tally.proved, 1)
+      record-agent-file(context.agent-collector, rel)
       flex facts, make list
 
       facts.push('proofs checked')
-      file-item('done', rel, turn, facts, no-message)
+
+      case not(context.agent-collector.enabled)
+        file-item('done', rel, turn, facts, no-message)
       emit-suite-end context.report-log
         rel
         'pass'
@@ -4530,7 +4652,10 @@ task run-file
   save item.tallies, counts
   save item.quote, printed
 
-  report-typed(item)
+  record-agent-file(context.agent-collector, rel)
+
+  case not(context.agent-collector.enabled)
+    report-typed(item)
 
   # each test that did not hold is a Problem of its own, under
   # the verb `case` (section 9). A skip is neither
@@ -4613,6 +4738,15 @@ task report-case
   like void
   mark private
 
+  case context.agent-collector.enabled
+    flex reason, one.error
+
+    case is-equal(reason, '')
+      save reason, 'test did not hold'
+
+    record-agent-failure(context.agent-collector, rel, one.label, reason)
+    back
+
   flex fields, no-item-fields()
   flex at-line, is-above(one.line, 0)
 
@@ -4686,6 +4820,16 @@ task run-seed-tests
 
   flex root, input.root
   flex filter, input.filter
+  firm agent-mode, simulation-boolean-option(input.agent)
+  flex agent-files, like list, like text
+    make list
+  flex agent-failures, like list, like agent-test-failure
+    make list
+  firm agent-collector
+    make agent-test-collector
+      bind enabled, agent-mode
+      bind files, agent-files
+      bind failures, agent-failures
   flex manifest-option, simulation-text-option(input.manifest)
   flex report-option, simulation-text-option(input.report-file)
   flex bundle-option, simulation-boolean-option(input.bundle)
@@ -4857,30 +5001,33 @@ task run-seed-tests
   flex counts, make list
 
   counts.push(count(files.length, 'files', 'file'))
-  open-typed-run
-    make run-opening
-      bind verb, 'test'
-      bind root, root
-      bind counts, counts
-      bind facts, facts
+
+  case not(agent-mode)
+    open-typed-run
+      make run-opening
+        bind verb, 'test'
+        bind root, root
+        bind counts, counts
+        bind facts, facts
+
   emit-run-start(report-log, files.length)
 
-  fork test
-    and
-      manifest-plan-loaded.enabled
-      not(manifest-plan-loaded.ok)
-    hold
-      report-typed
-        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, manifest-plan-loaded.error), bind fields, no-item-fields())
-      emit-run-end(report-log, empty-totals, 2, manifest-plan-loaded.error)
-      close-refused('Nothing was tested', 'usage', '', make list)
+  case and(manifest-plan-loaded.enabled, not(manifest-plan-loaded.ok))
+    emit-run-end(report-log, empty-totals, 2, manifest-plan-loaded.error)
 
-      back
+    fork
+      case agent-mode
+        emit-agent-test-refusal(manifest-plan-loaded.error, 2)
+      miss
+        report-typed
+          make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, manifest-plan-loaded.error), bind fields, no-item-fields())
+        close-refused('Nothing was tested', 'usage', '', make list)
 
-  fork test, spelled-old
-    hold
-      report-typed
-        make-typed-item(make item-input, bind(glyph, 'warning'), bind(verb, 'test'), bind(subject, 'term test --update is term test --commit now'), bind fields, no-item-fields())
+    back
+
+  case and(spelled-old, not(agent-mode))
+    report-typed
+      make-typed-item(make item-input, bind(glyph, 'warning'), bind(verb, 'test'), bind(subject, 'term test --update is term test --commit now'), bind fields, no-item-fields())
 
   # a backend this command does not run on, and one whose
   # toolchain this machine does not have, are said before
@@ -4888,51 +5035,54 @@ task run-seed-tests
   # is known to be one this command runs on NATIVE_TEST_ENVS,
   # written out (a dock read of an UPPER_SNAKE constant loses
   # its underscores)
-  flex native-envs, make list
+  flex native-envs, like list, like text
+    make list
 
   native-envs.push('rust')
   native-envs.push('swift')
   native-envs.push('kotlin')
+  native-envs.push('direct')
 
   flex refusal, env-refusal(env, native-envs, update, make list)
 
-  fork test
-    and
-      is-equal(refusal.subject, '')
-      is-unequal(native, '')
-    hold
-      save refusal, env-refusal(env, native-envs, update, missing-tools(native))
+  case and(is-equal(refusal.subject, ''), is-unequal(native, ''))
+    save refusal, env-refusal(env, native-envs, update, missing-tools(native))
 
   flex no-message, make list
 
-  fork test, is-unequal(refusal.subject, '')
-    hold
-      report-typed
-        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, refusal.subject), bind fields, no-item-fields())
-      emit-run-end(report-log, empty-totals, 2, refusal.subject)
-      close-refused('Nothing was tested', refusal.failure, refusal.next, no-message)
+  case is-unequal(refusal.subject, '')
+    emit-run-end(report-log, empty-totals, 2, refusal.subject)
 
-      back
+    fork
+      case agent-mode
+        emit-agent-test-refusal(refusal.subject, 2)
+      miss
+        report-typed
+          make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, refusal.subject), bind fields, no-item-fields())
+        close-refused('Nothing was tested', refusal.failure, refusal.next, no-message)
+
+    back
 
   # a filter that names a `.tree` file that is not there ran
   # nothing, or only the suites whose text names it, and passed
   # (item 1232, trap T-0734): a suite or gate that names a moved
   # or misspelled file is refused instead
-  fork test
-    and
-      not(manifest-plan-loaded.enabled)
-      names-missing-file(root, filter, files)
-    hold
-      report-typed
-        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'There is no file {filter}'), bind fields, no-item-fields())
+  case and(not(manifest-plan-loaded.enabled), names-missing-file(root, filter, files))
+    emit-run-end(report-log, empty-totals, 2, 'There is no file {filter}')
 
-      flex message, make list
+    fork
+      case agent-mode
+        emit-agent-test-refusal('There is no file {filter}', 2)
+      miss
+        report-typed
+          make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'There is no file {filter}'), bind fields, no-item-fields())
 
-      message.push 'A filter ending in .term or .tree names a file: a path from here or from the project root, or the end of a test file\'s path.'
-      emit-run-end(report-log, empty-totals, 2, 'There is no file {filter}')
-      close-refused('Nothing was tested', 'usage', '', message)
+        flex message, make list
 
-      back
+        message.push 'A filter ending in .term or .tree names a file: a path from here or from the project root, or the end of a test file\'s path.'
+        close-refused('Nothing was tested', 'usage', '', message)
+
+    back
 
   # a filter that names a `.tree` file that IS there but is no
   # collected test file never ran that file (item 2072, trap
@@ -4946,33 +5096,44 @@ task run-seed-tests
   # refused as a usage error, as a file that is not there is. A
   # phrase that matches no file, and a bare run in a project
   # with no test, still say "No tests to run" and pass
-  fork test
-    and
-      not(manifest-plan-loaded.enabled)
-      names-uncollected-file(root, filter, files)
-    hold
-      report-typed
-        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'No test of this project is in {filter}'), bind fields, no-item-fields())
+  case and(not(manifest-plan-loaded.enabled), names-uncollected-file(root, filter, files))
+    emit-run-end report-log, empty-totals, 2, 'No test of this project is in {filter}'
 
-      flex message, make list
+    fork
+      case agent-mode
+        emit-agent-test-refusal('No test of this project is in {filter}', 2)
+      miss
+        report-typed
+          make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'No test of this project is in {filter}'), bind fields, no-item-fields())
 
-      message.push 'A file named to term test must be a test file of this project, under its code/ or test/, holding a test, a hold or a rule. A package\'s own suite runs from the package\'s folder.'
-      emit-run-end report-log, empty-totals, 2, 'No test of this project is in {filter}'
-      close-refused('Nothing was tested', 'usage', '', message)
+        flex message, make list
 
-      back
+        message.push 'A file named to term test must be a test file of this project, under its code/ or test/, holding a test, a hold or a rule. A package\'s own suite runs from the package\'s folder.'
+        close-refused('Nothing was tested', 'usage', '', message)
 
-  fork test, and(is-equal(files.length, 0), not(ride))
-    hold
-      # a zero is data (section 6): the run says what it looked
-      # for and found none
-      flex message, make list
+    back
 
-      message.push('No file under code/ or test/ holds a test, a hold or a rule.')
-      emit-run-end(report-log, empty-totals, 0, 'No tests to run')
-      close-refused('No tests to run', '', '', message)
+  case and(is-equal(files.length, 0), not(ride))
+    # a zero is data (section 6): the run says what it looked
+    # for and found none
+    emit-run-end(report-log, empty-totals, 0, 'No tests to run')
 
-      back
+    fork
+      case agent-mode
+        emit-agent-test-json
+          bind ok, true
+          bind passed, 0
+          bind failed, 0
+          bind files, agent-collector.files
+          bind failures, agent-collector.failures
+          bind exit-code, 0
+      miss
+        flex message, make list
+
+        message.push('No file under code/ or test/ holds a test, a hold or a rule.')
+        close-refused('No tests to run', '', '', message)
+
+    back
 
   flex finder, make-deck-finder()
   flex deck-of, face-deck-finder(finder)
@@ -5107,6 +5268,7 @@ task run-seed-tests
             bind simulation-environment, simulation-environment
             bind force-bundle, force-bundle
             bind report-log, report-log
+            bind agent-collector, agent-collector
             bind temporary-directories, manifest-plan-loaded.temporary-directories
 
         members.push
@@ -5138,36 +5300,55 @@ task run-seed-tests
 
   flex first, run-round(members, root, jobs)
 
-  fork test, not(ride)
-    hold
-      # `--case` that matched no test anywhere ran nothing,
-      # which is not a pass
-      fork test
-        and
-          is-unequal(chosen, '')
-          and(is-equal(add(add(first.pass, first.fail), first.skips), 0), is-equal(first.broken, 0))
-        hold
+  case not(ride)
+    # `--case` that matched no test anywhere ran nothing,
+    # which is not a pass
+    firm zero-tests-matched
+      and
+        is-unequal(chosen, '')
+        is-equal(add(add(first.pass, first.fail), first.skips), 0)
+        is-equal(first.broken, 0)
+
+    case zero-tests-matched
+      emit-run-end(report-log, first, 2, 'No test matched')
+
+      fork
+        case agent-mode
+          emit-agent-test-refusal('No test phrase or name holds "{chosen}".', 2)
+        miss
           flex message, make list
 
           message.push('No test\'s phrase or name holds "{chosen}".')
-          emit-run-end(report-log, first, 2, 'No test matched')
           close-refused('No test matched', 'usage', '', message)
 
-          back
-
-      flex final-exit-code, 0
-
-      fork test, round-failed(first)
-        hold
-          save final-exit-code, 1
-
-      emit-run-end(report-log, first, final-exit-code, '')
-      close-typed-run
-        make run-closing
-          bind verdict, round-verdict(first)
-          bind counts, totals-counts(first)
-
       back
+
+    flex final-exit-code, 0
+
+    case round-failed(first)
+      save final-exit-code, 1
+
+    emit-run-end(report-log, first, final-exit-code, '')
+
+    fork
+      case agent-mode
+        firm passed-total, add(add(first.pass, first.proved), first.controls)
+        firm failed-total, add(first.fail, first.broken)
+
+        emit-agent-test-json
+          bind ok, not(round-failed(first))
+          bind passed, passed-total
+          bind failed, failed-total
+          bind files, agent-collector.files
+          bind failures, agent-collector.failures
+          bind exit-code, final-exit-code
+      miss
+        close-typed-run
+          make run-closing
+            bind verdict, round-verdict(first)
+            bind counts, totals-counts(first)
+
+    back
 
   # WATCH (`term test --ride`): after an edit, the test files
   # whose closure holds a file that moved run again, and no

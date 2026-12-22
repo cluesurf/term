@@ -2714,12 +2714,16 @@ task analyze-now
 
   firm compiled-ok, and(is-truthy(result), is-truthy(result.ok))
 
+  # Two-phase publish: deliver compiler errors/warnings to the
+  # editor immediately after `buildRequest` returns, BEFORE
+  # synchronous linting, summarizing, and symbol indexing.
+  publish-early-diagnostics(server, doc, diagnostics)
+
   flex own-prog, like list, like statement
     make list
 
-  fork test, compiled-ok
-    hold
-      save own-prog, own-statements(result.program, doc.file)
+  case compiled-ok
+    save own-prog, own-statements(result.program, doc.file)
 
   # Lint the document using the already-compiled own statements
   # when safe (clean compile, identity mapping, code role,
@@ -2806,51 +2810,133 @@ task analyze-now
 
             save findings, make list
     miss
-      fork test
-        or
-          is-equal(compiled-ok, false)
-          server.config.lint-enable
-        hold
-          fork
-            mark unsafe
-            firm local
-              analyze-source
-                make token-source
-                  bind file, doc.file
-                  bind text, doc.text
-                role
-                lean
-                no-value()
+      # Reuse cached tolerant CST / partial statements from
+      # `buildRequest` on compile errors instead of running a
+      # redundant full-file `analyze-source` re-parse.
+      flex reused-error-parse, false
 
-            fork test, map.identity
-              hold
-                save index-tree, make some, local.tree
+      case
+        and
+          map.identity
+          is-equal(is-own-reader-role(role), false)
+        flex cached-root, index-tree
 
-            sift local.program
-              case some
-                take prog
-                save milled, prog
-              case none
-                save milled, no-value()
+        sift cached-root
+          case none
+            case is-truthy(entry)
+              firm from-graph, graph-cached-tree(entry.graph, doc.file, doc.text)
 
-            fork test, server.config.lint-enable
-              hold
-                firm sevs, lint-severities(server.config)
+              case is-truthy(from-graph)
+                save cached-root, make some, from-graph
+                save index-tree, make some, from-graph
+          case some
+            firm kept-root, true
 
-                firm asked-lint
-                  make lint-asked
-                    bind severity, make some, sevs
-                    bind lean, make none
+        sift cached-root
+          case some
+            take seen-root
+            flex partial-prog, like list, like statement
+              make list
 
-                walk apply-lint(local.held, asked-lint)
-                  take one
+            case and(is-truthy(result), is-truthy(result.program))
+              save partial-prog, own-statements(result.program, doc.file)
 
-                  push(findings, one)
+            case is-equal(partial-prog.length, 0)
+              fork
+                mark unsafe
+                firm minted
+                  partial-mill(seen-root, doc.file, optional-role(role-text), lean)
 
-          halt take
-            take problem
+                case and(minted.ok, is-above(minted.program.length, 0))
+                  save partial-prog, minted.program
 
-            save findings, make list
+              halt take
+                take problem
+                firm ignored-mill-error, true
+
+            case is-above(partial-prog.length, 0)
+              save milled, partial-prog
+              save reused-error-parse, true
+
+              case server.config.lint-enable
+                fork
+                  mark unsafe
+                  flex suppress
+                    like hash
+                      like number
+                      like hash
+                        like text
+                        like boolean
+                    make hash
+
+                  case text-contains(doc.text, 'lint')
+                    save suppress, suppressions(seen-root)
+
+                  firm sevs, lint-severities(server.config)
+
+                  firm setting
+                    make lint-setting
+                      bind severity, make some, sevs
+                      bind suppress, make some, suppress
+                      bind lean, make some, lean
+
+                  walk lint-program(partial-prog, doc.file, doc.text, setting)
+                    take one
+
+                    findings.push(one)
+
+                halt take
+                  take problem
+
+                  save findings, make list
+            case not(server.config.lint-enable)
+              save reused-error-parse, true
+
+          case none
+            firm no-cached-root, true
+
+      case
+        and
+          not(reused-error-parse)
+          or(is-equal(compiled-ok, false), server.config.lint-enable)
+        fork
+          mark unsafe
+          firm local
+            analyze-source
+              make token-source
+                bind file, doc.file
+                bind text, doc.text
+              role
+              lean
+              no-value()
+
+          case map.identity
+            save index-tree, make some, local.tree
+
+          sift local.program
+            case some
+              take prog
+              save milled, prog
+            case none
+              save milled, no-value()
+
+          case server.config.lint-enable
+            firm sevs, lint-severities(server.config)
+
+            firm asked-lint
+              make lint-asked
+                bind severity, make some, sevs
+                bind lean, make none
+
+            walk apply-lint(local.held, asked-lint)
+              take one
+
+              findings.push(one)
+
+        halt take
+          take problem
+
+          save findings, make list
 
   walk findings
     take finding
@@ -2916,13 +3002,18 @@ task analyze-now
       # broke one top-level block, mill every surviving
       # top-level block (and any valid task signature + body
       # statements inside a broken task) so the file never drops
-      # to empty
-      fork test
+      # to empty, reusing the cached tolerant CST when present
+      case
         and
           is-equal(program.length, 0)
           is-equal(is-own-reader-role(role), false)
-        hold
-          save program, recover-milled-program(doc.file, inner, role-text, lean)
+        save program
+          recover-milled-program
+            bind file, doc.file
+            bind text, inner
+            bind role-text, role-text
+            bind lean, lean
+            bind cached-tree, index-tree
 
       # error-tolerant partial typing: run type inference over
       # the recovered statements together with the last clean
@@ -3278,6 +3369,7 @@ task recover-milled-program, mark private
   take text, like text
   take role-text, like text
   take lean, like boolean
+  take cached-tree, like maybe, like root-node
   like list, like statement
 
   flex out, like list, like statement
@@ -3287,13 +3379,21 @@ task recover-milled-program, mark private
 
   fork
     mark unsafe
-    firm parsed
-      parse-tolerant
-        make token-source
-          bind file, file
-          bind text, text
+    flex tree-to-scan, make root, bind nodes, make list
 
-    sift parsed.tree
+    sift cached-tree
+      case some
+        take existing-tree
+        save tree-to-scan, existing-tree
+      case none
+        firm parsed
+          parse-tolerant
+            make token-source
+              bind file, file
+              bind text, text
+        save tree-to-scan, parsed.tree
+
+    sift tree-to-scan
       case root
         walk nodes
           take one
@@ -3560,57 +3660,215 @@ task is-behind, mark private
     case none
       back true
 
+# Phase-1 immediate publish for deferred/live servers so
+# compiler errors/warnings reach the editor before synchronous
+# linting, summarizing, and indexing finish.
+task publish-early-diagnostics, mark private
+  take server, like language-server
+  take doc, like document
+  take diagnostics, like list, like dynamic
+  like void
+
+  case or(server.pull, not(is-deferred-server(server)))
+    back
+
+  firm key, json-text(diagnostics)
+
+  sift doc.published
+    case some
+      take sent
+
+      case is-equal(sent, key)
+        back
+    case none
+      firm skipped, true
+
+  save doc.published, make some, key
+  save doc.result-id, add(doc.result-id, 1)
+
+  firm note
+    notify 'textDocument/publishDiagnostics'
+      publish-params(doc.uri, doc.version, diagnostics)
+
+  fork
+    mark unsafe
+    send-message(server.options, note)
+  halt take
+    take problem
+    firm ignored-early-send, true
+
+# Hash of exported top-level declarations (excluding `mark
+# private` items and all `task` bodies) so body-only edits skip
+# cascading stale marks to importing open documents.
+task export-signature-hash, mark private
+  take program, like list, like statement
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take private, name fn-private
+        take async, name fn-async
+
+        case fn-private
+          turn next
+
+        lines.push('fn:{fn-name}:{fn-async}:{signature-of(one)}')
+
+      case record-type
+        take name, name rec-name
+        take hide, name rec-hide
+        take shared, name rec-shared
+        take sole, name rec-sole
+        take fields, name rec-fields
+        take variants, name rec-variants
+
+        case rec-hide
+          turn next
+
+        flex parts, like list, like text
+          make list
+
+        parts.push('form:{rec-name}:{rec-shared}:{rec-sole}')
+
+        walk rec-fields
+          take field
+          parts.push('f:{field.name}:{show-type(field.type)}:{field.optional}')
+
+        walk rec-variants
+          take variant
+          parts.push('v:{variant.name}')
+
+          walk variant.fields
+            take vf
+            parts.push('vf:{vf.name}:{show-type(vf.type)}:{vf.optional}')
+
+        lines.push(join(parts, '|'))
+
+      case mask
+        take name, name mask-name
+        take tasks, name mask-tasks
+
+        flex parts, like list, like text
+          make list
+
+        parts.push('mask:{mask-name}')
+
+        walk mask-tasks
+          take declared
+          parts.push('m:{declared.name}:{declared.signature.params.length}')
+
+        lines.push(join(parts, '|'))
+
+      case instance
+        take mask, name inst-mask
+        take target, name inst-target
+        lines.push('wear:{inst-mask}:{inst-target}')
+
+      case let
+        take name, name let-name
+        take type, name let-type
+
+        flex type-text, 'unknown'
+
+        sift let-type
+          case some
+            take known
+            save type-text, show-type(known)
+          case none
+            firm no-type, true
+
+        lines.push('let:{let-name}:{type-text}')
+
+      case native
+        take alias, name nat-alias
+        take module, name nat-module
+        lines.push('native:{nat-alias}:{nat-module}')
+
+      miss firm ignored-stmt, true
+
+  back hash-key(join(lines, '\n'))
+
+task document-export-hash, mark private
+  take doc, like document
+  like text
+
+  sift doc.view
+    case some
+      take seen
+
+      case not(seen.typed)
+        back ''
+
+      back export-signature-hash(seen.program)
+    case none
+      back ''
+
 # analyze a document if its view is behind its text, then the
-# open documents that import it (when `cascade`), and answer the
-# publishes that produced
+# open documents that import it (when `cascade` and exported
+# signatures changed), and answer the publishes that produced
 task run-document
   take server, like language-server
   take doc, like document
   take cascade, like boolean
   like list, like dynamic
 
-  flex out, make list
+  flex out, like list, like dynamic
+    make list
 
-  fork test, server.documents.has(doc.uri)
-    miss back out
+  case not(server.documents.has(doc.uri))
+    back out
 
-  fork test, is-same(server.documents.get(doc.uri), doc)
-    miss back out
+  case not(is-same(server.documents.get(doc.uri), doc))
+    back out
 
   stop-timer(doc)
 
-  fork test, is-behind(doc)
-    hold
-      analyze-now(server, doc)
+  firm previous-export-hash, document-export-hash(doc)
 
-      sift publish(server, doc)
-        case some
-          take note
-          push(out, note)
-        case none
-          firm skipped, true
+  case is-behind(doc)
+    analyze-now(server, doc)
 
-  fork test, cascade
-    hold
-      walk server.documents.values()
-        take other
+    sift publish(server, doc)
+      case some
+        take note
+        out.push(note)
+      case none
+        firm skipped, true
 
-        fork test
-          or
-            is-same(other, doc)
-            is-equal(other.closure.has(doc.file), false)
-          hold turn next
+  firm next-export-hash, document-export-hash(doc)
+  firm export-unchanged
+    and
+      is-unequal(previous-export-hash, '')
+      is-unequal(next-export-hash, '')
+      is-equal(previous-export-hash, next-export-hash)
 
-        save other.stale, true
+  case and(cascade, not(export-unchanged))
+    walk server.documents.values()
+      take other
 
-        fork test, is-deferred-server(server)
-          hold
-            schedule(server, other, false)
-          miss
-            walk run-document(server, other, false)
-              take note
+      case
+        or
+          is-same(other, doc)
+          is-equal(other.closure.has(doc.file), false)
+        turn next
 
-              push(out, note)
+      save other.stale, true
+
+      fork
+        case is-deferred-server(server)
+          schedule(server, other, false)
+        miss
+          walk run-document(server, other, false)
+            take note
+
+            out.push(note)
 
   back out
 

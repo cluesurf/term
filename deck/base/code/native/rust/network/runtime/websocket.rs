@@ -16,11 +16,19 @@
 // tokio-tungstenite's connect_async needed a tokio reactor, which Term's own loop does not have, so the first connect
 // of any program built as `term make --build` builds panicked.
 mod websocket {
-    use super::Message;
     use std::net::TcpStream;
     use std::sync::{Arc, Mutex};
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::{Error, Message as WsMessage, WebSocket};
+
+    #[derive(Clone)]
+    pub struct RawMessage {
+        pub kind: String,
+        pub data: String,
+    }
+
+    pub fn message_kind(raw: RawMessage) -> String { raw.kind }
+    pub fn message_data(raw: RawMessage) -> String { raw.data }
 
     type Handle = Arc<Mutex<WebSocket<MaybeTlsStream<TcpStream>>>>;
 
@@ -113,8 +121,8 @@ mod websocket {
         }
     }
 
-    fn closed() -> Message {
-        Message {
+    fn closed() -> RawMessage {
+        RawMessage {
             kind: "close".to_string(),
             data: String::new(),
         }
@@ -168,14 +176,14 @@ mod websocket {
     }
 
     // the next text frame, or the close form for a close, the end, an error or any other frame, as before
-    pub async fn receive(handle: Handle) -> Message {
+    pub async fn receive(handle: Handle) -> RawMessage {
         attempt(descriptor(&handle), false, move || {
             let mut socket = match handle.lock() {
                 Ok(socket) => socket,
                 Err(_) => return Some(closed()),
             };
             match socket.read() {
-                Ok(WsMessage::Text(text)) => Some(Message {
+                Ok(WsMessage::Text(text)) => Some(RawMessage {
                     kind: "text".to_string(),
                     data: text,
                 }),
