@@ -1,0 +1,1049 @@
+# `term status [--all] [--agent] [path]`:
+# Whole-workspace health ledger across every deck declared in `deck.term`
+# (including `deck/platform` with zero unchecked orphan decks), caching
+# per-file check results by content SHA-256 under
+# `.base/@term/code/cache/health/`, classifying diagnostics through
+# `@term/compiler/check/guided`, and rendering grouped human output or
+# compact `--agent` JSON.
+
+load @term/base/clock
+  find now-monotonic, name status-cli-now-monotonic
+
+load @term/base/cryptography/digest
+  find digest-sha256-text, name status-cli-sha256-text
+
+load @term/base/environment
+  find has-variable, name status-cli-has-variable
+  find variable, name status-cli-env-variable
+
+load @term/base/file/blocking
+  find exists, name status-cli-path-exists
+  find read, name status-cli-read-text
+  find rename-path, name status-cli-rename-path
+  find stat, name status-cli-path-stat
+  find write-path, name status-cli-write-path
+
+load @term/base/file/directory
+  find make, name status-cli-make-directory
+
+load @term/base/float
+  find to-number, name status-cli-float-to-number
+
+load @term/base/json
+  find array-item, name status-cli-json-array-item
+  find array-size, name status-cli-json-array-size
+  find as-boolean, name status-cli-json-as-boolean
+  find as-number, name status-cli-json-as-number
+  find as-text, name status-cli-json-as-text
+  find format, name status-cli-json-format
+  find from-boolean, name status-cli-json-boolean
+  find from-number, name status-cli-json-number
+  find from-text, name status-cli-json-text
+  find get-field, name status-cli-json-field
+  find is-array, name status-cli-json-is-array
+  find is-null, name status-cli-json-is-null
+  find is-object, name status-cli-json-is-object
+  find make-array, name status-cli-json-array
+  find make-object, name status-cli-json-object
+  find parse, name status-cli-json-parse
+  find push-item, name status-cli-json-push
+  find set-field, name status-cli-json-set
+
+load @term/base/lace/sink
+  find finish-text, name status-cli-finish-text
+  find make-text-sink, name status-cli-make-sink
+  find text-sink, name status-cli-text-sink
+  find write-text, name status-cli-write-text
+
+load @term/base/list
+  find list
+  find sort, name status-cli-sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find from-texts, name status-cli-text-order
+
+load @term/base/path
+  find file-name, name status-cli-file-name
+  find join, name status-cli-path-join
+  find relative-path, name status-cli-relative-path
+  find resolve-path, name status-cli-resolve-path
+
+load @term/base/text
+  find starts-with, name status-cli-starts-with
+  find substring, name status-cli-substring
+  find trim, name status-cli-trim
+
+load @term/command/test/plan
+  find member-paths, name status-cli-member-paths
+
+load @term/command/work/build/deck-finding
+  find deck-finder
+  find enrich-standalone-diagnostic
+  find make-deck-finder
+  find standalone-root-for
+
+load @term/command/work/build/input
+  find buildable
+  find place-problem
+
+load @term/command/work/build/project/compiling
+  find memo-hands
+  find project-request
+
+load @term/command/work/build/project/resolving
+  find make-project-resolver
+  find project-resolver
+
+load @term/command/work/build/role-reading
+  find make-role-reader
+  find role-of
+  find role-reader
+
+load @term/command/work/build/tree/finding
+  find find-tree-files
+
+load @term/command/work/need/running-install
+  find find-install-root
+
+load @term/command/work/output/agent-report
+  find agent-deck-health
+  find agent-diagnostic
+  find agent-status-report
+  find diagnostic-code-text
+  find render-agent-status-report
+
+load @term/command/work/output/printer
+  find close-typed-run
+  find field
+  find item-input
+  find make-typed-item
+  find no-item-fields
+  find no-tallies
+  find open-typed-run
+  find print-data
+  find report-typed
+  find run-closing
+  find run-opening
+  find set-exit-code
+
+load @term/compiler/check/guided
+  find diagnostic-tier
+  find guide-diagnostics
+  find guided-item
+  find guided-summary
+  find render-health-strip
+
+load @term/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-memo
+
+load @term/compiler/compile/program/entry
+  find compile-text
+
+load @term/compiler/fixing
+  find sanitize-diagnostic
+
+load @term/compiler/manifest-read
+  find manifest-name, name status-cli-manifest-name
+  find manifest-values, name status-cli-manifest-values
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find marker
+  find position
+  find severity
+  find span
+
+# Input parameters for `term status`.
+form status-ask
+  link root, like text
+  link path, like maybe, like text
+  link include-all, like boolean
+  link agent, like boolean
+
+# One discovered workspace deck to inspect.
+form workspace-deck
+  link name, like text
+  link directory, like text
+  link relative-directory, like text
+
+# Cached or freshly compiled check result for one file.
+form status-file-check
+  link ok, like boolean
+  link from-cache, like boolean
+  link content-hash, like text
+  link diagnostics, like list, like diagnostic
+
+# Full outcome returned by `execute-status`.
+form status-run-outcome
+  link ok, like boolean
+  link mode, like text
+  link elapsed-milliseconds, like number
+  link files, like number
+  link cached-files, like number
+  link summary, like guided-summary
+  link decks, like list, like agent-deck-health
+  link errors, like list, like agent-diagnostic
+  link output, like text
+
+# Shared per-run compiler context reused across all inspected decks.
+form status-session, mark shared
+  link root, like text
+  link cache-directory, like text
+  link reader, like role-reader
+  link finder, like deck-finder
+  link install-root, like text
+  link memo, like parse-memo
+  link resolvers
+    like hash
+      like text
+      like project-resolver
+
+task make-status-session, mark private
+  take root, like text
+  like status-session
+
+  firm base-directory, status-cli-path-join(root, '.base')
+  firm scope-directory, status-cli-path-join(base-directory, '@term')
+  firm code-directory, status-cli-path-join(scope-directory, 'code')
+  firm cache-root, status-cli-path-join(code-directory, 'cache')
+  firm health-directory, status-cli-path-join(cache-root, 'health')
+
+  back
+    make status-session
+      bind root, root
+      bind cache-directory, health-directory
+      bind reader, make-role-reader(root)
+      bind finder, make-deck-finder()
+      bind install-root, find-install-root()
+      bind memo, fresh-parse-memo(2048)
+      bind resolvers, make hash
+
+task status-resolver-for, mark private
+  take session, like status-session
+  take resolver-root, like text
+  like project-resolver
+
+  case session.resolvers.has(resolver-root)
+    back session.resolvers.get(resolver-root)
+
+  flex fallback-root, session.install-root
+
+  case is-equal(fallback-root, '')
+    save fallback-root, resolver-root
+
+  firm resolver, make-project-resolver(resolver-root, 'node', fallback-root)
+
+  session.resolvers.set(resolver-root, resolver)
+  back resolver
+
+task status-is-directory, mark private
+  take target-path, like text
+  like boolean
+
+  fork
+    mark unsafe
+    firm entry, status-cli-path-stat(target-path)
+
+    sift entry.kind
+      case directory
+        back true
+      miss
+        back false
+
+  halt take
+    take error
+    back false
+
+task status-manifest-path, mark private
+  take directory-path, like text
+  like text
+
+  firm term-manifest, status-cli-path-join(directory-path, 'deck.term')
+
+  case status-cli-path-exists(term-manifest)
+    back term-manifest
+
+  firm tree-manifest, status-cli-path-join(directory-path, 'deck.tree')
+
+  case status-cli-path-exists(tree-manifest)
+    back tree-manifest
+
+  back ''
+
+task status-deck-label, mark private
+  take workspace-root, like text
+  take deck-directory, like text
+  like text
+
+  firm manifest-file, status-manifest-path(deck-directory)
+
+  case is-unequal(manifest-file, '')
+    firm manifest-text, status-cli-read-text(manifest-file)
+
+    sift status-cli-manifest-name(manifest-text, manifest-file)
+      case some
+        take declared-name
+        case is-unequal(declared-name, '')
+          back declared-name
+      case none
+        firm unused-none, 0
+
+  firm relative-directory, status-cli-relative-path(workspace-root, deck-directory)
+
+  case or(is-equal(relative-directory, ''), is-equal(relative-directory, '.'))
+    back status-cli-file-name(deck-directory)
+
+  back relative-directory
+
+task collect-workspace-decks, mark private
+  take workspace-root, like text
+  take directory-path, like text
+  take visited
+    like hash
+      like text
+      like boolean
+  take collected, like list, like workspace-deck
+  like void
+
+  firm resolved-directory, status-cli-resolve-path(directory-path, '.')
+
+  case visited.has(resolved-directory)
+    back
+
+  visited.set(resolved-directory, true)
+
+  flex relative-directory, status-cli-relative-path(workspace-root, resolved-directory)
+
+  case is-equal(relative-directory, '')
+    save relative-directory, '.'
+
+  collected.push
+    make workspace-deck
+      bind name, status-deck-label(workspace-root, resolved-directory)
+      bind directory, resolved-directory
+      bind relative-directory, relative-directory
+
+  firm manifest-file, status-manifest-path(resolved-directory)
+
+  case is-equal(manifest-file, '')
+    back
+
+  firm manifest-text, status-cli-read-text(manifest-file)
+  firm raw-decks, status-cli-manifest-values(manifest-text, manifest-file, 'deck')
+  firm member-directories, status-cli-member-paths(raw-decks)
+
+  walk member-directories
+    take member-path
+    firm member-root, status-cli-resolve-path(resolved-directory, member-path)
+
+    case and(status-cli-path-exists(member-root), status-is-directory(member-root))
+      collect-workspace-decks(workspace-root, member-root, visited, collected)
+
+# Discover every workspace deck declared in `deck.term` (or the single
+# target directory), ensuring zero unchecked orphan decks.
+task discover-workspace-decks
+  take root, like text
+  take target-path, like maybe, like text
+  like list, like workspace-deck
+
+  flex search-root, root
+
+  sift target-path
+    case some
+      take value
+      firm trimmed, status-cli-trim(value)
+
+      case is-unequal(trimmed, '')
+        save search-root, status-cli-resolve-path(root, trimmed)
+    case none
+      save search-root, root
+
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+  flex decks, like list, like workspace-deck
+    make list
+
+  case and(status-cli-path-exists(search-root), status-is-directory(search-root))
+    collect-workspace-decks(root, search-root, visited, decks)
+
+  back decks
+
+task status-severity-to-text, mark private
+  take value, like severity
+  like text
+
+  sift value
+    case error
+      back 'error'
+    case warning
+      back 'warning'
+    case info
+      back 'info'
+
+task status-severity-from-text, mark private
+  take value, like text
+  like severity
+
+  sift value
+    case 'error'
+      back make error
+    case 'warning'
+      back make warning
+    miss
+      back make info
+
+task status-health-cache-path, mark private
+  take session, like status-session
+  take relative-file, like text
+  take content-hash, like text
+  like text
+
+  firm primary-path, status-cli-path-join(session.cache-directory, '{content-hash}.json')
+
+  case not(status-cli-path-exists(primary-path))
+    back primary-path
+
+  # When two distinct files share identical bytes, disambiguate with a
+  # short path digest so neither entry overwrites the other.
+  fork
+    mark unsafe
+    firm raw-text, status-cli-read-text(primary-path)
+    firm parsed, status-cli-json-parse(raw-text)
+
+    case status-cli-json-is-object(parsed)
+      firm stored-file, status-cli-json-as-text(status-cli-json-field(parsed, 'file'))
+
+      case is-equal(stored-file, relative-file)
+        back primary-path
+
+  halt take
+    take error
+    back primary-path
+
+  firm path-digest, status-cli-sha256-text(relative-file)
+  firm short-digest, status-cli-substring(path-digest, 0, 12)
+
+  back status-cli-path-join(session.cache-directory, '{content-hash}-{short-digest}.json')
+
+task read-health-cache-entry, mark private
+  take session, like status-session
+  take absolute-file, like text
+  take relative-file, like text
+  take content-hash, like text
+  like maybe, like status-file-check
+
+  firm cache-file, status-health-cache-path(session, relative-file, content-hash)
+
+  case not(status-cli-path-exists(cache-file))
+    back make none
+
+  fork
+    mark unsafe
+    firm raw-text, status-cli-read-text(cache-file)
+    firm parsed, status-cli-json-parse(raw-text)
+
+    case not(status-cli-json-is-object(parsed))
+      back make none
+
+    firm schema-version, status-cli-json-as-number(status-cli-json-field(parsed, 'schema'))
+    firm stored-hash, status-cli-json-as-text(status-cli-json-field(parsed, 'sha256'))
+    firm stored-file, status-cli-json-as-text(status-cli-json-field(parsed, 'file'))
+
+    case or(is-unequal(schema-version, 1), is-unequal(stored-hash, content-hash), is-unequal(stored-file, relative-file))
+      back make none
+
+    firm stored-ok, status-cli-json-as-boolean(status-cli-json-field(parsed, 'ok'))
+    firm diagnostic-array, status-cli-json-field(parsed, 'diagnostics')
+    flex restored-diagnostics, like list, like diagnostic
+      make list
+
+    case status-cli-json-is-array(diagnostic-array)
+      firm total-items, status-cli-json-array-size(diagnostic-array)
+      flex index, 0
+
+      walk case, is-below(index, total-items)
+        firm entry, status-cli-json-array-item(diagnostic-array, index)
+
+        case status-cli-json-is-object(entry)
+          firm code-number, status-cli-float-to-number(status-cli-json-as-number(status-cli-json-field(entry, 'code')))
+          firm name-text, status-cli-json-as-text(status-cli-json-field(entry, 'name'))
+          firm message-text, status-cli-json-as-text(status-cli-json-field(entry, 'message'))
+          firm file-text, status-cli-json-as-text(status-cli-json-field(entry, 'file'))
+          firm hint-text, status-cli-json-as-text(status-cli-json-field(entry, 'hint'))
+          firm severity-label, status-cli-json-as-text(status-cli-json-field(entry, 'severity'))
+          firm start-line, status-cli-float-to-number(status-cli-json-as-number(status-cli-json-field(entry, 'start_line')))
+          firm start-column, status-cli-float-to-number(status-cli-json-as-number(status-cli-json-field(entry, 'start_column')))
+          firm end-line, status-cli-float-to-number(status-cli-json-as-number(status-cli-json-field(entry, 'end_line')))
+          firm end-column, status-cli-float-to-number(status-cli-json-as-number(status-cli-json-field(entry, 'end_column')))
+
+          flex resolved-file, absolute-file
+
+          case is-unequal(file-text, '')
+            save resolved-file, status-cli-resolve-path(session.root, file-text)
+
+          flex empty-markers, like list, like marker
+            make list
+
+          restored-diagnostics.push
+            make diagnostic
+              bind code, code-number
+              bind name, name-text
+              bind message, message-text
+              bind file, resolved-file
+              bind span
+                make span
+                  bind start
+                    make position
+                      bind line, start-line
+                      bind column, start-column
+                  bind end
+                    make position
+                      bind line, end-line
+                      bind column, end-column
+              bind markers, empty-markers
+              bind hint, hint-text
+              bind severity, status-severity-from-text(severity-label)
+
+        save index, add(index, 1)
+
+    firm cached-entry
+      make status-file-check
+        bind ok, stored-ok
+        bind from-cache, true
+        bind content-hash, content-hash
+        bind diagnostics, restored-diagnostics
+
+    back make some, cached-entry
+
+  halt take
+    take error
+    back make none
+
+task write-health-cache-entry, mark private
+  take session, like status-session
+  take relative-file, like text
+  take content-hash, like text
+  take ok, like boolean
+  take diagnostics, like list, like diagnostic
+  like void
+
+  fork
+    mark unsafe
+    status-cli-make-directory(session.cache-directory)
+
+    firm payload, status-cli-json-object()
+
+    status-cli-json-set(payload, 'schema', status-cli-json-number(1))
+    status-cli-json-set(payload, 'sha256', status-cli-json-text(content-hash))
+    status-cli-json-set(payload, 'file', status-cli-json-text(relative-file))
+    status-cli-json-set(payload, 'ok', status-cli-json-boolean(ok))
+
+    firm diagnostic-array, status-cli-json-array()
+
+    walk diagnostics
+      take item, like diagnostic
+      firm entry, status-cli-json-object()
+      firm item-file, status-cli-relative-path(session.root, item.file)
+
+      status-cli-json-set(entry, 'code', status-cli-json-number(item.code))
+      status-cli-json-set(entry, 'name', status-cli-json-text(item.name))
+      status-cli-json-set(entry, 'message', status-cli-json-text(item.message))
+      status-cli-json-set(entry, 'file', status-cli-json-text(item-file))
+      status-cli-json-set(entry, 'hint', status-cli-json-text(item.hint))
+      status-cli-json-set(entry, 'severity', status-cli-json-text(status-severity-to-text(item.severity)))
+      status-cli-json-set(entry, 'start_line', status-cli-json-number(item.span.start.line))
+      status-cli-json-set(entry, 'start_column', status-cli-json-number(item.span.start.column))
+      status-cli-json-set(entry, 'end_line', status-cli-json-number(item.span.end.line))
+      status-cli-json-set(entry, 'end_column', status-cli-json-number(item.span.end.column))
+      status-cli-json-push(diagnostic-array, entry)
+
+    status-cli-json-set(payload, 'diagnostics', diagnostic-array)
+
+    firm cache-file, status-health-cache-path(session, relative-file, content-hash)
+    firm temporary-file, '{cache-file}.tmp'
+    firm encoded, status-cli-json-format(payload)
+
+    case status-cli-write-path(temporary-file, encoded)
+      case not(status-cli-rename-path(temporary-file, cache-file))
+        status-cli-write-path(cache-file, encoded)
+
+  halt take
+    take error
+    firm ignored-cache-error, 0
+
+task check-file-with-health-cache, mark private
+  take session, like status-session
+  take file-path, like text
+  like status-file-check
+
+  firm source-text, status-cli-read-text(file-path)
+  firm content-hash, status-cli-sha256-text(source-text)
+  firm relative-file, status-cli-relative-path(session.root, file-path)
+
+  sift read-health-cache-entry(session, file-path, relative-file, content-hash)
+    case some
+      take cached
+      back cached
+    case none
+      firm cache-miss, 0
+
+  flex role-name, ''
+
+  sift role-of(session.reader, file-path)
+    case some
+      take value
+      save role-name, value
+    case none
+      save role-name, ''
+
+  flex compile-source, source-text
+  firm built, buildable(file-path, source-text, role-name)
+
+  sift built
+    case refused
+      save compile-source, source-text
+    case readable
+      take text, name unit-text
+      save compile-source, unit-text
+
+  firm resolver-root, standalone-root-for(session.finder, session.root, file-path)
+  firm resolver, status-resolver-for(session, resolver-root)
+  firm request, project-request(file-path, compile-source, resolver, session.reader)
+  firm hands, memo-hands(resolver, session.memo)
+
+  save request.hands, make some, hands
+
+  firm compiled, compile-text(request)
+  flex raw-diagnostics, compiled.diagnostics
+
+  case compiled.ok
+    save raw-diagnostics, compiled.warnings
+
+  flex diagnostics, like list, like diagnostic
+    make list
+
+  walk raw-diagnostics
+    take item, like diagnostic
+    firm clean-item, sanitize-diagnostic(item)
+
+    fork
+      case or(is-equal(clean-item.file, file-path), is-equal(clean-item.file, ''))
+        firm placed, place-problem(built, clean-item).diagnostic
+        diagnostics.push(enrich-standalone-diagnostic(placed, session.finder))
+      miss
+        diagnostics.push(enrich-standalone-diagnostic(clean-item, session.finder))
+
+  write-health-cache-entry(session, relative-file, content-hash, compiled.ok, diagnostics)
+
+  back
+    make status-file-check
+      bind ok, compiled.ok
+      bind from-cache, false
+      bind content-hash, content-hash
+      bind diagnostics, diagnostics
+
+task status-active-mode-label, mark private
+  like text
+
+  case and(status-cli-has-variable('TERM_STRICT'), is-equal(status-cli-env-variable('TERM_STRICT'), '1'))
+    back 'strict'
+
+  case and(status-cli-has-variable('TERM_DRAFT'), is-equal(status-cli-env-variable('TERM_DRAFT'), '1'))
+    back 'draft'
+
+  back 'standard'
+
+task status-tier-label, mark private
+  take tier, like diagnostic-tier
+  like text
+
+  sift tier
+    case auto-fixable
+      back 'auto-fixable'
+    case draft-hole
+      back 'draft-hole'
+    case defect
+      back 'defect'
+    case safety
+      back 'safety'
+
+task status-make-agent-diagnostic, mark private
+  take root, like text
+  take item, like diagnostic
+  like agent-diagnostic
+
+  firm relative-file, status-cli-relative-path(root, item.file)
+  firm code-text, diagnostic-code-text(item.code, item.name)
+
+  back
+    make agent-diagnostic
+      bind file, relative-file
+      bind line, add(item.span.start.line, 1)
+      bind column, add(item.span.start.column, 1)
+      bind code, code-text
+      bind message, item.message
+      bind hint, item.hint
+
+task write-grouped-status-section, mark private
+  take sink, like status-cli-text-sink
+  take root, like text
+  take heading, like text
+  take items, like list, like guided-item
+  like void
+
+  case is-equal(items.length, 0)
+    back
+
+  status-cli-write-text(sink, '\n{heading} ({items.length})\n')
+
+  walk items
+    take entry
+    firm item, entry.diagnostic
+    firm relative-file, status-cli-relative-path(root, item.file)
+    firm line-number, add(item.span.start.line, 1)
+    firm column-number, add(item.span.start.column, 1)
+    firm code-text, diagnostic-code-text(item.code, item.name)
+
+    status-cli-write-text(sink, '  {relative-file}:{line-number}:{column-number} [{code-text}] {item.message}\n')
+
+    case is-unequal(entry.fix-summary, '')
+      status-cli-write-text(sink, '    fix: {entry.fix-summary}\n')
+
+    case is-above(entry.suppressed-cascades, 0)
+      status-cli-write-text(sink, '    (+{entry.suppressed-cascades} related cascade diagnostics collapsed)\n')
+
+task format-status-human-output, mark private
+  take root, like text
+  take mode-label, like text
+  take elapsed-milliseconds, like number
+  take total-files, like number
+  take cached-files, like number
+  take decks, like list, like agent-deck-health
+  take summary, like guided-summary
+  like text
+
+  firm sink, status-cli-make-sink()
+  firm strip, render-health-strip(summary, mode-label, elapsed-milliseconds)
+
+  status-cli-write-text(sink, '{strip}\n')
+  status-cli-write-text(sink, 'Workspace health: {total-files} files checked ({cached-files} cached) across {decks.length} decks\n')
+
+  case is-above(decks.length, 0)
+    status-cli-write-text(sink, '\nDecks\n')
+
+    walk decks
+      take deck-item
+      firm issues-total
+        add
+          add(deck-item.auto-fixable, deck-item.draft-holes)
+          add(deck-item.defects, deck-item.safety-blockers)
+
+      fork
+        case is-equal(issues-total, 0)
+          status-cli-write-text(sink, '  v {deck-item.deck} ({deck-item.path}): {deck-item.files} files clean ({deck-item.cached-files} cached)\n')
+        miss
+          status-cli-write-text(sink, '  ! {deck-item.deck} ({deck-item.path}): {deck-item.files} files ({deck-item.cached-files} cached), auto-fixable={deck-item.auto-fixable}, draft={deck-item.draft-holes}, defects={deck-item.defects}, safety={deck-item.safety-blockers}\n')
+
+  flex auto-fixable-items, like list, like guided-item
+    make list
+  flex decision-items, like list, like guided-item
+    make list
+  flex safety-items, like list, like guided-item
+    make list
+
+  walk summary.items
+    take entry
+    firm label, status-tier-label(entry.tier)
+
+    sift label
+      case 'auto-fixable'
+        auto-fixable-items.push(entry)
+      case 'safety'
+        safety-items.push(entry)
+      miss
+        decision-items.push(entry)
+
+  write-grouped-status-section(sink, root, 'Auto-fixable (term fix)', auto-fixable-items)
+  write-grouped-status-section(sink, root, 'Draft holes / Needs your decision', decision-items)
+  write-grouped-status-section(sink, root, 'Safety blockers', safety-items)
+
+  back status-cli-finish-text(sink)
+
+# Execute `term status` and return a structured, testable outcome without
+# mutating global CLI exit status.
+task execute-status
+  take input, like status-ask
+  like status-run-outcome
+
+  firm start-clock, status-cli-now-monotonic()
+  firm root, input.root
+  firm mode-label, status-active-mode-label()
+
+  flex explicit-path, ''
+
+  sift input.path
+    case some
+      take value
+      save explicit-path, status-cli-trim(value)
+    case none
+      save explicit-path, ''
+
+  case is-unequal(explicit-path, '')
+    firm resolved-target, status-cli-resolve-path(root, explicit-path)
+
+    case not(status-cli-path-exists(resolved-target))
+      flex missing-errors, like list, like agent-diagnostic
+        make list
+
+      missing-errors.push
+        make agent-diagnostic
+          bind file, explicit-path
+          bind line, 0
+          bind column, 0
+          bind code, 'not-found'
+          bind message, 'Path does not exist'
+          bind hint, ''
+
+      flex empty-diagnostics, like list, like diagnostic
+        make list
+      firm empty-summary, guide-diagnostics(empty-diagnostics)
+      flex empty-decks, like list, like agent-deck-health
+        make list
+      firm elapsed-missing, start-clock.elapsed().to-milliseconds()
+      flex rendered-missing, 'x status Path does not exist: {explicit-path}\n'
+
+      case input.agent
+        firm json-line
+          render-agent-status-report
+            make agent-status-report
+              bind ok, false
+              bind mode, mode-label
+              bind elapsed-milliseconds, elapsed-missing
+              bind files, 0
+              bind cached-files, 0
+              bind auto-fixable, 0
+              bind draft-holes, 0
+              bind defects, 0
+              bind safety-blockers, 0
+              bind suppressed, 0
+              bind decks, empty-decks
+              bind errors, missing-errors
+
+        save rendered-missing, '{json-line}\n'
+
+      back
+        make status-run-outcome
+          bind ok, false
+          bind mode, mode-label
+          bind elapsed-milliseconds, elapsed-missing
+          bind files, 0
+          bind cached-files, 0
+          bind summary, empty-summary
+          bind decks, empty-decks
+          bind errors, missing-errors
+          bind output, rendered-missing
+
+  firm session, make-status-session(root)
+
+  flex all-diagnostics, like list, like diagnostic
+    make list
+  flex deck-health-list, like list, like agent-deck-health
+    make list
+  flex agent-errors, like list, like agent-diagnostic
+    make list
+  flex seen-files
+    like hash
+      like text
+      like boolean
+    make hash
+  flex total-files, 0
+  flex cached-files, 0
+  flex overall-ok, true
+
+  flex single-file-target, ''
+
+  case is-unequal(explicit-path, '')
+    firm resolved-explicit, status-cli-resolve-path(root, explicit-path)
+
+    case not(status-is-directory(resolved-explicit))
+      save single-file-target, resolved-explicit
+
+  fork
+    case is-unequal(single-file-target, '')
+      firm checked, check-file-with-health-cache(session, single-file-target)
+      save total-files, 1
+
+      case checked.from-cache
+        save cached-files, 1
+
+      case not(checked.ok)
+        save overall-ok, false
+
+      walk checked.diagnostics
+        take item
+        all-diagnostics.push(item)
+
+        case is-equal(status-severity-to-text(item.severity), 'error')
+          agent-errors.push(status-make-agent-diagnostic(root, item))
+
+      firm file-summary, guide-diagnostics(checked.diagnostics)
+      firm relative-single, status-cli-relative-path(root, single-file-target)
+
+      deck-health-list.push
+        make agent-deck-health
+          bind deck, status-cli-file-name(single-file-target)
+          bind path, relative-single
+          bind files, 1
+          bind cached-files, cached-files
+          bind auto-fixable, file-summary.auto-fixable-count
+          bind draft-holes, file-summary.draft-hole-count
+          bind defects, file-summary.defect-count
+          bind safety-blockers, file-summary.safety-count
+          bind suppressed, file-summary.total-suppressed
+    miss
+      firm decks, discover-workspace-decks(root, input.path)
+      flex walk-platform, 'node'
+
+      case input.include-all
+        save walk-platform, ''
+
+      walk decks
+        take deck-entry
+        firm raw-deck-files, find-tree-files(deck-entry.directory, walk-platform, deck-entry.directory)
+        firm sorted-deck-files, status-cli-sort(raw-deck-files, status-cli-text-order)
+        flex deck-diagnostics, like list, like diagnostic
+          make list
+        flex deck-file-count, 0
+        flex deck-cached-count, 0
+
+        walk sorted-deck-files
+          take file-path
+          firm relative-in-deck, status-cli-relative-path(deck-entry.directory, file-path)
+          firm skip-test-file
+            and
+              not(input.include-all)
+              or
+                status-cli-starts-with(relative-in-deck, 'test/')
+                status-cli-starts-with(relative-in-deck, 'target/')
+
+          case skip-test-file
+            turn next
+
+          case seen-files.has(file-path)
+            turn next
+
+          seen-files.set(file-path, true)
+          save deck-file-count, add(deck-file-count, 1)
+          save total-files, add(total-files, 1)
+
+          firm checked, check-file-with-health-cache(session, file-path)
+
+          case checked.from-cache
+            save deck-cached-count, add(deck-cached-count, 1)
+            save cached-files, add(cached-files, 1)
+
+          case not(checked.ok)
+            save overall-ok, false
+
+          walk checked.diagnostics
+            take item
+            deck-diagnostics.push(item)
+            all-diagnostics.push(item)
+
+            case is-equal(status-severity-to-text(item.severity), 'error')
+              agent-errors.push(status-make-agent-diagnostic(root, item))
+
+        firm deck-summary, guide-diagnostics(deck-diagnostics)
+
+        deck-health-list.push
+          make agent-deck-health
+            bind deck, deck-entry.name
+            bind path, deck-entry.relative-directory
+            bind files, deck-file-count
+            bind cached-files, deck-cached-count
+            bind auto-fixable, deck-summary.auto-fixable-count
+            bind draft-holes, deck-summary.draft-hole-count
+            bind defects, deck-summary.defect-count
+            bind safety-blockers, deck-summary.safety-count
+            bind suppressed, deck-summary.total-suppressed
+
+  firm overall-summary, guide-diagnostics(all-diagnostics)
+  firm elapsed-milliseconds, start-clock.elapsed().to-milliseconds()
+  firm has-hard-blockers
+    or
+      is-above(overall-summary.safety-count, 0)
+      is-above(overall-summary.defect-count, 0)
+
+  case has-hard-blockers
+    save overall-ok, false
+
+  flex rendered, ''
+
+  fork
+    case input.agent
+      firm json-report
+        render-agent-status-report
+          make agent-status-report
+            bind ok, overall-ok
+            bind mode, mode-label
+            bind elapsed-milliseconds, elapsed-milliseconds
+            bind files, total-files
+            bind cached-files, cached-files
+            bind auto-fixable, overall-summary.auto-fixable-count
+            bind draft-holes, overall-summary.draft-hole-count
+            bind defects, overall-summary.defect-count
+            bind safety-blockers, overall-summary.safety-count
+            bind suppressed, overall-summary.total-suppressed
+            bind decks, deck-health-list
+            bind errors, agent-errors
+
+      save rendered, '{json-report}\n'
+    miss
+      save rendered
+        format-status-human-output
+          bind root, root
+          bind mode-label, mode-label
+          bind elapsed-milliseconds, elapsed-milliseconds
+          bind total-files, total-files
+          bind cached-files, cached-files
+          bind decks, deck-health-list
+          bind summary, overall-summary
+
+  back
+    make status-run-outcome
+      bind ok, overall-ok
+      bind mode, mode-label
+      bind elapsed-milliseconds, elapsed-milliseconds
+      bind files, total-files
+      bind cached-files, cached-files
+      bind summary, overall-summary
+      bind decks, deck-health-list
+      bind errors, agent-errors
+      bind output, rendered
+
+# CLI entry point wired from `hook status` in `line/base.term`.
+task call-status, mark async
+  take input, like status-ask
+  like void
+
+  firm outcome, execute-status(input)
+
+  case input.agent
+    print-data(outcome.output)
+
+    case not(outcome.ok)
+      set-exit-code(1)
+
+    back
+
+  print-data(outcome.output)
+
+  case not(outcome.ok)
+    set-exit-code(1)

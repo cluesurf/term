@@ -1,0 +1,470 @@
+# Guided diagnostics, deterministic source auto-repair, calm
+# health strip, and draft-mode compiler integration tests.
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find split
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find edit
+  find fix
+  find marker
+  find position
+  find severity
+  find span
+
+load @term/compiler/check/guided
+  find diagnostic-tier
+  find guided-item
+  find guided-summary
+  find classify-diagnostic-tier
+  find is-safety-diagnostic
+  find guide-diagnostics
+  find render-health-strip
+  find repair-source-text
+
+load @term/compiler/compile/program/entry
+  find compile-request
+  find compile-text
+  find emit-typescript
+  find fresh-compile-state
+  find text-request
+
+# ---- Test helpers ----
+
+task make-line-span, mark private
+  take file-name, like text
+  take zero-based-line, like number
+  like span
+
+  back
+    make span
+      bind start
+        make position
+          bind line, zero-based-line
+          bind column, 0
+      bind end
+        make position
+          bind line, zero-based-line
+          bind column, 12
+      bind file
+        make some
+          bind value, file-name
+
+task make-test-diagnostic, mark private
+  take code-number, like number
+  take diagnostic-name, like text
+  take message-text, like text
+  take file-name, like text
+  take zero-based-line, like number
+  take hint-text, like text
+  like diagnostic
+
+  firm source-span, make-line-span(file-name, zero-based-line)
+  flex markers, like list, like marker
+    make list
+
+  markers.push(make marker, bind span, source-span)
+
+  back
+    make diagnostic
+      bind code, code-number
+      bind rule, make none
+      bind name, diagnostic-name
+      bind message, message-text
+      bind file, file-name
+      bind span, source-span
+      bind markers, markers
+      bind hint, hint-text
+      bind severity, make severity.error
+      bind fixes, make none
+
+task is-tier, mark private
+  take actual, like diagnostic-tier
+  take expected, like text
+  like boolean
+
+  sift actual
+    case auto-fixable
+      back is-equal(expected, 'auto-fixable')
+    case draft-hole
+      back is-equal(expected, 'draft-hole')
+    case defect
+      back is-equal(expected, 'defect')
+    case safety
+      back is-equal(expected, 'safety')
+
+# ---- 4-tier diagnostic classification ----
+
+test 'classifies safety, draft-hole, auto-fixable, and defect tiers'
+  firm safety-item
+    make-test-diagnostic
+      bind code-number, 57
+      bind diagnostic-name, 'sole-reused'
+      bind message-text, 'a sole value is used twice'
+      bind file-name, 'app.term'
+      bind zero-based-line, 4
+      bind hint-text, 'hand it on once'
+  firm sandbox-item
+    make-test-diagnostic
+      bind code-number, 1
+      bind diagnostic-name, 'sandbox/dock'
+      bind message-text, 'untrusted foreign boundary dock load'
+      bind file-name, 'app.term'
+      bind zero-based-line, 1
+      bind hint-text, 'remove dock load'
+  firm hole-item
+    make-test-diagnostic
+      bind code-number, 54
+      bind diagnostic-name, 'typed-hole'
+      bind message-text, 'this hole is a value still to be written'
+      bind file-name, 'app.term'
+      bind zero-based-line, 8
+      bind hint-text, 'fill the hole'
+  firm rule-item
+    make-test-diagnostic
+      bind code-number, 15
+      bind diagnostic-name, 'unchecked-hold'
+      bind message-text, 'this hold could not be proved'
+      bind file-name, 'app.term'
+      bind zero-based-line, 12
+      bind hint-text, 'add proof'
+  firm syntax-item
+    make-test-diagnostic
+      bind code-number, 6
+      bind diagnostic-name, 'unexpected-node'
+      bind message-text, 'legacy fork test syntax'
+      bind file-name, 'app.term'
+      bind zero-based-line, 2
+      bind hint-text, 'use case'
+  firm defect-item
+    make-test-diagnostic
+      bind code-number, 7
+      bind diagnostic-name, 'type-mismatch'
+      bind message-text, 'expected number, got text'
+      bind file-name, 'app.term'
+      bind zero-based-line, 15
+      bind hint-text, 'adjust type'
+
+  flex fixable-item
+    make-test-diagnostic
+      bind code-number, 5
+      bind diagnostic-name, 'unknown-name'
+      bind message-text, 'the name "countt" is not defined'
+      bind file-name, 'app.term'
+      bind zero-based-line, 9
+      bind hint-text, 'did you mean count'
+  flex edits, like list, like edit
+    make list
+  flex offered-fixes, like list, like fix
+    make list
+
+  offered-fixes.push
+    make fix
+      bind title, 'replace with count'
+      bind sure, true
+      bind edits, edits
+
+  save fixable-item.fixes
+    make some
+      bind value, offered-fixes
+
+  want is-safety-diagnostic(safety-item)
+  want is-safety-diagnostic(sandbox-item)
+  want is-tier(classify-diagnostic-tier(safety-item), 'safety')
+  want is-tier(classify-diagnostic-tier(sandbox-item), 'safety')
+  want is-tier(classify-diagnostic-tier(hole-item), 'draft-hole')
+  want is-tier(classify-diagnostic-tier(rule-item), 'draft-hole')
+  want is-tier(classify-diagnostic-tier(syntax-item), 'auto-fixable')
+  want is-tier(classify-diagnostic-tier(fixable-item), 'auto-fixable')
+  want is-tier(classify-diagnostic-tier(defect-item), 'defect')
+
+# ---- Root-cause cascade suppression and priority ordering ----
+
+test 'collapses downstream cascades under earliest root cause and preserves safety'
+  flex raw, like list, like diagnostic
+    make list
+
+  raw.push
+    make-test-diagnostic
+      bind code-number, 5
+      bind diagnostic-name, 'unknown-name'
+      bind message-text, 'the name "missing-score" is not defined'
+      bind file-name, 'score.term'
+      bind zero-based-line, 2
+      bind hint-text, 'define missing-score'
+  raw.push
+    make-test-diagnostic
+      bind code-number, 5
+      bind diagnostic-name, 'unknown-name'
+      bind message-text, 'the name "missing-score" is not defined'
+      bind file-name, 'score.term'
+      bind zero-based-line, 5
+      bind hint-text, 'define missing-score'
+  raw.push
+    make-test-diagnostic
+      bind code-number, 7
+      bind diagnostic-name, 'type-mismatch'
+      bind message-text, 'expected number for "missing-score"'
+      bind file-name, 'score.term'
+      bind zero-based-line, 6
+      bind hint-text, 'match types'
+  raw.push
+    make-test-diagnostic
+      bind code-number, 7
+      bind diagnostic-name, 'type-mismatch'
+      bind message-text, 'expected number, got unknown'
+      bind file-name, 'score.term'
+      bind zero-based-line, 9
+      bind hint-text, 'match types'
+  raw.push
+    make-test-diagnostic
+      bind code-number, 57
+      bind diagnostic-name, 'sole-reused'
+      bind message-text, 'a sole handle was reused'
+      bind file-name, 'score.term'
+      bind zero-based-line, 11
+      bind hint-text, 'use once'
+
+  firm summary, guide-diagnostics(raw)
+
+  want is-equal(summary.items.length, 2)
+  want is-equal(summary.safety-count, 1)
+  want is-equal(summary.defect-count, 1)
+  want is-equal(summary.total-suppressed, 3)
+
+  firm first-item, summary.items.get(0)
+  firm second-item, summary.items.get(1)
+
+  want is-tier(first-item.tier, 'safety')
+  want is-equal(first-item.suppressed-cascades, 0)
+  want is-tier(second-item.tier, 'defect')
+  want is-equal(second-item.suppressed-cascades, 3)
+  want second-item.root-cause
+
+# ---- Deterministic source auto-repair ----
+
+test 'repairs F001 declaration nesting while preserving nested like list types'
+  firm comma, ','
+  firm before-source
+    text
+      form record-entry
+        link dev-id, like number{comma} name 'dev_id'
+        link items, like list, like text
+        link tags, like list, like text{comma} need false
+        link enabled, like boolean{comma} need false{comma} fall false
+  firm expected-source
+    text
+      form record-entry
+        link dev-id, like number
+          name 'dev_id'
+        link items, like list, like text
+        link tags, like list, like text
+          need false
+        link enabled, like boolean
+          need false
+          fall false
+  firm repaired, repair-source-text(before-source)
+
+  want is-equal(repaired, expected-source)
+  want is-equal(repair-source-text(repaired), expected-source)
+
+test 'repairs F004 inline back make followed by indented bind lines'
+  firm return-word, 'back'
+  firm before-source
+    text
+      task build-user
+        {return-word} make user
+          bind name, 'ada'
+          bind age, 30
+  firm expected-source
+    text
+      task build-user
+        back
+          make user
+            bind name, 'ada'
+            bind age, 30
+  firm repaired, repair-source-text(before-source)
+
+  want is-equal(repaired, expected-source)
+  want is-equal(repair-source-text(repaired), expected-source)
+
+test 'repairs W005 legacy fork test and walk test blocks'
+  firm legacy-branch, 'fork test'
+  firm legacy-body, 'hold'
+  firm before-source
+    text
+      task check-values
+        take count, like number
+        like number
+
+        {legacy-branch}, is-equal(count, 0)
+          {legacy-body} back 1
+
+        {legacy-branch}, is-above(count, 10)
+          {legacy-body}
+            back 10
+          miss
+            back count
+  firm expected-source
+    text
+      task check-values
+        take count, like number
+        like number
+
+        case is-equal(count, 0)
+          back 1
+
+        fork
+          case is-above(count, 10)
+            back 10
+          miss
+            back count
+  firm repaired, repair-source-text(before-source)
+
+  want is-equal(repaired, expected-source)
+  want is-equal(repair-source-text(repaired), expected-source)
+
+test 'repairs legacy walk test loop into walk case'
+  firm legacy-loop, 'walk test'
+  firm legacy-hook-test, 'hook test'
+  firm legacy-hook-hold, 'hook hold'
+  firm before-source
+    text
+      task count-up
+        flex index, 0
+
+        {legacy-loop}
+          {legacy-hook-test}, is-below(index, 4)
+          {legacy-hook-hold}
+            save index, add(index, 1)
+
+        back index
+  firm expected-source
+    text
+      task count-up
+        flex index, 0
+
+        walk case, is-below(index, 4)
+          save index, add(index, 1)
+
+        back index
+  firm repaired, repair-source-text(before-source)
+
+  want is-equal(repaired, expected-source)
+
+# ---- Calm health strip ----
+
+test 'renders concise health strip with counts, top items, and next command'
+  flex raw, like list, like diagnostic
+    make list
+
+  raw.push
+    make-test-diagnostic
+      bind code-number, 6
+      bind diagnostic-name, 'unexpected-node'
+      bind message-text, 'legacy fork test line'
+      bind file-name, 'main.term'
+      bind zero-based-line, 3
+      bind hint-text, 'use case'
+  raw.push
+    make-test-diagnostic
+      bind code-number, 54
+      bind diagnostic-name, 'typed-hole'
+      bind message-text, 'unfinished hole'
+      bind file-name, 'main.term'
+      bind zero-based-line, 10
+      bind hint-text, 'fill value'
+
+  firm summary, guide-diagnostics(raw)
+  firm strip, render-health-strip(summary, 'draft', 14)
+  firm strip-lines, split(strip, '\n')
+
+  want is-minimum(strip-lines.length, 3)
+  want is-maximum(strip-lines.length, 5)
+  want contains(strip, 'term [draft] 14ms')
+  want contains(strip, '1 auto-fixable, 1 draft-holes, 0 defects, 0 safety')
+  want contains(strip, 'next: term fix')
+
+  firm empty-summary, guide-diagnostics(make list)
+  firm clean-strip, render-health-strip(empty-summary, 'clean', 5)
+
+  want contains(clean-strip, 'term [clean] 5ms | clean (0 issues)')
+  want contains(clean-strip, 'next: ready')
+
+# ---- Draft mode vs strict mode compile-text ----
+
+test 'compile-text fails closed in strict mode and succeeds with draft-notes in draft mode'
+  firm partial-source
+    text
+      task healthy
+        like number
+
+        back 42
+
+      task unfinished
+        like number
+
+        back missing-helper(1)
+  firm shared-state, fresh-compile-state()
+
+  flex strict-request, text-request('partial.term', partial-source)
+  save strict-request.state
+    make some
+      bind value, shared-state
+  save strict-request.draft, false
+
+  firm strict-result, compile-text(strict-request)
+
+  want not(strict-result.ok)
+  want is-above(strict-result.diagnostics.length, 0)
+
+  flex draft-request, text-request('partial.term', partial-source)
+  save draft-request.state
+    make some
+      bind value, shared-state
+  save draft-request.draft, true
+
+  firm draft-result, compile-text(draft-request)
+
+  want draft-result.ok
+  want is-above(draft-result.draft-notes.length, 0)
+  want contains(emit-typescript(draft-result), '42')
+
+test 'compile-text keeps sole safety checks fail-closed even in draft mode'
+  firm unsafe-sole-source
+    text
+      form token, mark sole
+        link id, like number
+
+      task consume
+        take item, like token
+        like number
+
+        back item.id
+
+      task misuse
+        like number
+
+        firm first
+          make token
+            bind id, 1
+        firm a, consume(first)
+        firm b, consume(first)
+
+        back add(a, b)
+
+  flex draft-request, text-request('unsafe-sole.term', unsafe-sole-source)
+  save draft-request.draft, true
+
+  firm draft-result, compile-text(draft-request)
+
+  want not(draft-result.ok)
+  want is-above(draft-result.diagnostics.length, 0)
