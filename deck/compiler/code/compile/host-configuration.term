@@ -1,0 +1,2546 @@
+# Universal `host <name>` configuration and dependency DSL pass.
+#
+# Disambiguates three `host` forms in any `.term` file:
+#   1. `host <name>, <expr>` or `host <name>` with `like`/`code` -> mutable global (untouched)
+#   2. `host <name>` whose children are all `term <item>` -> compile-time enum (untouched)
+#   3. `host <name>` with configuration clauses (`head`, `wear`, `bind`, `mark`,
+#      `need`, `want`, `slot`, `case`, `miss`, `hold`, `lock`, `note`) ->
+#      typed configuration block lowered to pure-Term forms, receiver methods,
+#      and an exported top-level handle binding.
+#
+# Also rewrites call-site sugar across any `.term` file:
+#   - `<expr>.needs(like <kind>)` / `.need-names(like <kind>)` /
+#     `.wants(like <kind>)` / `.want-names(like <kind>)` (and `*-for`) -> `'<kind>'`
+#   - `<expr>.load(bind <slot>, <value>, ...)` -> typed `context` / `overrides` call.
+#
+# Exports `extract-host-configurations` for toolchain consumers (`term diagnose`,
+# `term build`, `term verify`).
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find ends-with
+  find replace-all
+  find rune-at
+  find rune-count
+  find starts-with
+  find substring
+
+load ../parser/diagnostic
+  find diagnose
+  find diagnostic
+  find diagnostic-input
+  find diagnostic-name
+  find position
+  find span
+
+load ../parser/token
+  find token-source
+
+load ../parser/tree
+  find node
+  find parse
+  find render-head
+  find root-node
+
+load ./surface
+  find unescape-text
+
+# ---- Exported CST metadata forms ----
+
+form host-bind-spec
+  link name, like text
+  link value-type, like text
+  link value-source, like text
+
+form host-hold-spec
+  link predicate-source, like text
+  link message, like text
+  link predicate-node, like node
+
+form host-requirement-spec
+  link target, like text
+  link target-source, like text
+  link kind, like text
+  link required, like boolean
+  link version, like text
+  link probe-method, like text
+  link probe-target, like text
+  link fallback, like text
+  link note, like text
+  link lock-algorithm, like text
+  link lock-digest, like text
+  link hidden, like boolean
+  link extra-binds, like list, like host-bind-spec
+
+form host-slot-spec
+  link name, like text
+  link value-type, like text
+  link aliases, like list, like text
+  link has-default, like boolean
+  link default-source, like text
+  link hidden, like boolean
+  link holds, like list, like host-hold-spec
+
+form host-branch-spec
+  link is-else, like boolean
+  link condition-source, like text
+  link condition-node, like node
+  link wears, like list, like text
+  link binds, like list, like host-bind-spec
+  link requirements, like list, like host-requirement-spec
+  link slots, like list, like host-slot-spec
+  link holds, like list, like host-hold-spec
+
+form host-configuration-spec
+  link name, like text
+  link summary, like text
+  link prefix, like text
+  link wears, like list, like text
+  link binds, like list, like host-bind-spec
+  link requirements, like list, like host-requirement-spec
+  link slots, like list, like host-slot-spec
+  link holds, like list, like host-hold-spec
+  link branches, like list, like host-branch-spec
+  link locks, like list, like text
+  link notes, like list, like text
+  link span, like span
+
+form host-configuration-need
+  link path, like text
+  link name, like text
+  link alias, like text
+
+form host-configuration-result
+  link nodes, like list, like node
+  link needs, like list, like host-configuration-need
+  link diagnostics, like list, like diagnostic
+
+# ---- Private lowering state forms ----
+
+form host-field-entry
+  link name, like text
+  link value-type, like text
+  link hidden, like boolean
+  link has-top-bind, like boolean
+  link top-bind-source, like text
+
+form host-resolved-spec
+  link name, like text
+  link summary, like text
+  link prefix, like text
+  link cross-wears, like list, like text
+  link binds, like list, like host-bind-spec
+  link requirements, like list, like host-requirement-spec
+  link slots, like list, like host-slot-spec
+  link holds, like list, like host-hold-spec
+  link branches, like list, like host-branch-spec
+  link span, like span
+
+form host-emit-context, mark shared
+  link file, like text
+  link needs, like list, like host-configuration-need
+  link diagnostics, like list, like diagnostic
+  link uses-capability, like boolean
+  link uses-slot-env, like boolean
+  link uses-slot-resolve, like boolean
+  link uses-parse-number, like boolean
+  link uses-parse-float, like boolean
+  link uses-parse-boolean, like boolean
+  link uses-make-requirement, like boolean
+  link uses-make-fault, like boolean
+  link slot-counter, like number
+
+form host-line-buffer, mark shared
+  link lines, like list, like text
+
+form host-override-entry
+  link key, like text
+  link value-source, like text
+
+# ---- Public entry points ----
+
+# Whether a top-level CST node is a `host <name>` configuration block.
+task is-host-configuration-node
+  mark roam
+  take one, like node
+  like boolean
+
+  firm children, node-children(one)
+  case is-below(children.length, 3)
+    back false
+
+  case is-unequal(head-word(one), 'host')
+    back false
+
+  firm host-name, plain-name-word(children.get(1))
+  case is-equal(host-name, '')
+    back false
+
+  flex has-primary-clause, false
+  firm total, children.length
+  flex index, 2
+
+  walk case, is-below(index, total)
+    firm child, children.get(index)
+    case not(is-group-node(child))
+      back false
+
+    firm child-head, head-word(child)
+    case not(is-configuration-clause-head(child-head))
+      back false
+
+    case is-unequal(child-head, 'mark')
+      save has-primary-clause, true
+
+    case is-equal(child-head, 'mark')
+      firm mark-children, node-children(child)
+      case is-above(mark-children.length, 1)
+        case is-text-node(mark-children.get(1))
+          save has-primary-clause, true
+
+    save index, add(index, 1)
+
+  back has-primary-clause
+
+# Fast-path predicate for `scope.term`: true when a file contains at least one
+# `host <name>` configuration block or host call-site sugar (`.needs(like ...)`,
+# `.load(bind ...)`).
+task has-host-configuration-or-sugar
+  mark roam
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take one
+    case is-host-configuration-node(one)
+      back true
+    case node-has-sugar(one)
+      back true
+
+  back false
+
+# Extract structured CST metadata for every `host <name>` configuration block
+# in a parsed file (consumed by `term diagnose`, `term build`, `term verify`).
+task extract-host-configurations
+  mark roam
+  take tree, like root-node
+  like list, like host-configuration-spec
+
+  flex output, like list, like host-configuration-spec
+    make list
+
+  sift tree
+    case root
+      take given
+      walk given
+        take one
+        case is-host-configuration-node(one)
+          output.push(parse-host-configuration(one))
+
+  back output
+
+# Lower all `host <name>` configuration blocks and call-site sugar in `nodes`.
+task expand-host-configurations
+  mark roam
+  take nodes, like list, like node
+  take file, like text
+  like host-configuration-result
+
+  flex raw-specs, like list, like host-configuration-spec
+    make list
+  flex by-name
+    like hash
+      like text
+      like host-configuration-spec
+    make hash
+
+  walk nodes
+    take one
+    case is-host-configuration-node(one)
+      firm parsed, parse-host-configuration(one)
+      raw-specs.push(parsed)
+      by-name.set(parsed.name, parsed)
+
+  firm context
+    make host-emit-context
+      bind file, file
+      bind needs, make list
+      bind diagnostics, make list
+      bind uses-capability, false
+      bind uses-slot-env, false
+      bind uses-slot-resolve, false
+      bind uses-parse-number, false
+      bind uses-parse-float, false
+      bind uses-parse-boolean, false
+      bind uses-make-requirement, false
+      bind uses-make-fault, false
+      bind slot-counter, 0
+
+  flex output, like list, like node
+    make list
+
+  walk nodes
+    take one
+    fork
+      case is-host-configuration-node(one)
+        firm spec, parse-host-configuration(one)
+        flex visiting, like list, like text
+          make list
+        firm resolved, resolve-host-inheritance(spec, by-name, visiting, context)
+        firm generated, emit-host-configuration-nodes(resolved, context)
+        walk generated
+          take generated-node
+          output.push(generated-node)
+      miss
+        output.push(rewrite-call-site-sugar(one, file))
+
+  back
+    make host-configuration-result
+      bind nodes, output
+      bind needs, context.needs
+      bind diagnostics, context.diagnostics
+
+# ---- Clause recognition ----
+
+task is-configuration-clause-head, mark private
+  take word, like text
+  like boolean
+
+  case is-equal(word, 'head')
+    back true
+  case is-equal(word, 'wear')
+    back true
+  case is-equal(word, 'bind')
+    back true
+  case is-equal(word, 'mark')
+    back true
+  case is-equal(word, 'need')
+    back true
+  case is-equal(word, 'want')
+    back true
+  case is-equal(word, 'slot')
+    back true
+  case is-equal(word, 'case')
+    back true
+  case is-equal(word, 'miss')
+    back true
+  case is-equal(word, 'hold')
+    back true
+  case is-equal(word, 'lock')
+    back true
+  case is-equal(word, 'note')
+    back true
+
+  back false
+
+# ---- Parsing `host <name>` CST into metadata specs ----
+
+task parse-host-configuration, mark private
+  mark roam
+  take group, like node
+  like host-configuration-spec
+
+  firm children, node-children(group)
+  firm host-name, plain-name-word(children.get(1))
+  flex summary, ''
+  flex prefix, ''
+  flex wears, like list, like text
+    make list
+  flex binds, like list, like host-bind-spec
+    make list
+  flex requirements, like list, like host-requirement-spec
+    make list
+  flex slots, like list, like host-slot-spec
+    make list
+  flex holds, like list, like host-hold-spec
+    make list
+  flex branches, like list, like host-branch-spec
+    make list
+  flex locks, like list, like text
+    make list
+  flex notes, like list, like text
+    make list
+
+  flex index, 2
+  walk case, is-below(index, children.length)
+    firm clause, children.get(index)
+    firm clause-head, head-word(clause)
+    firm clause-children, node-children(clause)
+
+    case is-equal(clause-head, 'head')
+      case is-above(clause-children.length, 1)
+        save summary, extract-text-content(clause-children.get(1))
+
+    case is-equal(clause-head, 'wear')
+      case is-above(clause-children.length, 1)
+        firm base-name, plain-name-word(clause-children.get(1))
+        case is-unequal(base-name, '')
+          wears.push(base-name)
+
+    case is-equal(clause-head, 'bind')
+      sift parse-bind-clause(clause)
+        case some
+          take bound
+          binds.push(bound)
+          case is-equal(bound.name, 'prefix')
+            case is-above(clause-children.length, 2)
+              case is-text-node(clause-children.get(2))
+                save prefix, extract-text-content(clause-children.get(2))
+        case none
+          void
+
+    case or(is-equal(clause-head, 'need'), is-equal(clause-head, 'want'))
+      requirements.push(parse-requirement-clause(clause, is-equal(clause-head, 'need')))
+
+    case is-equal(clause-head, 'slot')
+      sift parse-slot-clause(clause)
+        case some
+          take parsed-slot
+          slots.push(parsed-slot)
+        case none
+          void
+
+    case is-equal(clause-head, 'hold')
+      sift parse-hold-clause(clause)
+        case some
+          take parsed-hold
+          holds.push(parsed-hold)
+        case none
+          void
+
+    case is-equal(clause-head, 'case')
+      branches.push(parse-branch-clause(clause, false))
+
+    case is-equal(clause-head, 'miss')
+      branches.push(parse-branch-clause(clause, true))
+
+    case is-equal(clause-head, 'lock')
+      case is-above(clause-children.length, 2)
+        firm algorithm, plain-name-word(clause-children.get(1))
+        firm digest, extract-text-content(clause-children.get(2))
+        locks.push('{algorithm}:{digest}')
+
+    case is-equal(clause-head, 'note')
+      case is-above(clause-children.length, 1)
+        notes.push(extract-text-content(clause-children.get(1)))
+
+    save index, add(index, 1)
+
+  back
+    make host-configuration-spec
+      bind name, host-name
+      bind summary, summary
+      bind prefix, prefix
+      bind wears, wears
+      bind binds, binds
+      bind requirements, requirements
+      bind slots, slots
+      bind holds, holds
+      bind branches, branches
+      bind locks, locks
+      bind notes, notes
+      bind span, node-span(group)
+
+task parse-bind-clause, mark private
+  mark roam
+  take clause, like node
+  like maybe, like host-bind-spec
+
+  firm children, node-children(clause)
+  case is-below(children.length, 3)
+    back make none
+
+  firm key-name, plain-name-word(children.get(1))
+  case is-equal(key-name, '')
+    back make none
+
+  firm value-node, children.get(2)
+  firm inferred-type, infer-expression-type(value-node)
+  firm rendered, render-expression-source(value-node)
+
+  back
+    make some
+      bind value
+        make host-bind-spec
+          bind name, key-name
+          bind value-type, inferred-type
+          bind value-source, rendered
+
+task parse-requirement-clause, mark private
+  mark roam
+  take clause, like node
+  take required, like boolean
+  like host-requirement-spec
+
+  firm children, node-children(clause)
+  flex target, ''
+  flex target-source, '\'\''
+  case is-above(children.length, 1)
+    firm target-node, children.get(1)
+    save target, extract-text-content(target-node)
+    fork
+      case is-plain-text-node(target-node)
+        save target-source, quote-term-string(target)
+      miss
+        save target-source, render-expression-source(target-node)
+
+  flex kind, ''
+  flex version, ''
+  flex probe-method, ''
+  flex probe-target, ''
+  flex fallback, ''
+  flex note-text, ''
+  flex lock-algorithm, ''
+  flex lock-digest, ''
+  flex hidden, false
+  flex extra-binds, like list, like host-bind-spec
+    make list
+
+  flex index, 2
+  walk case, is-below(index, children.length)
+    firm child, children.get(index)
+    firm child-head, head-word(child)
+    firm child-nodes, node-children(child)
+
+    case is-equal(child-head, 'like')
+      case is-above(child-nodes.length, 1)
+        save kind, plain-name-word(child-nodes.get(1))
+
+    case is-equal(child-head, 'find')
+      case is-above(child-nodes.length, 2)
+        save probe-method, plain-name-word(child-nodes.get(1))
+        save probe-target, extract-text-content(child-nodes.get(2))
+
+    case is-equal(child-head, 'mark')
+      case is-above(child-nodes.length, 1)
+        firm mark-value, child-nodes.get(1)
+        fork
+          case is-text-node(mark-value)
+            save version, extract-text-content(mark-value)
+          miss
+            firm mark-word, plain-name-word(mark-value)
+            case is-equal(mark-word, 'hide')
+              save hidden, true
+
+    case is-equal(child-head, 'fall')
+      case is-above(child-nodes.length, 1)
+        save fallback, extract-text-content(child-nodes.get(1))
+
+    case is-equal(child-head, 'note')
+      case is-above(child-nodes.length, 1)
+        save note-text, extract-text-content(child-nodes.get(1))
+
+    case is-equal(child-head, 'lock')
+      case is-above(child-nodes.length, 2)
+        save lock-algorithm, plain-name-word(child-nodes.get(1))
+        save lock-digest, extract-text-content(child-nodes.get(2))
+
+    case is-equal(child-head, 'bind')
+      sift parse-bind-clause(child)
+        case some
+          take bound
+          extra-binds.push(bound)
+        case none
+          void
+
+    save index, add(index, 1)
+
+  case is-equal(kind, 'zone')
+    save hidden, true
+
+  back
+    make host-requirement-spec
+      bind target, target
+      bind target-source, target-source
+      bind kind, kind
+      bind required, required
+      bind version, version
+      bind probe-method, probe-method
+      bind probe-target, probe-target
+      bind fallback, fallback
+      bind note, note-text
+      bind lock-algorithm, lock-algorithm
+      bind lock-digest, lock-digest
+      bind hidden, hidden
+      bind extra-binds, extra-binds
+
+task parse-slot-clause, mark private
+  mark roam
+  take clause, like node
+  like maybe, like host-slot-spec
+
+  firm children, node-children(clause)
+  case is-below(children.length, 2)
+    back make none
+
+  firm slot-name, plain-name-word(children.get(1))
+  case is-equal(slot-name, '')
+    back make none
+
+  flex value-type, 'text'
+  flex aliases, like list, like text
+    make list
+  flex has-default, false
+  flex default-source, ''
+  flex hidden, false
+  flex holds, like list, like host-hold-spec
+    make list
+
+  flex index, 2
+  walk case, is-below(index, children.length)
+    firm child, children.get(index)
+    firm child-head, head-word(child)
+    firm child-nodes, node-children(child)
+
+    case is-equal(child-head, 'like')
+      case is-above(child-nodes.length, 1)
+        save value-type, render-type-clause(child)
+
+    case is-equal(child-head, 'name')
+      case is-above(child-nodes.length, 1)
+        firm alias-text, extract-text-content(child-nodes.get(1))
+        case is-unequal(alias-text, '')
+          aliases.push(alias-text)
+
+    case is-equal(child-head, 'fall')
+      case is-above(child-nodes.length, 1)
+        save has-default, true
+        save default-source, render-expression-source(child-nodes.get(1))
+
+    case is-equal(child-head, 'mark')
+      case is-above(child-nodes.length, 1)
+        case is-equal(plain-name-word(child-nodes.get(1)), 'hide')
+          save hidden, true
+
+    case is-equal(child-head, 'hold')
+      sift parse-hold-clause(child)
+        case some
+          take parsed-hold
+          holds.push(parsed-hold)
+        case none
+          void
+
+    save index, add(index, 1)
+
+  back
+    make some
+      bind value
+        make host-slot-spec
+          bind name, slot-name
+          bind value-type, value-type
+          bind aliases, aliases
+          bind has-default, has-default
+          bind default-source, default-source
+          bind hidden, hidden
+          bind holds, holds
+
+task parse-hold-clause, mark private
+  mark roam
+  take clause, like node
+  like maybe, like host-hold-spec
+
+  firm children, node-children(clause)
+  case is-below(children.length, 2)
+    back make none
+
+  firm predicate-node, children.get(1)
+  firm predicate-source, render-expression-source(predicate-node)
+  flex message, ''
+
+  flex index, 2
+  walk case, is-below(index, children.length)
+    firm child, children.get(index)
+    case is-equal(head-word(child), 'note')
+      firm note-nodes, node-children(child)
+      case is-above(note-nodes.length, 1)
+        save message, extract-text-content(note-nodes.get(1))
+    save index, add(index, 1)
+
+  back
+    make some
+      bind value
+        make host-hold-spec
+          bind predicate-source, predicate-source
+          bind message, message
+          bind predicate-node, predicate-node
+
+task parse-branch-clause, mark private
+  mark roam
+  take clause, like node
+  take is-else, like boolean
+  like host-branch-spec
+
+  firm children, node-children(clause)
+  flex condition-node, make-name-node('true', node-span(clause))
+  flex condition-source, ''
+  flex start-index, 1
+
+  case and(not(is-else), is-above(children.length, 1))
+    save condition-node, children.get(1)
+    save condition-source, render-expression-source(condition-node)
+    save start-index, 2
+
+  flex wears, like list, like text
+    make list
+  flex binds, like list, like host-bind-spec
+    make list
+  flex requirements, like list, like host-requirement-spec
+    make list
+  flex slots, like list, like host-slot-spec
+    make list
+  flex holds, like list, like host-hold-spec
+    make list
+
+  flex index, start-index
+  walk case, is-below(index, children.length)
+    firm child, children.get(index)
+    firm child-head, head-word(child)
+    firm child-nodes, node-children(child)
+
+    case is-equal(child-head, 'wear')
+      case is-above(child-nodes.length, 1)
+        firm worn-name, plain-name-word(child-nodes.get(1))
+        case is-unequal(worn-name, '')
+          wears.push(worn-name)
+
+    case is-equal(child-head, 'bind')
+      sift parse-bind-clause(child)
+        case some
+          take bound
+          binds.push(bound)
+        case none
+          void
+
+    case or(is-equal(child-head, 'need'), is-equal(child-head, 'want'))
+      requirements.push(parse-requirement-clause(child, is-equal(child-head, 'need')))
+
+    case is-equal(child-head, 'slot')
+      sift parse-slot-clause(child)
+        case some
+          take parsed-slot
+          slots.push(parsed-slot)
+        case none
+          void
+
+    case is-equal(child-head, 'hold')
+      sift parse-hold-clause(child)
+        case some
+          take parsed-hold
+          holds.push(parsed-hold)
+        case none
+          void
+
+    save index, add(index, 1)
+
+  back
+    make host-branch-spec
+      bind is-else, is-else
+      bind condition-source, condition-source
+      bind condition-node, condition-node
+      bind wears, wears
+      bind binds, binds
+      bind requirements, requirements
+      bind slots, slots
+      bind holds, holds
+
+# ---- Inheritance resolution and compile-time cycle detection ----
+
+task resolve-host-inheritance, mark private
+  mark roam
+  take spec, like host-configuration-spec
+  take by-name
+    like hash
+      like text
+      like host-configuration-spec
+  take visiting, like list, like text
+  take context, like host-emit-context
+  like host-resolved-spec
+
+  flex next-visiting, like list, like text
+    make list
+  walk visiting
+    take seen-name
+    next-visiting.push(seen-name)
+  next-visiting.push(spec.name)
+
+  flex active-prefix, ''
+  flex cross-wears, like list, like text
+    make list
+  flex merged-binds, like list, like host-bind-spec
+    make list
+  flex merged-requirements, like list, like host-requirement-spec
+    make list
+  flex merged-slots, like list, like host-slot-spec
+    make list
+  flex merged-holds, like list, like host-hold-spec
+    make list
+  flex merged-branches, like list, like host-branch-spec
+    make list
+
+  walk spec.wears
+    take worn-name
+    fork
+      case next-visiting.contains(worn-name)
+        firm cycle-chain, '{join(next-visiting, ' -> ')} -> {worn-name}'
+        firm problem-input
+          make diagnostic-input
+            bind file, context.file
+            bind span, spec.span
+            bind message
+              make some
+                bind value, 'Circular `wear` inheritance in host configuration `{spec.name}` ({cycle-chain})'
+            bind hint
+              make some
+                bind value, 'Break the cycle by extracting shared settings into a separate base `host` block'
+        firm problem-kind, make scope-refused
+        context.diagnostics.push(diagnose(problem-kind, problem-input))
+      case by-name.has(worn-name)
+        firm parent-spec, by-name.get(worn-name)
+        firm parent-resolved, resolve-host-inheritance(parent-spec, by-name, next-visiting, context)
+        case is-unequal(parent-resolved.prefix, '')
+          save active-prefix, parent-resolved.prefix
+        walk parent-resolved.cross-wears
+          take inherited-wear
+          case not(cross-wears.contains(inherited-wear))
+            cross-wears.push(inherited-wear)
+        walk parent-resolved.binds
+          take inherited-bind
+          save merged-binds, upsert-bind-spec(merged-binds, inherited-bind)
+        walk parent-resolved.requirements
+          take inherited-requirement
+          merged-requirements.push(inherited-requirement)
+        walk parent-resolved.slots
+          take inherited-slot
+          save merged-slots, upsert-slot-spec(merged-slots, inherited-slot)
+        walk parent-resolved.holds
+          take inherited-hold
+          merged-holds.push(inherited-hold)
+        walk parent-resolved.branches
+          take inherited-branch
+          merged-branches.push(inherited-branch)
+      miss
+        case not(cross-wears.contains(worn-name))
+          cross-wears.push(worn-name)
+
+  case is-unequal(spec.prefix, '')
+    save active-prefix, spec.prefix
+
+  walk spec.binds
+    take own-bind
+    save merged-binds, upsert-bind-spec(merged-binds, own-bind)
+
+  walk spec.requirements
+    take own-requirement
+    merged-requirements.push(own-requirement)
+
+  walk spec.slots
+    take own-slot
+    save merged-slots, upsert-slot-spec(merged-slots, own-slot)
+
+  walk spec.holds
+    take own-hold
+    merged-holds.push(own-hold)
+
+  walk spec.branches
+    take own-branch
+    merged-branches.push(own-branch)
+
+  back
+    make host-resolved-spec
+      bind name, spec.name
+      bind summary, spec.summary
+      bind prefix, active-prefix
+      bind cross-wears, cross-wears
+      bind binds, merged-binds
+      bind requirements, merged-requirements
+      bind slots, merged-slots
+      bind holds, merged-holds
+      bind branches, merged-branches
+      bind span, spec.span
+
+task upsert-bind-spec, mark private
+  take items, like list, like host-bind-spec
+  take entry, like host-bind-spec
+  like list, like host-bind-spec
+
+  flex updated, like list, like host-bind-spec
+    make list
+  flex replaced, false
+
+  walk items
+    take item
+    fork
+      case is-equal(item.name, entry.name)
+        updated.push(entry)
+        save replaced, true
+      miss
+        updated.push(item)
+
+  case not(replaced)
+    updated.push(entry)
+
+  back updated
+
+task upsert-slot-spec, mark private
+  take items, like list, like host-slot-spec
+  take entry, like host-slot-spec
+  like list, like host-slot-spec
+
+  flex updated, like list, like host-slot-spec
+    make list
+  flex replaced, false
+
+  walk items
+    take item
+    fork
+      case is-equal(item.name, entry.name)
+        updated.push(entry)
+        save replaced, true
+      miss
+        updated.push(item)
+
+  case not(replaced)
+    updated.push(entry)
+
+  back updated
+
+# ---- Pure-Term code generation for one resolved `host <name>` ----
+
+task emit-host-configuration-nodes, mark private
+  mark roam
+  take resolved, like host-resolved-spec
+  take context, like host-emit-context
+  like list, like node
+
+  firm fields, collect-configuration-fields(resolved)
+  firm all-slot-names, collect-all-slot-names(resolved)
+  firm has-any-slots, is-above(all-slot-names.length, 0)
+  firm configuration-form-name, '{resolved.name}-configuration'
+  firm host-form-name, '{resolved.name}-host'
+
+  firm buffer
+    make host-line-buffer
+      bind lines, make list
+
+  # 1. `form <name>-configuration`
+  buffer.lines.push('form {configuration-form-name}')
+  fork
+    case is-equal(fields.length, 0)
+      buffer.lines.push('  link host-name, like text')
+    miss
+      walk fields
+        take field
+        buffer.lines.push('  link {field.name}, like {field.value-type}')
+
+  buffer.lines.push('')
+
+  # 2. `form <name>-host`
+  buffer.lines.push('form {host-form-name}')
+  buffer.lines.push('  link name, like text')
+  buffer.lines.push('  link summary, like text')
+  buffer.lines.push('')
+
+  # Method: `all-requirements(self, context)`
+  buffer.lines.push('  task all-requirements')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take context, like host-dsl-context')
+  buffer.lines.push('    like list, like host-dsl-requirement')
+  buffer.lines.push('')
+  buffer.lines.push('    flex host-dsl-items, like list, like host-dsl-requirement')
+  buffer.lines.push('      make list')
+
+  walk resolved.cross-wears
+    take worn-name
+    buffer.lines.push('    walk {worn-name}.all-requirements(context)')
+    buffer.lines.push('      take host-dsl-worn')
+    buffer.lines.push('      host-dsl-items.push(host-dsl-worn)')
+
+  walk resolved.requirements
+    take requirement
+    emit-requirement-push(buffer, '    ', requirement, context)
+
+  emit-requirement-branches(buffer, '    ', resolved.branches, all-slot-names, context)
+
+  buffer.lines.push('    back host-dsl-items')
+  buffer.lines.push('')
+
+  # Methods: `needs-for`, `needs`, `need-names-for`, `need-names`
+  buffer.lines.push('  task needs-for')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take kind-name, like text')
+  buffer.lines.push('    take context, like host-dsl-context')
+  buffer.lines.push('    like list, like host-dsl-requirement')
+  buffer.lines.push('')
+  buffer.lines.push('    back host-dsl-filter-requirements(self.all-requirements(context), kind-name, true)')
+  buffer.lines.push('')
+
+  buffer.lines.push('  task needs')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take kind-name, like text')
+  buffer.lines.push('      fall \'\'')
+  buffer.lines.push('    like list, like host-dsl-requirement')
+  buffer.lines.push('')
+  buffer.lines.push('    back self.needs-for(kind-name, host-dsl-default-context())')
+  buffer.lines.push('')
+
+  buffer.lines.push('  task need-names-for')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take kind-name, like text')
+  buffer.lines.push('    take context, like host-dsl-context')
+  buffer.lines.push('    like list, like text')
+  buffer.lines.push('')
+  buffer.lines.push('    back host-dsl-requirement-names(self.all-requirements(context), kind-name, true)')
+  buffer.lines.push('')
+
+  buffer.lines.push('  task need-names')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take kind-name, like text')
+  buffer.lines.push('      fall \'\'')
+  buffer.lines.push('    like list, like text')
+  buffer.lines.push('')
+  buffer.lines.push('    back self.need-names-for(kind-name, host-dsl-default-context())')
+  buffer.lines.push('')
+
+  # Methods: `wants-for`, `wants`, `want-names-for`, `want-names`
+  buffer.lines.push('  task wants-for')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take kind-name, like text')
+  buffer.lines.push('    take context, like host-dsl-context')
+  buffer.lines.push('    like list, like host-dsl-requirement')
+  buffer.lines.push('')
+  buffer.lines.push('    back host-dsl-filter-requirements(self.all-requirements(context), kind-name, false)')
+  buffer.lines.push('')
+
+  buffer.lines.push('  task wants')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take kind-name, like text')
+  buffer.lines.push('      fall \'\'')
+  buffer.lines.push('    like list, like host-dsl-requirement')
+  buffer.lines.push('')
+  buffer.lines.push('    back self.wants-for(kind-name, host-dsl-default-context())')
+  buffer.lines.push('')
+
+  buffer.lines.push('  task want-names-for')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take kind-name, like text')
+  buffer.lines.push('    take context, like host-dsl-context')
+  buffer.lines.push('    like list, like text')
+  buffer.lines.push('')
+  buffer.lines.push('    back host-dsl-requirement-names(self.all-requirements(context), kind-name, false)')
+  buffer.lines.push('')
+
+  buffer.lines.push('  task want-names')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take kind-name, like text')
+  buffer.lines.push('      fall \'\'')
+  buffer.lines.push('    like list, like text')
+  buffer.lines.push('')
+  buffer.lines.push('    back self.want-names-for(kind-name, host-dsl-default-context())')
+  buffer.lines.push('')
+
+  # Method: `load-with-context(self, context, overrides)`
+  buffer.lines.push('  task load-with-context')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take context, like host-dsl-context')
+  buffer.lines.push('    take overrides')
+  buffer.lines.push('      like maybe')
+  buffer.lines.push('        like hash')
+  buffer.lines.push('          like text')
+  buffer.lines.push('          like text')
+  buffer.lines.push('      fall make none')
+  buffer.lines.push('    like result')
+  buffer.lines.push('      like {configuration-form-name}')
+  buffer.lines.push('      like list, like host-dsl-fault')
+  buffer.lines.push('')
+  buffer.lines.push('    flex host-dsl-faults, like list, like host-dsl-fault')
+  buffer.lines.push('      make list')
+
+  case has-any-slots
+    buffer.lines.push('    flex host-dsl-overrides')
+    buffer.lines.push('      like hash')
+    buffer.lines.push('        like text')
+    buffer.lines.push('        like text')
+    buffer.lines.push('      make hash')
+    buffer.lines.push('    sift overrides')
+    buffer.lines.push('      case some')
+    buffer.lines.push('        take provided-overrides')
+    buffer.lines.push('        save host-dsl-overrides, provided-overrides')
+    buffer.lines.push('      case none')
+    buffer.lines.push('        void')
+
+  # Initialize every field local variable (bind or slot)
+  walk fields
+    take field
+    fork
+      case field.has-top-bind
+        buffer.lines.push('    flex {field.name}, {field.top-bind-source}')
+      miss
+        buffer.lines.push('    flex {field.name}, {zero-value-for-type(field.value-type)}')
+
+  # Resolve top-level slots
+  walk resolved.slots
+    take slot-entry
+    emit-slot-resolution(buffer, '    ', resolved.name, resolved.prefix, slot-entry, all-slot-names, context)
+
+  # Evaluate top-level `hold` invariants
+  walk resolved.holds
+    take hold-entry
+    emit-hold-check(buffer, '    ', resolved.name, hold-entry, all-slot-names, context)
+
+  # Evaluate `case` / `miss` branches (binds, branch slots, branch holds)
+  emit-load-branches(buffer, '    ', resolved.name, resolved.prefix, resolved.branches, all-slot-names, context)
+
+  buffer.lines.push('    case is-above(host-dsl-faults.length, 0)')
+  buffer.lines.push('      back')
+  buffer.lines.push('        make error')
+  buffer.lines.push('          bind value, host-dsl-faults')
+
+  buffer.lines.push('    firm host-dsl-result')
+  buffer.lines.push('      make {configuration-form-name}')
+  fork
+    case is-equal(fields.length, 0)
+      buffer.lines.push('        bind host-name, {quote-term-string(resolved.name)}')
+    miss
+      walk fields
+        take field
+        buffer.lines.push('        bind {field.name}, {field.name}')
+
+  buffer.lines.push('    back')
+  buffer.lines.push('      make okay')
+  buffer.lines.push('        bind value, host-dsl-result')
+  buffer.lines.push('')
+
+  # Method: `load(self, context, overrides)`
+  buffer.lines.push('  task load')
+  buffer.lines.push('    take self')
+  buffer.lines.push('    take context')
+  buffer.lines.push('      like maybe')
+  buffer.lines.push('        like host-dsl-context')
+  buffer.lines.push('      fall make none')
+  buffer.lines.push('    take overrides')
+  buffer.lines.push('      like maybe')
+  buffer.lines.push('        like hash')
+  buffer.lines.push('          like text')
+  buffer.lines.push('          like text')
+  buffer.lines.push('      fall make none')
+  buffer.lines.push('    like result')
+  buffer.lines.push('      like {configuration-form-name}')
+  buffer.lines.push('      like list, like host-dsl-fault')
+  buffer.lines.push('')
+  buffer.lines.push('    sift context')
+  buffer.lines.push('      case some')
+  buffer.lines.push('        take active-context')
+  buffer.lines.push('        back self.load-with-context(active-context, overrides)')
+  buffer.lines.push('      case none')
+  buffer.lines.push('        back self.load-with-context(host-dsl-default-context(), overrides)')
+  buffer.lines.push('')
+
+  # 3. Exported top-level handle `firm <name>`
+  buffer.lines.push('firm {resolved.name}')
+  buffer.lines.push('  make {host-form-name}')
+  buffer.lines.push('    bind name, {quote-term-string(resolved.name)}')
+  buffer.lines.push('    bind summary, {quote-term-string(resolved.summary)}')
+
+  # Register exact required imports (collision-free `host-dsl-*` aliases for @term/base/host)
+  require-host-need(context, '@term/base/list', 'list', 'list')
+  require-host-need(context, '@term/base/hash', 'hash', 'hash')
+  require-host-need(context, '@term/base/maybe', 'maybe', 'maybe')
+  require-host-need(context, '@term/base/result', 'result', 'result')
+  require-host-need(context, '@term/base/host', 'host-requirement', 'host-dsl-requirement')
+  require-host-need(context, '@term/base/host', 'host-fault', 'host-dsl-fault')
+  require-host-need(context, '@term/base/host', 'host-context', 'host-dsl-context')
+  require-host-need(context, '@term/base/host', 'default-host-context', 'host-dsl-default-context')
+  require-host-need(context, '@term/base/host', 'filter-requirements', 'host-dsl-filter-requirements')
+  require-host-need(context, '@term/base/host', 'requirement-names', 'host-dsl-requirement-names')
+
+  case context.uses-make-requirement
+    require-host-need(context, '@term/base/host', 'make-host-requirement', 'host-dsl-make-requirement')
+  case context.uses-make-fault
+    require-host-need(context, '@term/base/host', 'make-host-fault', 'host-dsl-make-fault')
+  case context.uses-capability
+    require-host-need(context, '@term/base/host', 'host-context-has-capability', 'host-dsl-has-capability')
+  case context.uses-slot-resolve
+    require-host-need(context, '@term/base/host', 'resolve-slot-raw', 'host-dsl-resolve-slot')
+  case context.uses-slot-env
+    require-host-need(context, '@term/base/host', 'slot-to-environment-name', 'host-dsl-slot-environment')
+  case context.uses-parse-number
+    require-host-need(context, '@term/base/host', 'parse-slot-number', 'host-dsl-parse-number')
+  case context.uses-parse-float
+    require-host-need(context, '@term/base/host', 'parse-slot-float', 'host-dsl-parse-float')
+  case context.uses-parse-boolean
+    require-host-need(context, '@term/base/host', 'parse-slot-boolean', 'host-dsl-parse-boolean')
+
+  firm generated-source, join(buffer.lines, '\n')
+  firm source-record
+    make token-source
+      bind file, context.file
+      bind text, generated-source
+  firm parsed, parse(source-record)
+
+  sift parsed.tree
+    case root
+      take generated-nodes
+      back generated-nodes
+
+task collect-configuration-fields, mark private
+  take resolved, like host-resolved-spec
+  like list, like host-field-entry
+
+  flex fields, like list, like host-field-entry
+    make list
+
+  walk resolved.binds
+    take bound
+    save fields, merge-field-entry(fields, bound.name, bound.value-type, false, true, bound.value-source)
+
+  walk resolved.slots
+    take slot-entry
+    save fields, merge-field-entry(fields, slot-entry.name, slot-entry.value-type, slot-entry.hidden, false, '')
+
+  walk resolved.branches
+    take branch
+    walk branch.binds
+      take branch-bind
+      save fields, merge-field-entry(fields, branch-bind.name, branch-bind.value-type, false, false, '')
+    walk branch.slots
+      take branch-slot
+      save fields, merge-field-entry(fields, branch-slot.name, branch-slot.value-type, branch-slot.hidden, false, '')
+
+  back fields
+
+task merge-field-entry, mark private
+  take fields, like list, like host-field-entry
+  take field-name, like text
+  take value-type, like text
+  take hidden, like boolean
+  take has-top-bind, like boolean
+  take top-bind-source, like text
+  like list, like host-field-entry
+
+  flex output, like list, like host-field-entry
+    make list
+  flex found, false
+
+  walk fields
+    take existing
+    fork
+      case is-equal(existing.name, field-name)
+        save found, true
+        firm next-hidden, or(existing.hidden, hidden)
+        flex next-has-top, existing.has-top-bind
+        flex next-top-source, existing.top-bind-source
+        case has-top-bind
+          save next-has-top, true
+          save next-top-source, top-bind-source
+        output.push
+          make host-field-entry
+            bind name, existing.name
+            bind value-type, existing.value-type
+            bind hidden, next-hidden
+            bind has-top-bind, next-has-top
+            bind top-bind-source, next-top-source
+      miss
+        output.push(existing)
+
+  case not(found)
+    output.push
+      make host-field-entry
+        bind name, field-name
+        bind value-type, value-type
+        bind hidden, hidden
+        bind has-top-bind, has-top-bind
+        bind top-bind-source, top-bind-source
+
+  back output
+
+task collect-all-slot-names, mark private
+  take resolved, like host-resolved-spec
+  like list, like text
+
+  flex names, like list, like text
+    make list
+
+  walk resolved.slots
+    take slot-entry
+    case not(names.contains(slot-entry.name))
+      names.push(slot-entry.name)
+
+  walk resolved.branches
+    take branch
+    walk branch.slots
+      take branch-slot
+      case not(names.contains(branch-slot.name))
+        names.push(branch-slot.name)
+
+  back names
+
+task emit-requirement-push, mark private
+  take buffer, like host-line-buffer
+  take indent, like text
+  take requirement, like host-requirement-spec
+  take context, like host-emit-context
+
+  save context.uses-make-requirement, true
+
+  firm required-word, boolean-word(requirement.required)
+  firm hidden-word, boolean-word(requirement.hidden)
+
+  buffer.lines.push('{indent}host-dsl-items.push')
+  buffer.lines.push('{indent}  host-dsl-make-requirement')
+  buffer.lines.push('{indent}    bind target-name, {requirement.target-source}')
+  buffer.lines.push('{indent}    bind kind, {quote-term-string(requirement.kind)}')
+  buffer.lines.push('{indent}    bind required, {required-word}')
+  buffer.lines.push('{indent}    bind version, {quote-term-string(requirement.version)}')
+  buffer.lines.push('{indent}    bind probe-method, {quote-term-string(requirement.probe-method)}')
+  buffer.lines.push('{indent}    bind probe-target, {quote-term-string(requirement.probe-target)}')
+  buffer.lines.push('{indent}    bind fallback, {quote-term-string(requirement.fallback)}')
+  buffer.lines.push('{indent}    bind remediation-note, {quote-term-string(requirement.note)}')
+  buffer.lines.push('{indent}    bind lock-algorithm, {quote-term-string(requirement.lock-algorithm)}')
+  buffer.lines.push('{indent}    bind lock-digest, {quote-term-string(requirement.lock-digest)}')
+  buffer.lines.push('{indent}    bind hidden, {hidden-word}')
+
+task branch-has-requirements, mark private
+  take branch, like host-branch-spec
+  like boolean
+
+  back or(is-above(branch.wears.length, 0), is-above(branch.requirements.length, 0))
+
+task emit-requirement-branches, mark private
+  mark roam
+  take buffer, like host-line-buffer
+  take indent, like text
+  take branches, like list, like host-branch-spec
+  take slot-names, like list, like text
+  take context, like host-emit-context
+
+  flex index, 0
+  walk case, is-below(index, branches.length)
+    firm branch, branches.get(index)
+    case branch.is-else
+      save index, add(index, 1)
+      turn next
+
+    flex has-miss, false
+    firm next-index, add(index, 1)
+    case is-below(next-index, branches.length)
+      case branches.get(next-index).is-else
+        save has-miss, true
+
+    firm case-active, branch-has-requirements(branch)
+    flex miss-active, false
+    case has-miss
+      save miss-active, branch-has-requirements(branches.get(next-index))
+
+    case or(case-active, miss-active)
+      firm rewritten-cond, rewrite-host-expression(branch.condition-node, slot-names, false, context)
+      firm cond-source, render-expression-source(rewritten-cond)
+      fork
+        case has-miss
+          firm else-branch, branches.get(next-index)
+          buffer.lines.push('{indent}fork')
+          buffer.lines.push('{indent}  case {cond-source}')
+          fork
+            case case-active
+              emit-requirement-branch-body(buffer, '{indent}    ', branch, context)
+            miss
+              buffer.lines.push('{indent}    void')
+          buffer.lines.push('{indent}  miss')
+          fork
+            case miss-active
+              emit-requirement-branch-body(buffer, '{indent}    ', else-branch, context)
+            miss
+              buffer.lines.push('{indent}    void')
+        miss
+          buffer.lines.push('{indent}case {cond-source}')
+          emit-requirement-branch-body(buffer, '{indent}  ', branch, context)
+
+    fork
+      case has-miss
+        save index, add(index, 2)
+      miss
+        save index, add(index, 1)
+
+task emit-requirement-branch-body, mark private
+  take buffer, like host-line-buffer
+  take indent, like text
+  take branch, like host-branch-spec
+  take context, like host-emit-context
+
+  walk branch.wears
+    take worn-name
+    buffer.lines.push('{indent}walk {worn-name}.all-requirements(context)')
+    buffer.lines.push('{indent}  take host-dsl-worn')
+    buffer.lines.push('{indent}  host-dsl-items.push(host-dsl-worn)')
+
+  walk branch.requirements
+    take requirement
+    emit-requirement-push(buffer, indent, requirement, context)
+
+task emit-slot-resolution, mark private
+  mark roam
+  take buffer, like host-line-buffer
+  take indent, like text
+  take host-name, like text
+  take prefix, like text
+  take slot-entry, like host-slot-spec
+  take slot-names, like list, like text
+  take context, like host-emit-context
+
+  firm slot-id, context.slot-counter
+  save context.slot-counter, add(slot-id, 1)
+  save context.uses-slot-resolve, true
+
+  firm raw-var, 'host-dsl-raw-{slot-id}'
+  firm aliases-var, 'host-dsl-aliases-{slot-id}'
+  firm ok-var, 'host-dsl-resolved-{slot-id}'
+  firm env-var, 'host-dsl-env-{slot-id}'
+  firm quoted-name, quote-term-string(slot-entry.name)
+  firm quoted-prefix, quote-term-string(prefix)
+
+  buffer.lines.push('{indent}flex {raw-var}, like maybe, like text')
+  buffer.lines.push('{indent}  make none')
+  buffer.lines.push('{indent}flex {ok-var}, false')
+  buffer.lines.push('{indent}fork')
+  buffer.lines.push('{indent}  case host-dsl-overrides.has({quoted-name})')
+  buffer.lines.push('{indent}    save {raw-var}')
+  buffer.lines.push('{indent}      make some')
+  buffer.lines.push('{indent}        bind value, host-dsl-overrides.get({quoted-name})')
+  buffer.lines.push('{indent}  miss')
+  buffer.lines.push('{indent}    flex {aliases-var}, like list, like text')
+  buffer.lines.push('{indent}      make list')
+
+  walk slot-entry.aliases
+    take alias-name
+    buffer.lines.push('{indent}    {aliases-var}.push({quote-term-string(alias-name)})')
+
+  buffer.lines.push('{indent}    save {raw-var}, host-dsl-resolve-slot(context, {quoted-name}, {aliases-var}, {quoted-prefix})')
+  buffer.lines.push('{indent}sift {raw-var}')
+  buffer.lines.push('{indent}  case some')
+  buffer.lines.push('{indent}    take raw-text')
+
+  fork
+    case is-equal(slot-entry.value-type, 'number')
+      save context.uses-parse-number, true
+      save context.uses-make-fault, true
+      buffer.lines.push('{indent}    sift host-dsl-parse-number(raw-text)')
+      buffer.lines.push('{indent}      case some')
+      buffer.lines.push('{indent}        take parsed-value')
+      buffer.lines.push('{indent}        save {slot-entry.name}, parsed-value')
+      buffer.lines.push('{indent}        save {ok-var}, true')
+      buffer.lines.push('{indent}      case none')
+      buffer.lines.push('{indent}        host-dsl-faults.push')
+      buffer.lines.push('{indent}          host-dsl-make-fault')
+      buffer.lines.push('{indent}            bind fault-code, \'invalid-slot\'')
+      buffer.lines.push('{indent}            bind field, {quoted-name}')
+      buffer.lines.push('{indent}            bind expected, \'number\'')
+      buffer.lines.push('{indent}            bind message, \'Invalid number value for slot {slot-entry.name}: \{raw-text\}\'')
+    case is-equal(slot-entry.value-type, 'float')
+      save context.uses-parse-float, true
+      save context.uses-make-fault, true
+      buffer.lines.push('{indent}    sift host-dsl-parse-float(raw-text)')
+      buffer.lines.push('{indent}      case some')
+      buffer.lines.push('{indent}        take parsed-value')
+      buffer.lines.push('{indent}        save {slot-entry.name}, parsed-value')
+      buffer.lines.push('{indent}        save {ok-var}, true')
+      buffer.lines.push('{indent}      case none')
+      buffer.lines.push('{indent}        host-dsl-faults.push')
+      buffer.lines.push('{indent}          host-dsl-make-fault')
+      buffer.lines.push('{indent}            bind fault-code, \'invalid-slot\'')
+      buffer.lines.push('{indent}            bind field, {quoted-name}')
+      buffer.lines.push('{indent}            bind expected, \'float\'')
+      buffer.lines.push('{indent}            bind message, \'Invalid float value for slot {slot-entry.name}: \{raw-text\}\'')
+    case is-equal(slot-entry.value-type, 'boolean')
+      save context.uses-parse-boolean, true
+      save context.uses-make-fault, true
+      buffer.lines.push('{indent}    sift host-dsl-parse-boolean(raw-text)')
+      buffer.lines.push('{indent}      case some')
+      buffer.lines.push('{indent}        take parsed-value')
+      buffer.lines.push('{indent}        save {slot-entry.name}, parsed-value')
+      buffer.lines.push('{indent}        save {ok-var}, true')
+      buffer.lines.push('{indent}      case none')
+      buffer.lines.push('{indent}        host-dsl-faults.push')
+      buffer.lines.push('{indent}          host-dsl-make-fault')
+      buffer.lines.push('{indent}            bind fault-code, \'invalid-slot\'')
+      buffer.lines.push('{indent}            bind field, {quoted-name}')
+      buffer.lines.push('{indent}            bind expected, \'boolean\'')
+      buffer.lines.push('{indent}            bind message, \'Invalid boolean value for slot {slot-entry.name}: \{raw-text\}\'')
+    miss
+      buffer.lines.push('{indent}    save {slot-entry.name}, raw-text')
+      buffer.lines.push('{indent}    save {ok-var}, true')
+
+  buffer.lines.push('{indent}  case none')
+  fork
+    case slot-entry.has-default
+      buffer.lines.push('{indent}    save {slot-entry.name}, {slot-entry.default-source}')
+      buffer.lines.push('{indent}    save {ok-var}, true')
+    miss
+      save context.uses-slot-env, true
+      save context.uses-make-fault, true
+      buffer.lines.push('{indent}    firm {env-var}, host-dsl-slot-environment({quoted-name})')
+      buffer.lines.push('{indent}    host-dsl-faults.push')
+      buffer.lines.push('{indent}      host-dsl-make-fault')
+      buffer.lines.push('{indent}        bind fault-code, \'missing-slot\'')
+      buffer.lines.push('{indent}        bind field, {quoted-name}')
+      buffer.lines.push('{indent}        bind expected, {env-var}')
+      buffer.lines.push('{indent}        bind message, \'Missing required slot {slot-entry.name} (\{{env-var}\})\'')
+
+  case is-above(slot-entry.holds.length, 0)
+    buffer.lines.push('{indent}case {ok-var}')
+    walk slot-entry.holds
+      take hold-entry
+      emit-hold-check(buffer, '{indent}  ', host-name, hold-entry, slot-names, context)
+
+task emit-hold-check, mark private
+  mark roam
+  take buffer, like host-line-buffer
+  take indent, like text
+  take host-name, like text
+  take hold-entry, like host-hold-spec
+  take slot-names, like list, like text
+  take context, like host-emit-context
+
+  save context.uses-make-fault, true
+
+  firm rewritten-pred, rewrite-host-expression(hold-entry.predicate-node, slot-names, true, context)
+  firm pred-source, render-expression-source(rewritten-pred)
+  flex message-text, hold-entry.message
+  case is-equal(message-text, '')
+    save message-text, 'Invariant failed: {hold-entry.predicate-source}'
+
+  buffer.lines.push('{indent}case not({pred-source})')
+  buffer.lines.push('{indent}  host-dsl-faults.push')
+  buffer.lines.push('{indent}    host-dsl-make-fault')
+  buffer.lines.push('{indent}      bind fault-code, \'invariant-failed\'')
+  buffer.lines.push('{indent}      bind field, {quote-term-string(host-name)}')
+  buffer.lines.push('{indent}      bind expected, {quote-term-string(hold-entry.predicate-source)}')
+  buffer.lines.push('{indent}      bind message, {quote-term-string(message-text)}')
+
+task branch-has-load-work, mark private
+  take branch, like host-branch-spec
+  like boolean
+
+  back or(is-above(branch.binds.length, 0), is-above(branch.slots.length, 0), is-above(branch.holds.length, 0))
+
+task emit-load-branches, mark private
+  mark roam
+  take buffer, like host-line-buffer
+  take indent, like text
+  take host-name, like text
+  take prefix, like text
+  take branches, like list, like host-branch-spec
+  take slot-names, like list, like text
+  take context, like host-emit-context
+
+  flex index, 0
+  walk case, is-below(index, branches.length)
+    firm branch, branches.get(index)
+    case branch.is-else
+      save index, add(index, 1)
+      turn next
+
+    flex has-miss, false
+    firm next-index, add(index, 1)
+    case is-below(next-index, branches.length)
+      case branches.get(next-index).is-else
+        save has-miss, true
+
+    firm case-active, branch-has-load-work(branch)
+    flex miss-active, false
+    case has-miss
+      save miss-active, branch-has-load-work(branches.get(next-index))
+
+    case or(case-active, miss-active)
+      firm rewritten-cond, rewrite-host-expression(branch.condition-node, slot-names, true, context)
+      firm cond-source, render-expression-source(rewritten-cond)
+      fork
+        case has-miss
+          firm else-branch, branches.get(next-index)
+          buffer.lines.push('{indent}fork')
+          buffer.lines.push('{indent}  case {cond-source}')
+          fork
+            case case-active
+              emit-load-branch-body(buffer, '{indent}    ', host-name, prefix, branch, slot-names, context)
+            miss
+              buffer.lines.push('{indent}    void')
+          buffer.lines.push('{indent}  miss')
+          fork
+            case miss-active
+              emit-load-branch-body(buffer, '{indent}    ', host-name, prefix, else-branch, slot-names, context)
+            miss
+              buffer.lines.push('{indent}    void')
+        miss
+          buffer.lines.push('{indent}case {cond-source}')
+          emit-load-branch-body(buffer, '{indent}  ', host-name, prefix, branch, slot-names, context)
+
+    fork
+      case has-miss
+        save index, add(index, 2)
+      miss
+        save index, add(index, 1)
+
+task emit-load-branch-body, mark private
+  mark roam
+  take buffer, like host-line-buffer
+  take indent, like text
+  take host-name, like text
+  take prefix, like text
+  take branch, like host-branch-spec
+  take slot-names, like list, like text
+  take context, like host-emit-context
+
+  walk branch.binds
+    take bound
+    buffer.lines.push('{indent}save {bound.name}, {bound.value-source}')
+
+  walk branch.slots
+    take branch-slot
+    emit-slot-resolution(buffer, indent, host-name, prefix, branch-slot, slot-names, context)
+
+  walk branch.holds
+    take hold-entry
+    emit-hold-check(buffer, indent, host-name, hold-entry, slot-names, context)
+
+# ---- Rewriting `case` and `hold` expressions ----
+
+task is-context-identifier, mark private
+  take word, like text
+  like boolean
+
+  case is-equal(word, 'operating-system')
+    back true
+  case is-equal(word, 'architecture')
+    back true
+  case is-equal(word, 'environment')
+    back true
+  case is-equal(word, 'build-mode')
+    back true
+  case is-equal(word, 'site')
+    back true
+
+  back false
+
+task rewrite-host-expression, mark private
+  mark roam
+  take one, like node
+  take slot-names, like list, like text
+  take use-slot-locals, like boolean
+  take context, like host-emit-context
+  like node
+
+  sift one
+    case name
+      firm word, plain-name-word(one)
+      case is-context-identifier(word)
+        back make-name-node('context.{word}', node-span(one))
+      back one
+
+    case text
+      take parts
+      take raw
+      take scope
+      take comments
+      take span, name text-span
+      flex changed, false
+      flex rebuilt-parts, like list, like node
+        make list
+
+      walk parts
+        take part
+        sift part
+          case interpolation
+            take depth
+            take group
+            take call
+            sift group
+              case some
+                take held
+                firm next-held, rewrite-host-expression(held, slot-names, use-slot-locals, context)
+                save changed, true
+                rebuilt-parts.push
+                  make interpolation
+                    bind depth, depth
+                    bind group, make some, bind value, next-held
+                    bind call, call
+              case none
+                rebuilt-parts.push(part)
+          miss
+            rebuilt-parts.push(part)
+
+      case not(changed)
+        back one
+
+      back
+        make text
+          bind parts, rebuilt-parts
+          bind raw, raw
+          bind scope, scope
+          bind comments, comments
+          bind span, text-span
+
+    case group
+      take nodes, name group-nodes
+      take optional
+      take comments
+      take trailing-comments
+      case is-equal(group-nodes.length, 0)
+        back one
+
+      firm head, head-word(one)
+
+      # Rewrite `is-present(wayland)` / `is-present('wayland')` / `is-present(<slot>)`
+      case and(is-equal(head, 'is-present'), is-minimum(group-nodes.length, 2))
+        firm target-node, group-nodes.get(1)
+        flex target-name, plain-name-word(target-node)
+        case is-equal(target-name, '')
+          case is-text-node(target-node)
+            save target-name, extract-text-content(target-node)
+
+        case is-unequal(target-name, '')
+          firm where, node-span(one)
+          fork
+            case and(use-slot-locals, slot-names.contains(target-name))
+              flex call-nodes, like list, like node
+                make list
+              call-nodes.push(make-name-node('is-unequal', where))
+              call-nodes.push(make-name-node(target-name, where))
+              call-nodes.push(make-text-node('', where))
+              back make-group-node(call-nodes)
+            miss
+              save context.uses-capability, true
+              flex call-nodes, like list, like node
+                make list
+              call-nodes.push(make-name-node('host-dsl-has-capability', where))
+              call-nodes.push(make-name-node('context', where))
+              call-nodes.push(make-text-node(target-name, where))
+              back make-group-node(call-nodes)
+
+      # Lone-name group (e.g. bare `operating-system`)
+      case is-equal(group-nodes.length, 1)
+        flex single, like list, like node
+          make list
+        single.push(rewrite-host-expression(group-nodes.get(0), slot-names, use-slot-locals, context))
+        back
+          make group
+            bind nodes, single
+            bind optional, optional
+            bind comments, comments
+            bind trailing-comments, trailing-comments
+
+      # General group: keep head, rewrite argument children
+      flex rebuilt, like list, like node
+        make list
+      rebuilt.push(group-nodes.get(0))
+
+      flex index, 1
+      walk case, is-below(index, group-nodes.length)
+        rebuilt.push(rewrite-host-expression(group-nodes.get(index), slot-names, use-slot-locals, context))
+        save index, add(index, 1)
+
+      back
+        make group
+          bind nodes, rebuilt
+          bind optional, optional
+          bind comments, comments
+          bind trailing-comments, trailing-comments
+
+    miss
+      back one
+
+# ---- Call-site sugar detection and rewriting ----
+
+task is-requirement-sugar-method, mark private
+  take head-text, like text
+  like boolean
+
+  case ends-with(head-text, '.needs')
+    back true
+  case ends-with(head-text, '.need-names')
+    back true
+  case ends-with(head-text, '.wants')
+    back true
+  case ends-with(head-text, '.want-names')
+    back true
+  case ends-with(head-text, '.needs-for')
+    back true
+  case ends-with(head-text, '.need-names-for')
+    back true
+  case ends-with(head-text, '.wants-for')
+    back true
+  case ends-with(head-text, '.want-names-for')
+    back true
+
+  back false
+
+task is-like-kind-arg, mark private
+  mark roam
+  take arg, like node
+  like boolean
+
+  case is-unequal(head-word(arg), 'like')
+    back false
+
+  firm children, node-children(arg)
+  case is-below(children.length, 2)
+    back false
+
+  back is-unequal(plain-name-word(children.get(1)), '')
+
+task is-load-sugar-group, mark private
+  mark roam
+  take one, like node
+  like boolean
+
+  firm children, node-children(one)
+  case is-below(children.length, 2)
+    back false
+
+  firm head-text, call-target-suffix(children.get(0))
+  case not(ends-with(head-text, '.load'))
+    back false
+
+  flex has-bind, false
+  flex index, 1
+
+  walk case, is-below(index, children.length)
+    firm arg, children.get(index)
+    case is-unequal(head-word(arg), 'bind')
+      back false
+    firm arg-children, node-children(arg)
+    case is-below(arg-children.length, 3)
+      back false
+    save has-bind, true
+    save index, add(index, 1)
+
+  back has-bind
+
+task node-has-sugar, mark private
+  mark roam
+  take one, like node
+  like boolean
+
+  sift one
+    case text
+      take parts
+      walk parts
+        take part
+        sift part
+          case interpolation
+            take group
+            sift group
+              case some
+                take held
+                case node-has-sugar(held)
+                  back true
+              case none
+                void
+          miss
+            void
+      back false
+
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 0)
+        back false
+
+      firm head-text, call-target-suffix(group-nodes.get(0))
+      case and(is-requirement-sugar-method(head-text), is-above(group-nodes.length, 1))
+        case is-like-kind-arg(group-nodes.get(1))
+          back true
+
+      case is-load-sugar-group(one)
+        back true
+
+      walk group-nodes
+        take child
+        case node-has-sugar(child)
+          back true
+
+      back false
+
+    miss
+      back false
+
+task rewrite-call-site-sugar, mark private
+  mark roam
+  take one, like node
+  take file, like text
+  like node
+
+  sift one
+    case text
+      take parts
+      take raw
+      take scope
+      take comments
+      take span, name text-span
+      flex changed, false
+      flex rebuilt-parts, like list, like node
+        make list
+
+      walk parts
+        take part
+        sift part
+          case interpolation
+            take depth
+            take group
+            take call
+            sift group
+              case some
+                take held
+                firm next-held, rewrite-call-site-sugar(held, file)
+                save changed, true
+                rebuilt-parts.push
+                  make interpolation
+                    bind depth, depth
+                    bind group, make some, bind value, next-held
+                    bind call, call
+              case none
+                rebuilt-parts.push(part)
+          miss
+            rebuilt-parts.push(part)
+
+      case not(changed)
+        back one
+
+      back
+        make text
+          bind parts, rebuilt-parts
+          bind raw, raw
+          bind scope, scope
+          bind comments, comments
+          bind span, text-span
+
+    case group
+      take nodes, name group-nodes
+      take optional
+      take comments
+      take trailing-comments
+      case is-equal(group-nodes.length, 0)
+        back one
+
+      firm head-node, group-nodes.get(0)
+      firm head-text, call-target-suffix(head-node)
+
+      # Sugar 1: `<expr>.needs(like <kind>)` etc. -> `<expr>.needs('<kind>')`
+      case and(is-requirement-sugar-method(head-text), is-above(group-nodes.length, 1))
+        firm first-arg, group-nodes.get(1)
+        case is-like-kind-arg(first-arg)
+          firm kind-word, plain-name-word(node-children(first-arg).get(1))
+          flex rebuilt, like list, like node
+            make list
+          rebuilt.push(head-node)
+          rebuilt.push(make-text-node(kind-word, node-span(first-arg)))
+
+          flex index, 2
+          walk case, is-below(index, group-nodes.length)
+            rebuilt.push(rewrite-call-site-sugar(group-nodes.get(index), file))
+            save index, add(index, 1)
+
+          back
+            make group
+              bind nodes, rebuilt
+              bind optional, optional
+              bind comments, comments
+              bind trailing-comments, trailing-comments
+
+      # Sugar 2: `<expr>.load(bind <slot>, <val>, ...)`
+      case is-load-sugar-group(one)
+        back rewrite-load-call(one, file)
+
+      flex rebuilt, like list, like node
+        make list
+      rebuilt.push(head-node)
+
+      flex index, 1
+      walk case, is-below(index, group-nodes.length)
+        rebuilt.push(rewrite-call-site-sugar(group-nodes.get(index), file))
+        save index, add(index, 1)
+
+      back
+        make group
+          bind nodes, rebuilt
+          bind optional, optional
+          bind comments, comments
+          bind trailing-comments, trailing-comments
+
+    miss
+      back one
+
+task rewrite-load-call, mark private
+  mark roam
+  take group-node, like node
+  take file, like text
+  like node
+
+  firm children, node-children(group-node)
+  firm target-source, render-head(children.get(0))
+
+  flex has-context, false
+  flex context-source, ''
+  flex context-already-maybe, false
+  flex has-raw-overrides, false
+  flex raw-overrides-source, ''
+  flex raw-overrides-already-maybe, false
+  flex slot-overrides, like list, like host-override-entry
+    make list
+
+  flex index, 1
+  walk case, is-below(index, children.length)
+    firm arg, children.get(index)
+    firm arg-nodes, node-children(arg)
+    firm bind-key, plain-name-word(arg-nodes.get(1))
+    firm bind-val, rewrite-call-site-sugar(arg-nodes.get(2), file)
+    firm val-source, render-expression-source(bind-val)
+
+    fork
+      case is-equal(bind-key, 'context')
+        save has-context, true
+        save context-source, val-source
+        save context-already-maybe, is-maybe-constructor(bind-val)
+      case is-equal(bind-key, 'overrides')
+        save has-raw-overrides, true
+        save raw-overrides-source, val-source
+        save raw-overrides-already-maybe, is-maybe-constructor(bind-val)
+      miss
+        flex string-val, '\'\{'
+        fork
+          case is-text-node(bind-val)
+            save string-val, val-source
+          miss
+            save string-val, '\'\{{val-source}\}\''
+        slot-overrides.push
+          make host-override-entry
+            bind key, bind-key
+            bind value-source, string-val
+
+    save index, add(index, 1)
+
+  # If only already-maybe `context`/`overrides` were passed with zero slot overrides, leave untouched
+  case and(is-equal(slot-overrides.length, 0), or(not(has-context), context-already-maybe), or(not(has-raw-overrides), raw-overrides-already-maybe))
+    back group-node
+
+  flex lines, like list, like text
+    make list
+  lines.push(target-source)
+
+  case has-context
+    fork
+      case context-already-maybe
+        lines.push('  bind context, {context-source}')
+      miss
+        lines.push('  bind context')
+        lines.push('    make some')
+        lines.push('      bind value, {context-source}')
+
+  fork
+    case is-above(slot-overrides.length, 0)
+      lines.push('  bind overrides')
+      lines.push('    make some')
+      lines.push('      bind value')
+      lines.push('        make hash')
+      walk slot-overrides
+        take entry
+        lines.push('          save {entry.key}, {entry.value-source}')
+    case has-raw-overrides
+      fork
+        case raw-overrides-already-maybe
+          lines.push('  bind overrides, {raw-overrides-source}')
+        miss
+          lines.push('  bind overrides')
+          lines.push('    make some')
+          lines.push('      bind value, {raw-overrides-source}')
+
+  firm source-record
+    make token-source
+      bind file, file
+      bind text, join(lines, '\n')
+  firm parsed, parse(source-record)
+
+  sift parsed.tree
+    case root
+      take rebuilt-nodes
+      case is-above(rebuilt-nodes.length, 0)
+        back rebuilt-nodes.get(0)
+
+  back group-node
+
+task is-maybe-constructor, mark private
+  mark roam
+  take one, like node
+  like boolean
+
+  case is-unequal(head-word(one), 'make')
+    back false
+
+  firm children, node-children(one)
+  case is-below(children.length, 2)
+    back false
+
+  firm ctor, plain-name-word(children.get(1))
+  back or(is-equal(ctor, 'some'), is-equal(ctor, 'none'))
+
+# ---- Need deduplication ----
+
+task require-host-need, mark private
+  take context, like host-emit-context
+  take path, like text
+  take name, like text
+  take alias, like text
+
+  walk context.needs
+    take entry
+    case and(is-equal(entry.path, path), is-equal(entry.alias, alias))
+      back
+
+  context.needs.push
+    make host-configuration-need
+      bind path, path
+      bind name, name
+      bind alias, alias
+
+# ---- Type inference and CST utilities ----
+
+task infer-expression-type, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case text
+      back 'text'
+    case integer
+      back 'number'
+    case radix
+      back 'number'
+    case decimal
+      back 'float'
+    case name
+      firm word, plain-name-word(one)
+      case or(is-equal(word, 'true'), is-equal(word, 'false'))
+        back 'boolean'
+      back 'text'
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back infer-expression-type(group-nodes.get(0))
+      firm head, head-word(one)
+      case or(is-equal(head, 'not'), is-equal(head, 'and'), is-equal(head, 'or'), is-equal(head, 'is-equal'), is-equal(head, 'is-unequal'), is-equal(head, 'is-below'), is-equal(head, 'is-above'), is-equal(head, 'is-minimum'), is-equal(head, 'is-maximum'))
+        back 'boolean'
+      case or(is-equal(head, 'add'), is-equal(head, 'subtract'), is-equal(head, 'multiply'), is-equal(head, 'divide'))
+        back 'number'
+      back 'text'
+    miss
+      back 'text'
+
+task zero-value-for-type, mark private
+  take value-type, like text
+  like text
+
+  case is-equal(value-type, 'number')
+    back '0'
+  case is-equal(value-type, 'float')
+    back '0.0'
+  case is-equal(value-type, 'boolean')
+    back 'false'
+
+  back '\'\''
+
+task boolean-word, mark private
+  take value, like boolean
+  like text
+
+  case value
+    back 'true'
+  back 'false'
+
+task render-type-clause, mark private
+  mark roam
+  take like-group, like node
+  like text
+
+  firm children, node-children(like-group)
+  case is-below(children.length, 2)
+    back 'text'
+
+  flex parts, like list, like text
+    make list
+  flex index, 1
+
+  walk case, is-below(index, children.length)
+    firm part, children.get(index)
+    fork
+      case is-equal(head-word(part), 'like')
+        parts.push('like {render-type-clause(part)}')
+      miss
+        parts.push(render-head(part))
+    save index, add(index, 1)
+
+  back join(parts, ', ')
+
+task render-expression-source, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case name
+      take parts
+      firm base-text, render-head(one)
+      case has-empty-parens-tail(parts)
+        back '{base-text}()'
+      back base-text
+
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 0)
+        back ''
+      case is-equal(group-nodes.length, 1)
+        back render-expression-source(group-nodes.get(0))
+
+      firm head-text, render-head(group-nodes.get(0))
+      flex rest, like list, like text
+        make list
+      flex index, 1
+      walk case, is-below(index, group-nodes.length)
+        rest.push(render-expression-source(group-nodes.get(index)))
+        save index, add(index, 1)
+      back '{head-text}({join(rest, ', ')})'
+
+    miss
+      back render-head(one)
+
+task has-empty-parens-tail, mark private
+  take parts, like list, like node
+  like boolean
+
+  case is-equal(parts.length, 0)
+    back false
+
+  firm last, parts.get(subtract(parts.length, 1))
+  sift last
+    case chunk
+      take follows
+      sift follows
+        case some
+          take kind
+          sift kind
+            case empty-parens
+              back true
+            case paren
+              back false
+        case none
+          back false
+    miss
+      back false
+
+task quote-term-string, mark private
+  take raw, like text
+  like text
+
+  flex pieces, like list, like text
+    make list
+  pieces.push('\'')
+
+  firm total, rune-count(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm character, rune-at(raw, index)
+    fork
+      case is-equal(character, '\\')
+        pieces.push('\\\\')
+      case is-equal(character, '\'')
+        pieces.push('\\\'')
+      case is-equal(character, '\{')
+        pieces.push('\\\{')
+      case is-equal(character, '\}')
+        pieces.push('\\\}')
+      case is-equal(character, '\n')
+        pieces.push('\\n')
+      case is-equal(character, '\r')
+        pieces.push('\\r')
+      case is-equal(character, '\t')
+        pieces.push('\\t')
+      miss
+        pieces.push(character)
+    save index, add(index, 1)
+
+  pieces.push('\'')
+  back join(pieces, '')
+
+task node-children, mark private
+  take one, like node
+  like list, like node
+
+  sift one
+    case group
+      take nodes, name kids
+      back kids
+    miss
+      flex empty, like list, like node
+        make list
+      back empty
+
+task is-group-node, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case group
+      back true
+    miss
+      back false
+
+task is-text-node, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case text
+      back true
+    miss
+      back false
+
+task is-plain-text-node, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case text
+      take parts
+      walk parts
+        take part
+        sift part
+          case chunk
+            void
+          miss
+            back false
+      back true
+    miss
+      back false
+
+task extract-text-content, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case text
+      take parts
+      flex pieces, like list, like text
+        make list
+      walk parts
+        take part
+        sift part
+          case chunk
+            take text, name chunk-text
+            pieces.push(chunk-text)
+          miss
+            void
+      back unescape-text(join(pieces, ''))
+    case name
+      back plain-name-word(one)
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back extract-text-content(group-nodes.get(0))
+      back ''
+    miss
+      back ''
+
+task plain-name-word, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case name
+      take parts
+      case is-unequal(parts.length, 1)
+        back ''
+      firm first, parts.get(0)
+      sift first
+        case chunk
+          take text, name chunk-text
+          back chunk-text
+        miss
+          back ''
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 1)
+        back plain-name-word(group-nodes.get(0))
+      back ''
+    miss
+      back ''
+
+task head-word, mark private
+  mark roam
+  take one, like node
+  like text
+
+  sift one
+    case group
+      take nodes, name group-nodes
+      case is-equal(group-nodes.length, 0)
+        back ''
+      back plain-name-word(group-nodes.get(0))
+    case name
+      back plain-name-word(one)
+    miss
+      back ''
+
+task call-target-suffix, mark private
+  take one, like node
+  like text
+
+  sift one
+    case name
+      take parts
+      case is-equal(parts.length, 0)
+        back ''
+      firm last, parts.get(subtract(parts.length, 1))
+      sift last
+        case chunk
+          take text, name chunk-text
+          back chunk-text
+        miss
+          back ''
+    miss
+      back ''
+
+task zero-span, mark private
+  like span
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+task head-span, mark private
+  mark roam
+  take one, like node
+  like maybe, like span
+
+  sift one
+    case group
+      take nodes, name group-nodes
+      walk group-nodes
+        take child
+        sift head-span(child)
+          case some
+            take found
+            back make some, bind value, found
+          case none
+            void
+      back make none
+    case name
+      take parts
+      walk parts
+        take part
+        sift head-span(part)
+          case some
+            take found
+            back make some, bind value, found
+          case none
+            void
+      back make none
+    case text
+      take parts
+      walk parts
+        take part
+        sift head-span(part)
+          case some
+            take found
+            back make some, bind value, found
+          case none
+            void
+      back make none
+    case chunk
+      take span, name chunk-span
+      back make some, bind value, chunk-span
+    case integer
+      take span, name integer-span
+      back make some, bind value, integer-span
+    case decimal
+      take span, name decimal-span
+      back make some, bind value, decimal-span
+    case radix
+      take span, name radix-span
+      back make some, bind value, radix-span
+    case interpolation
+      back make none
+
+task node-span, mark private
+  mark roam
+  take one, like node
+  like span
+
+  sift head-span(one)
+    case some
+      take found
+      back found
+    case none
+      back zero-span()
+
+task make-name-node, mark private
+  take word, like text
+  take where, like span
+  like node
+
+  flex parts, like list, like node
+    make list
+  parts.push
+    make chunk
+      bind text, word
+      bind span, where
+      bind follows, make none
+
+  back
+    make name
+      bind parts, parts
+
+task make-text-node, mark private
+  take content, like text
+  take where, like span
+  like node
+
+  flex parts, like list, like node
+    make list
+  parts.push
+    make chunk
+      bind text, content
+      bind span, where
+      bind follows, make none
+
+  back
+    make text
+      bind parts, parts
+      bind raw, make none
+      bind scope, make none
+      bind comments, make none
+      bind span, make some, bind value, where
+
+task make-group-node, mark private
+  take children, like list, like node
+  like node
+
+  back
+    make group
+      bind nodes, children
+      bind optional, make none
+      bind comments, make none
+      bind trailing-comments, make none
