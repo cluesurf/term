@@ -1701,6 +1701,18 @@ form lean-export-state, mark shared
     like hash
       like text
       like boolean
+  link contract-tasks
+    like hash
+      like text
+      like statement
+  link contract-names
+    like hash
+      like text
+      like boolean
+  link pure-tasks
+    like hash
+      like text
+      like statement
   link mutual-groups
     like hash
       like text
@@ -2172,38 +2184,57 @@ task emit-body
                 hold
                   emit-array-eliminator(xs, name)
                 miss
-                  fork test, xs.theorems.has(name)
-                    hold
+                  fork
+                    case xs.theorems.has(name)
                       emit-show-theorem(xs, name)
-                    miss
-                      fork test, xs.mutual-groups.has(name)
-                        hold
-                          emit-mutual-group(xs, name)
-                          back true
-                        miss
-                          fork test
-                            and
-                              xs.proven.has(name)
-                              and(xs.st.definition.has(name), xs.data.function-type.has(name))
-                            hold
-                              emit-task(xs, name)
-                            miss
-                              # NEVER silently fall back to
-                              # `axiom`: ONLY explicitly
-                              # declared `base true` axioms
-                              # audited by `axiom-ledger.term`
-                              # may emit `axiom`.
-                              fork test, xs.declared-axioms.has(name)
-                                hold
-                                  emit-axiom(xs, name)
-                                miss
-                                  fork test, emit-kernel-primitive(xs, name)
-                                    hold
-                                      flex emitted-primitive, true
-                                    miss
-                                      refuse '{name} cannot be exported to Lean 4 without an axiom fallback (not a declared base axiom and has no kernel proof term)'
 
-  push(xs.order, name)
+                    case xs.contract-tasks.has(name)
+                      emit-task-contract-theorem(xs, name)
+
+                    case xs.mutual-groups.has(name)
+                      emit-mutual-group(xs, name)
+                      back true
+
+                    case and(xs.proven.has(name), and(xs.st.definition.has(name), xs.data.function-type.has(name)))
+                      flex task-err, ''
+
+                      fork
+                        mark unsafe
+                        emit-task(xs, name)
+
+                      halt take
+                        take problem
+                        save task-err, problem.note
+
+                      case is-unequal(task-err, '')
+                        firm fallback-pure
+                          and
+                            starts-with(task-err, 'lean-refuse:')
+                            xs.pure-tasks.has(name)
+
+                        fork
+                          case fallback-pure
+                            emit-pure-task-def(xs, name)
+                          miss
+                            halt '{task-err}'
+
+                    case xs.declared-axioms.has(name)
+                      # NEVER silently fall back to `axiom`: ONLY
+                      # explicitly declared `mark base` / `base true`
+                      # axioms audited by `axiom-ledger.term` may emit
+                      # `axiom`.
+                      emit-axiom(xs, name)
+
+                    case emit-kernel-primitive(xs, name)
+                      firm emitted-primitive, true
+
+                    case xs.pure-tasks.has(name)
+                      emit-pure-task-def(xs, name)
+
+                    miss
+                      refuse '{name} cannot be exported to Lean 4 without an axiom fallback (not a declared base axiom and has no kernel proof term)'
+
+  xs.order.push(name)
   back true
 
 # emit everything `used` names (a constructor by its form),
@@ -5671,15 +5702,15 @@ task export-certificate-replay-theorem
     miss
       save replay-lemma, 'TermCertTCB.sound_proof_replay_artifact'
 
-  flex lines, like list, like text
+  flex replay-parts, like list, like text
     make list
 
-  lines.push('-- Certified {input.certificate-kind} witness bridged to CertificateReplay.lean ({replay-lemma})')
-  lines.push('theorem {head-name} : {input.lean-goal-type} := by')
-  lines.push('  have h_cert_replay : {input.lean-witness-term} = true := by decide')
-  lines.push('  simpa using {replay-lemma} (hcheck := h_cert_replay)')
+  replay-parts.push('-- Certified {input.certificate-kind} witness bridged to CertificateReplay.lean ({replay-lemma})')
+  replay-parts.push('theorem {head-name} : {input.lean-goal-type} := by')
+  replay-parts.push('  have h_cert_replay : {input.lean-witness-term} = true := by decide')
+  replay-parts.push('  simpa using {replay-lemma} (hcheck := h_cert_replay)')
 
-  back join(lines, newline-text())
+  back join(replay-parts, newline-text())
 
 task certificate-kind-for-proof-steps, mark private
   take proof-steps, like list, like proof
@@ -6234,16 +6265,855 @@ task emit-show-theorem
       firm head-name, const-name(xs.spelling, name)
       firm head-binders, join(binder-parts, '')
       firm cert-kind, certificate-kind-for-proof-steps(extracted.proof-steps)
-      flex theorem-lines, make list
+      flex theorem-parts, like list, like text
+        make list
 
       case is-unequal(cert-kind, '')
-        theorem-lines.push('-- Certified {cert-kind} show theorem (CertificateReplay.lean bridge)')
+        theorem-parts.push('-- Certified {cert-kind} show theorem (CertificateReplay.lean bridge)')
 
-      theorem-lines.push('theorem {head-name}{head-binders} : {goal-prop} :=')
-      theorem-lines.push('  {proof-body}')
-      xs.blocks.set name, join(theorem-lines, newline-text())
+      theorem-parts.push('theorem {head-name}{head-binders} : {goal-prop} :=')
+      theorem-parts.push('  {proof-body}')
+      xs.blocks.set(name, join(theorem-parts, newline-text()))
 
     miss refuse('show theorem {name} is not a function statement')
+
+# ---- exporting contracted pure `task` obligations (`lead`/`land`, `have`/`must`) ----
+
+task copy-text-hash, mark private
+  take source
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex cloned
+    like hash
+      like text
+      like text
+    make hash
+
+  walk source.keys()
+    take key
+    cloned.set(key, source.get(key))
+
+  back cloned
+
+task is-pure-contract-statements, mark private
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take item
+
+    sift item
+      case let
+        take mutable
+
+        case mutable
+          back false
+
+      case return
+        firm ok-return, 0
+
+      case hold
+        firm ok-hold, 0
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          case not(is-pure-contract-statements(branch.body))
+            back false
+
+        sift otherwise
+          case some
+            take else-body
+
+            case not(is-pure-contract-statements(else-body))
+              back false
+
+          case none
+            firm no-else, 0
+
+      miss
+        back false
+
+  back true
+
+task has-return-statement, mark private
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take item
+
+    sift item
+      case return
+        back true
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          case has-return-statement(branch.body)
+            back true
+
+        sift otherwise
+          case some
+            take else-body
+
+            case has-return-statement(else-body)
+              back true
+
+          case none
+            firm no-else, 0
+
+      miss
+        firm other-stmt, 0
+
+  back false
+
+task is-pure-value-task, mark private
+  take item, like statement
+  like boolean
+
+  sift item
+    case function
+      take axiom
+      take claim
+      take theorem
+      take async
+      take stub
+      take roam
+      take body
+      take result
+
+      firm excluded
+        or
+          is-equal(axiom, true)
+          is-equal(claim, true)
+          is-equal(theorem, true)
+          is-equal(async, true)
+          is-equal(stub, true)
+          is-equal(roam, true)
+
+      case excluded
+        back false
+
+      sift result
+        case none
+          back false
+        case some
+          take ignored-result
+          firm has-ret, has-return-statement(body)
+          firm pure-ok, is-pure-contract-statements(body)
+
+          back and(has-ret, pure-ok)
+
+    miss
+      back false
+
+task is-pure-contracted-task, mark private
+  take item, like statement
+  like boolean
+
+  case not(is-pure-value-task(item))
+    back false
+
+  sift item
+    case function
+      take must, name fn-musts
+      back is-above(fn-musts.length, 0)
+    miss
+      back false
+
+task strip-outer-single-parens, mark private
+  take raw, like text
+  like text
+
+  firm trimmed, trim(raw)
+  firm runes, split(trimmed, '')
+  firm count, runes.length
+
+  case is-below(count, 3)
+    back trimmed
+
+  firm wrapped
+    and
+      is-equal(runes.get(0), '(')
+      is-equal(runes.get(subtract(count, 1)), ')')
+
+  case not(wrapped)
+    back trimmed
+
+  flex depth, 0
+  flex index, 0
+  flex limit, subtract(count, 1)
+
+  walk case, is-below(index, limit)
+    firm ch, runes.get(index)
+
+    case is-equal(ch, '(')
+      save depth, add(depth, 1)
+
+    case is-equal(ch, ')')
+      save depth, subtract(depth, 1)
+
+    case is-equal(depth, 0)
+      back trimmed
+
+    save index, add(index, 1)
+
+  firm inner, substring(trimmed, 1, limit)
+
+  case contains(inner, ' : ')
+    back trimmed
+
+  back inner
+
+task contract-comparison-prop, mark private
+  take xs, like lean-export-state
+  take left-expr, like expression
+  take operator-symbol, like text
+  take right-expr, like expression
+  take param-map
+    like hash
+      like text
+      like text
+  take param-form
+    like hash
+      like text
+      like text
+  take used
+    like hash
+      like text
+      like boolean
+  like text
+
+  firm left-raw, expr-to-lean-val(xs, left-expr, param-map, param-form, used)
+  firm right-raw, expr-to-lean-val(xs, right-expr, param-map, param-form, used)
+  firm left-clean, strip-outer-single-parens(left-raw)
+  firm right-clean, strip-outer-single-parens(right-raw)
+
+  back '{left-clean} {operator-symbol} {right-clean}'
+
+task contract-prop-to-lean, mark private
+  take xs, like lean-export-state
+  take expr, like expression
+  take param-map
+    like hash
+      like text
+      like text
+  take param-form
+    like hash
+      like text
+      like text
+  take used
+    like hash
+      like text
+      like boolean
+  like text
+
+  sift expr
+    case binary
+      take op
+      take left
+      take right
+
+      sift op
+        case equal
+          back contract-comparison-prop(xs, left, '=', right, param-map, param-form, used)
+        case unequal
+          back contract-comparison-prop(xs, left, '≠', right, param-map, param-form, used)
+        case below
+          back contract-comparison-prop(xs, left, '<', right, param-map, param-form, used)
+        case at-most
+          back contract-comparison-prop(xs, left, '≤', right, param-map, param-form, used)
+        case above
+          back contract-comparison-prop(xs, left, '>', right, param-map, param-form, used)
+        case at-least
+          back contract-comparison-prop(xs, left, '≥', right, param-map, param-form, used)
+        miss
+          back expr-to-lean-prop(xs, expr, param-map, param-form, used)
+
+    case call
+      take callee
+      take args
+
+      case is-equal(args.length, 2)
+        sift callee
+          case variable
+            take name, name fn-name
+            firm first-arg, args.get(0)
+            firm second-arg, args.get(1)
+
+            sift fn-name
+              case 'is-equal'
+                back contract-comparison-prop(xs, first-arg, '=', second-arg, param-map, param-form, used)
+              case 'is-unequal'
+                back contract-comparison-prop(xs, first-arg, '≠', second-arg, param-map, param-form, used)
+              case 'is-below'
+                back contract-comparison-prop(xs, first-arg, '<', second-arg, param-map, param-form, used)
+              case 'is-maximum'
+                back contract-comparison-prop(xs, first-arg, '≤', second-arg, param-map, param-form, used)
+              case 'is-above'
+                back contract-comparison-prop(xs, first-arg, '>', second-arg, param-map, param-form, used)
+              case 'is-minimum'
+                back contract-comparison-prop(xs, first-arg, '≥', second-arg, param-map, param-form, used)
+              miss
+                back expr-to-lean-prop(xs, expr, param-map, param-form, used)
+
+          miss
+            back expr-to-lean-prop(xs, expr, param-map, param-form, used)
+
+      back expr-to-lean-prop(xs, expr, param-map, param-form, used)
+
+    miss
+      back expr-to-lean-prop(xs, expr, param-map, param-form, used)
+
+task pure-if-to-lean-val, mark private
+  take xs, like lean-export-state
+  take branches, like list, like statement-branch
+  take branch-index, like number
+  take otherwise, like maybe, like list, like statement
+  take tail-statements, like list, like statement
+  take tail-index, like number
+  take param-map
+    like hash
+      like text
+      like text
+  take param-form
+    like hash
+      like text
+      like text
+  take used
+    like hash
+      like text
+      like boolean
+  like text
+
+  case is-below(branch-index, branches.length)
+    firm branch, branches.get(branch-index)
+    firm cond-prop, expr-to-lean-prop(xs, branch.cond, param-map, param-form, used)
+    flex then-val, ''
+
+    fork
+      case has-return-statement(branch.body)
+        save then-val
+          pure-body-to-lean-val(xs, branch.body, 0, param-map, param-form, used)
+      miss
+        flex combined, like list, like statement
+          make list
+
+        walk branch.body
+          take branch-stmt
+          combined.push(branch-stmt)
+
+        flex copy-index, tail-index
+
+        walk case, is-below(copy-index, tail-statements.length)
+          combined.push(tail-statements.get(copy-index))
+          save copy-index, add(copy-index, 1)
+
+        save then-val
+          pure-body-to-lean-val(xs, combined, 0, param-map, param-form, used)
+
+    firm else-val
+      pure-if-to-lean-val
+        xs
+        branches
+        add(branch-index, 1)
+        otherwise
+        tail-statements
+        tail-index
+        param-map
+        param-form
+        used
+
+    back '(if {cond-prop} then {then-val} else {else-val})'
+
+  sift otherwise
+    case some
+      take else-body
+      back pure-body-to-lean-val(xs, else-body, 0, param-map, param-form, used)
+    case none
+      back pure-body-to-lean-val(xs, tail-statements, tail-index, param-map, param-form, used)
+
+task pure-body-to-lean-val, mark private
+  take xs, like lean-export-state
+  take statements, like list, like statement
+  take start-index, like number
+  take param-map
+    like hash
+      like text
+      like text
+  take param-form
+    like hash
+      like text
+      like text
+  take used
+    like hash
+      like text
+      like boolean
+  like text
+
+  flex index, start-index
+  flex current-map, param-map
+  flex current-form, param-form
+
+  walk case, is-below(index, statements.length)
+    firm current, statements.get(index)
+    firm next-index, add(index, 1)
+
+    sift current
+      case hold
+        save index, next-index
+
+      case let
+        take name, name local-name
+        take init, name local-init
+        take mutable, name local-mutable
+
+        case local-mutable
+          refuse('contracted task uses mutable local binding {local-name}')
+
+        firm init-lean, expr-to-lean-val(xs, local-init, current-map, current-form, used)
+        firm next-map, copy-text-hash(current-map)
+        firm next-form, copy-text-hash(current-form)
+
+        next-map.set(local-name, '({init-lean})')
+
+        firm init-record, expression-record-name(local-init, current-form)
+
+        fork
+          case is-unequal(init-record, '')
+            next-form.set(local-name, init-record)
+          miss
+            next-form.delete(local-name)
+
+        save current-map, next-map
+        save current-form, next-form
+        save index, next-index
+
+      case return
+        take value, name return-value
+
+        sift return-value
+          case some
+            take return-expr
+            back expr-to-lean-val(xs, return-expr, current-map, current-form, used)
+          case none
+            back '()'
+
+      case if
+        take branches
+        take otherwise
+
+        back
+          pure-if-to-lean-val
+            xs
+            branches
+            0
+            otherwise
+            statements
+            next-index
+            current-map
+            current-form
+            used
+
+      miss
+        refuse('contracted task body contains non-pure statement unsupported by Lean 4 export')
+        back ''
+
+  refuse('contracted task body falls through without returning a value')
+  back ''
+
+task collect-unfold-defs-into, mark private
+  take xs, like lean-export-state
+  take target-name, like text
+  take visited
+    like hash
+      like text
+      like boolean
+  take out, like list, like text
+  like void
+
+  case visited.has(target-name)
+    back
+
+  visited.set(target-name, true)
+
+  firm unfoldable
+    and
+      xs.blocks.has(target-name)
+      not(xs.cases.has(target-name))
+      not(xs.theorem-names.has(target-name))
+      not(xs.contract-names.has(target-name))
+      not(xs.axioms.has(target-name))
+
+  case unfoldable
+    out.push(const-name(xs.spelling, target-name))
+
+  case xs.reaches.has(target-name)
+    firm deps, xs.reaches.get(target-name)
+
+    walk deps.keys()
+      take dep-name
+      collect-unfold-defs-into(xs, dep-name, visited, out)
+
+# Emit a standalone pure `task` as a zero-axiom Lean 4 `def`
+# when referenced by a contract theorem or pure helper.
+task emit-pure-task-def, mark private
+  take xs, like lean-export-state
+  take name, like text
+  like void
+
+  firm fn, xs.pure-tasks.get(name)
+
+  sift fn
+    case function
+      take params, name fn-params
+      take generics, name fn-generics
+      take result, name fn-result
+      take body, name fn-body
+
+      flex used
+        like hash
+          like text
+          like boolean
+        make hash
+      flex generic-map
+        like hash
+          like text
+          like text
+        make hash
+      flex param-map
+        like hash
+          like text
+          like text
+        make hash
+      flex param-form
+        like hash
+          like text
+          like text
+        make hash
+      flex binder-parts, like list, like text
+        make list
+
+      walk fn-generics
+        take g
+        firm gn, fresh(xs.counter, g.name)
+
+        generic-map.set(g.name, gn)
+        param-map.set(g.name, gn)
+        binder-parts.push(' ({gn} : Type)')
+
+      walk fn-params
+        take p
+        firm pn, fresh(xs.counter, p.name)
+
+        param-map.set(p.name, pn)
+
+        sift p.type
+          case some
+            take pt
+
+            sift pt
+              case named
+                take name, name tname
+                param-form.set(p.name, tname)
+              miss
+                firm non-named, 0
+
+            firm pt-text, surface-type-to-lean(xs, pt, generic-map, used)
+
+            binder-parts.push(' ({pn} : {pt-text})')
+
+          case none
+            refuse('pure task {name} parameter {p.name} has no explicit type')
+
+      flex ret-lean, ''
+
+      sift fn-result
+        case some
+          take rt
+          save ret-lean, surface-type-to-lean(xs, rt, generic-map, used)
+        case none
+          refuse('pure task {name} has no explicit return type')
+
+      firm body-lean, pure-body-to-lean-val(xs, fn-body, 0, param-map, param-form, used)
+
+      case used.has(name)
+        refuse('recursive task {name} has no kernel termination proof for Lean 4 export')
+
+      need-all(xs, name, used)
+
+      firm head-name, const-name(xs.spelling, name)
+      firm head-binders, join(binder-parts, '')
+      flex def-parts, like list, like text
+        make list
+
+      def-parts.push('def {head-name}{head-binders} : {ret-lean} :=')
+      def-parts.push('  {body-lean}')
+      xs.blocks.set(name, join(def-parts, newline-text()))
+
+    miss
+      refuse('pure task {name} is not a function statement')
+
+# Emit a standalone zero-`sorry`, zero-axiom Lean 4 `theorem`
+# for a contracted pure `task` carrying `lead`/`land` or legacy
+# `have`/`must` clauses (`theorem TermExport.«<task>_contract»`).
+task emit-task-contract-theorem, mark private
+  take xs, like lean-export-state
+  take contract-name, like text
+  like void
+
+  firm fn, xs.contract-tasks.get(contract-name)
+
+  sift fn
+    case function
+      take name, name fn-name
+      take params, name fn-params
+      take generics, name fn-generics
+      take result, name fn-result
+      take have, name fn-haves
+      take must, name fn-musts
+      take body, name fn-body
+      take span, name fn-span
+
+      case is-equal(fn-musts.length, 0)
+        refuse('contracted task {fn-name} has no land/must postconditions to export')
+
+      flex used
+        like hash
+          like text
+          like boolean
+        make hash
+      flex generic-map
+        like hash
+          like text
+          like text
+        make hash
+      flex param-map
+        like hash
+          like text
+          like text
+        make hash
+      flex param-form
+        like hash
+          like text
+          like text
+        make hash
+      flex binder-parts, like list, like text
+        make list
+      flex call-args, like list, like text
+        make list
+      flex integer-parameters, like list, like text
+        make list
+      flex nonnegative-proofs, like list, like text
+        make list
+      flex equality-guard-names, like list, like text
+        make list
+
+      walk fn-generics
+        take g
+        firm gn, fresh(xs.counter, g.name)
+
+        generic-map.set(g.name, gn)
+        param-map.set(g.name, gn)
+        binder-parts.push(' ({gn} : Type)')
+        call-args.push(gn)
+
+      walk fn-params
+        take p
+        firm pn, fresh(xs.counter, p.name)
+
+        param-map.set(p.name, pn)
+        call-args.push(pn)
+
+        flex width-word, p.width
+
+        sift p.type
+          case some
+            take pt
+
+            sift pt
+              case named
+                take name, name tname
+                param-form.set(p.name, tname)
+
+                firm fill-named-width
+                  and
+                    is-equal(width-word, '')
+                    is-unequal(width-range-proposition(tname, pn), '')
+
+                case fill-named-width
+                  save width-word, tname
+
+              case number
+                take type-width
+
+                firm fill-num-width
+                  and
+                    is-equal(width-word, '')
+                    is-unequal(type-width, '')
+
+                case fill-num-width
+                  save width-word, type-width
+
+              miss
+                firm non-width, 0
+
+            firm pt-text, surface-type-to-lean(xs, pt, generic-map, used)
+
+            binder-parts.push(' ({pn} : {pt-text})')
+
+            case is-equal(pt-text, 'Int')
+              integer-parameters.push(pn)
+
+            case is-natural-parameter(p)
+              firm nat-hyp, fresh(xs.counter, 'h_{p.name}_nat')
+
+              binder-parts.push(' ({nat-hyp} : ({pn} ≥ (0 : Int)))')
+              nonnegative-proofs.push('(Int.sub_nonneg.mpr {nat-hyp})')
+
+            firm range-prop, width-range-proposition(width-word, pn)
+
+            case is-unequal(range-prop, '')
+              firm width-hyp, fresh(xs.counter, 'h_{p.name}_width')
+
+              binder-parts.push(' ({width-hyp} : {range-prop})')
+
+          case none
+            refuse('contracted task {fn-name} parameter {p.name} has no explicit type')
+
+      flex return-record-name, ''
+
+      sift fn-result
+        case some
+          take rt
+
+          sift rt
+            case named
+              take name, name rt-name
+              save return-record-name, rt-name
+            miss
+              firm non-named-ret, 0
+
+          firm checked-ret, surface-type-to-lean(xs, rt, generic-map, used)
+
+        case none
+          refuse('contracted task {fn-name} has no explicit return type')
+
+      walk fn-haves
+        take clause
+        firm lead-hyp, fresh(xs.counter, 'h_lead')
+        firm lead-prop, expr-to-lean-prop(xs, clause, param-map, param-form, used)
+
+        binder-parts.push(' ({lead-hyp} : {lead-prop})')
+
+        firm lead-bundle, collect-guard-facts(lead-hyp, clause, fn-span)
+
+        save equality-guard-names
+          append-text-items(equality-guard-names, lead-bundle.equality-names)
+        save nonnegative-proofs
+          append-text-items(nonnegative-proofs, lead-bundle.nonnegative-proofs)
+
+      firm fn-head, const-name(xs.spelling, fn-name)
+      flex back-call, fn-head
+
+      case is-above(call-args.length, 0)
+        save back-call, '({fn-head} {join(call-args, ' ')})'
+
+      firm post-param-map, copy-text-hash(param-map)
+      firm post-param-form, copy-text-hash(param-form)
+
+      post-param-map.set('back', back-call)
+
+      case is-unequal(return-record-name, '')
+        post-param-form.set('back', return-record-name)
+
+      flex post-props, like list, like text
+        make list
+      flex goal-square-seen
+        like hash
+          like text
+          like boolean
+        make hash
+      flex goal-squares, like list, like text
+        make list
+
+      walk fn-musts
+        take clause
+        firm prop-text
+          contract-prop-to-lean(xs, clause, post-param-map, post-param-form, used)
+
+        post-props.push(prop-text)
+        save goal-squares
+          collect-square-bases
+            xs
+            clause
+            post-param-map
+            post-param-form
+            used
+            goal-square-seen
+            goal-squares
+
+      firm goal-prop, join(post-props, ' ∧ ')
+
+      # Emit the underlying task `def` and every dependency FIRST
+      # (zero silent axiom fallback).
+      used.set(fn-name, true)
+      used.delete(contract-name)
+      need-all(xs, contract-name, used)
+
+      flex unfold-defs, like list, like text
+        make list
+      flex unfold-seen
+        like hash
+          like text
+          like boolean
+        make hash
+
+      collect-unfold-defs-into(xs, fn-name, unfold-seen, unfold-defs)
+
+      walk used.keys()
+        take dep-name
+        collect-unfold-defs-into(xs, dep-name, unfold-seen, unfold-defs)
+
+      flex dsimp-cmd, ''
+
+      case is-above(unfold-defs.length, 0)
+        save dsimp-cmd, '(try dsimp only [{join(unfold-defs, ', ')}] at *); '
+
+      firm nonlinear-tactic
+        build-nonlinear-tactic(integer-parameters, goal-squares, nonnegative-proofs)
+      firm empty-cites, like list, like text
+        make list
+      firm base-tactic
+        build-step-tactic(dsimp-cmd, equality-guard-names, empty-cites, nonlinear-tactic)
+      firm split-branch
+        '((repeat apply And.intro); all_goals ((try simp only [decide_eq_true_eq] at *); (try split) <;> first | done | rfl | omega | decide | grind | grind [Int.tdiv_eq_ediv, Int.tmod_eq_emod, Int.dvd_iff_emod_eq_zero]))'
+      firm proof-body, 'by first | ({base-tactic}) | ({dsimp-cmd}{split-branch})'
+      firm head-name, const-name(xs.spelling, contract-name)
+      firm head-binders, join(binder-parts, '')
+      flex theorem-parts, like list, like text
+        make list
+
+      theorem-parts.push('theorem {head-name}{head-binders} : {goal-prop} :=')
+      theorem-parts.push('  {proof-body}')
+      xs.blocks.set(contract-name, join(theorem-parts, newline-text()))
+
+    miss
+      refuse('contracted task {contract-name} is not a function statement')
 
 # a constant explicitly declared as a `base true` axiom (audited
 # by `axiom-ledger.term`): never called as a silent fallback for
@@ -6988,37 +7858,56 @@ task lean-front-declared
 
   back out
 
-# every claim and `show` theorem of the program in order, once
-# each (excluding `base true` axioms)
+# every claim, `show` theorem, and pure contracted `task`
+# obligation of the program in order, once each (excluding
+# `base true` / `mark base` axioms)
 task lean-front-claims
   take program, like list, like statement
   like list, like text
   mark private
 
-  flex out, make list
-  flex seen, make hash
+  flex out, like list, like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
 
   walk program
     take one
 
     sift one
       case function
-        fork test
-          and
-            not(is-equal(axiom, true))
-            or(is-equal(claim, true), is-equal(theorem, true))
-          hold
-            fork test, not(seen.has(name))
-              hold
-                seen.set(name, true)
-                push(out, name)
+        take name, name fn-name
+        take axiom, name fn-axiom
+        take claim, name fn-claim
+        take theorem, name fn-theorem
 
-      miss turn next
+        firm is-rule-claim
+          and
+            not(is-equal(fn-axiom, true))
+            or(is-equal(fn-claim, true), is-equal(fn-theorem, true))
+
+        case is-rule-claim
+          case not(seen.has(fn-name))
+            seen.set(fn-name, true)
+            out.push(fn-name)
+
+        case is-pure-contracted-task(one)
+          firm contract-name, '{fn-name}_contract'
+
+          case not(seen.has(contract-name))
+            seen.set(contract-name, true)
+            out.push(contract-name)
+
+      miss
+        turn next
 
   back out
 
 # fresh run records around a caller's `judge-state`, for callers
-# outside the compile driver (`check/lean-export.ts`,
+# outside the compile driver (`check/lean/exporting.term`,
 # `hold/lean-check`)
 task fresh-lean-given
   take st, like judge-state
@@ -7311,7 +8200,7 @@ task lean-front-with
       bind discharged, all-discharged
 
 # THE FRONT END for callers outside the compile driver
-# (`check/lean-export.ts`), with fresh prover, hold, switch and
+# (`check/lean/exporting.term`), with fresh prover, hold, switch and
 # overload records around the handed `judge-state`
 task lean-front-of
   take source, like lean-source
@@ -7719,6 +8608,21 @@ task export-lean
 
   flex theorems, make hash
   flex theorem-names, make hash
+  flex contract-tasks
+    like hash
+      like text
+      like statement
+    make hash
+  flex contract-names
+    like hash
+      like text
+      like boolean
+    make hash
+  flex pure-tasks
+    like hash
+      like text
+      like statement
+    make hash
   flex param-hints, make hash
   flex down-measures, make hash
   flex task-param-names, make hash
@@ -7735,17 +8639,25 @@ task export-lean
         take theorem
         take down
 
-        fork test, is-equal(axiom, true)
-          hold
-            declared-axioms.set(name, true)
+        case is-equal(axiom, true)
+          declared-axioms.set(name, true)
 
-        fork test
+        firm is-show-theorem
           and
             is-equal(theorem, true)
             not(is-equal(axiom, true))
-          hold
-            theorems.set(name, statement)
-            theorem-names.set(name, true)
+
+        case is-show-theorem
+          theorems.set(name, statement)
+          theorem-names.set(name, true)
+
+        case is-pure-value-task(statement)
+          pure-tasks.set(name, statement)
+
+        case is-pure-contracted-task(statement)
+          firm contract-name, '{name}_contract'
+          contract-tasks.set(contract-name, statement)
+          contract-names.set(contract-name, true)
 
         sift down
           case some
@@ -7759,17 +8671,18 @@ task export-lean
 
         walk generics
           take generic
-          push(hints, generic.name)
+          hints.push(generic.name)
 
         walk params
           take param
-          push(hints, param.name)
-          push(declared-names, param.name)
+          hints.push(param.name)
+          declared-names.push(param.name)
 
         param-hints.set(name, hints)
         task-param-names.set(name, declared-names)
 
-      miss flex nothing, 0
+      miss
+        flex nothing, 0
 
   flex discharged-map, make hash
 
@@ -7807,6 +8720,9 @@ task export-lean
       bind theorems, theorems
       bind discharged, discharged-map
       bind theorem-names, theorem-names
+      bind contract-tasks, contract-tasks
+      bind contract-names, contract-names
+      bind pure-tasks, pure-tasks
       bind mutual-groups, mutual-groups
       bind reaches, make hash
       bind visiting, make hash
@@ -7848,10 +8764,14 @@ task export-lean
   walk front.claims
     take claim
 
-    fork test, theorems.has(claim)
-      hold
-        flex wrote, emit(xs, claim)
-        turn next
+    firm is-surface-theorem
+      or
+        theorems.has(claim)
+        contract-tasks.has(claim)
+
+    case is-surface-theorem
+      firm wrote, emit(xs, claim)
+      turn next
 
     fork test, not(proven.has(claim))
       hold
@@ -7889,18 +8809,24 @@ task export-lean
   walk xs.order
     take name
 
-    fork test
+    firm exportable-entry
       and
         xs.blocks.has(name)
-        and(not(xs.axioms.has(name)), or(claim-set.has(name), or(proven.has(name), theorem-names.has(name))))
-      hold
-        flex entry
-          make lean-entry
-            bind name, name
-            bind claim, claim-set.has(name)
-            bind axioms, sorted-keys(axioms-of(xs, name, make hash))
+        not(xs.axioms.has(name))
+        or
+          claim-set.has(name)
+          proven.has(name)
+          theorem-names.has(name)
+          contract-names.has(name)
 
-        push(exported, entry)
+    case exportable-entry
+      firm entry
+        make lean-entry
+          bind name, name
+          bind claim, claim-set.has(name)
+          bind axioms, sorted-keys(axioms-of(xs, name, make hash))
+
+      exported.push(entry)
 
   flex lines, make list
   flex safe-file, replace-all(front.file, rune-to-text(13), ' ')
@@ -7909,7 +8835,7 @@ task export-lean
   save safe-file, replace-all(safe-file, rune-to-text(8233), ' ')
 
   push lines
-    '-- Generated by deck/compiler/code/check/lean-export.ts from {safe-file}. Do not edit: export again.'
+    '-- Generated by deck/compiler/code/check/lean/exporting.term from {safe-file}. Do not edit: export again.'
   push lines
     '-- Term\'s Type n is Lean\'s Type n, so a proof that used Term\'s impredicative Type 0 is refused here.'
   push(lines, '-- The translation: note/project/term/proof/lean-export/spec.md')
