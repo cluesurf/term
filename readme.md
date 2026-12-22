@@ -36,7 +36,7 @@ Documentation, the live compiler playground, and the signed package index live o
 
 - **[term.surf](https://term.surf)** for the overview and documentation
 - **[term.surf/guides](https://term.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
-- **[term.surf/explore!](https://term.surf/explore!)** for the live browser playground compiling `.term` to all four targets as you type
+- **[term.surf/~explore](https://term.surf/~explore)** for the live browser playground compiling `.term` to all four targets as you type
 - **[term.surf/packages](https://term.surf/packages)** for the signed package index with versions, checksums, and signing keys
 - **[Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code)** for `.term` syntax highlighting, snippets, diagnostics, and Proof View (`cluesurf.term-code`)
 - **[case/](./case/readme.md)** for four complete runnable reference apps: [`note`](./case/note) (full-stack Todo REST API), [`seek`](./case/seek) (grep CLI search tool), [`flux`](./case/flux) (Game of Life cellular automata), and [`code`](./case/code) (advanced shorthand, math, and embedded grammar showcase)
@@ -158,7 +158,7 @@ task area
       back multiply(width, height)
 ```
 
-`term build --emit <node|rust|swift|kotlin> <file.term>` prints each platform's own source (`node` emits TypeScript), and [Explore](https://term.surf/explore!) compiles a program to all four targets in the browser as you type. Every target halts on integer overflow rather than wrapping silently.
+`term build --emit <node|rust|swift|kotlin> <file.term>` prints each platform's own source (`node` emits TypeScript), and [Explore](https://term.surf/~explore) compiles a program to all four targets in the browser as you type. Every target halts on integer overflow rather than wrapping silently.
 
 TypeScript emits a discriminated union and a branch on `form`:
 
@@ -466,7 +466,7 @@ Every `.term` file moves through five stages:
 4. **Check:** infers missing types, verifies every expression inside a small dependent type kernel (types that can depend on values, such as list length, in `deck/compiler/code/check/judging.term`), tracks linear ownership, checks which errors and async calls a function can trigger, and collects proof obligations for `term prove`.
 5. **Emit:** shared intermediate representation (IR) optimization passes (folding constants, narrowing numeric ranges, hoisting list lengths, removing dead branches) feed target emitters that generate idiomatic source per platform. Incremental separate compilation caches per-unit results by content hash.
 
-`term build` emits TypeScript by default. Pass `--environment <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.term>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Web, UI, and terminal apps compile as ordinary Node or Rust programs using the `@tree/*` framework decks (`@tree/web`, `@tree/view`, `@tree/terminal`, `@tree/graphics`, and sibling packages).
+`term build` emits TypeScript by default. Pass `--environment <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.term>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Web, UI, and terminal apps compile as ordinary Node or Rust programs using the `@tool/*` framework decks (`@tool/web`, `@tool/view`, `@tool/terminal`, `@tool/graphics`, and sibling packages).
 
 ## Self-hosting
 
@@ -512,7 +512,7 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 └── deck.term             workspace manifest
 ```
 
-Framework and domain packages (web SSR/routing, UI components, 2D/3D graphics, security, databases, AI, and infrastructure) live in the companion `@tree/*` repository (`cluesurf/tree`).
+Framework and domain packages (web SSR/routing, UI components, 2D/3D graphics, security, databases, AI, and infrastructure) live in the companion `@tool/*` repository (`cluesurf/tool`).
 
 ## Editor support
 
@@ -582,7 +582,7 @@ Full documentation, runnable examples, and compiler architecture guides live at 
 | [Proofs](https://term.surf/guides/proofs) | `term prove`, contracts, theorems, induction, indexed families, Lean 4 export |
 | [Tests](https://term.surf/guides/tests) | unit tests, laws, property checks, fuzzing, benchmarks |
 | [Library](https://term.surf/guides/library) | `@term/base` module by module |
-| [Applications](https://term.surf/guides/applications) | web apps, `@tree/*`, `@term/native`, Compose, UIKit, terminal, backends |
+| [Applications](https://term.surf/guides/applications) | web apps, `@tool/*`, `@term/native`, Compose, UIKit, terminal, backends |
 | [Parsers](https://term.surf/guides/parsers) | `@term/grammar` text and binary format readers and compiled grammars |
 | [Packages](https://term.surf/guides/packages) | `deck.term`, `lock.term`, signed OCI bundles, publishing |
 | [Commands](https://term.surf/guides/commands) | one reference page per `term` command |
