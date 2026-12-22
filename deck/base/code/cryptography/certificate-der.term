@@ -1,0 +1,773 @@
+# Pure-Term ASN.1 DER X.509 certificate metadata parser. Decodes
+# PEM blocks and extracts TBSCertificate subject, issuer, serial
+# number, validity timestamps, BasicConstraints CA flag, Subject
+# Alternative Names, and raw DER bytes without host runtime
+# shims or cryptographic signature verification.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+
+load @term/base/bytes
+  find allocate, name allocate-bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+  find parse-base64
+  find slice, name bytes-slice
+  find to-hex
+  find to-text
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find index-of
+  find replace-all
+  find rune-count
+  find substring
+  find to-upper-case
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+form der-tlv
+  link tag, like number
+  link value, like bytes
+  link next-offset, like number
+
+form decoded-der-time
+  link text, like text
+  link milliseconds, like number
+
+form parsed-der-certificate
+  link subject, like text
+  link issuer, like text
+  link serial-number, like text
+  link valid-from-milliseconds, like number
+  link valid-to-milliseconds, like number
+  link valid-from-text, like text
+  link valid-to-text, like text
+  link is-certificate-authority, like boolean
+  link subject-alternative-names, like list, like text
+  link raw-der, like bytes
+
+task oid-label, mark private
+  take oid, like text
+  like text
+
+  sift oid
+    case '2.5.4.3'
+      back 'CN'
+    case '2.5.4.6'
+      back 'C'
+    case '2.5.4.7'
+      back 'L'
+    case '2.5.4.8'
+      back 'ST'
+    case '2.5.4.10'
+      back 'O'
+    case '2.5.4.11'
+      back 'OU'
+    miss back oid
+
+task read-der-tlv, mark private
+  take raw-bytes, like bytes
+  take offset, like number
+  like maybe, like der-tlv
+
+  firm total, bytes-length(raw-bytes)
+
+  case
+    or
+      is-below(offset, 0)
+      is-minimum(offset, total)
+
+    back make none
+
+  firm tag, byte-at-or(raw-bytes, offset, 0)
+  flex cursor, add(offset, 1)
+
+  case is-minimum(cursor, total)
+    back make none
+
+  firm first-length, byte-at-or(raw-bytes, cursor, 0)
+
+  save cursor, add(cursor, 1)
+  flex content-length, 0
+
+  fork
+    case is-equal(bitwise-and(first-length, 128), 0)
+      save content-length, first-length
+    miss
+      firm octet-count, bitwise-and(first-length, 127)
+
+      case
+        or
+          is-equal(octet-count, 0)
+          is-above(octet-count, 4)
+          is-above(add(cursor, octet-count), total)
+
+        back make none
+
+      flex index, 0
+
+      walk case, is-below(index, octet-count)
+        firm next-octet, byte-at-or(raw-bytes, add(cursor, index), 0)
+
+        save content-length
+          bitwise-or(shift-left(content-length, 8), next-octet)
+
+        save index, add(index, 1)
+
+      save cursor, add(cursor, octet-count)
+
+  firm value-end, add(cursor, content-length)
+
+  case is-above(value-end, total)
+    back make none
+
+  back
+    make some
+      bind value
+        make der-tlv
+          bind tag, tag
+          bind value, bytes-slice(raw-bytes, cursor, value-end)
+          bind next-offset, value-end
+
+task read-der-children, mark private
+  take raw-bytes, like bytes
+  like list, like der-tlv
+
+  firm total, bytes-length(raw-bytes)
+
+  flex items, like list, like der-tlv
+    make list
+
+  flex cursor, 0
+  flex step, 0
+
+  walk case, is-below(step, total)
+    case is-minimum(cursor, total)
+      halt
+
+    sift read-der-tlv(raw-bytes, cursor)
+      case none
+        halt
+
+      case some
+        take value, name node
+
+        items.push(node)
+
+        save cursor, node.next-offset
+
+    save step, add(step, 1)
+
+  back items
+
+task decode-der-oid, mark private
+  take raw-bytes, like bytes
+  like text
+
+  firm total, bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
+    back ''
+
+  firm first, byte-at-or(raw-bytes, 0, 0)
+  firm arc-zero, divide(subtract(first, modulo(first, 40)), 40)
+  firm arc-one, modulo(first, 40)
+
+  flex parts, like list, like text
+    make list
+
+  parts.push('{arc-zero}')
+  parts.push('{arc-one}')
+
+  flex current, 0
+  flex index, 1
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw-bytes, index, 0)
+
+    save current
+      bitwise-or(shift-left(current, 7), bitwise-and(octet, 127))
+
+    case is-equal(bitwise-and(octet, 128), 0)
+      parts.push('{current}')
+
+      save current, 0
+
+    save index, add(index, 1)
+
+  back parts.join('.')
+
+task decode-der-dn, mark private
+  take raw-bytes, like bytes
+  like text
+
+  flex entries, like list, like text
+    make list
+
+  walk read-der-children(raw-bytes)
+    take set-node
+
+    walk read-der-children(set-node.value)
+      take sequence-node
+
+      firm pair, read-der-children(sequence-node.value)
+
+      case is-minimum(pair.length, 2)
+        firm oid, decode-der-oid(pair.get(0).value)
+        firm label, oid-label(oid)
+        firm text-value, to-text(pair.get(1).value)
+
+        entries.push('{label}={text-value}')
+
+  back entries.join('\n')
+
+task floor-divide, mark private
+  take numerator, like number
+  take denominator, like number
+  like number
+
+  firm remainder, modulo(numerator, denominator)
+  flex adjusted-remainder, remainder
+
+  case is-below(adjusted-remainder, 0)
+    save adjusted-remainder, add(adjusted-remainder, denominator)
+
+  back divide(subtract(numerator, adjusted-remainder), denominator)
+
+# Exact Howard Hinnant civil-date-to-days-since-Unix-epoch
+# (1970-01-01 = 0) in pure integer arithmetic.
+task days-since-unix-epoch, mark private
+  take year, like number
+  take month, like number
+  take day, like number
+  like number
+
+  flex adjusted-year, year
+
+  case is-maximum(month, 2)
+    save adjusted-year, subtract(adjusted-year, 1)
+
+  firm era, floor-divide(adjusted-year, 400)
+  firm year-of-era, subtract(adjusted-year, multiply(era, 400))
+  flex shifted-month, add(month, 9)
+
+  case is-above(month, 2)
+    save shifted-month, subtract(month, 3)
+
+  firm day-of-year
+    add floor-divide(add(multiply(153, shifted-month), 2), 5)
+      subtract(day, 1)
+
+  firm day-of-era
+    add add(multiply(year-of-era, 365), floor-divide(year-of-era, 4))
+      subtract(day-of-year, floor-divide(year-of-era, 100))
+
+  back subtract(add(multiply(era, 146097), day-of-era), 719468)
+
+task parse-digits-safe, mark private
+  take digits, like text
+  like number
+
+  fork
+    mark unsafe
+    back parse-integer(digits, 10)
+
+  halt take
+    take problem
+
+    back -1
+
+task utc-milliseconds, mark private
+  take year, like number
+  take month, like number
+  take day, like number
+  take hour, like number
+  take minute, like number
+  take second, like number
+  like number
+
+  case
+    or
+      is-below(year, 0)
+      is-below(month, 1)
+      is-above(month, 12)
+      is-below(day, 1)
+      is-above(day, 31)
+
+    back 0
+
+  case
+    or
+      is-below(hour, 0)
+      is-above(hour, 23)
+      is-below(minute, 0)
+      is-above(minute, 59)
+      is-below(second, 0)
+      is-above(second, 60)
+
+    back 0
+
+  firm days
+    days-since-unix-epoch
+      bind year, year
+      bind month, month
+      bind day, day
+
+  firm day-seconds, multiply(days, 86400)
+
+  firm time-seconds
+    add(add(multiply(hour, 3600), multiply(minute, 60)), second)
+
+  back multiply(add(day-seconds, time-seconds), 1000)
+
+task decode-der-time, mark private
+  take node, like der-tlv
+  like decoded-der-time
+
+  firm raw, to-text(node.value)
+  firm length, rune-count(raw)
+
+  case
+    and
+      is-equal(node.tag, 23)
+      is-minimum(length, 12)
+
+    firm short-year, parse-digits-safe(substring(raw, 0, 2))
+    firm month-text, substring(raw, 2, 4)
+    firm day-text, substring(raw, 4, 6)
+    firm hour-text, substring(raw, 6, 8)
+    firm minute-text, substring(raw, 8, 10)
+    firm second-text, substring(raw, 10, 12)
+    flex full-year, add(2000, short-year)
+
+    case is-minimum(short-year, 50)
+      save full-year, add(1900, short-year)
+
+    firm iso-text
+      '{full-year}-{month-text}-{day-text}T{hour-text}:{minute-text}:{second-text}Z'
+
+    firm epoch-milliseconds
+      utc-milliseconds
+        bind year, full-year
+        bind month, parse-digits-safe(month-text)
+        bind day, parse-digits-safe(day-text)
+        bind hour, parse-digits-safe(hour-text)
+        bind minute, parse-digits-safe(minute-text)
+        bind second, parse-digits-safe(second-text)
+
+    back
+      make decoded-der-time
+        bind text, iso-text
+        bind milliseconds, epoch-milliseconds
+
+  case
+    and
+      is-equal(node.tag, 24)
+      is-minimum(length, 14)
+
+    firm year-text, substring(raw, 0, 4)
+    firm month-text, substring(raw, 4, 6)
+    firm day-text, substring(raw, 6, 8)
+    firm hour-text, substring(raw, 8, 10)
+    firm minute-text, substring(raw, 10, 12)
+    firm second-text, substring(raw, 12, 14)
+
+    firm iso-text
+      '{year-text}-{month-text}-{day-text}T{hour-text}:{minute-text}:{second-text}Z'
+
+    firm epoch-milliseconds
+      utc-milliseconds
+        bind year, parse-digits-safe(year-text)
+        bind month, parse-digits-safe(month-text)
+        bind day, parse-digits-safe(day-text)
+        bind hour, parse-digits-safe(hour-text)
+        bind minute, parse-digits-safe(minute-text)
+        bind second, parse-digits-safe(second-text)
+
+    back
+      make decoded-der-time
+        bind text, iso-text
+        bind milliseconds, epoch-milliseconds
+
+  back
+    make decoded-der-time
+      bind text, raw
+      bind milliseconds, 0
+
+task extract-certificate-base64, mark private
+  take pem-text, like text
+  like maybe, like text
+
+  firm trimmed, pem-text.trim()
+  firm begin-marker, '-----BEGIN CERTIFICATE-----'
+  firm end-marker, '-----END CERTIFICATE-----'
+  firm start-at, index-of(trimmed, begin-marker)
+
+  case is-below(start-at, 0)
+    back make none
+
+  firm body-start, add(start-at, rune-count(begin-marker))
+  firm tail, substring(trimmed, body-start, rune-count(trimmed))
+  firm end-offset, index-of(tail, end-marker)
+
+  case is-below(end-offset, 0)
+    back make none
+
+  firm raw-body, substring(tail, 0, end-offset)
+  firm no-cr, replace-all(raw-body, '\r', '')
+  firm no-lf, replace-all(no-cr, '\n', '')
+  firm no-tab, replace-all(no-lf, '\t', '')
+  firm compact, replace-all(no-tab, ' ', '')
+
+  case is-equal(compact, '')
+    back make none
+
+  back make some, bind value, compact
+
+task is-basic-constraints-ca, mark private
+  take octet-bytes, like bytes
+  like boolean
+
+  sift read-der-tlv(octet-bytes, 0)
+    case none
+      back false
+
+    case some
+      take value, name constraints-sequence
+
+      case is-unequal(constraints-sequence.tag, 48)
+        back false
+
+      firm items, read-der-children(constraints-sequence.value)
+
+      case is-equal(items.length, 0)
+        back false
+
+      firm first-item, items.get(0)
+
+      back
+        and
+          is-equal(first-item.tag, 1)
+          is-unequal(byte-at-or(first-item.value, 0, 0), 0)
+
+task collect-san-entries, mark private
+  take octet-bytes, like bytes
+  like list, like text
+
+  flex entries, like list, like text
+    make list
+
+  sift read-der-tlv(octet-bytes, 0)
+    case none
+      back entries
+
+    case some
+      take value, name san-sequence
+
+      case is-unequal(san-sequence.tag, 48)
+        back entries
+
+      walk read-der-children(san-sequence.value)
+        take name-node
+
+        fork
+          case is-equal(name-node.tag, 130)
+            firm host-name, to-text(name-node.value)
+
+            entries.push('DNS:{host-name}')
+          case is-equal(name-node.tag, 129)
+            firm mail-name, to-text(name-node.value)
+
+            entries.push('email:{mail-name}')
+          case
+            and
+              is-equal(name-node.tag, 135)
+              is-equal(bytes-length(name-node.value), 4)
+
+            firm b0, byte-at-or(name-node.value, 0, 0)
+            firm b1, byte-at-or(name-node.value, 1, 0)
+            firm b2, byte-at-or(name-node.value, 2, 0)
+            firm b3, byte-at-or(name-node.value, 3, 0)
+
+            entries.push('IP Address:{b0}.{b1}.{b2}.{b3}')
+
+  back entries
+
+task extension-sequence-children, mark private
+  take extension-bytes, like bytes
+  like list, like der-tlv
+
+  sift read-der-tlv(extension-bytes, 0)
+    case none
+      back make list
+
+    case some
+      take value, name extension-sequence
+
+      case is-unequal(extension-sequence.tag, 48)
+        back make list
+
+      back read-der-children(extension-sequence.value)
+
+# Parse PEM-encoded X.509 certificate metadata via pure ASN.1
+# DER TLV decoding without verifying cryptographic signatures.
+task parse-der-certificate-pem
+  take pem-text, like text
+  like maybe, like parsed-der-certificate
+
+  firm maybe-base64, extract-certificate-base64(pem-text)
+
+  sift maybe-base64
+    case none
+      back make none
+
+    case some
+      take value, name encoded-payload
+
+      firm maybe-der, parse-base64(encoded-payload)
+
+      sift maybe-der
+        case none
+          back make none
+
+        case some
+          take value, name raw-der
+
+          firm maybe-outer, read-der-tlv(raw-der, 0)
+
+          sift maybe-outer
+            case none
+              back make none
+
+            case some
+              take value, name outer
+
+              case is-unequal(outer.tag, 48)
+                back make none
+
+              firm certificate-children, read-der-children(outer.value)
+
+              case
+                or
+                  is-below(certificate-children.length, 1)
+                  is-unequal(certificate-children.get(0).tag, 48)
+
+                back make none
+
+              firm tbs-children, read-der-children(certificate-children.get(0).value)
+              flex field-index, 0
+
+              case
+                and
+                  is-above(tbs-children.length, 0)
+                  is-equal(tbs-children.get(0).tag, 160)
+
+                save field-index, 1
+
+              case is-below(tbs-children.length, add(field-index, 5))
+                back make none
+
+              firm serial-number
+                to-upper-case(to-hex(tbs-children.get(field-index).value))
+
+              firm issuer, decode-der-dn(tbs-children.get(add(field-index, 2)).value)
+
+              firm validity-children
+                read-der-children(tbs-children.get(add(field-index, 3)).value)
+
+              flex valid-from
+                make decoded-der-time
+                  bind text, ''
+                  bind milliseconds, 0
+
+              case is-above(validity-children.length, 0)
+                save valid-from, decode-der-time(validity-children.get(0))
+
+              flex valid-to
+                make decoded-der-time
+                  bind text, ''
+                  bind milliseconds, 0
+
+              case is-above(validity-children.length, 1)
+                save valid-to, decode-der-time(validity-children.get(1))
+
+              firm subject, decode-der-dn(tbs-children.get(add(field-index, 4)).value)
+              flex is-ca, false
+
+              flex alternative-names, like list, like text
+                make list
+
+              firm tbs-count, tbs-children.length
+              flex extension-index, add(field-index, 5)
+
+              walk case, is-below(extension-index, tbs-count)
+                firm item, tbs-children.get(extension-index)
+
+                case is-equal(item.tag, 163)
+                  walk extension-sequence-children(item.value)
+                    take extension-node
+
+                    firm parts, read-der-children(extension-node.value)
+
+                    case is-minimum(parts.length, 2)
+                      firm extension-oid, decode-der-oid(parts.get(0).value)
+                      firm octet-node, parts.get(subtract(parts.length, 1))
+
+                      fork
+                        case is-equal(extension-oid, '2.5.29.19')
+                          case is-basic-constraints-ca(octet-node.value)
+                            save is-ca, true
+                        case is-equal(extension-oid, '2.5.29.17')
+                          walk collect-san-entries(octet-node.value)
+                            take entry
+
+                            alternative-names.push(entry)
+
+                save extension-index, add(extension-index, 1)
+
+              back
+                make some
+                  bind value
+                    make parsed-der-certificate
+                      bind subject, subject
+                      bind issuer, issuer
+                      bind serial-number, serial-number
+                      bind valid-from-milliseconds, valid-from.milliseconds
+                      bind valid-to-milliseconds, valid-to.milliseconds
+                      bind valid-from-text, valid-from.text
+                      bind valid-to-text, valid-to.text
+                      bind is-certificate-authority, is-ca
+                      bind subject-alternative-names, alternative-names
+                      bind raw-der, raw-der
+
+task der-x509-is-valid-pem
+  take pem-text, like text
+  like boolean
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      back true
+    case none
+      back false
+
+task der-x509-subject
+  take pem-text, like text
+  like text
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.subject
+    case none
+      back ''
+
+task der-x509-issuer
+  take pem-text, like text
+  like text
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.issuer
+    case none
+      back ''
+
+task der-x509-serial-number
+  take pem-text, like text
+  like text
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.serial-number
+    case none
+      back ''
+
+task der-x509-valid-from-milliseconds
+  take pem-text, like text
+  like number
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.valid-from-milliseconds
+    case none
+      back 0
+
+task der-x509-valid-to-milliseconds
+  take pem-text, like text
+  like number
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.valid-to-milliseconds
+    case none
+      back 0
+
+task der-x509-valid-from-text
+  take pem-text, like text
+  like text
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.valid-from-text
+    case none
+      back ''
+
+task der-x509-valid-to-text
+  take pem-text, like text
+  like text
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.valid-to-text
+    case none
+      back ''
+
+task der-x509-is-certificate-authority
+  take pem-text, like text
+  like boolean
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.is-certificate-authority
+    case none
+      back false
+
+task der-x509-subject-alternative-names
+  take pem-text, like text
+  like list, like text
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.subject-alternative-names
+    case none
+      back make list
+
+task der-x509-raw-der
+  take pem-text, like text
+  like bytes
+
+  sift parse-der-certificate-pem(pem-text)
+    case some
+      take value, name parsed
+      back parsed.raw-der
+    case none
+      back allocate-bytes(0)
