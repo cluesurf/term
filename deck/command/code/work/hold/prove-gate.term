@@ -20,6 +20,9 @@
 load @term/base/maybe
   find maybe
 
+load @term/base/clock
+  find read-nanoseconds
+
 load @term/base/float
   find to-decimal
 
@@ -28,6 +31,10 @@ load @term/base/text
   find starts-with, name text-starts-with
   find ends-with, name text-ends-with
   find contains, name text-contains
+  find index-of
+  find rune-count
+  find substring
+  find trim
 
 load @term/base/path
   find join, name path-join
@@ -107,6 +114,7 @@ load @term/command/work/hold/prove-flags
   find resolved-prove-flags
   find resolve-prove-flags
   find strict-gate-evaluation
+  find structured-vacuity-finding
   find audit-project-strict-quality
   find build-project-coverage-report
   find format-project-coverage-text
@@ -116,7 +124,13 @@ load @term/command/work/hold/prove-flags
   find tcb-audit-json-value
   find counterexample-emission-report
   find emit-counterexample-tests
+  find extract-counterexample-bindings
+  find lemma-index
+  find lemma-suggestion
+  find index-project-lemmas
+  find suggest-lemmas-for-goal
   find strict-evaluation-json-value
+  find vacuity-findings-json-array
   find counterexample-emission-json-value
 
 load @term/compiler/check/prove/coverage
@@ -523,6 +537,8 @@ form hold-ask
     need false
   link deep, like maybe, like boolean
     need false
+  link agent, like maybe, like boolean
+    need false
 
 # ---- the JSON `--json` and `--commit` write, as JSON.stringify wrote the host
 # records ----
@@ -771,9 +787,12 @@ task summary-json, mark private
   take coverage-report, like maybe, like spec-coverage-report
   take tcb-audit, like maybe, like project-tcb-audit
   take counterexamples, like maybe, like counterexample-emission-report
+  take vacuity-findings, like list, like structured-vacuity-finding
   like text
 
   flex out, summary-object(summary)
+  save out, set-field(out, 'vacuity_warnings', from-number(to-decimal(vacuity-findings.length)))
+  save out, set-field(out, 'vacuity', vacuity-findings-json-array(vacuity-findings))
 
   sift lean
     case some
@@ -812,6 +831,252 @@ task summary-json, mark private
       save out, out
 
   back '{json-stringify(out)}\n'
+
+task counterexample-json-object, mark private
+  take message, like text
+  take render, like text
+  like dynamic
+
+  firm bindings, extract-counterexample-bindings('{message} {render}')
+  flex out, make-object()
+
+  walk bindings
+    take binding
+    save out, set-field(out, binding.parameter-name, from-text(binding.value-literal))
+
+  back out
+
+task suggested-lemmas-json-array, mark private
+  take suggestions, like list, like lemma-suggestion
+  like dynamic
+
+  flex out, make-array()
+
+  walk suggestions
+    take suggestion
+    flex item, make-object()
+    save item, set-field(item, 'name', from-text(suggestion.name))
+    save item, set-field(item, 'file', from-text(suggestion.file))
+    save item, set-field(item, 'line', from-number(to-decimal(suggestion.line)))
+    save item, set-field(item, 'signature', from-text(suggestion.signature))
+    save item, set-field(item, 'score', from-number(to-decimal(suggestion.score)))
+    save out, push-item(out, item)
+
+  back out
+
+task extract-file-from-key, mark private
+  take key, like text
+  like text
+
+  firm colon-idx, index-of(key, ':', 0)
+
+  case is-above(colon-idx, 0)
+    back trim(substring(key, 0, colon-idx))
+
+  back key
+
+task agent-diagnostic-json-object, mark private
+  take file, like text
+  take line, like number
+  take key, like text
+  take verdict, like text
+  take goal, like text
+  take hypotheses, like list, like text
+  take counterexample-obj, like dynamic
+  take suggestions, like list, like lemma-suggestion
+  take message, like text
+  like dynamic
+
+  flex out, make-object()
+  save out, set-field(out, 'file', from-text(file))
+  save out, set-field(out, 'line', from-number(to-decimal(line)))
+  save out, set-field(out, 'key', from-text(key))
+  save out, set-field(out, 'verdict', from-text(verdict))
+  save out, set-field(out, 'goal', from-text(goal))
+  save out, set-field(out, 'hypotheses', texts-json(hypotheses))
+  save out, set-field(out, 'counterexample', counterexample-obj)
+  save out, set-field(out, 'suggested_lemmas', suggested-lemmas-json-array(suggestions))
+  save out, set-field(out, 'message', from-text(message))
+
+  back out
+
+task build-agent-report-json, mark private
+  take ok, like boolean
+  take elapsed-ms, like number
+  take summary, like hold-summary
+  take found, like hold-found
+  take root, like text
+  take lemma-idx, like lemma-index
+  take vacuity-findings, like list, like structured-vacuity-finding
+  take anti-cheat-findings, like list, like anti-cheat-finding
+  take strict-termination-ok, like boolean
+  like text
+
+  flex diagnostics-arr, make-array()
+  flex failed-count, 0
+
+  # 1. Unproven / refuted obligations from `summary.fresh`.
+  walk summary.fresh
+    take failure
+    save failed-count, add(failed-count, 1)
+    flex diag-file, extract-file-from-key(failure.key)
+    flex diag-line, 0
+    flex goal-text, failure.message
+    flex hyp-list, like list, like text
+      make list
+
+    case found.obligations.has(failure.key)
+      firm placed, found.obligations.get(failure.key)
+      save diag-file, relative-path(root, placed.diagnostic.file)
+      save diag-line, add(placed.diagnostic.span.start.line, 1)
+      save goal-text, placed.diagnostic.message
+
+      walk placed.diagnostic.markers
+        take marker-entry
+
+        case is-unequal(marker-entry.label, '')
+          hyp-list.push(marker-entry.label)
+
+    firm cx-bindings, extract-counterexample-bindings('{failure.message} {failure.render}')
+    flex cx-obj, make-object()
+
+    walk cx-bindings
+      take binding
+      save cx-obj, set-field(cx-obj, binding.parameter-name, from-text(binding.value-literal))
+
+    flex verdict-word, 'unproven'
+    firm has-cx, or(is-above(cx-bindings.length, 0), text-contains(failure.message, 'counterexample'))
+
+    case has-cx
+      save verdict-word, 'refuted'
+
+    firm suggested, suggest-lemmas-for-goal(lemma-idx, '{goal-text} {failure.key}', 5)
+    firm entry-obj
+      agent-diagnostic-json-object
+        bind file, diag-file
+        bind line, diag-line
+        bind key, failure.key
+        bind verdict, verdict-word
+        bind goal, goal-text
+        bind hypotheses, hyp-list
+        bind counterexample-obj, cx-obj
+        bind suggestions, suggested
+        bind message, failure.message
+
+    save diagnostics-arr, push-item(diagnostics-arr, entry-obj)
+
+  # 2. Compile / elaboration / proof-refusal diagnostics from `found.compile`.
+  walk found.compile
+    take entry
+    save failed-count, add(failed-count, 1)
+    firm diag, entry.diagnostic
+    firm rel-file, relative-path(root, diag.file)
+    firm line-num, add(diag.span.start.line, 1)
+    firm diag-key, '{rel-file}:{line-num}:{diag.name}'
+    flex hyp-list, like list, like text
+      make list
+
+    walk diag.markers
+      take marker-entry
+
+      case is-unequal(marker-entry.label, '')
+        hyp-list.push(marker-entry.label)
+
+    firm cx-obj, counterexample-json-object(diag.message, '')
+    firm suggested, suggest-lemmas-for-goal(lemma-idx, diag.message, 5)
+    firm entry-obj
+      agent-diagnostic-json-object
+        bind file, rel-file
+        bind line, line-num
+        bind key, diag-key
+        bind verdict, diag.name
+        bind goal, diag.message
+        bind hypotheses, hyp-list
+        bind counterexample-obj, cx-obj
+        bind suggestions, suggested
+        bind message, diag.message
+
+    save diagnostics-arr, push-item(diagnostics-arr, entry-obj)
+
+  # 3. Open claims (blocking gate passage).
+  walk summary.open
+    take open-claim-name
+    save failed-count, add(failed-count, 1)
+    flex empty-hyps, like list, like text
+      make list
+    firm empty-cx, make-object()
+    firm suggested, suggest-lemmas-for-goal(lemma-idx, open-claim-name, 5)
+    firm entry-obj
+      agent-diagnostic-json-object
+        bind file, extract-file-from-key(open-claim-name)
+        bind line, 0
+        bind key, open-claim-name
+        bind verdict, 'open'
+        bind goal, open-claim-name
+        bind hypotheses, empty-hyps
+        bind counterexample-obj, empty-cx
+        bind suggestions, suggested
+        bind message, 'Open claim "{open-claim-name}" has no verified proof'
+
+    save diagnostics-arr, push-item(diagnostics-arr, entry-obj)
+
+  # 4. Anti-cheat findings (if any).
+  walk anti-cheat-findings
+    take cheat
+    save failed-count, add(failed-count, 1)
+    flex empty-hyps, like list, like text
+      make list
+    firm empty-cx, make-object()
+    flex empty-sugg, like list, like lemma-suggestion
+      make list
+    firm entry-obj
+      agent-diagnostic-json-object
+        bind file, cheat.file
+        bind line, cheat.line
+        bind key, '{cheat.file}:{cheat.line}:anti-cheat'
+        bind verdict, 'anti-cheat'
+        bind goal, cheat.token
+        bind hypotheses, empty-hyps
+        bind counterexample-obj, empty-cx
+        bind suggestions, empty-sugg
+        bind message, cheat.detail
+
+    save diagnostics-arr, push-item(diagnostics-arr, entry-obj)
+
+  # 5. Unending recursion under strict termination.
+  case not(strict-termination-ok)
+    walk summary.ledger.unending
+      take unending-name
+      save failed-count, add(failed-count, 1)
+      flex empty-hyps, like list, like text
+        make list
+      firm empty-cx, make-object()
+      flex empty-sugg, like list, like lemma-suggestion
+        make list
+      firm entry-obj
+        agent-diagnostic-json-object
+          bind file, extract-file-from-key(unending-name)
+          bind line, 0
+          bind key, unending-name
+          bind verdict, 'non-terminating'
+          bind goal, unending-name
+          bind hypotheses, empty-hyps
+          bind counterexample-obj, empty-cx
+          bind suggestions, empty-sugg
+          bind message, 'Recursion "{unending-name}" not shown to terminate (add a decreasing fall measure or mark roam)'
+
+      save diagnostics-arr, push-item(diagnostics-arr, entry-obj)
+
+  flex doc, make-object()
+  save doc, set-field(doc, 'ok', from-boolean(ok))
+  save doc, set-field(doc, 'elapsed_ms', from-number(to-decimal(elapsed-ms)))
+  save doc, set-field(doc, 'passed', from-number(to-decimal(summary.proven)))
+  save doc, set-field(doc, 'failed', from-number(to-decimal(failed-count)))
+  save doc, set-field(doc, 'vacuity_warnings', from-number(to-decimal(vacuity-findings.length)))
+  save doc, set-field(doc, 'diagnostics', diagnostics-arr)
+  save doc, set-field(doc, 'vacuity', vacuity-findings-json-array(vacuity-findings))
+
+  back '{json-stringify(doc)}\n'
 
 task commit-json, mark private
   take keys, like list, like text
@@ -1409,6 +1674,7 @@ task call-hold, mark async
   take input, like hold-ask
   like void
 
+  firm start-ns, read-nanoseconds()
   firm root, input.root
   firm commit, flag(input.commit)
   firm lean-asked, flag(input.lean)
@@ -1429,6 +1695,7 @@ task call-hold, mark async
         bind emit-counterexamples, input.emit-counterexamples
         bind json, input.json
         bind format, input.format
+        bind agent, input.agent
   firm strict-asked, resolved-flags.strict-enabled
   firm strict-termination-asked, resolved-flags.strict-termination-enabled
   firm strict-zero-baseline-asked, resolved-flags.strict-zero-baseline-enabled
@@ -1437,6 +1704,7 @@ task call-hold, mark async
   firm tcb-asked, resolved-flags.tcb-enabled
   firm emit-counterexamples-path, resolved-flags.emit-counterexamples-directory
   firm emit-json, resolved-flags.json-enabled
+  firm agent-asked, resolved-flags.agent-enabled
   firm deep-asked, flag-or-env(input.deep, 'TERM_PROVE_DEEP')
   firm report-asked, or(flag(input.report), english-asked)
   flex replay-only-path, resolve-optional-path(input.replay-only, root, 'deck.proof')
@@ -1535,32 +1803,62 @@ task call-hold, mark async
   flex opening, make list
 
   opening.push count(files.length, 'files', 'file')
-  open-typed-run
-    make run-opening
-      bind verb, 'prove'
-      bind root, root
-      bind counts, opening
-      bind facts, facts
 
-  fork test, is-equal(files.length, 0)
-    hold
-      flex lines, make list
+  case not(agent-asked)
+    open-typed-run
+      make run-opening
+        bind verb, 'prove'
+        bind root, root
+        bind counts, opening
+        bind facts, facts
 
-      fork test, is-above(input.paths.length, 0)
-        hold
-          lines.push 'Looked in {input.paths.join(', ')}.'
+  case is-equal(files.length, 0)
+    case agent-asked
+      firm empty-elapsed-raw, divide(subtract(read-nanoseconds(), start-ns), 1000000)
+      flex empty-elapsed, 0
 
-      report-typed
-        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'There is no .term file to prove'), bind(message, lines), bind fields, no-item-fields())
-      exit-process
-        close-typed-run(make run-closing, bind(verdict, 'Nothing to prove'), bind counts, no-tallies())
+      case is-above(empty-elapsed-raw, 0)
+        save empty-elapsed, empty-elapsed-raw
+
+      flex empty-doc, make-object()
+      save empty-doc, set-field(empty-doc, 'ok', from-boolean(false))
+      save empty-doc, set-field(empty-doc, 'elapsed_ms', from-number(to-decimal(empty-elapsed)))
+      save empty-doc, set-field(empty-doc, 'passed', from-number(to-decimal(0)))
+      save empty-doc, set-field(empty-doc, 'failed', from-number(to-decimal(0)))
+      save empty-doc, set-field(empty-doc, 'vacuity_warnings', from-number(to-decimal(0)))
+      save empty-doc, set-field(empty-doc, 'diagnostics', make-array())
+      save empty-doc, set-field(empty-doc, 'vacuity', make-array())
+
+      print-data('{json-stringify(empty-doc)}\n')
+      exit-process(1)
+
+    flex lines, like list, like text
+      make list
+
+    case is-above(input.paths.length, 0)
+      lines.push('Looked in {input.paths.join(', ')}.')
+
+    report-typed
+      make-typed-item
+        make item-input
+          bind glyph, 'failed'
+          bind kind, 'problem'
+          bind subject, 'There is no .term file to prove'
+          bind message, lines
+          bind fields, no-item-fields()
+    exit-process
+      close-typed-run
+        make run-closing
+          bind verdict, 'Nothing to prove'
+          bind counts, no-tallies()
 
   firm found, new-found()
   firm summary, hold-project(root, files, found)
 
   # every file that does not compile, each diagnostic a Problem
   # item with its frame
-  report-problems(found-entries(found), root)
+  case not(agent-asked)
+    report-problems(found-entries(found), root)
 
   fork test, commit
     hold
@@ -1644,16 +1942,9 @@ task call-hold, mark async
             bind verify-english, make some, verify-english-asked
       save page, make some, reported
 
-  flex module-sources, like list, like module-source-input
-    make list
-
-  fork test
-    or
-      strict-vacuity-asked
-      coverage-asked
-      tcb-asked
-    hold
-      save module-sources, collect-module-source-inputs(root, files)
+  # Collect project sources by default so lightweight vacuity auditing
+  # and --agent local lemma indexing run seamlessly on every prove run.
+  firm module-sources, collect-module-source-inputs(root, files)
 
   flex strict-evaluation-option, like maybe, like strict-gate-evaluation
     make none
@@ -1661,59 +1952,53 @@ task call-hold, mark async
   flex strict-axioms-ok, true
   flex vacuous-violations, like list, like text
     make list
+  flex vacuity-findings, like list, like structured-vacuity-finding
+    make list
   flex trivial-spec-violations, like list, like text
     make list
   flex strict-axiom-violations, like list, like text
     make list
 
-  fork test
-    or
-      strict-asked
+  firm evaluated
+    audit-project-strict-quality
+      module-sources
+      summary
       strict-termination-asked
       strict-zero-baseline-asked
-    hold
-      firm evaluated
-        audit-project-strict-quality
-          module-sources
-          summary
-          strict-termination-asked
-          strict-zero-baseline-asked
-          strict-vacuity-asked
-      save strict-vacuity-ok, evaluated.strict-vacuity-ok
-      save strict-axioms-ok, evaluated.strict-axioms-ok
-      save vacuous-violations, evaluated.vacuous-violations
-      save trivial-spec-violations, evaluated.trivial-spec-violations
-      save strict-axiom-violations, evaluated.axiom-violations
+      strict-vacuity-asked
+  save strict-vacuity-ok, evaluated.strict-vacuity-ok
+  save strict-axioms-ok, evaluated.strict-axioms-ok
+  save vacuous-violations, evaluated.vacuous-violations
+  save vacuity-findings, evaluated.vacuity-findings
+  save trivial-spec-violations, evaluated.trivial-spec-violations
+  save strict-axiom-violations, evaluated.axiom-violations
 
-      fork test, strict-asked
-        hold
-          save strict-evaluation-option, make some, evaluated
+  case strict-asked
+    save strict-evaluation-option, make some, evaluated
 
   flex coverage-option, like maybe, like spec-coverage-report
     make none
 
-  fork test, coverage-asked
-    hold
-      firm covered
-        build-project-coverage-report(module-sources, summary, vacuous-violations)
-      save coverage-option, make some, covered
+  case coverage-asked
+    firm covered
+      build-project-coverage-report(module-sources, summary, vacuous-violations)
+    save coverage-option, make some, covered
 
   flex tcb-option, like maybe, like project-tcb-audit
     make none
 
-  fork test, tcb-asked
-    hold
-      flex dual-kernel-ok, false
+  case tcb-asked
+    flex dual-kernel-ok, false
 
-      sift checked
-        case some
-          save dual-kernel-ok, and(value.ok, is-equal(summary.uncertified, 0))
-        case none
-          save dual-kernel-ok, false
+    sift checked
+      case some
+        save dual-kernel-ok, and(value.ok, is-equal(summary.uncertified, 0))
+      case none
+        save dual-kernel-ok, false
 
-      firm audited
-        build-project-tcb-report(root, module-sources, summary, dual-kernel-ok)
-      save tcb-option, make some, audited
+    firm audited
+      build-project-tcb-report(root, module-sources, summary, dual-kernel-ok)
+    save tcb-option, make some, audited
 
   flex counterexamples-option, like maybe, like counterexample-emission-report
     make none
@@ -1730,26 +2015,88 @@ task call-hold, mark async
       walk found.compile
         take entry
         firm diag, entry.diagnostic
-
-        fork test
+        firm is-refuted-diag
           or
             is-equal(diag.name, 'unproven')
             text-contains(diag.message, 'counterexample')
-          hold
-            firm rel-file, relative-path(root, diag.file)
-            all-counterexample-failures.push
-              make hold-failure
-                bind key, '{rel-file}::line-{diag.span.start.line}'
-                bind message, diag.message
-                bind render, diag.message
+
+        case is-refuted-diag
+          firm rel-file, relative-path(root, diag.file)
+          all-counterexample-failures.push
+            make hold-failure
+              bind key, '{rel-file}::line-{diag.span.start.line}'
+              bind message, diag.message
+              bind render, diag.message
 
       firm emitted, emit-counterexample-tests(value, all-counterexample-failures)
       save counterexamples-option, make some, emitted
     case none
       void
 
-  fork test, emit-json
-    hold
+  # AI-loop `--agent` mode: emit a single compact deterministic JSON document
+  # with structured diagnostics, counterexample bindings, top-K local lemma
+  # suggestions, and vacuity findings (bypassing all human CLI banners).
+  case agent-asked
+    firm agent-anti-cheat, audit-project-anti-cheat(root, files, strict-asked)
+    firm agent-anti-cheat-ok, is-equal(agent-anti-cheat.length, 0)
+    flex agent-lean-ok, true
+
+    sift checked
+      case some
+        firm agent-diff
+          run-differential-gate(differential-entries-from-lean(summary, value))
+        save agent-lean-ok, and(value.ok, agent-diff.passed)
+      case none
+        void
+
+    firm agent-gate
+      gate-of summary.proven
+        summary.total
+        summary.baselined
+        summary.failed.length
+        summary.open.length
+        summary.fresh.length
+        true
+        'hold.json'
+    firm agent-holds
+      and
+        agent-gate.holds
+        agent-lean-ok
+        evaluated.strict-termination-ok
+        evaluated.strict-zero-baseline-ok
+        strict-vacuity-ok
+        strict-axioms-ok
+        agent-anti-cheat-ok
+    firm elapsed-raw-ms, divide(subtract(read-nanoseconds(), start-ns), 1000000)
+    flex elapsed-ms, 0
+
+    case is-above(elapsed-raw-ms, 0)
+      save elapsed-ms, elapsed-raw-ms
+
+    firm lemma-idx, index-project-lemmas(module-sources)
+    firm agent-payload
+      build-agent-report-json
+        bind ok, agent-holds
+        bind elapsed-ms, elapsed-ms
+        bind summary, summary
+        bind found, found
+        bind root, root
+        bind lemma-idx, lemma-idx
+        bind vacuity-findings, vacuity-findings
+        bind anti-cheat-findings, agent-anti-cheat
+        bind strict-termination-ok, evaluated.strict-termination-ok
+
+    print-data(agent-payload)
+
+    flex agent-exit, 1
+
+    case agent-holds
+      save agent-exit, 0
+
+    exit-process(agent-exit)
+
+  fork
+    case emit-json
       print-data
         summary-json
           summary
@@ -1759,6 +2106,7 @@ task call-hold, mark async
           coverage-option
           tcb-option
           counterexamples-option
+          vacuity-findings
     miss
       sift page
         case some
@@ -1777,6 +2125,31 @@ task call-hold, mark async
           print-data('{value.formatted-text}\n')
         case none
           void
+
+      # Surface default-on vacuity warnings clearly in human output (non-strict mode).
+      firm show-vacuity-warnings
+        and
+          not(strict-vacuity-asked)
+          is-above(vacuity-findings.length, 0)
+
+      case show-vacuity-warnings
+        flex vacuity-warn-lines, like list, like text
+          make list
+
+        walk vacuity-findings
+          take vf
+          vacuity-warn-lines.push('{vf.file}#{vf.symbol} [{vf.kind}]: {vf.message}')
+
+        report-typed
+          make-typed-item
+            make item-input
+              bind glyph, 'warning'
+              bind kind, 'note'
+              bind verb, 'vacuity'
+              bind subject
+                'Detected {vacuity-findings.length} vacuity or specification quality warning(s) (pass --strict to fail closed)'
+              bind message, vacuity-warn-lines
+              bind fields, no-item-fields()
 
   # each tier-0 obligation that is not proven and not in the
   # baseline, a Problem item under `prove`
