@@ -88,17 +88,24 @@ load @term/base/environment
 load @term/base/log
   find error, name log-error
 
+load @term/base/float
+  find to-decimal
+
 load ../../parser/diagnostic
   find diagnostic
+  find marker
+  find severity
   find span
   find diagnose
   find diagnostic-input
   find diagnostic-name
 
 load ../node
+  find binary-op
   find statement
   find statement-span
   find expression
+  find unary-op
 
 load ./run
   find program-run
@@ -114,6 +121,7 @@ load ../../check/eliminate
 
 load ../../check/certificate
   find inequality
+  find linear
 
 load ../../check/termination
   find positivity-errors
@@ -1689,6 +1697,34 @@ task program-proofs
               bind failed, make list
           save run.hold-warnings, make list
 
+      firm fast-vacuity-strict, proof-environment-flag-enabled('TERM_PROVE_STRICT')
+      firm fast-vacuity-diags
+        collect-program-vacuity-diagnostics(run.program, file, given.refine, fast-vacuity-strict)
+      flex fast-vacuity-errors, like list, like diagnostic
+        make list
+      flex fast-vacuity-warnings, like list, like diagnostic
+        make list
+
+      walk run.hold-warnings
+        take existing-warning
+        fast-vacuity-warnings.push(existing-warning)
+
+      walk fast-vacuity-diags
+        take vac-diag
+
+        sift vac-diag.severity
+          case error
+            fast-vacuity-errors.push(vac-diag)
+          case warning
+            fast-vacuity-warnings.push(vac-diag)
+          case info
+            void
+
+      case is-above(fast-vacuity-errors.length, 0)
+        back proofs-refusal(fast-vacuity-errors)
+
+      save run.hold-warnings, fast-vacuity-warnings
+
       firm fast-totality-errors, positivity-errors(run.program, file)
       firm fast-strict-termination, strict-termination-flag-enabled()
       firm fast-totality-findings
@@ -1978,6 +2014,17 @@ task program-proofs
 
   save run.obligations, obligations
   save run.kernel, kernel
+
+  # Default-on anti-vacuity audit for own tasks and form invariants.
+  # Emits warnings by default; fails closed with errors under TERM_PROVE_STRICT=1.
+  firm strict-vacuity-mode, proof-environment-flag-enabled('TERM_PROVE_STRICT')
+  firm vacuity-diags
+    collect-program-vacuity-diagnostics(run.program, file, given.refine, strict-vacuity-mode)
+
+  walk vacuity-diags
+    take vac-diag
+    hold-diagnostics.push(vac-diag)
+
   flex hold-errors, make list
   flex hold-warnings, make list
 
@@ -2089,3 +2136,396 @@ task proofs-replay-summary
   like proof-replay-telemetry
 
   back witness-memo-telemetry(state)
+
+# ---- Default-on anti-vacuity witness diagnostics ----
+
+task vacuity-linear-const, mark private
+  take value, like float
+  like linear
+
+  flex empty-terms
+    like hash
+      like text
+      like float
+    make hash
+
+  back
+    make linear
+      bind terms, empty-terms
+      bind constant, value
+
+task vacuity-linear-var, mark private
+  take var-name, like text
+  like linear
+
+  flex terms
+    like hash
+      like text
+      like float
+    make hash
+
+  terms.set(var-name, 1.0)
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, 0.0
+
+task vacuity-linear-combine, mark private
+  take first, like linear
+  take second, like linear
+  take scale-second, like float
+  like linear
+
+  flex terms
+    like hash
+      like text
+      like float
+    make hash
+
+  walk first.terms.keys()
+    take key
+    terms.set(key, first.terms.get(key))
+
+  walk second.terms.keys()
+    take key
+    flex prev, 0.0
+
+    case terms.has(key)
+      save prev, terms.get(key)
+
+    terms.set(key, add(prev, multiply(second.terms.get(key), scale-second)))
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, add(first.constant, multiply(second.constant, scale-second))
+
+task vacuity-expr-to-linear
+  mark roam
+  mark private
+  take expr, like expression
+  like maybe, like linear
+
+  sift expr
+    case integer
+      back make some, vacuity-linear-const(to-decimal(value))
+    case variable
+      back make some, vacuity-linear-var(name)
+    case unary
+      sift op
+        case negate
+          sift vacuity-expr-to-linear(operand)
+            case some
+              back make some, vacuity-linear-combine(vacuity-linear-const(0.0), value, -1.0)
+            case none
+              back make none
+        miss back make none
+    case binary
+      firm left-opt, vacuity-expr-to-linear(left)
+      firm right-opt, vacuity-expr-to-linear(right)
+
+      sift left-opt
+        case none
+          back make none
+        case some
+          firm lv, value
+
+          sift right-opt
+            case none
+              back make none
+            case some
+              firm rv, value
+
+              sift op
+                case plus
+                  back make some, vacuity-linear-combine(lv, rv, 1.0)
+                case minus
+                  back make some, vacuity-linear-combine(lv, rv, -1.0)
+                case times
+                  firm left-const, is-equal(lv.terms.keys().length, 0)
+                  firm right-const, is-equal(rv.terms.keys().length, 0)
+
+                  case left-const
+                    back make some, vacuity-linear-combine(vacuity-linear-const(0.0), rv, lv.constant)
+
+                  case right-const
+                    back make some, vacuity-linear-combine(vacuity-linear-const(0.0), lv, rv.constant)
+
+                  back make none
+                miss back make none
+    case call
+      flex callee-name, ''
+
+      sift callee
+        case variable
+          save callee-name, name
+        miss back make none
+
+      case is-unequal(args.length, 2)
+        back make none
+
+      firm left-opt, vacuity-expr-to-linear(args.get(0))
+      firm right-opt, vacuity-expr-to-linear(args.get(1))
+
+      sift left-opt
+        case none
+          back make none
+        case some
+          firm lv, value
+
+          sift right-opt
+            case none
+              back make none
+            case some
+              firm rv, value
+
+              sift callee-name
+                case 'add'
+                  back make some, vacuity-linear-combine(lv, rv, 1.0)
+                case 'subtract'
+                  back make some, vacuity-linear-combine(lv, rv, -1.0)
+                case 'multiply'
+                  firm left-const, is-equal(lv.terms.keys().length, 0)
+                  firm right-const, is-equal(rv.terms.keys().length, 0)
+
+                  case left-const
+                    back make some, vacuity-linear-combine(vacuity-linear-const(0.0), rv, lv.constant)
+
+                  case right-const
+                    back make some, vacuity-linear-combine(vacuity-linear-const(0.0), lv, rv.constant)
+
+                  back make none
+                miss back make none
+    miss back make none
+
+task vacuity-push-comparison, mark private
+  take out, like list, like inequality
+  take kind, like text
+  take left-expr, like expression
+  take right-expr, like expression
+  like list, like inequality
+
+  firm left-opt, vacuity-expr-to-linear(left-expr)
+  firm right-opt, vacuity-expr-to-linear(right-expr)
+
+  sift left-opt
+    case none
+      back out
+    case some
+      firm lv, value
+
+      sift right-opt
+        case none
+          back out
+        case some
+          firm rv, value
+
+          sift kind
+            case 'le'
+              out.push
+                make inequality
+                  bind linear, vacuity-linear-combine(lv, rv, -1.0)
+                  bind strict, false
+            case 'lt'
+              out.push
+                make inequality
+                  bind linear, vacuity-linear-combine(lv, rv, -1.0)
+                  bind strict, true
+            case 'ge'
+              out.push
+                make inequality
+                  bind linear, vacuity-linear-combine(rv, lv, -1.0)
+                  bind strict, false
+            case 'gt'
+              out.push
+                make inequality
+                  bind linear, vacuity-linear-combine(rv, lv, -1.0)
+                  bind strict, true
+            case 'eq'
+              out.push
+                make inequality
+                  bind linear, vacuity-linear-combine(lv, rv, -1.0)
+                  bind strict, false
+              out.push
+                make inequality
+                  bind linear, vacuity-linear-combine(rv, lv, -1.0)
+                  bind strict, false
+            miss void
+
+          back out
+
+task vacuity-collect-inequalities
+  mark roam
+  mark private
+  take expr, like expression
+  take out, like list, like inequality
+  like list, like inequality
+
+  sift expr
+    case boolean
+      case not(value)
+        out.push
+          make inequality
+            bind linear, vacuity-linear-const(1.0)
+            bind strict, false
+
+      back out
+    case binary
+      sift op
+        case both
+          firm mid, vacuity-collect-inequalities(left, out)
+          back vacuity-collect-inequalities(right, mid)
+        case at-most
+          back vacuity-push-comparison(out, 'le', left, right)
+        case below
+          back vacuity-push-comparison(out, 'lt', left, right)
+        case at-least
+          back vacuity-push-comparison(out, 'ge', left, right)
+        case above
+          back vacuity-push-comparison(out, 'gt', left, right)
+        case equal
+          back vacuity-push-comparison(out, 'eq', left, right)
+        miss back out
+    case call
+      flex callee-name, ''
+
+      sift callee
+        case variable
+          save callee-name, name
+        miss back out
+
+      case is-equal(callee-name, 'and')
+        flex current, out
+
+        walk args
+          take arg-expr
+          save current, vacuity-collect-inequalities(arg-expr, current)
+
+        back current
+
+      case is-unequal(args.length, 2)
+        back out
+
+      sift callee-name
+        case 'is-maximum'
+          back vacuity-push-comparison(out, 'le', args.get(0), args.get(1))
+        case 'is-below'
+          back vacuity-push-comparison(out, 'lt', args.get(0), args.get(1))
+        case 'is-minimum'
+          back vacuity-push-comparison(out, 'ge', args.get(0), args.get(1))
+        case 'is-above'
+          back vacuity-push-comparison(out, 'gt', args.get(0), args.get(1))
+        case 'is-equal'
+          back vacuity-push-comparison(out, 'eq', args.get(0), args.get(1))
+        miss back out
+    miss back out
+
+task preconditions-are-vacuous, mark private
+  take refine, like refine-state
+  take exprs, like list, like expression
+  like boolean
+
+  flex ineqs, like list, like inequality
+    make list
+
+  walk exprs
+    take expr
+    save ineqs, vacuity-collect-inequalities(expr, ineqs)
+
+  case is-equal(ineqs.length, 0)
+    back false
+
+  firm false-goal
+    make inequality
+      bind linear, vacuity-linear-const(1.0)
+      bind strict, false
+
+  back proves-in(refine, ineqs, false-goal)
+
+task make-vacuity-diagnostic, mark private
+  take diag-name, like text
+  take message-text, like text
+  take hint-text, like text
+  take file, like text
+  take site-span, like span
+  take strict-mode, like boolean
+  like diagnostic
+
+  flex markers, like list, like marker
+    make list
+
+  markers.push
+    make marker
+      bind span, site-span
+
+  flex diag-severity, make severity.warning
+
+  case strict-mode
+    save diag-severity, make severity.error
+
+  back
+    make diagnostic
+      bind code, 0x12
+      bind name, diag-name
+      bind message, message-text
+      bind file, file
+      bind span, site-span
+      bind markers, markers
+      bind hint, hint-text
+      bind severity, diag-severity
+
+task collect-program-vacuity-diagnostics, mark private
+  take program, like list, like statement
+  take file, like text
+  take refine, like refine-state
+  take strict-mode, like boolean
+  like list, like diagnostic
+
+  flex out, like list, like diagnostic
+    make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        firm skip-fn, or(stub, open)
+
+        case skip-fn
+          turn next
+
+        case is-unequal(span-file-or(span, file), file)
+          turn next
+
+        firm preconditions, read have
+
+        case is-above(preconditions.length, 0)
+          case preconditions-are-vacuous(refine, preconditions)
+            out.push
+              make-vacuity-diagnostic
+                bind diag-name, 'vacuous-hypothesis'
+                bind message-text, 'vacuous preconditions on "{name}": hypotheses are provably unsatisfiable (preconditions => false)'
+                bind hint-text, 'fix contradictory lead/have preconditions so at least one concrete witness satisfies them'
+                bind file, file
+                bind site-span, span
+                bind strict-mode, strict-mode
+
+      case record-type
+        case is-unequal(span-file-or(span, file), file)
+          turn next
+
+        case is-above(invariants.length, 0)
+          case preconditions-are-vacuous(refine, invariants)
+            out.push
+              make-vacuity-diagnostic
+                bind diag-name, 'vacuous-invariant'
+                bind message-text, 'unsatisfiable form invariants on "{name}": no valid instance exists'
+                bind hint-text, 'fix contradictory hold invariants on form "{name}" so a concrete witness satisfies them'
+                bind file, file
+                bind site-span, span
+                bind strict-mode, strict-mode
+
+      miss void
+
+  back out
