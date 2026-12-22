@@ -1,0 +1,195 @@
+# Single-source pure-Term RFC 7468 PEM / DER armor codec built
+# over `@term/base/encoding/base64` and `@term/base/byte-builder`.
+# Strips `-----BEGIN ...-----` / `-----END ...-----` headers and
+# whitespace on decode, and wraps base64 lines at 64 characters
+# on encode. Identical across Node, Browser, Rust, Swift, and
+# Kotlin.
+mark stable
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/encoding/base64
+  find decode, name decode-base64
+  find encode, name encode-base64
+  find parse, name parse-base64
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/native/{platform}/bytes
+  find octets-byte-at
+  find octets-from-text
+  find octets-length
+  find octets-to-text
+
+task matches-ascii-prefix, mark private
+  take source, like bytes
+  take offset, like number
+  take prefix, like bytes
+  like boolean
+
+  firm source-length, octets-length(source)
+  firm prefix-length, octets-length(prefix)
+
+  case is-above(add(offset, prefix-length), source-length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, prefix-length)
+    case is-unequal(octets-byte-at(source, add(offset, index)), octets-byte-at(prefix, index))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-ascii-whitespace, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      is-equal(octet, 32)
+      is-equal(octet, 9)
+      is-equal(octet, 10)
+      is-equal(octet, 13)
+      is-equal(octet, 11)
+      is-equal(octet, 12)
+
+# Find the index immediately after the closing `-----` of a PEM
+# header/footer marker starting at `label-start`, or `-1` when
+# no valid marker boundary matches (`[^-]+-----`).
+task skip-pem-marker-tail, mark private
+  take source, like bytes
+  take label-start, like number
+  like number
+
+  firm total, octets-length(source)
+  flex cursor, label-start
+
+  walk case, is-below(cursor, total)
+    case is-equal(octets-byte-at(source, cursor), 45)
+      case is-equal(cursor, label-start)
+        back -1
+
+      case is-above(add(cursor, 5), total)
+        back -1
+
+      case
+        and
+          is-equal(octets-byte-at(source, add(cursor, 1)), 45)
+          is-equal(octets-byte-at(source, add(cursor, 2)), 45)
+          is-equal(octets-byte-at(source, add(cursor, 3)), 45)
+          is-equal(octets-byte-at(source, add(cursor, 4)), 45)
+
+        back add(cursor, 5)
+
+      back -1
+
+    save cursor, add(cursor, 1)
+
+  back -1
+
+# Strip `-----BEGIN ...-----`, `-----END ...-----`, and all ASCII
+# whitespace from `pem-text`, leaving the contiguous base64 body.
+task strip-pem-armor
+  take pem-text, like text
+  like text
+
+  firm raw, octets-from-text(pem-text)
+  firm total, octets-length(raw)
+
+  case is-equal(total, 0)
+    back ''
+
+  firm begin-prefix, octets-from-text('-----BEGIN ')
+  firm end-prefix, octets-from-text('-----END ')
+  firm builder, make-byte-builder()
+
+  builder.reserve(total)
+
+  flex cursor, 0
+  flex skip-until, 0
+
+  walk case, is-below(cursor, total)
+    flex emit, true
+
+    case is-below(cursor, skip-until)
+      save emit, false
+
+    case emit
+      firm octet, octets-byte-at(raw, cursor)
+
+      case is-equal(octet, 45)
+        case matches-ascii-prefix(raw, cursor, begin-prefix)
+          firm after-begin, skip-pem-marker-tail(raw, add(cursor, 11))
+
+          case is-above(after-begin, cursor)
+            save skip-until, after-begin
+            save emit, false
+
+        case and(emit, matches-ascii-prefix(raw, cursor, end-prefix))
+          firm after-end, skip-pem-marker-tail(raw, add(cursor, 9))
+
+          case is-above(after-end, cursor)
+            save skip-until, after-end
+            save emit, false
+
+      case and(emit, is-ascii-whitespace(octet))
+        save emit, false
+
+      case emit
+        builder.append-byte(octet)
+
+    save cursor, add(cursor, 1)
+
+  back octets-to-text(builder.finish())
+
+# Parse PEM-armored text into raw DER bytes, returning `none` on
+# invalid base64 payload.
+task parse-pem-to-der
+  take pem-text, like text
+  like maybe, head bytes
+
+  back parse-base64(strip-pem-armor(pem-text))
+
+# Decode PEM-armored text into raw DER bytes (returns empty bytes
+# on invalid base64 input).
+task decode-pem-to-der
+  take pem-text, like text
+  like bytes
+
+  back decode-base64(strip-pem-armor(pem-text))
+
+# Encode raw DER bytes as RFC 7468 PEM text with the given header
+# `label` and 64-character base64 line wrapping.
+task encode-der-to-pem
+  take label, like text
+  take der, like bytes
+  like text
+
+  firm header, octets-from-text('-----BEGIN {label}-----\n')
+  firm footer, octets-from-text('\n-----END {label}-----\n')
+  firm encoded, octets-from-text(encode-base64(der))
+  firm encoded-length, octets-length(encoded)
+  firm builder, make-byte-builder()
+
+  builder.reserve(add(add(octets-length(header), octets-length(footer)), add(encoded-length, divide(encoded-length, 64))))
+
+  builder.append(header)
+
+  flex index, 0
+
+  walk case, is-below(index, encoded-length)
+    case and(is-above(index, 0), is-equal(modulo(index, 64), 0))
+      builder.append-byte(10)
+
+    builder.append-byte(octets-byte-at(encoded, index))
+
+    save index, add(index, 1)
+
+  builder.append(footer)
+
+  back octets-to-text(builder.finish())
