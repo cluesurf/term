@@ -1,14 +1,15 @@
 # Universal `host <name>` configuration and dependency DSL pass.
 #
-# Disambiguates three `host` forms in any `.term` file:
+# Uses the declarative `mine`/`mint` mill (`deck/grammar/code/term/code/host-configuration/`)
+# baked into `compile/mill/grammar.term` to disambiguate and parse every
+# `host <name>` configuration block with zero hand-rolled CST parsing:
 #   1. `host <name>, <expr>` or `host <name>` with `like`/`code` -> mutable global (untouched)
 #   2. `host <name>` whose children are all `term <item>` -> compile-time enum (untouched)
-#   3. `host <name>` with configuration clauses (`head`, `wear`, `bind`, `mark`,
-#      `need`, `want`, `slot`, `case`, `miss`, `hold`, `lock`, `note`) ->
-#      typed configuration block lowered to pure-Term forms, receiver methods,
-#      and an exported top-level handle binding.
+#   3. `host <name>` matching `mine host-configuration` -> minted into structured
+#      clauses and lowered to pure-Term forms, receiver methods, and an exported handle.
 #
-# Also rewrites call-site sugar across any `.term` file:
+# Also exports `lower-host-call-sugar` (invoked by `minting/base.term` on minted
+# trees right beside `lower-finds`) to lower:
 #   - `<expr>.needs(like <kind>)` / `.need-names(like <kind>)` /
 #     `.wants(like <kind>)` / `.want-names(like <kind>)` (and `*-for`) -> `'<kind>'`
 #   - `<expr>.load(bind <slot>, <value>, ...)` -> typed `context` / `overrides` call.
@@ -22,17 +23,15 @@ load @term/base/hash
 load @term/base/list
   find join
   find list
+  find sort-by
 
 load @term/base/maybe
   find maybe
 
 load @term/base/text
   find ends-with
-  find replace-all
   find rune-at
   find rune-count
-  find starts-with
-  find substring
 
 load ../parser/diagnostic
   find diagnose
@@ -51,10 +50,28 @@ load ../parser/tree
   find render-head
   find root-node
 
-load ./surface
-  find unescape-text
+load ./mill/grammar
+  find baked-read-text
 
-# ---- Exported CST metadata forms ----
+load ./mill/grammar-text
+  find grammar-of-json
+  find grammar-tables
+
+load ./mill/running
+  find head-word
+  find minted
+  find run-mine
+  find run-mint
+
+load ./minting/reads
+  find at
+  find first-at
+  find forms-at
+  find span-of
+  find text-of
+  find word-at
+
+# ---- Exported metadata forms ----
 
 form host-bind-spec
   link name, like text
@@ -124,7 +141,13 @@ form host-configuration-result
   link needs, like list, like host-configuration-need
   link diagnostics, like list, like diagnostic
 
-# ---- Private lowering state forms ----
+# ---- Private state and helper forms ----
+
+form host-grammar-cell, mark shared
+  link tables, like maybe, like grammar-tables
+    need false
+
+firm baked-host-grammar, make host-grammar-cell
 
 form host-field-entry
   link name, like text
@@ -162,58 +185,129 @@ form host-emit-context, mark shared
 form host-line-buffer, mark shared
   link lines, like list, like text
 
-form host-override-entry
+form host-minted-override
   link key, like text
-  link value-source, like text
+  link value, like minted
+
+form host-placed-arg
+  link order, like number
+  link kind, like text
+  link item, like minted
+
+# ---- Baked mill access ----
+
+task host-mill-tables, mark private
+  mark roam
+  like grammar-tables
+
+  sift baked-host-grammar.tables
+    case some
+      take known
+      back known
+    case none
+      firm loaded, grammar-of-json(baked-read-text())
+      save baked-host-grammar.tables, make some, bind value, loaded
+      back loaded
+
+task is-host-head, mark private
+  mark roam
+  take one, like node
+  like boolean
+
+  sift head-word(one)
+    case some
+      take word
+      back is-equal(word, 'host')
+    case none
+      back false
+
+task mint-host-configuration-node, mark private
+  mark roam
+  take one, like node
+  like maybe, like minted
+
+  case not(is-host-head(one))
+    back make none
+
+  flex single, like list, like node
+    make list
+  single.push(one)
+
+  firm mini-tree
+    make root
+      bind nodes, single
+
+  firm tables, host-mill-tables()
+  firm mined, run-mine(tables.mine, 'host-configuration', mini-tree)
+  case not(mined.ok)
+    back make none
+
+  firm no-index, like maybe, like number
+    make none
+
+  firm minted-list
+    run-mint
+      bind mints, tables.mint
+      bind name, 'host-configuration'
+      bind match, mined.match
+      bind from, make some, bind value, one
+      bind from-at, no-index
+
+  case is-equal(minted-list.length, 0)
+    back make none
+
+  back make some, bind value, minted-list.get(0)
+
+task mint-seed-node, mark private
+  mark roam
+  take one, like node
+  like maybe, like minted
+
+  flex single, like list, like node
+    make list
+  single.push(one)
+
+  firm mini-tree
+    make root
+      bind nodes, single
+
+  firm tables, host-mill-tables()
+  firm mined, run-mine(tables.mine, 'seed', mini-tree)
+  case not(mined.ok)
+    back make none
+
+  firm no-index, like maybe, like number
+    make none
+
+  firm minted-list
+    run-mint
+      bind mints, tables.mint
+      bind name, 'seed'
+      bind match, mined.match
+      bind from, make some, bind value, one
+      bind from-at, no-index
+
+  case is-equal(minted-list.length, 0)
+    back make none
+
+  back make some, bind value, minted-list.get(0)
 
 # ---- Public entry points ----
 
-# Whether a top-level CST node is a `host <name>` configuration block.
+# Whether a top-level CST node matches the declarative `host-configuration` mill.
 task is-host-configuration-node
   mark roam
   take one, like node
   like boolean
 
-  firm children, node-children(one)
-  case is-below(children.length, 3)
-    back false
-
-  case is-unequal(head-word(one), 'host')
-    back false
-
-  firm host-name, plain-name-word(children.get(1))
-  case is-equal(host-name, '')
-    back false
-
-  flex has-primary-clause, false
-  firm total, children.length
-  flex index, 2
-
-  walk case, is-below(index, total)
-    firm child, children.get(index)
-    case not(is-group-node(child))
+  sift mint-host-configuration-node(one)
+    case some
+      back true
+    case none
       back false
-
-    firm child-head, head-word(child)
-    case not(is-configuration-clause-head(child-head))
-      back false
-
-    case is-unequal(child-head, 'mark')
-      save has-primary-clause, true
-
-    case is-equal(child-head, 'mark')
-      firm mark-children, node-children(child)
-      case is-above(mark-children.length, 1)
-        case is-text-node(mark-children.get(1))
-          save has-primary-clause, true
-
-    save index, add(index, 1)
-
-  back has-primary-clause
 
 # Fast-path predicate for `scope.term`: true when a file contains at least one
-# `host <name>` configuration block or host call-site sugar (`.needs(like ...)`,
-# `.load(bind ...)`).
+# `host <name>` configuration block to lower.
 task has-host-configuration-or-sugar
   mark roam
   take nodes, like list, like node
@@ -223,13 +317,11 @@ task has-host-configuration-or-sugar
     take one
     case is-host-configuration-node(one)
       back true
-    case node-has-sugar(one)
-      back true
 
   back false
 
-# Extract structured CST metadata for every `host <name>` configuration block
-# in a parsed file (consumed by `term diagnose`, `term build`, `term verify`).
+# Extract structured metadata for every `host <name>` configuration block
+# in a parsed file via the baked `host-configuration` mill.
 task extract-host-configurations
   mark roam
   take tree, like root-node
@@ -243,32 +335,46 @@ task extract-host-configurations
       take given
       walk given
         take one
-        case is-host-configuration-node(one)
-          output.push(parse-host-configuration(one))
+        sift mint-host-configuration-node(one)
+          case some
+            take minted-host
+            output.push(spec-from-minted-host(minted-host))
+          case none
+            void
 
   back output
 
-# Lower all `host <name>` configuration blocks and call-site sugar in `nodes`.
+# Lower all `host <name>` configuration blocks in `nodes`.
 task expand-host-configurations
   mark roam
   take nodes, like list, like node
   take file, like text
   like host-configuration-result
 
-  flex raw-specs, like list, like host-configuration-spec
-    make list
   flex by-name
     like hash
       like text
       like host-configuration-spec
     make hash
 
-  walk nodes
-    take one
-    case is-host-configuration-node(one)
-      firm parsed, parse-host-configuration(one)
-      raw-specs.push(parsed)
-      by-name.set(parsed.name, parsed)
+  flex minted-by-index
+    like hash
+      like number
+      like host-configuration-spec
+    make hash
+
+  flex index, 0
+  walk case, is-below(index, nodes.length)
+    firm one, nodes.get(index)
+    sift mint-host-configuration-node(one)
+      case some
+        take minted-host
+        firm parsed, spec-from-minted-host(minted-host)
+        by-name.set(parsed.name, parsed)
+        minted-by-index.set(index, parsed)
+      case none
+        void
+    save index, add(index, 1)
 
   firm context
     make host-emit-context
@@ -288,11 +394,11 @@ task expand-host-configurations
   flex output, like list, like node
     make list
 
-  walk nodes
-    take one
+  save index, 0
+  walk case, is-below(index, nodes.length)
     fork
-      case is-host-configuration-node(one)
-        firm spec, parse-host-configuration(one)
+      case minted-by-index.has(index)
+        firm spec, minted-by-index.get(index)
         flex visiting, like list, like text
           make list
         firm resolved, resolve-host-inheritance(spec, by-name, visiting, context)
@@ -301,7 +407,8 @@ task expand-host-configurations
           take generated-node
           output.push(generated-node)
       miss
-        output.push(rewrite-call-site-sugar(one, file))
+        output.push(nodes.get(index))
+    save index, add(index, 1)
 
   back
     make host-configuration-result
@@ -309,48 +416,30 @@ task expand-host-configurations
       bind needs, context.needs
       bind diagnostics, context.diagnostics
 
-# ---- Clause recognition ----
-
-task is-configuration-clause-head, mark private
-  take word, like text
-  like boolean
-
-  case is-equal(word, 'head')
-    back true
-  case is-equal(word, 'wear')
-    back true
-  case is-equal(word, 'bind')
-    back true
-  case is-equal(word, 'mark')
-    back true
-  case is-equal(word, 'need')
-    back true
-  case is-equal(word, 'want')
-    back true
-  case is-equal(word, 'slot')
-    back true
-  case is-equal(word, 'case')
-    back true
-  case is-equal(word, 'miss')
-    back true
-  case is-equal(word, 'hold')
-    back true
-  case is-equal(word, 'lock')
-    back true
-  case is-equal(word, 'note')
-    back true
-
-  back false
-
-# ---- Parsing `host <name>` CST into metadata specs ----
-
-task parse-host-configuration, mark private
+# Lower host call-site sugar across minted forms right after `run-mint`:
+#   - `<expr>.needs(like <kind>)` / `.need-names` / `.wants` / `.want-names` (+ `*-for`)
+#   - `<expr>.load(bind <slot>, <value>, ...)`
+task lower-host-call-sugar
   mark roam
-  take group, like node
+  take values, like list, like minted
+  like list, like minted
+
+  sift lower-sugar-list(values)
+    case some
+      take changed
+      back changed
+    case none
+      back values
+
+# ---- Reading minted `host-configuration` forms into specs ----
+
+task spec-from-minted-host, mark private
+  mark roam
+  take minted-host, like minted
   like host-configuration-spec
 
-  firm children, node-children(group)
-  firm host-name, plain-name-word(children.get(1))
+  firm held, make some, bind value, minted-host
+  firm host-name, maybe-text(word-at(held, 'name'))
   flex summary, ''
   flex prefix, ''
   flex wears, like list, like text
@@ -370,70 +459,74 @@ task parse-host-configuration, mark private
   flex notes, like list, like text
     make list
 
-  flex index, 2
-  walk case, is-below(index, children.length)
-    firm clause, children.get(index)
-    firm clause-head, head-word(clause)
-    firm clause-children, node-children(clause)
+  walk forms-at(held, 'clause')
+    take clause
+    firm clause-form, minted-form-name(clause)
+    firm clause-held, make some, bind value, clause
 
-    case is-equal(clause-head, 'head')
-      case is-above(clause-children.length, 1)
-        save summary, extract-text-content(clause-children.get(1))
+    case is-equal(clause-form, 'host-head')
+      save summary, maybe-text(word-at(clause-held, 'text'))
 
-    case is-equal(clause-head, 'wear')
-      case is-above(clause-children.length, 1)
-        firm base-name, plain-name-word(clause-children.get(1))
-        case is-unequal(base-name, '')
-          wears.push(base-name)
+    case is-equal(clause-form, 'host-wear')
+      firm base-name, maybe-text(word-at(clause-held, 'name'))
+      case is-unequal(base-name, '')
+        wears.push(base-name)
 
-    case is-equal(clause-head, 'bind')
-      sift parse-bind-clause(clause)
+    case is-equal(clause-form, 'host-bind')
+      sift spec-from-minted-bind(clause)
         case some
           take bound
           binds.push(bound)
           case is-equal(bound.name, 'prefix')
-            case is-above(clause-children.length, 2)
-              case is-text-node(clause-children.get(2))
-                save prefix, extract-text-content(clause-children.get(2))
+            sift first-at(clause-held, 'value')
+              case some
+                take val-minted
+                sift val-minted
+                  case text
+                    take value, name text-value
+                    save prefix, text-value
+                  miss
+                    void
+              case none
+                void
         case none
           void
 
-    case or(is-equal(clause-head, 'need'), is-equal(clause-head, 'want'))
-      requirements.push(parse-requirement-clause(clause, is-equal(clause-head, 'need')))
+    case or(is-equal(clause-form, 'host-need'), is-equal(clause-form, 'host-want'))
+      requirements.push(spec-from-minted-requirement(clause, is-equal(clause-form, 'host-need')))
 
-    case is-equal(clause-head, 'slot')
-      sift parse-slot-clause(clause)
+    case is-equal(clause-form, 'host-slot')
+      sift spec-from-minted-slot(clause)
         case some
           take parsed-slot
           slots.push(parsed-slot)
         case none
           void
 
-    case is-equal(clause-head, 'hold')
-      sift parse-hold-clause(clause)
+    case is-equal(clause-form, 'host-hold')
+      sift spec-from-minted-hold(clause)
         case some
           take parsed-hold
           holds.push(parsed-hold)
         case none
           void
 
-    case is-equal(clause-head, 'case')
-      branches.push(parse-branch-clause(clause, false))
+    case is-equal(clause-form, 'host-case')
+      branches.push(spec-from-minted-branch(clause, false))
 
-    case is-equal(clause-head, 'miss')
-      branches.push(parse-branch-clause(clause, true))
+    case is-equal(clause-form, 'host-miss')
+      branches.push(spec-from-minted-branch(clause, true))
 
-    case is-equal(clause-head, 'lock')
-      case is-above(clause-children.length, 2)
-        firm algorithm, plain-name-word(clause-children.get(1))
-        firm digest, extract-text-content(clause-children.get(2))
+    case is-equal(clause-form, 'host-lock')
+      firm algorithm, maybe-text(word-at(clause-held, 'algorithm'))
+      firm digest, maybe-text(word-at(clause-held, 'digest'))
+      case and(is-unequal(algorithm, ''), is-unequal(digest, ''))
         locks.push('{algorithm}:{digest}')
 
-    case is-equal(clause-head, 'note')
-      case is-above(clause-children.length, 1)
-        notes.push(extract-text-content(clause-children.get(1)))
-
-    save index, add(index, 1)
+    case is-equal(clause-form, 'host-note')
+      firm note-text, maybe-text(word-at(clause-held, 'text'))
+      case is-unequal(note-text, '')
+        notes.push(note-text)
 
   back
     make host-configuration-spec
@@ -448,111 +541,122 @@ task parse-host-configuration, mark private
       bind branches, branches
       bind locks, locks
       bind notes, notes
-      bind span, node-span(group)
+      bind span, span-of(held)
 
-task parse-bind-clause, mark private
+task spec-from-minted-bind, mark private
   mark roam
-  take clause, like node
+  take clause, like minted
   like maybe, like host-bind-spec
 
-  firm children, node-children(clause)
-  case is-below(children.length, 3)
-    back make none
-
-  firm key-name, plain-name-word(children.get(1))
+  firm held, make some, bind value, clause
+  firm key-name, maybe-text(word-at(held, 'name'))
   case is-equal(key-name, '')
     back make none
 
-  firm value-node, children.get(2)
-  firm inferred-type, infer-expression-type(value-node)
-  firm rendered, render-expression-source(value-node)
+  sift first-at(held, 'value')
+    case none
+      back make none
+    case some
+      take val-minted
+      firm inferred-type, infer-minted-type(val-minted)
+      firm rendered, render-minted-seed-plain(val-minted)
+      back
+        make some
+          bind value
+            make host-bind-spec
+              bind name, key-name
+              bind value-type, inferred-type
+              bind value-source, rendered
 
-  back
-    make some
-      bind value
-        make host-bind-spec
-          bind name, key-name
-          bind value-type, inferred-type
-          bind value-source, rendered
-
-task parse-requirement-clause, mark private
+task spec-from-minted-requirement, mark private
   mark roam
-  take clause, like node
+  take clause, like minted
   take required, like boolean
   like host-requirement-spec
 
-  firm children, node-children(clause)
+  firm held, make some, bind value, clause
   flex target, ''
   flex target-source, '\'\''
-  case is-above(children.length, 1)
-    firm target-node, children.get(1)
-    save target, extract-text-content(target-node)
-    fork
-      case is-plain-text-node(target-node)
-        save target-source, quote-term-string(target)
-      miss
-        save target-source, render-expression-source(target-node)
+
+  sift first-at(held, 'target')
+    case some
+      take target-minted
+      save target, maybe-text(text-of(some-minted(target-minted)))
+      fork
+        case is-plain-minted-text(target-minted)
+          save target-source, quote-term-string(target)
+        miss
+          save target-source, render-minted-seed-plain(target-minted)
+    case none
+      void
 
   flex kind, ''
-  flex version, ''
+  sift first-at(held, 'like')
+    case some
+      take like-minted
+      save kind, maybe-text(word-at(some-minted(like-minted), 'name'))
+    case none
+      void
+
   flex probe-method, ''
   flex probe-target, ''
-  flex fallback, ''
-  flex note-text, ''
-  flex lock-algorithm, ''
-  flex lock-digest, ''
+  walk forms-at(held, 'find')
+    take find-form
+    firm find-held, make some, bind value, find-form
+    save probe-method, maybe-text(word-at(find-held, 'method'))
+    save probe-target, maybe-text(word-at(find-held, 'target'))
+
+  flex version, ''
   flex hidden, false
-  flex extra-binds, like list, like host-bind-spec
-    make list
-
-  flex index, 2
-  walk case, is-below(index, children.length)
-    firm child, children.get(index)
-    firm child-head, head-word(child)
-    firm child-nodes, node-children(child)
-
-    case is-equal(child-head, 'like')
-      case is-above(child-nodes.length, 1)
-        save kind, plain-name-word(child-nodes.get(1))
-
-    case is-equal(child-head, 'find')
-      case is-above(child-nodes.length, 2)
-        save probe-method, plain-name-word(child-nodes.get(1))
-        save probe-target, extract-text-content(child-nodes.get(2))
-
-    case is-equal(child-head, 'mark')
-      case is-above(child-nodes.length, 1)
-        firm mark-value, child-nodes.get(1)
-        fork
-          case is-text-node(mark-value)
-            save version, extract-text-content(mark-value)
-          miss
-            firm mark-word, plain-name-word(mark-value)
+  walk forms-at(held, 'mark')
+    take mark-form
+    firm mark-held, make some, bind value, mark-form
+    sift word-at(mark-held, 'text')
+      case some
+        take mark-text
+        save version, mark-text
+      case none
+        sift word-at(mark-held, 'word')
+          case some
+            take mark-word
             case is-equal(mark-word, 'hide')
               save hidden, true
+          case none
+            void
 
-    case is-equal(child-head, 'fall')
-      case is-above(child-nodes.length, 1)
-        save fallback, extract-text-content(child-nodes.get(1))
+  flex fallback, ''
+  walk forms-at(held, 'fall')
+    take fall-form
+    sift first-at(some-minted(fall-form), 'value')
+      case some
+        take fall-val
+        save fallback, maybe-text(text-of(some-minted(fall-val)))
+      case none
+        void
 
-    case is-equal(child-head, 'note')
-      case is-above(child-nodes.length, 1)
-        save note-text, extract-text-content(child-nodes.get(1))
+  flex note-text, ''
+  walk forms-at(held, 'note')
+    take note-form
+    save note-text, maybe-text(word-at(some-minted(note-form), 'text'))
 
-    case is-equal(child-head, 'lock')
-      case is-above(child-nodes.length, 2)
-        save lock-algorithm, plain-name-word(child-nodes.get(1))
-        save lock-digest, extract-text-content(child-nodes.get(2))
+  flex lock-algorithm, ''
+  flex lock-digest, ''
+  walk forms-at(held, 'lock')
+    take lock-form
+    firm lock-held, make some, bind value, lock-form
+    save lock-algorithm, maybe-text(word-at(lock-held, 'algorithm'))
+    save lock-digest, maybe-text(word-at(lock-held, 'digest'))
 
-    case is-equal(child-head, 'bind')
-      sift parse-bind-clause(child)
-        case some
-          take bound
-          extra-binds.push(bound)
-        case none
-          void
-
-    save index, add(index, 1)
+  flex extra-binds, like list, like host-bind-spec
+    make list
+  walk forms-at(held, 'bind')
+    take bind-form
+    sift spec-from-minted-bind(bind-form)
+      case some
+        take bound
+        extra-binds.push(bound)
+      case none
+        void
 
   case is-equal(kind, 'zone')
     save hidden, true
@@ -573,63 +677,65 @@ task parse-requirement-clause, mark private
       bind hidden, hidden
       bind extra-binds, extra-binds
 
-task parse-slot-clause, mark private
+task spec-from-minted-slot, mark private
   mark roam
-  take clause, like node
+  take clause, like minted
   like maybe, like host-slot-spec
 
-  firm children, node-children(clause)
-  case is-below(children.length, 2)
-    back make none
-
-  firm slot-name, plain-name-word(children.get(1))
+  firm held, make some, bind value, clause
+  firm slot-name, maybe-text(word-at(held, 'name'))
   case is-equal(slot-name, '')
     back make none
 
   flex value-type, 'text'
+  sift first-at(held, 'like')
+    case some
+      take like-minted
+      save value-type, render-minted-like(like-minted)
+    case none
+      void
+
   flex aliases, like list, like text
     make list
+  walk forms-at(held, 'alias')
+    take alias-form
+    firm alias-text, maybe-text(word-at(some-minted(alias-form), 'text'))
+    case is-unequal(alias-text, '')
+      aliases.push(alias-text)
+
   flex has-default, false
   flex default-source, ''
+  walk forms-at(held, 'fall')
+    take fall-form
+    sift first-at(some-minted(fall-form), 'value')
+      case some
+        take fall-val
+        save has-default, true
+        save default-source, render-minted-seed-plain(fall-val)
+      case none
+        void
+
   flex hidden, false
+  walk forms-at(held, 'mark')
+    take mark-form
+    sift word-at(some-minted(mark-form), 'word')
+      case some
+        take mark-word
+        case is-equal(mark-word, 'hide')
+          save hidden, true
+      case none
+        void
+
   flex holds, like list, like host-hold-spec
     make list
-
-  flex index, 2
-  walk case, is-below(index, children.length)
-    firm child, children.get(index)
-    firm child-head, head-word(child)
-    firm child-nodes, node-children(child)
-
-    case is-equal(child-head, 'like')
-      case is-above(child-nodes.length, 1)
-        save value-type, render-type-clause(child)
-
-    case is-equal(child-head, 'name')
-      case is-above(child-nodes.length, 1)
-        firm alias-text, extract-text-content(child-nodes.get(1))
-        case is-unequal(alias-text, '')
-          aliases.push(alias-text)
-
-    case is-equal(child-head, 'fall')
-      case is-above(child-nodes.length, 1)
-        save has-default, true
-        save default-source, render-expression-source(child-nodes.get(1))
-
-    case is-equal(child-head, 'mark')
-      case is-above(child-nodes.length, 1)
-        case is-equal(plain-name-word(child-nodes.get(1)), 'hide')
-          save hidden, true
-
-    case is-equal(child-head, 'hold')
-      sift parse-hold-clause(child)
-        case some
-          take parsed-hold
-          holds.push(parsed-hold)
-        case none
-          void
-
-    save index, add(index, 1)
+  walk forms-at(held, 'hold')
+    take hold-form
+    sift spec-from-minted-hold(hold-form)
+      case some
+        take parsed-hold
+        holds.push(parsed-hold)
+      case none
+        void
 
   back
     make some
@@ -643,51 +749,53 @@ task parse-slot-clause, mark private
           bind hidden, hidden
           bind holds, holds
 
-task parse-hold-clause, mark private
+task spec-from-minted-hold, mark private
   mark roam
-  take clause, like node
+  take clause, like minted
   like maybe, like host-hold-spec
 
-  firm children, node-children(clause)
-  case is-below(children.length, 2)
-    back make none
+  firm held, make some, bind value, clause
+  sift first-at(held, 'predicate')
+    case none
+      back make none
+    case some
+      take predicate-minted
+      firm predicate-node, minted-node-or-true(predicate-minted, span-of(held))
+      firm predicate-source, render-minted-seed-plain(predicate-minted)
+      flex message, ''
+      sift first-at(held, 'note')
+        case some
+          take note-form
+          save message, maybe-text(word-at(some-minted(note-form), 'text'))
+        case none
+          void
+      back
+        make some
+          bind value
+            make host-hold-spec
+              bind predicate-source, predicate-source
+              bind message, message
+              bind predicate-node, predicate-node
 
-  firm predicate-node, children.get(1)
-  firm predicate-source, render-expression-source(predicate-node)
-  flex message, ''
-
-  flex index, 2
-  walk case, is-below(index, children.length)
-    firm child, children.get(index)
-    case is-equal(head-word(child), 'note')
-      firm note-nodes, node-children(child)
-      case is-above(note-nodes.length, 1)
-        save message, extract-text-content(note-nodes.get(1))
-    save index, add(index, 1)
-
-  back
-    make some
-      bind value
-        make host-hold-spec
-          bind predicate-source, predicate-source
-          bind message, message
-          bind predicate-node, predicate-node
-
-task parse-branch-clause, mark private
+task spec-from-minted-branch, mark private
   mark roam
-  take clause, like node
+  take clause, like minted
   take is-else, like boolean
   like host-branch-spec
 
-  firm children, node-children(clause)
-  flex condition-node, make-name-node('true', node-span(clause))
+  firm held, make some, bind value, clause
+  firm where, span-of(held)
+  flex condition-node, make-name-node('true', where)
   flex condition-source, ''
-  flex start-index, 1
 
-  case and(not(is-else), is-above(children.length, 1))
-    save condition-node, children.get(1)
-    save condition-source, render-expression-source(condition-node)
-    save start-index, 2
+  case not(is-else)
+    sift first-at(held, 'condition')
+      case some
+        take cond-minted
+        save condition-node, minted-node-or-true(cond-minted, where)
+        save condition-source, render-minted-seed-plain(cond-minted)
+      case none
+        void
 
   flex wears, like list, like text
     make list
@@ -700,46 +808,42 @@ task parse-branch-clause, mark private
   flex holds, like list, like host-hold-spec
     make list
 
-  flex index, start-index
-  walk case, is-below(index, children.length)
-    firm child, children.get(index)
-    firm child-head, head-word(child)
-    firm child-nodes, node-children(child)
+  walk forms-at(held, 'clause')
+    take sub-clause
+    firm sub-form, minted-form-name(sub-clause)
+    firm sub-held, make some, bind value, sub-clause
 
-    case is-equal(child-head, 'wear')
-      case is-above(child-nodes.length, 1)
-        firm worn-name, plain-name-word(child-nodes.get(1))
-        case is-unequal(worn-name, '')
-          wears.push(worn-name)
+    case is-equal(sub-form, 'host-wear')
+      firm worn-name, maybe-text(word-at(sub-held, 'name'))
+      case is-unequal(worn-name, '')
+        wears.push(worn-name)
 
-    case is-equal(child-head, 'bind')
-      sift parse-bind-clause(child)
+    case is-equal(sub-form, 'host-bind')
+      sift spec-from-minted-bind(sub-clause)
         case some
           take bound
           binds.push(bound)
         case none
           void
 
-    case or(is-equal(child-head, 'need'), is-equal(child-head, 'want'))
-      requirements.push(parse-requirement-clause(child, is-equal(child-head, 'need')))
+    case or(is-equal(sub-form, 'host-need'), is-equal(sub-form, 'host-want'))
+      requirements.push(spec-from-minted-requirement(sub-clause, is-equal(sub-form, 'host-need')))
 
-    case is-equal(child-head, 'slot')
-      sift parse-slot-clause(child)
+    case is-equal(sub-form, 'host-slot')
+      sift spec-from-minted-slot(sub-clause)
         case some
           take parsed-slot
           slots.push(parsed-slot)
         case none
           void
 
-    case is-equal(child-head, 'hold')
-      sift parse-hold-clause(child)
+    case is-equal(sub-form, 'host-hold')
+      sift spec-from-minted-hold(sub-clause)
         case some
           take parsed-hold
           holds.push(parsed-hold)
         case none
           void
-
-    save index, add(index, 1)
 
   back
     make host-branch-spec
@@ -1341,8 +1445,7 @@ task emit-requirement-branches, mark private
       save miss-active, branch-has-requirements(branches.get(next-index))
 
     case or(case-active, miss-active)
-      firm rewritten-cond, rewrite-host-expression(branch.condition-node, slot-names, false, context)
-      firm cond-source, render-expression-source(rewritten-cond)
+      firm cond-source, render-rewritten-host-node(branch.condition-node, slot-names, false, context)
       fork
         case has-miss
           firm else-branch, branches.get(next-index)
@@ -1510,8 +1613,7 @@ task emit-hold-check, mark private
 
   save context.uses-make-fault, true
 
-  firm rewritten-pred, rewrite-host-expression(hold-entry.predicate-node, slot-names, true, context)
-  firm pred-source, render-expression-source(rewritten-pred)
+  firm pred-source, render-rewritten-host-node(hold-entry.predicate-node, slot-names, true, context)
   flex message-text, hold-entry.message
   case is-equal(message-text, '')
     save message-text, 'Invariant failed: {hold-entry.predicate-source}'
@@ -1559,8 +1661,7 @@ task emit-load-branches, mark private
       save miss-active, branch-has-load-work(branches.get(next-index))
 
     case or(case-active, miss-active)
-      firm rewritten-cond, rewrite-host-expression(branch.condition-node, slot-names, true, context)
-      firm cond-source, render-expression-source(rewritten-cond)
+      firm cond-source, render-rewritten-host-node(branch.condition-node, slot-names, true, context)
       fork
         case has-miss
           firm else-branch, branches.get(next-index)
@@ -1609,7 +1710,7 @@ task emit-load-branch-body, mark private
     take hold-entry
     emit-hold-check(buffer, indent, host-name, hold-entry, slot-names, context)
 
-# ---- Rewriting `case` and `hold` expressions ----
+# ---- Minted expression rendering and rewriting (`case` / `hold` / `bind`) ----
 
 task is-context-identifier, mark private
   take word, like text
@@ -1628,134 +1729,310 @@ task is-context-identifier, mark private
 
   back false
 
-task rewrite-host-expression, mark private
+task render-rewritten-host-node, mark private
   mark roam
-  take one, like node
+  take expr-node, like node
   take slot-names, like list, like text
   take use-slot-locals, like boolean
   take context, like host-emit-context
-  like node
+  like text
 
-  sift one
-    case name
-      firm word, plain-name-word(one)
-      case is-context-identifier(word)
-        back make-name-node('context.{word}', node-span(one))
-      back one
+  sift mint-seed-node(expr-node)
+    case some
+      take minted-expr
+      firm wrapped-context
+        make some
+          bind value, context
+      back render-minted-seed(minted-expr, true, slot-names, use-slot-locals, wrapped-context)
+    case none
+      back render-head(expr-node)
+
+task render-minted-seed-plain, mark private
+  mark roam
+  take item, like minted
+  like text
+
+  flex empty-slots, like list, like text
+    make list
+  firm no-context, like maybe, like host-emit-context
+    make none
+
+  back render-minted-seed(item, false, empty-slots, false, no-context)
+
+task render-minted-seed, mark private
+  mark roam
+  take item, like minted
+  take rewrite, like boolean
+  take slot-names, like list, like text
+  take use-slot-locals, like boolean
+  take context, like maybe, like host-emit-context
+  like text
+
+  sift item
+    case word
+      take value, name word-value
+      take node, name held-node
+      case and(rewrite, is-context-identifier(word-value))
+        back 'context.{word-value}'
+      sift held-node
+        case some
+          take raw
+          case has-empty-parens-node(raw)
+            back '{word-value}()'
+        case none
+          void
+      back word-value
 
     case text
-      take parts
-      take raw
-      take scope
-      take comments
-      take span, name text-span
-      flex changed, false
-      flex rebuilt-parts, like list, like node
-        make list
+      take value, name text-value
+      take node, name held-node
+      sift held-node
+        case some
+          take raw
+          case and(rewrite, text-node-has-interpolation(raw))
+            back render-rewritten-text-node(raw, slot-names, use-slot-locals, context)
+          back render-head(raw)
+        case none
+          back quote-term-string(text-value)
 
+    case number
+      take value, name num-value
+      take node, name held-node
+      sift held-node
+        case some
+          take raw
+          back render-head(raw)
+        case none
+          back '{num-value}'
+
+    case form
+      take form, name form-name
+      take node, name held-node
+      take at, name item-at
+      firm item-held, make some, bind value, item
+
+      case is-equal(form-name, 'seed-call-open')
+        firm head, maybe-text(word-at(item-held, 'name'))
+        firm seed-args, at(item-held, 'seed')
+        firm bind-args, forms-at(item-held, 'bind')
+        firm like-args, forms-at(item-held, 'like')
+
+        case and(rewrite, is-equal(head, 'is-present'), is-minimum(seed-args.length, 1))
+          firm first-arg, seed-args.get(0)
+          firm target-name, maybe-text(text-of(some-minted(first-arg)))
+          case is-unequal(target-name, '')
+            fork
+              case and(use-slot-locals, slot-names.contains(target-name))
+                back 'is-unequal({target-name}, \'\')'
+              miss
+                sift context
+                  case some
+                    take active-context
+                    save active-context.uses-capability, true
+                  case none
+                    void
+                back 'host-dsl-has-capability(context, {quote-term-string(target-name)})'
+
+        flex placed, like list, like host-placed-arg
+          make list
+        flex fallback-order, 0
+
+        walk seed-args
+          take arg
+          placed.push
+            make host-placed-arg
+              bind order, minted-order-key(arg, fallback-order)
+              bind kind, 'seed'
+              bind item, arg
+          save fallback-order, add(fallback-order, 1)
+
+        walk bind-args
+          take arg
+          placed.push
+            make host-placed-arg
+              bind order, minted-order-key(arg, fallback-order)
+              bind kind, 'bind'
+              bind item, arg
+          save fallback-order, add(fallback-order, 1)
+
+        walk like-args
+          take arg
+          placed.push
+            make host-placed-arg
+              bind order, minted-order-key(arg, fallback-order)
+              bind kind, 'like'
+              bind item, arg
+          save fallback-order, add(fallback-order, 1)
+
+        firm sorted, sort-by(placed, placed-arg-order)
+        flex rendered-args, like list, like text
+          make list
+
+        walk sorted
+          take entry
+          fork
+            case is-equal(entry.kind, 'seed')
+              rendered-args.push(render-minted-seed(entry.item, rewrite, slot-names, use-slot-locals, context))
+            case is-equal(entry.kind, 'bind')
+              firm bind-held, make some, bind value, entry.item
+              firm bind-key, maybe-text(word-at(bind-held, 'name'))
+              sift first-at(bind-held, 'seed')
+                case some
+                  take bind-val
+                  firm val-text, render-minted-seed(bind-val, rewrite, slot-names, use-slot-locals, context)
+                  rendered-args.push('bind {bind-key}, {val-text}')
+                case none
+                  void
+            miss
+              rendered-args.push('like {render-minted-like(entry.item)}')
+
+        back '{head}({join(rendered-args, ', ')})'
+
+      case is-equal(form-name, 'seed-text')
+        sift first-at(item-held, 'value')
+          case some
+            take inner
+            back render-minted-seed(inner, rewrite, slot-names, use-slot-locals, context)
+          case none
+            back '\'\''
+
+      case is-equal(form-name, 'seed-code')
+        sift first-at(item-held, 'value')
+          case some
+            take inner
+            back render-minted-seed(inner, rewrite, slot-names, use-slot-locals, context)
+          case none
+            back '0'
+
+      case is-equal(form-name, 'seed-read')
+        firm path, maybe-text(word-at(item-held, 'path'))
+        case and(rewrite, is-context-identifier(path))
+          back 'context.{path}'
+        back path
+
+      sift held-node
+        case some
+          take raw
+          back render-head(raw)
+        case none
+          back ''
+
+task render-rewritten-text-node, mark private
+  mark roam
+  take raw, like node
+  take slot-names, like list, like text
+  take use-slot-locals, like boolean
+  take context, like maybe, like host-emit-context
+  like text
+
+  sift raw
+    case text
+      take parts
+      flex pieces, like list, like text
+        make list
+      pieces.push('\'')
       walk parts
         take part
         sift part
+          case chunk
+            take text, name chunk-text
+            pieces.push(chunk-text)
           case interpolation
-            take depth
             take group
-            take call
             sift group
               case some
                 take held
-                firm next-held, rewrite-host-expression(held, slot-names, use-slot-locals, context)
-                save changed, true
-                rebuilt-parts.push
-                  make interpolation
-                    bind depth, depth
-                    bind group, make some, bind value, next-held
-                    bind call, call
+                sift mint-seed-node(held)
+                  case some
+                    take minted-inner
+                    firm rendered, render-minted-seed(minted-inner, true, slot-names, use-slot-locals, context)
+                    pieces.push('\{{rendered}\}')
+                  case none
+                    pieces.push('\{{render-head(held)}\}')
               case none
-                rebuilt-parts.push(part)
+                pieces.push('\{\}')
           miss
-            rebuilt-parts.push(part)
-
-      case not(changed)
-        back one
-
-      back
-        make text
-          bind parts, rebuilt-parts
-          bind raw, raw
-          bind scope, scope
-          bind comments, comments
-          bind span, text-span
-
-    case group
-      take nodes, name group-nodes
-      take optional
-      take comments
-      take trailing-comments
-      case is-equal(group-nodes.length, 0)
-        back one
-
-      firm head, head-word(one)
-
-      # Rewrite `is-present(wayland)` / `is-present('wayland')` / `is-present(<slot>)`
-      case and(is-equal(head, 'is-present'), is-minimum(group-nodes.length, 2))
-        firm target-node, group-nodes.get(1)
-        flex target-name, plain-name-word(target-node)
-        case is-equal(target-name, '')
-          case is-text-node(target-node)
-            save target-name, extract-text-content(target-node)
-
-        case is-unequal(target-name, '')
-          firm where, node-span(one)
-          fork
-            case and(use-slot-locals, slot-names.contains(target-name))
-              flex call-nodes, like list, like node
-                make list
-              call-nodes.push(make-name-node('is-unequal', where))
-              call-nodes.push(make-name-node(target-name, where))
-              call-nodes.push(make-text-node('', where))
-              back make-group-node(call-nodes)
-            miss
-              save context.uses-capability, true
-              flex call-nodes, like list, like node
-                make list
-              call-nodes.push(make-name-node('host-dsl-has-capability', where))
-              call-nodes.push(make-name-node('context', where))
-              call-nodes.push(make-text-node(target-name, where))
-              back make-group-node(call-nodes)
-
-      # Lone-name group (e.g. bare `operating-system`)
-      case is-equal(group-nodes.length, 1)
-        flex single, like list, like node
-          make list
-        single.push(rewrite-host-expression(group-nodes.get(0), slot-names, use-slot-locals, context))
-        back
-          make group
-            bind nodes, single
-            bind optional, optional
-            bind comments, comments
-            bind trailing-comments, trailing-comments
-
-      # General group: keep head, rewrite argument children
-      flex rebuilt, like list, like node
-        make list
-      rebuilt.push(group-nodes.get(0))
-
-      flex index, 1
-      walk case, is-below(index, group-nodes.length)
-        rebuilt.push(rewrite-host-expression(group-nodes.get(index), slot-names, use-slot-locals, context))
-        save index, add(index, 1)
-
-      back
-        make group
-          bind nodes, rebuilt
-          bind optional, optional
-          bind comments, comments
-          bind trailing-comments, trailing-comments
-
+            void
+      pieces.push('\'')
+      back join(pieces, '')
     miss
-      back one
+      back render-head(raw)
 
-# ---- Call-site sugar detection and rewriting ----
+task render-minted-like, mark private
+  mark roam
+  take item, like minted
+  like text
+
+  firm held, make some, bind value, item
+  flex parts, like list, like text
+    make list
+
+  sift word-at(held, 'name')
+    case some
+      take type-name
+      case is-unequal(type-name, '')
+        parts.push(type-name)
+    case none
+      void
+
+  walk forms-at(held, 'child')
+    take nested
+    parts.push('like {render-minted-like(nested)}')
+
+  walk at(held, 'arg')
+    take arg
+    sift text-of(some-minted(arg))
+      case some
+        take arg-word
+        parts.push(arg-word)
+      case none
+        void
+
+  case is-equal(parts.length, 0)
+    back 'text'
+
+  back join(parts, ', ')
+
+task infer-minted-type, mark private
+  mark roam
+  take item, like minted
+  like text
+
+  sift item
+    case text
+      back 'text'
+    case number
+      take decimal
+      case decimal
+        back 'float'
+      back 'number'
+    case word
+      take value, name word-value
+      case or(is-equal(word-value, 'true'), is-equal(word-value, 'false'))
+        back 'boolean'
+      back 'text'
+    case form
+      take form, name form-name
+      firm held, make some, bind value, item
+      case or(is-equal(form-name, 'seed-text'), is-equal(form-name, 'seed-fill'))
+        back 'text'
+      case is-equal(form-name, 'seed-code')
+        sift first-at(held, 'value')
+          case some
+            take inner
+            back infer-minted-type(inner)
+          case none
+            back 'number'
+      case or(is-equal(form-name, 'seed-call-open'), is-equal(form-name, 'call'))
+        firm head, maybe-text(word-at(held, 'name'))
+        case or(is-equal(head, 'not'), is-equal(head, 'and'), is-equal(head, 'or'), is-equal(head, 'is-equal'), is-equal(head, 'is-unequal'), is-equal(head, 'is-below'), is-equal(head, 'is-above'), is-equal(head, 'is-minimum'), is-equal(head, 'is-maximum'))
+          back 'boolean'
+        case or(is-equal(head, 'add'), is-equal(head, 'subtract'), is-equal(head, 'multiply'), is-equal(head, 'divide'))
+          back 'number'
+        back 'text'
+      back 'text'
+
+# ---- Minted call-site sugar lowering (invoked by `minting/base.term`) ----
 
 task is-requirement-sugar-method, mark private
   take head-text, like text
@@ -1780,313 +2057,552 @@ task is-requirement-sugar-method, mark private
 
   back false
 
-task is-like-kind-arg, mark private
+task lower-sugar-list, mark private
   mark roam
-  take arg, like node
-  like boolean
+  take values, like list, like minted
+  like maybe, like list, like minted
 
-  case is-unequal(head-word(arg), 'like')
-    back false
+  flex out, like list, like minted
+    make list
+  flex changed, false
 
-  firm children, node-children(arg)
-  case is-below(children.length, 2)
-    back false
+  walk values
+    take one
+    sift lower-sugar-value(one)
+      case some
+        take next
+        out.push(next)
+        save changed, true
+      case none
+        out.push(one)
 
-  back is-unequal(plain-name-word(children.get(1)), '')
+  case changed
+    back make some, bind value, out
 
-task is-load-sugar-group, mark private
+  back make none
+
+task lower-sugar-value, mark private
   mark roam
-  take one, like node
-  like boolean
+  take value, like minted
+  like maybe, like minted
 
-  firm children, node-children(one)
-  case is-below(children.length, 2)
-    back false
+  sift value
+    case form
+      take form, name form-name
+      take fields, name form-fields
+      take span, name form-span
+      take node, name form-node
+      take at, name form-at
+      take within, name form-within
 
-  firm head-text, call-target-suffix(children.get(0))
-  case not(ends-with(head-text, '.load'))
-    back false
+      flex next-fields
+        like hash
+          like text
+          like list, like minted
+        make hash
+      flex changed, false
 
-  flex has-bind, false
-  flex index, 1
+      walk form-fields.keys()
+        take key
+        firm current-list, form-fields.get(key)
+        sift lower-sugar-list(current-list)
+          case some
+            take next-list
+            next-fields.set(key, next-list)
+            save changed, true
+          case none
+            next-fields.set(key, current-list)
 
-  walk case, is-below(index, children.length)
-    firm arg, children.get(index)
-    case is-unequal(head-word(arg), 'bind')
-      back false
-    firm arg-children, node-children(arg)
-    case is-below(arg-children.length, 3)
-      back false
-    save has-bind, true
-    save index, add(index, 1)
+      firm rebuilt
+        make minted.form
+          bind form, form-name
+          bind fields, next-fields
+          bind span, form-span
+          bind node, form-node
+          bind at, form-at
+          bind within, form-within
 
-  back has-bind
+      case is-equal(form-name, 'seed-call-open')
+        sift lower-host-call-open(rebuilt)
+          case some
+            take rewritten
+            back make some, bind value, rewritten
+          case none
+            void
 
-task node-has-sugar, mark private
+      case changed
+        back make some, bind value, rebuilt
+
+      back make none
+    miss
+      back make none
+
+task lower-host-call-open, mark private
   mark roam
-  take one, like node
-  like boolean
+  take call-form, like minted
+  like maybe, like minted
 
-  sift one
-    case text
-      take parts
-      walk parts
-        take part
-        sift part
-          case interpolation
-            take group
-            sift group
-              case some
-                take held
-                case node-has-sugar(held)
-                  back true
-              case none
-                void
+  firm held, make some, bind value, call-form
+  firm head, maybe-text(word-at(held, 'name'))
+
+  # Sugar 1: `<expr>.needs(like <kind>)` etc. -> `<expr>.needs('<kind>')`
+  case is-requirement-sugar-method(head)
+    firm like-args, forms-at(held, 'like')
+    case is-above(like-args.length, 0)
+      firm first-like, like-args.get(0)
+      firm kind-word, maybe-text(word-at(some-minted(first-like), 'name'))
+      case is-unequal(kind-word, '')
+        sift call-form
+          case form
+            take form, name form-name
+            take fields, name form-fields
+            take span, name form-span
+            take node, name form-node
+            take at, name form-at
+            take within, name form-within
+
+            flex next-fields
+              like hash
+                like text
+                like list, like minted
+              make hash
+
+            walk form-fields.keys()
+              take key
+              case is-unequal(key, 'like')
+                next-fields.set(key, form-fields.get(key))
+
+            flex remaining-likes, like list, like minted
+              make list
+            flex like-index, 1
+            walk case, is-below(like-index, like-args.length)
+              remaining-likes.push(like-args.get(like-index))
+              save like-index, add(like-index, 1)
+
+            case is-above(remaining-likes.length, 0)
+              next-fields.set('like', remaining-likes)
+
+            flex next-seeds, like list, like minted
+              make list
+            firm no-node, like maybe, like node
+              make none
+            firm like-at, minted-at(first-like)
+            firm like-within, minted-within(first-like)
+            next-seeds.push
+              make minted.text
+                bind value, kind-word
+                bind span, minted-span(first-like)
+                bind node, no-node
+                bind at, like-at
+                bind within, like-within
+
+            walk at(some-minted(first-like), 'arg')
+              take swallowed-arg
+              sift minted-node(swallowed-arg)
+                case some
+                  take raw-arg
+                  sift mint-seed-node(raw-arg)
+                    case some
+                      take re-minted
+                      next-seeds.push(stamp-minted-position(re-minted, like-at, like-within))
+                    case none
+                      next-seeds.push(stamp-minted-position(swallowed-arg, like-at, like-within))
+                case none
+                  next-seeds.push(stamp-minted-position(swallowed-arg, like-at, like-within))
+
+            walk at(held, 'seed')
+              take existing-seed
+              next-seeds.push(existing-seed)
+
+            next-fields.set('seed', next-seeds)
+
+            back
+              make some
+                bind value
+                  make minted.form
+                    bind form, form-name
+                    bind fields, next-fields
+                    bind span, form-span
+                    bind node, form-node
+                    bind at, form-at
+                    bind within, form-within
           miss
             void
-      back false
 
-    case group
-      take nodes, name group-nodes
-      case is-equal(group-nodes.length, 0)
-        back false
+  # Sugar 2: `<expr>.load(bind <slot>, <val>, ...)`
+  case ends-with(head, '.load')
+    firm bind-args, forms-at(held, 'bind')
+    firm seed-args, at(held, 'seed')
+    firm like-args, at(held, 'like')
+    case and(is-above(bind-args.length, 0), is-equal(seed-args.length, 0), is-equal(like-args.length, 0))
+      back lower-host-load-call(call-form, bind-args)
 
-      firm head-text, call-target-suffix(group-nodes.get(0))
-      case and(is-requirement-sugar-method(head-text), is-above(group-nodes.length, 1))
-        case is-like-kind-arg(group-nodes.get(1))
-          back true
+  back make none
 
-      case is-load-sugar-group(one)
-        back true
-
-      walk group-nodes
-        take child
-        case node-has-sugar(child)
-          back true
-
-      back false
-
-    miss
-      back false
-
-task rewrite-call-site-sugar, mark private
+task lower-host-load-call, mark private
   mark roam
-  take one, like node
-  take file, like text
-  like node
-
-  sift one
-    case text
-      take parts
-      take raw
-      take scope
-      take comments
-      take span, name text-span
-      flex changed, false
-      flex rebuilt-parts, like list, like node
-        make list
-
-      walk parts
-        take part
-        sift part
-          case interpolation
-            take depth
-            take group
-            take call
-            sift group
-              case some
-                take held
-                firm next-held, rewrite-call-site-sugar(held, file)
-                save changed, true
-                rebuilt-parts.push
-                  make interpolation
-                    bind depth, depth
-                    bind group, make some, bind value, next-held
-                    bind call, call
-              case none
-                rebuilt-parts.push(part)
-          miss
-            rebuilt-parts.push(part)
-
-      case not(changed)
-        back one
-
-      back
-        make text
-          bind parts, rebuilt-parts
-          bind raw, raw
-          bind scope, scope
-          bind comments, comments
-          bind span, text-span
-
-    case group
-      take nodes, name group-nodes
-      take optional
-      take comments
-      take trailing-comments
-      case is-equal(group-nodes.length, 0)
-        back one
-
-      firm head-node, group-nodes.get(0)
-      firm head-text, call-target-suffix(head-node)
-
-      # Sugar 1: `<expr>.needs(like <kind>)` etc. -> `<expr>.needs('<kind>')`
-      case and(is-requirement-sugar-method(head-text), is-above(group-nodes.length, 1))
-        firm first-arg, group-nodes.get(1)
-        case is-like-kind-arg(first-arg)
-          firm kind-word, plain-name-word(node-children(first-arg).get(1))
-          flex rebuilt, like list, like node
-            make list
-          rebuilt.push(head-node)
-          rebuilt.push(make-text-node(kind-word, node-span(first-arg)))
-
-          flex index, 2
-          walk case, is-below(index, group-nodes.length)
-            rebuilt.push(rewrite-call-site-sugar(group-nodes.get(index), file))
-            save index, add(index, 1)
-
-          back
-            make group
-              bind nodes, rebuilt
-              bind optional, optional
-              bind comments, comments
-              bind trailing-comments, trailing-comments
-
-      # Sugar 2: `<expr>.load(bind <slot>, <val>, ...)`
-      case is-load-sugar-group(one)
-        back rewrite-load-call(one, file)
-
-      flex rebuilt, like list, like node
-        make list
-      rebuilt.push(head-node)
-
-      flex index, 1
-      walk case, is-below(index, group-nodes.length)
-        rebuilt.push(rewrite-call-site-sugar(group-nodes.get(index), file))
-        save index, add(index, 1)
-
-      back
-        make group
-          bind nodes, rebuilt
-          bind optional, optional
-          bind comments, comments
-          bind trailing-comments, trailing-comments
-
-    miss
-      back one
-
-task rewrite-load-call, mark private
-  mark roam
-  take group-node, like node
-  take file, like text
-  like node
-
-  firm children, node-children(group-node)
-  firm target-source, render-head(children.get(0))
+  take call-form, like minted
+  take bind-args, like list, like minted
+  like maybe, like minted
 
   flex has-context, false
-  flex context-source, ''
+  flex context-value, like maybe, like minted
+    make none
   flex context-already-maybe, false
   flex has-raw-overrides, false
-  flex raw-overrides-source, ''
+  flex raw-overrides-value, like maybe, like minted
+    make none
   flex raw-overrides-already-maybe, false
-  flex slot-overrides, like list, like host-override-entry
+  flex slot-overrides, like list, like host-minted-override
     make list
 
-  flex index, 1
-  walk case, is-below(index, children.length)
-    firm arg, children.get(index)
-    firm arg-nodes, node-children(arg)
-    firm bind-key, plain-name-word(arg-nodes.get(1))
-    firm bind-val, rewrite-call-site-sugar(arg-nodes.get(2), file)
-    firm val-source, render-expression-source(bind-val)
+  walk bind-args
+    take bind-item
+    firm bind-held, make some, bind value, bind-item
+    firm bind-key, maybe-text(word-at(bind-held, 'name'))
+    case is-equal(bind-key, '')
+      back make none
 
-    fork
-      case is-equal(bind-key, 'context')
-        save has-context, true
-        save context-source, val-source
-        save context-already-maybe, is-maybe-constructor(bind-val)
-      case is-equal(bind-key, 'overrides')
-        save has-raw-overrides, true
-        save raw-overrides-source, val-source
-        save raw-overrides-already-maybe, is-maybe-constructor(bind-val)
-      miss
-        flex string-val, '\'\{'
+    sift first-at(bind-held, 'seed')
+      case none
+        back make none
+      case some
+        take bind-val
         fork
-          case is-text-node(bind-val)
-            save string-val, val-source
+          case is-equal(bind-key, 'context')
+            save has-context, true
+            save context-value, make some, bind value, bind-val
+            save context-already-maybe, is-minted-maybe-constructor(bind-val)
+          case is-equal(bind-key, 'overrides')
+            save has-raw-overrides, true
+            save raw-overrides-value, make some, bind value, bind-val
+            save raw-overrides-already-maybe, is-minted-maybe-constructor(bind-val)
           miss
-            save string-val, '\'\{{val-source}\}\''
-        slot-overrides.push
-          make host-override-entry
-            bind key, bind-key
-            bind value-source, string-val
+            slot-overrides.push
+              make host-minted-override
+                bind key, bind-key
+                bind value, bind-val
 
-    save index, add(index, 1)
+  firm already-normalized
+    and
+      is-equal(slot-overrides.length, 0)
+      or(not(has-context), context-already-maybe)
+      or(not(has-raw-overrides), raw-overrides-already-maybe)
+  case already-normalized
+    back make none
 
-  # If only already-maybe `context`/`overrides` were passed with zero slot overrides, leave untouched
-  case and(is-equal(slot-overrides.length, 0), or(not(has-context), context-already-maybe), or(not(has-raw-overrides), raw-overrides-already-maybe))
-    back group-node
+  sift call-form
+    case form
+      take form, name form-name
+      take fields, name form-fields
+      take span, name form-span
+      take node, name form-node
+      take at, name form-at
+      take within, name form-within
 
-  flex lines, like list, like text
-    make list
-  lines.push(target-source)
+      flex new-binds, like list, like minted
+        make list
+      flex bind-pos, 1
 
-  case has-context
-    fork
-      case context-already-maybe
-        lines.push('  bind context, {context-source}')
-      miss
-        lines.push('  bind context')
-        lines.push('    make some')
-        lines.push('      bind value, {context-source}')
+      case has-context
+        sift context-value
+          case some
+            take ctx-val
+            flex wrapped-ctx, ctx-val
+            case not(context-already-maybe)
+              save wrapped-ctx, wrap-minted-some(ctx-val, form-span)
+            new-binds.push(make-minted-bind('context', wrapped-ctx, form-span, bind-pos))
+            save bind-pos, add(bind-pos, 1)
+          case none
+            void
 
-  fork
-    case is-above(slot-overrides.length, 0)
-      lines.push('  bind overrides')
-      lines.push('    make some')
-      lines.push('      bind value')
-      lines.push('        make hash')
-      walk slot-overrides
-        take entry
-        lines.push('          save {entry.key}, {entry.value-source}')
-    case has-raw-overrides
       fork
-        case raw-overrides-already-maybe
-          lines.push('  bind overrides, {raw-overrides-source}')
-        miss
-          lines.push('  bind overrides')
-          lines.push('    make some')
-          lines.push('      bind value, {raw-overrides-source}')
+        case is-above(slot-overrides.length, 0)
+          flex save-entries, like list, like minted
+            make list
+          flex entry-pos, 1
+          walk slot-overrides
+            take entry
+            firm string-val, minted-override-as-text(entry.value, form-span)
+            save-entries.push(make-minted-save(entry.key, string-val, form-span, entry-pos))
+            save entry-pos, add(entry-pos, 1)
 
-  firm source-record
-    make token-source
-      bind file, file
-      bind text, join(lines, '\n')
-  firm parsed, parse(source-record)
+          firm hash-expr, make-minted-hash(save-entries, form-span)
+          firm wrapped-hash, wrap-minted-some(hash-expr, form-span)
+          new-binds.push(make-minted-bind('overrides', wrapped-hash, form-span, bind-pos))
+        case has-raw-overrides
+          sift raw-overrides-value
+            case some
+              take ov-val
+              flex wrapped-ov, ov-val
+              case not(raw-overrides-already-maybe)
+                save wrapped-ov, wrap-minted-some(ov-val, form-span)
+              new-binds.push(make-minted-bind('overrides', wrapped-ov, form-span, bind-pos))
+            case none
+              void
+
+      flex next-fields
+        like hash
+          like text
+          like list, like minted
+        make hash
+
+      walk form-fields.keys()
+        take key
+        case is-unequal(key, 'bind')
+          next-fields.set(key, form-fields.get(key))
+
+      next-fields.set('bind', new-binds)
+
+      back
+        make some
+          bind value
+            make minted.form
+              bind form, form-name
+              bind fields, next-fields
+              bind span, form-span
+              bind node, form-node
+              bind at, form-at
+              bind within, form-within
+    miss
+      back make none
+
+task is-minted-maybe-constructor, mark private
+  take item, like minted
+  like boolean
+
+  case is-unequal(minted-form-name(item), 'make')
+    back false
+
+  firm ctor, maybe-text(word-at(some-minted(item), 'name'))
+  back or(is-equal(ctor, 'some'), is-equal(ctor, 'none'))
+
+task minted-override-as-text, mark private
+  mark roam
+  take item, like minted
+  take fallback-span, like maybe, like span
+  like minted
+
+  sift item
+    case text
+      back item
+    case number
+      firm num-text, render-minted-seed-plain(item)
+      firm no-node, like maybe, like node
+        make none
+      firm no-pos, like maybe, like number
+        make none
+      back
+        make minted.text
+          bind value, num-text
+          bind span, fallback-span
+          bind node, no-node
+          bind at, no-pos
+          bind within, no-pos
+    case word
+      take value, name word-value
+      case or(is-equal(word-value, 'true'), is-equal(word-value, 'false'))
+        firm no-node, like maybe, like node
+          make none
+        firm no-pos, like maybe, like number
+          make none
+        back
+          make minted.text
+            bind value, word-value
+            bind span, fallback-span
+            bind node, no-node
+            bind at, no-pos
+            bind within, no-pos
+    case form
+      void
+
+  firm expr-source, render-minted-seed-plain(item)
+  firm parsed
+    parse
+      make token-source
+        bind file, '<host-override>'
+        bind text, '\'\{{expr-source}\}\''
 
   sift parsed.tree
     case root
-      take rebuilt-nodes
-      case is-above(rebuilt-nodes.length, 0)
-        back rebuilt-nodes.get(0)
+      take nodes
+      case is-above(nodes.length, 0)
+        sift mint-seed-node(nodes.get(0))
+          case some
+            take minted-template
+            back minted-template
+          case none
+            void
 
-  back group-node
+  firm no-node, like maybe, like node
+    make none
+  firm no-pos, like maybe, like number
+    make none
+  back
+    make minted.text
+      bind value, expr-source
+      bind span, fallback-span
+      bind node, no-node
+      bind at, no-pos
+      bind within, no-pos
 
-task is-maybe-constructor, mark private
-  mark roam
-  take one, like node
-  like boolean
+task make-minted-word, mark private
+  take text-value, like text
+  take where, like maybe, like span
+  like minted
 
-  case is-unequal(head-word(one), 'make')
-    back false
+  firm no-node, like maybe, like node
+    make none
+  firm no-pos, like maybe, like number
+    make none
 
-  firm children, node-children(one)
-  case is-below(children.length, 2)
-    back false
+  back
+    make minted.word
+      bind value, text-value
+      bind span, where
+      bind node, no-node
+      bind at, no-pos
+      bind within, no-pos
 
-  firm ctor, plain-name-word(children.get(1))
-  back or(is-equal(ctor, 'some'), is-equal(ctor, 'none'))
+task make-minted-bind, mark private
+  take key, like text
+  take val, like minted
+  take where, like maybe, like span
+  take position-index, like number
+  like minted
+
+  flex fields
+    like hash
+      like text
+      like list, like minted
+    make hash
+
+  flex name-list, like list, like minted
+    make list
+  name-list.push(make-minted-word(key, where))
+  fields.set('name', name-list)
+
+  flex seed-list, like list, like minted
+    make list
+  seed-list.push(val)
+  fields.set('seed', seed-list)
+
+  firm no-node, like maybe, like node
+    make none
+  firm no-within, like maybe, like number
+    make none
+
+  back
+    make minted.form
+      bind form, 'bind'
+      bind fields, fields
+      bind span, where
+      bind node, no-node
+      bind at, make some, bind value, position-index
+      bind within, no-within
+
+task make-minted-save, mark private
+  take key, like text
+  take val, like minted
+  take where, like maybe, like span
+  take position-index, like number
+  like minted
+
+  flex fields
+    like hash
+      like text
+      like list, like minted
+    make hash
+
+  flex name-list, like list, like minted
+    make list
+  name-list.push(make-minted-word(key, where))
+  fields.set('name', name-list)
+
+  flex seed-list, like list, like minted
+    make list
+  seed-list.push(val)
+  fields.set('seed', seed-list)
+
+  firm no-node, like maybe, like node
+    make none
+  firm no-within, like maybe, like number
+    make none
+
+  back
+    make minted.form
+      bind form, 'save'
+      bind fields, fields
+      bind span, where
+      bind node, no-node
+      bind at, make some, bind value, position-index
+      bind within, no-within
+
+task wrap-minted-some, mark private
+  take inner, like minted
+  take where, like maybe, like span
+  like minted
+
+  flex fields
+    like hash
+      like text
+      like list, like minted
+    make hash
+
+  flex name-list, like list, like minted
+    make list
+  name-list.push(make-minted-word('some', where))
+  fields.set('name', name-list)
+
+  flex bind-list, like list, like minted
+    make list
+  bind-list.push(make-minted-bind('value', inner, where, 1))
+  fields.set('bind', bind-list)
+
+  firm no-node, like maybe, like node
+    make none
+  firm no-pos, like maybe, like number
+    make none
+
+  back
+    make minted.form
+      bind form, 'make'
+      bind fields, fields
+      bind span, where
+      bind node, no-node
+      bind at, no-pos
+      bind within, no-pos
+
+task make-minted-hash, mark private
+  take entries, like list, like minted
+  take where, like maybe, like span
+  like minted
+
+  flex fields
+    like hash
+      like text
+      like list, like minted
+    make hash
+
+  flex name-list, like list, like minted
+    make list
+  name-list.push(make-minted-word('hash', where))
+  fields.set('name', name-list)
+  fields.set('save', entries)
+
+  firm no-node, like maybe, like node
+    make none
+  firm no-pos, like maybe, like number
+    make none
+
+  back
+    make minted.form
+      bind form, 'make'
+      bind fields, fields
+      bind span, where
+      bind node, no-node
+      bind at, no-pos
+      bind within, no-pos
 
 # ---- Need deduplication ----
 
@@ -2107,39 +2623,271 @@ task require-host-need, mark private
       bind name, name
       bind alias, alias
 
-# ---- Type inference and CST utilities ----
+# ---- Small minted and formatting utilities ----
 
-task infer-expression-type, mark private
-  mark roam
-  take one, like node
+task some-minted, mark private
+  take item, like minted
+  like maybe, like minted
+
+  back make some, bind value, item
+
+task maybe-text, mark private
+  take value, like maybe, like text
   like text
 
-  sift one
-    case text
-      back 'text'
-    case integer
-      back 'number'
-    case radix
-      back 'number'
-    case decimal
-      back 'float'
-    case name
-      firm word, plain-name-word(one)
-      case or(is-equal(word, 'true'), is-equal(word, 'false'))
-        back 'boolean'
-      back 'text'
-    case group
-      take nodes, name group-nodes
-      case is-equal(group-nodes.length, 1)
-        back infer-expression-type(group-nodes.get(0))
-      firm head, head-word(one)
-      case or(is-equal(head, 'not'), is-equal(head, 'and'), is-equal(head, 'or'), is-equal(head, 'is-equal'), is-equal(head, 'is-unequal'), is-equal(head, 'is-below'), is-equal(head, 'is-above'), is-equal(head, 'is-minimum'), is-equal(head, 'is-maximum'))
-        back 'boolean'
-      case or(is-equal(head, 'add'), is-equal(head, 'subtract'), is-equal(head, 'multiply'), is-equal(head, 'divide'))
-        back 'number'
-      back 'text'
+  sift value
+    case some
+      take known
+      back known
+    case none
+      back ''
+
+task minted-form-name, mark private
+  take item, like minted
+  like text
+
+  sift item
+    case form
+      take form, name form-name
+      back form-name
     miss
-      back 'text'
+      back ''
+
+task minted-span, mark private
+  take item, like minted
+  like maybe, like span
+
+  sift item
+    case word
+      take span, name item-span
+      back item-span
+    case text
+      take span, name item-span
+      back item-span
+    case number
+      take span, name item-span
+      back item-span
+    case form
+      take span, name item-span
+      back item-span
+
+task minted-at, mark private
+  take item, like minted
+  like maybe, like number
+
+  sift item
+    case word
+      take at, name item-at
+      back item-at
+    case text
+      take at, name item-at
+      back item-at
+    case number
+      take at, name item-at
+      back item-at
+    case form
+      take at, name item-at
+      back item-at
+
+task minted-within, mark private
+  take item, like minted
+  like maybe, like number
+
+  sift item
+    case word
+      take within, name item-within
+      back item-within
+    case text
+      take within, name item-within
+      back item-within
+    case number
+      take within, name item-within
+      back item-within
+    case form
+      take within, name item-within
+      back item-within
+
+task stamp-minted-position, mark private
+  take item, like minted
+  take target-at, like maybe, like number
+  take target-within, like maybe, like number
+  like minted
+
+  sift item
+    case word
+      take value, name item-value
+      take span, name item-span
+      take node, name item-node
+      back
+        make minted.word
+          bind value, item-value
+          bind span, item-span
+          bind node, item-node
+          bind at, target-at
+          bind within, target-within
+    case text
+      take value, name item-value
+      take span, name item-span
+      take node, name item-node
+      back
+        make minted.text
+          bind value, item-value
+          bind span, item-span
+          bind node, item-node
+          bind at, target-at
+          bind within, target-within
+    case number
+      take value, name item-value
+      take decimal, name item-decimal
+      take span, name item-span
+      take node, name item-node
+      back
+        make minted.number
+          bind value, item-value
+          bind decimal, item-decimal
+          bind span, item-span
+          bind node, item-node
+          bind at, target-at
+          bind within, target-within
+    case form
+      take form, name item-form
+      take fields, name item-fields
+      take span, name item-span
+      take node, name item-node
+      back
+        make minted.form
+          bind form, item-form
+          bind fields, item-fields
+          bind span, item-span
+          bind node, item-node
+          bind at, target-at
+          bind within, target-within
+
+task minted-node, mark private
+  take item, like minted
+  like maybe, like node
+
+  sift item
+    case word
+      take node, name held
+      back held
+    case text
+      take node, name held
+      back held
+    case number
+      take node, name held
+      back held
+    case form
+      take node, name held
+      back held
+
+task minted-node-or-true, mark private
+  take item, like minted
+  take fallback-span, like span
+  like node
+
+  sift minted-node(item)
+    case some
+      take raw
+      back raw
+    case none
+      back make-name-node('true', fallback-span)
+
+task minted-order-key, mark private
+  take item, like minted
+  take fallback, like number
+  like number
+
+  flex primary, fallback
+  flex secondary, 0
+
+  sift minted-within(item)
+    case some
+      take w
+      save primary, w
+      sift minted-at(item)
+        case some
+          take a
+          save secondary, a
+        case none
+          void
+    case none
+      sift minted-at(item)
+        case some
+          take a
+          save primary, a
+        case none
+          void
+
+  back add(multiply(primary, 100000), secondary)
+
+task placed-arg-order, mark private
+  take entry, like host-placed-arg
+  like number
+
+  back entry.order
+
+task is-plain-minted-text, mark private
+  take item, like minted
+  like boolean
+
+  sift item
+    case text
+      take node, name held-node
+      sift held-node
+        case some
+          take raw
+          back not(text-node-has-interpolation(raw))
+        case none
+          back true
+    miss
+      back false
+
+task text-node-has-interpolation, mark private
+  take raw, like node
+  like boolean
+
+  sift raw
+    case text
+      take parts
+      walk parts
+        take part
+        sift part
+          case interpolation
+            back true
+          miss
+            void
+      back false
+    miss
+      back false
+
+task has-empty-parens-node, mark private
+  take raw, like node
+  like boolean
+
+  sift raw
+    case name
+      take parts
+      case is-equal(parts.length, 0)
+        back false
+      firm last, parts.get(subtract(parts.length, 1))
+      sift last
+        case chunk
+          take follows
+          sift follows
+            case some
+              take kind
+              sift kind
+                case empty-parens
+                  back true
+                case paren
+                  back false
+            case none
+              back false
+        miss
+          back false
+    miss
+      back false
 
 task zero-value-for-type, mark private
   take value-type, like text
@@ -2161,86 +2909,6 @@ task boolean-word, mark private
   case value
     back 'true'
   back 'false'
-
-task render-type-clause, mark private
-  mark roam
-  take like-group, like node
-  like text
-
-  firm children, node-children(like-group)
-  case is-below(children.length, 2)
-    back 'text'
-
-  flex parts, like list, like text
-    make list
-  flex index, 1
-
-  walk case, is-below(index, children.length)
-    firm part, children.get(index)
-    fork
-      case is-equal(head-word(part), 'like')
-        parts.push('like {render-type-clause(part)}')
-      miss
-        parts.push(render-head(part))
-    save index, add(index, 1)
-
-  back join(parts, ', ')
-
-task render-expression-source, mark private
-  mark roam
-  take one, like node
-  like text
-
-  sift one
-    case name
-      take parts
-      firm base-text, render-head(one)
-      case has-empty-parens-tail(parts)
-        back '{base-text}()'
-      back base-text
-
-    case group
-      take nodes, name group-nodes
-      case is-equal(group-nodes.length, 0)
-        back ''
-      case is-equal(group-nodes.length, 1)
-        back render-expression-source(group-nodes.get(0))
-
-      firm head-text, render-head(group-nodes.get(0))
-      flex rest, like list, like text
-        make list
-      flex index, 1
-      walk case, is-below(index, group-nodes.length)
-        rest.push(render-expression-source(group-nodes.get(index)))
-        save index, add(index, 1)
-      back '{head-text}({join(rest, ', ')})'
-
-    miss
-      back render-head(one)
-
-task has-empty-parens-tail, mark private
-  take parts, like list, like node
-  like boolean
-
-  case is-equal(parts.length, 0)
-    back false
-
-  firm last, parts.get(subtract(parts.length, 1))
-  sift last
-    case chunk
-      take follows
-      sift follows
-        case some
-          take kind
-          sift kind
-            case empty-parens
-              back true
-            case paren
-              back false
-        case none
-          back false
-    miss
-      back false
 
 task quote-term-string, mark private
   take raw, like text
@@ -2277,225 +2945,6 @@ task quote-term-string, mark private
   pieces.push('\'')
   back join(pieces, '')
 
-task node-children, mark private
-  take one, like node
-  like list, like node
-
-  sift one
-    case group
-      take nodes, name kids
-      back kids
-    miss
-      flex empty, like list, like node
-        make list
-      back empty
-
-task is-group-node, mark private
-  take one, like node
-  like boolean
-
-  sift one
-    case group
-      back true
-    miss
-      back false
-
-task is-text-node, mark private
-  take one, like node
-  like boolean
-
-  sift one
-    case text
-      back true
-    miss
-      back false
-
-task is-plain-text-node, mark private
-  take one, like node
-  like boolean
-
-  sift one
-    case text
-      take parts
-      walk parts
-        take part
-        sift part
-          case chunk
-            void
-          miss
-            back false
-      back true
-    miss
-      back false
-
-task extract-text-content, mark private
-  mark roam
-  take one, like node
-  like text
-
-  sift one
-    case text
-      take parts
-      flex pieces, like list, like text
-        make list
-      walk parts
-        take part
-        sift part
-          case chunk
-            take text, name chunk-text
-            pieces.push(chunk-text)
-          miss
-            void
-      back unescape-text(join(pieces, ''))
-    case name
-      back plain-name-word(one)
-    case group
-      take nodes, name group-nodes
-      case is-equal(group-nodes.length, 1)
-        back extract-text-content(group-nodes.get(0))
-      back ''
-    miss
-      back ''
-
-task plain-name-word, mark private
-  mark roam
-  take one, like node
-  like text
-
-  sift one
-    case name
-      take parts
-      case is-unequal(parts.length, 1)
-        back ''
-      firm first, parts.get(0)
-      sift first
-        case chunk
-          take text, name chunk-text
-          back chunk-text
-        miss
-          back ''
-    case group
-      take nodes, name group-nodes
-      case is-equal(group-nodes.length, 1)
-        back plain-name-word(group-nodes.get(0))
-      back ''
-    miss
-      back ''
-
-task head-word, mark private
-  mark roam
-  take one, like node
-  like text
-
-  sift one
-    case group
-      take nodes, name group-nodes
-      case is-equal(group-nodes.length, 0)
-        back ''
-      back plain-name-word(group-nodes.get(0))
-    case name
-      back plain-name-word(one)
-    miss
-      back ''
-
-task call-target-suffix, mark private
-  take one, like node
-  like text
-
-  sift one
-    case name
-      take parts
-      case is-equal(parts.length, 0)
-        back ''
-      firm last, parts.get(subtract(parts.length, 1))
-      sift last
-        case chunk
-          take text, name chunk-text
-          back chunk-text
-        miss
-          back ''
-    miss
-      back ''
-
-task zero-span, mark private
-  like span
-
-  firm origin
-    make position
-      bind line, 0
-      bind column, 0
-
-  back
-    make span
-      bind start, origin
-      bind end, origin
-
-task head-span, mark private
-  mark roam
-  take one, like node
-  like maybe, like span
-
-  sift one
-    case group
-      take nodes, name group-nodes
-      walk group-nodes
-        take child
-        sift head-span(child)
-          case some
-            take found
-            back make some, bind value, found
-          case none
-            void
-      back make none
-    case name
-      take parts
-      walk parts
-        take part
-        sift head-span(part)
-          case some
-            take found
-            back make some, bind value, found
-          case none
-            void
-      back make none
-    case text
-      take parts
-      walk parts
-        take part
-        sift head-span(part)
-          case some
-            take found
-            back make some, bind value, found
-          case none
-            void
-      back make none
-    case chunk
-      take span, name chunk-span
-      back make some, bind value, chunk-span
-    case integer
-      take span, name integer-span
-      back make some, bind value, integer-span
-    case decimal
-      take span, name decimal-span
-      back make some, bind value, decimal-span
-    case radix
-      take span, name radix-span
-      back make some, bind value, radix-span
-    case interpolation
-      back make none
-
-task node-span, mark private
-  mark roam
-  take one, like node
-  like span
-
-  sift head-span(one)
-    case some
-      take found
-      back found
-    case none
-      back zero-span()
-
 task make-name-node, mark private
   take word, like text
   take where, like span
@@ -2504,43 +2953,11 @@ task make-name-node, mark private
   flex parts, like list, like node
     make list
   parts.push
-    make chunk
+    make node.chunk
       bind text, word
       bind span, where
       bind follows, make none
 
   back
-    make name
+    make node.name
       bind parts, parts
-
-task make-text-node, mark private
-  take content, like text
-  take where, like span
-  like node
-
-  flex parts, like list, like node
-    make list
-  parts.push
-    make chunk
-      bind text, content
-      bind span, where
-      bind follows, make none
-
-  back
-    make text
-      bind parts, parts
-      bind raw, make none
-      bind scope, make none
-      bind comments, make none
-      bind span, make some, bind value, where
-
-task make-group-node, mark private
-  take children, like list, like node
-  like node
-
-  back
-    make group
-      bind nodes, children
-      bind optional, make none
-      bind comments, make none
-      bind trailing-comments, make none
