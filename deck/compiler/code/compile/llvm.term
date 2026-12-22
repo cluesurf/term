@@ -90,16 +90,30 @@ form llvm-record-layout
   link name, like text
   link struct-type, like text
   link is-tagged, like boolean
+  link is-sole, like boolean
+    fall false
+  link is-shared, like boolean
+    fall false
   link word-count, like number
   link slot-types, like list, like text
   link fields, like list, like llvm-field-layout
   link variants, like list, like llvm-variant-layout
 
+form llvm-noalias-param
+  link function-name, like text
+  link parameter-name, like text
+  link is-noalias, like boolean
+  link is-readonly, like boolean
+
 form llvm-function-signature
   link name, like text
   link parameter-names, like list, like text
   link parameter-types, like list, like text
+  link parameter-by-pointer, like list, like boolean
+  link parameter-noalias, like list, like boolean
+  link parameter-readonly, like list, like boolean
   link result-type, like text
+  link result-is-sole, like boolean
   link uses-sret, like boolean
 
 form llvm-local-binding
@@ -131,6 +145,21 @@ form llvm-module-state, mark shared
     like hash
       like text
       like number
+
+  link struct-sole
+    like hash
+      like text
+      like boolean
+
+  link struct-shared
+    like hash
+      like text
+      like boolean
+
+  link noalias-overrides
+    like hash
+      like text
+      like llvm-noalias-param
 
   link unsupported-records
     like hash
@@ -992,6 +1021,8 @@ task register-llvm-records, mark private
               bind name, name
               bind struct-type, struct-type
               bind is-tagged, is-above(variants.length, 0)
+              bind is-sole, sole
+              bind is-shared, shared
               bind word-count, words
               bind slot-types, make list
               bind fields, make list
@@ -1000,6 +1031,8 @@ task register-llvm-records, mark private
           state.records.set(name, placeholder)
           state.record-order.push(name)
           state.struct-words.set(struct-type, words)
+          state.struct-sole.set(struct-type, sole)
+          state.struct-shared.set(struct-type, shared)
 
           flex pre-tag, 0
 
@@ -1071,6 +1104,8 @@ task register-llvm-records, mark private
                   bind name, name
                   bind struct-type, struct-type
                   bind is-tagged, false
+                  bind is-sole, sole
+                  bind is-shared, shared
                   bind word-count, words
                   bind slot-types, slot-types
                   bind fields, field-layouts
@@ -1147,6 +1182,8 @@ task register-llvm-records, mark private
                   bind name, name
                   bind struct-type, struct-type
                   bind is-tagged, true
+                  bind is-sole, sole
+                  bind is-shared, shared
                   bind word-count, words
                   bind slot-types, slot-types
                   bind fields, make list
@@ -1155,6 +1192,91 @@ task register-llvm-records, mark private
               state.records.set(name, layout)
 
       miss flex idle, 0
+
+task llvm-param-is-mutated
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take target-name, like text
+  like boolean
+
+  walk statements
+    take current
+
+    sift current
+      case assign
+        take target
+
+        sift target
+          case variable
+            take name, name assigned-name
+
+            case is-equal(assigned-name, target-name)
+              back true
+
+          case member
+            take target, name member-target
+
+            sift member-target
+              case variable
+                take name, name root-name
+
+                case is-equal(root-name, target-name)
+                  back true
+
+              miss turn next
+
+          miss turn next
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          case llvm-param-is-mutated(branch.body, target-name)
+            back true
+
+        sift otherwise
+          case some
+            take fallback
+
+            case llvm-param-is-mutated(fallback, target-name)
+              back true
+
+          case none
+            turn next
+
+      case while
+        take body
+
+        case llvm-param-is-mutated(body, target-name)
+          back true
+
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+
+          case llvm-param-is-mutated(arm.body, target-name)
+            back true
+
+        sift otherwise
+          case some
+            take fallback
+
+            case llvm-param-is-mutated(fallback, target-name)
+              back true
+
+          case none
+            turn next
+
+      miss turn next
+
+  back false
 
 task register-llvm-functions, mark private
   take program, like list, like statement
@@ -1174,6 +1296,9 @@ task register-llvm-functions, mark private
           miss
             flex parameter-names, make list
             flex parameter-types, make list
+            flex parameter-by-pointer, make list
+            flex parameter-noalias, make list
+            flex parameter-readonly, make list
             flex signature-valid, true
 
             walk params
@@ -1192,6 +1317,38 @@ task register-llvm-functions, mark private
                 case some
                   take param-ir-type
                   parameter-types.push(param-ir-type)
+
+                  firm is-sole-struct
+                    state.struct-sole.get-or(param-ir-type, false)
+
+                  firm is-shared-struct
+                    state.struct-shared.get-or(param-ir-type, false)
+
+                  firm override-key, '{name}:{parameter.name}'
+                  flex by-pointer, false
+                  flex is-noalias, false
+                  flex is-readonly, false
+
+                  fork
+                    case is-sole-struct
+                      save by-pointer, true
+                      save is-noalias, true
+                      save is-readonly, not(llvm-param-is-mutated(body, parameter.name))
+                    case state.noalias-overrides.has(override-key)
+                      firm override, state.noalias-overrides.get(override-key)
+                      save by-pointer, true
+
+                      # Never emit `noalias` on an explicitly `mark shared` record.
+                      save is-noalias
+                        and(override.is-noalias, not(is-shared-struct))
+
+                      save is-readonly, override.is-readonly
+                    miss
+                      flex idle, 0
+
+                  parameter-by-pointer.push(by-pointer)
+                  parameter-noalias.push(is-noalias)
+                  parameter-readonly.push(is-readonly)
                 case none
                   save signature-valid, false
 
@@ -1212,13 +1369,18 @@ task register-llvm-functions, mark private
 
             case signature-valid
               firm uses-sret, struct-needs-sret(resolved-result, state)
+              firm result-is-sole, state.struct-sole.get-or(resolved-result, false)
 
               firm signature
                 make llvm-function-signature
                   bind name, name
                   bind parameter-names, parameter-names
                   bind parameter-types, parameter-types
+                  bind parameter-by-pointer, parameter-by-pointer
+                  bind parameter-noalias, parameter-noalias
+                  bind parameter-readonly, parameter-readonly
                   bind result-type, resolved-result
+                  bind result-is-sole, result-is-sole
                   bind uses-sret, uses-sret
 
               state.functions.set(name, signature)
@@ -2021,14 +2183,70 @@ task emit-llvm-expression
                 save sret-slot, fresh-register(context, 'sret.slot')
 
                 emit-alloca(context, sret-slot, signature.result-type)
-                formatted-arguments.push 'ptr sret({signature.result-type}) align 8 {sret-slot}'
+
+                fork
+                  case signature.result-is-sole
+                    formatted-arguments.push 'ptr noalias sret({signature.result-type}) align 8 {sret-slot}'
+                  miss
+                    formatted-arguments.push 'ptr sret({signature.result-type}) align 8 {sret-slot}'
+
+              flex used-pointer-slots
+                like hash
+                  like text
+                  like boolean
+                make hash
+
+              flex call-arg-index, 0
 
               walk call-args
                 take argument
 
-                firm evaluated, emit-llvm-expression(context, argument)
+                flex pass-by-ptr, false
 
-                formatted-arguments.push('{evaluated.ir-type} {evaluated.register}')
+                case is-below(call-arg-index, signature.parameter-by-pointer.length)
+                  save pass-by-ptr, signature.parameter-by-pointer.get(call-arg-index)
+
+                fork
+                  case pass-by-ptr
+                    firm expected-ir-type, signature.parameter-types.get(call-arg-index)
+                    flex direct-slot, ''
+
+                    sift argument
+                      case variable
+                        take name, name arg-var-name
+
+                        case context.locals.has(arg-var-name)
+                          firm arg-binding, context.locals.get(arg-var-name)
+
+                          case
+                            and
+                              is-equal(arg-binding.ir-type, expected-ir-type)
+                              not(used-pointer-slots.has(arg-binding.slot-register))
+
+                            save direct-slot, arg-binding.slot-register
+                            used-pointer-slots.set(arg-binding.slot-register, true)
+
+                      miss flex idle, 0
+
+                    fork
+                      case is-unequal(direct-slot, '')
+                        formatted-arguments.push('ptr {direct-slot}')
+                      miss
+                        firm evaluated, emit-llvm-expression(context, argument)
+                        firm arg-slot, fresh-register(context, 'arg.slot')
+
+                        emit-alloca(context, arg-slot, evaluated.ir-type)
+
+                        emit-line context
+                          '  store {evaluated.ir-type} {evaluated.register}, ptr {arg-slot}'
+
+                        formatted-arguments.push('ptr {arg-slot}')
+                  miss
+                    firm evaluated, emit-llvm-expression(context, argument)
+
+                    formatted-arguments.push('{evaluated.ir-type} {evaluated.register}')
+
+                save call-arg-index, add(call-arg-index, 1)
 
               firm argument-list, join(formatted-arguments, ', ')
               firm target-name, llvm-identifier(signature.name)
@@ -2988,12 +3206,13 @@ task emit-llvm-statements, mark private
 
     emit-llvm-statement(context, current)
 
-# Emit standalone SSA LLVM IR (`.ll`) for `input` targeting
-# `target-name` (`aarch64-apple-macosx`,
-# `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, or
-# `x86_64-pc-windows-msvc`).
-task emit-llvm-ir-for-target
+# Emit standalone SSA LLVM IR (`.ll`) with explicit Fortran-grade
+# `noalias` parameter contracts (`noalias-params`) plus automatic
+# `noalias` emission for `mark sole` exclusive record parameters
+# and `mark sole` `sret` return slots.
+task emit-llvm-ir-with-noalias-for-target
   take input, like list, like statement
+  take noalias-params, like list, like llvm-noalias-param
   take gaps, like list, like fragment-gap
     fall make list
   take target-name, like text
@@ -3002,6 +3221,17 @@ task emit-llvm-ir-for-target
 
   firm program, monomorphize(input)
 
+  flex override-map
+    like hash
+      like text
+      like llvm-noalias-param
+    make hash
+
+  walk noalias-params
+    take item
+
+    override-map.set('{item.function-name}:{item.parameter-name}', item)
+
   firm state
     make llvm-module-state
       bind gaps, gaps
@@ -3009,6 +3239,9 @@ task emit-llvm-ir-for-target
       bind records, make hash
       bind record-order, make list
       bind struct-words, make hash
+      bind struct-sole, make hash
+      bind struct-shared, make hash
+      bind noalias-overrides, override-map
       bind unsupported-records, make hash
       bind variants, make hash
       bind functions, make hash
@@ -3062,7 +3295,11 @@ task emit-llvm-ir-for-target
           flex header-parameters, make list
 
           case signature.uses-sret
-            header-parameters.push 'ptr sret({signature.result-type}) align 8 %return.slot'
+            fork
+              case signature.result-is-sole
+                header-parameters.push 'ptr noalias sret({signature.result-type}) align 8 %return.slot'
+              miss
+                header-parameters.push 'ptr sret({signature.result-type}) align 8 %return.slot'
 
           flex parameter-index, 0
 
@@ -3071,8 +3308,23 @@ task emit-llvm-ir-for-target
 
             firm parameter-type, signature.parameter-types.get(parameter-index)
             firm safe-name, llvm-identifier(parameter-name)
+            firm by-ptr, signature.parameter-by-pointer.get(parameter-index)
+            firm is-noalias, signature.parameter-noalias.get(parameter-index)
+            firm is-readonly, signature.parameter-readonly.get(parameter-index)
 
-            header-parameters.push('{parameter-type} %{safe-name}')
+            fork
+              case by-ptr
+                fork
+                  case and(is-noalias, is-readonly)
+                    header-parameters.push('ptr noalias readonly align 8 %{safe-name}')
+                  case is-noalias
+                    header-parameters.push('ptr noalias align 8 %{safe-name}')
+                  case is-readonly
+                    header-parameters.push('ptr readonly align 8 %{safe-name}')
+                  miss
+                    header-parameters.push('ptr align 8 %{safe-name}')
+              miss
+                header-parameters.push('{parameter-type} %{safe-name}')
 
             save parameter-index, add(parameter-index, 1)
 
@@ -3090,20 +3342,32 @@ task emit-llvm-ir-for-target
 
             firm parameter-type, signature.parameter-types.get(slot-index)
             firm safe-name, llvm-identifier(parameter-name)
-            firm slot-register, '%{safe-name}.addr'
+            firm by-ptr, signature.parameter-by-pointer.get(slot-index)
 
-            emit-alloca(context, slot-register, parameter-type)
+            fork
+              case by-ptr
+                firm direct-binding
+                  make llvm-local-binding
+                    bind name, parameter-name
+                    bind slot-register, '%{safe-name}'
+                    bind ir-type, parameter-type
 
-            emit-line context
-              '  store {parameter-type} %{safe-name}, ptr {slot-register}'
+                context.locals.set(parameter-name, direct-binding)
+              miss
+                firm slot-register, '%{safe-name}.addr'
 
-            firm parameter-binding
-              make llvm-local-binding
-                bind name, parameter-name
-                bind slot-register, slot-register
-                bind ir-type, parameter-type
+                emit-alloca(context, slot-register, parameter-type)
 
-            context.locals.set(parameter-name, parameter-binding)
+                emit-line context
+                  '  store {parameter-type} %{safe-name}, ptr {slot-register}'
+
+                firm parameter-binding
+                  make llvm-local-binding
+                    bind name, parameter-name
+                    bind slot-register, slot-register
+                    bind ir-type, parameter-type
+
+                context.locals.set(parameter-name, parameter-binding)
 
             save slot-index, add(slot-index, 1)
 
@@ -3216,6 +3480,44 @@ task emit-llvm-ir-for-target
 
   firm body-text, join(definitions, '\n\n')
   back '{banner}{header}\n{body-text}\n'
+
+# Emit standalone SSA LLVM IR (`.ll`) for `input` with explicit
+# `noalias` parameter contracts targeting `aarch64-apple-macosx`.
+task emit-llvm-ir-with-noalias
+  take input, like list, like statement
+  take noalias-params, like list, like llvm-noalias-param
+  take gaps, like list, like fragment-gap
+    fall make list
+  like text
+
+  back
+    emit-llvm-ir-with-noalias-for-target
+      bind input, input
+      bind noalias-params, noalias-params
+      bind gaps, gaps
+      bind target-name, 'aarch64-apple-macosx'
+
+# Emit standalone SSA LLVM IR (`.ll`) for `input` targeting
+# `target-name` (`aarch64-apple-macosx`,
+# `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, or
+# `x86_64-pc-windows-msvc`).
+task emit-llvm-ir-for-target
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+  take target-name, like text
+    fall 'aarch64-apple-macosx'
+  like text
+
+  flex empty-noalias, like list, like llvm-noalias-param
+    make list
+
+  back
+    emit-llvm-ir-with-noalias-for-target
+      bind input, input
+      bind noalias-params, empty-noalias
+      bind gaps, gaps
+      bind target-name, target-name
 
 # Emit standalone SSA LLVM IR (`.ll`) for `input` using the
 # default `aarch64-apple-macosx` target header.

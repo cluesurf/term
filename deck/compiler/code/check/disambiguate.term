@@ -43,6 +43,7 @@ load @term/base/ordering
 
 load @term/base/text
   find split
+  find starts-with
   find ends-with
 
 load ../parser/diagnostic
@@ -51,6 +52,13 @@ load ../parser/diagnostic
   find diagnostic-input
   find marker
   find span
+
+load ../compile/lace/form
+  find lace-declaration
+  find lace-expression
+  find lace-match-arm
+  find lace-step
+  find lace-template-part
 
 load ../compile/node
   find closure-param
@@ -897,12 +905,14 @@ task walk-expression
                   save node.callee, called
 
               save node.args, walk-list(state, args)
+              save node.lace-into, walk-maybe(state, lace-into)
               back node
 
         miss flex nothing, 0
 
       save node.callee, walk-expression(state, callee)
       save node.args, walk-list(state, args)
+      save node.lace-into, walk-maybe(state, lace-into)
 
       sift into
         case some
@@ -1077,6 +1087,350 @@ task walk-function-params
     push(out, param)
 
   back out
+
+task walk-lace-expressions
+  take state, like walk-state
+  take values, like list, like lace-expression
+  take at, like span
+  like list, like lace-expression
+  mark private
+
+  flex out, make list
+
+  walk values
+    take item
+    out.push(walk-lace-expression(state, item, at))
+
+  back out
+
+task walk-lace-expression
+  take state, like walk-state
+  take node, like lace-expression
+  take at, like span
+  like lace-expression
+  mark private
+
+  flex refs, reference-mode(state)
+
+  sift node
+    case variable-read
+      take name
+      take value-type
+
+      case refs
+        firm renamed, bound-name(state, name, -1, '', at, true)
+
+        case is-unequal(renamed, '')
+          back
+            make lace-expression.variable-read
+              bind name, renamed
+              bind value-type, value-type
+
+      back node
+    case field-read
+      take owner
+      take path
+      take value-type
+
+      case refs
+        firm renamed, bound-name(state, owner, -1, '', at, true)
+
+        case is-unequal(renamed, '')
+          back
+            make lace-expression.field-read
+              bind owner, renamed
+              bind path, path
+              bind value-type, value-type
+
+      back node
+    case call-expression
+      take callee
+      take arguments
+      take value-type
+      flex next-callee, callee
+
+      case and(refs, not(starts-with(callee, '__method:')))
+        firm renamed, bound-name(state, callee, arguments.length, '', at, true)
+
+        case is-unequal(renamed, '')
+          save next-callee, renamed
+
+      firm next-arguments, walk-lace-expressions(state, arguments, at)
+
+      back
+        make lace-expression.call-expression
+          bind callee, next-callee
+          bind arguments, next-arguments
+          bind value-type, value-type
+    case binary-expression
+      take operator
+      take operands
+      take value-type
+      firm next-operands, walk-lace-expressions(state, operands, at)
+
+      back
+        make lace-expression.binary-expression
+          bind operator, operator
+          bind operands, next-operands
+          bind value-type, value-type
+    miss
+      back node
+
+task walk-lace-steps
+  take state, like walk-state
+  take steps, like list, like lace-step
+  take at, like span
+  like list, like lace-step
+  mark private
+
+  flex out, make list
+  flex block-locals, like list, like text
+    make list
+
+  walk steps
+    take step
+
+    sift step
+      case emit-template
+        take parts
+        flex next-parts, make list
+
+        walk parts
+          take part
+
+          sift part
+            case expression-part
+              take value
+              next-parts.push
+                make lace-template-part.expression-part
+                  bind value, walk-lace-expression(state, value, at)
+            miss
+              next-parts.push(part)
+
+        out.push
+          make lace-step.emit-template
+            bind parts, next-parts
+      case emit-expression
+        take value
+        out.push
+          make lace-step.emit-expression
+            bind value, walk-lace-expression(state, value, at)
+      case emit-indent
+        take body
+        out.push
+          make lace-step.emit-indent
+            bind body, walk-lace-steps(state, body, at)
+      case emit-group
+        take body
+        out.push
+          make lace-step.emit-group
+            bind body, walk-lace-steps(state, body, at)
+      case emit-pad
+        take fill
+        take width
+        take value
+        out.push
+          make lace-step.emit-pad
+            bind fill, fill
+            bind width, width
+            bind value, walk-lace-expression(state, value, at)
+      case emit-call
+        take target
+        take arguments
+        flex next-target, target
+
+        case reference-mode(state)
+          firm renamed, bound-name(state, target, arguments.length, '', at, true)
+
+          case is-unequal(renamed, '')
+            save next-target, renamed
+
+        out.push
+          make lace-step.emit-call
+            bind target, next-target
+            bind arguments, walk-lace-expressions(state, arguments, at)
+      case emit-bytes-expression
+        take value
+        out.push
+          make lace-step.emit-bytes-expression
+            bind value, walk-lace-expression(state, value, at)
+      case emit-utf8
+        take value
+        out.push
+          make lace-step.emit-utf8
+            bind value, walk-lace-expression(state, value, at)
+      case emit-integer
+        take kind
+        take value
+        out.push
+          make lace-step.emit-integer
+            bind kind, kind
+            bind value, walk-lace-expression(state, value, at)
+      case emit-span
+        take kind
+        take body
+        out.push
+          make lace-step.emit-span
+            bind kind, kind
+            bind body, walk-lace-steps(state, body, at)
+      case walk-step
+        take collection
+        take item-name
+        take separator
+        take body
+        firm next-collection, walk-lace-expression(state, collection, at)
+        flex loop-locals, like list, like text
+          make list
+        loop-locals.push(item-name)
+        enter-locals(state, loop-locals)
+        firm next-body, walk-lace-steps(state, body, at)
+        leave-locals(state, loop-locals)
+
+        out.push
+          make lace-step.walk-step
+            bind collection, next-collection
+            bind item-name, item-name
+            bind separator, separator
+            bind body, next-body
+      case fork-step
+        take condition
+        take hold-body
+        take miss-body
+        out.push
+          make lace-step.fork-step
+            bind condition, walk-lace-expression(state, condition, at)
+            bind hold-body, walk-lace-steps(state, hold-body, at)
+            bind miss-body, walk-lace-steps(state, miss-body, at)
+      case sift-step
+        take subject
+        take arms
+        take fallback
+        firm next-subject, walk-lace-expression(state, subject, at)
+        flex next-arms, make list
+
+        walk arms
+          take arm
+          flex arm-locals, like list, like text
+            make list
+
+          case is-unequal(arm.binding, '')
+            arm-locals.push(arm.binding)
+
+          walk arm.field-bindings
+            take field-binding
+            arm-locals.push(field-binding.alias)
+
+          enter-locals(state, arm-locals)
+          firm next-arm-body, walk-lace-steps(state, arm.body, at)
+          leave-locals(state, arm-locals)
+
+          next-arms.push
+            make lace-match-arm
+              bind tag, arm.tag
+              bind binding, arm.binding
+              bind body, next-arm-body
+              bind field-bindings, arm.field-bindings
+              bind is-literal, arm.is-literal
+
+        out.push
+          make lace-step.sift-step
+            bind subject, next-subject
+            bind arms, next-arms
+            bind fallback, walk-lace-steps(state, fallback, at)
+      case meet-step
+        take condition
+        take body
+        out.push
+          make lace-step.meet-step
+            bind condition, walk-lace-expression(state, condition, at)
+            bind body, walk-lace-steps(state, body, at)
+      case bind-local
+        take name
+        take mutable
+        take value
+        firm next-value, walk-lace-expression(state, value, at)
+
+        case is-unequal(name, '')
+          flex one-local, like list, like text
+            make list
+          one-local.push(name)
+          enter-locals(state, one-local)
+          block-locals.push(name)
+
+        out.push
+          make lace-step.bind-local
+            bind name, name
+            bind mutable, mutable
+            bind value, next-value
+      case save-local
+        take name
+        take value
+        out.push
+          make lace-step.save-local
+            bind name, name
+            bind value, walk-lace-expression(state, value, at)
+      case call-void
+        take callee
+        take arguments
+        flex next-callee, callee
+
+        case and(reference-mode(state), not(starts-with(callee, '__method:')))
+          firm renamed, bound-name(state, callee, arguments.length, '', at, true)
+
+          case is-unequal(renamed, '')
+            save next-callee, renamed
+
+        out.push
+          make lace-step.call-void
+            bind callee, next-callee
+            bind arguments, walk-lace-expressions(state, arguments, at)
+      case capture-offset
+        take name
+        take push-into
+        flex next-push, push-into
+
+        sift push-into
+          case some
+            take target-list
+
+            case reference-mode(state)
+              firm renamed, bound-name(state, target-list, -1, '', at, true)
+
+              case is-unequal(renamed, '')
+                save next-push, make some, renamed
+          case none
+            flex nothing, 0
+
+        case is-unequal(name, '')
+          flex one-local, like list, like text
+            make list
+          one-local.push(name)
+          enter-locals(state, one-local)
+          block-locals.push(name)
+
+        out.push
+          make lace-step.capture-offset
+            bind name, name
+            bind push-into, next-push
+      miss
+        out.push(step)
+
+  leave-locals(state, block-locals)
+  back out
+
+task walk-lace-declaration
+  take state, like walk-state
+  take declaration, like lace-declaration
+  take at, like span
+  like lace-declaration
+  mark private
+
+  back
+    make lace-declaration
+      bind name, declaration.name
+      bind mode, declaration.mode
+      bind parameters, declaration.parameters
+      bind body, walk-lace-steps(state, declaration.body, at)
 
 task walk-statement
   take state, like walk-state
@@ -1291,6 +1645,15 @@ task walk-statement
           save node.must, must-out
 
       save node.down, walk-maybe(state, down)
+
+      sift lace-spec
+        case some
+          take decl
+          firm rewritten-lace, walk-lace-declaration(state, decl, statement-span(node))
+          save node.lace-spec, make some, rewritten-lace
+        case none
+          flex nothing, 0
+
       leave-locals(state, task-params)
 
     case record-type
@@ -1719,6 +2082,19 @@ task renamed-statement
       save one.name, name-to
     case function
       save one.name, name-to
+
+      sift lace-spec
+        case some
+          take decl
+          firm renamed-lace
+            make lace-declaration
+              bind name, name-to
+              bind mode, decl.mode
+              bind parameters, decl.parameters
+              bind body, decl.body
+          save one.lace-spec, make some, renamed-lace
+        case none
+          flex nothing, 0
     case
       bind
       save one.name, name-to
@@ -4429,6 +4805,14 @@ task arity-expression
         case call
           save node.callee, arity-expression(arity-of, callee)
           save node.args, arity-list(arity-of, args)
+
+          sift lace-into
+            case some
+              take writer
+              firm written-writer, arity-expression(arity-of, writer)
+              save node.lace-into, make some, written-writer
+            case none
+              flex nothing, 0
         miss flex nothing, 0
 
     case binary
@@ -4728,6 +5112,239 @@ task arity-block
 
   back out
 
+task arity-lace-expressions
+  take arity-of, like arity-state
+  take values, like list, like lace-expression
+  like list, like lace-expression
+  mark private
+
+  flex out, make list
+
+  walk values
+    take item
+    out.push(arity-lace-expression(arity-of, item))
+
+  back out
+
+task arity-lace-expression
+  take arity-of, like arity-state
+  take node, like lace-expression
+  like lace-expression
+  mark private
+
+  sift node
+    case call-expression
+      take callee
+      take arguments
+      take value-type
+      flex next-callee, callee
+
+      case and(not(starts-with(callee, '__method:')), arity-of.overloaded-set.has(callee))
+        save next-callee, target-of(arity-of, callee, arguments.length)
+
+      back
+        make lace-expression.call-expression
+          bind callee, next-callee
+          bind arguments, arity-lace-expressions(arity-of, arguments)
+          bind value-type, value-type
+    case binary-expression
+      take operator
+      take operands
+      take value-type
+
+      back
+        make lace-expression.binary-expression
+          bind operator, operator
+          bind operands, arity-lace-expressions(arity-of, operands)
+          bind value-type, value-type
+    miss
+      back node
+
+task arity-lace-steps
+  take arity-of, like arity-state
+  take steps, like list, like lace-step
+  like list, like lace-step
+  mark private
+
+  flex out, make list
+
+  walk steps
+    take step
+
+    sift step
+      case emit-template
+        take parts
+        flex next-parts, make list
+
+        walk parts
+          take part
+
+          sift part
+            case expression-part
+              take value
+              next-parts.push
+                make lace-template-part.expression-part
+                  bind value, arity-lace-expression(arity-of, value)
+            miss
+              next-parts.push(part)
+
+        out.push
+          make lace-step.emit-template
+            bind parts, next-parts
+      case emit-expression
+        take value
+        out.push
+          make lace-step.emit-expression
+            bind value, arity-lace-expression(arity-of, value)
+      case emit-indent
+        take body
+        out.push
+          make lace-step.emit-indent
+            bind body, arity-lace-steps(arity-of, body)
+      case emit-group
+        take body
+        out.push
+          make lace-step.emit-group
+            bind body, arity-lace-steps(arity-of, body)
+      case emit-pad
+        take fill
+        take width
+        take value
+        out.push
+          make lace-step.emit-pad
+            bind fill, fill
+            bind width, width
+            bind value, arity-lace-expression(arity-of, value)
+      case emit-call
+        take target
+        take arguments
+        flex next-target, target
+
+        case arity-of.overloaded-set.has(target)
+          save next-target, target-of(arity-of, target, arguments.length)
+
+        out.push
+          make lace-step.emit-call
+            bind target, next-target
+            bind arguments, arity-lace-expressions(arity-of, arguments)
+      case emit-bytes-expression
+        take value
+        out.push
+          make lace-step.emit-bytes-expression
+            bind value, arity-lace-expression(arity-of, value)
+      case emit-utf8
+        take value
+        out.push
+          make lace-step.emit-utf8
+            bind value, arity-lace-expression(arity-of, value)
+      case emit-integer
+        take kind
+        take value
+        out.push
+          make lace-step.emit-integer
+            bind kind, kind
+            bind value, arity-lace-expression(arity-of, value)
+      case emit-span
+        take kind
+        take body
+        out.push
+          make lace-step.emit-span
+            bind kind, kind
+            bind body, arity-lace-steps(arity-of, body)
+      case walk-step
+        take collection
+        take item-name
+        take separator
+        take body
+        out.push
+          make lace-step.walk-step
+            bind collection, arity-lace-expression(arity-of, collection)
+            bind item-name, item-name
+            bind separator, separator
+            bind body, arity-lace-steps(arity-of, body)
+      case fork-step
+        take condition
+        take hold-body
+        take miss-body
+        out.push
+          make lace-step.fork-step
+            bind condition, arity-lace-expression(arity-of, condition)
+            bind hold-body, arity-lace-steps(arity-of, hold-body)
+            bind miss-body, arity-lace-steps(arity-of, miss-body)
+      case sift-step
+        take subject
+        take arms
+        take fallback
+        flex next-arms, make list
+
+        walk arms
+          take arm
+          next-arms.push
+            make lace-match-arm
+              bind tag, arm.tag
+              bind binding, arm.binding
+              bind body, arity-lace-steps(arity-of, arm.body)
+              bind field-bindings, arm.field-bindings
+              bind is-literal, arm.is-literal
+
+        out.push
+          make lace-step.sift-step
+            bind subject, arity-lace-expression(arity-of, subject)
+            bind arms, next-arms
+            bind fallback, arity-lace-steps(arity-of, fallback)
+      case meet-step
+        take condition
+        take body
+        out.push
+          make lace-step.meet-step
+            bind condition, arity-lace-expression(arity-of, condition)
+            bind body, arity-lace-steps(arity-of, body)
+      case bind-local
+        take name
+        take mutable
+        take value
+        out.push
+          make lace-step.bind-local
+            bind name, name
+            bind mutable, mutable
+            bind value, arity-lace-expression(arity-of, value)
+      case save-local
+        take name
+        take value
+        out.push
+          make lace-step.save-local
+            bind name, name
+            bind value, arity-lace-expression(arity-of, value)
+      case call-void
+        take callee
+        take arguments
+        flex next-callee, callee
+
+        case and(not(starts-with(callee, '__method:')), arity-of.overloaded-set.has(callee))
+          save next-callee, target-of(arity-of, callee, arguments.length)
+
+        out.push
+          make lace-step.call-void
+            bind callee, next-callee
+            bind arguments, arity-lace-expressions(arity-of, arguments)
+      miss
+        out.push(step)
+
+  back out
+
+task arity-lace-declaration
+  take arity-of, like arity-state
+  take declaration, like lace-declaration
+  like lace-declaration
+  mark private
+
+  back
+    make lace-declaration
+      bind name, declaration.name
+      bind mode, declaration.mode
+      bind parameters, declaration.parameters
+      bind body, arity-lace-steps(arity-of, declaration.body)
+
 task arity-statement
   take arity-of, like arity-state
   take node, like statement
@@ -4897,6 +5514,14 @@ task arity-statement
           take measure
           flex written, arity-expression(arity-of, measure)
           save node.down, make some, written
+        case none
+          flex nothing, 0
+
+      sift lace-spec
+        case some
+          take decl
+          firm rewritten-lace, arity-lace-declaration(arity-of, decl)
+          save node.lace-spec, make some, rewritten-lace
         case none
           flex nothing, 0
 
