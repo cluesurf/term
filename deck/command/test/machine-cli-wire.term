@@ -87,69 +87,58 @@ load @term/command/work/build/emit-machine
   find is-machine-emit-mode
   find is-supported-machine-target
   find list-supported-machine-targets
+  find machine-cache-directory
   find machine-cli-ask
   find machine-emit-request
+  find prepare-machine-run-binary
   find resolve-machine-target-for-host
+
+load @term/command/work/output/agent-report
+  find direct-test-entry
+  find direct-test-runner-source-detailed
+  find is-direct-environment
+  find render-agent-test-report
+  find supported-native-test-environments
+
+load @term/command/work/testing/native-testing
+  find build-direct-agent-test-report
+  find native-ask
+  find read-last-direct-test-timing
+  find run-native-test-file
+
+load @term/command/work/testing/running
+  find listed-test
+
+load @term/base/time
+  find now-instant
+
+task read-machine-fixture, mark private
+  take file-name, like text
+  like text
+
+  flex fixture-path, path-join('test/machine/fixture', file-name)
+
+  case not(path-exists(fixture-path))
+    save fixture-path, path-join('../../test/machine/fixture', file-name)
+
+  back read-whole(fixture-path)
 
 task write-fib-source, mark private
   take folder, like text
   like text
 
-  flex lines, like list, like text
-    make list
-
-  lines.push('task fib')
-  lines.push('  take n, like number')
-  lines.push('  like number')
-  lines.push('')
-  lines.push('  fork test, is-maximum(n, 1)')
-  lines.push('    hold back n')
-  lines.push('')
-  lines.push('  back add(fib(subtract(n, 1)), fib(subtract(n, 2)))')
-  lines.push('')
-  lines.push('task main')
-  lines.push('  like number')
-  lines.push('')
-  lines.push('  back fib(10)')
-
   firm file-path, path-join(folder, 'fib.term')
 
-  write-path(file-path, '{join(lines, '\n')}\n')
+  write-path(file-path, read-machine-fixture('fib.term'))
   back file-path
 
 task write-gcd-source, mark private
   take folder, like text
   like text
 
-  flex lines, like list, like text
-    make list
-
-  lines.push('task gcd')
-  lines.push('  take a, like number')
-  lines.push('  take b, like number')
-  lines.push('  like number')
-  lines.push('')
-  lines.push('  flex x, a')
-  lines.push('  flex y, b')
-  lines.push('')
-  lines.push('  walk test')
-  lines.push('    hook test, is-unequal(y, 0)')
-  lines.push('    hook hold')
-  lines.push('      firm rem, modulo(x, y)')
-  lines.push('')
-  lines.push('      save x, y')
-  lines.push('      save y, rem')
-  lines.push('')
-  lines.push('  back x')
-  lines.push('')
-  lines.push('task main')
-  lines.push('  like number')
-  lines.push('')
-  lines.push('  back gcd(42, 63)')
-
   firm file-path, path-join(folder, 'gcd.term')
 
-  write-path(file-path, '{join(lines, '\n')}\n')
+  write-path(file-path, read-machine-fixture('gcd.term'))
   back file-path
 
 form live-binary-report, mark hide
@@ -700,3 +689,256 @@ test 'test-project-cache honors TERM_MEMO=off and bypasses persistent disk cache
 
   fork test, caught-failure
     hold halt '{caught-note}'
+
+test 'term run --environment machine compiles to cached native binary and executes warm in milliseconds'
+  firm folder, temp-folder('term-machine-run-cache-')
+  firm source-file, write-fib-source(folder)
+
+  # Cold compile into `.base/@term/code/cache/machine/run/<hash>`
+  firm cold, prepare-machine-run-binary(folder, source-file, 0, wait true)
+
+  want cold.ok
+  want cold.audit-passed
+  want not(cold.cached)
+  want path-exists(cold.output-path)
+  want contains(cold.output-path, 'cache/machine/run/')
+
+  firm live-cold, verify-and-run-native(cold.output-path)
+
+  want is-equal(live-cold.codesign-code, 0)
+  want is-equal(live-cold.signal, 0)
+  want is-equal(live-cold.exit-code, 55)
+
+  # Warm run reuses the cached executable directly without recompiling
+  firm warm-started, now-instant().to-epoch-milliseconds()
+  firm warm, prepare-machine-run-binary(folder, source-file, 0, wait true)
+  firm warm-elapsed, subtract(now-instant().to-epoch-milliseconds(), warm-started)
+
+  want warm.ok
+  want warm.cached
+  want is-equal(warm.compile-milliseconds, 0)
+  want is-equal(warm.output-path, cold.output-path)
+  want is-below(warm-elapsed, 100)
+
+  firm live-warm, verify-and-run-native(warm.output-path)
+
+  want is-equal(live-warm.exit-code, 55)
+
+test 'emit-machine persistent build cache hits on unchanged source and invalidates on edit'
+  firm folder, temp-folder('term-machine-build-cache-')
+  firm source-file, write-fib-source(folder)
+  firm first-binary, path-join(folder, 'fib-first')
+  firm second-binary, path-join(folder, 'fib-second')
+
+  firm first-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, ''
+      bind output-path, first-binary
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm first, emit-machine(first-request, wait true)
+
+  want first.ok
+  want not(first.cached)
+  want path-exists(first-binary)
+  want path-exists(machine-cache-directory(folder, 'build'))
+
+  firm second-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, ''
+      bind output-path, second-binary
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm second, emit-machine(second-request, wait true)
+
+  want second.ok
+  want second.cached
+  want is-equal(second.compile-milliseconds, 0)
+  want is-equal(second.link-milliseconds, 0)
+  want is-equal(bytes-length(second.binary), bytes-length(first.binary))
+
+  firm live-second, verify-and-run-native(second-binary)
+
+  want is-equal(live-second.exit-code, 55)
+
+  # Modify source -> cache invalidates and produces new exit code
+  write-path(source-file, read-machine-fixture('return-77.term'))
+
+  firm third-binary, path-join(folder, 'fib-edited')
+  firm third-request
+    make machine-emit-request
+      bind root, folder
+      bind file, source-file
+      bind mode, 'machine'
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, ''
+      bind output-path, third-binary
+      bind tier, 0
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm third, emit-machine(third-request, wait true)
+
+  want third.ok
+  want not(third.cached)
+
+  firm live-third, verify-and-run-native(third-binary)
+
+  want is-equal(live-third.exit-code, 77)
+
+test 'term test --environment machine and direct support caching, enumerated runners, and --agent JSON timing'
+  want is-direct-environment('direct')
+  want is-direct-environment('machine')
+  want is-direct-environment('MACHINE')
+  want not(is-direct-environment('rust'))
+  want contains(join(supported-native-test-environments(), ','), 'direct,machine')
+
+  # Enumerated runner source iterates cases natively with `walk <name>-cases()`
+  flex detailed-entries, like list, like direct-test-entry
+    make list
+
+  detailed-entries.push
+    make direct-test-entry
+      bind name, 'test-plain'
+      bind cases, ''
+  detailed-entries.push
+    make direct-test-entry
+      bind name, 'test-cases'
+      bind cases, 'value'
+
+  firm runner-text, direct-test-runner-source-detailed('./sample', detailed-entries)
+
+  want contains(runner-text, 'find test-plain')
+  want contains(runner-text, 'find test-cases')
+  want contains(runner-text, 'find test-cases-cases')
+  want contains(runner-text, 'walk test-cases-cases()')
+
+  # Live `run-native-test-file` with `env: 'machine'` (cold + warm cache hit)
+  firm folder, temp-folder('term-machine-test-env-')
+  firm test-file, path-join(folder, 'math.term')
+  firm test-source, read-machine-fixture('math-suite.term')
+
+  write-path(test-file, test-source)
+
+  flex listed, like list, like listed-test
+    make list
+
+  listed.push
+    make listed-test
+      bind name, 'test-add'
+      bind label, 'adds integers'
+      bind line, 1
+      bind cases, ''
+  listed.push
+    make listed-test
+      bind name, 'test-mul'
+      bind label, 'multiplies integers'
+      bind line, 6
+      bind cases, ''
+
+  firm gate-fn
+    task
+      mark async
+      like number
+      back 1
+
+  firm cold-run
+    run-native-test-file
+      make native-ask
+        bind root, folder
+        bind file, test-file
+        bind text, test-source
+        bind source, test-source
+        bind tests, listed
+        bind env, 'machine'
+        bind role-of, false
+        bind lean-of, false
+        bind deck-of, false
+        bind limit, 30
+        bind chosen, ''
+        bind gate, gate-fn
+      wait true
+
+  want cold-run.ok
+  want is-equal(cold-run.results.length, 2)
+  want cold-run.results.0.held
+  want cold-run.results.1.held
+
+  firm cold-timing, read-last-direct-test-timing()
+
+  want not(cold-timing.cached)
+  want is-equal(cold-timing.entries.length, 2)
+
+  # Second run hits `.base/@term/code/cache/machine/test/` directly
+  firm warm-run
+    run-native-test-file
+      make native-ask
+        bind root, folder
+        bind file, test-file
+        bind text, test-source
+        bind source, test-source
+        bind tests, listed
+        bind env, 'direct'
+        bind role-of, false
+        bind lean-of, false
+        bind deck-of, false
+        bind limit, 30
+        bind chosen, ''
+        bind gate, gate-fn
+      wait true
+
+  want warm-run.ok
+
+  firm warm-timing, read-last-direct-test-timing()
+
+  want warm-timing.cached
+  want is-equal(warm-timing.compile-milliseconds, 0)
+
+  # Structured `--agent` JSON report includes per-test compile_ms & run_ms
+  firm agent-report
+    build-direct-agent-test-report
+      bind file, 'math.term'
+      bind ran, warm-run
+      bind compile-milliseconds, warm-timing.compile-milliseconds
+      bind run-milliseconds, warm-timing.run-milliseconds
+  firm agent-json, render-agent-test-report(agent-report)
+
+  want contains(agent-json, '"ok":true')
+  want contains(agent-json, '"passed":2')
+  want contains(agent-json, '"failed":0')
+  want contains(agent-json, '"compile_ms":0')
+  want contains(agent-json, '"run_ms":')
+  want contains(agent-json, '"timings":[')
+  want contains(agent-json, '"name":"adds integers"')
+
+test 'CLI boot-running and line/base wire machine/direct run, test, mode, and hot-patch'
+  flex boot-path, 'deck/command/code/work/boot/boot-running.term'
+
+  case not(path-exists(boot-path))
+    save boot-path, 'code/work/boot/boot-running.term'
+
+  flex line-path, 'deck/command/code/line/base.term'
+
+  case not(path-exists(line-path))
+    save line-path, 'code/line/base.term'
+
+  firm boot-source, read-whole(boot-path)
+  firm line-source, read-whole(line-path)
+
+  want contains(boot-source, 'prepare-machine-run-binary')
+  want contains(boot-source, 'is-machine-boot-environment')
+  want contains(line-source, 'is-direct-environment')
+  want contains(line-source, 'take hot-patch, like boolean')
+  want contains(line-source, 'take profile, like maybe, like text')

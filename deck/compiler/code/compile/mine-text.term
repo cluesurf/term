@@ -1167,3 +1167,272 @@ task text-or-empty, mark private
       back value
     case none
       back ''
+
+# ---- chunked streaming text parser ----
+# Incremental bounded-window streaming state for running any
+# `mine-engine` over arbitrarily chunked text input without
+# buffering the whole document in memory.
+form mine-stream, mark shared
+  link engine, like mine-engine
+  link rule, like text
+  link buffer, like list, like number
+  link base-offset, like number
+  link max-window, like number
+  link finished, like boolean
+  link matches-emitted, like number
+  link error, like text
+
+# Incremental result returned by `feed-mine-chunk` and
+# `finish-mine-stream`.
+form mine-stream-step
+  link ok, like boolean
+  link matches, like list, like mine-match
+  link consumed, like number
+  link pending, like number
+  link error, like text
+
+task shift-mine-match
+  mark private
+  mark roam
+  take node, like mine-match
+  take offset, like number
+  like mine-match
+
+  case is-equal(offset, 0)
+    back node
+
+  flex shifted-children, like list, like mine-match
+    make list
+
+  walk node.children
+    take child
+    shifted-children.push(shift-mine-match(child, offset))
+
+  back
+    make mine-match
+      bind rule, node.rule
+      bind start, add(node.start, offset)
+      bind end, add(node.end, offset)
+      bind children, shifted-children
+
+# Create a chunked streaming parser for `rule` on `engine` with a
+# bounded sliding window (`max-window` runes).
+task make-mine-stream
+  take engine, like mine-engine
+  take rule, like text
+  take max-window, like number
+    fall 65536
+  like mine-stream
+
+  flex empty-buffer, like list, like number
+    make list
+
+  back
+    make mine-stream
+      bind engine, engine
+      bind rule, rule
+      bind buffer, empty-buffer
+      bind base-offset, 0
+      bind max-window, max-window
+      bind finished, false
+      bind matches-emitted, 0
+      bind error, ''
+
+task drain-mine-stream, mark private
+  take stream, like mine-stream
+  take allow-boundary-end, like boolean
+  like mine-stream-step
+
+  flex emitted, like list, like mine-match
+    make list
+
+  case is-above(stream.engine.refused.length, 0)
+    firm refused-message, stream.engine.refused.join('; ')
+    save stream.error, refused-message
+
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, emitted
+        bind consumed, 0
+        bind pending, stream.buffer.length
+        bind error, refused-message
+
+  case not(stream.engine.rules.has(stream.rule))
+    firm missing-message, 'unknown rule `{stream.rule}`'
+    save stream.error, missing-message
+
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, emitted
+        bind consumed, 0
+        bind pending, stream.buffer.length
+        bind error, missing-message
+
+  firm total-runes, stream.buffer.length
+  firm run
+    make mine-run
+      bind engine, stream.engine
+      bind runes, stream.buffer
+      bind memo, make hash
+      bind active, make hash
+      bind memo-entries, 0
+      bind memo-limit, 131072
+      bind furthest, 0
+      bind expected, make list
+      bind hoped, make list
+      bind quiet, 0
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, total-runes)
+    firm step, match-form(run, stream.rule, '', cursor)
+
+    case or(is-below(step.end, 0), is-maximum(step.end, cursor))
+      halt
+
+    case and(not(allow-boundary-end), is-minimum(step.end, total-runes))
+      halt
+
+    case is-above(step.nodes.length, 0)
+      firm shifted, shift-mine-match(step.nodes.get(0), stream.base-offset)
+      emitted.push(shifted)
+      save stream.matches-emitted, add(stream.matches-emitted, 1)
+
+    save cursor, step.end
+    save run.furthest, cursor
+    save run.expected, make list
+    save run.hoped, make list
+
+  case is-above(cursor, 0)
+    save stream.buffer, stream.buffer.slice(cursor, total-runes)
+    save stream.base-offset, add(stream.base-offset, cursor)
+
+  firm remaining, stream.buffer.length
+
+  case and(not(allow-boundary-end), is-above(remaining, stream.max-window))
+    firm overflow-message
+      'stream window exceeded {stream.max-window} runes at offset {stream.base-offset}'
+    save stream.error, overflow-message
+
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, emitted
+        bind consumed, cursor
+        bind pending, remaining
+        bind error, overflow-message
+
+  case and(allow-boundary-end, is-above(remaining, 0))
+    flex wanted, run.expected
+
+    case is-equal(wanted.length, 0)
+      save wanted, run.hoped
+
+    flex tail-at, run.furthest
+
+    case is-below(tail-at, cursor)
+      save tail-at, cursor
+
+    firm global-at, add(stream.base-offset, subtract(tail-at, cursor))
+    firm wanted-text, wanted.join(', ')
+    firm tail-message
+      'unexpected trailing input at rune {global-at}; expected {wanted-text}'
+    save stream.error, tail-message
+
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, emitted
+        bind consumed, cursor
+        bind pending, remaining
+        bind error, tail-message
+
+  back
+    make mine-stream-step
+      bind ok, true
+      bind matches, emitted
+      bind consumed, cursor
+      bind pending, remaining
+      bind error, ''
+
+# Feed the next text `chunk` into `stream`, emitting every complete
+# top-level `stream.rule` match and compacting the consumed prefix
+# so memory stays bounded.
+task feed-mine-chunk
+  take stream, like mine-stream
+  take chunk, like text
+  like mine-stream-step
+
+  case stream.finished
+    back
+      make mine-stream-step
+        bind ok, false
+        bind matches, make list
+        bind consumed, 0
+        bind pending, stream.buffer.length
+        bind error, 'cannot feed chunk after finish-mine-stream'
+
+  walk to-runes(chunk)
+    take code
+    stream.buffer.push(code)
+
+  back drain-mine-stream(stream, false)
+
+# Signal end-of-stream on `stream`, flushing any final boundary
+# production(s) and validating that no trailing unparsed input remains.
+task finish-mine-stream
+  take stream, like mine-stream
+  like mine-stream-step
+
+  save stream.finished, true
+  back drain-mine-stream(stream, true)
+
+# Convenience helper to stream a list of chunks through `engine`
+# and collect all emitted top-level `rule` matches.
+task mine-stream-chunks
+  take engine, like mine-engine
+  take rule, like text
+  take chunks, like list, like text
+  like mine-stream-step
+
+  firm stream, make-mine-stream(engine, rule)
+  flex all-matches, like list, like mine-match
+    make list
+  flex total-consumed, 0
+
+  walk chunks
+    take chunk
+    firm step, feed-mine-chunk(stream, chunk)
+
+    walk step.matches
+      take item
+      all-matches.push(item)
+
+    save total-consumed, add(total-consumed, step.consumed)
+
+    case not(step.ok)
+      back
+        make mine-stream-step
+          bind ok, false
+          bind matches, all-matches
+          bind consumed, total-consumed
+          bind pending, step.pending
+          bind error, step.error
+
+  firm final-step, finish-mine-stream(stream)
+
+  walk final-step.matches
+    take item
+    all-matches.push(item)
+
+  save total-consumed, add(total-consumed, final-step.consumed)
+
+  back
+    make mine-stream-step
+      bind ok, final-step.ok
+      bind matches, all-matches
+      bind consumed, total-consumed
+      bind pending, final-step.pending
+      bind error, final-step.error

@@ -73,7 +73,9 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
+  find rune-count
   find starts-with
+  find substring
 
 load @term/compiler/compile/node
   find expression
@@ -121,6 +123,12 @@ load ../emit/pe
   find pe-symbol
   find verify-pe-headers
 
+load ../emit/safe-icf
+  find fold-identical-code
+  find icf-fold-result
+  find icf-function-unit
+  find icf-relocation
+
 load ../isa/aarch64/encode
   find encode-a64-function
 
@@ -153,6 +161,7 @@ load ../isa/x86-64/form
   find x64-cond
   find x64-inst
   find x64-reg
+  find x64-reloc
   find x64-reloc-kind
   find x64-shift-op
   find x64-width
@@ -191,7 +200,9 @@ load ../runtime/async
 
 load ../runtime/ffi
   find build-ffi-import-table
+  find emit-aarch64-ffi-direct-trampoline
   find emit-aarch64-ffi-trampoline
+  find emit-x86-64-ffi-direct-trampoline
   find emit-x86-64-ffi-trampoline
   find ffi-abi-kind
   find ffi-parameter
@@ -212,6 +223,7 @@ load ../runtime/parallel
 load ../runtime/unwind
   find build-unwind-table
   find catch-clause, name unwind-catch-clause
+  find compact-unwind-binary
   find describe-unwind-abi
   find emit-compact-unwind-table
   find guard-action
@@ -274,7 +286,9 @@ load ./emit-x86-64
 
 load ./runtime-emit
   find build-a64-i64-to-dec
+  find build-a64-runtime-leaf
   find build-x64-i64-to-dec
+  find build-x64-runtime-leaf
 
 load ./select
   find select-tir-module-to-lir
@@ -330,6 +344,9 @@ form program-compile-options
   link emit-binary, like boolean
     fall true
 
+  link enable-icf, like boolean
+    fall true
+
 # Detailed timing, size, optimization, vectorization, and
 # scheduling metrics for one multi-module compilation.
 form program-compile-metrics
@@ -352,6 +369,14 @@ form program-compile-metrics
   link stall-cycles-after, like number
   link schedule-verified, like boolean
   link closures-lifted, like number
+  link icf-folded-count, like number
+    fall 0
+  link icf-bytes-saved, like number
+    fall 0
+  link ffi-trampoline-count, like number
+    fall 0
+  link unwind-bytes, like number
+    fall 0
 
 # Complete output of compiling a multi-module Term program to a
 # verified native executable.
@@ -405,6 +430,7 @@ task default-program-compile-options
       bind hot-patch-slots, false
       bind emit-assembly, true
       bind emit-binary, true
+      bind enable-icf, true
 
 # Build a `program-source-unit` from raw Term 4.0 source text.
 task make-source-unit
@@ -1918,12 +1944,494 @@ task patch-program-a64-b26, mark private
 
   back finish-bytes(sink)
 
+# Planned FFI trampolines and dynamic import symbols to emit into
+# `.text` and link against Mach-O `__stubs` / ELF `.plt`.
+form planned-program-ffi, mark hide
+  link trampolines-a64, like list, like emitted-a64-function
+  link trampolines-x64, like list, like emitted-x64-function
+  link trampoline-aliases, like list, like list, like text
+  link dynamic-imports, like list, like text
+  link trampoline-count, like number
+  link trampoline-code-bytes, like number
+
+form a64-icf-outcome, mark hide
+  link functions, like list, like emitted-a64-function
+  link aliases, like list, like list, like text
+  link folded-count, like number
+  link bytes-saved, like number
+
+form x64-icf-outcome, mark hide
+  link functions, like list, like emitted-x64-function
+  link aliases, like list, like list, like text
+  link folded-count, like number
+  link bytes-saved, like number
+
+task a64-reloc-kind-tag, mark private
+  take kind, like a64-reloc-kind
+  like text
+
+  sift kind
+    case b26
+      back 'b26'
+    case adrp21
+      back 'adrp21'
+    case add12
+      back 'add12'
+    miss back 'other'
+
+task x64-reloc-kind-tag, mark private
+  take kind, like x64-reloc-kind
+  like text
+
+  sift kind
+    case rel32
+      back 'rel32'
+    case rip32
+      back 'rip32'
+    case abs64
+      back 'abs64'
+
+# Run Safe Identical Code Folding over `all-emitted` AArch64
+# functions, keeping entry index 0 pinned and redirecting folded
+# call targets and symbol aliases to the canonical function.
+task apply-a64-safe-icf, mark private
+  take all-emitted, like list, like emitted-a64-function
+  take extra-symbol-aliases, like list, like list, like text
+  like a64-icf-outcome
+
+  flex icf-units, like list, like icf-function-unit
+    make list
+
+  flex fn-by-symbol
+    like hash
+      like text
+      like emitted-a64-function
+    make hash
+
+  flex aliases-by-symbol
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  flex idx, 0
+  firm total, all-emitted.length
+
+  walk case, is-below(idx, total)
+    firm emitted, all-emitted.get(idx)
+    firm existing-aliases, extra-symbol-aliases.get(idx)
+
+    fn-by-symbol.set(emitted.symbol-name, emitted)
+
+    flex fresh-aliases, like list, like text
+      make list
+
+    walk existing-aliases
+      take alias-item
+
+      fresh-aliases.push(alias-item)
+
+    aliases-by-symbol.set(emitted.symbol-name, fresh-aliases)
+
+    flex unit-relocs, like list, like icf-relocation
+      make list
+
+    walk emitted.relocations
+      take rel
+
+      unit-relocs.push
+        make icf-relocation
+          bind offset, rel.offset
+          bind kind-tag, a64-reloc-kind-tag(rel.kind)
+          bind target-symbol, rel.symbol
+          bind addend, rel.addend
+
+    walk collect-a64-external-adr-relocations(emitted)
+      take rel
+
+      unit-relocs.push
+        make icf-relocation
+          bind offset, rel.offset
+          bind kind-tag, a64-reloc-kind-tag(rel.kind)
+          bind target-symbol, rel.symbol
+          bind addend, rel.addend
+
+    icf-units.push
+      make icf-function-unit
+        bind symbol-name, emitted.symbol-name
+        bind code, emitted.code
+        bind relocations, unit-relocs
+        bind pinned, is-equal(idx, 0)
+        bind address-taken, false
+
+    save idx, add(idx, 1)
+
+  firm icf-res, fold-identical-code(icf-units)
+
+  # Folded symbols become aliases on their canonical kept function.
+  walk icf-res.fold-entries
+    take entry
+
+    case aliases-by-symbol.has(entry.canonical-symbol)
+      firm target-aliases, aliases-by-symbol.get(entry.canonical-symbol)
+
+      target-aliases.push(entry.folded-symbol)
+
+      case
+        and
+          is-unequal(entry.folded-symbol, entry.canonical-symbol)
+          aliases-by-symbol.has(entry.folded-symbol)
+        walk aliases-by-symbol.get(entry.folded-symbol)
+          take nested-alias
+
+          target-aliases.push(nested-alias)
+
+  flex kept-fns, like list, like emitted-a64-function
+    make list
+
+  flex kept-aliases, like list, like list, like text
+    make list
+
+  walk icf-res.kept-units
+    take kept-unit
+
+    firm orig-fn, fn-by-symbol.get(kept-unit.symbol-name)
+
+    flex rewritten-relocs, like list, like a64-reloc
+      make list
+
+    walk orig-fn.relocations
+      take rel
+
+      firm mapped-target, get-or(icf-res.alias-map, rel.symbol, rel.symbol)
+
+      rewritten-relocs.push
+        make a64-reloc
+          bind offset, rel.offset
+          bind kind, rel.kind
+          bind symbol, mapped-target
+          bind addend, rel.addend
+
+    kept-fns.push
+      make emitted-a64-function
+        bind name, orig-fn.name
+        bind symbol-name, orig-fn.symbol-name
+        bind instructions, orig-fn.instructions
+        bind code, orig-fn.code
+        bind relocations, rewritten-relocs
+        bind assembly, orig-fn.assembly
+
+    kept-aliases.push(aliases-by-symbol.get(kept-unit.symbol-name))
+
+  back
+    make a64-icf-outcome
+      bind functions, kept-fns
+      bind aliases, kept-aliases
+      bind folded-count, icf-res.folded-count
+      bind bytes-saved, icf-res.bytes-saved
+
+# Run Safe Identical Code Folding over `all-emitted` x86-64
+# functions, keeping entry index 0 pinned and redirecting folded
+# call targets and symbol aliases to the canonical function.
+task apply-x64-safe-icf, mark private
+  take all-emitted, like list, like emitted-x64-function
+  take extra-symbol-aliases, like list, like list, like text
+  like x64-icf-outcome
+
+  flex icf-units, like list, like icf-function-unit
+    make list
+
+  flex fn-by-symbol
+    like hash
+      like text
+      like emitted-x64-function
+    make hash
+
+  flex aliases-by-symbol
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  flex idx, 0
+  firm total, all-emitted.length
+
+  walk case, is-below(idx, total)
+    firm emitted, all-emitted.get(idx)
+    firm existing-aliases, extra-symbol-aliases.get(idx)
+
+    fn-by-symbol.set(emitted.symbol-name, emitted)
+
+    flex fresh-aliases, like list, like text
+      make list
+
+    walk existing-aliases
+      take alias-item
+
+      fresh-aliases.push(alias-item)
+
+    aliases-by-symbol.set(emitted.symbol-name, fresh-aliases)
+
+    flex unit-relocs, like list, like icf-relocation
+      make list
+
+    walk emitted.relocations
+      take rel
+
+      unit-relocs.push
+        make icf-relocation
+          bind offset, rel.offset
+          bind kind-tag, x64-reloc-kind-tag(rel.kind)
+          bind target-symbol, rel.symbol
+          bind addend, rel.addend
+
+    icf-units.push
+      make icf-function-unit
+        bind symbol-name, emitted.symbol-name
+        bind code, emitted.code
+        bind relocations, unit-relocs
+        bind pinned, is-equal(idx, 0)
+        bind address-taken, false
+
+    save idx, add(idx, 1)
+
+  firm icf-res, fold-identical-code(icf-units)
+
+  walk icf-res.fold-entries
+    take entry
+
+    case aliases-by-symbol.has(entry.canonical-symbol)
+      firm target-aliases, aliases-by-symbol.get(entry.canonical-symbol)
+
+      target-aliases.push(entry.folded-symbol)
+
+      case
+        and
+          is-unequal(entry.folded-symbol, entry.canonical-symbol)
+          aliases-by-symbol.has(entry.folded-symbol)
+        walk aliases-by-symbol.get(entry.folded-symbol)
+          take nested-alias
+
+          target-aliases.push(nested-alias)
+
+  flex kept-fns, like list, like emitted-x64-function
+    make list
+
+  flex kept-aliases, like list, like list, like text
+    make list
+
+  walk icf-res.kept-units
+    take kept-unit
+
+    firm orig-fn, fn-by-symbol.get(kept-unit.symbol-name)
+
+    flex rewritten-relocs, like list, like x64-reloc
+      make list
+
+    walk orig-fn.relocations
+      take rel
+
+      firm mapped-target, get-or(icf-res.alias-map, rel.symbol, rel.symbol)
+
+      rewritten-relocs.push
+        make x64-reloc
+          bind offset, rel.offset
+          bind kind, rel.kind
+          bind symbol, mapped-target
+          bind addend, rel.addend
+
+    kept-fns.push
+      make emitted-x64-function
+        bind name, orig-fn.name
+        bind symbol-name, orig-fn.symbol-name
+        bind instructions, orig-fn.instructions
+        bind code, orig-fn.code
+        bind relocations, rewritten-relocs
+        bind assembly, orig-fn.assembly
+
+    kept-aliases.push(aliases-by-symbol.get(kept-unit.symbol-name))
+
+  back
+    make x64-icf-outcome
+      bind functions, kept-fns
+      bind aliases, kept-aliases
+      bind folded-count, icf-res.folded-count
+      bind bytes-saved, icf-res.bytes-saved
+
+form a64-runtime-link-result, mark hide
+  link functions, like list, like emitted-a64-function
+  link aliases, like list, like list, like text
+
+form x64-runtime-link-result, mark hide
+  link functions, like list, like emitted-x64-function
+  link aliases, like list, like list, like text
+
+# Link any referenced `__term_*` runtime bundle leaf from
+# `driver/runtime-emit.term` (`__term_arena_alloc`, `__term_rc_inc`,
+# `__term_rc_dec_unique`, `__term_memcpy`, `__term_memcmp`,
+# `__term_str_eq`, `__term_i64_to_dec`, `__term_closure_call`, etc.)
+# not already defined in `all-emitted`.
+task core-runtime-leaf-names, mark private
+  like list, like text
+
+  flex names, like list, like text
+    make list
+
+  names.push('__term_arena_alloc')
+  names.push('__term_rc_inc')
+  names.push('__term_rc_dec_unique')
+  names.push('__term_memcpy')
+  names.push('__term_memcmp')
+  names.push('__term_str_eq')
+  names.push('__term_i64_to_dec')
+  names.push('__term_f64_to_dec')
+  names.push('__term_bool_to_text')
+  names.push('__term_text_concat')
+  names.push('__term_closure_call')
+
+  back names
+
+task link-a64-runtime-bundle-leaves, mark private
+  take all-emitted, like list, like emitted-a64-function
+  take extra-symbol-aliases, like list, like list, like text
+  take referenced
+    like hash
+      like text
+      like boolean
+  take is-macos, like boolean
+  like a64-runtime-link-result
+
+  flex out-emitted, like list, like emitted-a64-function
+    make list
+  flex out-aliases, like list, like list, like text
+    make list
+
+  flex defined-syms
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex copy-idx, 0
+  firm existing-count, all-emitted.length
+
+  walk case, is-below(copy-idx, existing-count)
+    firm existing, all-emitted.get(copy-idx)
+
+    out-emitted.push(existing)
+    out-aliases.push(extra-symbol-aliases.get(copy-idx))
+    defined-syms.set(existing.symbol-name, true)
+    save copy-idx, add(copy-idx, 1)
+
+  walk core-runtime-leaf-names()
+    take leaf-symbol
+
+    firm fn-alias, a64-function-symbol(leaf-symbol)
+    firm is-needed
+      and
+        not(defined-syms.has(leaf-symbol))
+        or
+          referenced.has(leaf-symbol)
+          referenced.has(fn-alias)
+
+    case is-needed
+      sift build-a64-runtime-leaf(leaf-symbol)
+        case some
+          take leaf-insts
+
+          defined-syms.set(leaf-symbol, true)
+          out-emitted.push(encode-a64-leaf(leaf-symbol, leaf-insts, is-macos))
+
+          flex leaf-aliases, like list, like text
+            make list
+
+          case and(referenced.has(fn-alias), not(defined-syms.has(fn-alias)))
+            leaf-aliases.push(fn-alias)
+
+          out-aliases.push(leaf-aliases)
+        case none
+          save copy-idx, copy-idx
+
+  back
+    make a64-runtime-link-result
+      bind functions, out-emitted
+      bind aliases, out-aliases
+
+task link-x64-runtime-bundle-leaves, mark private
+  take all-emitted, like list, like emitted-x64-function
+  take extra-symbol-aliases, like list, like list, like text
+  take referenced
+    like hash
+      like text
+      like boolean
+  like x64-runtime-link-result
+
+  flex out-emitted, like list, like emitted-x64-function
+    make list
+  flex out-aliases, like list, like list, like text
+    make list
+
+  flex defined-syms
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex copy-idx, 0
+  firm existing-count, all-emitted.length
+
+  walk case, is-below(copy-idx, existing-count)
+    firm existing, all-emitted.get(copy-idx)
+
+    out-emitted.push(existing)
+    out-aliases.push(extra-symbol-aliases.get(copy-idx))
+    defined-syms.set(existing.symbol-name, true)
+    save copy-idx, add(copy-idx, 1)
+
+  walk core-runtime-leaf-names()
+    take leaf-symbol
+
+    firm fn-alias, x64-function-symbol(leaf-symbol)
+    firm is-needed
+      and
+        not(defined-syms.has(leaf-symbol))
+        or
+          referenced.has(leaf-symbol)
+          referenced.has(fn-alias)
+
+    case is-needed
+      sift build-x64-runtime-leaf(leaf-symbol)
+        case some
+          take leaf-insts
+
+          defined-syms.set(leaf-symbol, true)
+          out-emitted.push(encode-x64-leaf(leaf-symbol, leaf-insts))
+
+          flex leaf-aliases, like list, like text
+            make list
+
+          case and(referenced.has(fn-alias), not(defined-syms.has(fn-alias)))
+            leaf-aliases.push(fn-alias)
+
+          out-aliases.push(leaf-aliases)
+        case none
+          save copy-idx, copy-idx
+
+  back
+    make x64-runtime-link-result
+      bind functions, out-emitted
+      bind aliases, out-aliases
+
 form emitted-a64-program-bundle, mark hide
   link module, like emitted-a64-module
   link function-assemblies, like list, like text
   link need-process-args, like boolean
   link need-heap-state, like boolean
   link need-global-slots, like boolean
+  link icf-folded-count, like number
+    fall 0
+  link icf-bytes-saved, like number
+    fall 0
 
 # Recover external `a64-inst.adr` relocations (such as `.rodata`
 # references emitted by `driver/emit-aarch64`) that
@@ -2092,6 +2600,8 @@ task emit-a64-program-image
   take tiny-elf, like boolean
   take has-module-writable-data, like boolean
   take emit-assembly, like boolean
+  take ffi-plan, like planned-program-ffi
+  take enable-icf, like boolean
   like emitted-a64-program-bundle
 
   firm entry-fn-sym, a64-function-symbol(entry-name)
@@ -2126,6 +2636,12 @@ task emit-a64-program-image
       take rel
 
       referenced.set(rel.symbol, true)
+
+  case
+    or
+      referenced.has('__term_text_concat')
+      referenced.has(a64-function-symbol('__term_text_concat'))
+    referenced.set('__term_heap_alloc', true)
 
   flex linked-leaves, like list, like freestanding-leaf-spec
     make list
@@ -2213,9 +2729,16 @@ task emit-a64-program-image
   all-emitted.push(wrapper)
   extra-symbol-aliases.push(empty-aliases)
 
+  flex user-defined-symbols
+    like hash
+      like text
+      like boolean
+    make hash
+
   walk user-emitted
     take emitted-fn
 
+    user-defined-symbols.set(emitted-fn.symbol-name, true)
     all-emitted.push(emitted-fn)
     extra-symbol-aliases.push(empty-aliases)
 
@@ -2289,10 +2812,44 @@ task emit-a64-program-image
           and
             is-unequal(alias-sym, spec.canonical-symbol)
             referenced.has(alias-sym)
+            not(user-defined-symbols.has(alias-sym))
 
           leaf-aliases.push(alias-sym)
 
       extra-symbol-aliases.push(leaf-aliases)
+
+  # Append planned FFI trampolines directly into __TEXT,__text / .text.
+  flex ffi-idx, 0
+  firm ffi-count, ffi-plan.trampolines-a64.length
+
+  walk case, is-below(ffi-idx, ffi-count)
+    all-emitted.push(ffi-plan.trampolines-a64.get(ffi-idx))
+    extra-symbol-aliases.push(ffi-plan.trampoline-aliases.get(ffi-idx))
+    save ffi-idx, add(ffi-idx, 1)
+
+  # Auto-link any referenced `__term_*` runtime leaf from
+  # `driver/runtime-emit.term` on demand.
+  firm rt-linked
+    link-a64-runtime-bundle-leaves
+      bind all-emitted, all-emitted
+      bind extra-symbol-aliases, extra-symbol-aliases
+      bind referenced, referenced
+      bind is-macos, is-macos
+
+  save all-emitted, rt-linked.functions
+  save extra-symbol-aliases, rt-linked.aliases
+
+  # Safe Identical Code Folding before final code packing.
+  flex icf-folded-count, 0
+  flex icf-bytes-saved, 0
+
+  case and(enable-icf, is-above(all-emitted.length, 2))
+    firm icf-outcome, apply-a64-safe-icf(all-emitted, extra-symbol-aliases)
+
+    save all-emitted, icf-outcome.functions
+    save extra-symbol-aliases, icf-outcome.aliases
+    save icf-folded-count, icf-outcome.folded-count
+    save icf-bytes-saved, icf-outcome.bytes-saved
 
   firm sink, make-byte-sink()
 
@@ -2434,6 +2991,8 @@ task emit-a64-program-image
       bind need-process-args, need-process-args
       bind need-heap-state, need-heap-state
       bind need-global-slots, need-global-slots
+      bind icf-folded-count, icf-folded-count
+      bind icf-bytes-saved, icf-bytes-saved
 
 # ---- Step 7B: x86-64 Freestanding Entry & Syscall Leaf Stubs ----
 
@@ -3511,6 +4070,10 @@ form emitted-x64-program-bundle, mark hide
   link need-heap-state, like boolean
   link need-global-slots, like boolean
   link diagnostics, like list, like text
+  link icf-folded-count, like number
+    fall 0
+  link icf-bytes-saved, like number
+    fall 0
 
 # Emit a complete x86-64 `.text` image linking the entry
 # wrapper, all compiled Term functions, and dead-code-eliminated
@@ -3526,6 +4089,8 @@ task emit-x64-program-image
   take tiny-elf, like boolean
   take has-module-writable-data, like boolean
   take emit-assembly, like boolean
+  take ffi-plan, like planned-program-ffi
+  take enable-icf, like boolean
   like emitted-x64-program-bundle
 
   firm entry-fn-sym, x64-function-symbol(entry-name)
@@ -3570,6 +4135,12 @@ task emit-x64-program-image
       take rel
 
       referenced.set(rel.symbol, true)
+
+  case
+    or
+      referenced.has('__term_text_concat')
+      referenced.has(x64-function-symbol('__term_text_concat'))
+    referenced.set('__term_heap_alloc', true)
 
   flex linked-leaves, like list, like freestanding-leaf-spec
     make list
@@ -3657,9 +4228,16 @@ task emit-x64-program-image
   all-emitted.push(wrapper)
   extra-symbol-aliases.push(empty-aliases)
 
+  flex user-defined-symbols
+    like hash
+      like text
+      like boolean
+    make hash
+
   walk user-emitted
     take emitted-fn
 
+    user-defined-symbols.set(emitted-fn.symbol-name, true)
     all-emitted.push(emitted-fn)
     extra-symbol-aliases.push(empty-aliases)
 
@@ -3764,6 +4342,7 @@ task emit-x64-program-image
                   and
                     is-unequal(alias-sym, spec.canonical-symbol)
                     referenced.has(alias-sym)
+                    not(user-defined-symbols.has(alias-sym))
 
                   leaf-aliases.push(alias-sym)
 
@@ -3790,10 +4369,40 @@ task emit-x64-program-image
               and
                 is-unequal(alias-sym, spec.canonical-symbol)
                 referenced.has(alias-sym)
+                not(user-defined-symbols.has(alias-sym))
 
               leaf-aliases.push(alias-sym)
 
           extra-symbol-aliases.push(leaf-aliases)
+
+  # Append planned FFI trampolines directly into __TEXT,__text / .text.
+  flex ffi-idx, 0
+  firm ffi-count, ffi-plan.trampolines-x64.length
+
+  walk case, is-below(ffi-idx, ffi-count)
+    all-emitted.push(ffi-plan.trampolines-x64.get(ffi-idx))
+    extra-symbol-aliases.push(ffi-plan.trampoline-aliases.get(ffi-idx))
+    save ffi-idx, add(ffi-idx, 1)
+
+  # Auto-link any referenced `__term_*` runtime leaf from
+  # `driver/runtime-emit.term` on demand.
+  firm rt-linked
+    link-x64-runtime-bundle-leaves(all-emitted, extra-symbol-aliases, referenced)
+
+  save all-emitted, rt-linked.functions
+  save extra-symbol-aliases, rt-linked.aliases
+
+  # Safe Identical Code Folding before final code packing.
+  flex icf-folded-count, 0
+  flex icf-bytes-saved, 0
+
+  case and(enable-icf, is-above(all-emitted.length, 2))
+    firm icf-outcome, apply-x64-safe-icf(all-emitted, extra-symbol-aliases)
+
+    save all-emitted, icf-outcome.functions
+    save extra-symbol-aliases, icf-outcome.aliases
+    save icf-folded-count, icf-outcome.folded-count
+    save icf-bytes-saved, icf-outcome.bytes-saved
 
   firm sink, make-byte-sink()
 
@@ -3932,8 +4541,43 @@ task emit-x64-program-image
       bind need-heap-state, need-heap-state
       bind need-global-slots, need-global-slots
       bind diagnostics, bundle-diagnostics
+      bind icf-folded-count, icf-folded-count
+      bind icf-bytes-saved, icf-bytes-saved
 
 # ---- Step 8: Container Wrapping & Fail-Closed Audit ----
+
+task enrich-program-metrics, mark private
+  take base-metrics, like program-compile-metrics
+  take icf-folded-count, like number
+  take icf-bytes-saved, like number
+  take unwind-bytes, like number
+  like program-compile-metrics
+
+  back
+    make program-compile-metrics
+      bind compile-milliseconds, base-metrics.compile-milliseconds
+      bind code-bytes, base-metrics.code-bytes
+      bind binary-bytes, base-metrics.binary-bytes
+      bind module-count, base-metrics.module-count
+      bind function-count, base-metrics.function-count
+      bind proof-elided-checks, base-metrics.proof-elided-checks
+      bind loops-discovered, base-metrics.loops-discovered
+      bind licm-hoisted, base-metrics.licm-hoisted
+      bind strength-reduced, base-metrics.strength-reduced
+      bind unrolled-loops, base-metrics.unrolled-loops
+      bind fma-fused, base-metrics.fma-fused
+      bind loops-vectorized, base-metrics.loops-vectorized
+      bind slp-packs-formed, base-metrics.slp-packs-formed
+      bind simd-ops-emitted, base-metrics.simd-ops-emitted
+      bind scheduled-blocks, base-metrics.scheduled-blocks
+      bind stall-cycles-before, base-metrics.stall-cycles-before
+      bind stall-cycles-after, base-metrics.stall-cycles-after
+      bind schedule-verified, base-metrics.schedule-verified
+      bind closures-lifted, base-metrics.closures-lifted
+      bind icf-folded-count, icf-folded-count
+      bind icf-bytes-saved, icf-bytes-saved
+      bind ffi-trampoline-count, base-metrics.ffi-trampoline-count
+      bind unwind-bytes, unwind-bytes
 
 task finalize-program-metrics, mark private
   take base-metrics, like program-compile-metrics
@@ -3963,6 +4607,10 @@ task finalize-program-metrics, mark private
       bind stall-cycles-after, base-metrics.stall-cycles-after
       bind schedule-verified, base-metrics.schedule-verified
       bind closures-lifted, base-metrics.closures-lifted
+      bind icf-folded-count, base-metrics.icf-folded-count
+      bind icf-bytes-saved, base-metrics.icf-bytes-saved
+      bind ffi-trampoline-count, base-metrics.ffi-trampoline-count
+      bind unwind-bytes, base-metrics.unwind-bytes
 
 task append-macho-packed-symbols, mark private
   take symbols, like list, like macho-symbol
@@ -4036,6 +4684,8 @@ task wrap-a64-macho-image
   mark roam
   take emitted, like emitted-a64-module
   take packed, like packed-program-sections
+  take dynamic-imports, like list, like text
+  take unwind-bytes, like maybe, like bytes
   take diagnostics, like list, like text
   take base-metrics, like program-compile-metrics
   take start-nanoseconds, like number
@@ -4085,9 +4735,6 @@ task wrap-a64-macho-image
 
       miss turn next
 
-  flex no-imports, like list, like text
-    make list
-
   firm macho-res
     emit-macho-executable
       make macho-image-input
@@ -4102,7 +4749,8 @@ task wrap-a64-macho-image
         bind entry-symbol-name, emitted.entry-symbol
         bind symbols, symbols
         bind relocations, relocations
-        bind libsystem-imports, no-imports
+        bind libsystem-imports, dynamic-imports
+        bind unwind-bytes, unwind-bytes
 
   case not(macho-res.ok)
     walk macho-res.diagnostics
@@ -4168,6 +4816,8 @@ task wrap-a64-elf-image
   take emitted, like emitted-a64-module
   take packed, like packed-program-sections
   take tiny-elf, like boolean
+  take dynamic-imports, like list, like text
+  take unwind-bytes, like maybe, like bytes
   take diagnostics, like list, like text
   take base-metrics, like program-compile-metrics
   take start-nanoseconds, like number
@@ -4221,7 +4871,11 @@ task wrap-a64-elf-image
       is-above(bytes-length(packed.data-bytes), 0)
       is-above(packed.bss-size, 0)
 
-  firm effective-tiny, and(tiny-elf, not(has-writable-data))
+  firm effective-tiny
+    and
+      tiny-elf
+      not(has-writable-data)
+      is-equal(dynamic-imports.length, 0)
 
   firm file-kind
     fork
@@ -4244,6 +4898,8 @@ task wrap-a64-elf-image
         bind symbols, symbols
         bind relocations, relocations
         bind tiny-mode, effective-tiny
+        bind dynamic-imports, dynamic-imports
+        bind eh-frame-bytes, unwind-bytes
 
   case not(elf-res.ok)
     walk elf-res.diagnostics
@@ -4312,6 +4968,8 @@ task wrap-x64-elf-image
   take emitted, like emitted-x64-module
   take packed, like packed-program-sections
   take tiny-elf, like boolean
+  take dynamic-imports, like list, like text
+  take unwind-bytes, like maybe, like bytes
   take diagnostics, like list, like text
   take base-metrics, like program-compile-metrics
   take start-nanoseconds, like number
@@ -4371,7 +5029,11 @@ task wrap-x64-elf-image
       is-above(bytes-length(packed.data-bytes), 0)
       is-above(packed.bss-size, 0)
 
-  firm effective-tiny, and(tiny-elf, not(has-writable-data))
+  firm effective-tiny
+    and
+      tiny-elf
+      not(has-writable-data)
+      is-equal(dynamic-imports.length, 0)
 
   firm file-kind
     fork
@@ -4394,6 +5056,8 @@ task wrap-x64-elf-image
         bind symbols, symbols
         bind relocations, relocations
         bind tiny-mode, effective-tiny
+        bind dynamic-imports, dynamic-imports
+        bind eh-frame-bytes, unwind-bytes
 
   case not(elf-res.ok)
     walk elf-res.diagnostics
@@ -4461,6 +5125,8 @@ task wrap-x64-macho-image
   mark roam
   take emitted, like emitted-x64-module
   take packed, like packed-program-sections
+  take dynamic-imports, like list, like text
+  take unwind-bytes, like maybe, like bytes
   take diagnostics, like list, like text
   take base-metrics, like program-compile-metrics
   take start-nanoseconds, like number
@@ -4516,9 +5182,6 @@ task wrap-x64-macho-image
             bind target-symbol, rel.symbol
             bind addend, rel.addend
 
-  flex no-imports, like list, like text
-    make list
-
   firm macho-res
     emit-macho-executable
       make macho-image-input
@@ -4533,7 +5196,8 @@ task wrap-x64-macho-image
         bind entry-symbol-name, emitted.entry-symbol
         bind symbols, symbols
         bind relocations, relocations
-        bind libsystem-imports, no-imports
+        bind libsystem-imports, dynamic-imports
+        bind unwind-bytes, unwind-bytes
 
   case not(macho-res.ok)
     walk macho-res.diagnostics
@@ -5170,6 +5834,15 @@ task lower-vectorized-tir-function, mark roam
             miss
               save failed, true
 
+        case simd-mask-cmp
+          save failed, true
+        case simd-blend
+          save failed, true
+        case simd-masked-load
+          save failed, true
+        case simd-masked-store
+          save failed, true
+
     lowered-blocks.push
       make tir-block
         bind id, vec-block.id
@@ -5195,13 +5868,22 @@ task lower-vectorized-tir-function, mark roam
       bind is-exported, original-fn.is-exported
 
 # Build compact unwind metadata via `runtime/unwind.term` for
-# every compiled function in the module and verify the encoded
-# compact unwind table header.
+# every compiled function in the module and return the complete
+# `compact-unwind-binary` payload to embed into
+# `__TEXT,__unwind_info` (Mach-O) or `.eh_frame` (ELF64).
 task build-program-unwind-section, mark private
   take target-name, like text
   take opt-mod, like tir-module
   take allocated, like list, like allocated-lir-function
-  like number
+  take symbol-offsets
+    like hash
+      like text
+      like number
+  take symbol-sizes
+    like hash
+      like text
+      like number
+  like compact-unwind-binary
 
   firm abi
     sift target-name
@@ -5269,35 +5951,118 @@ task build-program-unwind-section, mark private
           bind recovery-value, 0
 
     firm est-size, multiply(add(alloc-fn.spill-slot-count, 2), abi-desc.stack-alignment)
+    firm sym-key, '__term_fn_{alloc-fn.function.name}'
+    firm start-offset, get-or(symbol-offsets, sym-key, code-cursor)
+    firm code-len, get-or(symbol-sizes, sym-key, 64)
 
     frames.push
       make unwind-frame
         bind function-name, alloc-fn.function.name
-        bind code-start-offset, code-cursor
-        bind code-length, 64
+        bind code-start-offset, start-offset
+        bind code-length, code-len
         bind frame-size, est-size
         bind saved-register-mask, alloc-fn.used-callee-saved.length
         bind guards, guards
         bind catches, catches
         bind lsda-offset, 0
 
-    save code-cursor, add(code-cursor, 64)
+    save code-cursor, add(start-offset, code-len)
 
   firm table, build-unwind-table(abi, frames)
-  firm binary, emit-compact-unwind-table(table)
-  back binary.entry-count
+  back emit-compact-unwind-table(table)
 
-# Plan C-ABI FFI trampolines and import tables via
-# `runtime/ffi.term` for any `__term_ffi_*` calls in `opt-mod`.
-# Fails closed with an explicit `fragment-gap` diagnostic if a
-# foreign call exceeds register-only trampoline marshaling.
+# Build compact unwind payload from emitted AArch64 symbol offsets
+# and sizes.
+task build-a64-program-unwind, mark private
+  take target-name, like text
+  take opt-mod, like tir-module
+  take allocated, like list, like allocated-lir-function
+  take emitted-symbols, like list, like emitted-a64-symbol
+  like compact-unwind-binary
+
+  flex offsets
+    like hash
+      like text
+      like number
+    make hash
+  flex sizes
+    like hash
+      like text
+      like number
+    make hash
+
+  walk emitted-symbols
+    take sym
+    offsets.set(sym.name, sym.offset)
+    sizes.set(sym.name, sym.size)
+
+  back build-program-unwind-section(target-name, opt-mod, allocated, offsets, sizes)
+
+# Build compact unwind payload from emitted x86-64 symbol offsets
+# and sizes.
+task build-x64-program-unwind, mark private
+  take target-name, like text
+  take opt-mod, like tir-module
+  take allocated, like list, like allocated-lir-function
+  take emitted-symbols, like list, like emitted-x64-symbol
+  like compact-unwind-binary
+
+  flex offsets
+    like hash
+      like text
+      like number
+    make hash
+  flex sizes
+    like hash
+      like text
+      like number
+    make hash
+
+  walk emitted-symbols
+    take sym
+    offsets.set(sym.name, sym.offset)
+    sizes.set(sym.name, sym.size)
+
+  back build-program-unwind-section(target-name, opt-mod, allocated, offsets, sizes)
+
+# Derive the target dynamic symbol name for a `__term_ffi_<name>`
+# call (stripping `__term_ffi_` and applying `_` prefix on Darwin).
+task ffi-dynamic-symbol-name, mark private
+  take target-name, like text
+  take callee, like text
+  like text
+
+  firm callee-len, rune-count(callee)
+  firm raw-name
+    fork
+      case is-above(callee-len, 11)
+        substring(callee, 11, callee-len)
+      miss
+        callee
+
+  firm is-darwin
+    or
+      is-equal(target-name, 'aarch64-darwin')
+      is-equal(target-name, 'x86-64-darwin')
+
+  case and(is-darwin, not(starts-with(raw-name, '_')))
+    back '_{raw-name}'
+
+  back raw-name
+
+# Plan and emit C-ABI FFI trampolines and dynamic import symbols
+# via `runtime/ffi.term` for every `__term_ffi_*` call in `opt-mod`.
+# Supports arbitrary argument counts (including >8 on ARM64, >6 on
+# x86-64 SysV, and >4 on Win64) with 16-byte aligned stack-argument
+# marshaling and direct relocations wired to Mach-O `__stubs` / ELF
+# `.plt`.
 task plan-program-ffi-trampolines
   mark private
   mark roam
   take target-name, like text
   take opt-mod, like tir-module
   take diagnostics, like list, like text
-  like number
+  like planned-program-ffi
 
   firm abi
     sift target-name
@@ -5309,15 +6074,10 @@ task plan-program-ffi-trampolines
         make ffi-abi-kind.riscv64
       miss make ffi-abi-kind.x86-64-linux
 
-  firm max-reg-args
-    sift target-name
-      case 'aarch64-darwin'
-        8
-      case 'aarch64-linux'
-        8
-      case 'x86-64-windows'
-        4
-      miss 6
+  firm is-arm64
+    or
+      is-equal(target-name, 'aarch64-darwin')
+      is-equal(target-name, 'aarch64-linux')
 
   flex seen-ffi
     like hash
@@ -5328,7 +6088,25 @@ task plan-program-ffi-trampolines
   flex signatures, like list, like ffi-signature
     make list
 
-  flex trampolines-built, 0
+  flex trampolines-a64, like list, like emitted-a64-function
+    make list
+
+  flex trampolines-x64, like list, like emitted-x64-function
+    make list
+
+  flex trampoline-aliases, like list, like list, like text
+    make list
+
+  flex dynamic-imports, like list, like text
+    make list
+
+  flex seen-dynamic
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex trampoline-code-bytes, 0
 
   walk opt-mod.functions
     take tir-fn
@@ -5347,48 +6125,76 @@ task plan-program-ffi-trampolines
             case and(starts-with(callee, '__term_ffi_'), not(seen-ffi.has(callee)))
               seen-ffi.set(callee, true)
 
+              flex params, like list, like ffi-parameter
+                make list
+
+              flex arg-idx, 0
+
+              walk case, is-below(arg-idx, arguments.length)
+                params.push
+                  make ffi-parameter
+                    bind name, 'arg_{arg-idx}'
+                    bind parameter-type, make c-type.int64
+                    bind is-variadic, false
+
+                save arg-idx, add(arg-idx, 1)
+
+              firm dyn-sym, ffi-dynamic-symbol-name(target-name, callee)
+
+              firm sig
+                make ffi-signature
+                  bind symbol-name, dyn-sym
+                  bind library-name, ''
+                  bind parameters, params
+                  bind return-type, make c-type.int64
+                  bind is-variadic, false
+
+              signatures.push(sig)
+
+              case not(seen-dynamic.has(dyn-sym))
+                seen-dynamic.set(dyn-sym, true)
+                dynamic-imports.push(dyn-sym)
+
+              firm plan, marshal-ffi-call(abi, sig)
+
+              flex aliases, like list, like text
+                make list
+
+              aliases.push('__term_fn_{callee}')
+              trampoline-aliases.push(aliases)
+
               fork
-                case is-above(arguments.length, max-reg-args)
-                  diagnostics.push 'fragment gap in {tir-fn.name} (ffi-call): C-ABI FFI call "{callee}" has {arguments.length} arguments exceeding register-only trampoline limit ({max-reg-args}) on {target-name}'
-                miss
-                  flex params, like list, like ffi-parameter
-                    make list
+                case is-arm64
+                  firm stub
+                    emit-aarch64-ffi-direct-trampoline(plan, callee, dyn-sym)
 
-                  flex arg-idx, 0
-
-                  walk case, is-below(arg-idx, arguments.length)
-                    params.push
-                      make ffi-parameter
-                        bind name, 'arg_{arg-idx}'
-                        bind parameter-type, make c-type.int64
-                        bind is-variadic, false
-
-                    save arg-idx, add(arg-idx, 1)
-
-                  firm sig
-                    make ffi-signature
+                  trampolines-a64.push
+                    make emitted-a64-function
+                      bind name, callee
                       bind symbol-name, callee
-                      bind library-name, ''
-                      bind parameters, params
-                      bind return-type, make c-type.int64
-                      bind is-variadic, false
+                      bind instructions, stub.instructions
+                      bind code, stub.code
+                      bind relocations, stub.relocations
+                      bind assembly, stub.assembly
 
-                  signatures.push(sig)
+                  save trampoline-code-bytes
+                    add(trampoline-code-bytes, stub.code-size)
+                miss
+                  firm stub
+                    emit-x86-64-ffi-direct-trampoline(plan, callee, dyn-sym)
 
-                  firm plan, marshal-ffi-call(abi, sig)
+                  trampolines-x64.push
+                    make emitted-x64-function
+                      bind name, callee
+                      bind symbol-name, callee
+                      bind instructions, stub.instructions
+                      bind code, stub.code
+                      bind relocations, stub.relocations
+                      bind assembly, stub.assembly
 
-                  fork
-                    case or(is-equal(target-name, 'aarch64-darwin'), is-equal(target-name, 'aarch64-linux'))
-                      firm stub, emit-aarch64-ffi-trampoline(plan)
-
-                      case is-above(stub.code-size, 0)
-                        save trampolines-built, add(trampolines-built, 1)
-                    miss
-                      firm stub, emit-x86-64-ffi-trampoline(plan)
-
-                      case is-above(stub.code-size, 0)
-                        save trampolines-built, add(trampolines-built, 1)
-          miss save trampolines-built, trampolines-built
+                  save trampoline-code-bytes
+                    add(trampoline-code-bytes, stub.code-size)
+          miss save trampoline-code-bytes, trampoline-code-bytes
 
   case is-above(signatures.length, 0)
     firm import-table, build-ffi-import-table(abi, signatures)
@@ -5396,7 +6202,14 @@ task plan-program-ffi-trampolines
     case is-equal(import-table.entries.length, 0)
       diagnostics.push('FFI import table planning produced zero entries')
 
-  back trampolines-built
+  back
+    make planned-program-ffi
+      bind trampolines-a64, trampolines-a64
+      bind trampolines-x64, trampolines-x64
+      bind trampoline-aliases, trampoline-aliases
+      bind dynamic-imports, dynamic-imports
+      bind trampoline-count, signatures.length
+      bind trampoline-code-bytes, trampoline-code-bytes
 
 # Validate OS async reactor (`runtime/async.term`) and parallel
 # thread runtime (`runtime/parallel.term`) descriptors for
@@ -6005,7 +6818,8 @@ task compile-program-units, mark roam
       case not(runtime-desc-ok)
         diagnostics.push 'failed to resolve OS runtime descriptors for "{options.target-name}"'
 
-      plan-program-ffi-trampolines(options.target-name, opt-mod, diagnostics)
+      firm ffi-plan
+        plan-program-ffi-trampolines(options.target-name, opt-mod, diagnostics)
 
       case is-above(diagnostics.length, 0)
         back make-program-error(diagnostics, units.length, sorted.module-order)
@@ -6021,8 +6835,6 @@ task compile-program-units, mark roam
 
       case is-above(diagnostics.length, 0)
         back make-program-error(diagnostics, units.length, sorted.module-order)
-
-      build-program-unwind-section(options.target-name, opt-mod, alloc-res.allocated)
 
       firm base-metrics
         make program-compile-metrics
@@ -6045,6 +6857,10 @@ task compile-program-units, mark roam
           bind stall-cycles-after, alloc-res.stall-cycles-after
           bind schedule-verified, alloc-res.schedule-verified
           bind closures-lifted, closure-res.lifted-closures.length
+          bind icf-folded-count, 0
+          bind icf-bytes-saved, 0
+          bind ffi-trampoline-count, ffi-plan.trampoline-count
+          bind unwind-bytes, 0
 
       firm has-module-writable-data, is-above(opt-mod.globals.length, 0)
 
@@ -6061,6 +6877,30 @@ task compile-program-units, mark roam
               bind tiny-elf, false
               bind has-module-writable-data, has-module-writable-data
               bind emit-assembly, options.emit-assembly
+              bind ffi-plan, ffi-plan
+              bind enable-icf, options.enable-icf
+
+          firm unwind-bin
+            build-a64-program-unwind
+              bind target-name, options.target-name
+              bind opt-mod, opt-mod
+              bind allocated, alloc-res.allocated
+              bind emitted-symbols, bundle.module.symbols
+
+          firm unwind-len, bytes-length(unwind-bin.data)
+          firm unwind-maybe
+            fork
+              case is-above(unwind-len, 0)
+                make maybe.some, bind value, unwind-bin.data
+              miss
+                make maybe.none
+
+          firm enriched-metrics
+            enrich-program-metrics
+              bind base-metrics, base-metrics
+              bind icf-folded-count, bundle.icf-folded-count
+              bind icf-bytes-saved, bundle.icf-bytes-saved
+              bind unwind-bytes, unwind-len
 
           firm packed
             pack-program-sections
@@ -6084,7 +6924,7 @@ task compile-program-units, mark roam
                 bind entry-symbol, bundle.module.entry-symbol
                 bind code-bytes, bytes-length(bundle.module.text-bytes)
                 bind diagnostics, diagnostics
-                bind base-metrics, base-metrics
+                bind base-metrics, enriched-metrics
                 bind start-nanoseconds, start-nanoseconds
                 bind module-order, sorted.module-order
                 bind vectorized-functions, vec-results
@@ -6102,8 +6942,10 @@ task compile-program-units, mark roam
             wrap-a64-macho-image
               bind emitted, emitted-with-asm
               bind packed, packed
+              bind dynamic-imports, ffi-plan.dynamic-imports
+              bind unwind-bytes, unwind-maybe
               bind diagnostics, diagnostics
-              bind base-metrics, base-metrics
+              bind base-metrics, enriched-metrics
               bind start-nanoseconds, start-nanoseconds
               bind module-order, sorted.module-order
               bind vectorized-functions, vec-results
@@ -6118,6 +6960,30 @@ task compile-program-units, mark roam
               bind tiny-elf, options.tiny-elf
               bind has-module-writable-data, has-module-writable-data
               bind emit-assembly, options.emit-assembly
+              bind ffi-plan, ffi-plan
+              bind enable-icf, options.enable-icf
+
+          firm unwind-bin
+            build-a64-program-unwind
+              bind target-name, options.target-name
+              bind opt-mod, opt-mod
+              bind allocated, alloc-res.allocated
+              bind emitted-symbols, bundle.module.symbols
+
+          firm unwind-len, bytes-length(unwind-bin.data)
+          firm unwind-maybe
+            fork
+              case is-above(unwind-len, 0)
+                make maybe.some, bind value, unwind-bin.data
+              miss
+                make maybe.none
+
+          firm enriched-metrics
+            enrich-program-metrics
+              bind base-metrics, base-metrics
+              bind icf-folded-count, bundle.icf-folded-count
+              bind icf-bytes-saved, bundle.icf-bytes-saved
+              bind unwind-bytes, unwind-len
 
           firm packed
             pack-program-sections
@@ -6141,7 +7007,7 @@ task compile-program-units, mark roam
                 bind entry-symbol, bundle.module.entry-symbol
                 bind code-bytes, bytes-length(bundle.module.text-bytes)
                 bind diagnostics, diagnostics
-                bind base-metrics, base-metrics
+                bind base-metrics, enriched-metrics
                 bind start-nanoseconds, start-nanoseconds
                 bind module-order, sorted.module-order
                 bind vectorized-functions, vec-results
@@ -6160,8 +7026,10 @@ task compile-program-units, mark roam
               bind emitted, emitted-with-asm
               bind packed, packed
               bind tiny-elf, options.tiny-elf
+              bind dynamic-imports, ffi-plan.dynamic-imports
+              bind unwind-bytes, unwind-maybe
               bind diagnostics, diagnostics
-              bind base-metrics, base-metrics
+              bind base-metrics, enriched-metrics
               bind start-nanoseconds, start-nanoseconds
               bind module-order, sorted.module-order
               bind vectorized-functions, vec-results
@@ -6177,6 +7045,30 @@ task compile-program-units, mark roam
               bind tiny-elf, options.tiny-elf
               bind has-module-writable-data, has-module-writable-data
               bind emit-assembly, options.emit-assembly
+              bind ffi-plan, ffi-plan
+              bind enable-icf, options.enable-icf
+
+          firm unwind-bin
+            build-x64-program-unwind
+              bind target-name, options.target-name
+              bind opt-mod, opt-mod
+              bind allocated, alloc-res.allocated
+              bind emitted-symbols, bundle.module.symbols
+
+          firm unwind-len, bytes-length(unwind-bin.data)
+          firm unwind-maybe
+            fork
+              case is-above(unwind-len, 0)
+                make maybe.some, bind value, unwind-bin.data
+              miss
+                make maybe.none
+
+          firm enriched-metrics
+            enrich-program-metrics
+              bind base-metrics, base-metrics
+              bind icf-folded-count, bundle.icf-folded-count
+              bind icf-bytes-saved, bundle.icf-bytes-saved
+              bind unwind-bytes, unwind-len
 
           firm packed
             pack-program-sections
@@ -6200,7 +7092,7 @@ task compile-program-units, mark roam
                 bind entry-symbol, bundle.module.entry-symbol
                 bind code-bytes, bytes-length(bundle.module.text-bytes)
                 bind diagnostics, diagnostics
-                bind base-metrics, base-metrics
+                bind base-metrics, enriched-metrics
                 bind start-nanoseconds, start-nanoseconds
                 bind module-order, sorted.module-order
                 bind vectorized-functions, vec-results
@@ -6219,8 +7111,10 @@ task compile-program-units, mark roam
               bind emitted, emitted-with-asm
               bind packed, packed
               bind tiny-elf, options.tiny-elf
+              bind dynamic-imports, ffi-plan.dynamic-imports
+              bind unwind-bytes, unwind-maybe
               bind diagnostics, diagnostics
-              bind base-metrics, base-metrics
+              bind base-metrics, enriched-metrics
               bind start-nanoseconds, start-nanoseconds
               bind module-order, sorted.module-order
               bind vectorized-functions, vec-results
@@ -6236,6 +7130,30 @@ task compile-program-units, mark roam
               bind tiny-elf, false
               bind has-module-writable-data, has-module-writable-data
               bind emit-assembly, options.emit-assembly
+              bind ffi-plan, ffi-plan
+              bind enable-icf, options.enable-icf
+
+          firm unwind-bin
+            build-x64-program-unwind
+              bind target-name, options.target-name
+              bind opt-mod, opt-mod
+              bind allocated, alloc-res.allocated
+              bind emitted-symbols, bundle.module.symbols
+
+          firm unwind-len, bytes-length(unwind-bin.data)
+          firm unwind-maybe
+            fork
+              case is-above(unwind-len, 0)
+                make maybe.some, bind value, unwind-bin.data
+              miss
+                make maybe.none
+
+          firm enriched-metrics
+            enrich-program-metrics
+              bind base-metrics, base-metrics
+              bind icf-folded-count, bundle.icf-folded-count
+              bind icf-bytes-saved, bundle.icf-bytes-saved
+              bind unwind-bytes, unwind-len
 
           firm packed
             pack-program-sections
@@ -6259,7 +7177,7 @@ task compile-program-units, mark roam
                 bind entry-symbol, bundle.module.entry-symbol
                 bind code-bytes, bytes-length(bundle.module.text-bytes)
                 bind diagnostics, diagnostics
-                bind base-metrics, base-metrics
+                bind base-metrics, enriched-metrics
                 bind start-nanoseconds, start-nanoseconds
                 bind module-order, sorted.module-order
                 bind vectorized-functions, vec-results
@@ -6277,8 +7195,10 @@ task compile-program-units, mark roam
             wrap-x64-macho-image
               bind emitted, emitted-with-asm
               bind packed, packed
+              bind dynamic-imports, ffi-plan.dynamic-imports
+              bind unwind-bytes, unwind-maybe
               bind diagnostics, diagnostics
-              bind base-metrics, base-metrics
+              bind base-metrics, enriched-metrics
               bind start-nanoseconds, start-nanoseconds
               bind module-order, sorted.module-order
               bind vectorized-functions, vec-results
@@ -6294,6 +7214,8 @@ task compile-program-units, mark roam
               bind tiny-elf, false
               bind has-module-writable-data, has-module-writable-data
               bind emit-assembly, options.emit-assembly
+              bind ffi-plan, ffi-plan
+              bind enable-icf, options.enable-icf
 
           case is-above(bundle.diagnostics.length, 0)
             walk bundle.diagnostics
@@ -6302,6 +7224,20 @@ task compile-program-units, mark roam
               diagnostics.push(bundle-error)
 
             back make-program-error(diagnostics, units.length, sorted.module-order)
+
+          firm unwind-bin
+            build-x64-program-unwind
+              bind target-name, options.target-name
+              bind opt-mod, opt-mod
+              bind allocated, alloc-res.allocated
+              bind emitted-symbols, bundle.module.symbols
+
+          firm enriched-metrics
+            enrich-program-metrics
+              bind base-metrics, base-metrics
+              bind icf-folded-count, bundle.icf-folded-count
+              bind icf-bytes-saved, bundle.icf-bytes-saved
+              bind unwind-bytes, bytes-length(unwind-bin.data)
 
           firm packed
             pack-program-sections
@@ -6325,7 +7261,7 @@ task compile-program-units, mark roam
                 bind entry-symbol, bundle.module.entry-symbol
                 bind code-bytes, bytes-length(bundle.module.text-bytes)
                 bind diagnostics, diagnostics
-                bind base-metrics, base-metrics
+                bind base-metrics, enriched-metrics
                 bind start-nanoseconds, start-nanoseconds
                 bind module-order, sorted.module-order
                 bind vectorized-functions, vec-results
@@ -6344,7 +7280,7 @@ task compile-program-units, mark roam
               bind emitted, emitted-with-asm
               bind packed, packed
               bind diagnostics, diagnostics
-              bind base-metrics, base-metrics
+              bind base-metrics, enriched-metrics
               bind start-nanoseconds, start-nanoseconds
               bind module-order, sorted.module-order
               bind vectorized-functions, vec-results

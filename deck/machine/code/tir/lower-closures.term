@@ -187,6 +187,11 @@ form template-pass-state
   link template-blobs, like list, like tir-rodata-blob
   link template-functions, like list, like tir-function
 
+  link var-types
+    like hash
+      like text
+      like text
+
 # ---- AST constructor helpers ----
 
 task synthetic-span, mark private
@@ -2582,13 +2587,127 @@ task lower-closures-to-tir, mark roam
 
 # ---- string template & collection literal lowering ----
 
-# Emit a TIR function that lowers one string template into
-# explicit pre-sized `arena-alloc` + `const-rodata` +
-# `__term_memcpy` + `__term_i64_to_dec` + `span-make` sequence.
+# Classify a Term AST `type` into one of the four native template
+# interpolation kinds: `'text'`, `'f64'`, `'bool'`, or `'i64'`.
+task classify-template-ast-type, mark private
+  take declared, like type
+  like text
+
+  sift declared
+    case string
+      back 'text'
+    case float
+      back 'f64'
+    case boolean
+      back 'bool'
+    case number
+      back 'i64'
+    case named
+      take name, name type-name
+
+      sift type-name
+        case 'text'
+          back 'text'
+        case 'string'
+          back 'text'
+        case 'span'
+          back 'text'
+        case 'float'
+          back 'f64'
+        case 'f64'
+          back 'f64'
+        case 'f32'
+          back 'f64'
+        case 'boolean'
+          back 'bool'
+        case 'bool'
+          back 'bool'
+        miss back 'i64'
+
+    miss back 'i64'
+
+# Classify an interpolation expression into `'text'`, `'f64'`,
+# `'bool'`, or `'i64'`.
+task classify-template-expr-kind, mark private
+  take node, like expression
+  take state, like template-pass-state
+  like text
+
+  sift expression-type(node)
+    case some
+      take declared
+
+      sift declared
+        case unknown
+          save state.next-template-id, state.next-template-id
+        miss back classify-template-ast-type(declared)
+    case none
+      save state.next-template-id, state.next-template-id
+
+  sift node
+    case string
+      back 'text'
+    case template
+      back 'text'
+    case float
+      back 'f64'
+    case boolean
+      back 'bool'
+    case variable
+      take name
+
+      case state.var-types.has(name)
+        back state.var-types.get-or(name, 'i64')
+
+      back 'i64'
+    case binary
+      take op
+
+      sift op
+        case equal
+          back 'bool'
+        case unequal
+          back 'bool'
+        case below
+          back 'bool'
+        case at-most
+          back 'bool'
+        case above
+          back 'bool'
+        case at-least
+          back 'bool'
+        case both
+          back 'bool'
+        case either
+          back 'bool'
+        miss back 'i64'
+
+    miss back 'i64'
+
+# Map an interpolation kind string to its TIR parameter type.
+task template-kind-to-tir-type, mark private
+  take kind, like text
+  like tir-type
+
+  sift kind
+    case 'text'
+      back make tir-type.span, bind element, make tir-type.u8
+    case 'f64'
+      back make tir-type.f64
+    case 'bool'
+      back make tir-type.bool
+    miss back make tir-type.i64
+
+# Emit a TIR function that lowers one string template into real
+# heap-allocated UTF-8 formatting over `text`, `i64`, `f64`, and
+# `bool` interpolations (`arena-alloc` / `__term_heap_alloc` +
+# `const-rodata` + `__term_memcpy` + `__term_i64_to_dec` +
+# `__term_f64_to_dec` + `__term_bool_to_text` + `span-make`).
 task emit-template-tir-function, mark private
   take state, like template-pass-state
   take template-id, like number
   take parts, like list, like template-part
+  take dyn-kinds, like list, like text
   take reserved-bytes, like number
   like tir-function
 
@@ -2603,6 +2722,7 @@ task emit-template-tir-function, mark private
   flex dyn-param-ids, like list, like number
     make list
 
+  flex has-text-interpolation, false
   flex dyn-index, 0
 
   walk parts
@@ -2613,10 +2733,19 @@ task emit-template-tir-function, mark private
         firm p-id, next-id
         save next-id, add(next-id, 1)
 
+        firm kind
+          fork
+            case is-below(dyn-index, dyn-kinds.length)
+              dyn-kinds.get(dyn-index)
+            miss 'i64'
+
+        case is-equal(kind, 'text')
+          save has-text-interpolation, true
+
         params.push
           make tir-block-param
             bind value-id, p-id
-            bind param-type, make tir-type.i64
+            bind param-type, template-kind-to-tir-type(kind)
             bind name, 'arg_{dyn-index}'
 
         dyn-param-ids.push(p-id)
@@ -2626,21 +2755,101 @@ task emit-template-tir-function, mark private
       case chunk
         turn next
 
-  # 1. Pre-sized byte buffer allocation (`template-reserve`).
-  firm buf-id, next-id
-  save next-id, add(next-id, 1)
+  # 1. Allocate UTF-8 destination buffer. When any `text`
+  #    interpolation is present, sum all dynamic text byte lengths
+  #    plus static/numeric upper bound and allocate dynamically via
+  #    `__term_heap_alloc`; otherwise reserve the exact compile-time
+  #    upper bound via `arena-alloc`.
+  flex buf-id, 0
 
-  insts.push
-    make tir-instruction
-      bind result, buf-id
-      bind result-type, tir-typed-ptr(make tir-type.u8)
-      bind op
-        make tir-op.arena-alloc
-          bind arena-id, heap-tag-string
-          bind byte-size, reserved-bytes
-          bind alignment, 16
-      bind proof-proven-safe, true
-      bind source-label, 'template-reserve'
+  fork
+    case has-text-interpolation
+      flex cap-id, next-id
+      save next-id, add(next-id, 1)
+
+      insts.push
+        make tir-instruction
+          bind result, cap-id
+          bind result-type, make tir-type.i64
+          bind op
+            make tir-op.const-int
+              bind value, add(reserved-bytes, 1)
+              bind result-type, make tir-type.i64
+          bind proof-proven-safe, true
+          bind source-label, 'template-base-cap'
+
+      flex t-idx, 0
+
+      walk case, is-below(t-idx, dyn-param-ids.length)
+        firm kind, dyn-kinds.get(t-idx)
+
+        case is-equal(kind, 'text')
+          firm arg-span-id, dyn-param-ids.get(t-idx)
+          firm arg-len-id, next-id
+          save next-id, add(next-id, 1)
+
+          insts.push
+            make tir-instruction
+              bind result, arg-len-id
+              bind result-type, make tir-type.i64
+              bind op
+                make tir-op.span-len
+                  bind span-value, arg-span-id
+              bind proof-proven-safe, true
+              bind source-label, 'template-text-arg-len'
+
+          firm next-cap, next-id
+          save next-id, add(next-id, 1)
+
+          insts.push
+            make tir-instruction
+              bind result, next-cap
+              bind result-type, make tir-type.i64
+              bind op
+                make tir-op.add-unchecked
+                  bind left, cap-id
+                  bind right, arg-len-id
+              bind proof-proven-safe, true
+              bind source-label, 'template-cap-add'
+
+          save cap-id, next-cap
+
+        save t-idx, add(t-idx, 1)
+
+      flex alloc-args, like list, like number
+        make list
+
+      alloc-args.push(cap-id)
+
+      save buf-id, next-id
+      save next-id, add(next-id, 1)
+
+      insts.push
+        make tir-instruction
+          bind result, buf-id
+          bind result-type, tir-typed-ptr(make tir-type.u8)
+          bind op
+            make tir-op.call
+              bind callee, '__term_heap_alloc'
+              bind arguments, alloc-args
+          bind proof-proven-safe, true
+          bind source-label, 'template-heap-reserve'
+
+    miss
+      save buf-id, next-id
+      save next-id, add(next-id, 1)
+
+      insts.push
+        make tir-instruction
+          bind result, buf-id
+          bind result-type, tir-typed-ptr(make tir-type.u8)
+          bind op
+            make tir-op.arena-alloc
+              bind arena-id, heap-tag-string
+              bind byte-size, add(reserved-bytes, 1)
+              bind alignment, 16
+          bind proof-proven-safe, true
+          bind source-label, 'template-reserve'
 
   # 2. Running cursor offset starting at 0.
   flex cursor-id, next-id
@@ -2762,7 +2971,15 @@ task emit-template-tir-function, mark private
 
       case value
         firm val-param, dyn-param-ids.get(dyn-pos)
+
+        firm val-kind
+          fork
+            case is-below(dyn-pos, dyn-kinds.length)
+              dyn-kinds.get(dyn-pos)
+            miss 'i64'
+
         save dyn-pos, add(dyn-pos, 1)
+
         firm dst-ptr, next-id
         save next-id, add(next-id, 1)
 
@@ -2778,27 +2995,123 @@ task emit-template-tir-function, mark private
                 bind field-offset, 0
                 bind field-name, ''
             bind proof-proven-safe, true
-            bind source-label, 'template-int-dst'
+            bind source-label, 'template-val-dst'
 
-        flex fmt-args, like list, like number
-          make list
+        flex written-id, 0
 
-        fmt-args.push(val-param)
-        fmt-args.push(dst-ptr)
+        sift val-kind
+          case 'text'
+            firm src-ptr, next-id
+            save next-id, add(next-id, 1)
 
-        firm written-id, next-id
-        save next-id, add(next-id, 1)
+            insts.push
+              make tir-instruction
+                bind result, src-ptr
+                bind result-type, tir-typed-ptr(make tir-type.u8)
+                bind op
+                  make tir-op.span-ptr
+                    bind span-value, val-param
+                bind proof-proven-safe, true
+                bind source-label, 'template-text-ptr'
 
-        insts.push
-          make tir-instruction
-            bind result, written-id
-            bind result-type, make tir-type.i64
-            bind op
-              make tir-op.call
-                bind callee, '__term_i64_to_dec'
-                bind arguments, fmt-args
-            bind proof-proven-safe, true
-            bind source-label, 'template-format-i64'
+            firm text-len, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, text-len
+                bind result-type, make tir-type.i64
+                bind op
+                  make tir-op.span-len
+                    bind span-value, val-param
+                bind proof-proven-safe, true
+                bind source-label, 'template-text-len'
+
+            flex tcopy-args, like list, like number
+              make list
+
+            tcopy-args.push(dst-ptr)
+            tcopy-args.push(src-ptr)
+            tcopy-args.push(text-len)
+
+            firm tcopied-id, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, tcopied-id
+                bind result-type, tir-typed-ptr(make tir-type.u8)
+                bind op
+                  make tir-op.call
+                    bind callee, '__term_memcpy'
+                    bind arguments, tcopy-args
+                bind proof-proven-safe, true
+                bind source-label, 'template-copy-text'
+
+            save written-id, text-len
+
+          case 'f64'
+            flex f-args, like list, like number
+              make list
+
+            f-args.push(val-param)
+            f-args.push(dst-ptr)
+
+            save written-id, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, written-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make tir-op.call
+                    bind callee, '__term_f64_to_dec'
+                    bind arguments, f-args
+                bind proof-proven-safe, true
+                bind source-label, 'template-format-f64'
+
+          case 'bool'
+            flex b-args, like list, like number
+              make list
+
+            b-args.push(val-param)
+            b-args.push(dst-ptr)
+
+            save written-id, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, written-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make tir-op.call
+                    bind callee, '__term_bool_to_text'
+                    bind arguments, b-args
+                bind proof-proven-safe, true
+                bind source-label, 'template-format-bool'
+
+          miss
+            flex i-args, like list, like number
+              make list
+
+            i-args.push(val-param)
+            i-args.push(dst-ptr)
+
+            save written-id, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, written-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make tir-op.call
+                    bind callee, '__term_i64_to_dec'
+                    bind arguments, i-args
+                bind proof-proven-safe, true
+                bind source-label, 'template-format-i64'
 
         firm next-cursor, next-id
         save next-id, add(next-id, 1)
@@ -2812,11 +3125,58 @@ task emit-template-tir-function, mark private
                 bind left, cursor-id
                 bind right, written-id
             bind proof-proven-safe, true
-            bind source-label, 'template-cursor-advance-int'
+            bind source-label, 'template-cursor-advance-val'
 
         save cursor-id, next-cursor
 
-  # 3. Finish template as UTF-8 `span<u8>`.
+  # 3. Write trailing NUL terminator and finish template as UTF-8 `span<u8>`.
+  firm nul-ptr, next-id
+  save next-id, add(next-id, 1)
+
+  insts.push
+    make tir-instruction
+      bind result, nul-ptr
+      bind result-type, tir-typed-ptr(make tir-type.u8)
+      bind op
+        make tir-op.gep
+          bind base, buf-id
+          bind index, cursor-id
+          bind stride, 1
+          bind field-offset, 0
+          bind field-name, ''
+      bind proof-proven-safe, true
+      bind source-label, 'template-nul-ptr'
+
+  firm nul-zero, next-id
+  save next-id, add(next-id, 1)
+
+  insts.push
+    make tir-instruction
+      bind result, nul-zero
+      bind result-type, make tir-type.u8
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.u8
+      bind proof-proven-safe, true
+      bind source-label, 'template-nul-byte'
+
+  firm nul-store-id, next-id
+  save next-id, add(next-id, 1)
+
+  insts.push
+    make tir-instruction
+      bind result, nul-store-id
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, nul-ptr
+          bind value, nul-zero
+          bind value-type, make tir-type.u8
+          bind alignment, 1
+      bind proof-proven-safe, true
+      bind source-label, 'template-nul-store'
+
   firm span-id, next-id
   save next-id, add(next-id, 1)
 
@@ -2858,272 +3218,21 @@ task emit-template-tir-function, mark private
       bind proof-facts, make list
       bind is-exported, true
 
-# Synthesize a pure-Term AST helper counting exact formatted
-# byte length for an integer value (so lowered templates execute
-# with zero `fragment-gap` in both `eval-tir-module` and native
-# ARM64).
-task build-int-decimal-length-helper, mark private
-  like statement
+# Compute initial power-of-two capacity (`>= 16`) for a dynamic
+# Robin Hood hash map holding `entry-count` entries under the 75%
+# load-factor invariant.
+task compute-hash-initial-capacity
+  mark private
+  mark roam
+  take entry-count, like number
+  like number
 
-  flex params, like list, like function-param
-    make list
+  flex capacity, 16
 
-  params.push(make-param-i64('value'))
+  walk case, is-above(multiply(add(entry-count, 1), 4), multiply(capacity, 3))
+    save capacity, multiply(capacity, 2)
 
-  flex body, like list, like statement
-    make list
-
-  body.push
-    make-let-stmt
-      bind name, 'n'
-      bind init, make-var-expr('value')
-      bind mutable, true
-
-  body.push
-    make-let-stmt
-      bind name, 'digits'
-      bind init, make-int-expr(0)
-      bind mutable, true
-
-  # Handle zero explicitly -> 1 byte.
-  flex zero-then, like list, like statement
-    make list
-
-  zero-then.push(make-return-stmt(make-int-expr(1)))
-
-  flex zero-branches, like list, like statement-branch
-    make list
-
-  zero-branches.push
-    make statement-branch
-      bind cond
-        make-bin-expr
-          bind operator, make binary-op.equal
-          bind left, make-var-expr('n')
-          bind right, make-int-expr(0)
-      bind body, zero-then
-
-  firm no-else, like maybe, like list, like statement
-    make none
-
-  body.push
-    make statement.if
-      bind branches, zero-branches
-      bind otherwise, no-else
-      bind span, synthetic-span()
-
-  # Handle negative sign byte.
-  flex neg-then, like list, like statement
-    make list
-
-  neg-then.push
-    make statement.assign
-      bind target, make-var-expr('digits')
-      bind op, make assign-op.add
-      bind value, make-int-expr(1)
-      bind span, synthetic-span()
-
-  neg-then.push
-    make statement.assign
-      bind target, make-var-expr('n')
-      bind op, make assign-op.set
-      bind value
-        make-bin-expr
-          bind operator, make binary-op.minus
-          bind left, make-int-expr(0)
-          bind right, make-var-expr('n')
-      bind span, synthetic-span()
-
-  flex neg-branches, like list, like statement-branch
-    make list
-
-  neg-branches.push
-    make statement-branch
-      bind cond
-        make-bin-expr
-          bind operator, make binary-op.below
-          bind left, make-var-expr('n')
-          bind right, make-int-expr(0)
-      bind body, neg-then
-
-  body.push
-    make statement.if
-      bind branches, neg-branches
-      bind otherwise, no-else
-      bind span, synthetic-span()
-
-  flex loop-body, like list, like statement
-    make list
-
-  loop-body.push
-    make statement.assign
-      bind target, make-var-expr('digits')
-      bind op, make assign-op.add
-      bind value, make-int-expr(1)
-      bind span, synthetic-span()
-
-  loop-body.push
-    make statement.assign
-      bind target, make-var-expr('n')
-      bind op, make assign-op.set
-      bind value
-        make-bin-expr
-          bind operator, make binary-op.divide
-          bind left, make-var-expr('n')
-          bind right, make-int-expr(10)
-      bind span, synthetic-span()
-
-  body.push
-    make statement.while
-      bind cond
-        make-bin-expr
-          bind operator, make binary-op.above
-          bind left, make-var-expr('n')
-          bind right, make-int-expr(0)
-      bind body, loop-body
-      bind span, synthetic-span()
-
-  body.push(make-return-stmt(make-var-expr('digits')))
-
-  flex no-generics, like list, like generic-param
-    make list
-
-  back
-    make statement.function
-      bind name, '__term_i64_dec_len'
-      bind params, params
-      bind body, body
-      bind result, make some, number-type()
-      bind generics, no-generics
-      bind span, synthetic-span()
-
-# Emit record schema for an open-addressed 8-entry inline hash
-# table so `expression.map` lowers cleanly with zero
-# `fragment-gap` into executable TIR and native ARM64 Mach-O.
-task ensure-hash-runtime-helpers, mark private
-  take state, like template-pass-state
-  like void
-
-  case state.emitted-hash-runtime
-    back
-
-  save state.emitted-hash-runtime, true
-
-  flex fields, like list, like form-field
-    make list
-
-  fields.push
-    make form-field
-      bind name, 'len'
-      bind type, number-type()
-
-  fields.push
-    make form-field
-      bind name, 'cap'
-      bind type, number-type()
-
-  flex slot-idx, 0
-
-  walk case, is-below(slot-idx, 8)
-    fields.push
-      make form-field
-        bind name, 'occ_{slot-idx}'
-        bind type, number-type()
-
-    fields.push
-      make form-field
-        bind name, 'key_{slot-idx}'
-        bind type, number-type()
-
-    fields.push
-      make form-field
-        bind name, 'val_{slot-idx}'
-        bind type, number-type()
-
-    save slot-idx, add(slot-idx, 1)
-
-  flex no-tparams, like list, like text
-    make list
-
-  flex no-variants, like list, like form-variant
-    make list
-
-  state.helper-statements.push
-    make statement.record-type
-      bind name, '__term_hash_table'
-      bind params, no-tparams
-      bind fields, fields
-      bind variants, no-variants
-      bind span, synthetic-span()
-
-task template-value-is-integer-compatible, mark private
-  take node, like expression
-  like boolean
-
-  sift expression-type(node)
-    case some
-      take declared
-
-      sift declared
-        case number
-          back true
-        case unknown
-          back true
-        case named
-          take name, name type-name
-
-          sift type-name
-            case 'number'
-              back true
-            case 'integer'
-              back true
-            case 'size'
-              back true
-            case 'i8'
-              back true
-            case 'i16'
-              back true
-            case 'i32'
-              back true
-            case 'i64'
-              back true
-            case 'u8'
-              back true
-            case 'u16'
-              back true
-            case 'u32'
-              back true
-            case 'u64'
-              back true
-            miss back false
-
-        miss back false
-
-    case none
-      sift node
-        case string
-          back false
-        case float
-          back false
-        case boolean
-          back false
-        case template
-          back false
-        case array
-          back false
-        case map
-          back false
-        case record
-          back false
-        case closure
-          back false
-        case unit
-          back false
-        case null
-          back false
-        case hole
-          back false
-        miss back true
+  back capacity
 
 task rewrite-expr-templates-collections
   mark private
@@ -3137,52 +3246,6 @@ task rewrite-expr-templates-collections
     case template
       take parts
       take span, name node-span
-      take type, name node-type
-
-      # Only rewrite integer-interpolated templates to the
-      # byte-length helper; fail closed on non-integer dynamic
-      # interpolations so `lower-program` records a `fragment-gap`.
-      flex all-integer-parts, true
-
-      walk parts
-        take part
-
-        sift part
-          case value
-            take value, name inner
-
-            fork test, not(template-value-is-integer-compatible(inner))
-              hold
-                save all-integer-parts, false
-          miss turn next
-
-      fork test, not(all-integer-parts)
-        hold
-          flex preserved-parts, like list, like template-part
-            make list
-
-          walk parts
-            take part
-
-            sift part
-              case chunk
-                take value, name chunk-text
-                preserved-parts.push make template-part.chunk, bind value, chunk-text
-              case value
-                take value, name inner
-                preserved-parts.push
-                  make template-part.value
-                    bind value
-                      rewrite-expr-templates-collections
-                        bind node, inner
-                        bind enclosing-fn, enclosing-fn
-                        bind state, state
-
-          back
-            make expression.template
-              bind parts, preserved-parts
-              bind span, node-span
-              bind type, node-type
 
       firm tpl-id, state.next-template-id
       save state.next-template-id, add(tpl-id, 1)
@@ -3192,7 +3255,12 @@ task rewrite-expr-templates-collections
 
       flex lit-bytes, 0
 
-      flex dyn-exprs, like list, like expression
+      flex dyn-kinds, like list, like text
+        make list
+
+      flex dyn-reserve, 0
+
+      flex rewritten-parts, like list, like template-part
         make list
 
       walk parts
@@ -3207,16 +3275,35 @@ task rewrite-expr-templates-collections
             save lit-bytes
               add(lit-bytes, to-byte-list(from-text(chunk-text)).length)
 
+            rewritten-parts.push
+              make template-part.chunk, bind value, chunk-text
+
           case value
             take value, name inner
 
-            dyn-exprs.push
+            firm rewritten-inner
               rewrite-expr-templates-collections
                 bind node, inner
                 bind enclosing-fn, enclosing-fn
                 bind state, state
 
-      firm reserved, add(lit-bytes, multiply(dyn-exprs.length, 21))
+            firm kind, classify-template-expr-kind(rewritten-inner, state)
+            dyn-kinds.push(kind)
+
+            sift kind
+              case 'f64'
+                save dyn-reserve, add(dyn-reserve, 36)
+              case 'bool'
+                save dyn-reserve, add(dyn-reserve, 5)
+              case 'text'
+                save dyn-reserve, add(dyn-reserve, 0)
+              miss
+                save dyn-reserve, add(dyn-reserve, 21)
+
+            rewritten-parts.push
+              make template-part.value, bind value, rewritten-inner
+
+      firm reserved, add(lit-bytes, dyn-reserve)
 
       state.templates.push
         make lowered-template-plan
@@ -3224,155 +3311,73 @@ task rewrite-expr-templates-collections
           bind enclosing-function, enclosing-fn
           bind literal-chunks, lit-chunks
           bind literal-bytes, lit-bytes
-          bind dynamic-count, dyn-exprs.length
+          bind dynamic-count, dyn-kinds.length
           bind reserved-bytes, reserved
 
       firm tpl-fn
         emit-template-tir-function
           bind state, state
           bind template-id, tpl-id
-          bind parts, parts
+          bind parts, rewritten-parts
+          bind dyn-kinds, dyn-kinds
           bind reserved-bytes, reserved
 
       state.template-functions.push(tpl-fn)
 
-      # Rewrite to exact formatted byte-length expression so the
-      # executable AST lowers with zero `fragment-gap`.
-      flex running, make-int-expr(lit-bytes)
-
-      walk dyn-exprs
-        take dyn-expr
-
-        flex len-args, like list, like expression
-          make list
-
-        len-args.push(dyn-expr)
-
-        save running
-          make-bin-expr
-            bind operator, make binary-op.plus
-            bind left, running
-            bind right, make-call-expr('__term_i64_dec_len', len-args)
-
-      back running
+      # Preserve the template node typed as `string` so `tir/lower`
+      # lowers it directly into real heap-allocated UTF-8 formatting
+      # (`__term_heap_alloc` + `__term_i64_to_dec` / `__term_f64_to_dec`
+      # / `__term_bool_to_text` + `__term_text_concat` + `span-make`).
+      back
+        make expression.template
+          bind parts, rewritten-parts
+          bind span, node-span
+          bind type, make some, make type.string
 
     case map
       take entries
       take span, name node-span
       take type, name node-type
 
-      # Inline `__term_hash_table` holds at most 8 slots. Leave
-      # maps with > 8 entries untouched so `lower-program` fails
-      # closed with an explicit `fragment-gap` instead of silently
-      # dropping entries beyond index 7.
-      fork test, is-above(entries.length, 8)
-        hold
-          flex preserved-entries, like list, like map-entry
-            make list
-
-          walk entries
-            take entry
-
-            preserved-entries.push
-              make map-entry
-                bind key
-                  rewrite-expr-templates-collections
-                    bind node, entry.key
-                    bind enclosing-fn, enclosing-fn
-                    bind state, state
-                bind value
-                  rewrite-expr-templates-collections
-                    bind node, entry.value
-                    bind enclosing-fn, enclosing-fn
-                    bind state, state
-
-          back
-            make expression.map
-              bind entries, preserved-entries
-              bind span, node-span
-              bind type, node-type
-
-      ensure-hash-runtime-helpers(state)
-
       firm map-id, state.next-map-id
       save state.next-map-id, add(map-id, 1)
+
+      firm cap-slots, compute-hash-initial-capacity(entries.length)
 
       state.maps.push
         make lowered-map-plan
           bind map-id, map-id
           bind enclosing-function, enclosing-fn
           bind entry-count, entries.length
-          bind capacity-slots, 8
+          bind capacity-slots, cap-slots
 
-      flex field-vals, like list, like field-value
+      flex rewritten-entries, like list, like map-entry
         make list
 
-      field-vals.push
-        make field-value
-          bind name, 'len'
-          bind value, make-int-expr(entries.length)
+      walk entries
+        take entry
 
-      field-vals.push
-        make field-value
-          bind name, 'cap'
-          bind value, make-int-expr(8)
-
-      flex idx, 0
-
-      walk case, is-below(idx, 8)
-        fork
-          case is-below(idx, entries.length)
-            firm entry, entries.get(idx)
-
-            firm k-expr
+        rewritten-entries.push
+          make map-entry
+            bind key
               rewrite-expr-templates-collections
                 bind node, entry.key
                 bind enclosing-fn, enclosing-fn
                 bind state, state
-
-            firm v-expr
+            bind value
               rewrite-expr-templates-collections
                 bind node, entry.value
                 bind enclosing-fn, enclosing-fn
                 bind state, state
 
-            field-vals.push
-              make field-value
-                bind name, 'occ_{idx}'
-                bind value, make-int-expr(1)
-
-            field-vals.push
-              make field-value
-                bind name, 'key_{idx}'
-                bind value, k-expr
-
-            field-vals.push
-              make field-value
-                bind name, 'val_{idx}'
-                bind value, v-expr
-          miss
-            field-vals.push
-              make field-value
-                bind name, 'occ_{idx}'
-                bind value, make-int-expr(0)
-
-            field-vals.push
-              make field-value
-                bind name, 'key_{idx}'
-                bind value, make-int-expr(0)
-
-            field-vals.push
-              make field-value
-                bind name, 'val_{idx}'
-                bind value, make-int-expr(0)
-
-        save idx, add(idx, 1)
-
+      # Arbitrary-size map literals lower directly in `tir/lower`
+      # onto the dynamic heap-backed Robin Hood hash table leaves
+      # (`__term_hash_new` + `__term_hash_set`).
       back
-        make expression.record
-          bind name, '__term_hash_table'
-          bind fields, field-vals
-          bind span, synthetic-span()
+        make expression.map
+          bind entries, rewritten-entries
+          bind span, node-span
+          bind type, node-type
 
     case binary
       take op
@@ -3628,14 +3633,26 @@ task rewrite-stmt-list-templates-collections
         take span, name stmt-span
         take type, name stmt-type
 
+        firm rewritten-init
+          rewrite-expr-templates-collections
+            bind node, init
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+        firm inferred-kind
+          sift stmt-type
+            case some
+              take declared-t
+              classify-template-ast-type(declared-t)
+            case none
+              classify-template-expr-kind(rewritten-init, state)
+
+        state.var-types.set(name, inferred-kind)
+
         out.push
           make statement.let
             bind name, name
-            bind init
-              rewrite-expr-templates-collections
-                bind node, init
-                bind enclosing-fn, enclosing-fn
-                bind state, state
+            bind init, rewritten-init
             bind mutable, mutable
             bind span, stmt-span
             bind type, stmt-type
@@ -3909,6 +3926,7 @@ task lower-templates-and-collections, mark roam
       bind emitted-hash-runtime, false
       bind template-blobs, make list
       bind template-functions, make list
+      bind var-types, make hash
 
   flex rewritten, like list, like statement
     make list
@@ -3931,6 +3949,24 @@ task lower-templates-and-collections, mark roam
         take must, name fn-must
         take down, name fn-down
         take span, name fn-span
+
+        flex saved-var-types
+          like hash
+            like text
+            like text
+          make hash
+
+        save state.var-types, saved-var-types
+
+        walk params
+          take param
+
+          sift param.type
+            case some
+              take param-type
+              state.var-types.set(param.name, classify-template-ast-type(param-type))
+            case none
+              state.var-types.set(param.name, 'i64')
 
         firm next-body
           rewrite-stmt-list-templates-collections
@@ -3982,9 +4018,6 @@ task lower-templates-and-collections, mark roam
     take helper
 
     final-stmts.push(helper)
-
-  case is-above(state.templates.length, 0)
-    final-stmts.push(build-int-decimal-length-helper())
 
   walk rewritten
     take stmt

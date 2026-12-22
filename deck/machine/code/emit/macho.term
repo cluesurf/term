@@ -26,6 +26,9 @@ load @term/base/bytes
 load @term/base/cryptography/digest
   find sha256-sync
 
+load @term/base/hash
+  find hash
+
 load @term/base/lace/bytes
   find byte-sink
   find make-byte-sink
@@ -41,6 +44,9 @@ load @term/base/lace/bytes
 
 load @term/base/list
   find list
+
+load @term/base/maybe
+  find maybe
 
 # Supported macOS 64-bit CPU architectures.
 form macho-architecture
@@ -78,6 +84,13 @@ form macho-relocation
   link addend, like number
     fall 0
 
+# Dynamic symbol import bound via `LC_DYLD_CHAINED_FIXUPS` into
+# `__DATA_CONST,__got` with a `__TEXT,__stubs` trampoline.
+form macho-dynamic-import
+  link symbol-name, like text
+  link library-ordinal, like number
+    fall 1
+
 # Input specification for emitting a signed 64-bit Mach-O
 # executable.
 form macho-image-input
@@ -97,6 +110,12 @@ form macho-image-input
   link symbols, like list, like macho-symbol
   link relocations, like list, like macho-relocation
   link libsystem-imports, like list, like text
+  link extra-dylibs, like list, like text
+    fall make list
+  link extra-imports, like list, like macho-dynamic-import
+    fall make list
+  link unwind-bytes, like maybe, like bytes
+    fall make none
 
 # Result returned by `emit-macho-executable`.
 form macho-emit-result
@@ -107,6 +126,14 @@ form macho-emit-result
   link code-signature-offset, like number
   link code-signature-size, like number
   link code-hash-page-count, like number
+  link stubs-virtual-address, like number
+    fall 0
+  link got-virtual-address, like number
+    fall 0
+  link unwind-virtual-address, like number
+    fall 0
+  link dynamic-import-count, like number
+    fall 0
   link ok, like boolean
     fall true
   link diagnostics, like list, like text
@@ -164,9 +191,28 @@ firm macho-lc-dyld-chained-fixups, 2147483700
 # S_ATTR_SOME_INSTRUCTIONS
 firm macho-sec-flags-text, 2147484672
 
+# S_SYMBOL_STUBS | S_ATTR_PURE_INSTRUCTIONS |
+# S_ATTR_SOME_INSTRUCTIONS (`0x80000408`)
+firm macho-sec-flags-stubs, 2147484680
+
+# S_NON_LAZY_SYMBOL_POINTERS (`0x00000006`)
+firm macho-sec-flags-non-lazy-pointers, 6
+
 firm macho-sec-flags-cstring, 2
 
 firm macho-sec-flags-zerofill, 1
+
+# SG_READ_ONLY (`0x10`) for `__DATA_CONST` after dyld fixups
+firm macho-sg-read-only, 16
+
+# DYLD_CHAINED_PTR_64 (`2`) and DYLD_CHAINED_IMPORT (`1`)
+firm macho-dyld-chained-ptr-64, 2
+
+firm macho-dyld-chained-import, 1
+
+firm macho-arm64-stub-stride, 12
+
+firm macho-x86-64-stub-stride, 6
 
 # macOS 14.0.0 (`0x000E0000`), libSystem current 1319.0.0,
 # compat 1.0.0
@@ -276,6 +322,18 @@ task write-fixed-ascii-field, mark private
   macho-write-zeros(sink, subtract(width, copy-length))
   back sink
 
+# Read a 16-bit little-endian unsigned integer from `buffer` at
+# `offset`.
+task macho-read-u16-le, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, byte-at-or(buffer, offset, 0)
+  firm byte-one, byte-at-or(buffer, add(offset, 1), 0)
+
+  back bitwise-or(byte-zero, shift-left(byte-one, 8))
+
 # Read a 32-bit little-endian unsigned integer from `buffer` at
 # `offset`.
 task macho-read-u32-le, mark private
@@ -333,8 +391,8 @@ task resolve-macho-symbol-address, mark private
     case data
       back add(data-address, symbol.offset)
 
-# Look up a Mach-O symbol address by name, returning `-1` if
-# missing.
+# Look up a Mach-O symbol address by name across defined symbols
+# and dynamic stub entries, returning `-1` if missing.
 task lookup-macho-symbol-address, mark private
   take symbols, like list, like macho-symbol
   take target-name, like text
@@ -342,6 +400,9 @@ task lookup-macho-symbol-address, mark private
   take const-address, like number
   take cstring-address, like number
   take data-address, like number
+  take dynamic-imports, like list, like macho-dynamic-import
+  take stubs-address, like number
+  take stub-stride, like number
   like number
 
   walk symbols
@@ -357,10 +418,21 @@ task lookup-macho-symbol-address, mark private
             bind cstring-address, cstring-address
             bind data-address, data-address
 
+  flex import-index, 0
+  firm import-total, dynamic-imports.length
+
+  walk case, is-below(import-index, import-total)
+    firm imported, dynamic-imports.get(import-index)
+
+    case is-equal(imported.symbol-name, target-name)
+      back add(stubs-address, multiply(import-index, stub-stride))
+
+    save import-index, add(import-index, 1)
+
   back -1
 
-# Apply internal relocations to `__TEXT,__text` before code
-# signing.
+# Apply internal and dynamic-stub relocations to `__TEXT,__text`
+# before code signing.
 task apply-macho-relocations, mark private
   take text-bytes, like bytes
   take text-address, like number
@@ -368,6 +440,9 @@ task apply-macho-relocations, mark private
   take cstring-address, like number
   take data-address, like number
   take symbols, like list, like macho-symbol
+  take dynamic-imports, like list, like macho-dynamic-import
+  take stubs-address, like number
+  take stub-stride, like number
   take relocations, like list, like macho-relocation
   like macho-relocation-result
 
@@ -395,6 +470,9 @@ task apply-macho-relocations, mark private
         bind const-address, const-address
         bind cstring-address, cstring-address
         bind data-address, data-address
+        bind dynamic-imports, dynamic-imports
+        bind stubs-address, stubs-address
+        bind stub-stride, stub-stride
 
     fork test, is-below(target-address, 0)
       hold
@@ -481,9 +559,9 @@ task apply-macho-relocations, mark private
       bind patched-text, builder.finish()
       bind diagnostics, diagnostics
 
-# Write one 72-byte `segment_command_64` header (sections
-# follow).
-task write-segment-command-64, mark private
+# Write one 72-byte `segment_command_64` header with explicit
+# segment flags (sections follow).
+task write-segment-command-64-flagged, mark private
   take sink, like byte-sink
   take segment-name, like text
   take command-size, like number
@@ -494,6 +572,7 @@ task write-segment-command-64, mark private
   take maxprot, like number
   take initprot, like number
   take section-count, like number
+  take flags, like number
   like byte-sink
 
   write-u32-le(sink, macho-lc-segment-64)
@@ -509,13 +588,42 @@ task write-segment-command-64, mark private
   write-u32-le(sink, maxprot)
   write-u32-le(sink, initprot)
   write-u32-le(sink, section-count)
-  write-u32-le(sink, 0)
+  write-u32-le(sink, flags)
 
   back sink
 
-# Write one 80-byte `section_64` descriptor inside
-# `LC_SEGMENT_64`.
-task write-section-64, mark private
+# Write one 72-byte `segment_command_64` header (sections
+# follow).
+task write-segment-command-64, mark private
+  take sink, like byte-sink
+  take segment-name, like text
+  take command-size, like number
+  take vmaddr, like number
+  take vmsize, like number
+  take fileoff, like number
+  take filesize, like number
+  take maxprot, like number
+  take initprot, like number
+  take section-count, like number
+  like byte-sink
+
+  back
+    write-segment-command-64-flagged
+      bind sink, sink
+      bind segment-name, segment-name
+      bind command-size, command-size
+      bind vmaddr, vmaddr
+      bind vmsize, vmsize
+      bind fileoff, fileoff
+      bind filesize, filesize
+      bind maxprot, maxprot
+      bind initprot, initprot
+      bind section-count, section-count
+      bind flags, 0
+
+# Write one 80-byte `section_64` descriptor with explicit
+# `reserved1` and `reserved2` fields inside `LC_SEGMENT_64`.
+task write-section-64-reserved, mark private
   take sink, like byte-sink
   take section-name, like text
   take segment-name, like text
@@ -524,6 +632,8 @@ task write-section-64, mark private
   take file-offset, like number
   take align-log2, like number
   take flags, like number
+  take reserved-one, like number
+  take reserved-two, like number
   like byte-sink
 
   write-fixed-ascii-field
@@ -541,24 +651,201 @@ task write-section-64, mark private
   write-u32-le(sink, 0)
   write-u32-le(sink, 0)
   write-u32-le(sink, flags)
-  write-u32-le(sink, 0)
-  write-u32-le(sink, 0)
+  write-u32-le(sink, reserved-one)
+  write-u32-le(sink, reserved-two)
   write-u32-le(sink, 0)
 
   back sink
 
-# Build a minimal valid `LC_DYLD_CHAINED_FIXUPS` blob for
-# `segment-count` segments and optional `libsystem-imports`
-# names.
+# Write one 80-byte `section_64` descriptor inside
+# `LC_SEGMENT_64`.
+task write-section-64, mark private
+  take sink, like byte-sink
+  take section-name, like text
+  take segment-name, like text
+  take address, like number
+  take size, like number
+  take file-offset, like number
+  take align-log2, like number
+  take flags, like number
+  like byte-sink
+
+  back
+    write-section-64-reserved
+      bind sink, sink
+      bind section-name, section-name
+      bind segment-name, segment-name
+      bind address, address
+      bind size, size
+      bind file-offset, file-offset
+      bind align-log2, align-log2
+      bind flags, flags
+      bind reserved-one, 0
+      bind reserved-two, 0
+
+# Merge and deduplicate `libsystem-imports` (ordinal 1) and
+# `extra-imports` into one ordered dynamic import table.
+task collect-macho-dynamic-imports, mark private
+  take libsystem-imports, like list, like text
+  take extra-imports, like list, like macho-dynamic-import
+  like list, like macho-dynamic-import
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex collected, like list, like macho-dynamic-import
+    make list
+
+  walk libsystem-imports
+    take symbol-name
+
+    case not(seen.has(symbol-name))
+      seen.set(symbol-name, true)
+      collected.push
+        make macho-dynamic-import
+          bind symbol-name, symbol-name
+          bind library-ordinal, 1
+
+  walk extra-imports
+    take entry
+
+    case not(seen.has(entry.symbol-name))
+      seen.set(entry.symbol-name, true)
+      collected.push(entry)
+
+  back collected
+
+# Emit `__TEXT,__stubs` trampolines jumping indirectly through
+# `__DATA_CONST,__got`.
+#
+# - ARM64 (12 bytes per stub):
+#     adrp x16, got_slot@PAGE
+#     ldr  x16, [x16, #got_slot@PAGEOFF]
+#     br   x16
+# - x86-64 (6 bytes per stub):
+#     jmp qword ptr [rip + disp32]
+task build-macho-stubs-bytes, mark private
+  take architecture, like macho-architecture
+  take stubs-vmaddr, like number
+  take got-vmaddr, like number
+  take import-count, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  flex index, 0
+
+  sift architecture
+    case aarch64
+      walk case, is-below(index, import-count)
+        firm stub-addr, add(stubs-vmaddr, multiply(index, macho-arm64-stub-stride))
+        firm got-addr, add(got-vmaddr, multiply(index, 8))
+        firm stub-page, subtract(stub-addr, modulo(stub-addr, 4096))
+        firm got-page, subtract(got-addr, modulo(got-addr, 4096))
+        firm page-delta, divide(subtract(got-page, stub-page), 4096)
+        firm delta-u21, modulo(add(modulo(page-delta, 2097152), 2097152), 2097152)
+        firm immlo, modulo(delta-u21, 4)
+        firm immhi, divide(delta-u21, 4)
+        firm adrp-word
+          add 2415919120
+            add(multiply(immlo, 536870912), multiply(immhi, 32))
+        firm got-page-offset, modulo(got-addr, 4096)
+        firm ldr-imm12, divide(got-page-offset, 8)
+        firm ldr-word, add(4181721616, multiply(ldr-imm12, 1024))
+        firm br-word, 3592356352
+
+        write-u32-le(sink, adrp-word)
+        write-u32-le(sink, ldr-word)
+        write-u32-le(sink, br-word)
+        save index, add(index, 1)
+
+    case x86-64
+      walk case, is-below(index, import-count)
+        firm stub-addr, add(stubs-vmaddr, multiply(index, macho-x86-64-stub-stride))
+        firm got-addr, add(got-vmaddr, multiply(index, 8))
+        firm displacement, subtract(got-addr, add(stub-addr, 6))
+        firm displacement-u32, bitwise-and(displacement, 4294967295)
+
+        write-u8(sink, 255)
+        write-u8(sink, 37)
+        write-u32-le(sink, displacement-u32)
+        save index, add(index, 1)
+
+  back finish-bytes(sink)
+
+# Emit `__DATA_CONST,__got` 8-byte slots populated with
+# `DYLD_CHAINED_PTR_64` bind entries chained across each page
+# (`bind = 1`, `next = 2` for 8-byte stride within page, `next = 0`
+# at page end, `ordinal = i`).
+task build-macho-got-bytes, mark private
+  take import-count, like number
+  take page-size, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+  flex index, 0
+
+  walk case, is-below(index, import-count)
+    firm slot-offset, multiply(index, 8)
+    firm current-page, divide(slot-offset, page-size)
+    firm next-index, add(index, 1)
+    firm next-slot-offset, multiply(next-index, 8)
+    firm has-next-on-page
+      and
+        is-below(next-index, import-count)
+        is-equal(divide(next-slot-offset, page-size), current-page)
+    flex next-stride, 0
+
+    case has-next-on-page
+      save next-stride, 2
+
+    firm low-word, bitwise-and(index, 16777215)
+    firm high-word, add(2147483648, multiply(next-stride, 524288))
+
+    write-u32-le(sink, low-word)
+    write-u32-le(sink, high-word)
+    save index, add(index, 1)
+
+  back finish-bytes(sink)
+
+# Build a real `LC_DYLD_CHAINED_FIXUPS` payload containing
+# `dyld_chained_fixups_header`, `dyld_chained_starts_in_image`,
+# `dyld_chained_starts_in_segment` for `__DATA_CONST` (when
+# `data-const-segment-index >= 0`), `dyld_chained_import` table,
+# and NUL-terminated symbol strings.
 task build-chained-fixups-blob, mark private
   take segment-count, like number
-  take libsystem-imports, like list, like text
+  take data-const-segment-index, like number
+  take data-const-segment-offset, like number
+  take page-size, like number
+  take dynamic-imports, like list, like macho-dynamic-import
   like bytes
 
   firm starts-offset, 32
-  firm starts-size, add(4, multiply(segment-count, 4))
-  firm imports-offset, macho-align-up(add(starts-offset, starts-size), 4)
-  firm imports-count, libsystem-imports.length
+  firm starts-header-size, add(4, multiply(segment-count, 4))
+  firm imports-count, dynamic-imports.length
+  firm has-fixup-chains
+    and
+      is-minimum(data-const-segment-index, 0)
+      is-above(imports-count, 0)
+
+  flex seg-info-rel-offset, 0
+  flex got-page-count, 0
+  flex seg-starts-size, 0
+  flex starts-total-size, starts-header-size
+
+  case has-fixup-chains
+    firm got-bytes-size, multiply(imports-count, 8)
+
+    save got-page-count
+      divide(add(got-bytes-size, subtract(page-size, 1)), page-size)
+    save seg-info-rel-offset, macho-align-up(starts-header-size, 8)
+    save seg-starts-size, macho-align-up(add(22, multiply(got-page-count, 2)), 4)
+    save starts-total-size, add(seg-info-rel-offset, seg-starts-size)
+
+  firm imports-offset, macho-align-up(add(starts-offset, starts-total-size), 4)
   firm symbols-offset, add(imports-offset, multiply(imports-count, 4))
   firm sym-sink, make-byte-sink()
 
@@ -567,22 +854,22 @@ task build-chained-fixups-blob, mark private
   flex name-offsets, like list, like number
     make list
 
-  walk libsystem-imports
-    take import-name
+  walk dynamic-imports
+    take imported
     name-offsets.push(sym-sink.offset)
-    write-utf8(sym-sink, import-name)
+    write-utf8(sym-sink, imported.symbol-name)
     write-u8(sym-sink, 0)
 
   firm sym-bytes, finish-bytes(sym-sink)
   firm sink, make-byte-sink()
 
-  # dyld_chained_fixups_header (32 bytes)
+  # dyld_chained_fixups_header (28 bytes + 4-byte pad to 32)
   write-u32-le(sink, 0)
   write-u32-le(sink, starts-offset)
   write-u32-le(sink, imports-offset)
   write-u32-le(sink, symbols-offset)
   write-u32-le(sink, imports-count)
-  write-u32-le(sink, 1)
+  write-u32-le(sink, macho-dyld-chained-import)
   write-u32-le(sink, 0)
   write-u32-le(sink, 0)
 
@@ -591,23 +878,51 @@ task build-chained-fixups-blob, mark private
 
   flex seg-index, 0
 
-  walk test
-    hook test, is-below(seg-index, segment-count)
-    hook step
-      write-u32-le(sink, 0)
-      save seg-index, add(seg-index, 1)
+  walk case, is-below(seg-index, segment-count)
+    firm is-data-const
+      and
+        has-fixup-chains
+        is-equal(seg-index, data-const-segment-index)
+
+    fork
+      case is-data-const
+        write-u32-le(sink, seg-info-rel-offset)
+      miss
+        write-u32-le(sink, 0)
+    save seg-index, add(seg-index, 1)
+
+  case has-fixup-chains
+    macho-pad-to(sink, add(starts-offset, seg-info-rel-offset))
+
+    # dyld_chained_starts_in_segment for __DATA_CONST
+    write-u32-le(sink, seg-starts-size)
+    write-u16-le(sink, page-size)
+    write-u16-le(sink, macho-dyld-chained-ptr-64)
+    write-u64-le(sink, data-const-segment-offset)
+    write-u32-le(sink, 0)
+    write-u16-le(sink, got-page-count)
+
+    flex page-idx, 0
+
+    walk case, is-below(page-idx, got-page-count)
+      write-u16-le(sink, 0)
+      save page-idx, add(page-idx, 1)
+
+    macho-pad-to(sink, add(add(starts-offset, seg-info-rel-offset), seg-starts-size))
 
   macho-pad-to(sink, imports-offset)
 
-  # dyld_chained_import array (lib_ordinal=1 for
-  # libSystem.B.dylib)
+  # dyld_chained_import array
   flex imp-index, 0
 
   walk test
     hook test, is-below(imp-index, imports-count)
     hook step
+      firm imported, dynamic-imports.get(imp-index)
       firm name-off, name-offsets.get(imp-index)
-      firm entry, bitwise-or(1, shift-left(name-off, 9))
+      firm ordinal-byte, bitwise-and(imported.library-ordinal, 255)
+      firm entry, add(ordinal-byte, multiply(name-off, 512))
+
       write-u32-le(sink, entry)
       save imp-index, add(imp-index, 1)
 
@@ -711,197 +1026,319 @@ task build-adhoc-code-signature
 # macOS Mach-O executable ready to execute natively on Apple
 # Silicon (ARM64) or x86-64 without `clang`, `ld`, or
 # `codesign`.
-task emit-macho-executable
+# Internal Mach-O layout plan shared across header, symbol table,
+# and payload serializers.
+form macho-layout, mark hide
+  link cpu-type, like number
+  link cpu-subtype, like number
+  link page-size, like number
+  link stub-stride, like number
+  link has-dynamic-imports, like boolean
+  link has-const, like boolean
+  link has-cstring, like boolean
+  link has-unwind, like boolean
+  link has-data-segment, like boolean
+  link text-length, like number
+  link stubs-length, like number
+  link const-length, like number
+  link cstring-length, like number
+  link unwind-length, like number
+  link got-length, like number
+  link data-length, like number
+  link text-section-count, like number
+  link const-section-ordinal, like number
+  link cstring-section-ordinal, like number
+  link data-section-count, like number
+  link data-section-ordinal, like number
+  link data-const-segment-index, like number
+  link text-cmd-size, like number
+  link data-const-cmd-size, like number
+  link data-cmd-size, like number
+  link segment-count, like number
+  link command-count, like number
+  link sizeofcmds, like number
+  link text-file-offset, like number
+  link text-vmaddr, like number
+  link stubs-file-offset, like number
+  link stubs-vmaddr, like number
+  link const-file-offset, like number
+  link const-vmaddr, like number
+  link cstring-file-offset, like number
+  link cstring-vmaddr, like number
+  link unwind-file-offset, like number
+  link unwind-vmaddr, like number
+  link text-seg-size, like number
+  link data-const-fileoff, like number
+  link data-const-vmaddr, like number
+  link data-const-seg-size, like number
+  link data-file-offset, like number
+  link data-vmaddr, like number
+  link data-seg-filesize, like number
+  link data-seg-vmsize, like number
+  link linkedit-fileoff, like number
+  link linkedit-vmaddr, like number
+
+# Internal serialized `LC_SYMTAB` and `LC_DYSYMTAB` bundle.
+form macho-symtab-bundle, mark hide
+  link symtab-blob, like bytes
+  link strtab-blob, like bytes
+  link local-sym-count, like number
+  link external-sym-count, like number
+  link defined-sym-count, like number
+  link total-sym-count, like number
+
+# Compute the exact Mach-O section, segment, and command layout.
+task compute-macho-layout, mark private
   take input, like macho-image-input
-  like macho-emit-result
+  take dynamic-import-count, like number
+  take unwind-length, like number
+  like macho-layout
 
   flex cpu-type, macho-cpu-type-arm64
   flex cpu-subtype, macho-cpu-subtype-arm64-all
   flex page-size, 16384
+  flex stub-stride, macho-arm64-stub-stride
 
   sift input.architecture
     case aarch64
       save cpu-type, macho-cpu-type-arm64
       save cpu-subtype, macho-cpu-subtype-arm64-all
       save page-size, 16384
+      save stub-stride, macho-arm64-stub-stride
     case x86-64
       save cpu-type, macho-cpu-type-x86-64
       save cpu-subtype, macho-cpu-subtype-x86-64-all
       save page-size, 4096
+      save stub-stride, macho-x86-64-stub-stride
 
+  firm has-dynamic-imports, is-above(dynamic-import-count, 0)
+  firm stubs-length, multiply(dynamic-import-count, stub-stride)
+  firm got-length, multiply(dynamic-import-count, 8)
+  firm has-unwind, is-above(unwind-length, 0)
   firm text-length, bytes-length(input.text-bytes)
   firm const-length, bytes-length(input.const-bytes)
   firm cstring-length, bytes-length(input.cstring-bytes)
   firm data-length, bytes-length(input.data-bytes)
   firm has-const, is-above(const-length, 0)
   firm has-cstring, is-above(cstring-length, 0)
-  firm has-data-segment
-    or
-      is-above(data-length, 0)
-      is-above(input.bss-size, 0)
+  firm has-data-segment, or(is-above(data-length, 0), is-above(input.bss-size, 0))
 
-  flex text-section-count, 1
-  flex const-section-ordinal, 0
-  flex cstring-section-ordinal, 0
+  firm stubs-sec-count
+    fork
+      case has-dynamic-imports
+        1
+      miss
+        0
+  firm const-sec-count
+    fork
+      case has-const
+        1
+      miss
+        0
+  firm cstring-sec-count
+    fork
+      case has-cstring
+        1
+      miss
+        0
+  firm unwind-sec-count
+    fork
+      case has-unwind
+        1
+      miss
+        0
 
-  fork test, has-const
-    hold
-      save text-section-count, add(text-section-count, 1)
-      save const-section-ordinal, text-section-count
+  firm text-section-count
+    add(add(add(1, stubs-sec-count), const-sec-count), add(cstring-sec-count, unwind-sec-count))
+  firm const-section-ordinal
+    fork
+      case has-const
+        add(add(1, stubs-sec-count), 1)
+      miss
+        0
+  firm cstring-section-ordinal
+    fork
+      case has-cstring
+        add(add(1, stubs-sec-count), add(const-sec-count, 1))
+      miss
+        0
 
-  fork test, has-cstring
-    hold
-      save text-section-count, add(text-section-count, 1)
-      save cstring-section-ordinal, text-section-count
+  firm data-const-section-count, stubs-sec-count
+  firm has-data-bytes, is-above(data-length, 0)
+  firm has-bss-bytes, is-above(input.bss-size, 0)
+  firm data-bytes-sec
+    fork
+      case has-data-bytes
+        1
+      miss
+        0
+  firm bss-bytes-sec
+    fork
+      case has-bss-bytes
+        1
+      miss
+        0
+  firm data-section-count, add(data-bytes-sec, bss-bytes-sec)
+  firm data-section-ordinal
+    fork
+      case has-data-bytes
+        add(add(text-section-count, data-const-section-count), 1)
+      miss
+        0
 
-  flex data-section-count, 0
-  flex data-section-ordinal, 0
-
-  fork test, has-data-segment
-    hold
-      fork test, is-above(data-length, 0)
-        hold
-          save data-section-count, add(data-section-count, 1)
-          save data-section-ordinal, add(text-section-count, data-section-count)
-
-      fork test, is-above(input.bss-size, 0)
-        hold
-          save data-section-count, add(data-section-count, 1)
-
-  # Load command sizes (all 8-byte aligned): __PAGEZERO (72),
-  # __TEXT (72 + 80*n), [__DATA (72 + 80*m)], __LINKEDIT (72),
-  # LC_DYLD_CHAINED_FIXUPS (16), LC_DYLD_EXPORTS_TRIE (16),
-  # LC_SYMTAB (24), LC_DYSYMTAB (80), LC_LOAD_DYLINKER (32),
-  # LC_UUID (24), LC_BUILD_VERSION (24), LC_SOURCE_VERSION (16),
-  # LC_MAIN (24), LC_LOAD_DYLIB (56), LC_CODE_SIGNATURE (16).
   firm text-cmd-size, add(72, multiply(text-section-count, 80))
+  firm data-const-cmd-size
+    fork
+      case has-dynamic-imports
+        152
+      miss
+        0
+  firm data-const-segment-index
+    fork
+      case has-dynamic-imports
+        2
+      miss
+        -1
+  firm data-cmd-size
+    fork
+      case has-data-segment
+        add(72, multiply(data-section-count, 80))
+      miss
+        0
+  firm data-seg-inc
+    fork
+      case has-data-segment
+        1
+      miss
+        0
 
-  flex data-cmd-size, 0
-  flex segment-count, 3
-  flex command-count, 14
+  flex extra-dylibs-cmd-size, 0
+  walk input.extra-dylibs
+    take dylib-path
+    firm dylib-cmd-size
+      macho-align-up(add(24, add(bytes-length(from-text(dylib-path)), 1)), 8)
+    save extra-dylibs-cmd-size, add(extra-dylibs-cmd-size, dylib-cmd-size)
 
-  fork test, has-data-segment
-    hold
-      save data-cmd-size, add(72, multiply(data-section-count, 80))
-      save segment-count, 4
-      save command-count, 15
-
-  firm fixed-commands-size, 472
-  firm sizeofcmds, add(add(text-cmd-size, data-cmd-size), fixed-commands-size)
-  firm headers-end, add(32, sizeofcmds)
-
-  # Layout sections inside __TEXT (fileoff = 0, vmaddr =
-  # 0x100000000).
-  firm text-file-offset, macho-align-up(headers-end, 16)
+  firm segment-count, add(add(3, stubs-sec-count), data-seg-inc)
+  firm command-count
+    add(add(add(14, stubs-sec-count), data-seg-inc), input.extra-dylibs.length)
+  firm segment-cmds-size, add(add(text-cmd-size, data-const-cmd-size), data-cmd-size)
+  firm sizeofcmds, add(add(segment-cmds-size, 472), extra-dylibs-cmd-size)
+  firm text-file-offset, macho-align-up(add(32, sizeofcmds), 16)
   firm text-vmaddr, add(macho-text-vmaddr, text-file-offset)
-  firm const-file-offset, macho-align-up(add(text-file-offset, text-length), 8)
+
+  firm raw-text-end, add(text-file-offset, text-length)
+  firm stubs-file-offset
+    fork
+      case has-dynamic-imports
+        macho-align-up(raw-text-end, 16)
+      miss
+        raw-text-end
+  firm stubs-end, add(stubs-file-offset, stubs-length)
+  firm stubs-vmaddr, add(macho-text-vmaddr, stubs-file-offset)
+  firm const-file-offset, macho-align-up(stubs-end, 8)
   firm const-vmaddr, add(macho-text-vmaddr, const-file-offset)
   firm cstring-file-offset, macho-align-up(add(const-file-offset, const-length), 4)
   firm cstring-vmaddr, add(macho-text-vmaddr, cstring-file-offset)
-  firm text-content-end, add(cstring-file-offset, cstring-length)
-  firm text-seg-size, macho-align-up(text-content-end, page-size)
-
-  # Optional __DATA segment right after __TEXT.
-  firm data-file-offset, text-seg-size
-  firm data-vmaddr, add(macho-text-vmaddr, text-seg-size)
-
-  flex data-seg-filesize, 0
-  flex data-seg-vmsize, 0
-
-  fork test, has-data-segment
-    hold
-      fork test, is-above(data-length, 0)
-        hold
-          save data-seg-filesize, macho-align-up(data-length, page-size)
-
-      save data-seg-vmsize, macho-align-up(add(data-length, input.bss-size), page-size)
-
-  # __LINKEDIT starts immediately after __TEXT (and optional
-  # __DATA).
-  firm linkedit-fileoff, add(text-seg-size, data-seg-filesize)
-  firm linkedit-vmaddr, add(add(macho-text-vmaddr, text-seg-size), data-seg-vmsize)
-
-  # Collect defined symbols ordered as [locals..., externals...]
-  # per LC_DYSYMTAB requirements, guaranteeing entry symbol is
-  # external.
-  flex local-symbols, like list, like macho-symbol
-    make list
-  flex external-symbols, like list, like macho-symbol
-    make list
-  flex has-entry-symbol, false
-
-  walk input.symbols
-    take sym
-
-    fork test, is-equal(sym.name, input.entry-symbol-name)
-      hold
-        save has-entry-symbol, true
-
-    fork test, sym.is-external
-      hold
-        external-symbols.push(sym)
+  firm cstring-end, add(cstring-file-offset, cstring-length)
+  firm unwind-file-offset
+    fork
+      case has-unwind
+        macho-align-up(cstring-end, 4)
       miss
-        local-symbols.push(sym)
+        cstring-end
+  firm unwind-vmaddr, add(macho-text-vmaddr, unwind-file-offset)
+  firm text-seg-size, macho-align-up(add(unwind-file-offset, unwind-length), page-size)
 
-  fork test, not(has-entry-symbol)
-    hold
-      external-symbols.push
-        make macho-symbol
-          bind name, input.entry-symbol-name
-          bind section, make text
-          bind offset, input.entry-offset
-          bind is-external, true
+  firm data-const-fileoff, text-seg-size
+  firm data-const-vmaddr, add(macho-text-vmaddr, text-seg-size)
+  firm data-const-seg-size
+    fork
+      case has-dynamic-imports
+        macho-align-up(got-length, page-size)
+      miss
+        0
 
-  firm local-sym-count, local-symbols.length
-  firm external-sym-count, external-symbols.length
-  flex all-symbols, like list, like macho-symbol
-    make list
+  firm data-file-offset, add(text-seg-size, data-const-seg-size)
+  firm data-vmaddr, add(add(macho-text-vmaddr, text-seg-size), data-const-seg-size)
+  firm data-seg-filesize
+    fork
+      case has-data-bytes
+        macho-align-up(data-length, page-size)
+      miss
+        0
+  firm data-seg-vmsize
+    fork
+      case has-data-segment
+        macho-align-up(add(data-length, input.bss-size), page-size)
+      miss
+        0
 
-  walk local-symbols
-    take local-sym
-    all-symbols.push(local-sym)
+  firm linkedit-fileoff, add(add(text-seg-size, data-const-seg-size), data-seg-filesize)
+  firm linkedit-vmaddr
+    add(add(add(macho-text-vmaddr, text-seg-size), data-const-seg-size), data-seg-vmsize)
 
-  walk external-symbols
-    take external-sym
-    all-symbols.push(external-sym)
+  back
+    make macho-layout
+      bind cpu-type, cpu-type
+      bind cpu-subtype, cpu-subtype
+      bind page-size, page-size
+      bind stub-stride, stub-stride
+      bind has-dynamic-imports, has-dynamic-imports
+      bind has-const, has-const
+      bind has-cstring, has-cstring
+      bind has-unwind, has-unwind
+      bind has-data-segment, has-data-segment
+      bind text-length, text-length
+      bind stubs-length, stubs-length
+      bind const-length, const-length
+      bind cstring-length, cstring-length
+      bind unwind-length, unwind-length
+      bind got-length, got-length
+      bind data-length, data-length
+      bind text-section-count, text-section-count
+      bind const-section-ordinal, const-section-ordinal
+      bind cstring-section-ordinal, cstring-section-ordinal
+      bind data-section-count, data-section-count
+      bind data-section-ordinal, data-section-ordinal
+      bind data-const-segment-index, data-const-segment-index
+      bind text-cmd-size, text-cmd-size
+      bind data-const-cmd-size, data-const-cmd-size
+      bind data-cmd-size, data-cmd-size
+      bind segment-count, segment-count
+      bind command-count, command-count
+      bind sizeofcmds, sizeofcmds
+      bind text-file-offset, text-file-offset
+      bind text-vmaddr, text-vmaddr
+      bind stubs-file-offset, stubs-file-offset
+      bind stubs-vmaddr, stubs-vmaddr
+      bind const-file-offset, const-file-offset
+      bind const-vmaddr, const-vmaddr
+      bind cstring-file-offset, cstring-file-offset
+      bind cstring-vmaddr, cstring-vmaddr
+      bind unwind-file-offset, unwind-file-offset
+      bind unwind-vmaddr, unwind-vmaddr
+      bind text-seg-size, text-seg-size
+      bind data-const-fileoff, data-const-fileoff
+      bind data-const-vmaddr, data-const-vmaddr
+      bind data-const-seg-size, data-const-seg-size
+      bind data-file-offset, data-file-offset
+      bind data-vmaddr, data-vmaddr
+      bind data-seg-filesize, data-seg-filesize
+      bind data-seg-vmsize, data-seg-vmsize
+      bind linkedit-fileoff, linkedit-fileoff
+      bind linkedit-vmaddr, linkedit-vmaddr
 
-  # Patch relocations in `__TEXT,__text`.
-  firm relocation-result
-    apply-macho-relocations
-      bind text-bytes, input.text-bytes
-      bind text-address, text-vmaddr
-      bind const-address, const-vmaddr
-      bind cstring-address, cstring-vmaddr
-      bind data-address, data-vmaddr
-      bind symbols, all-symbols
-      bind relocations, input.relocations
+# Build `LC_SYMTAB` nlist_64 table and string table for defined
+# symbols followed by undefined dynamic imports.
+task build-macho-symtab-bundle, mark private
+  take layout, like macho-layout
+  take all-symbols, like list, like macho-symbol
+  take local-sym-count, like number
+  take external-sym-count, like number
+  take dynamic-imports, like list, like macho-dynamic-import
+  like macho-symtab-bundle
 
-  fork test, is-above(relocation-result.diagnostics.length, 0)
-    hold
-      back
-        make macho-emit-result
-          bind binary, from-text('')
-          bind entry-file-offset, add(text-file-offset, input.entry-offset)
-          bind text-virtual-address, text-vmaddr
-          bind cstring-virtual-address, cstring-vmaddr
-          bind code-signature-offset, 0
-          bind code-signature-size, 0
-          bind code-hash-page-count, 0
-          bind ok, false
-          bind diagnostics, relocation-result.diagnostics
-
-  firm patched-text, relocation-result.patched-text
-
-  # Build __LINKEDIT blobs before code signature.
-  firm chained-fixups-blob
-    build-chained-fixups-blob(segment-count, input.libsystem-imports)
-  firm exports-trie-sink, make-byte-sink()
-
-  macho-write-zeros(exports-trie-sink, 8)
-
-  firm exports-trie-blob, finish-bytes(exports-trie-sink)
-
-  # Build LC_SYMTAB string table and nlist_64 table.
   firm strtab-sink, make-byte-sink()
 
   write-u8(strtab-sink, 32)
@@ -916,88 +1353,89 @@ task emit-macho-executable
     write-utf8(strtab-sink, sym.name)
     write-u8(strtab-sink, 0)
 
+  flex undef-name-offsets, like list, like number
+    make list
+
+  walk dynamic-imports
+    take imported
+    undef-name-offsets.push(strtab-sink.offset)
+    write-utf8(strtab-sink, imported.symbol-name)
+    write-u8(strtab-sink, 0)
+
   macho-pad-to(strtab-sink, macho-align-up(strtab-sink.offset, 8))
 
   firm strtab-blob, finish-bytes(strtab-sink)
   firm symtab-sink, make-byte-sink()
   flex sym-index, 0
-  firm sym-count, all-symbols.length
+  firm defined-sym-count, all-symbols.length
+  firm dynamic-import-count, dynamic-imports.length
 
-  walk test
-    hook test, is-below(sym-index, sym-count)
-    hook step
-      firm sym, all-symbols.get(sym-index)
-      firm name-offset, sym-name-offsets.get(sym-index)
-      firm sym-vmaddr
-        resolve-macho-symbol-address
-          bind symbol, sym
-          bind text-address, text-vmaddr
-          bind const-address, const-vmaddr
-          bind cstring-address, cstring-vmaddr
-          bind data-address, data-vmaddr
-      flex n-type, 14
-      fork test, sym.is-external
-        hold
-          save n-type, 15
-      flex n-sect, 1
-      sift sym.section
+  walk case, is-below(sym-index, defined-sym-count)
+    firm sym, all-symbols.get(sym-index)
+    firm name-offset, sym-name-offsets.get(sym-index)
+    firm sym-vmaddr
+      resolve-macho-symbol-address
+        bind symbol, sym
+        bind text-address, layout.text-vmaddr
+        bind const-address, layout.const-vmaddr
+        bind cstring-address, layout.cstring-vmaddr
+        bind data-address, layout.data-vmaddr
+    firm n-type
+      fork
+        case sym.is-external
+          15
+        miss
+          14
+    firm sym-section, sym.section
+    firm n-sect
+      sift sym-section
         case text
-          save n-sect, 1
+          1
         case const-data
-          save n-sect, const-section-ordinal
+          layout.const-section-ordinal
         case cstring
-          save n-sect, cstring-section-ordinal
+          layout.cstring-section-ordinal
         case data
-          save n-sect, data-section-ordinal
-      write-u32-le(symtab-sink, name-offset)
-      write-u8(symtab-sink, n-type)
-      write-u8(symtab-sink, n-sect)
-      write-u16-le(symtab-sink, 0)
-      write-u64-le(symtab-sink, sym-vmaddr)
-      save sym-index, add(sym-index, 1)
+          layout.data-section-ordinal
+    write-u32-le(symtab-sink, name-offset)
+    write-u8(symtab-sink, n-type)
+    write-u8(symtab-sink, n-sect)
+    write-u16-le(symtab-sink, 0)
+    write-u64-le(symtab-sink, sym-vmaddr)
+    save sym-index, add(sym-index, 1)
 
-  firm symtab-blob, finish-bytes(symtab-sink)
+  flex undef-index, 0
 
-  # Exact offsets inside __LINKEDIT.
-  firm fixups-offset, linkedit-fileoff
-  firm fixups-size, bytes-length(chained-fixups-blob)
-  firm exports-offset, add(fixups-offset, fixups-size)
-  firm exports-size, bytes-length(exports-trie-blob)
-  firm symtab-offset, add(exports-offset, exports-size)
-  firm symtab-size, bytes-length(symtab-blob)
-  firm strtab-offset, add(symtab-offset, symtab-size)
-  firm strtab-size, bytes-length(strtab-blob)
-  firm code-signature-offset, macho-align-up(add(strtab-offset, strtab-size), 16)
-  firm code-signature-size
-    compute-adhoc-signature-size(code-signature-offset, input.identifier)
-  firm linkedit-filesize
-    add(subtract(code-signature-offset, linkedit-fileoff), code-signature-size)
-  firm linkedit-vmsize, macho-align-up(linkedit-filesize, page-size)
+  walk case, is-below(undef-index, dynamic-import-count)
+    firm imported, dynamic-imports.get(undef-index)
+    firm name-offset, undef-name-offsets.get(undef-index)
+    firm n-desc, shift-left(bitwise-and(imported.library-ordinal, 255), 8)
 
-  # Deterministic 16-byte UUID derived from SHA-256(patched-text ||
-  # cstrings).
-  flex uuid-chunks, like list, like bytes
-    make list
+    write-u32-le(symtab-sink, name-offset)
+    write-u8(symtab-sink, 1)
+    write-u8(symtab-sink, 0)
+    write-u16-le(symtab-sink, n-desc)
+    write-u64-le(symtab-sink, 0)
+    save undef-index, add(undef-index, 1)
 
-  uuid-chunks.push(patched-text)
-  uuid-chunks.push(input.const-bytes)
-  uuid-chunks.push(input.cstring-bytes)
-  uuid-chunks.push(from-text(input.identifier))
+  back
+    make macho-symtab-bundle
+      bind symtab-blob, finish-bytes(symtab-sink)
+      bind strtab-blob, strtab-blob
+      bind local-sym-count, local-sym-count
+      bind external-sym-count, external-sym-count
+      bind defined-sym-count, defined-sym-count
+      bind total-sym-count, add(defined-sym-count, dynamic-import-count)
 
-  firm uuid-digest, sha256-sync(join-bytes(uuid-chunks))
-
-  # Serialize Mach-O prefix `[0 .. code-signature-offset)`.
-  firm sink, make-byte-sink()
-
-  # 32-byte mach_header_64
-  write-u32-le(sink, macho-magic-64)
-  write-u32-le(sink, cpu-type)
-  write-u32-le(sink, cpu-subtype)
-  write-u32-le(sink, macho-filetype-execute)
-  write-u32-le(sink, command-count)
-  write-u32-le(sink, sizeofcmds)
-  write-u32-le(sink, macho-header-flags)
-  write-u32-le(sink, 0)
+# Write segment load commands (`__PAGEZERO`, `__TEXT`, optional
+# `__DATA_CONST`, optional `__DATA`, `__LINKEDIT`).
+task write-macho-segment-commands, mark private
+  take sink, like byte-sink
+  take layout, like macho-layout
+  take bss-size, like number
+  take linkedit-filesize, like number
+  take linkedit-vmsize, like number
+  like byte-sink
 
   # 1. LC_SEGMENT_64 __PAGEZERO
   write-segment-command-64
@@ -1012,136 +1450,204 @@ task emit-macho-executable
     bind initprot, 0
     bind section-count, 0
 
-  # 2. LC_SEGMENT_64 __TEXT (+ __text, optional __const, optional __cstring)
+  # 2. LC_SEGMENT_64 __TEXT
   write-segment-command-64
     bind sink, sink
     bind segment-name, '__TEXT'
-    bind command-size, text-cmd-size
+    bind command-size, layout.text-cmd-size
     bind vmaddr, macho-text-vmaddr
-    bind vmsize, text-seg-size
+    bind vmsize, layout.text-seg-size
     bind fileoff, 0
-    bind filesize, text-seg-size
+    bind filesize, layout.text-seg-size
     bind maxprot, 5
     bind initprot, 5
-    bind section-count, text-section-count
+    bind section-count, layout.text-section-count
   write-section-64
     bind sink, sink
     bind section-name, '__text'
     bind segment-name, '__TEXT'
-    bind address, text-vmaddr
-    bind size, text-length
-    bind file-offset, text-file-offset
+    bind address, layout.text-vmaddr
+    bind size, layout.text-length
+    bind file-offset, layout.text-file-offset
     bind align-log2, 2
     bind flags, macho-sec-flags-text
 
-  fork test, has-const
-    hold
+  case layout.has-dynamic-imports
+    write-section-64-reserved
+      bind sink, sink
+      bind section-name, '__stubs'
+      bind segment-name, '__TEXT'
+      bind address, layout.stubs-vmaddr
+      bind size, layout.stubs-length
+      bind file-offset, layout.stubs-file-offset
+      bind align-log2, 2
+      bind flags, macho-sec-flags-stubs
+      bind reserved-one, 0
+      bind reserved-two, layout.stub-stride
+
+  case layout.has-const
+    write-section-64
+      bind sink, sink
+      bind section-name, '__const'
+      bind segment-name, '__TEXT'
+      bind address, layout.const-vmaddr
+      bind size, layout.const-length
+      bind file-offset, layout.const-file-offset
+      bind align-log2, 3
+      bind flags, 0
+
+  case layout.has-cstring
+    write-section-64
+      bind sink, sink
+      bind section-name, '__cstring'
+      bind segment-name, '__TEXT'
+      bind address, layout.cstring-vmaddr
+      bind size, layout.cstring-length
+      bind file-offset, layout.cstring-file-offset
+      bind align-log2, 0
+      bind flags, macho-sec-flags-cstring
+
+  case layout.has-unwind
+    write-section-64
+      bind sink, sink
+      bind section-name, '__unwind_info'
+      bind segment-name, '__TEXT'
+      bind address, layout.unwind-vmaddr
+      bind size, layout.unwind-length
+      bind file-offset, layout.unwind-file-offset
+      bind align-log2, 2
+      bind flags, 0
+
+  # 3. Optional LC_SEGMENT_64 __DATA_CONST (+ __got)
+  case layout.has-dynamic-imports
+    write-segment-command-64-flagged
+      bind sink, sink
+      bind segment-name, '__DATA_CONST'
+      bind command-size, layout.data-const-cmd-size
+      bind vmaddr, layout.data-const-vmaddr
+      bind vmsize, layout.data-const-seg-size
+      bind fileoff, layout.data-const-fileoff
+      bind filesize, layout.data-const-seg-size
+      bind maxprot, 3
+      bind initprot, 3
+      bind section-count, 1
+      bind flags, macho-sg-read-only
+    write-section-64-reserved
+      bind sink, sink
+      bind section-name, '__got'
+      bind segment-name, '__DATA_CONST'
+      bind address, layout.data-const-vmaddr
+      bind size, layout.got-length
+      bind file-offset, layout.data-const-fileoff
+      bind align-log2, 3
+      bind flags, macho-sec-flags-non-lazy-pointers
+      bind reserved-one, 0
+      bind reserved-two, 0
+
+  # 4. Optional LC_SEGMENT_64 __DATA
+  case layout.has-data-segment
+    write-segment-command-64
+      bind sink, sink
+      bind segment-name, '__DATA'
+      bind command-size, layout.data-cmd-size
+      bind vmaddr, layout.data-vmaddr
+      bind vmsize, layout.data-seg-vmsize
+      bind fileoff, layout.data-file-offset
+      bind filesize, layout.data-seg-filesize
+      bind maxprot, 3
+      bind initprot, 3
+      bind section-count, layout.data-section-count
+
+    case is-above(layout.data-length, 0)
       write-section-64
         bind sink, sink
-        bind section-name, '__const'
-        bind segment-name, '__TEXT'
-        bind address, const-vmaddr
-        bind size, const-length
-        bind file-offset, const-file-offset
+        bind section-name, '__data'
+        bind segment-name, '__DATA'
+        bind address, layout.data-vmaddr
+        bind size, layout.data-length
+        bind file-offset, layout.data-file-offset
         bind align-log2, 3
         bind flags, 0
 
-  fork test, has-cstring
-    hold
+    case is-above(bss-size, 0)
       write-section-64
         bind sink, sink
-        bind section-name, '__cstring'
-        bind segment-name, '__TEXT'
-        bind address, cstring-vmaddr
-        bind size, cstring-length
-        bind file-offset, cstring-file-offset
-        bind align-log2, 0
-        bind flags, macho-sec-flags-cstring
-
-  # 3. Optional LC_SEGMENT_64 __DATA
-  fork test, has-data-segment
-    hold
-      write-segment-command-64
-        bind sink, sink
+        bind section-name, '__bss'
         bind segment-name, '__DATA'
-        bind command-size, data-cmd-size
-        bind vmaddr, data-vmaddr
-        bind vmsize, data-seg-vmsize
-        bind fileoff, data-file-offset
-        bind filesize, data-seg-filesize
-        bind maxprot, 3
-        bind initprot, 3
-        bind section-count, data-section-count
+        bind address, add(layout.data-vmaddr, layout.data-length)
+        bind size, bss-size
+        bind file-offset, 0
+        bind align-log2, 3
+        bind flags, macho-sec-flags-zerofill
 
-      fork test, is-above(data-length, 0)
-        hold
-          write-section-64
-            bind sink, sink
-            bind section-name, '__data'
-            bind segment-name, '__DATA'
-            bind address, data-vmaddr
-            bind size, data-length
-            bind file-offset, data-file-offset
-            bind align-log2, 3
-            bind flags, 0
-
-      fork test, is-above(input.bss-size, 0)
-        hold
-          write-section-64
-            bind sink, sink
-            bind section-name, '__bss'
-            bind segment-name, '__DATA'
-            bind address, add(data-vmaddr, data-length)
-            bind size, input.bss-size
-            bind file-offset, 0
-            bind align-log2, 3
-            bind flags, macho-sec-flags-zerofill
-
-  # 4. LC_SEGMENT_64 __LINKEDIT
+  # 5. LC_SEGMENT_64 __LINKEDIT
   write-segment-command-64
     bind sink, sink
     bind segment-name, '__LINKEDIT'
     bind command-size, 72
-    bind vmaddr, linkedit-vmaddr
+    bind vmaddr, layout.linkedit-vmaddr
     bind vmsize, linkedit-vmsize
-    bind fileoff, linkedit-fileoff
+    bind fileoff, layout.linkedit-fileoff
     bind filesize, linkedit-filesize
     bind maxprot, 1
     bind initprot, 1
     bind section-count, 0
 
-  # 5. LC_DYLD_CHAINED_FIXUPS (16 bytes)
+  back sink
+
+# Write non-segment Mach-O load commands (fixups, exports,
+# symtab, dysymtab, dylinker, UUID, build/source version, main,
+# dylibs, code signature).
+task write-macho-metadata-commands, mark private
+  take sink, like byte-sink
+  take fixups-offset, like number
+  take fixups-size, like number
+  take exports-offset, like number
+  take exports-size, like number
+  take symtab-offset, like number
+  take strtab-offset, like number
+  take strtab-size, like number
+  take symtab-bundle, like macho-symtab-bundle
+  take dynamic-import-count, like number
+  take uuid-digest, like bytes
+  take entry-file-offset, like number
+  take extra-dylibs, like list, like text
+  take code-signature-offset, like number
+  take code-signature-size, like number
+  like byte-sink
+
+  # LC_DYLD_CHAINED_FIXUPS (16 bytes)
   write-u32-le(sink, macho-lc-dyld-chained-fixups)
   write-u32-le(sink, 16)
   write-u32-le(sink, fixups-offset)
   write-u32-le(sink, fixups-size)
 
-  # 6. LC_DYLD_EXPORTS_TRIE (16 bytes)
+  # LC_DYLD_EXPORTS_TRIE (16 bytes)
   write-u32-le(sink, macho-lc-dyld-exports-trie)
   write-u32-le(sink, 16)
   write-u32-le(sink, exports-offset)
   write-u32-le(sink, exports-size)
 
-  # 7. LC_SYMTAB (24 bytes)
+  # LC_SYMTAB (24 bytes)
   write-u32-le(sink, macho-lc-symtab)
   write-u32-le(sink, 24)
   write-u32-le(sink, symtab-offset)
-  write-u32-le(sink, sym-count)
+  write-u32-le(sink, symtab-bundle.total-sym-count)
   write-u32-le(sink, strtab-offset)
   write-u32-le(sink, strtab-size)
 
-  # 8. LC_DYSYMTAB (80 bytes)
+  # LC_DYSYMTAB (80 bytes)
   write-u32-le(sink, macho-lc-dysymtab)
   write-u32-le(sink, 80)
   write-u32-le(sink, 0)
-  write-u32-le(sink, local-sym-count)
-  write-u32-le(sink, local-sym-count)
-  write-u32-le(sink, external-sym-count)
-  write-u32-le(sink, sym-count)
-  write-u32-le(sink, 0)
+  write-u32-le(sink, symtab-bundle.local-sym-count)
+  write-u32-le(sink, symtab-bundle.local-sym-count)
+  write-u32-le(sink, symtab-bundle.external-sym-count)
+  write-u32-le(sink, symtab-bundle.defined-sym-count)
+  write-u32-le(sink, dynamic-import-count)
   macho-write-zeros(sink, 48)
 
-  # 9. LC_LOAD_DYLINKER (32 bytes): /usr/lib/dyld
+  # LC_LOAD_DYLINKER (32 bytes): /usr/lib/dyld
   write-u32-le(sink, macho-lc-load-dylinker)
   write-u32-le(sink, 32)
   write-u32-le(sink, 12)
@@ -1150,7 +1656,7 @@ task emit-macho-executable
     bind label, '/usr/lib/dyld'
     bind width, 20
 
-  # 10. LC_UUID (24 bytes)
+  # LC_UUID (24 bytes)
   write-u32-le(sink, macho-lc-uuid)
   write-u32-le(sink, 24)
 
@@ -1160,16 +1666,14 @@ task emit-macho-executable
     hook test, is-below(uuid-index, 16)
     hook step
       flex octet, byte-at-or(uuid-digest, uuid-index, 0)
-      fork test, is-equal(uuid-index, 6)
-        hold
-          save octet, bitwise-or(bitwise-and(octet, 15), 80)
-      fork test, is-equal(uuid-index, 8)
-        hold
-          save octet, bitwise-or(bitwise-and(octet, 63), 128)
+      case is-equal(uuid-index, 6)
+        save octet, bitwise-or(bitwise-and(octet, 15), 80)
+      case is-equal(uuid-index, 8)
+        save octet, bitwise-or(bitwise-and(octet, 63), 128)
       write-u8(sink, octet)
       save uuid-index, add(uuid-index, 1)
 
-  # 11. LC_BUILD_VERSION (24 bytes): macOS 14.0.0
+  # LC_BUILD_VERSION (24 bytes): macOS 14.0.0
   write-u32-le(sink, macho-lc-build-version)
   write-u32-le(sink, 24)
   write-u32-le(sink, macho-platform-macos)
@@ -1177,20 +1681,18 @@ task emit-macho-executable
   write-u32-le(sink, macho-macos-14-version)
   write-u32-le(sink, 0)
 
-  # 12. LC_SOURCE_VERSION (16 bytes)
+  # LC_SOURCE_VERSION (16 bytes)
   write-u32-le(sink, macho-lc-source-version)
   write-u32-le(sink, 16)
   write-u64-le(sink, 0)
 
-  # 13. LC_MAIN (24 bytes)
-  firm entry-file-offset, add(text-file-offset, input.entry-offset)
-
+  # LC_MAIN (24 bytes)
   write-u32-le(sink, macho-lc-main)
   write-u32-le(sink, 24)
   write-u64-le(sink, entry-file-offset)
   write-u64-le(sink, 0)
 
-  # 14. LC_LOAD_DYLIB (56 bytes): /usr/lib/libSystem.B.dylib
+  # LC_LOAD_DYLIB (56 bytes): /usr/lib/libSystem.B.dylib
   write-u32-le(sink, macho-lc-load-dylib)
   write-u32-le(sink, 56)
   write-u32-le(sink, 24)
@@ -1202,51 +1704,269 @@ task emit-macho-executable
     bind label, '/usr/lib/libSystem.B.dylib'
     bind width, 32
 
-  # 15. LC_CODE_SIGNATURE (16 bytes)
+  # Optional extra LC_LOAD_DYLIB entries (ordinals 2, 3, ...).
+  walk extra-dylibs
+    take dylib-path
+
+    firm dylib-cmd-size
+      macho-align-up(add(24, add(bytes-length(from-text(dylib-path)), 1)), 8)
+
+    write-u32-le(sink, macho-lc-load-dylib)
+    write-u32-le(sink, dylib-cmd-size)
+    write-u32-le(sink, 24)
+    write-u32-le(sink, 2)
+    write-u32-le(sink, macho-libsystem-compat-version)
+    write-u32-le(sink, macho-libsystem-compat-version)
+    write-fixed-ascii-field
+      bind sink, sink
+      bind label, dylib-path
+      bind width, subtract(dylib-cmd-size, 24)
+
+  # LC_CODE_SIGNATURE (16 bytes)
   write-u32-le(sink, macho-lc-code-signature)
   write-u32-le(sink, 16)
   write-u32-le(sink, code-signature-offset)
   write-u32-le(sink, code-signature-size)
 
+  back sink
+
+task emit-macho-executable
+  take input, like macho-image-input
+  like macho-emit-result
+
+  firm dynamic-imports
+    collect-macho-dynamic-imports
+      bind libsystem-imports, input.libsystem-imports
+      bind extra-imports, input.extra-imports
+  firm dynamic-import-count, dynamic-imports.length
+
+  firm unwind-payload
+    sift input.unwind-bytes
+      case some
+        take value
+        value
+      case none
+        from-text('')
+  firm unwind-length, bytes-length(unwind-payload)
+  firm layout, compute-macho-layout(input, dynamic-import-count, unwind-length)
+
+  # Collect defined symbols ordered as [locals..., externals...].
+  flex local-symbols, like list, like macho-symbol
+    make list
+  flex external-symbols, like list, like macho-symbol
+    make list
+  flex has-entry-symbol, false
+
+  walk input.symbols
+    take sym
+    case is-equal(sym.name, input.entry-symbol-name)
+      save has-entry-symbol, true
+    fork
+      case sym.is-external
+        external-symbols.push(sym)
+      miss
+        local-symbols.push(sym)
+
+  case not(has-entry-symbol)
+    external-symbols.push
+      make macho-symbol
+        bind name, input.entry-symbol-name
+        bind section, make text
+        bind offset, input.entry-offset
+        bind is-external, true
+
+  flex all-symbols, like list, like macho-symbol
+    make list
+
+  walk local-symbols
+    take local-sym
+    all-symbols.push(local-sym)
+
+  walk external-symbols
+    take external-sym
+    all-symbols.push(external-sym)
+
+  # Patch relocations in `__TEXT,__text` against defined symbols
+  # and `__TEXT,__stubs`.
+  firm relocation-result
+    apply-macho-relocations
+      bind text-bytes, input.text-bytes
+      bind text-address, layout.text-vmaddr
+      bind const-address, layout.const-vmaddr
+      bind cstring-address, layout.cstring-vmaddr
+      bind data-address, layout.data-vmaddr
+      bind symbols, all-symbols
+      bind dynamic-imports, dynamic-imports
+      bind stubs-address, layout.stubs-vmaddr
+      bind stub-stride, layout.stub-stride
+      bind relocations, input.relocations
+
+  case is-above(relocation-result.diagnostics.length, 0)
+    back
+      make macho-emit-result
+        bind binary, from-text('')
+        bind entry-file-offset, add(layout.text-file-offset, input.entry-offset)
+        bind text-virtual-address, layout.text-vmaddr
+        bind cstring-virtual-address, layout.cstring-vmaddr
+        bind code-signature-offset, 0
+        bind code-signature-size, 0
+        bind code-hash-page-count, 0
+        bind ok, false
+        bind diagnostics, relocation-result.diagnostics
+
+  firm patched-text, relocation-result.patched-text
+  firm stubs-bytes
+    fork
+      case layout.has-dynamic-imports
+        build-macho-stubs-bytes
+          bind architecture, input.architecture
+          bind stubs-vmaddr, layout.stubs-vmaddr
+          bind got-vmaddr, layout.data-const-vmaddr
+          bind import-count, dynamic-import-count
+      miss
+        from-text('')
+  firm got-bytes
+    fork
+      case layout.has-dynamic-imports
+        build-macho-got-bytes
+          bind import-count, dynamic-import-count
+          bind page-size, layout.page-size
+      miss
+        from-text('')
+
+  # Build __LINKEDIT metadata blobs.
+  firm chained-fixups-blob
+    build-chained-fixups-blob
+      bind segment-count, layout.segment-count
+      bind data-const-segment-index, layout.data-const-segment-index
+      bind data-const-segment-offset, layout.text-seg-size
+      bind page-size, layout.page-size
+      bind dynamic-imports, dynamic-imports
+  firm exports-trie-sink, make-byte-sink()
+
+  macho-write-zeros(exports-trie-sink, 8)
+
+  firm exports-trie-blob, finish-bytes(exports-trie-sink)
+  firm symtab-bundle
+    build-macho-symtab-bundle
+      bind layout, layout
+      bind all-symbols, all-symbols
+      bind local-sym-count, local-symbols.length
+      bind external-sym-count, external-symbols.length
+      bind dynamic-imports, dynamic-imports
+
+  # Exact offsets inside __LINKEDIT.
+  firm fixups-offset, layout.linkedit-fileoff
+  firm fixups-size, bytes-length(chained-fixups-blob)
+  firm exports-offset, add(fixups-offset, fixups-size)
+  firm exports-size, bytes-length(exports-trie-blob)
+  firm symtab-offset, add(exports-offset, exports-size)
+  firm symtab-size, bytes-length(symtab-bundle.symtab-blob)
+  firm strtab-offset, add(symtab-offset, symtab-size)
+  firm strtab-size, bytes-length(symtab-bundle.strtab-blob)
+  firm code-signature-offset, macho-align-up(add(strtab-offset, strtab-size), 16)
+  firm code-signature-size
+    compute-adhoc-signature-size(code-signature-offset, input.identifier)
+  firm linkedit-filesize
+    add(subtract(code-signature-offset, layout.linkedit-fileoff), code-signature-size)
+  firm linkedit-vmsize, macho-align-up(linkedit-filesize, layout.page-size)
+  firm entry-file-offset, add(layout.text-file-offset, input.entry-offset)
+
+  # Deterministic 16-byte UUID.
+  flex uuid-chunks, like list, like bytes
+    make list
+
+  uuid-chunks.push(patched-text)
+  uuid-chunks.push(input.const-bytes)
+  uuid-chunks.push(input.cstring-bytes)
+  uuid-chunks.push(from-text(input.identifier))
+
+  case layout.has-dynamic-imports
+    uuid-chunks.push(stubs-bytes)
+
+  firm uuid-digest, sha256-sync(join-bytes(uuid-chunks))
+  firm sink, make-byte-sink()
+
+  # 32-byte mach_header_64
+  write-u32-le(sink, macho-magic-64)
+  write-u32-le(sink, layout.cpu-type)
+  write-u32-le(sink, layout.cpu-subtype)
+  write-u32-le(sink, macho-filetype-execute)
+  write-u32-le(sink, layout.command-count)
+  write-u32-le(sink, layout.sizeofcmds)
+  write-u32-le(sink, macho-header-flags)
+  write-u32-le(sink, 0)
+
+  write-macho-segment-commands
+    bind sink, sink
+    bind layout, layout
+    bind bss-size, input.bss-size
+    bind linkedit-filesize, linkedit-filesize
+    bind linkedit-vmsize, linkedit-vmsize
+  write-macho-metadata-commands
+    bind sink, sink
+    bind fixups-offset, fixups-offset
+    bind fixups-size, fixups-size
+    bind exports-offset, exports-offset
+    bind exports-size, exports-size
+    bind symtab-offset, symtab-offset
+    bind strtab-offset, strtab-offset
+    bind strtab-size, strtab-size
+    bind symtab-bundle, symtab-bundle
+    bind dynamic-import-count, dynamic-import-count
+    bind uuid-digest, uuid-digest
+    bind entry-file-offset, entry-file-offset
+    bind extra-dylibs, input.extra-dylibs
+    bind code-signature-offset, code-signature-offset
+    bind code-signature-size, code-signature-size
+
   # Emit __TEXT sections
-  macho-pad-to(sink, text-file-offset)
+  macho-pad-to(sink, layout.text-file-offset)
   write-bytes(sink, patched-text)
 
-  fork test, has-const
-    hold
-      macho-pad-to(sink, const-file-offset)
-      write-bytes(sink, input.const-bytes)
+  case layout.has-dynamic-imports
+    macho-pad-to(sink, layout.stubs-file-offset)
+    write-bytes(sink, stubs-bytes)
 
-  fork test, has-cstring
-    hold
-      macho-pad-to(sink, cstring-file-offset)
-      write-bytes(sink, input.cstring-bytes)
+  case layout.has-const
+    macho-pad-to(sink, layout.const-file-offset)
+    write-bytes(sink, input.const-bytes)
 
-  # Pad __TEXT to page boundary and emit optional __DATA
-  macho-pad-to(sink, text-seg-size)
+  case layout.has-cstring
+    macho-pad-to(sink, layout.cstring-file-offset)
+    write-bytes(sink, input.cstring-bytes)
 
-  fork test, has-data-segment
-    hold
-      fork test, is-above(data-length, 0)
-        hold
-          write-bytes(sink, input.data-bytes)
-          macho-pad-to(sink, linkedit-fileoff)
+  case layout.has-unwind
+    macho-pad-to(sink, layout.unwind-file-offset)
+    write-bytes(sink, unwind-payload)
+
+  # Pad __TEXT to page boundary and emit optional __DATA_CONST /
+  # __DATA
+  macho-pad-to(sink, layout.text-seg-size)
+
+  case layout.has-dynamic-imports
+    write-bytes(sink, got-bytes)
+    macho-pad-to(sink, add(layout.text-seg-size, layout.data-const-seg-size))
+
+  case is-above(layout.data-length, 0)
+    write-bytes(sink, input.data-bytes)
+    macho-pad-to(sink, layout.linkedit-fileoff)
 
   # Emit __LINKEDIT metadata up to code-signature-offset
   write-bytes(sink, chained-fixups-blob)
   write-bytes(sink, exports-trie-blob)
-  write-bytes(sink, symtab-blob)
-  write-bytes(sink, strtab-blob)
+  write-bytes(sink, symtab-bundle.symtab-blob)
+  write-bytes(sink, symtab-bundle.strtab-blob)
   macho-pad-to(sink, code-signature-offset)
 
   # Compute pure-Term ad-hoc SHA-256 CodeDirectory over [0 ..
-  # code-signature-offset)
+  # code-signature-offset).
   firm unsigned-prefix, finish-bytes(sink)
   firm signature-blob
     build-adhoc-code-signature
       bind binary-prefix, unsigned-prefix
       bind identifier, input.identifier
-      bind text-segment-file-size, text-seg-size
+      bind text-segment-file-size, layout.text-seg-size
   firm page-count
     divide add(code-signature-offset, subtract(cs-page-size-bytes, 1))
       cs-page-size-bytes
@@ -1256,15 +1976,38 @@ task emit-macho-executable
   final-chunks.push(unsigned-prefix)
   final-chunks.push(signature-blob)
 
+  firm reported-stubs-vmaddr
+    fork
+      case layout.has-dynamic-imports
+        layout.stubs-vmaddr
+      miss
+        0
+  firm reported-got-vmaddr
+    fork
+      case layout.has-dynamic-imports
+        layout.data-const-vmaddr
+      miss
+        0
+  firm reported-unwind-vmaddr
+    fork
+      case layout.has-unwind
+        layout.unwind-vmaddr
+      miss
+        0
+
   back
     make macho-emit-result
       bind binary, join-bytes(final-chunks)
       bind entry-file-offset, entry-file-offset
-      bind text-virtual-address, text-vmaddr
-      bind cstring-virtual-address, cstring-vmaddr
+      bind text-virtual-address, layout.text-vmaddr
+      bind cstring-virtual-address, layout.cstring-vmaddr
       bind code-signature-offset, code-signature-offset
       bind code-signature-size, bytes-length(signature-blob)
       bind code-hash-page-count, page-count
+      bind stubs-virtual-address, reported-stubs-vmaddr
+      bind got-virtual-address, reported-got-vmaddr
+      bind unwind-virtual-address, reported-unwind-vmaddr
+      bind dynamic-import-count, dynamic-import-count
 
 # Self-verify the embedded ad-hoc SHA-256 `LC_CODE_SIGNATURE` of
 # a 64-bit little-endian Mach-O binary by locating
@@ -1377,3 +2120,114 @@ task verify-macho-code-signature
       save page-index, add(page-index, 1)
 
   back true
+
+# Self-verify that a 64-bit Mach-O binary carries a valid
+# `LC_DYLD_CHAINED_FIXUPS` payload whose `dyld_chained_fixups_header`,
+# `dyld_chained_starts_in_image`, `dyld_chained_starts_in_segment`,
+# and `DYLD_CHAINED_PTR_64` bind chain match `expected-import-count`.
+task verify-macho-chained-fixups
+  take binary, like bytes
+  take expected-import-count, like number
+  like boolean
+
+  firm total, bytes-length(binary)
+
+  case is-below(total, 32)
+    back false
+  case is-unequal(macho-read-u32-le(binary, 0), macho-magic-64)
+    back false
+
+  firm command-count, macho-read-u32-le(binary, 16)
+  firm sizeofcmds, macho-read-u32-le(binary, 20)
+  firm commands-end, add(32, sizeofcmds)
+
+  case is-above(commands-end, total)
+    back false
+
+  flex cursor, 32
+  flex command-index, 0
+  flex fixups-offset, 0
+  flex fixups-size, 0
+  flex found-fixups, false
+  flex segment-count, 0
+
+  walk case, is-below(command-index, command-count)
+    case is-above(add(cursor, 8), commands-end)
+      back false
+    firm cmd, macho-read-u32-le(binary, cursor)
+    firm cmdsize, macho-read-u32-le(binary, add(cursor, 4))
+    case is-below(cmdsize, 8)
+      back false
+    case is-equal(cmd, macho-lc-segment-64)
+      save segment-count, add(segment-count, 1)
+    case is-equal(cmd, macho-lc-dyld-chained-fixups)
+      save fixups-offset, macho-read-u32-le(binary, add(cursor, 8))
+      save fixups-size, macho-read-u32-le(binary, add(cursor, 12))
+      save found-fixups, true
+    save cursor, add(cursor, cmdsize)
+    save command-index, add(command-index, 1)
+
+  case not(found-fixups)
+    back false
+
+  firm bad-fixups-bounds
+    or
+      is-below(fixups-size, 32)
+      is-above(add(fixups-offset, fixups-size), total)
+
+  case bad-fixups-bounds
+    back false
+
+  firm version, macho-read-u32-le(binary, fixups-offset)
+  firm starts-off, macho-read-u32-le(binary, add(fixups-offset, 4))
+  firm imports-off, macho-read-u32-le(binary, add(fixups-offset, 8))
+  firm symbols-off, macho-read-u32-le(binary, add(fixups-offset, 12))
+  firm imports-count, macho-read-u32-le(binary, add(fixups-offset, 16))
+  firm imports-format, macho-read-u32-le(binary, add(fixups-offset, 20))
+
+  firm bad-fixups-header
+    or
+      is-unequal(version, 0)
+      is-unequal(imports-count, expected-import-count)
+      is-unequal(imports-format, macho-dyld-chained-import)
+      is-above(starts-off, fixups-size)
+      is-above(imports-off, fixups-size)
+      is-above(symbols-off, fixups-size)
+
+  case bad-fixups-header
+    back false
+
+  firm starts-abs, add(fixups-offset, starts-off)
+  firm image-seg-count, macho-read-u32-le(binary, starts-abs)
+
+  case is-unequal(image-seg-count, segment-count)
+    back false
+
+  case is-equal(expected-import-count, 0)
+    back true
+
+  # Verify at least one segment has a non-zero
+  # `dyld_chained_starts_in_segment` descriptor using
+  # `DYLD_CHAINED_PTR_64`.
+  flex seg-idx, 0
+  flex found-seg-starts, false
+
+  walk case, is-below(seg-idx, image-seg-count)
+    firm seg-rel, macho-read-u32-le(binary, add(add(starts-abs, 4), multiply(seg-idx, 4)))
+    case is-above(seg-rel, 0)
+      firm seg-abs, add(starts-abs, seg-rel)
+      firm seg-size, macho-read-u32-le(binary, seg-abs)
+      firm ptr-format, macho-read-u16-le(binary, add(seg-abs, 6))
+      firm seg-page-count, macho-read-u16-le(binary, add(seg-abs, 20))
+
+      firm valid-seg-starts
+        and
+          is-minimum(seg-size, 24)
+          is-equal(ptr-format, macho-dyld-chained-ptr-64)
+          is-above(seg-page-count, 0)
+
+      case valid-seg-starts
+        save found-seg-starts, true
+    save seg-idx, add(seg-idx, 1)
+
+  back found-seg-starts

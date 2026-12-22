@@ -1,0 +1,206 @@
+# Chunked streaming tests for `@term/compiler/compile/mine-text`:
+# verifies `make-mine-stream`, `feed-mine-chunk`, `finish-mine-stream`,
+# and `mine-stream-chunks` across arbitrary chunk boundaries, exact
+# global rune offsets, bounded window compaction, and fail-closed
+# diagnostics on overflow and malformed trailing input.
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+
+load @term/compiler/compile/feed/compile
+  find read-feed-mine-grammar
+
+load @term/compiler/compile/mine-text
+  find feed-mine-chunk
+  find finish-mine-stream
+  find make-mine-engine
+  find make-mine-stream
+  find match-text
+  find matches-named
+  find mine-engine
+  find mine-match
+  find mine-stream-chunks
+  find run-mine
+
+task build-pair-engine, mark private
+  like mine-engine
+
+  firm grammar-text
+    role code
+      mine document
+        mine list
+          mine form, form entry
+      mine entry
+        bind key
+          mine text
+            mine form, form letter
+            mine list
+              mine form, form letter
+        mine char, text '='
+        bind number
+          mine text
+            mine form, form digit
+            mine list
+              mine form, form digit
+        mine char, text ';'
+      mine letter
+        mine range
+          bind base, text 'a'
+          bind head, text 'z'
+      mine digit
+        mine range
+          bind base, text '0'
+          bind head, text '9'
+
+  firm source
+    make token-source
+      bind file, 'pair-stream.term'
+      bind text, grammar-text
+
+  back make-mine-engine(read-feed-mine-grammar(parse(source).tree), make hash)
+
+test 'feed-mine-chunk streams records across split chunk boundaries with bounded window and exact global offsets'
+  firm engine, build-pair-engine()
+  want is-equal(engine.refused.length, 0)
+
+  firm stream, make-mine-stream(engine, 'entry')
+  firm full-text, 'alpha=12;beta=345;gamma=6;'
+
+  # Chunk 1 ends mid-token ("be"): first entry commits immediately,
+  # only the 2-rune tail remains buffered.
+  firm step-one, feed-mine-chunk(stream, 'alpha=12;be')
+  want step-one.ok
+  want is-equal(step-one.matches.length, 1)
+  want is-equal(step-one.consumed, 9)
+  want is-equal(step-one.pending, 2)
+  want is-equal(step-one.matches.get(0).start, 0)
+  want is-equal(step-one.matches.get(0).end, 9)
+  want is-equal(match-text(step-one.matches.get(0), full-text), 'alpha=12;')
+
+  # Chunk 2 completes "beta=345;" and begins "gam".
+  firm step-two, feed-mine-chunk(stream, 'ta=345;gam')
+  want step-two.ok
+  want is-equal(step-two.matches.length, 1)
+  want is-equal(step-two.consumed, 9)
+  want is-equal(step-two.pending, 3)
+  want is-equal(step-two.matches.get(0).start, 9)
+  want is-equal(step-two.matches.get(0).end, 18)
+  want is-equal(match-text(step-two.matches.get(0), full-text), 'beta=345;')
+
+  firm second-keys, matches-named(step-two.matches.get(0), 'key')
+  firm second-numbers, matches-named(step-two.matches.get(0), 'number')
+  want is-equal(second-keys.length, 1)
+  want is-equal(second-keys.get(0).start, 9)
+  want is-equal(second-keys.get(0).end, 13)
+  want is-equal(match-text(second-keys.get(0), full-text), 'beta')
+  want is-equal(second-numbers.length, 1)
+  want is-equal(second-numbers.get(0).start, 14)
+  want is-equal(second-numbers.get(0).end, 17)
+  want is-equal(match-text(second-numbers.get(0), full-text), '345')
+
+  # Chunk 3 ends right at the entry boundary; held until EOF so
+  # lookahead/extensions cannot split prematurely.
+  firm step-three, feed-mine-chunk(stream, 'ma=6;')
+  want step-three.ok
+  want is-equal(step-three.matches.length, 0)
+  want is-equal(step-three.pending, 8)
+
+  # Finishing flushes the final entry with exact global offsets.
+  firm done-step, finish-mine-stream(stream)
+  want done-step.ok
+  want is-equal(done-step.matches.length, 1)
+  want is-equal(done-step.consumed, 8)
+  want is-equal(done-step.pending, 0)
+  want is-equal(done-step.matches.get(0).start, 18)
+  want is-equal(done-step.matches.get(0).end, 26)
+  want is-equal(match-text(done-step.matches.get(0), full-text), 'gamma=6;')
+  want is-equal(stream.matches-emitted, 3)
+
+  firm final-keys, matches-named(done-step.matches.get(0), 'key')
+  firm final-numbers, matches-named(done-step.matches.get(0), 'number')
+  want is-equal(final-keys.length, 1)
+  want is-equal(match-text(final-keys.get(0), full-text), 'gamma')
+  want is-equal(final-numbers.length, 1)
+  want is-equal(match-text(final-numbers.get(0), full-text), '6')
+
+  # Cross-check against full non-streaming `run-mine`.
+  firm whole, run-mine(engine, 'document', full-text)
+  want whole.ok
+
+test 'mine-stream-chunks handles 1-character chunks identically to whole-buffer parsing'
+  firm engine, build-pair-engine()
+  firm source-text, 'one=1;two=22;three=333;'
+
+  flex tiny-chunks, like list, like text
+    make list
+
+  tiny-chunks.push('o')
+  tiny-chunks.push('n')
+  tiny-chunks.push('e')
+  tiny-chunks.push('=')
+  tiny-chunks.push('1')
+  tiny-chunks.push(';')
+  tiny-chunks.push('t')
+  tiny-chunks.push('w')
+  tiny-chunks.push('o')
+  tiny-chunks.push('=')
+  tiny-chunks.push('2')
+  tiny-chunks.push('2')
+  tiny-chunks.push(';')
+  tiny-chunks.push('t')
+  tiny-chunks.push('h')
+  tiny-chunks.push('r')
+  tiny-chunks.push('e')
+  tiny-chunks.push('e')
+  tiny-chunks.push('=')
+  tiny-chunks.push('3')
+  tiny-chunks.push('3')
+  tiny-chunks.push('3')
+  tiny-chunks.push(';')
+
+  firm streamed, mine-stream-chunks(engine, 'entry', tiny-chunks)
+  want streamed.ok
+  want is-equal(streamed.matches.length, 3)
+  want is-equal(streamed.pending, 0)
+  want is-equal(match-text(streamed.matches.get(0), source-text), 'one=1;')
+  want is-equal(match-text(streamed.matches.get(1), source-text), 'two=22;')
+  want is-equal(match-text(streamed.matches.get(2), source-text), 'three=333;')
+
+test 'mine-stream fails closed on bounded window overflow and trailing malformed input'
+  firm engine, build-pair-engine()
+
+  # Unknown start rule fails closed immediately.
+  firm unknown-stream, make-mine-stream(engine, 'missing-rule')
+  firm unknown-step, feed-mine-chunk(unknown-stream, 'alpha=1;')
+  want not(unknown-step.ok)
+  want contains(unknown-step.error, 'unknown rule')
+
+  # Bounded window guard prevents unbounded buffering on stalled input.
+  firm tight-stream, make-mine-stream(engine, 'entry', 8)
+  firm overflow, feed-mine-chunk(tight-stream, 'unterminated=12345')
+  want not(overflow.ok)
+  want contains(overflow.error, 'stream window exceeded')
+
+  # Malformed trailing input fails closed on finish.
+  firm bad-stream, make-mine-stream(engine, 'entry')
+  firm ok-part, feed-mine-chunk(bad-stream, 'valid=7;broken')
+  want ok-part.ok
+  want is-equal(ok-part.matches.length, 1)
+
+  firm bad-end, finish-mine-stream(bad-stream)
+  want not(bad-end.ok)
+  want is-above(bad-end.pending, 0)
+  want contains(bad-end.error, 'unexpected trailing input')
+
+  # Feeding after finish is refused cleanly.
+  firm after-end, feed-mine-chunk(bad-stream, 'more=1;')
+  want not(after-end.ok)
+  want contains(after-end.error, 'finish-mine-stream')
