@@ -247,6 +247,10 @@ load ../bind
 load ../lowered-members
   find list-length-tasks
 
+load ../text-methods
+  find host-method
+  find is-string-method
+
 load ../../check/arm
   find arm-locals-mapped
   find arm-local
@@ -3690,14 +3694,97 @@ task bytes-of
 
   back '({text}).as_bytes()'
 
-# a text borrowed as a `&str`: a literal as it is, a borrowed
-# parameter or a slice key as it is, anything else through `&`
+task is-plain-struct-string-member
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  sift target
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+      take tag, name member-tag
+
+      case is-some-expression(member-index)
+        back false
+
+      case is-unequal(member-tag, '')
+        back false
+
+      case is-digit-text(member-name)
+        back false
+
+      firm member-type, resolved-type(target, st, facts)
+
+      case is-unequal(kind-of(member-type), 'string')
+        back false
+
+      firm target-type, resolved-type(member-target, st, facts)
+
+      case
+        or
+          is-unequal(kind-of(target-type), 'named')
+          is-shared(target-type, facts)
+        back false
+
+      firm root, plain-member-root(member-target)
+
+      case or(is-equal(root, ''), st.narrowing.has(root))
+        back false
+
+      firm owner, named-of(target-type)
+
+      case or(is-equal(owner, ''), not(facts.inspect-forms.has(owner)))
+        back false
+
+      sift facts.inspect-forms.get(owner)
+        case record-type
+          take variants, name owner-variants
+          take lazy-pins, name owner-lazy-pins
+
+          case is-above(owner-variants.length, 0)
+            back false
+
+          walk owner-lazy-pins
+            take lazy-pin
+
+            case is-equal(lazy-pin.name, member-name)
+              back false
+
+          back true
+
+        miss back false
+
+    miss back false
+
+# a text borrowed as a `&str` or `&String`: a literal as it is,
+# a borrowed parameter or slice key as it is, a plain struct
+# string field as `&r.field` with zero clone, anything else
+# through `&`
 task str-of
   take target, like expression
   take st, like rust-state
   take facts, like rust-facts
   like text
   mark private
+
+  sift target
+    case string
+      take value, name string-value
+      back rust-string(string-value)
+    miss firm nothing, 0
+
+  case is-plain-struct-string-member(target, st, facts)
+    firm place, member-path(target, st, facts)
+
+    case
+      and
+        not(contains-text(place, '.borrow'))
+        not(contains-text(place, '::'))
+      back '&{place}'
 
   flex text, emit-expr(target, st, facts)
 
@@ -3712,18 +3799,45 @@ task str-of
     case variable
       take name, name variable-name
 
-      fork test
+      case
         or
           st.borrowed-names.has(variable-name)
           st.slice-names.has(variable-name)
-        hold back text
+        back text
 
     miss flex nothing, 0
 
-  fork test, is-dotted-word(text)
-    hold back '&{text}'
+  case is-dotted-word(text)
+    back '&{text}'
 
   back '&({text})'
+
+# a text guaranteed to have exact Rust type `&str` with zero
+# allocation (handles literals, `&str`, `&String`, and `String`
+# uniformly for comparisons, concatenation, and `match`)
+task str-slice-of
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+  mark private
+
+  sift target
+    case string
+      take value, name string-value
+      back rust-string(string-value)
+    miss firm nothing, 0
+
+  firm borrowed, str-of(target, st, facts)
+
+  sift static-text(borrowed)
+    case some
+      take head
+      back head
+    case none
+      firm nothing, 0
+
+  back 'AsRef::<str>::as_ref({borrowed})'
 
 # `char-at` and `char-code-at` of an ASCII text: a byte read,
 # with the same answer past either end as the code-point read,
@@ -4883,6 +4997,36 @@ task is-mine
       back is-equal(variable-name, name)
     miss back false
 
+task is-borrow-string-read-arg
+  take op, like text
+  take arg-index, like number
+  like boolean
+  mark private
+
+  case is-equal(arg-index, 0)
+    back
+      or
+        is-equal(op, 'indexOf')
+        is-equal(op, 'lastIndexOf')
+        is-equal(op, 'split')
+        is-equal(op, 'startsWith')
+        is-equal(op, 'endsWith')
+        is-equal(op, 'includes')
+        is-equal(op, 'concat')
+        is-equal(op, 'compare')
+        is-equal(op, 'replace')
+        is-equal(op, 'replaceAll')
+
+  case is-equal(arg-index, 1)
+    back
+      or
+        is-equal(op, 'padStart')
+        is-equal(op, 'padEnd')
+        is-equal(op, 'replace')
+        is-equal(op, 'replaceAll')
+
+  back false
+
 task borrow-visit
   take handle, like node-handle
   take name, like text
@@ -4890,8 +5034,8 @@ task borrow-visit
   take facts, like rust-facts
   mark private
 
-  fork test, not(scan.fine)
-    hold back
+  case not(scan.fine)
+    back
 
   sift handle
     case expression-handle
@@ -4902,20 +5046,73 @@ task borrow-visit
           take params, name closure-params
           take body, name closure-body
 
-          fork test, has-text(names-in(statement-handles(closure-body)), name)
-            hold
-              save scan.fine, false
+          case has-text(names-in(statement-handles(closure-body)), name)
+            save scan.fine, false
 
           back
 
         miss flex nothing, 0
 
-      fork test, is-mine(node, name)
-        hold
-          save scan.fine, false
-          back
+      case is-mine(node, name)
+        save scan.fine, false
+        back
 
       sift node
+        case binary
+          take op, name binary-op
+          take left, name binary-left
+          take right, name binary-right
+          firm op-text, to-text(binary-op)
+
+          case
+            and
+              or
+                is-equal(op-text, '==')
+                is-equal(op-text, '!=')
+                is-equal(op-text, '<')
+                is-equal(op-text, '<=')
+                is-equal(op-text, '>')
+                is-equal(op-text, '>=')
+                is-equal(op-text, '+')
+              is-equal(kind-of-node(binary-left), 'string')
+              is-equal(kind-of-node(binary-right), 'string')
+            case not(is-mine(binary-left, name))
+              firm made-left, make node-handle.expression-handle, bind node, binary-left
+              borrow-visit(made-left, name, scan, facts)
+
+            case not(is-mine(binary-right, name))
+              firm made-right, make node-handle.expression-handle, bind node, binary-right
+              borrow-visit(made-right, name, scan, facts)
+
+            back
+
+        case template
+          take parts, name template-parts
+
+          walk template-parts
+            take part
+
+            sift part
+              case value
+                take inner
+                firm inner-kind, kind-of-node(inner)
+                firm read-part
+                  and
+                    is-mine(inner, name)
+                    or
+                      is-equal(inner-kind, 'string')
+                      is-equal(inner-kind, 'number')
+                      is-equal(inner-kind, 'float')
+                      is-equal(inner-kind, 'boolean')
+
+                case not(read-part)
+                  firm made-inner, make node-handle.expression-handle, bind node, inner
+                  borrow-visit(made-inner, name, scan, facts)
+
+              miss firm nothing, 0
+
+          back
+
         case member
           take target, name member-target
           take name, name member-name
@@ -4923,8 +5120,8 @@ task borrow-visit
 
           sift member-index
             case none
-              fork test, is-mine(member-target, name)
-                hold back
+              case is-mine(member-target, name)
+                back
             case some
               flex nothing, 0
 
@@ -4936,23 +5133,59 @@ task borrow-visit
             case variable
               take name, name variable-name
 
-              flex borrowed, make list
+              flex borrowed, like list, like number
+                make list
 
-              fork test, facts.borrow-params.has(variable-name)
-                hold
-                  save borrowed, facts.borrow-params.get(variable-name)
+              case facts.borrow-params.has(variable-name)
+                save borrowed, facts.borrow-params.get(variable-name)
 
               walk call-args
                 take arg
                 take i
 
-                fork test, not(and(is-mine(arg, name), has-number(borrowed, i)))
-                  hold
-                    flex made, make node-handle.expression-handle, bind node, arg
+                case not(and(is-mine(arg, name), has-number(borrowed, i)))
+                  firm made, make node-handle.expression-handle, bind node, arg
 
-                    borrow-visit(made, name, scan, facts)
+                  borrow-visit(made, name, scan, facts)
 
               back
+
+            case member
+              take target, name member-target
+              take name, name member-name
+              take index, name member-index
+
+              sift member-index
+                case none
+                  firm op, host-method(member-name)
+
+                  case
+                    and
+                      is-equal(kind-of-node(member-target), 'string')
+                      is-string-method(op)
+                    firm receiver-ok
+                      and
+                        is-mine(member-target, name)
+                        not(is-equal(op, 'padStart'))
+                        not(is-equal(op, 'padEnd'))
+
+                    case not(receiver-ok)
+                      firm made-target
+                        make node-handle.expression-handle, bind node, member-target
+                      borrow-visit(made-target, name, scan, facts)
+
+                    walk call-args
+                      take arg
+                      take i
+
+                      case not(and(is-mine(arg, name), is-borrow-string-read-arg(op, i)))
+                        firm made-arg, make node-handle.expression-handle, bind node, arg
+                        borrow-visit(made-arg, name, scan, facts)
+
+                    back
+
+                case some
+                  firm nothing, 0
 
             miss flex nothing, 0
 
@@ -5422,15 +5655,14 @@ task emit-binary
               is-equal(right-kind, 'string')
             is-equal(kind-of-node(node), 'string')
         hold
-          fork test
+          case
             and
               is-equal(left-kind, 'string')
               is-equal(right-kind, 'string')
-            hold
-              flex left, emit-expr(binary-left, st, facts)
-              flex right, emit-expr(binary-right, st, facts)
+            firm left-slice, str-slice-of(binary-left, st, facts)
+            firm right-slice, str-slice-of(binary-right, st, facts)
 
-              back '[&*({left}), &*({right})].concat()'
+            back '[{left-slice}, {right-slice}].concat()'
 
           flex left, format-text-operand(binary-left, st, facts)
           flex right, format-text-operand(binary-right, st, facts)
@@ -5548,6 +5780,19 @@ task emit-binary
             or(is-equal(op, '=='), is-equal(op, '!='))
             or(is-equal(op, '<'), is-equal(op, '<='))
           or(is-equal(op, '>'), is-equal(op, '>='))
+
+      # zero-alloc `&str` comparison (avoids `"foo".to_string()`
+      # and `.clone()`, and handles `&str`, `&String`, and
+      # `String` symmetrically across all 6 comparison ops)
+      case
+        and
+          is-comparison
+          is-equal(left-kind, 'string')
+          is-equal(right-kind, 'string')
+        firm left-slice, str-slice-of(binary-left, st, facts)
+        firm right-slice, str-slice-of(binary-right, st, facts)
+
+        back '({left-slice} {op} {right-slice})'
 
       # exact numerical comparison between `i64` and `f64`
       # (never lossy `as f64` above 2^53)
@@ -16844,8 +17089,8 @@ task emit-match
             case none
               flex nothing, 0
 
-          push(arms, '{pad(add(depth, 1))}_ => \{{rest}\}')
-          back 'match {emit-expr(match-subject, st, facts)}.as_str() \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+          arms.push('{pad(add(depth, 1))}_ => \{{rest}\}')
+          back 'match {str-slice-of(match-subject, st, facts)} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
 
       # a fork case over a number subject: the labels are
       # integer literals with a wildcard
@@ -17658,6 +17903,51 @@ task tailed
 
   back '{substring(text, 0, at)}{pad(add(depth, 1))}{value}'
 
+task unwrap-loan-param-type
+  take given, like maybe, like type
+  like maybe, like type
+  mark private
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name type-name
+          take args, name type-args
+
+          case
+            and
+              or(is-equal(type-name, 'loan'), is-equal(type-name, 'loan-mutable'))
+              is-above(type-args.length, 0)
+            back make some, type-args.get(0)
+
+        miss firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  back given
+
+task is-mutable-loan-param-type
+  take given, like maybe, like type
+  like boolean
+  mark private
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name type-name
+          back is-equal(type-name, 'loan-mutable')
+        miss back false
+
+    case none
+      back false
+
 task param-text
   take param, like function-param
   take at, like number
@@ -17667,38 +17957,41 @@ task param-text
   mark private
 
   flex given, param.type
+  firm effective, unwrap-loan-param-type(given)
+  firm is-mut-loan, is-mutable-loan-param-type(given)
 
   # a record the task only reads is borrowed, a text it only
   # reads as text is a `&str`, and a bytes buffer it only reads
-  # is a `&[u8]`
-  fork test, facts.borrow-params.has(fn-name)
-    hold
-      fork test, has-number(facts.borrow-params.get(fn-name), at)
-        hold
-          fork test, is-equal(kind-of(given), 'string')
-            hold back '{vname(param.name)}: &str'
-          fork test, is-equal(kind-of(given), 'bytes')
-            hold back '{vname(param.name)}: &[u8]'
+  # is a `&[u8]`; explicit `loan` / `loan-mutable` parameters
+  # lower directly to `&T`/`&mut T`/`&str`/`&[u8]`
+  case facts.borrow-params.has(fn-name)
+    case has-number(facts.borrow-params.get(fn-name), at)
+      case is-equal(kind-of(effective), 'string')
+        back '{vname(param.name)}: &str'
 
-          back '{vname(param.name)}: &{spell(given, facts)}'
+      case is-equal(kind-of(effective), 'bytes')
+        back '{vname(param.name)}: &[u8]'
 
-  fork test, facts.lend-params.has(fn-name)
-    hold
-      flex lend, facts.lend-params.get(fn-name)
+      case is-mut-loan
+        back '{vname(param.name)}: &mut {spell(effective, facts)}'
 
-      fork test
-        and
-          lend.has(at)
-          is-equal(kind-of(given), 'array')
-        hold
-          # a slice either way: a lent list is read and written
-          # slot by slot, never grown (clippy: ptr_arg)
-          flex element, spell-element(given, facts)
+      back '{vname(param.name)}: &{spell(effective, facts)}'
 
-          fork test, is-equal(lend.get(at), 'write')
-            hold back '{vname(param.name)}: &mut [{element}]'
+  case facts.lend-params.has(fn-name)
+    flex lend, facts.lend-params.get(fn-name)
 
-          back '{vname(param.name)}: &[{element}]'
+    case
+      and
+        lend.has(at)
+        is-equal(kind-of(effective), 'array')
+      # a slice either way: a lent list is read and written
+      # slot by slot, never grown (clippy: ptr_arg)
+      flex element, spell-element(effective, facts)
+
+      case is-equal(lend.get(at), 'write')
+        back '{vname(param.name)}: &mut [{element}]'
+
+      back '{vname(param.name)}: &[{element}]'
 
   fork test, facts.impl-fn-params.has(fn-name)
     hold

@@ -187,12 +187,12 @@ resolve_native_stage0() {
 }
 
 if [ "$FORCE_NODE" != "1" ]; then
-  # 1. Workspace native binary (for non-port-build tasks)
+  # 1. Workspace native binary (for non-port-build tasks, skipped if host/line.js is newer)
   if [ "$NAME" != "port-build" ] && [ -f "$TARGET" ]; then
-    if [ -x "$ROOT/host/native/term" ]; then
+    if [ -x "$ROOT/host/native/term" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/term" ]; then
       export TERM_STAGE0="$ROOT/host/native/term"
       exec "$ROOT/host/native/term" run "$TARGET" -- "$@"
-    elif [ -x "$ROOT/host/native/term.exe" ]; then
+    elif [ -x "$ROOT/host/native/term.exe" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/term.exe" ]; then
       export TERM_STAGE0="$ROOT/host/native/term.exe"
       exec "$ROOT/host/native/term.exe" run "$TARGET" -- "$@"
     fi

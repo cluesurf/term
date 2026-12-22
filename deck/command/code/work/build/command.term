@@ -147,11 +147,19 @@ load ../serve/daemon-client
   find daemon-build-project
   find daemon-build-result
 
+load @term/command/work/output/agent-report
+  find agent-build-report
+  find agent-diagnostic
+  find diagnostic-code-text
+  find render-agent-build-report
+
 load @term/command/work/output/printer
   find fail-raised-run
   find count
   find field
   find output-options
+  find print-data
+  find set-exit-code
   find run-opening
   find open-typed-run
   find item-input
@@ -268,6 +276,7 @@ form make-ask
   link explain, like boolean
   link trees, like boolean
   link source-map, like boolean, fall false
+  link agent, like boolean, fall false
 
 # a value as a host value: a local that will hold a record or
 # nothing starts as this
@@ -372,6 +381,60 @@ task explain-for, mark private
 
   back make none
 
+task emit-agent-build-report, mark private
+  take root, like text
+  take ok, like boolean
+  take target, like text
+  take output, like text
+  take problems, like list, like problem-entry
+  take faults, like list, like text
+  like void
+
+  flex errors, like list, like agent-diagnostic
+    make list
+
+  walk problems
+    take problem
+
+    case is-unequal(severity-of(problem), make warning)
+      firm item, problem.diagnostic
+      firm relative-file, base-relative(root, item.file)
+      firm code-text, diagnostic-code-text(item.code, item.name)
+
+      errors.push
+        make agent-diagnostic
+          bind file, relative-file
+          bind line, add(item.span.start.line, 1)
+          bind column, add(item.span.start.column, 1)
+          bind code, code-text
+          bind message, item.message
+          bind hint, item.hint
+
+  walk faults
+    take fault
+
+    errors.push
+      make agent-diagnostic
+        bind file, ''
+        bind line, 0
+        bind column, 0
+        bind code, 'build-error'
+        bind message, fault
+        bind hint, ''
+
+  firm rendered
+    render-agent-build-report
+      make agent-build-report
+        bind ok, ok
+        bind target, target
+        bind output, output
+        bind errors, errors
+
+  print-data('{rendered}\n')
+
+  case not(ok)
+    set-exit-code(1)
+
 # Build the project. `input` is what the console was asked:
 # `root`, and four switches: `ride` (watch, and build again on
 # every change), `merged` (the whole-program build), `explain`
@@ -391,7 +454,23 @@ task call-make, mark async
 
   halt take
     take problem
-    fail-raised-run(problem, root)
+    fork
+      case input.agent
+        flex empty-problems, like list, like problem-entry
+          make list
+        flex single-fault, like list, like text
+          make list
+
+        single-fault.push(message-of(problem))
+        emit-agent-build-report
+          bind root, root
+          bind ok, false
+          bind target, 'node'
+          bind output, ''
+          bind problems, empty-problems
+          bind faults, single-fault
+      miss
+        fail-raised-run(problem, root)
 
 task make-project
   mark async
@@ -404,8 +483,8 @@ task make-project
   firm merged, input.merged
   firm explain-asked, input.explain
 
-  fork test, ride
-    hold
+  fork
+    case ride
       # runs until interrupted
       watch-project(root, merged)
     miss
@@ -415,6 +494,7 @@ task make-project
         bind explain-asked, explain-asked
         bind has-script, false
         bind source-map, input.source-map
+        bind agent, input.agent
 
 # The .tree build. Big projects fan out across worker threads;
 # small ones build on this thread, since the worker bundle and
@@ -427,45 +507,80 @@ task build-project
   take explain-asked, like boolean
   take has-script, like boolean
   take source-map, like boolean, fall false
+  take agent, like boolean, fall false
   like void
 
   firm started, now-instant().to-epoch-milliseconds()
   firm separate, and(not(merged), not(source-map))
 
-  fork test, and(separate, not(explain-asked))
-    hold
-      sift try-fast-build(root, started, 'node')
-        case some
-          take hit
-          report-fast-build
-            bind root, root
-            bind started, started
-            bind has-script, has-script
-            bind hit, hit
+  case and(separate, not(explain-asked))
+    sift try-fast-build(root, started, 'node')
+      case some
+        take hit
+        case agent
+          flex empty-faults, like list, like text
+            make list
+          firm output-path, base-join(root, 'host')
 
+          emit-agent-build-report
+            bind root, root
+            bind ok, true
+            bind target, 'node'
+            bind output, output-path
+            bind problems, hit.problems
+            bind faults, empty-faults
           back
+
+        report-fast-build
+          bind root, root
+          bind started, started
+          bind has-script, has-script
+          bind hit, hit
+
+        back
+
+      case none
+        firm nothing, 0
+
+    case not(daemon-disabled())
+      sift daemon-build-project(root)
+        case some
+          take built
+
+          case and(built.ok, is-above(built.compiled, 0))
+            case agent
+              flex daemon-problems, like list, like problem-entry
+                make list
+              flex empty-faults, like list, like text
+                make list
+
+              walk built.diagnostics
+                take item
+                daemon-problems.push
+                  make problem-entry
+                    bind diagnostic, item
+
+              firm output-path, base-join(root, 'host')
+
+              emit-agent-build-report
+                bind root, root
+                bind ok, true
+                bind target, 'node'
+                bind output, output-path
+                bind problems, daemon-problems
+                bind faults, empty-faults
+              back
+
+            report-daemon-build
+              bind root, root
+              bind started, started
+              bind has-script, has-script
+              bind built, built
+
+            back
 
         case none
           firm nothing, 0
-
-      fork test, not(daemon-disabled())
-        hold
-          sift daemon-build-project(root)
-            case some
-              take built
-
-              fork test, and(built.ok, is-above(built.compiled, 0))
-                hold
-                  report-daemon-build
-                    bind root, root
-                    bind started, started
-                    bind has-script, has-script
-                    bind built, built
-
-                  back
-
-            case none
-              firm nothing, 0
 
   # THE BUILD GRAPH (decision 094): term make builds through
   # build-graph.tree `build-request`, its session the one the
@@ -503,14 +618,15 @@ task build-project
     hold
       open-facts.push('--trees')
 
-  open-typed-run
-    make run-opening
-      bind verb, 'build'
-      bind root, root
-      bind started, started
-      bind counts, open-counts
-      bind facts, open-facts
-  show-build-progress('resolving', 0, file-count)
+  case not(agent)
+    open-typed-run
+      make run-opening
+        bind verb, 'build'
+        bind root, root
+        bind started, started
+        bind counts, open-counts
+        bind facts, open-facts
+    show-build-progress('resolving', 0, file-count)
 
   firm big
     and
@@ -567,9 +683,8 @@ task build-project
                 bind options, probing
             save precomputed, pool.results
             save pooled, pool.built
-            fork test, is-above(pool.workers, 0)
-              hold
-                report-pool(pool, pooled-at)
+            case and(is-above(pool.workers, 0), not(agent))
+              report-pool(pool, pooled-at)
 
           halt take
             take problem
@@ -586,12 +701,13 @@ task build-project
       save rolls, built.rolls
 
       # one item per unit built, its reasons under it
-      sift explain-kept
-        case some
-          take store
-          report-reasons(store, root)
-        case none
-          firm nothing, 0
+      case not(agent)
+        sift explain-kept
+          case some
+            take store
+            report-reasons(store, root)
+          case none
+            firm nothing, 0
     miss
       fork test, and(parallel, not(source-map))
         hold
@@ -609,6 +725,70 @@ task build-project
 
   firm compiled, result.compiled
   firm failed, result.failed
+
+  case agent
+    case is-above(failed, 0)
+      drop-roll(root)
+      drop-fast-build(root)
+      emit-agent-build-report
+        bind root, root
+        bind ok, false
+        bind target, 'node'
+        bind output, ''
+        bind problems, result.problems
+        bind faults, result.faults
+      back
+
+    case is-equal(compiled, 0)
+      drop-roll(root)
+      drop-fast-build(root)
+      emit-agent-build-report
+        bind root, root
+        bind ok, true
+        bind target, 'node'
+        bind output, ''
+        bind problems, result.problems
+        bind faults, result.faults
+      back
+
+    firm roll-counts, write-roll(root, rolls, big, true)
+
+    firm can-save-fast
+      and
+        separate
+        not(explain-asked)
+        roll-counts.ok
+        is-equal(result.faults.length, 0)
+
+    fork
+      case can-save-fast
+        save-fast-build
+          bind session, graph.session
+          bind started, started
+          bind platform, 'node'
+          bind file-count, file-count
+          bind compiled, compiled
+          bind problems, result.problems
+          bind open, result.open
+          bind obligations, result.obligations
+          bind roll-exceptions, roll-counts.exceptions
+          bind roll-tasks, roll-counts.tasks
+          bind roll-routes, roll-counts.routes
+          bind roll-tells, roll-counts.tells
+      miss
+        case not(separate)
+          drop-fast-build(root)
+
+    firm output-path, base-join(root, 'host')
+
+    emit-agent-build-report
+      bind root, root
+      bind ok, true
+      bind target, 'node'
+      bind output, output-path
+      bind problems, result.problems
+      bind faults, result.faults
+    back
 
   # every error and the project's own warnings, as Problem items
   # with their code frames (section 12)
@@ -1373,6 +1553,7 @@ task write-roll
   take root, like text
   take rolls-given, like dynamic
   take big, like boolean
+  take silent, like boolean, fall false
   like roll-tally
 
   fork
@@ -1423,7 +1604,8 @@ task write-roll
           bind duration, subtract(now-instant().to-epoch-milliseconds(), rolled-at)
           bind level, 'debug'
     save roll-event.tallies, counts
-    report-typed(roll-event)
+    case not(silent)
+      report-typed(roll-event)
     back
       make roll-tally
         bind ok, true
@@ -1437,8 +1619,10 @@ task write-roll
     flex message, make list
 
     message.push(message-of(problem))
-    report-typed
-      make-typed-item(make item-input, bind(glyph, 'warning'), bind(verb, 'write'), bind(subject, 'host/.cache/roll.json was not written'), bind(message, message), bind fields, no-item-fields())
+
+    case not(silent)
+      report-typed
+        make-typed-item(make item-input, bind(glyph, 'warning'), bind(verb, 'write'), bind(subject, 'host/.cache/roll.json was not written'), bind(message, message), bind fields, no-item-fields())
 
     back
       make roll-tally

@@ -14,7 +14,6 @@
 //
 // Reached only through the public network/http2 API. See note/project/term/stdlib/native-async-file-and-server.md.
 mod http2 {
-    use super::{Header, Request, Response};
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::server::conn::http2;
@@ -25,7 +24,11 @@ mod http2 {
     use std::rc::Rc;
     use tokio::net::TcpListener;
 
-    pub type Handler = Rc<dyn Fn(Request) -> Response>;
+    type Texts = Rc<RefCell<Vec<String>>>;
+    type Headers = Rc<RefCell<TermMap<String, String>>>;
+
+    pub type Handler =
+        Rc<dyn Fn(String, String, String, String, Headers, String, Rc<dyn std::any::Any>) -> Texts>;
 
     pub struct Running {
         pub stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -223,28 +226,50 @@ mod http2 {
             Err(_) => String::new(),
         };
 
-        let answered = handler(Request {
+        let answered = handler(
             method,
-            url: target,
+            target,
             path,
             query,
-            headers: Rc::new(RefCell::new(headers)),
+            Rc::new(RefCell::new(headers)),
             body,
-            dock: Rc::new(()),
-        });
+            Rc::new(()),
+        );
 
         Ok(build(answered))
     }
 
-    fn build(answered: Response) -> hyper::Response<Full<Bytes>> {
-        let status = u16::try_from(answered.status).unwrap_or(500);
+    fn unhex(text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len() / 2);
+        let raw = text.as_bytes();
+        let mut i = 0;
+        while i + 1 < raw.len() {
+            let hi = (raw[i] as char).to_digit(16).unwrap_or(0) as u8;
+            let lo = (raw[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        out
+    }
+
+    fn build(answered: Texts) -> hyper::Response<Full<Bytes>> {
+        let parts = answered.borrow();
+        let status = parts
+            .get(0)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(500);
+        let body_text = parts.get(1).cloned().unwrap_or_default();
+        let body_hex = parts.get(2).map(|s| s.as_str()).unwrap_or("");
         let mut out = hyper::Response::builder().status(
             hyper::StatusCode::from_u16(status)
                 .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR),
         );
 
-        for header in answered.headers.borrow().iter() {
-            let Header { name, value } = header;
+        let mut at = 4;
+        while at + 1 < parts.len() {
+            let name = parts[at].as_str();
+            let value = parts[at + 1].as_str();
+            at += 2;
 
             // RFC 9113 forbids the connection-specific fields, and a response carrying one is malformed. The
             // Term side has `http2-clean` for this; dropping them here too means a handler that forgot still
@@ -261,7 +286,13 @@ mod http2 {
             }
         }
 
-        out.body(Full::new(Bytes::from(answered.body)))
+        let bytes = if !body_hex.is_empty() {
+            Bytes::from(unhex(body_hex))
+        } else {
+            Bytes::from(body_text)
+        };
+
+        out.body(Full::new(bytes))
             .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new())))
     }
 

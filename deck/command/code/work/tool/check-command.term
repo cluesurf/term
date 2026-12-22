@@ -110,6 +110,12 @@ load @term/command/work/serve/daemon-client
   find daemon-disabled
   find daemon-check-file
 
+load @term/command/work/output/agent-report
+  find agent-check-report
+  find agent-diagnostic
+  find diagnostic-code-text
+  find render-agent-check-report
+
 load @term/command/work/output/printer
   find count
   find field
@@ -234,6 +240,8 @@ form scan-ask
   link audit-capabilities, like boolean
     fall false
   link all-warnings, like boolean
+    fall false
+  link agent, like boolean
     fall false
 
 # one file compiled the way `term make` reads it: its role, its
@@ -1024,30 +1032,63 @@ task collect-sandbox-units, mark private
 
   back units
 
+task make-agent-diagnostic, mark private
+  take root, like text
+  take item, like diagnostic
+  like agent-diagnostic
+
+  firm relative-file, relative-path(root, item.file)
+  firm code-text, diagnostic-code-text(item.code, item.name)
+
+  back
+    make agent-diagnostic
+      bind file, relative-file
+      bind line, add(item.span.start.line, 1)
+      bind column, add(item.span.start.column, 1)
+      bind code, code-text
+      bind message, item.message
+      bind hint, item.hint
+
 task call-scan-project, mark private
   take input, like scan-ask
   like void
 
   firm root, input.root
+  firm agent-mode, input.agent
   firm json, is-equal(input.back, 'json')
   firm fixing, input.fix
   firm files, discover-project-files(root)
 
-  fork test, is-equal(files.length, 0)
-    hold
-      fork test, json
-        hold
-          print-data('\{"ok":true,"files":0,"diagnostics":[]\}\n')
-        miss
-          open-typed-run
-            make run-opening
-              bind verb, 'check'
-              bind root, root
-              bind facts, make list
-              bind counts, no-tallies()
-          scan-close('No .term files found to check', no-tallies(), '')
+  case is-equal(files.length, 0)
+    case agent-mode
+      flex empty-errors, like list, like agent-diagnostic
+        make list
+      flex empty-warnings, like list, like agent-diagnostic
+        make list
+      firm empty-report
+        render-agent-check-report
+          make agent-check-report
+            bind ok, true
+            bind files, 0
+            bind errors, empty-errors
+            bind warnings, empty-warnings
 
+      print-data('{empty-report}\n')
       back
+
+    fork
+      case json
+        print-data('\{"ok":true,"files":0,"diagnostics":[]\}\n')
+      miss
+        open-typed-run
+          make run-opening
+            bind verb, 'check'
+            bind root, root
+            bind facts, make list
+            bind counts, no-tallies()
+        scan-close('No .term files found to check', no-tallies(), '')
+
+    back
 
   firm include-all-warnings, or(input.all-warnings, is-showing-all())
   firm sandbox-active, is-sandbox-active(input)
@@ -1069,6 +1110,10 @@ task call-scan-project, mark private
   flex all-problems, like list, like problem-entry
     make list
   flex all-shaped, like list, like text
+    make list
+  flex agent-errors, like list, like agent-diagnostic
+    make list
+  flex agent-warnings, like list, like agent-diagnostic
     make list
   flex audit-texts, like list, like text
     make list
@@ -1133,8 +1178,17 @@ task call-scan-project, mark private
     save entry-sources.{file}, one.source
     save source-text-by-file.{file}, one.text
 
-    fork test, json
-      hold
+    fork
+      case agent-mode
+        walk diagnostics
+          take d, like diagnostic
+
+          fork
+            case is-equal(severity-text(d.severity), 'error')
+              agent-errors.push(make-agent-diagnostic(root, d))
+            miss
+              agent-warnings.push(make-agent-diagnostic(root, d))
+      case json
         walk diagnostics
           take d, like diagnostic
           all-shaped.push scan-json-diagnostic(root, d, fixes-for(root, file, d, one))
@@ -1142,8 +1196,8 @@ task call-scan-project, mark private
         walk diagnostics
           take d, like diagnostic
 
-          fork test, is-equal(d.file, file)
-            hold
+          fork
+            case is-equal(d.file, file)
               all-problems.push
                 make problem-entry
                   bind diagnostic, d
@@ -1151,16 +1205,15 @@ task call-scan-project, mark private
             miss
               all-problems.push make problem-entry, bind diagnostic, d
 
-          fork test, is-equal(severity-text(d.severity), 'error')
-            hold
+          fork
+            case is-equal(severity-text(d.severity), 'error')
               save errors, add(errors, 1)
             miss
               save warnings, add(warnings, 1)
 
-        fork test, not(fixing)
-          hold
-            save sure-count
-              add(sure-count, sure-fixes(root, file, diagnostics, one).length)
+        case not(fixing)
+          save sure-count
+            add(sure-count, sure-fixes(root, file, diagnostics, one).length)
 
   fork test, sandbox-active
     hold
@@ -1178,12 +1231,19 @@ task call-scan-project, mark private
       walk checked-sandbox.findings
         take sandbox-item, like sandbox-finding
         firm sandbox-diagnostic, finding-to-diagnostic(sandbox-item)
-        fork test, json
-          hold
+
+        fork
+          case agent-mode
+            fork
+              case is-equal(severity-text(sandbox-diagnostic.severity), 'error')
+                agent-errors.push(make-agent-diagnostic(root, sandbox-diagnostic))
+              miss
+                agent-warnings.push(make-agent-diagnostic(root, sandbox-diagnostic))
+          case json
             all-shaped.push scan-json-diagnostic(root, sandbox-diagnostic, make list)
           miss
-            fork test, source-text-by-file.has(sandbox-diagnostic.file)
-              hold
+            fork
+              case source-text-by-file.has(sandbox-diagnostic.file)
                 all-problems.push
                   make problem-entry
                     bind diagnostic, sandbox-diagnostic
@@ -1192,33 +1252,44 @@ task call-scan-project, mark private
                 all-problems.push
                   make problem-entry, bind diagnostic, sandbox-diagnostic
 
-            fork test, is-equal(severity-text(sandbox-diagnostic.severity), 'error')
-              hold
+            fork
+              case is-equal(severity-text(sandbox-diagnostic.severity), 'error')
                 save errors, add(errors, 1)
               miss
                 save warnings, add(warnings, 1)
 
-      fork test, not(checked-sandbox.ok)
-        hold
-          save overall-ok, false
+      case not(checked-sandbox.ok)
+        save overall-ok, false
 
-      fork test, input.audit-capabilities
-        hold
-          firm rendered, format-capability-audit(checked-sandbox.audit)
+      case input.audit-capabilities
+        firm rendered, format-capability-audit(checked-sandbox.audit)
 
-          fork test, is-unequal(rendered, '')
-            hold
-              audit-texts.push(rendered)
+        case is-unequal(rendered, '')
+          audit-texts.push(rendered)
 
-  fork test, json
-    hold
-      print-data '{project-json-answer(overall-ok, files.length, all-shaped, fixing, all-applied, all-refused)}\n'
+  case agent-mode
+    firm project-agent-report
+      render-agent-check-report
+        make agent-check-report
+          bind ok, overall-ok
+          bind files, files.length
+          bind errors, agent-errors
+          bind warnings, agent-warnings
 
-      fork test, not(overall-ok)
-        hold
-          set-exit-code(1)
+    print-data('{project-agent-report}\n')
 
-      back
+    case not(overall-ok)
+      set-exit-code(1)
+
+    back
+
+  case json
+    print-data '{project-json-answer(overall-ok, files.length, all-shaped, fixing, all-applied, all-refused)}\n'
+
+    case not(overall-ok)
+      set-exit-code(1)
+
+    back
 
   flex opening-counts, make list
 
@@ -1323,6 +1394,7 @@ task call-scan-single
   like void
 
   firm root, input.root
+  firm agent-mode, input.agent
   firm json, is-equal(input.back, 'json')
   firm fixing, input.fix
   firm file, resolve-path(root, target-file)
@@ -1330,51 +1402,74 @@ task call-scan-single
 
   facts.push(target-file)
 
-  fork test, not(path-exists(file))
-    hold
-      fork test, json
-        hold
-          print-data '\{"ok":false,"error":"not-found","file":{scan-quoted(target-file)}\}\n'
-          set-exit-code(1)
-        miss
-          open-typed-run
-            make run-opening
-              bind verb, 'check'
-              bind root, root
-              bind facts, facts
-              bind counts, no-tallies()
+  case not(path-exists(file))
+    fork
+      case agent-mode
+        flex missing-errors, like list, like agent-diagnostic
+          make list
+        flex missing-warnings, like list, like agent-diagnostic
+          make list
 
-          # relative to the working folder, the way the file was
-          # named
-          flex looked, relative-path(root, file)
+        missing-errors.push
+          make agent-diagnostic
+            bind file, target-file
+            bind line, 0
+            bind column, 0
+            bind code, 'not-found'
+            bind message, 'There is no such file'
+            bind hint, ''
 
-          fork test, is-equal(looked, '')
-            hold
-              save looked, file
+        firm missing-report
+          render-agent-check-report
+            make agent-check-report
+              bind ok, false
+              bind files, 0
+              bind errors, missing-errors
+              bind warnings, missing-warnings
 
-          flex fields, make list
+        print-data('{missing-report}\n')
+        set-exit-code(1)
+      case json
+        print-data '\{"ok":false,"error":"not-found","file":{scan-quoted(target-file)}\}\n'
+        set-exit-code(1)
+      miss
+        open-typed-run
+          make run-opening
+            bind verb, 'check'
+            bind root, root
+            bind facts, facts
+            bind counts, no-tallies()
 
-          fields.push(field('looked', looked))
-          report-typed
-            make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'There is no such file'), bind fields, fields)
-          scan-close('Nothing checked', no-tallies(), '')
+        # relative to the working folder, the way the file was
+        # named
+        flex looked, relative-path(root, file)
 
-      back
+        case is-equal(looked, '')
+          save looked, file
 
-  fork test, is-directory-target(file)
-    hold
-      call-scan-project
-        make scan-ask
-          bind root, file
-          bind file, make none
-          bind fix, input.fix
-          bind back, input.back
-          bind sandbox, input.sandbox
-          bind allow, input.allow
-          bind audit-capabilities, input.audit-capabilities
-          bind all-warnings, input.all-warnings
+        flex fields, make list
 
-      back
+        fields.push(field('looked', looked))
+        report-typed
+          make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'There is no such file'), bind fields, fields)
+        scan-close('Nothing checked', no-tallies(), '')
+
+    back
+
+  case is-directory-target(file)
+    call-scan-project
+      make scan-ask
+        bind root, file
+        bind file, make none
+        bind fix, input.fix
+        bind back, input.back
+        bind sandbox, input.sandbox
+        bind allow, input.allow
+        bind audit-capabilities, input.audit-capabilities
+        bind all-warnings, input.all-warnings
+        bind agent, input.agent
+
+    back
 
   firm include-all-warnings, or(input.all-warnings, is-showing-all())
   firm sandbox-active, is-sandbox-active(input)
@@ -1491,22 +1586,50 @@ task call-scan-single
         hold
           save audit-text, format-capability-audit(checked-sandbox.audit)
 
-  fork test, json
-    hold
-      # the answer the agent asked for: data on stdout, the exit
-      # code the gate
-      flex shaped, make list
-      walk diagnostics
-        take d, like diagnostic
-        shaped.push(scan-json-diagnostic(root, d, fixes-for(root, file, d, one)))
+  case agent-mode
+    flex single-errors, like list, like agent-diagnostic
+      make list
+    flex single-warnings, like list, like agent-diagnostic
+      make list
 
-      print-data '{scan-json-answer(overall-ok, shaped, fixing, applied, refused)}\n'
+    walk diagnostics
+      take d, like diagnostic
 
-      fork test, not(overall-ok)
-        hold
-          set-exit-code(1)
+      fork
+        case is-equal(severity-text(d.severity), 'error')
+          single-errors.push(make-agent-diagnostic(root, d))
+        miss
+          single-warnings.push(make-agent-diagnostic(root, d))
 
-      back
+    firm single-report
+      render-agent-check-report
+        make agent-check-report
+          bind ok, overall-ok
+          bind files, 1
+          bind errors, single-errors
+          bind warnings, single-warnings
+
+    print-data('{single-report}\n')
+
+    case not(overall-ok)
+      set-exit-code(1)
+
+    back
+
+  case json
+    # the answer the agent asked for: data on stdout, the exit
+    # code the gate
+    flex shaped, make list
+    walk diagnostics
+      take d, like diagnostic
+      shaped.push(scan-json-diagnostic(root, d, fixes-for(root, file, d, one)))
+
+    print-data '{scan-json-answer(overall-ok, shaped, fixing, applied, refused)}\n'
+
+    case not(overall-ok)
+      set-exit-code(1)
+
+    back
 
   # the working folder is the subject, the file a fact
   open-typed-run

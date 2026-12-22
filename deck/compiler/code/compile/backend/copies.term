@@ -1046,6 +1046,20 @@ task record-copies-of
 form texts-state, mark shared
   link fine, like boolean
 
+form texts-scope
+  link current
+    like hash
+      like text
+      like list, like number
+  link by-name
+    like hash
+      like text
+      like statement
+  link shadowed
+    like hash
+      like text
+      like boolean
+
 # the string operations that take their receiver by value on
 # Rust
 task owning-method, mark private
@@ -1057,17 +1071,80 @@ task owning-method, mark private
       is-equal(op, 'padStart')
       is-equal(op, 'padEnd')
 
+task is-text-compare-or-concat, mark private
+  take op, like text
+  like boolean
+
+  back
+    or
+      is-equal(op, '==')
+      is-equal(op, '!=')
+      is-equal(op, '<')
+      is-equal(op, '<=')
+      is-equal(op, '>')
+      is-equal(op, '>=')
+      is-equal(op, '+')
+
+task is-string-read-arg, mark private
+  take op, like text
+  take arg-index, like number
+  like boolean
+
+  case is-equal(arg-index, 0)
+    back
+      or
+        is-equal(op, 'indexOf')
+        is-equal(op, 'lastIndexOf')
+        is-equal(op, 'split')
+        is-equal(op, 'startsWith')
+        is-equal(op, 'endsWith')
+        is-equal(op, 'includes')
+        is-equal(op, 'concat')
+        is-equal(op, 'compare')
+        is-equal(op, 'replace')
+        is-equal(op, 'replaceAll')
+
+  case is-equal(arg-index, 1)
+    back
+      or
+        is-equal(op, 'padStart')
+        is-equal(op, 'padEnd')
+        is-equal(op, 'replace')
+        is-equal(op, 'replaceAll')
+
+  back false
+
+task is-text-key-map, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case map
+          take key, name map-key
+          back is-equal(kind-of(make some, map-key), 'string')
+        miss back false
+    case none
+      back false
+
 task text-read-visit, mark private
   take handle, like node-handle
   take local, like text
   # the value stands where a text is only read: a string
-  # method's receiver, a length read, or a template's part
+  # method's receiver or read-only argument, a length read, a
+  # template part, a string comparison/concat, a string match
+  # subject, a text-keyed map lookup, or a forwarding call to a
+  # `&str`-borrowing task
   take allowed, like boolean
   take in-closure, like boolean
   take st, like texts-state
+  take scope, like texts-scope
 
-  fork test, not(st.fine)
-    hold back
+  case not(st.fine)
+    back
 
   flex below-closure, in-closure
 
@@ -1079,13 +1156,156 @@ task text-read-visit, mark private
         case variable
           take name, name var-name
 
-          fork test, is-equal(var-name, local)
-            hold
-              fork test, or(in-closure, not(allowed))
-                hold
-                  save st.fine, false
+          case is-equal(var-name, local)
+            case or(in-closure, not(allowed))
+              save st.fine, false
 
+            back
+
+        case binary
+          take op, name binary-op
+          take left, name binary-left
+          take right, name binary-right
+          firm op-text, to-text(binary-op)
+
+          case
+            and
+              is-text-compare-or-concat(op-text)
+              is-equal(kind-of(expression-type(binary-left)), 'string')
+              is-equal(kind-of(expression-type(binary-right)), 'string')
+            text-read-visit
+              bind handle, expression-handle-of(binary-left)
+              bind local, local
+              bind allowed, true
+              bind in-closure, in-closure
+              bind st, st
+              bind scope, scope
+
+            text-read-visit
+              bind handle, expression-handle-of(binary-right)
+              bind local, local
+              bind allowed, true
+              bind in-closure, in-closure
+              bind st, st
+              bind scope, scope
+
+            back
+
+        case call
+          take callee, name call-callee
+          take args, name call-args
+          firm callee-name, variable-name-of(call-callee)
+
+          case
+            and
+              is-unequal(callee-name, '')
+              not(scope.shadowed.has(callee-name))
+              scope.current.has(callee-name)
+            case is-equal(callee-name, local)
+              save st.fine, false
               back
+
+            flex at, 0
+
+            walk call-args
+              take arg
+
+              fork
+                case is-equal(variable-name-of(arg), local)
+                  flex ok, false
+
+                  case
+                    and
+                      not(in-closure)
+                      has-number(scope.current.get(callee-name), at)
+                      scope.by-name.has(callee-name)
+                    firm expected, param-type-at(scope.by-name.get(callee-name), at)
+                    save ok, is-equal(kind-of(expected), 'string')
+
+                  case not(ok)
+                    save st.fine, false
+                    back
+                miss
+                  text-read-visit
+                    bind handle, expression-handle-of(arg)
+                    bind local, local
+                    bind allowed, false
+                    bind in-closure, in-closure
+                    bind st, st
+                    bind scope, scope
+
+              save at, add(at, 1)
+
+            back
+
+          sift call-callee
+            case member
+              take target, name member-target
+              take name, name member-name
+              take index, name member-index
+
+              case not(has-index(member-index))
+                firm op, host-method(member-name)
+
+                case
+                  and
+                    is-equal(kind-of(expression-type(member-target)), 'string')
+                    is-string-method(op)
+                  text-read-visit
+                    bind handle, expression-handle-of(member-target)
+                    bind local, local
+                    bind allowed, not(owning-method(op))
+                    bind in-closure, in-closure
+                    bind st, st
+                    bind scope, scope
+
+                  flex at, 0
+
+                  walk call-args
+                    take arg
+
+                    text-read-visit
+                      bind handle, expression-handle-of(arg)
+                      bind local, local
+                      bind allowed, is-string-read-arg(op, at)
+                      bind in-closure, in-closure
+                      bind st, st
+                      bind scope, scope
+
+                    save at, add(at, 1)
+
+                  back
+
+                case
+                  and
+                    is-text-key-map(expression-type(member-target))
+                    or(is-equal(member-name, 'has'), is-equal(member-name, 'get'))
+                  text-read-visit
+                    bind handle, expression-handle-of(member-target)
+                    bind local, local
+                    bind allowed, false
+                    bind in-closure, in-closure
+                    bind st, st
+                    bind scope, scope
+
+                  flex at, 0
+
+                  walk call-args
+                    take arg
+
+                    text-read-visit
+                      bind handle, expression-handle-of(arg)
+                      bind local, local
+                      bind allowed, is-equal(at, 0)
+                      bind in-closure, in-closure
+                      bind st, st
+                      bind scope, scope
+
+                    save at, add(at, 1)
+
+                  back
+
+            miss firm nothing, 0
 
         case member
           take target, name member-target
@@ -1103,20 +1323,24 @@ task text-read-visit, mark private
             case none
               firm nothing, 0
 
-          text-read-visit expression-handle-of(member-target)
-            local
-            receiver
-            in-closure
-            st
+          text-read-visit
+            bind handle, expression-handle-of(member-target)
+            bind local, local
+            bind allowed, receiver
+            bind in-closure, in-closure
+            bind st, st
+            bind scope, scope
 
           sift member-index
             case some
               take index-node
-              text-read-visit expression-handle-of(index-node)
-                local
-                false
-                in-closure
-                st
+              text-read-visit
+                bind handle, expression-handle-of(index-node)
+                bind local, local
+                bind allowed, false
+                bind in-closure, in-closure
+                bind st, st
+                bind scope, scope
 
             case none
               firm nothing, 0
@@ -1132,7 +1356,13 @@ task text-read-visit, mark private
             sift part
               case value
                 take inner
-                text-read-visit expression-handle-of(inner), local, true, in-closure, st
+                text-read-visit
+                  bind handle, expression-handle-of(inner)
+                  bind local, local
+                  bind allowed, true
+                  bind in-closure, in-closure
+                  bind st, st
+                  bind scope, scope
               miss firm nothing, 0
 
           back
@@ -1141,11 +1371,68 @@ task text-read-visit, mark private
           save below-closure, true
         miss firm nothing, 0
 
+    case statement-handle
+      take node
+
+      sift node
+        case match
+          take subject, name match-subject
+          take cases, name match-cases
+          take otherwise, name match-otherwise
+
+          case is-equal(kind-of(expression-type(match-subject)), 'string')
+            text-read-visit
+              bind handle, expression-handle-of(match-subject)
+              bind local, local
+              bind allowed, true
+              bind in-closure, in-closure
+              bind st, st
+              bind scope, scope
+
+            walk match-cases
+              take arm
+
+              walk block-handles(arm.body)
+                take child
+                text-read-visit
+                  bind handle, child
+                  bind local, local
+                  bind allowed, false
+                  bind in-closure, in-closure
+                  bind st, st
+                  bind scope, scope
+
+            sift match-otherwise
+              case some
+                take other
+
+                walk block-handles(other)
+                  take child
+                  text-read-visit
+                    bind handle, child
+                    bind local, local
+                    bind allowed, false
+                    bind in-closure, in-closure
+                    bind st, st
+                    bind scope, scope
+              case none
+                firm nothing, 0
+
+            back
+
+        miss firm nothing, 0
+
     miss firm nothing, 0
 
   walk node-children(handle, type-and-span())
     take child
-    text-read-visit(child, local, false, below-closure, st)
+    text-read-visit
+      bind handle, child
+      bind local, local
+      bind allowed, false
+      bind in-closure, below-closure
+      bind st, st
+      bind scope, scope
 
 task calls-into, mark private
   take handle, like node-handle
@@ -1176,10 +1463,13 @@ task calls-into, mark private
     take child
     calls-into(child, called)
 
-# The text parameters a task only READS AS TEXT: every mention a
-# string method's receiver, a length read, or a part of a
-# template, never rebound, never seen by a closure. Only a task
-# the program itself calls
+# The text parameters a gated task only READS AS TEXT, taken as
+# `&str` on Rust. A fixpoint: a parameter stays borrowed while
+# every mention is a read-only text position (string method
+# receiver/argument, length read, template part, comparison or
+# concatenation, string match subject, text-keyed map lookup, or
+# forwarding call to another `&str`-borrowing task), never
+# rebound, never seen by a closure.
 task borrowed-texts
   take program, like list, like statement
   take gated, like list, like statement
@@ -1193,7 +1483,9 @@ task borrowed-texts
     take handle
     calls-into(handle, called)
 
-  firm found, index-lists()
+  firm candidates, index-lists()
+  firm by-name, text-statements()
+  firm rebinds-by-name, text-lists()
 
   walk gated
     take one
@@ -1204,39 +1496,94 @@ task borrowed-texts
         take params, name fn-params
         take body, name fn-body
 
-        fork test, called.has(fn-name)
-          hold
-            firm bound, rebinds(block-handles(fn-body), text-lists(), true)
-            flex at, make list
-            flex i, 0
+        case called.has(fn-name)
+          firm bound, rebinds(block-handles(fn-body), text-lists(), true)
+          flex at, like list, like number
+            make list
+          flex i, 0
 
-            walk fn-params
-              take param
+          walk fn-params
+            take param
 
-              fork test
-                and
-                  is-equal(kind-of(param.type), 'string')
-                  not(has-text(bound, param.name))
-                hold
-                  firm st, make texts-state, bind fine, true
+            case
+              and
+                is-equal(kind-of(param.type), 'string')
+                not(has-text(bound, param.name))
+              at.push(i)
 
-                  walk block-handles(fn-body)
-                    take handle
-                    text-read-visit(handle, param.name, false, false, st)
+            save i, add(i, 1)
 
-                  fork test, st.fine
-                    hold
-                      push(at, i)
+          case is-above(at.length, 0)
+            save candidates.{fn-name}, at
+            save rebinds-by-name.{fn-name}, bound
 
-              save i, add(i, 1)
-
-            fork test, is-above(at.length, 0)
-              hold
-                save found.{fn-name}, at
+          save by-name.{fn-name}, one
 
       miss firm nothing, 0
 
-  back found
+  flex current, candidates
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+    firm next-round, index-lists()
+
+    walk current.keys()
+      take name
+      firm fn, by-name.get(name)
+      flex kept, like list, like number
+        make list
+      firm shadowed, text-flags()
+
+      case rebinds-by-name.has(name)
+        walk rebinds-by-name.get(name)
+          take bound-name
+          save shadowed.{bound-name}, true
+
+      sift fn
+        case function
+          take params, name fn-params
+          take body, name fn-body
+
+          walk fn-params
+            take param
+            save shadowed.{param.name}, true
+
+          firm scope
+            make texts-scope
+              bind current, current
+              bind by-name, by-name
+              bind shadowed, shadowed
+
+          walk current.get(name)
+            take at
+            firm param, fn-params.get(at)
+            firm st, make texts-state, bind fine, true
+
+            walk block-handles(fn-body)
+              take handle
+              text-read-visit
+                bind handle, handle
+                bind local, param.name
+                bind allowed, false
+                bind in-closure, false
+                bind st, st
+                bind scope, scope
+
+            case st.fine
+              kept.push(at)
+
+        miss firm nothing, 0
+
+      case is-unequal(kept.length, current.get(name).length)
+        save changed, true
+
+      case is-above(kept.length, 0)
+        save next-round.{name}, kept
+
+    save current, next-round
+
+  back current
 
 # ---- the bytes parameters a task only reads ----
 form bytes-state, mark shared
@@ -1744,11 +2091,75 @@ task borrowed-name, mark private
 
   back ''
 
-# a list field read through a borrowed record (`b/items`), which
-# a walk or a lent read only reads
+# a record path rooted in a borrowed record (`r`, `r.nested`,
+# `r.a.b`) with no subscripts or shared indirection
+task borrowed-record-path, mark private
+  take node, like expression
+  take st, like records-state
+  take scope, like records-scope
+  like boolean
+
+  case is-unequal(borrowed-name(node, st), '')
+    back true
+
+  sift node
+    case member
+      take target, name member-target
+      take index, name member-index
+
+      case
+        and
+          not(has-index(member-index))
+          borrowed-record-path(member-target, st, scope)
+          is-unequal(record-type-of(expression-type(member-target), scope.records), '')
+        back true
+
+    miss firm nothing, 0
+
+  back false
+
+# a read-only text field off a borrowed record path (`r.name`,
+# `r.nested.name`)
+task borrowed-text-field, mark private
+  take node, like expression
+  take st, like records-state
+  take scope, like records-scope
+  like boolean
+
+  sift node
+    case member
+      take target, name member-target
+      take index, name member-index
+
+      case
+        and
+          not(has-index(member-index))
+          borrowed-record-path(member-target, st, scope)
+          is-equal(kind-of(expression-type(node)), 'string')
+        back true
+
+    miss firm nothing, 0
+
+  back false
+
+# a nested record field off a borrowed record path (`r.nested`)
+task borrowed-record-field, mark private
+  take node, like expression
+  take st, like records-state
+  take scope, like records-scope
+  like boolean
+
+  back
+    and
+      borrowed-record-path(node, st, scope)
+      is-unequal(record-type-of(expression-type(node), scope.records), '')
+
+# a list field read through a borrowed record (`b/items` or
+# `b/nested/items`), which a walk or a lent read only reads
 task field-list, mark private
   take node, like expression
   take st, like records-state
+  take scope, like records-scope
   like boolean
 
   sift node
@@ -1757,10 +2168,11 @@ task field-list, mark private
       take name, name member-name
       take index, name member-index
 
-      fork test, has-index(member-index)
-        hold back false
-      fork test, is-equal(borrowed-name(member-target, st), '')
-        hold back false
+      case has-index(member-index)
+        back false
+
+      case not(borrowed-record-path(member-target, st, scope))
+        back false
 
       back is-equal(kind-of(expression-type(node)), 'array')
 
@@ -1848,42 +2260,82 @@ task records-visit, mark private
           take index, name member-index
           firm scalar-here, is-scalar(expression-type(node))
 
-          fork test
+          case
             and
-              is-unequal(borrowed-name(member-target, st), '')
+              borrowed-record-path(member-target, st, scope)
               not(has-index(member-index))
               scalar-here
-            hold back
+            back
+
+          sift string-read(node)
+            case some
+              case borrowed-text-field(member-target, st, scope)
+                back
+            case none
+              firm nothing, 0
 
           # a slot of a list field read through the borrowed
           # record (`p/points/{i}`), a scalar out of it
-          fork test
+          case
             and
               or(has-index(member-index), is-digits(member-name))
               scalar-here
-            hold
-              sift member-target
-                case member
-                  take target, name field-target
-                  take name, name field-name
-                  take index, name field-index
+            sift member-target
+              case member
+                take target, name field-target
+                take name, name field-name
+                take index, name field-index
 
-                  fork test
-                    and
-                      not(has-index(field-index))
-                      is-unequal(borrowed-name(field-target, st), '')
-                      is-equal(kind-of(expression-type(member-target)), 'array')
-                    hold
-                      sift member-index
-                        case some
-                          take index-node
-                          records-visit-expression(index-node, st, scope)
-                        case none
-                          firm nothing, 0
+                case
+                  and
+                    not(has-index(field-index))
+                    borrowed-record-path(field-target, st, scope)
+                    is-equal(kind-of(expression-type(member-target)), 'array')
+                  sift member-index
+                    case some
+                      take index-node
+                      records-visit-expression(index-node, st, scope)
+                    case none
+                      firm nothing, 0
 
-                      back
+                  back
 
-                miss firm nothing, 0
+              miss firm nothing, 0
+
+        case binary
+          take op, name binary-op
+          take left, name binary-left
+          take right, name binary-right
+          firm op-text, to-text(binary-op)
+
+          case
+            and
+              is-text-compare-or-concat(op-text)
+              is-equal(kind-of(expression-type(binary-left)), 'string')
+              is-equal(kind-of(expression-type(binary-right)), 'string')
+            case not(borrowed-text-field(binary-left, st, scope))
+              records-visit-expression(binary-left, st, scope)
+
+            case not(borrowed-text-field(binary-right, st, scope))
+              records-visit-expression(binary-right, st, scope)
+
+            back
+
+        case template
+          take parts, name template-parts
+
+          walk template-parts
+            take part
+
+            sift part
+              case value
+                take inner
+
+                case not(borrowed-text-field(inner, st, scope))
+                  records-visit-expression(inner, st, scope)
+              miss firm nothing, 0
+
+          back
 
         case call
           take callee, name call-callee
@@ -1891,50 +2343,104 @@ task records-visit, mark private
           firm callee-name, variable-name-of(call-callee)
 
           # the size of a list field of a borrowed record
-          fork test
+          case
             and
               is-equal(callee-name, 'list_size')
               is-above(call-args.length, 0)
-            hold
-              fork test, field-list(get(call-args, 0), st)
-                hold back
+            case field-list(call-args.get(0), st, scope)
+              back
+
+          sift call-callee
+            case member
+              take target, name member-target
+              take name, name member-name
+              take index, name member-index
+
+              case not(has-index(member-index))
+                firm op, host-method(member-name)
+
+                case
+                  and
+                    is-equal(kind-of(expression-type(member-target)), 'string')
+                    is-string-method(op)
+                  case
+                    not
+                      and
+                        not(owning-method(op))
+                        borrowed-text-field(member-target, st, scope)
+                    records-visit-expression(member-target, st, scope)
+
+                  flex at, 0
+
+                  walk call-args
+                    take arg
+
+                    case
+                      not
+                        and
+                          is-string-read-arg(op, at)
+                          borrowed-text-field(arg, st, scope)
+                      records-visit-expression(arg, st, scope)
+
+                    save at, add(at, 1)
+
+                  back
+
+                case
+                  and
+                    is-text-key-map(expression-type(member-target))
+                    or(is-equal(member-name, 'has'), is-equal(member-name, 'get'))
+                  records-visit-expression(member-target, st, scope)
+
+                  flex at, 0
+
+                  walk call-args
+                    take arg
+
+                    case not(and(is-equal(at, 0), borrowed-text-field(arg, st, scope)))
+                      records-visit-expression(arg, st, scope)
+
+                    save at, add(at, 1)
+
+                  back
+
+            miss firm nothing, 0
 
           flex at, 0
 
           walk call-args
             take arg
-            firm passed, borrowed-name(arg, st)
-            fork test, is-unequal(passed, '')
-              hold
-                # a borrowed name passed on: only where the
-                # callee borrows it too, at the same record type
+            firm passed-record, borrowed-record-field(arg, st, scope)
+
+            fork
+              case passed-record
+                # a borrowed record or nested record field passed on:
+                # only where the callee borrows it too, at the same
+                # record type
                 flex lent, false
 
-                fork test
+                case
                   and
                     is-unequal(callee-name, '')
                     scope.current.has(callee-name)
-                  hold
-                    save lent, has-number(scope.current.get(callee-name), at)
+                  save lent, has-number(scope.current.get(callee-name), at)
 
                 flex there, ''
 
-                fork test
+                case
                   and
                     is-unequal(callee-name, '')
                     scope.by-name.has(callee-name)
-                  hold
-                    save there
-                      record-type-of param-type-at(scope.by-name.get(callee-name), at)
-                        scope.records
+                  save there
+                    record-type-of param-type-at(scope.by-name.get(callee-name), at)
+                      scope.records
 
-                fork test
+                case
                   or
                     not(lent)
                     is-unequal(there, record-type-of(expression-type(arg), scope.records))
-                  hold
-                    save st.fine, false
-                    back
+                  save st.fine, false
+                  back
               miss
                 records-visit-expression(arg, st, scope)
 
@@ -1957,9 +2463,8 @@ task records-visit, mark private
 
           # a walk over a list field of a borrowed record reads
           # it in place; any other walk is visited whole
-          fork test, not(field-list(each-iterable, st))
-            hold
-              records-visit-expression(each-iterable, st, scope)
+          case not(field-list(each-iterable, st, scope))
+            records-visit-expression(each-iterable, st, scope)
 
           records-visit-all(each-body, st, scope)
           back
@@ -1997,6 +2502,24 @@ task records-visit, mark private
           take subject, name match-subject
           take cases, name match-cases
           take otherwise, name match-otherwise
+
+          case
+            and
+              is-equal(kind-of(expression-type(match-subject)), 'string')
+              borrowed-text-field(match-subject, st, scope)
+            walk match-cases
+              take arm
+              records-visit-all(arm.body, st, scope)
+
+            sift match-otherwise
+              case some
+                take other
+                records-visit-all(other, st, scope)
+              case none
+                firm nothing, 0
+
+            back
+
           firm subject-name, borrowed-name(match-subject, st)
 
           fork test

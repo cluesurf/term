@@ -701,10 +701,120 @@ task lend-visit
     take child
     lend-visit(child, st, scope, is-free)
 
+# root variable name of a member chain (`r.a.b` -> `r`)
+task root-var-of, mark private
+  take node, like expression
+  like text
+
+  flex current, node
+  flex going, true
+
+  walk case, going
+    sift current
+      case member
+        take target, name member-target
+        save current, member-target
+      miss save going, false
+
+  back variable-name-of(current)
+
+task is-mutating-method, mark private
+  take method-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(method-name, 'push')
+      is-equal(method-name, 'pop')
+      is-equal(method-name, 'set')
+      is-equal(method-name, 'delete')
+      is-equal(method-name, 'clear')
+      is-equal(method-name, 'shift')
+      is-equal(method-name, 'unshift')
+      is-equal(method-name, 'splice')
+      is-equal(method-name, 'reverse')
+      is-equal(method-name, 'sort')
+
+# true if any statement writes through or mutates a collection
+# rooted at any name in `targets`
+task mutates-target-handle, mark private
+  take handle, like node-handle
+  take targets
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift handle
+    case statement-handle
+      take node
+
+      sift node
+        case assign
+          take target, name assign-target
+          firm root, root-var-of(assign-target)
+
+          case and(is-unequal(root, ''), targets.has(root))
+            back true
+
+        miss firm nothing, 0
+
+    case expression-handle
+      take node
+
+      sift node
+        case call
+          take callee, name call-callee
+
+          sift call-callee
+            case member
+              take target, name member-target
+              take name, name member-name
+              firm root, root-var-of(member-target)
+
+              case
+                and
+                  is-unequal(root, '')
+                  targets.has(root)
+                  is-mutating-method(member-name)
+                back true
+
+            miss firm nothing, 0
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    case mutates-target-handle(child, targets)
+      back true
+
+  back false
+
+task body-mutates-targets, mark private
+  take body, like list, like statement
+  take targets
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  walk block-handles(body)
+    take handle
+
+    case mutates-target-handle(handle, targets)
+      back true
+
+  back false
+
 # F1, the first and narrowest slice: the list PARAMETERS a task
 # may take LENT, as `&mut [T]` ('write') or `&[T]` ('read').
-# Refused unless nothing else in the task CAN reach a list
-# (compile/backend.ts says each rule)
+# Refused for `&mut [T]` unless every other parameter is
+# list-free; read-only `&[T]` list params stay lent alongside
+# non-mutating form or list parameters because multiple shared
+# `RefCell::borrow()` borrows never conflict.
 task lendable-params
   take fn, like statement
   take tasks
@@ -736,37 +846,40 @@ task lendable-params
       take name, name fn-name
       take params, name fn-params
       take body, name fn-body
-      flex candidates, make list
+      flex candidates, like list, like number
+        make list
       flex names, name-indexes()
       flex at, 0
 
       walk fn-params
         take param
 
-        fork test, is-equal(type-kind(param.type), 'array')
-          hold
-            push(candidates, at)
-
-            save names.{param.name}, at
+        case is-equal(type-kind(param.type), 'array')
+          candidates.push(at)
+          save names.{param.name}, at
 
         save at, add(at, 1)
 
-      fork test, is-equal(candidates.length, 0)
-        hold back lent
+      case is-equal(candidates.length, 0)
+        back lent
 
-      # every other parameter list-free: a map, or a record that
-      # holds a list, could hold one that aliases a list lent
-      # here
+      # track non-list parameters that are not list-free (e.g.,
+      # forms or maps): they block mutable `&mut [T]` lending,
+      # but read-only `&[T]` lending stays sound when the body
+      # never mutates them
+      flex has-non-free-other, false
+      flex other-targets, text-flags()
       save at, 0
 
       walk fn-params
         take param
 
-        fork test
+        case
           and
             not(has-number(candidates, at))
             not(is-free(param.type))
-          hold back lent
+          save has-non-free-other, true
+          save other-targets.{param.name}, true
 
         save at, add(at, 1)
 
@@ -777,8 +890,8 @@ task lendable-params
       walk names.keys()
         take name
 
-        fork test, has-text(bound, name)
-          hold back lent
+        case has-text(bound, name)
+          back lent
 
       flex locals, text-flags()
 
@@ -807,26 +920,46 @@ task lendable-params
         take handle
         lend-visit(handle, st, scope, is-free)
 
-      fork test, st.refused-all
-        hold back lent
+      case st.refused-all
+        back lent
+
+      flex has-write, false
 
       walk names.keys()
         take name
 
-        fork test, not(st.refused.has(name))
-          hold
+        fork
+          case not(st.refused.has(name))
             save at, names.get(name)
 
-            fork test, st.written.has(name)
-              hold
+            fork
+              case st.written.has(name)
                 save lent.{at}, 'write'
+                save has-write, true
               miss
                 save lent.{at}, 'read'
+          miss
+            save other-targets.{name}, true
 
-      # a list not lent is a second collection parameter that
-      # could alias a lent one: all or none
-      fork test, is-equal(lent.keys().length, names.keys().length)
-        hold back lent
+      case is-equal(lent.keys().length, 0)
+        back index-modes()
+
+      # every list lent and all other params list-free: both
+      # `&[T]` and `&mut [T]` are alias-free
+      case
+        and
+          not(has-non-free-other)
+          is-equal(lent.keys().length, names.keys().length)
+        back lent
+
+      # otherwise (non-free form param or unlent list param):
+      # allow read-only `&[T]` lending when zero lent lists are
+      # written and zero other/unlent params are mutated
+      case
+        and
+          not(has-write)
+          not(body-mutates-targets(fn-body, other-targets))
+        back lent
 
       back index-modes()
 
