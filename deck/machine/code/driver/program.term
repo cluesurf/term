@@ -67,6 +67,7 @@ load @term/base/lace/sink
   find write-text
 
 load @term/base/list
+  find join
   find list
 
 load @term/base/maybe
@@ -76,6 +77,10 @@ load @term/base/text
   find rune-count
   find starts-with
   find substring
+
+load @term/compiler/compile/interface-cache
+  find compute-body-hash
+  find compute-interface-hash
 
 load @term/compiler/compile/node
   find expression
@@ -87,6 +92,27 @@ load @term/compiler/compile/node
 load @term/compiler/parser/diagnostic
   find position
   find span
+
+load @term/machine/emit/linker
+  find emit-unit-object
+  find link-object-artifacts
+  find link-object-options
+  find read-unit-object
+  find unit-object-emit-input
+
+load @term/machine/emit/object
+  find compute-unit-object-hash
+  find make-unit-object-manifest
+  find object-artifact
+  find object-relocation
+  find object-relocation-kind
+  find object-section-kind
+  find object-section-payload
+  find object-section-size
+  find object-symbol
+  find unit-object-cache-relative-path
+  find unit-object-entry
+  find unit-object-manifest
 
 load @term/platform/ffi/abi
   find c-type
@@ -347,6 +373,15 @@ form program-compile-options
   link enable-icf, like boolean
     fall true
 
+  link enable-object-cache, like boolean
+    fall true
+
+  link cached-objects
+    like hash
+      like text
+      like bytes
+    fall make hash
+
 # Detailed timing, size, optimization, vectorization, and
 # scheduling metrics for one multi-module compilation.
 form program-compile-metrics
@@ -377,6 +412,10 @@ form program-compile-metrics
     fall 0
   link unwind-bytes, like number
     fall 0
+  link object-cache-hits, like number
+    fall 0
+  link object-cache-misses, like number
+    fall 0
 
 # Complete output of compiling a multi-module Term program to a
 # verified native executable.
@@ -393,6 +432,21 @@ form program-compile-result
   link metrics, like program-compile-metrics
   link module-order, like list, like text
   link vectorized-functions, like list, like vectorize-result
+  link object-artifacts, like list, like object-artifact
+    fall make list
+  link object-manifest, like maybe, like unit-object-manifest
+    fall make none
+
+# Content-addressed cache identity computed for one module unit
+# prior to per-unit `.o` lowering or cache lookup.
+form program-unit-object-key
+  link module-name, like text
+  link file-path, like text
+  link content-hash, like text
+  link interface-hash, like text
+  link body-hash, like text
+  link object-relative-path, like text
+  link dependencies, like list, like text
 
 # Internal result of topological module ordering.
 form topological-sort-result, mark hide
@@ -6636,6 +6690,2713 @@ task validate-parallel-loops-in-statements
         validate-parallel-loops-in-body(name, body, diagnostics)
       miss turn next
 
+# ---- Per-Unit Relocatable `.o` Lowering & Incremental Object Cache ----
+
+# Internal lowering bundle for a single unit plus its injected
+# dependency and syscall stub sets.
+form unit-lowering-bundle
+  mark hide
+  link statements, like list, like statement
+  link injected-stubs
+    like hash
+      like text
+      like boolean
+  link private-functions
+    like hash
+      like text
+      like boolean
+
+# Internal result of lowering one module unit into a relocatable
+# `.o` `object-artifact`.
+form single-unit-object-result
+  mark hide
+  link ok, like boolean
+  link artifact, like maybe, like object-artifact
+  link function-count, like number
+  link proof-elided-checks, like number
+  link loops-discovered, like number
+  link licm-hoisted, like number
+  link strength-reduced, like number
+  link unrolled-loops, like number
+  link fma-fused, like number
+  link loops-vectorized, like number
+  link slp-packs-formed, like number
+  link simd-ops-emitted, like number
+  link scheduled-blocks, like number
+  link stall-cycles-before, like number
+  link stall-cycles-after, like number
+  link schedule-verified, like boolean
+  link closures-lifted, like number
+  link dynamic-imports, like list, like text
+  link vectorized-functions, like list, like vectorize-result
+  link diagnostics, like list, like text
+
+# Internal result of building the shared entry wrapper and
+# dead-code-eliminated freestanding runtime shim `.o` object.
+form entry-shim-object-result
+  mark hide
+  link ok, like boolean
+  link artifact, like maybe, like object-artifact
+  link entry-symbol, like text
+  link dynamic-imports, like list, like text
+  link win32-imports, like list, like text
+  link has-writable-data, like boolean
+  link diagnostics, like list, like text
+
+# Collect the transitive dependency names of `unit-name` across
+# `unit-by-name` in deterministic topological order.
+task collect-transitive-dependency-names
+  mark private
+  take unit-name, like text
+  take ordered-units, like list, like program-source-unit
+  take unit-by-name
+    like hash
+      like text
+      like program-source-unit
+  like list, like text
+
+  flex needed
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex worklist, like list, like text
+    make list
+
+  case unit-by-name.has(unit-name)
+    firm root-unit, unit-by-name.get(unit-name)
+
+    walk root-unit.dependencies
+      take direct-dep
+
+      case not(needed.has(direct-dep))
+        needed.set(direct-dep, true)
+        worklist.push(direct-dep)
+
+  flex cursor, 0
+  firm max-steps, add(multiply(ordered-units.length, ordered-units.length), 1)
+  flex steps, 0
+
+  walk case, and(is-below(cursor, worklist.length), is-below(steps, max-steps))
+    fall subtract(max-steps, steps)
+
+    firm current-name, worklist.get(cursor)
+    save cursor, add(cursor, 1)
+    save steps, add(steps, 1)
+
+    case unit-by-name.has(current-name)
+      firm dep-unit, unit-by-name.get(current-name)
+
+      walk dep-unit.dependencies
+        take next-dep
+
+        case not(needed.has(next-dep))
+          needed.set(next-dep, true)
+          worklist.push(next-dep)
+
+  flex ordered-deps, like list, like text
+    make list
+
+  walk ordered-units
+    take candidate
+
+    case needed.has(candidate.module-name)
+      ordered-deps.push(candidate.module-name)
+
+  back ordered-deps
+
+# Compute canonical content-addressed `.base/@term/code/obj/<hash>.o`
+# keys for every unit in `units` using each unit's own AST body
+# hash, its public `unit-interface` hash, and the interface
+# hashes of its transitive dependencies.
+# roam-reason: calls compiler AST interface and body hash walkers
+task compute-program-unit-object-keys
+  mark roam
+  take units, like list, like program-source-unit
+  take target-name, like text
+  take tier, like number
+  like list, like program-unit-object-key
+
+  firm sorted, sort-program-units-topologically(units)
+  flex ordered, sorted.ordered-units
+
+  case not(sorted.ok)
+    save ordered, units
+
+  flex unit-by-name
+    like hash
+      like text
+      like program-source-unit
+    make hash
+
+  flex iface-by-name
+    like hash
+      like text
+      like text
+    make hash
+
+  flex body-by-name
+    like hash
+      like text
+      like text
+    make hash
+
+  walk ordered
+    take unit
+
+    unit-by-name.set(unit.module-name, unit)
+    iface-by-name.set(unit.module-name, compute-interface-hash(unit.statements))
+    body-by-name.set(unit.module-name, compute-body-hash(unit.statements))
+
+  flex keys, like list, like program-unit-object-key
+    make list
+
+  walk ordered
+    take unit
+
+    firm dep-names
+      collect-transitive-dependency-names
+        bind unit-name, unit.module-name
+        bind ordered-units, ordered
+        bind unit-by-name, unit-by-name
+
+    flex dep-iface-hashes, like list, like text
+      make list
+
+    walk dep-names
+      take dep-name
+
+      firm dep-iface, iface-by-name.get-or(dep-name, '')
+      dep-iface-hashes.push('{dep-name}={dep-iface}')
+
+    firm own-iface, iface-by-name.get-or(unit.module-name, '')
+    firm own-body, body-by-name.get-or(unit.module-name, '')
+    firm content-hash
+      compute-unit-object-hash
+        bind module-name, unit.module-name
+        bind target-name, target-name
+        bind tier, tier
+        bind unit-signature, own-body
+        bind interface-hash, own-iface
+        bind dependency-interface-hashes, dep-iface-hashes
+
+    keys.push
+      make program-unit-object-key
+        bind module-name, unit.module-name
+        bind file-path, unit.file-path
+        bind content-hash, content-hash
+        bind interface-hash, own-iface
+        bind body-hash, own-body
+        bind object-relative-path, unit-object-cache-relative-path(content-hash)
+        bind dependencies, unit.dependencies
+
+  back keys
+
+# Build a body-less signature stub for an imported dependency
+# function so a dependent unit can lower calls across `.o`
+# boundaries without seeing the dependency's implementation.
+task make-dependency-stub-fn
+  mark private
+  take original, like statement
+  like maybe, like statement
+
+  sift original
+    case function
+      take name
+      take params
+      take result
+      take result-width
+      take generics
+      take span
+
+      flex is-unit-return, false
+      flex is-float-return, false
+
+      sift result
+        case some
+          take ret-type
+
+          sift ret-type
+            case unit
+              save is-unit-return, true
+            case float
+              save is-float-return, true
+            miss
+              save is-unit-return, false
+        case none
+          save is-unit-return, false
+
+      flex stub-body, like list, like statement
+        make list
+
+      fork
+        case is-unit-return
+          stub-body.push
+            make statement.return
+              bind value, make none
+              bind span, span
+        case is-float-return
+          stub-body.push
+            make statement.return
+              bind value
+                make some
+                  make expression.float
+                    bind value, 0.0
+                    bind span, span
+              bind span, span
+        miss
+          stub-body.push
+            make statement.return
+              bind value
+                make some
+                  make expression.integer
+                    bind value, 0
+                    bind span, span
+              bind span, span
+
+      firm stub-fn
+        make statement.function
+          bind name, name
+          bind params, params
+          bind body, stub-body
+          bind result, result
+          bind result-width, result-width
+          bind generics, generics
+          bind private, false
+          bind span, span
+
+      back make some, bind value, stub-fn
+
+    miss
+      back make none
+
+# Build the self-contained lowering statement list for one unit:
+# freestanding syscall stubs + transitive dependency record types
+# and body-less function stubs + the unit's own statements.
+task build-unit-lowering-bundle
+  mark private
+  take unit, like program-source-unit
+  take ordered-units, like list, like program-source-unit
+  take unit-by-name
+    like hash
+      like text
+      like program-source-unit
+  take enable-syscalls, like boolean
+  like unit-lowering-bundle
+
+  firm dep-names
+    collect-transitive-dependency-names
+      bind unit-name, unit.module-name
+      bind ordered-units, ordered-units
+      bind unit-by-name, unit-by-name
+
+  flex own-defined
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex private-functions
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk unit.statements
+    take stmt
+
+    sift stmt
+      case function
+        take name
+        take private
+
+        own-defined.set(name, true)
+
+        case private
+          private-functions.set(name, true)
+      miss
+        turn next
+
+  flex dep-defined
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex dep-records, like list, like statement
+    make list
+
+  flex dep-stubs, like list, like statement
+    make list
+
+  walk dep-names
+    take dep-name
+
+    case unit-by-name.has(dep-name)
+      firm dep-unit, unit-by-name.get(dep-name)
+
+      walk dep-unit.statements
+        take stmt
+
+        sift stmt
+          case record-type
+            dep-records.push(stmt)
+          case function
+            take name
+
+            firm should-stub
+              and
+                not(own-defined.has(name))
+                not(dep-defined.has(name))
+
+            case should-stub
+              sift make-dependency-stub-fn(stmt)
+                case some
+                  take stub-stmt
+                  dep-defined.set(name, true)
+                  dep-stubs.push(stub-stmt)
+                case none
+                  turn next
+          miss
+            turn next
+
+  flex combined, like list, like statement
+    make list
+
+  flex injected-stubs
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex seen-stubs
+    like hash
+      like text
+      like boolean
+    make hash
+
+  case enable-syscalls
+    flex candidates, like list, like pending-stub-entry
+      make list
+
+    candidates.push
+      make pending-stub-entry
+        bind stub-name, 'sys-write-byte'
+        bind arity, 1
+        bind is-float-signature, false
+
+    candidates.push
+      make pending-stub-entry
+        bind stub-name, 'sys-write-i64'
+        bind arity, 1
+        bind is-float-signature, false
+
+    candidates.push
+      make pending-stub-entry
+        bind stub-name, 'sys-write-i64-line'
+        bind arity, 1
+        bind is-float-signature, false
+
+    candidates.push
+      make pending-stub-entry
+        bind stub-name, 'sys-read-byte'
+        bind arity, 0
+        bind is-float-signature, false
+
+    candidates.push
+      make pending-stub-entry
+        bind stub-name, 'sys-read-fd-byte'
+        bind arity, 1
+        bind is-float-signature, false
+
+    candidates.push
+      make pending-stub-entry
+        bind stub-name, 'sys-close-fd'
+        bind arity, 1
+        bind is-float-signature, false
+
+    walk list-freestanding-leaf-specs()
+      take spec
+
+      candidates.push
+        make pending-stub-entry
+          bind stub-name, spec.canonical-symbol
+          bind arity, spec.arity
+          bind is-float-signature, spec.is-float-signature
+
+      candidates.push
+        make pending-stub-entry
+          bind stub-name, spec.term-name
+          bind arity, spec.arity
+          bind is-float-signature, spec.is-float-signature
+
+      walk spec.aliases
+        take alias-name
+
+        candidates.push
+          make pending-stub-entry
+            bind stub-name, alias-name
+            bind arity, spec.arity
+            bind is-float-signature, spec.is-float-signature
+
+    walk candidates
+      take candidate
+
+      firm inject-syscall
+        and
+          not(own-defined.has(candidate.stub-name))
+          not(dep-defined.has(candidate.stub-name))
+          not(seen-stubs.has(candidate.stub-name))
+
+      case inject-syscall
+        combined.push
+          make-syscall-stub-fn
+            bind name, candidate.stub-name
+            bind arity, candidate.arity
+            bind is-float-signature, candidate.is-float-signature
+
+        seen-stubs.set(candidate.stub-name, true)
+        injected-stubs.set(candidate.stub-name, true)
+
+  walk dep-records
+    take rec-stmt
+
+    combined.push(rec-stmt)
+
+  walk dep-stubs
+    take dep-stub
+
+    sift dep-stub
+      case function
+        take name
+
+        injected-stubs.set(name, true)
+        combined.push(dep-stub)
+      miss
+        turn next
+
+  walk unit.statements
+    take stmt
+
+    combined.push(stmt)
+
+  back
+    make unit-lowering-bundle
+      bind statements, combined
+      bind injected-stubs, injected-stubs
+      bind private-functions, private-functions
+
+# Return empty error result for one failed unit compilation.
+task make-unit-object-error
+  mark private
+  take diagnostics, like list, like text
+  like single-unit-object-result
+
+  flex empty-dyn, like list, like text
+    make list
+
+  flex empty-vec, like list, like vectorize-result
+    make list
+
+  back
+    make single-unit-object-result
+      bind ok, false
+      bind artifact, make none
+      bind function-count, 0
+      bind proof-elided-checks, 0
+      bind loops-discovered, 0
+      bind licm-hoisted, 0
+      bind strength-reduced, 0
+      bind unrolled-loops, 0
+      bind fma-fused, 0
+      bind loops-vectorized, 0
+      bind slp-packs-formed, 0
+      bind simd-ops-emitted, 0
+      bind scheduled-blocks, 0
+      bind stall-cycles-before, 0
+      bind stall-cycles-after, 0
+      bind schedule-verified, false
+      bind closures-lifted, 0
+      bind dynamic-imports, empty-dyn
+      bind vectorized-functions, empty-vec
+      bind diagnostics, diagnostics
+
+# Build an entry wrapper calling any per-unit `__term_unit_init_*`
+# initializers in topological order before invoking
+# `entry-fn-symbol` and exiting on AArch64.
+task build-a64-multi-unit-entry
+  mark private
+  take entry-fn-symbol, like text
+  take is-macos, like boolean
+  take save-process-args, like boolean
+  take unit-init-symbols, like list, like text
+  like emitted-a64-function
+
+  case is-equal(unit-init-symbols.length, 0)
+    back
+      build-a64-program-entry
+        bind entry-fn-symbol, entry-fn-symbol
+        bind is-macos, is-macos
+        bind save-process-args, save-process-args
+        bind has-module-init, false
+
+  flex insts, like list, like a64-inst
+    make list
+
+  case and(save-process-args, not(is-macos))
+    insts.push
+      make a64-inst.ldr-imm
+        bind target, reg-x(0)
+        bind base, reg-sp()
+        bind offset, 0
+        bind width, make a64-mem-width.width-64
+
+    insts.push
+      make a64-inst.add-imm
+        bind destination, reg-x(1)
+        bind source, reg-sp()
+        bind immediate, 8
+        bind shift-12, false
+
+    insts.push
+      make a64-inst.add-imm
+        bind destination, reg-x(9)
+        bind source, reg-x(0)
+        bind immediate, 1
+        bind shift-12, false
+
+    insts.push
+      make a64-inst.add-reg
+        bind destination, reg-x(2)
+        bind left, reg-x(1)
+        bind right, reg-x(9)
+        bind shift-kind, make a64-shift.shift-lsl
+        bind shift-amount, 3
+
+  insts.push
+    make a64-inst.stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, subtract(0, 16)
+      bind mode, make a64-index-mode.index-pre
+
+  insts.push
+    make a64-inst.mov
+      bind destination, reg-fp()
+      bind source, reg-sp()
+
+  case save-process-args
+    insts.push
+      make a64-inst.adrp
+        bind destination, reg-x(9)
+        bind symbol, '__term_process_args'
+
+    insts.push
+      make a64-inst.add-imm-symbol
+        bind destination, reg-x(9)
+        bind source, reg-x(9)
+        bind symbol, '__term_process_args'
+
+    insts.push
+      make a64-inst.str-imm
+        bind source, reg-x(0)
+        bind base, reg-x(9)
+        bind offset, 0
+        bind width, make a64-mem-width.width-64
+
+    insts.push
+      make a64-inst.str-imm
+        bind source, reg-x(1)
+        bind base, reg-x(9)
+        bind offset, 8
+        bind width, make a64-mem-width.width-64
+
+    insts.push
+      make a64-inst.str-imm
+        bind source, reg-x(2)
+        bind base, reg-x(9)
+        bind offset, 16
+        bind width, make a64-mem-width.width-64
+
+  insts.push
+    make a64-inst.stp
+      bind first, reg-x(0)
+      bind second, reg-x(1)
+      bind base, reg-sp()
+      bind offset, subtract(0, 16)
+      bind mode, make a64-index-mode.index-pre
+
+  walk unit-init-symbols
+    take init-sym
+
+    insts.push make a64-inst.bl, bind target, init-sym
+
+  insts.push
+    make a64-inst.ldp
+      bind first, reg-x(0)
+      bind second, reg-x(1)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make a64-index-mode.index-post
+
+  insts.push make a64-inst.bl, bind target, entry-fn-symbol
+
+  fork
+    case is-macos
+      insts.push
+        make a64-inst.movz
+          bind destination, reg-x(16)
+          bind immediate, 1
+          bind shift, 0
+
+      insts.push make a64-inst.svc, bind immediate, 128
+    miss
+      insts.push
+        make a64-inst.movz
+          bind destination, reg-x(8)
+          bind immediate, 94
+          bind shift, 0
+
+      insts.push make a64-inst.svc, bind immediate, 0
+
+  flex wrapper-sym, '_start'
+
+  case is-macos
+    save wrapper-sym, '_main'
+
+  back
+    encode-a64-leaf
+      bind symbol-name, wrapper-sym
+      bind insts, insts
+      bind is-macos, is-macos
+
+# Build an entry wrapper calling any per-unit `__term_unit_init_*`
+# initializers in topological order before invoking
+# `entry-fn-symbol` and exiting on x86-64.
+task build-x64-multi-unit-entry
+  mark private
+  take entry-fn-symbol, like text
+  take os-kind, like x64-os-kind
+  take save-process-args, like boolean
+  take unit-init-symbols, like list, like text
+  like emitted-x64-function
+
+  case is-equal(unit-init-symbols.length, 0)
+    back
+      build-x64-program-entry
+        bind entry-fn-symbol, entry-fn-symbol
+        bind os-kind, os-kind
+        bind save-process-args, save-process-args
+        bind has-module-init, false
+
+  flex insts, like list, like x64-inst
+    make list
+
+  firm reg-rsp, make x64-reg.rsp
+  firm reg-r10, make x64-reg.r10
+
+  sift os-kind
+    case linux
+      insts.push
+        make x64-inst.mov-rm
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rdi
+          bind memory, mem-base-disp(reg-rsp, 0)
+
+      insts.push
+        make x64-inst.lea
+          bind destination, make x64-reg.rsi
+          bind memory, mem-base-disp(reg-rsp, 8)
+
+      case save-process-args
+        insts.push
+          make x64-inst.mov-rr
+            bind width, make x64-width.w64
+            bind destination, make x64-reg.rdx
+            bind source, make x64-reg.rdi
+
+        insts.push
+          make x64-inst.alu-ri
+            bind operation, make x64-alu-op.op-add
+            bind width, make x64-width.w64
+            bind destination, make x64-reg.rdx
+            bind immediate, 1
+
+        insts.push
+          make x64-inst.shift-ri
+            bind operation, make x64-shift-op.op-shl
+            bind width, make x64-width.w64
+            bind destination, make x64-reg.rdx
+            bind count, 3
+
+        insts.push
+          make x64-inst.alu-rr
+            bind operation, make x64-alu-op.op-add
+            bind width, make x64-width.w64
+            bind destination, make x64-reg.rdx
+            bind source, make x64-reg.rsi
+
+        insts.push
+          make x64-inst.lea
+            bind destination, make x64-reg.r10
+            bind memory, mem-rip-symbol('__term_process_args', 0)
+
+        insts.push
+          make x64-inst.mov-mr
+            bind width, make x64-width.w64
+            bind memory, mem-base-disp(reg-r10, 0)
+            bind source, make x64-reg.rdi
+
+        insts.push
+          make x64-inst.mov-mr
+            bind width, make x64-width.w64
+            bind memory, mem-base-disp(reg-r10, 8)
+            bind source, make x64-reg.rsi
+
+        insts.push
+          make x64-inst.mov-mr
+            bind width, make x64-width.w64
+            bind memory, mem-base-disp(reg-r10, 16)
+            bind source, make x64-reg.rdx
+
+      insts.push
+        make x64-inst.alu-ri
+          bind operation, make x64-alu-op.op-and
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rsp
+          bind immediate, subtract(0, 16)
+
+      insts.push make x64-inst.push-r, bind register, make x64-reg.rdi
+      insts.push make x64-inst.push-r, bind register, make x64-reg.rsi
+
+      walk unit-init-symbols
+        take init-sym
+
+        insts.push make x64-inst.call-label, bind target, init-sym
+
+      insts.push make x64-inst.pop-r, bind register, make x64-reg.rsi
+      insts.push make x64-inst.pop-r, bind register, make x64-reg.rdi
+
+      insts.push make x64-inst.call-label, bind target, entry-fn-symbol
+
+      insts.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rdi
+          bind source, make x64-reg.rax
+
+      insts.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rax
+          bind immediate, 60
+
+      insts.push make x64-inst.syscall
+      back encode-x64-leaf('_start', insts)
+
+    case macos
+      insts.push make x64-inst.push-r, bind register, make x64-reg.rbp
+
+      insts.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rbp
+          bind source, make x64-reg.rsp
+
+      case save-process-args
+        insts.push
+          make x64-inst.lea
+            bind destination, make x64-reg.r10
+            bind memory, mem-rip-symbol('__term_process_args', 0)
+
+        insts.push
+          make x64-inst.mov-mr
+            bind width, make x64-width.w64
+            bind memory, mem-base-disp(reg-r10, 0)
+            bind source, make x64-reg.rdi
+
+        insts.push
+          make x64-inst.mov-mr
+            bind width, make x64-width.w64
+            bind memory, mem-base-disp(reg-r10, 8)
+            bind source, make x64-reg.rsi
+
+        insts.push
+          make x64-inst.mov-mr
+            bind width, make x64-width.w64
+            bind memory, mem-base-disp(reg-r10, 16)
+            bind source, make x64-reg.rdx
+
+      insts.push make x64-inst.push-r, bind register, make x64-reg.rdi
+      insts.push make x64-inst.push-r, bind register, make x64-reg.rsi
+
+      walk unit-init-symbols
+        take init-sym
+
+        insts.push make x64-inst.call-label, bind target, init-sym
+
+      insts.push make x64-inst.pop-r, bind register, make x64-reg.rsi
+      insts.push make x64-inst.pop-r, bind register, make x64-reg.rdi
+
+      insts.push make x64-inst.call-label, bind target, entry-fn-symbol
+
+      insts.push
+        make x64-inst.mov-rr
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rdi
+          bind source, make x64-reg.rax
+
+      insts.push
+        make x64-inst.mov-ri
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rax
+          bind immediate, 33554433
+
+      insts.push make x64-inst.syscall
+      back encode-x64-leaf('_main', insts)
+
+    case windows
+      insts.push
+        make x64-inst.alu-ri
+          bind operation, make x64-alu-op.op-sub
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rsp
+          bind immediate, 56
+
+      insts.push
+        make x64-inst.mov-mr
+          bind width, make x64-width.w64
+          bind memory, mem-base-disp(reg-rsp, 32)
+          bind source, make x64-reg.rcx
+
+      insts.push
+        make x64-inst.mov-mr
+          bind width, make x64-width.w64
+          bind memory, mem-base-disp(reg-rsp, 40)
+          bind source, make x64-reg.rdx
+
+      walk unit-init-symbols
+        take init-sym
+
+        insts.push make x64-inst.call-label, bind target, init-sym
+
+      insts.push
+        make x64-inst.mov-rm
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rcx
+          bind memory, mem-base-disp(reg-rsp, 32)
+
+      insts.push
+        make x64-inst.mov-rm
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rdx
+          bind memory, mem-base-disp(reg-rsp, 40)
+
+      insts.push make x64-inst.call-label, bind target, entry-fn-symbol
+
+      insts.push
+        make x64-inst.alu-ri
+          bind operation, make x64-alu-op.op-add
+          bind width, make x64-width.w64
+          bind destination, make x64-reg.rsp
+          bind immediate, 56
+
+      insts.push make x64-inst.ret
+      back encode-x64-leaf('main', insts)
+
+# Lower one module unit independently through closure conversion,
+# TIR optimization, loop optimization, SIMD vectorization, LIR
+# selection, register allocation, and ISA encoding into a real
+# relocatable `.o` `object-artifact`.
+# roam-reason: drives TIR/LIR lowering, loop optimization, and allocation passes
+task compile-single-unit-to-object
+  mark roam
+  mark private
+  take unit, like program-source-unit
+  take content-hash, like text
+  take interface-hash, like text
+  take ordered-units, like list, like program-source-unit
+  take unit-by-name
+    like hash
+      like text
+      like program-source-unit
+  take target, like target-spec
+  take options, like program-compile-options
+  like single-unit-object-result
+
+  flex diagnostics, like list, like text
+    make list
+
+  validate-parallel-loops-in-statements(unit.statements, diagnostics)
+
+  case is-above(diagnostics.length, 0)
+    back make-unit-object-error(diagnostics)
+
+  firm bundle
+    build-unit-lowering-bundle
+      bind unit, unit
+      bind ordered-units, ordered-units
+      bind unit-by-name, unit-by-name
+      bind enable-syscalls, options.enable-syscalls
+
+  firm closure-res, lower-closures-in-module(bundle.statements)
+  firm parity-res, lower-templates-and-collections(unit.module-name, closure-res.statements)
+  firm raw-tir, parity-res.tir-module
+
+  case is-above(raw-tir.fragment-gaps.length, 0)
+    walk raw-tir.fragment-gaps
+      take gap
+
+      diagnostics.push 'fragment gap in {gap.function-name} ({gap.construct}): {gap.reason}'
+
+    back make-unit-object-error(diagnostics)
+
+  firm runtime-init-labels, collect-runtime-init-global-labels(raw-tir)
+
+  walk raw-tir.globals
+    take global-item
+
+    firm is-rodata-const
+      and
+        not(global-item.mutable)
+        is-minimum(global-item.initial-rodata, 0)
+
+    firm is-runtime-global
+      or
+        global-item.mutable
+        runtime-init-labels.has('init-global-{global-item.name}')
+        and
+          not(is-rodata-const)
+          not(tir-type-is-f32(global-item.global-type))
+
+    firm bad-global-slot
+      and
+        is-runtime-global
+        not(global-type-fits-gpr-slot(global-item.global-type))
+
+    case bad-global-slot
+      flex kind-label, 'runtime-initialized module-level firm global'
+
+      case global-item.mutable
+        save kind-label, 'mutable module-level flex global'
+
+      diagnostics.push '{kind-label} "{global-item.name}" of non-scalar type {tir-type-name(global-item.global-type)} is not supported by 64-bit GPR global slots'
+
+  case is-above(diagnostics.length, 0)
+    back make-unit-object-error(diagnostics)
+
+  firm ssa-res, optimize-tir-module-with-report(raw-tir)
+  flex opt-mod, strip-syscall-stub-functions(ssa-res.module, bundle.injected-stubs)
+  firm proof-elided, opt-mod.elided-checks
+
+  flex loops-discovered, 0
+  flex licm-hoisted, 0
+  flex strength-reduced, 0
+  flex unrolled-loops, 0
+  flex fma-fused, 0
+
+  case options.enable-loop-opt
+    firm loop-res, optimize-loops-module(opt-mod, options.unroll-factor)
+    save opt-mod, loop-res.module
+    save loops-discovered, loop-res.report.loops-discovered
+    save licm-hoisted, loop-res.report.hoisted-count
+    save strength-reduced, loop-res.report.strength-reduced-count
+    save unrolled-loops, loop-res.report.unrolled-loops
+    save fma-fused, loop-res.report.fma-fused-count
+
+  flex loops-vectorized, 0
+  flex slp-packs, 0
+  flex simd-ops, 0
+  flex vec-results, like list, like vectorize-result
+    make list
+
+  case options.enable-vectorize
+    firm vec-config, vector-config-from-target(target)
+    flex vec-functions, like list, like tir-function
+      make list
+    flex any-vectorized, false
+
+    walk opt-mod.functions
+      take tir-fn
+
+      firm vec-res, pass-vectorize-function(tir-fn, vec-config)
+      vec-results.push(vec-res)
+      save loops-vectorized, add(loops-vectorized, vec-res.loops-vectorized)
+      save slp-packs, add(slp-packs, vec-res.slp-packs-formed)
+      save simd-ops, add(simd-ops, vec-res.simd-ops-emitted)
+
+      fork
+        case vec-res.vectorized
+          vec-functions.push(lower-vectorized-tir-function(tir-fn, vec-res))
+          save any-vectorized, true
+        miss
+          vec-functions.push(tir-fn)
+
+    case any-vectorized
+      save opt-mod
+        make tir-module
+          bind name, opt-mod.name
+          bind rodata, opt-mod.rodata
+          bind globals, opt-mod.globals
+          bind records, opt-mod.records
+          bind functions, vec-functions
+          bind fragment-gaps, opt-mod.fragment-gaps
+          bind elided-checks, opt-mod.elided-checks
+
+  firm ffi-plan
+    plan-program-ffi-trampolines
+      bind target-name, options.target-name
+      bind opt-mod, opt-mod
+      bind diagnostics, diagnostics
+
+  case is-above(diagnostics.length, 0)
+    back make-unit-object-error(diagnostics)
+
+  firm lir-mod, select-tir-module-to-lir(opt-mod, target)
+  firm alloc-res
+    schedule-and-allocate-lir
+      bind lir-mod, lir-mod
+      bind tier, options.tier
+      bind enable-scheduler, options.enable-scheduler
+      bind diagnostics, diagnostics
+
+  case is-above(diagnostics.length, 0)
+    back make-unit-object-error(diagnostics)
+
+  firm is-arm64
+    or
+      is-equal(options.target-name, 'aarch64-darwin')
+      is-equal(options.target-name, 'aarch64-linux')
+
+  firm is-macos
+    or
+      is-equal(options.target-name, 'aarch64-darwin')
+      is-equal(options.target-name, 'x86-64-darwin')
+
+  firm is-windows, is-equal(options.target-name, 'x86-64-windows')
+  firm use-data-for-bss, or(is-macos, is-windows)
+
+  firm packed
+    pack-program-sections
+      bind module, opt-mod
+      bind need-process-args, false
+      bind need-heap-state, false
+      bind need-global-slots, false
+      bind use-data-for-bss, use-data-for-bss
+
+  flex unit-symbols, like list, like object-symbol
+    make list
+
+  flex unit-relocations, like list, like object-relocation
+    make list
+
+  flex text-bytes, from-text('')
+  flex asm-text, ''
+
+  fork
+    case is-arm64
+      firm text-sink, make-byte-sink()
+      flex a64-relocs, like list, like emitted-a64-relocation
+        make list
+      flex asm-parts, like list, like text
+        make list
+      flex cursor, 0
+
+      walk alloc-res.allocated
+        take alloc-fn
+
+        firm emitted-fn, emit-a64-function(alloc-fn, is-macos)
+        firm code-len, bytes-length(emitted-fn.code)
+        flex sym-name, emitted-fn.symbol-name
+        flex is-ext, true
+
+        case is-equal(alloc-fn.function.name, '__term_module_init')
+          save sym-name, '__term_unit_init_{unit.module-name}'
+
+        firm is-unit-local, starts-with(alloc-fn.function.name, '__closure_fn_')
+
+        case is-unit-local
+          save is-ext, false
+
+        unit-symbols.push
+          make object-symbol
+            bind name, sym-name
+            bind section, make object-section-kind.text
+            bind offset, cursor
+            bind size, code-len
+            bind is-external, is-ext
+            bind is-defined, true
+
+        walk emitted-fn.relocations
+          take rel
+
+          a64-relocs.push
+            make emitted-a64-relocation
+              bind offset, add(cursor, rel.offset)
+              bind kind, rel.kind
+              bind symbol, rel.symbol
+              bind addend, rel.addend
+
+        walk collect-a64-external-adr-relocations(emitted-fn)
+          take rel
+
+          a64-relocs.push
+            make emitted-a64-relocation
+              bind offset, add(cursor, rel.offset)
+              bind kind, rel.kind
+              bind symbol, rel.symbol
+              bind addend, rel.addend
+
+        write-bytes(text-sink, emitted-fn.code)
+        save cursor, add(cursor, code-len)
+
+        firm rem, modulo(cursor, 16)
+
+        case is-above(rem, 0)
+          firm pad-words, divide(subtract(16, rem), 4)
+          flex pad-idx, 0
+
+          walk case, is-below(pad-idx, pad-words)
+            fall subtract(pad-words, pad-idx)
+
+            write-u32-le(text-sink, 3573751839)
+            save cursor, add(cursor, 4)
+            save pad-idx, add(pad-idx, 1)
+
+        case options.emit-assembly
+          asm-parts.push(emitted-fn.assembly)
+
+      flex ffi-idx, 0
+      firm ffi-total, ffi-plan.trampolines-a64.length
+
+      walk case, is-below(ffi-idx, ffi-total)
+        fall subtract(ffi-total, ffi-idx)
+
+        firm stub-fn, ffi-plan.trampolines-a64.get(ffi-idx)
+        firm stub-len, bytes-length(stub-fn.code)
+
+        unit-symbols.push
+          make object-symbol
+            bind name, stub-fn.symbol-name
+            bind section, make object-section-kind.text
+            bind offset, cursor
+            bind size, stub-len
+            bind is-external, false
+            bind is-defined, true
+
+        walk ffi-plan.trampoline-aliases.get(ffi-idx)
+          take alias-name
+
+          unit-symbols.push
+            make object-symbol
+              bind name, alias-name
+              bind section, make object-section-kind.text
+              bind offset, cursor
+              bind size, stub-len
+              bind is-external, false
+              bind is-defined, true
+
+        walk stub-fn.relocations
+          take rel
+
+          a64-relocs.push
+            make emitted-a64-relocation
+              bind offset, add(cursor, rel.offset)
+              bind kind, rel.kind
+              bind symbol, rel.symbol
+              bind addend, rel.addend
+
+        write-bytes(text-sink, stub-fn.code)
+        save cursor, add(cursor, stub-len)
+        save ffi-idx, add(ffi-idx, 1)
+
+      firm raw-text, finish-bytes(text-sink)
+      save text-bytes, rewrite-a64-adrp-to-adr(raw-text, a64-relocs)
+
+      walk a64-relocs
+        take rel
+
+        sift rel.kind
+          case b26
+            unit-relocations.push
+              make object-relocation
+                bind kind, make object-relocation-kind.aarch64-call-26
+                bind section, make object-section-kind.text
+                bind at-offset, rel.offset
+                bind target-symbol, rel.symbol
+                bind addend, rel.addend
+          case adrp21
+            unit-relocations.push
+              make object-relocation
+                bind kind, make object-relocation-kind.aarch64-adr-21
+                bind section, make object-section-kind.text
+                bind at-offset, rel.offset
+                bind target-symbol, rel.symbol
+                bind addend, rel.addend
+          miss
+            turn next
+
+      case options.emit-assembly
+        save asm-text, join(asm-parts, '\n')
+
+    miss
+      firm text-sink, make-byte-sink()
+      flex asm-parts, like list, like text
+        make list
+      flex cursor, 0
+
+      walk alloc-res.allocated
+        take alloc-fn
+
+        firm emitted-fn, emit-x64-function(alloc-fn, target)
+        firm code-len, bytes-length(emitted-fn.code)
+        flex sym-name, emitted-fn.symbol-name
+        flex is-ext, true
+
+        case is-equal(alloc-fn.function.name, '__term_module_init')
+          save sym-name, '__term_unit_init_{unit.module-name}'
+
+        firm is-unit-local, starts-with(alloc-fn.function.name, '__closure_fn_')
+
+        case is-unit-local
+          save is-ext, false
+
+        unit-symbols.push
+          make object-symbol
+            bind name, sym-name
+            bind section, make object-section-kind.text
+            bind offset, cursor
+            bind size, code-len
+            bind is-external, is-ext
+            bind is-defined, true
+
+        walk emitted-fn.relocations
+          take rel
+
+          firm adjusted-addend, add(rel.addend, 4)
+          flex rel-kind, make object-relocation-kind.x86-64-relative-32
+
+          sift rel.kind
+            case abs64
+              save rel-kind, make object-relocation-kind.x86-64-absolute-64
+            miss
+              save rel-kind, make object-relocation-kind.x86-64-relative-32
+
+          unit-relocations.push
+            make object-relocation
+              bind kind, rel-kind
+              bind section, make object-section-kind.text
+              bind at-offset, add(cursor, rel.offset)
+              bind target-symbol, rel.symbol
+              bind addend, adjusted-addend
+
+        write-bytes(text-sink, emitted-fn.code)
+        save cursor, add(cursor, code-len)
+
+        firm rem, modulo(cursor, 16)
+
+        case is-above(rem, 0)
+          firm pad-bytes, subtract(16, rem)
+          flex pad-idx, 0
+
+          walk case, is-below(pad-idx, pad-bytes)
+            fall subtract(pad-bytes, pad-idx)
+
+            write-u8(text-sink, 144)
+            save cursor, add(cursor, 1)
+            save pad-idx, add(pad-idx, 1)
+
+        case options.emit-assembly
+          asm-parts.push(emitted-fn.assembly)
+
+      flex ffi-idx, 0
+      firm ffi-total, ffi-plan.trampolines-x64.length
+
+      walk case, is-below(ffi-idx, ffi-total)
+        fall subtract(ffi-total, ffi-idx)
+
+        firm stub-fn, ffi-plan.trampolines-x64.get(ffi-idx)
+        firm stub-len, bytes-length(stub-fn.code)
+
+        unit-symbols.push
+          make object-symbol
+            bind name, stub-fn.symbol-name
+            bind section, make object-section-kind.text
+            bind offset, cursor
+            bind size, stub-len
+            bind is-external, false
+            bind is-defined, true
+
+        walk ffi-plan.trampoline-aliases.get(ffi-idx)
+          take alias-name
+
+          unit-symbols.push
+            make object-symbol
+              bind name, alias-name
+              bind section, make object-section-kind.text
+              bind offset, cursor
+              bind size, stub-len
+              bind is-external, false
+              bind is-defined, true
+
+        walk stub-fn.relocations
+          take rel
+
+          firm adjusted-addend, add(rel.addend, 4)
+          flex rel-kind, make object-relocation-kind.x86-64-relative-32
+
+          sift rel.kind
+            case abs64
+              save rel-kind, make object-relocation-kind.x86-64-absolute-64
+            miss
+              save rel-kind, make object-relocation-kind.x86-64-relative-32
+
+          unit-relocations.push
+            make object-relocation
+              bind kind, rel-kind
+              bind section, make object-section-kind.text
+              bind at-offset, add(cursor, rel.offset)
+              bind target-symbol, rel.symbol
+              bind addend, adjusted-addend
+
+        write-bytes(text-sink, stub-fn.code)
+        save cursor, add(cursor, stub-len)
+        save ffi-idx, add(ffi-idx, 1)
+
+      save text-bytes, finish-bytes(text-sink)
+
+      case options.emit-assembly
+        save asm-text, join(asm-parts, '\n')
+
+  # Attach packed `.rodata` (unit-local), `.data`, and `.bss`
+  # symbols for this unit.
+  walk packed.rodata-symbols
+    take sym
+
+    unit-symbols.push
+      make object-symbol
+        bind name, sym.name
+        bind section, make object-section-kind.rodata
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-external, false
+        bind is-defined, true
+
+  walk packed.data-symbols
+    take sym
+
+    unit-symbols.push
+      make object-symbol
+        bind name, sym.name
+        bind section, make object-section-kind.data
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-external, true
+        bind is-defined, true
+
+  walk packed.bss-symbols
+    take sym
+
+    unit-symbols.push
+      make object-symbol
+        bind name, sym.name
+        bind section, make object-section-kind.bss
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-external, true
+        bind is-defined, true
+
+  firm emitted-artifact
+    emit-unit-object
+      make unit-object-emit-input
+        bind module-name, unit.module-name
+        bind target-name, options.target-name
+        bind content-hash, content-hash
+        bind interface-hash, interface-hash
+        bind text-bytes, text-bytes
+        bind rodata-bytes, packed.rodata-bytes
+        bind data-bytes, packed.data-bytes
+        bind bss-size, packed.bss-size
+        bind symbols, unit-symbols
+        bind relocations, unit-relocations
+        bind entry-symbol, ''
+        bind entry-offset, 0
+        bind assembly, asm-text
+
+  back
+    make single-unit-object-result
+      bind ok, true
+      bind artifact
+        make some
+          bind value, emitted-artifact
+      bind function-count, opt-mod.functions.length
+      bind proof-elided-checks, proof-elided
+      bind loops-discovered, loops-discovered
+      bind licm-hoisted, licm-hoisted
+      bind strength-reduced, strength-reduced
+      bind unrolled-loops, unrolled-loops
+      bind fma-fused, fma-fused
+      bind loops-vectorized, loops-vectorized
+      bind slp-packs-formed, slp-packs
+      bind simd-ops-emitted, simd-ops
+      bind scheduled-blocks, alloc-res.scheduled-blocks
+      bind stall-cycles-before, alloc-res.stall-cycles-before
+      bind stall-cycles-after, alloc-res.stall-cycles-after
+      bind schedule-verified, alloc-res.schedule-verified
+      bind closures-lifted, closure-res.lifted-closures.length
+      bind dynamic-imports, ffi-plan.dynamic-imports
+      bind vectorized-functions, vec-results
+      bind diagnostics, diagnostics
+
+# Build the link-time entry wrapper and dead-code-eliminated
+# freestanding syscall/runtime leaf `.o` shim object from the
+# union of relocations across all compiled and cached unit `.o`
+# artifacts.
+# roam-reason: links transitive freestanding runtime leaves via fixed-point scan
+task build-entry-runtime-object
+  mark roam
+  mark private
+  take options, like program-compile-options
+  take unit-artifacts, like list, like object-artifact
+  like entry-shim-object-result
+
+  flex diagnostics, like list, like text
+    make list
+
+  flex empty-dyn, like list, like text
+    make list
+
+  flex empty-win32, like list, like text
+    make list
+
+  firm is-arm64
+    or
+      is-equal(options.target-name, 'aarch64-darwin')
+      is-equal(options.target-name, 'aarch64-linux')
+
+  firm is-macos
+    or
+      is-equal(options.target-name, 'aarch64-darwin')
+      is-equal(options.target-name, 'x86-64-darwin')
+
+  firm is-windows, is-equal(options.target-name, 'x86-64-windows')
+  firm use-data-for-bss, or(is-macos, is-windows)
+
+  flex entry-wrapper-symbol, '_start'
+
+  case is-macos
+    save entry-wrapper-symbol, '_main'
+
+  case is-windows
+    save entry-wrapper-symbol, 'main'
+
+  firm entry-fn-sym, '__term_fn_{options.entry-name}'
+
+  flex referenced
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex user-defined-symbols
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex unit-init-symbols, like list, like text
+    make list
+
+  flex any-unit-writable, false
+
+  walk unit-artifacts
+    take artifact
+
+    firm unit-data-size, object-section-size(artifact.sections, make object-section-kind.data)
+    firm unit-bss-size, object-section-size(artifact.sections, make object-section-kind.bss)
+
+    case or(is-above(unit-data-size, 0), is-above(unit-bss-size, 0))
+      save any-unit-writable, true
+
+    walk artifact.symbols
+      take sym
+
+      case sym.is-defined
+        user-defined-symbols.set(sym.name, true)
+
+        case starts-with(sym.name, '__term_unit_init_')
+          unit-init-symbols.push(sym.name)
+
+    walk artifact.relocations
+      take rel
+
+      referenced.set(rel.target-symbol, true)
+
+  case not(user-defined-symbols.has(entry-fn-sym))
+    diagnostics.push 'entry function "{options.entry-name}" not found across compiled program units'
+
+    back
+      make entry-shim-object-result
+        bind ok, false
+        bind artifact, make none
+        bind entry-symbol, entry-wrapper-symbol
+        bind dynamic-imports, empty-dyn
+        bind win32-imports, empty-win32
+        bind has-writable-data, any-unit-writable
+        bind diagnostics, diagnostics
+
+  case or(referenced.has('__term_text_concat'), referenced.has('__term_fn___term_text_concat'))
+    referenced.set('__term_heap_alloc', true)
+
+  flex linked-leaves, like list, like freestanding-leaf-spec
+    make list
+
+  flex linked-leaf-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex need-process-args, false
+  flex need-global-slots, false
+  flex any-leaf-needs-heap-state, false
+
+  case options.enable-syscalls
+    firm catalog, list-freestanding-leaf-specs()
+    firm pass-limit, add(catalog.length, 1)
+    flex pass-index, 0
+    flex changed, true
+
+    walk case, is-below(pass-index, pass-limit)
+      fall subtract(pass-limit, pass-index)
+
+      case changed
+        save changed, false
+
+        walk catalog
+          take spec
+
+          firm should-link
+            and
+              not(linked-leaf-names.has(spec.canonical-symbol))
+              leaf-spec-is-referenced(spec, referenced)
+
+          case should-link
+            linked-leaf-names.set(spec.canonical-symbol, true)
+            linked-leaves.push(spec)
+            save changed, true
+
+            case spec.needs-process-args
+              save need-process-args, true
+
+            case spec.needs-global-slots
+              save need-global-slots, true
+
+            case spec.needs-heap-state
+              save any-leaf-needs-heap-state, true
+
+            walk spec.dependencies
+              take dep-sym
+
+              referenced.set(dep-sym, true)
+
+      save pass-index, add(pass-index, 1)
+
+  firm effective-stateless-heap
+    and
+      options.tiny-elf
+      not(any-unit-writable)
+      not(need-process-args)
+      not(need-global-slots)
+
+  firm need-heap-state, and(any-leaf-needs-heap-state, not(effective-stateless-heap))
+
+  flex shim-symbols, like list, like object-symbol
+    make list
+
+  flex shim-relocations, like list, like object-relocation
+    make list
+
+  flex shim-text, from-text('')
+  flex shim-asm, ''
+
+  fork
+    case is-arm64
+      firm wrapper
+        build-a64-multi-unit-entry
+          bind entry-fn-symbol, entry-fn-sym
+          bind is-macos, is-macos
+          bind save-process-args, need-process-args
+          bind unit-init-symbols, unit-init-symbols
+
+      flex all-emitted, like list, like emitted-a64-function
+        make list
+
+      flex extra-aliases, like list, like list, like text
+        make list
+
+      flex empty-aliases, like list, like text
+        make list
+
+      all-emitted.push(wrapper)
+      extra-aliases.push(empty-aliases)
+
+      case options.enable-syscalls
+        firm need-write-byte, referenced.has(a64-function-symbol('sys-write-byte'))
+        firm need-write-i64, referenced.has(a64-function-symbol('sys-write-i64'))
+        firm need-write-line, referenced.has(a64-function-symbol('sys-write-i64-line'))
+        firm need-read-byte, referenced.has(a64-function-symbol('sys-read-byte'))
+        firm need-read-fd, referenced.has(a64-function-symbol('sys-read-fd-byte'))
+        firm need-close-fd, referenced.has(a64-function-symbol('sys-close-fd'))
+
+        case need-write-byte
+          all-emitted.push(build-a64-sys-write-byte(is-macos))
+          extra-aliases.push(empty-aliases)
+
+        case need-write-i64
+          all-emitted.push(build-a64-sys-write-i64(false, is-macos))
+          extra-aliases.push(empty-aliases)
+
+        case need-write-line
+          all-emitted.push(build-a64-sys-write-i64(true, is-macos))
+          extra-aliases.push(empty-aliases)
+
+        case or(need-write-i64, need-write-line)
+          all-emitted.push
+            encode-a64-leaf('__term_i64_to_dec', build-a64-i64-to-dec(), is-macos)
+          extra-aliases.push(empty-aliases)
+
+        case need-read-byte
+          all-emitted.push(build-a64-sys-read-byte(true, is-macos))
+          extra-aliases.push(empty-aliases)
+
+        case need-read-fd
+          all-emitted.push(build-a64-sys-read-byte(false, is-macos))
+          extra-aliases.push(empty-aliases)
+
+        case need-close-fd
+          all-emitted.push(build-a64-sys-close-fd(is-macos))
+          extra-aliases.push(empty-aliases)
+
+        walk linked-leaves
+          take spec
+
+          firm leaf-insts
+            build-a64-freestanding-leaf
+              bind canonical-symbol, spec.canonical-symbol
+              bind is-macos, is-macos
+              bind stateless-heap, effective-stateless-heap
+
+          firm leaf-fn
+            encode-a64-leaf
+              bind symbol-name, spec.canonical-symbol
+              bind insts, leaf-insts
+              bind is-macos, is-macos
+
+          all-emitted.push(leaf-fn)
+
+          flex leaf-aliases, like list, like text
+            make list
+
+          walk leaf-callable-symbols(spec)
+            take alias-sym
+
+            firm add-alias
+              and
+                is-unequal(alias-sym, spec.canonical-symbol)
+                referenced.has(alias-sym)
+                not(user-defined-symbols.has(alias-sym))
+
+            case add-alias
+              leaf-aliases.push(alias-sym)
+
+          extra-aliases.push(leaf-aliases)
+
+      firm rt-linked
+        link-a64-runtime-bundle-leaves
+          bind all-emitted, all-emitted
+          bind extra-symbol-aliases, extra-aliases
+          bind referenced, referenced
+          bind is-macos, is-macos
+
+      save all-emitted, rt-linked.functions
+      save extra-aliases, rt-linked.aliases
+
+      firm sink, make-byte-sink()
+      flex a64-relocs, like list, like emitted-a64-relocation
+        make list
+      flex asm-parts, like list, like text
+        make list
+      flex cursor, 0
+      flex idx, 0
+      firm count, all-emitted.length
+
+      walk case, is-below(idx, count)
+        fall subtract(count, idx)
+
+        firm emitted, all-emitted.get(idx)
+        firm code-len, bytes-length(emitted.code)
+
+        case not(user-defined-symbols.has(emitted.symbol-name))
+          shim-symbols.push
+            make object-symbol
+              bind name, emitted.symbol-name
+              bind section, make object-section-kind.text
+              bind offset, cursor
+              bind size, code-len
+              bind is-external, true
+              bind is-defined, true
+
+        walk extra-aliases.get(idx)
+          take alias-name
+
+          case not(user-defined-symbols.has(alias-name))
+            shim-symbols.push
+              make object-symbol
+                bind name, alias-name
+                bind section, make object-section-kind.text
+                bind offset, cursor
+                bind size, code-len
+                bind is-external, true
+                bind is-defined, true
+
+        walk emitted.relocations
+          take rel
+
+          a64-relocs.push
+            make emitted-a64-relocation
+              bind offset, add(cursor, rel.offset)
+              bind kind, rel.kind
+              bind symbol, rel.symbol
+              bind addend, rel.addend
+
+        walk collect-a64-external-adr-relocations(emitted)
+          take rel
+
+          a64-relocs.push
+            make emitted-a64-relocation
+              bind offset, add(cursor, rel.offset)
+              bind kind, rel.kind
+              bind symbol, rel.symbol
+              bind addend, rel.addend
+
+        write-bytes(sink, emitted.code)
+        save cursor, add(cursor, code-len)
+
+        firm rem, modulo(cursor, 16)
+
+        case is-above(rem, 0)
+          firm pad-words, divide(subtract(16, rem), 4)
+          flex pad-idx, 0
+
+          walk case, is-below(pad-idx, pad-words)
+            fall subtract(pad-words, pad-idx)
+
+            write-u32-le(sink, 3573751839)
+            save cursor, add(cursor, 4)
+            save pad-idx, add(pad-idx, 1)
+
+        case options.emit-assembly
+          asm-parts.push(emitted.assembly)
+
+        save idx, add(idx, 1)
+
+      firm raw-text, finish-bytes(sink)
+      save shim-text, rewrite-a64-adrp-to-adr(raw-text, a64-relocs)
+
+      walk a64-relocs
+        take rel
+
+        sift rel.kind
+          case b26
+            shim-relocations.push
+              make object-relocation
+                bind kind, make object-relocation-kind.aarch64-call-26
+                bind section, make object-section-kind.text
+                bind at-offset, rel.offset
+                bind target-symbol, rel.symbol
+                bind addend, rel.addend
+          case adrp21
+            shim-relocations.push
+              make object-relocation
+                bind kind, make object-relocation-kind.aarch64-adr-21
+                bind section, make object-section-kind.text
+                bind at-offset, rel.offset
+                bind target-symbol, rel.symbol
+                bind addend, rel.addend
+          miss
+            turn next
+
+      case options.emit-assembly
+        save shim-asm, join(asm-parts, '\n')
+
+    miss
+      flex os-kind, make x64-os-kind.linux
+
+      case is-macos
+        save os-kind, make x64-os-kind.macos
+
+      case is-windows
+        save os-kind, make x64-os-kind.windows
+
+      firm wrapper
+        build-x64-multi-unit-entry
+          bind entry-fn-symbol, entry-fn-sym
+          bind os-kind, os-kind
+          bind save-process-args, need-process-args
+          bind unit-init-symbols, unit-init-symbols
+
+      flex all-emitted, like list, like emitted-x64-function
+        make list
+
+      flex extra-aliases, like list, like list, like text
+        make list
+
+      flex empty-aliases, like list, like text
+        make list
+
+      all-emitted.push(wrapper)
+      extra-aliases.push(empty-aliases)
+
+      case options.enable-syscalls
+        firm need-write-byte, referenced.has(x64-function-symbol('sys-write-byte'))
+        firm need-write-i64, referenced.has(x64-function-symbol('sys-write-i64'))
+        firm need-write-line, referenced.has(x64-function-symbol('sys-write-i64-line'))
+        firm need-read-byte, referenced.has(x64-function-symbol('sys-read-byte'))
+        firm need-read-fd, referenced.has(x64-function-symbol('sys-read-fd-byte'))
+        firm need-close-fd, referenced.has(x64-function-symbol('sys-close-fd'))
+
+        fork
+          case is-windows
+            case need-write-byte
+              all-emitted.push(build-x64-win64-sys-write-byte())
+              extra-aliases.push(empty-aliases)
+
+            case need-write-i64
+              all-emitted.push(build-x64-win64-sys-write-i64(false))
+              extra-aliases.push(empty-aliases)
+
+            case need-write-line
+              all-emitted.push(build-x64-win64-sys-write-i64(true))
+              extra-aliases.push(empty-aliases)
+
+            case or(need-write-i64, need-write-line)
+              all-emitted.push(encode-x64-leaf('__term_i64_to_dec', build-x64-i64-to-dec()))
+              extra-aliases.push(empty-aliases)
+
+            case need-read-byte
+              all-emitted.push(build-x64-win64-sys-read-byte(true))
+              extra-aliases.push(empty-aliases)
+
+            case need-read-fd
+              all-emitted.push(build-x64-win64-sys-read-byte(false))
+              extra-aliases.push(empty-aliases)
+
+            case need-close-fd
+              all-emitted.push(build-x64-win64-sys-close-fd())
+              extra-aliases.push(empty-aliases)
+          miss
+            case need-write-byte
+              all-emitted.push(build-x64-sys-write-byte(is-macos))
+              extra-aliases.push(empty-aliases)
+
+            case need-write-i64
+              all-emitted.push(build-x64-sys-write-i64(false, is-macos))
+              extra-aliases.push(empty-aliases)
+
+            case need-write-line
+              all-emitted.push(build-x64-sys-write-i64(true, is-macos))
+              extra-aliases.push(empty-aliases)
+
+            case or(need-write-i64, need-write-line)
+              all-emitted.push(encode-x64-leaf('__term_i64_to_dec', build-x64-i64-to-dec()))
+              extra-aliases.push(empty-aliases)
+
+            case need-read-byte
+              all-emitted.push(build-x64-sys-read-byte(true, is-macos))
+              extra-aliases.push(empty-aliases)
+
+            case need-read-fd
+              all-emitted.push(build-x64-sys-read-byte(false, is-macos))
+              extra-aliases.push(empty-aliases)
+
+            case need-close-fd
+              all-emitted.push(build-x64-sys-close-fd(is-macos))
+              extra-aliases.push(empty-aliases)
+
+        walk linked-leaves
+          take spec
+
+          fork
+            case is-windows
+              sift build-x64-win64-freestanding-leaf(spec.canonical-symbol)
+                case some
+                  take leaf-insts
+                  all-emitted.push(encode-x64-leaf(spec.canonical-symbol, leaf-insts))
+
+                  flex leaf-aliases, like list, like text
+                    make list
+
+                  walk leaf-callable-symbols(spec)
+                    take alias-sym
+
+                    firm add-alias
+                      and
+                        is-unequal(alias-sym, spec.canonical-symbol)
+                        referenced.has(alias-sym)
+                        not(user-defined-symbols.has(alias-sym))
+
+                    case add-alias
+                      leaf-aliases.push(alias-sym)
+
+                  extra-aliases.push(leaf-aliases)
+                case none
+                  diagnostics.push 'Win32 freestanding syscall leaf not yet implemented for {spec.canonical-symbol}'
+            miss
+              firm leaf-insts
+                build-x64-freestanding-leaf
+                  bind canonical-symbol, spec.canonical-symbol
+                  bind is-macos, is-macos
+                  bind stateless-heap, effective-stateless-heap
+
+              all-emitted.push(encode-x64-leaf(spec.canonical-symbol, leaf-insts))
+
+              flex leaf-aliases, like list, like text
+                make list
+
+              walk leaf-callable-symbols(spec)
+                take alias-sym
+
+                firm add-alias
+                  and
+                    is-unequal(alias-sym, spec.canonical-symbol)
+                    referenced.has(alias-sym)
+                    not(user-defined-symbols.has(alias-sym))
+
+                case add-alias
+                  leaf-aliases.push(alias-sym)
+
+              extra-aliases.push(leaf-aliases)
+
+      firm rt-linked
+        link-x64-runtime-bundle-leaves
+          bind all-emitted, all-emitted
+          bind extra-symbol-aliases, extra-aliases
+          bind referenced, referenced
+
+      save all-emitted, rt-linked.functions
+      save extra-aliases, rt-linked.aliases
+
+      firm sink, make-byte-sink()
+      flex asm-parts, like list, like text
+        make list
+      flex cursor, 0
+      flex idx, 0
+      firm count, all-emitted.length
+
+      walk case, is-below(idx, count)
+        fall subtract(count, idx)
+
+        firm emitted, all-emitted.get(idx)
+        firm code-len, bytes-length(emitted.code)
+
+        case not(user-defined-symbols.has(emitted.symbol-name))
+          shim-symbols.push
+            make object-symbol
+              bind name, emitted.symbol-name
+              bind section, make object-section-kind.text
+              bind offset, cursor
+              bind size, code-len
+              bind is-external, true
+              bind is-defined, true
+
+        walk extra-aliases.get(idx)
+          take alias-name
+
+          case not(user-defined-symbols.has(alias-name))
+            shim-symbols.push
+              make object-symbol
+                bind name, alias-name
+                bind section, make object-section-kind.text
+                bind offset, cursor
+                bind size, code-len
+                bind is-external, true
+                bind is-defined, true
+
+        walk emitted.relocations
+          take rel
+
+          firm adjusted-addend, add(rel.addend, 4)
+          flex rel-kind, make object-relocation-kind.x86-64-relative-32
+
+          sift rel.kind
+            case abs64
+              save rel-kind, make object-relocation-kind.x86-64-absolute-64
+            miss
+              save rel-kind, make object-relocation-kind.x86-64-relative-32
+
+          shim-relocations.push
+            make object-relocation
+              bind kind, rel-kind
+              bind section, make object-section-kind.text
+              bind at-offset, add(cursor, rel.offset)
+              bind target-symbol, rel.symbol
+              bind addend, adjusted-addend
+
+        write-bytes(sink, emitted.code)
+        save cursor, add(cursor, code-len)
+
+        firm rem, modulo(cursor, 16)
+
+        case is-above(rem, 0)
+          firm pad-bytes, subtract(16, rem)
+          flex pad-idx, 0
+
+          walk case, is-below(pad-idx, pad-bytes)
+            fall subtract(pad-bytes, pad-idx)
+
+            write-u8(sink, 144)
+            save cursor, add(cursor, 1)
+            save pad-idx, add(pad-idx, 1)
+
+        case options.emit-assembly
+          asm-parts.push(emitted.assembly)
+
+        save idx, add(idx, 1)
+
+      save shim-text, finish-bytes(sink)
+
+      case options.emit-assembly
+        save shim-asm, join(asm-parts, '\n')
+
+  case is-above(diagnostics.length, 0)
+    back
+      make entry-shim-object-result
+        bind ok, false
+        bind artifact, make none
+        bind entry-symbol, entry-wrapper-symbol
+        bind dynamic-imports, empty-dyn
+        bind win32-imports, empty-win32
+        bind has-writable-data, any-unit-writable
+        bind diagnostics, diagnostics
+
+  # Pack runtime state globals (`__term_process_args`,
+  # `__term_heap_state`, `__term_global_slots`) when needed.
+  firm empty-tir
+    make tir-module
+      bind name, '__term_entry_shim'
+      bind rodata, make list
+      bind globals, make list
+      bind records, make list
+      bind functions, make list
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+  firm runtime-packed
+    pack-program-sections
+      bind module, empty-tir
+      bind need-process-args, need-process-args
+      bind need-heap-state, need-heap-state
+      bind need-global-slots, need-global-slots
+      bind use-data-for-bss, use-data-for-bss
+
+  walk runtime-packed.data-symbols
+    take sym
+
+    shim-symbols.push
+      make object-symbol
+        bind name, sym.name
+        bind section, make object-section-kind.data
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-external, true
+        bind is-defined, true
+
+  walk runtime-packed.bss-symbols
+    take sym
+
+    shim-symbols.push
+      make object-symbol
+        bind name, sym.name
+        bind section, make object-section-kind.bss
+        bind offset, sym.offset
+        bind size, sym.size
+        bind is-external, true
+        bind is-defined, true
+
+  # Collect Win32 kernel32 imports referenced by shim relocations.
+  flex win32-imports, like list, like text
+    make list
+
+  case is-windows
+    flex seen-win32
+      like hash
+        like text
+        like boolean
+      make hash
+
+    flex known-win32, like list, like text
+      make list
+
+    known-win32.push('ExitProcess')
+    known-win32.push('WriteFile')
+    known-win32.push('GetStdHandle')
+    known-win32.push('VirtualAlloc')
+    known-win32.push('ReadFile')
+    known-win32.push('CloseHandle')
+    known-win32.push('QueryPerformanceCounter')
+
+    flex reloc-targets
+      like hash
+        like text
+        like boolean
+      make hash
+
+    walk shim-relocations
+      take rel
+
+      reloc-targets.set(rel.target-symbol, true)
+
+    walk known-win32
+      take win-name
+
+      case and(reloc-targets.has(win-name), not(seen-win32.has(win-name)))
+        seen-win32.set(win-name, true)
+        win32-imports.push(win-name)
+
+  firm shim-has-writable
+    or
+      any-unit-writable
+      is-above(bytes-length(runtime-packed.data-bytes), 0)
+      is-above(runtime-packed.bss-size, 0)
+
+  firm shim-artifact
+    emit-unit-object
+      make unit-object-emit-input
+        bind module-name, '__term_entry_shim'
+        bind target-name, options.target-name
+        bind content-hash, 'entry-shim'
+        bind interface-hash, 'entry-shim'
+        bind text-bytes, shim-text
+        bind rodata-bytes, runtime-packed.rodata-bytes
+        bind data-bytes, runtime-packed.data-bytes
+        bind bss-size, runtime-packed.bss-size
+        bind symbols, shim-symbols
+        bind relocations, shim-relocations
+        bind entry-symbol, entry-wrapper-symbol
+        bind entry-offset, 0
+        bind assembly, shim-asm
+
+  back
+    make entry-shim-object-result
+      bind ok, true
+      bind artifact
+        make some
+          bind value, shim-artifact
+      bind entry-symbol, entry-wrapper-symbol
+      bind dynamic-imports, empty-dyn
+      bind win32-imports, win32-imports
+      bind has-writable-data, shim-has-writable
+      bind diagnostics, diagnostics
+
+# Compile a multi-unit Term program independently per module into
+# content-hashed relocatable `.o` artifacts (hydrating cache hits
+# directly from `options.cached-objects` to skip codegen), then
+# link all `.o` objects into a verified standalone executable.
+# roam-reason: orchestrates per-unit lowering, object caching, and static linking
+task compile-program-units-via-objects
+  mark roam
+  mark private
+  take sorted, like topological-sort-result
+  take options, like program-compile-options
+  take start-nanoseconds, like number
+  like program-compile-result
+
+  flex diagnostics, like list, like text
+    make list
+
+  firm unit-count, sorted.ordered-units.length
+
+  sift target-by-name(options.target-name)
+    case none
+      diagnostics.push('unsupported target "{options.target-name}"')
+
+      back
+        make-program-error
+          bind diagnostics, diagnostics
+          bind module-count, unit-count
+          bind module-order, sorted.module-order
+
+    case some
+      take value, name target
+
+      firm runtime-desc-ok, verify-target-runtime-descriptors(options.target-name)
+
+      case not(runtime-desc-ok)
+        diagnostics.push 'failed to resolve OS runtime descriptors for "{options.target-name}"'
+
+        back
+          make-program-error
+            bind diagnostics, diagnostics
+            bind module-count, unit-count
+            bind module-order, sorted.module-order
+
+      firm unit-keys
+        compute-program-unit-object-keys
+          bind units, sorted.ordered-units
+          bind target-name, options.target-name
+          bind tier, options.tier
+
+      flex unit-by-name
+        like hash
+          like text
+          like program-source-unit
+        make hash
+
+      walk sorted.ordered-units
+        take unit
+
+        unit-by-name.set(unit.module-name, unit)
+
+      flex unit-artifacts, like list, like object-artifact
+        make list
+
+      flex manifest-entries, like list, like unit-object-entry
+        make list
+
+      flex all-vec-results, like list, like vectorize-result
+        make list
+
+      flex dynamic-imports, like list, like text
+        make list
+
+      flex seen-dynamic
+        like hash
+          like text
+          like boolean
+        make hash
+
+      flex total-functions, 0
+      flex total-proof-elided, 0
+      flex total-loops, 0
+      flex total-licm, 0
+      flex total-strength, 0
+      flex total-unrolled, 0
+      flex total-fma, 0
+      flex total-loops-vec, 0
+      flex total-slp, 0
+      flex total-simd, 0
+      flex total-sched-blocks, 0
+      flex total-stalls-before, 0
+      flex total-stalls-after, 0
+      flex all-sched-verified, true
+      flex total-closures, 0
+      flex cache-hits, 0
+      flex cache-misses, 0
+
+      flex unit-idx, 0
+
+      walk case, is-below(unit-idx, unit-count)
+        fall subtract(unit-count, unit-idx)
+
+        firm unit, sorted.ordered-units.get(unit-idx)
+        firm unit-key, unit-keys.get(unit-idx)
+        flex hydrated, like maybe, like object-artifact
+          make none
+
+        case options.cached-objects.has(unit-key.content-hash)
+          firm raw-cached, options.cached-objects.get(unit-key.content-hash)
+
+          save hydrated
+            read-unit-object
+              bind module-name, unit.module-name
+              bind target-name, options.target-name
+              bind content-hash, unit-key.content-hash
+              bind interface-hash, unit-key.interface-hash
+              bind raw-bytes, raw-cached
+
+        sift hydrated
+          case some
+            take cached-artifact
+
+            save cache-hits, add(cache-hits, 1)
+            unit-artifacts.push(cached-artifact)
+
+            manifest-entries.push
+              make unit-object-entry
+                bind module-name, unit.module-name
+                bind file-path, unit.file-path
+                bind content-hash, unit-key.content-hash
+                bind interface-hash, unit-key.interface-hash
+                bind object-relative-path, unit-key.object-relative-path
+                bind dependencies, unit.dependencies
+                bind exported-symbols, cached-artifact.exported-symbols
+                bind imported-symbols, cached-artifact.imported-symbols
+                bind object-byte-count, bytes-length(cached-artifact.object-bytes)
+                bind cache-hit, true
+
+          case none
+            firm compiled-unit
+              compile-single-unit-to-object
+                bind unit, unit
+                bind content-hash, unit-key.content-hash
+                bind interface-hash, unit-key.interface-hash
+                bind ordered-units, sorted.ordered-units
+                bind unit-by-name, unit-by-name
+                bind target, target
+                bind options, options
+
+            case not(compiled-unit.ok)
+              walk compiled-unit.diagnostics
+                take err
+
+                diagnostics.push(err)
+
+              back
+                make-program-error
+                  bind diagnostics, diagnostics
+                  bind module-count, unit-count
+                  bind module-order, sorted.module-order
+
+            sift compiled-unit.artifact
+              case some
+                take fresh-artifact
+
+                save cache-misses, add(cache-misses, 1)
+                save total-functions, add(total-functions, compiled-unit.function-count)
+                save total-proof-elided, add(total-proof-elided, compiled-unit.proof-elided-checks)
+                save total-loops, add(total-loops, compiled-unit.loops-discovered)
+                save total-licm, add(total-licm, compiled-unit.licm-hoisted)
+                save total-strength, add(total-strength, compiled-unit.strength-reduced)
+                save total-unrolled, add(total-unrolled, compiled-unit.unrolled-loops)
+                save total-fma, add(total-fma, compiled-unit.fma-fused)
+                save total-loops-vec, add(total-loops-vec, compiled-unit.loops-vectorized)
+                save total-slp, add(total-slp, compiled-unit.slp-packs-formed)
+                save total-simd, add(total-simd, compiled-unit.simd-ops-emitted)
+                save total-sched-blocks, add(total-sched-blocks, compiled-unit.scheduled-blocks)
+                save total-stalls-before, add(total-stalls-before, compiled-unit.stall-cycles-before)
+                save total-stalls-after, add(total-stalls-after, compiled-unit.stall-cycles-after)
+
+                case not(compiled-unit.schedule-verified)
+                  save all-sched-verified, false
+
+                save total-closures, add(total-closures, compiled-unit.closures-lifted)
+
+                walk compiled-unit.vectorized-functions
+                  take vec-item
+
+                  all-vec-results.push(vec-item)
+
+                walk compiled-unit.dynamic-imports
+                  take dyn-name
+
+                  case not(seen-dynamic.has(dyn-name))
+                    seen-dynamic.set(dyn-name, true)
+                    dynamic-imports.push(dyn-name)
+
+                unit-artifacts.push(fresh-artifact)
+
+                manifest-entries.push
+                  make unit-object-entry
+                    bind module-name, unit.module-name
+                    bind file-path, unit.file-path
+                    bind content-hash, unit-key.content-hash
+                    bind interface-hash, unit-key.interface-hash
+                    bind object-relative-path, unit-key.object-relative-path
+                    bind dependencies, unit.dependencies
+                    bind exported-symbols, fresh-artifact.exported-symbols
+                    bind imported-symbols, fresh-artifact.imported-symbols
+                    bind object-byte-count, bytes-length(fresh-artifact.object-bytes)
+                    bind cache-hit, false
+              case none
+                diagnostics.push 'unit "{unit.module-name}" produced no relocatable object artifact'
+
+                back
+                  make-program-error
+                    bind diagnostics, diagnostics
+                    bind module-count, unit-count
+                    bind module-order, sorted.module-order
+
+        save unit-idx, add(unit-idx, 1)
+
+      firm shim-res, build-entry-runtime-object(options, unit-artifacts)
+
+      case not(shim-res.ok)
+        walk shim-res.diagnostics
+          take shim-err
+
+          diagnostics.push(shim-err)
+
+        back
+          make-program-error
+            bind diagnostics, diagnostics
+            bind module-count, unit-count
+            bind module-order, sorted.module-order
+
+      firm manifest
+        make-unit-object-manifest
+          bind target-name, options.target-name
+          bind entry-symbol, shim-res.entry-symbol
+          bind entries, manifest-entries
+
+      flex link-inputs, like list, like object-artifact
+        make list
+
+      sift shim-res.artifact
+        case some
+          take shim-obj
+
+          link-inputs.push(shim-obj)
+        case none
+          diagnostics.push('missing entry runtime shim object')
+
+          back
+            make-program-error
+              bind diagnostics, diagnostics
+              bind module-count, unit-count
+              bind module-order, sorted.module-order
+
+      walk unit-artifacts
+        take unit-obj
+
+        link-inputs.push(unit-obj)
+
+      flex asm-parts, like list, like text
+        make list
+
+      case options.emit-assembly
+        walk link-inputs
+          take obj
+
+          case is-unequal(obj.assembly, '')
+            asm-parts.push(obj.assembly)
+
+      firm full-asm, join(asm-parts, '\n')
+      firm assembly-only, and(options.emit-assembly, not(options.emit-binary))
+
+      firm base-metrics
+        make program-compile-metrics
+          bind compile-milliseconds, 0
+          bind code-bytes, 0
+          bind binary-bytes, 0
+          bind module-count, unit-count
+          bind function-count, total-functions
+          bind proof-elided-checks, total-proof-elided
+          bind loops-discovered, total-loops
+          bind licm-hoisted, total-licm
+          bind strength-reduced, total-strength
+          bind unrolled-loops, total-unrolled
+          bind fma-fused, total-fma
+          bind loops-vectorized, total-loops-vec
+          bind slp-packs-formed, total-slp
+          bind simd-ops-emitted, total-simd
+          bind scheduled-blocks, total-sched-blocks
+          bind stall-cycles-before, total-stalls-before
+          bind stall-cycles-after, total-stalls-after
+          bind schedule-verified, all-sched-verified
+          bind closures-lifted, total-closures
+          bind icf-folded-count, 0
+          bind icf-bytes-saved, 0
+          bind ffi-trampoline-count, dynamic-imports.length
+          bind unwind-bytes, 0
+          bind object-cache-hits, cache-hits
+          bind object-cache-misses, cache-misses
+
+      case assembly-only
+        flex total-code-bytes, 0
+
+        walk link-inputs
+          take obj
+
+          firm obj-text-len, object-section-size(obj.sections, make object-section-kind.text)
+          save total-code-bytes, add(total-code-bytes, obj-text-len)
+
+        firm asm-metrics
+          finalize-program-metrics
+            bind base-metrics, base-metrics
+            bind start-nanoseconds, start-nanoseconds
+            bind code-bytes, total-code-bytes
+            bind binary-bytes, 0
+
+        back
+          make program-compile-result
+            bind ok, true
+            bind binary, from-text('')
+            bind assembly, full-asm
+            bind entry-symbol, shim-res.entry-symbol
+            bind binary-sha256, ''
+            bind audit-passed, false
+            bind signature-verified, false
+            bind wx-verified, false
+            bind diagnostics, diagnostics
+            bind metrics, asm-metrics
+            bind module-order, sorted.module-order
+            bind vectorized-functions, all-vec-results
+            bind object-artifacts, unit-artifacts
+            bind object-manifest
+              make some
+                bind value, manifest
+
+      flex link-dynamic-imports, dynamic-imports
+
+      case is-equal(options.target-name, 'x86-64-windows')
+        save link-dynamic-imports, shim-res.win32-imports
+
+      firm linked
+        link-object-artifacts
+          bind artifacts, link-inputs
+          bind options
+            make link-object-options
+              bind target-name, options.target-name
+              bind entry-symbol, shim-res.entry-symbol
+              bind identifier, 'term-program'
+              bind tiny-elf, options.tiny-elf
+              bind dynamic-imports, link-dynamic-imports
+              bind unwind-bytes, make none
+
+      case not(linked.ok)
+        walk linked.diagnostics
+          take link-err
+
+          diagnostics.push(link-err)
+
+      firm is-darwin
+        or
+          is-equal(options.target-name, 'aarch64-darwin')
+          is-equal(options.target-name, 'x86-64-darwin')
+
+      firm is-windows, is-equal(options.target-name, 'x86-64-windows')
+      firm effective-tiny
+        and
+          options.tiny-elf
+          not(is-darwin)
+          not(is-windows)
+          not(shim-res.has-writable-data)
+          is-equal(link-dynamic-imports.length, 0)
+
+      firm link-security-ok
+        and
+          linked.ok
+          linked.signature-verified
+          linked.wx-verified
+
+      flex audit-ok, link-security-ok
+
+      case and(linked.ok, not(effective-tiny))
+        flex allowed, like list, like text
+          make list
+
+        fork
+          case or(is-darwin, is-windows)
+            allowed.push('main')
+          miss
+            allowed.push('_start')
+
+        case is-windows
+          walk shim-res.win32-imports
+            take win-name
+
+            allowed.push(win-name)
+
+        firm audit, audit-native-binary(linked.binary, allowed)
+        save audit-ok, and(audit-ok, audit.passed)
+
+        case not(audit.passed)
+          walk audit.findings
+            take finding
+
+            diagnostics.push('dock-audit ({finding.kind}): {finding.detail}')
+
+      firm digest-hex, bytes-sha256-hex(linked.binary)
+      firm passed
+        and
+          linked.ok
+          audit-ok
+          is-equal(diagnostics.length, 0)
+
+      firm final-metrics
+        make program-compile-metrics
+          bind compile-milliseconds, elapsed-milliseconds-since(start-nanoseconds)
+          bind code-bytes, bytes-length(linked.text-bytes)
+          bind binary-bytes, bytes-length(linked.binary)
+          bind module-count, base-metrics.module-count
+          bind function-count, base-metrics.function-count
+          bind proof-elided-checks, base-metrics.proof-elided-checks
+          bind loops-discovered, base-metrics.loops-discovered
+          bind licm-hoisted, base-metrics.licm-hoisted
+          bind strength-reduced, base-metrics.strength-reduced
+          bind unrolled-loops, base-metrics.unrolled-loops
+          bind fma-fused, base-metrics.fma-fused
+          bind loops-vectorized, base-metrics.loops-vectorized
+          bind slp-packs-formed, base-metrics.slp-packs-formed
+          bind simd-ops-emitted, base-metrics.simd-ops-emitted
+          bind scheduled-blocks, base-metrics.scheduled-blocks
+          bind stall-cycles-before, base-metrics.stall-cycles-before
+          bind stall-cycles-after, base-metrics.stall-cycles-after
+          bind schedule-verified, base-metrics.schedule-verified
+          bind closures-lifted, base-metrics.closures-lifted
+          bind icf-folded-count, 0
+          bind icf-bytes-saved, 0
+          bind ffi-trampoline-count, base-metrics.ffi-trampoline-count
+          bind unwind-bytes, 0
+          bind object-cache-hits, cache-hits
+          bind object-cache-misses, cache-misses
+
+      back
+        make program-compile-result
+          bind ok, passed
+          bind binary, linked.binary
+          bind assembly, full-asm
+          bind entry-symbol, linked.entry-symbol
+          bind binary-sha256, digest-hex
+          bind audit-passed, audit-ok
+          bind signature-verified, linked.signature-verified
+          bind wx-verified, linked.wx-verified
+          bind diagnostics, diagnostics
+          bind metrics, final-metrics
+          bind module-order, sorted.module-order
+          bind vectorized-functions, all-vec-results
+          bind object-artifacts, unit-artifacts
+          bind object-manifest
+            make some
+              bind value, manifest
+
+# Check whether any non-final unit declares a top-level `let`
+# binding that downstream modules may read directly as a global
+# slot (those cross-unit global reads fall back to merged
+# lowering until cross-object global-slot descriptors are
+# materialized).
+task units-have-cross-unit-top-level-globals
+  mark private
+  take ordered-units, like list, like program-source-unit
+  like boolean
+
+  case is-maximum(ordered-units.length, 1)
+    back false
+
+  firm check-limit, subtract(ordered-units.length, 1)
+  flex idx, 0
+
+  walk case, is-below(idx, check-limit)
+    fall subtract(check-limit, idx)
+
+    firm unit, ordered-units.get(idx)
+
+    walk unit.statements
+      take stmt
+
+      sift stmt
+        case let
+          back true
+        miss
+          turn next
+
+    save idx, add(idx, 1)
+
+  back false
+
 # Compile a multi-module Term 4.0 program
 # (`list<program-source-unit>`) end to end through parsing,
 # closure/template lowering, Region-SSA TIR, loop optimization +
@@ -6657,13 +9418,35 @@ task compile-program-units, mark roam
 
   case is-equal(units.length, 0)
     diagnostics.push('cannot compile empty program unit list')
-    back make-program-error(diagnostics, 0, empty-order)
+
+    back
+      make-program-error
+        bind diagnostics, diagnostics
+        bind module-count, 0
+        bind module-order, empty-order
 
   firm sorted, sort-program-units-topologically(units)
 
   case not(sorted.ok)
     back
       make-program-error sorted.diagnostics, units.length, sorted.module-order
+
+  # Multi-unit incremental relocatable `.o` path (skips codegen
+  # on content-hash hits while preserving the single-unit fast
+  # path when `units.length == 1`).
+  firm use-per-unit-objects
+    and
+      is-above(units.length, 1)
+      options.enable-object-cache
+      not(options.hot-patch-slots)
+      not(units-have-cross-unit-top-level-globals(sorted.ordered-units))
+
+  case use-per-unit-objects
+    back
+      compile-program-units-via-objects
+        bind sorted, sorted
+        bind options, options
+        bind start-nanoseconds, start-nanoseconds
 
   firm merged-res
     merge-ordered-unit-statements sorted.ordered-units

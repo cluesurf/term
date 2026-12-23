@@ -172,8 +172,20 @@ load ../cask/toolchain
 load ../bundle/bundling
   find bundle-options, name bundle-asked
   find build-bundle
+  find transform-options
+  find transform-code
   find bundle-note
   find notes-said
+
+load @term/compiler/compile/typescript-modules
+  find typescript-esm-module
+  find plan-typescript-esm-from-units
+
+load @term/compiler/compile/swift-package
+  find plan-swift-package-workspace
+
+load @term/compiler/compile/kotlin-package
+  find plan-kotlin-gradle-workspace
 
 load ./native-value
   find is-error-line
@@ -277,6 +289,8 @@ form native-build-ask
   link unit-main, like text, fall ''
   link unit-edges, like list, like module-edge
     fall make list
+  link monolith, like boolean
+    fall false
 
 form rust-build-ask
   link source, like text
@@ -826,11 +840,11 @@ task parse-positive-integer, mark private
   back accumulator
 
 # Target coalesced Rust workspace crate count from
-# `TERM_RUST_CRATE_TARGET` (default 24, clamped to 1..64).
+# `TERM_RUST_CRATE_TARGET` (default 40, clamped to 1..64).
 task rust-crate-target
   like number
 
-  firm parsed, parse-positive-integer(variable-or('TERM_RUST_CRATE_TARGET', ''), 24)
+  firm parsed, parse-positive-integer(variable-or('TERM_RUST_CRATE_TARGET', ''), 40)
 
   fork test, is-below(parsed, 1)
     hold back 1
@@ -1797,6 +1811,8 @@ form shared-shim-split
   link main-body, like text
   link first-blocking-line, like text
     fall ''
+  link has-raise-codec, like boolean
+    fall false
 
 task is-compiler-runtime-item-line
   take trimmed, like text
@@ -1836,6 +1852,12 @@ task is-main-entry-glue-line, mark private
       starts-with(trimmed, 'fn term_melt_raise(')
       starts-with(trimmed, 'pub fn term_fill_raise(')
       starts-with(trimmed, 'fn term_fill_raise(')
+      starts-with(trimmed, 'pub fn __term_raise_parts(')
+      starts-with(trimmed, 'fn __term_raise_parts(')
+      starts-with(trimmed, 'pub fn __term_fill_raise_at(')
+      starts-with(trimmed, 'fn __term_fill_raise_at(')
+      starts-with(trimmed, 'pub fn __term_raise_build(')
+      starts-with(trimmed, 'fn __term_raise_build(')
       starts-with(trimmed, 'pub fn __raise_fill_')
       starts-with(trimmed, 'fn __raise_fill_')
       starts-with(trimmed, 'pub fn __raise_melt_')
@@ -1961,6 +1983,66 @@ task worker-dispatch-shim-bridge, mark private
           }
       }
 
+task raise-codec-shim-bridge, mark private
+  like text
+
+  back
+    text
+      #[allow(dead_code)]
+      static __TERM_RAISE_MELT_FN: std::sync::OnceLock<fn(&TermException) -> Box<dyn std::any::Any>> = std::sync::OnceLock::new();
+      #[allow(dead_code)]
+      static __TERM_RAISE_FILL_FN: std::sync::OnceLock<fn(Box<dyn std::any::Any>) -> Result<TermException, TermException>> = std::sync::OnceLock::new();
+      #[allow(dead_code)]
+      pub fn __term_register_raise_codec(melt: fn(&TermException) -> Box<dyn std::any::Any>, fill: fn(Box<dyn std::any::Any>) -> Result<TermException, TermException>) \{
+          let _ = __TERM_RAISE_MELT_FN.set(melt);
+          let _ = __TERM_RAISE_FILL_FN.set(fill);
+      \}
+      #[allow(dead_code)]
+      pub fn __term_melt_raise_any(raised: &TermException) -> Box<dyn std::any::Any> \{
+          match __TERM_RAISE_MELT_FN.get() \{
+              Some(dispatch) => dispatch(raised),
+              None => panic!("term raise melt codec not registered"),
+          \}
+      \}
+      #[allow(dead_code)]
+      pub fn __term_fill_raise_any(value: Box<dyn std::any::Any>) -> Result<TermException, TermException> \{
+          match __TERM_RAISE_FILL_FN.get() \{
+              Some(dispatch) => dispatch(value),
+              None => Err(term_fail("term raise fill codec not registered")),
+          \}
+      \}
+
+task raise-codec-data-bridge, mark private
+  like text
+
+  back
+    text
+      #[allow(dead_code)]
+      pub fn term_melt_raise(raised: &TermException) -> Data \{
+          *__term_melt_raise_any(raised).downcast::<Data>().expect("term raise melt returned non-Data")
+      \}
+      #[allow(dead_code)]
+      pub fn term_fill_raise(value: Data) -> Result<TermException, TermException> \{
+          __term_fill_raise_any(Box::new(value))
+      \}
+
+task raise-codec-main-trampolines, mark private
+  like text
+
+  back
+    text
+      #[allow(dead_code)]
+      fn __term_melt_raise_box(raised: &TermException) -> Box<dyn std::any::Any> \{
+          Box::new(__term_melt_raise_main(raised))
+      \}
+      #[allow(dead_code)]
+      fn __term_fill_raise_box(value: Box<dyn std::any::Any>) -> Result<TermException, TermException> \{
+          match value.downcast::<Data>() \{
+              Ok(data) => __term_fill_raise_main(*data),
+              Err(_) => Err(term_fail("invalid raise codec payload")),
+          \}
+      \}
+
 task first-non-empty-trimmed-line, mark private
   take block-text, like text
   like text
@@ -1992,6 +2074,7 @@ task split-shared-body-shims
   flex brace-depth, 0
   flex has-blocking-code, false
   flex has-worker-dispatch, false
+  flex has-raise-codec, false
   flex first-blocking-line, ''
 
   walk split(shared-body, '\n')
@@ -2083,6 +2166,24 @@ task split-shared-body-shims
 
           turn next
 
+        case is-main-entry-glue-line(trimmed)
+          walk pending-attributes
+            take attr, like text
+            main-lines.push(attr)
+
+          save pending-attributes, make list
+
+          case or(starts-with(trimmed, 'fn term_melt_raise('), starts-with(trimmed, 'pub fn term_melt_raise('))
+            save has-raise-codec, true
+
+          main-lines.push(line)
+          save brace-depth, add(brace-depth, delta)
+
+          case is-below(brace-depth, 0)
+            save brace-depth, 0
+
+          turn next
+
         case is-compiler-runtime-item-line(trimmed)
           firm is-worker-dispatch, text-holds(trimmed, 'fn __term_worker_run(')
 
@@ -2127,15 +2228,6 @@ task split-shared-body-shims
 
         save pending-attributes, make list
 
-        case is-main-entry-glue-line(trimmed)
-          main-lines.push(line)
-          save brace-depth, add(brace-depth, delta)
-
-          case is-below(brace-depth, 0)
-            save brace-depth, 0
-
-          turn next
-
         case is-top-level-code-item-line(trimmed)
           save has-blocking-code, true
 
@@ -2164,6 +2256,9 @@ task split-shared-body-shims
   case has-worker-dispatch
     shim-blocks.push(worker-dispatch-shim-bridge())
 
+  case has-raise-codec
+    shim-blocks.push(raise-codec-shim-bridge())
+
   back
     make shared-shim-split
       bind has-shims, is-above(shim-blocks.length, 0)
@@ -2172,6 +2267,7 @@ task split-shared-body-shims
       bind shims-source, join(shim-blocks, '\n\n')
       bind main-body, join(main-lines, '\n')
       bind first-blocking-line, first-blocking-line
+      bind has-raise-codec, has-raise-codec
 
 # Insert `import-block` immediately after any leading `#![...]`
 # inner attributes in a Rust crate source.
@@ -2684,14 +2780,10 @@ task is-synthetic-rust-symbol, mark private
       starts-with(symbol, '__fill_')
       starts-with(symbol, '__melt_')
       starts-with(symbol, '__inspect_')
-      starts-with(symbol, '__raise_fill_')
-      starts-with(symbol, '__raise_melt_')
       starts-with(symbol, '__term_')
       starts-with(symbol, 'term_split_')
       starts-with(symbol, 'term_open_')
       starts-with(symbol, 'term_box_')
-      is-equal(symbol, 'term_melt_raise')
-      is-equal(symbol, 'term_fill_raise')
       starts-with(symbol, 'Host')
       is-equal(symbol, 'Data')
       is-equal(symbol, 'DataEntry')
@@ -2700,33 +2792,11 @@ task is-synthetic-rust-symbol, mark private
       is-equal(symbol, 'show_decimal')
       is-equal(symbol, 'show_flag')
 
-task declared-unit-type-symbol, mark private
-  take trimmed, like text
-  like text
-
-  flex rest, trimmed
-
-  fork
-    case starts-with(rest, 'pub(crate) ')
-      save rest, substring(rest, 11, rune-count(rest))
-    case starts-with(rest, 'pub(super) ')
-      save rest, substring(rest, 11, rune-count(rest))
-    case starts-with(rest, 'pub ')
-      save rest, substring(rest, 4, rune-count(rest))
-
-  case starts-with(rest, 'struct ')
-    back leading-rust-ident(substring(rest, 7, rune-count(rest)))
-
-  case starts-with(rest, 'enum ')
-    back leading-rust-ident(substring(rest, 5, rune-count(rest)))
-
-  back ''
-
 # Augment semantic `unit-edges` with cross-unit dependencies
 # introduced during Rust lowering (box reuse pools, form
-# fill/melt/inspect walkers, parallel preludes, host structs,
-# and exception codecs) without adding lexical false positives
-# from ordinary local variables or field names.
+# fill/melt/inspect walkers, parallel preludes, and host structs)
+# without adding lexical false positives or exception-codec hub
+# cycles.
 task augment-semantic-unit-edges, mark private
   take ordered-units, like unit-files
   take semantic-edges, like list, like module-edge
@@ -2737,22 +2807,13 @@ task augment-semantic-unit-edges, mark private
       like text
       like text
     make hash
-  firm type-owner
-    like hash
-      like text
-      like text
-    make hash
   flex has-synthetic-owners, false
-  flex has-raise-codec, false
 
   walk ordered-units.files
     take entry, like file-text
 
     case is-equal(entry.name, ordered-units.main)
       turn next
-
-    case text-holds(entry.text, 'fn term_melt_raise(')
-      save has-raise-codec, true
 
     walk split(entry.text, '\n')
       take line, like text
@@ -2773,12 +2834,16 @@ task augment-semantic-unit-edges, mark private
           save synthetic-owner.{symbol}, entry.name
           save has-synthetic-owners, true
 
-      firm type-symbol, declared-unit-type-symbol(trimmed)
+  case synthetic-owner.has('Data')
+    firm data-unit-owner, synthetic-owner.get('Data')
 
-      case and(is-unequal(type-symbol, ''), not(type-owner.has(type-symbol)))
-        save type-owner.{type-symbol}, entry.name
+    case not(synthetic-owner.has('term_melt_raise'))
+      synthetic-owner.set('term_melt_raise', data-unit-owner)
 
-  case and(not(has-synthetic-owners), not(has-raise-codec))
+    case not(synthetic-owner.has('term_fill_raise'))
+      synthetic-owner.set('term_fill_raise', data-unit-owner)
+
+  case not(has-synthetic-owners)
     back semantic-edges
 
   firm edges, like list, like module-edge
@@ -2803,7 +2868,6 @@ task augment-semantic-unit-edges, mark private
     case is-equal(entry.name, ordered-units.main)
       turn next
 
-    firm is-raise-codec-unit, text-holds(entry.text, 'fn term_melt_raise(')
     firm scanned, scan-rust-code-identifiers-joined(entry.text)
 
     case is-equal(scanned, '')
@@ -2814,20 +2878,6 @@ task augment-semantic-unit-edges, mark private
 
       case synthetic-owner.has(token)
         firm target-file, synthetic-owner.get(token)
-
-        case is-unequal(target-file, entry.name)
-          firm edge-key, '{entry.name}->{target-file}'
-
-          case not(seen.has(edge-key))
-            save seen.{edge-key}, true
-
-            edges.push
-              make module-edge
-                bind from, entry.name
-                bind to, target-file
-
-      case and(is-raise-codec-unit, type-owner.has(token))
-        firm target-file, type-owner.get(token)
 
         case is-unequal(target-file, entry.name)
           firm edge-key, '{entry.name}->{target-file}'
@@ -3480,6 +3530,349 @@ task collect-active-host-link-flags, mark private
 
   back collect-host-link-flags(entries, target-operating-system)
 
+# Write every planned workspace file under `workspace-root`,
+# creating intermediate directories and preserving mtimes when
+# bytes are unchanged.
+task write-workspace-files, mark private
+  take workspace-root, like text
+  take files, like list, like file-text
+
+  make-folder(workspace-root)
+
+  walk files
+    take entry, like file-text
+    firm destination, path-join(workspace-root, entry.name)
+    make-folder(path-directory(destination))
+    write-text-if-changed(destination, entry.text)
+
+task is-planned-typescript-esm-units, mark private
+  take ordered-unit-files, like list, like list, like text
+  like boolean
+
+  walk ordered-unit-files
+    take pair, like list, like text
+
+    case is-above(pair.length, 0)
+      firm file-name, pair.get(0)
+
+      case or(is-equal(file-name, 'dist/package.json'), ends-with(file-name, '/package.json'))
+        back true
+
+  back false
+
+task find-esm-entry-module-path, mark private
+  take planned-files, like list, like file-text
+  take preferred-main, like text
+  take entry, like text
+  like text
+
+  firm function-marker, 'function {entry}('
+
+  case and(is-unequal(preferred-main, ''), ends-with(preferred-main, '.mjs'))
+    walk planned-files
+      take entry-file, like file-text
+
+      case and(is-equal(entry-file.name, preferred-main), text-holds(entry-file.text, function-marker))
+        back entry-file.name
+
+  flex fallback-module, ''
+
+  walk planned-files
+    take entry-file, like file-text
+    firm is-user-module
+      and
+        ends-with(entry-file.name, '.mjs')
+        not(ends-with(entry-file.name, '/_runtime/index.mjs'))
+        is-unequal(entry-file.name, '_runtime/index.mjs')
+
+    case is-user-module
+      case is-equal(fallback-module, '')
+        save fallback-module, entry-file.name
+
+      case text-holds(entry-file.text, function-marker)
+        back entry-file.name
+
+  case and(is-unequal(preferred-main, ''), ends-with(preferred-main, '.mjs'))
+    back preferred-main
+
+  back fallback-module
+
+# Materialize a clean multi-module TypeScript ESM output tree
+# (`dist/<deck>/<path>.mjs`, `.d.ts`, once-emitted
+# `dist/_runtime/index.mjs`, and `dist/package.json`), strip
+# TypeScript types per `.mjs` module without bundling, and write
+# a thin ESM entry runner `{stem}.mjs`.
+task build-node-esm-units, mark private
+  take folder, like text
+  take stem, like text
+  take name, like text
+  take entry, like text
+  take combined-source, like text
+  take unit-main, like text
+  take ordered-unit-files, like list, like list, like text
+  take unit-edges, like list, like module-edge
+  like built
+
+  flex planned-files, like list, like file-text
+    make list
+  flex preferred-main, unit-main
+
+  fork
+    case is-planned-typescript-esm-units(ordered-unit-files)
+      walk ordered-unit-files
+        take pair, like list, like text
+
+        case is-minimum(pair.length, 2)
+          planned-files.push
+            make file-text
+              bind name, pair.get(0)
+              bind text, pair.get(1)
+    miss
+      firm raw-units, unit-files-from-pairs(unit-main, ordered-unit-files)
+      firm esm-tree
+        plan-typescript-esm-from-units
+          bind units, raw-units
+          bind edges, unit-edges
+          bind output-root, 'dist'
+          bind package-name, binary-of(name)
+
+      save planned-files, esm-tree.files
+
+      walk esm-tree.modules
+        take planned-module, like typescript-esm-module
+
+        case is-equal(planned-module.source-file, unit-main)
+          save preferred-main, planned-module.module-path
+
+  firm entry-module-path
+    find-esm-entry-module-path
+      bind planned-files, planned-files
+      bind preferred-main, preferred-main
+      bind entry, entry
+
+  case is-equal(entry-module-path, '')
+    back refused-build('could not locate an ESM entry module for `{entry}`')
+
+  flex runtime-module-path, ''
+  flex runtime-module-source, ''
+
+  walk planned-files
+    take planned-file, like file-text
+    firm destination, path-join(folder, planned-file.name)
+    make-folder(path-directory(destination))
+
+    case or(is-equal(planned-file.name, '_runtime/index.mjs'), ends-with(planned-file.name, '/_runtime/index.mjs'))
+      save runtime-module-path, planned-file.name
+      save runtime-module-source, planned-file.text
+
+    flex disk-content, planned-file.text
+
+    case ends-with(planned-file.name, '.mjs')
+      firm transform-request, transform-options(planned-file.text, 'ts')
+      save transform-request.format, 'esm'
+      save transform-request.entry-name, planned-file.name
+      firm transformed, transform-code(transform-request)
+
+      case not(transformed.ok)
+        back refused-build(unit-slice(notes-said(transformed.notes), 4000))
+
+      save disk-content, transformed.code
+
+    write-text-if-changed(destination, disk-content)
+
+  firm main-body
+    native-main
+      bind backend, 'node'
+      bind emitted, combined-source
+      bind entry, entry
+      bind threads, true
+  flex runner-lines, like list, like text
+    make list
+
+  runner-lines.push('import \{ {entry} \} from \'./{entry-module-path}\';')
+
+  case and(is-unequal(runtime-module-path, ''), text-holds(runtime-module-source, '__termUnhandled'))
+    runner-lines.push('import \{ __termUnhandled \} from \'./{runtime-module-path}\';')
+
+  runner-lines.push(main-body)
+
+  firm artifact, '{stem}.mjs'
+  firm runner-request, transform-options(runner-lines.join('\n'), 'ts')
+  save runner-request.format, 'esm'
+  save runner-request.entry-name, artifact
+  firm runner-transformed, transform-code(runner-request)
+
+  case not(runner-transformed.ok)
+    back refused-build(unit-slice(notes-said(runner-transformed.notes), 4000))
+
+  write-text-if-changed(artifact, runner-transformed.code)
+
+  flex command, like list, like text
+    make list
+  command.push(node-executable())
+  command.push(artifact)
+
+  back built-ok(command, artifact)
+
+task count-swift-user-units, mark private
+  take ordered-unit-files, like list, like list, like text
+  like number
+
+  flex user-count, 0
+
+  walk ordered-unit-files
+    take pair, like list, like text
+
+    case is-above(pair.length, 0)
+      firm lowered, trim(pair.get(0)).to-lower-case()
+      firm is-runtime-file
+        or
+          is-equal(lowered, 'term.swift')
+          is-equal(lowered, 'runtime.swift')
+          ends-with(lowered, '/term.swift')
+
+      case not(is-runtime-file)
+        save user-count, add(user-count, 1)
+
+  back user-count
+
+# Materialize a multi-target SwiftPM package workspace
+# (`Package.swift` + `Sources/<Target>/<Path>.swift`) via
+# `plan-swift-package-workspace`. Compiles via `swift build` when
+# `TERM_SWIFT_PACKAGE_BUILD=1` is requested and `swift` is
+# installed; otherwise returns `none` so callers can fall back to
+# flat `swiftc`.
+task build-swift-multi-target-package, mark private
+  take stem, like text
+  take package-name, like text
+  take swift-units, like unit-files
+  take unit-edges, like list, like module-edge
+  take main-source, like text
+  take unoptimized, like boolean
+  like maybe, like built
+
+  firm workspace
+    plan-swift-package-workspace
+      bind units, swift-units
+      bind edges, unit-edges
+      bind package-name, package-name
+      bind main-source, main-source
+      bind target-limit, 16
+  firm package-directory, '{stem}-swiftpm'
+
+  write-workspace-files(package-directory, workspace.files)
+
+  case or(not(cargo-flag-enabled('TERM_SWIFT_PACKAGE_BUILD')), not(have('swift')))
+    back make none
+
+  firm cache
+    variable-or 'TERM_NATIVE_CACHE'
+      path-join(variable-or('TMPDIR', known-directory('temporary')), 'term-native')
+
+  make-folder(cache)
+
+  firm scratch, path-join(path-join(resolve-real(cache), 'swift'), 'programs')
+  flex swift-configuration, 'release'
+
+  case unoptimized
+    save swift-configuration, 'debug'
+
+  flex swift-arguments, like list, like text
+    make list
+
+  swift-arguments.push('build')
+  swift-arguments.push('--package-path')
+  swift-arguments.push(package-directory)
+  swift-arguments.push('--scratch-path')
+  swift-arguments.push(scratch)
+  swift-arguments.push('-c')
+  swift-arguments.push(swift-configuration)
+  swift-arguments.push('--product')
+  swift-arguments.push(workspace.executable-name)
+
+  firm failed
+    run-tool
+      bind command, 'swift'
+      bind args, swift-arguments
+      bind cwd, ''
+
+  case is-unequal(failed, '')
+    back make some, refused-build(failed)
+
+  install-binary-atomic
+    bind from, path-join(path-join(scratch, swift-configuration), workspace.executable-name)
+    bind dest, stem
+    bind is-windows, false
+
+  flex command, like list, like text
+    make list
+  command.push(stem)
+
+  back make some, built-ok(command, stem)
+
+# Materialize a multi-module Gradle Kotlin workspace
+# (`settings.gradle.kts`, `build.gradle.kts`, and
+# `<subproject>/src/main/kotlin/term/<deck>/<subpath>/<Module>.kt`)
+# via `plan-kotlin-gradle-workspace`. Builds via `gradle` when
+# `TERM_KOTLIN_GRADLE_BUILD=1` is requested and `gradle` is
+# installed; otherwise returns `none` so callers compile
+# seamlessly via `kotlinc`.
+task build-kotlin-gradle-package, mark private
+  take stem, like text
+  take project-name, like text
+  take kotlin-units, like unit-files
+  take unit-edges, like list, like module-edge
+  take main-source, like text
+  like maybe, like built
+
+  firm workspace
+    plan-kotlin-gradle-workspace
+      bind units, kotlin-units
+      bind edges, unit-edges
+      bind project-name, project-name
+      bind main-source, main-source
+      bind module-limit, 16
+  firm gradle-directory, '{stem}-gradle'
+
+  write-workspace-files(gradle-directory, workspace.files)
+
+  case or(not(cargo-flag-enabled('TERM_KOTLIN_GRADLE_BUILD')), not(have('gradle')))
+    back make none
+
+  flex gradle-arguments, like list, like text
+    make list
+
+  gradle-arguments.push('--quiet')
+  gradle-arguments.push(':term-app:installDist')
+
+  firm failed
+    run-tool
+      bind command, 'gradle'
+      bind args, gradle-arguments
+      bind cwd, gradle-directory
+
+  case is-unequal(failed, '')
+    back make some, refused-build(failed)
+
+  flex launcher-name, 'term-app'
+
+  case is-equal(read-platform(), 'win32')
+    save launcher-name, 'term-app.bat'
+
+  firm launcher
+    path-join
+      path-join(path-join(path-join(path-join(gradle-directory, 'term-app'), 'build'), 'install'), 'term-app')
+      path-join('bin', launcher-name)
+
+  case path-exists(launcher)
+    flex command, like list, like text
+      make list
+    command.push(launcher)
+
+    back make some, built-ok(command, launcher)
+
+  back make none
+
 # build `source` (the emitted program, prelude and all, no main)
 # for `target` into `folder`, as `name`
 task build-native
@@ -3565,6 +3958,18 @@ task build-native-typed
 
   fork test, is-equal(target, 'node')
     hold
+      case and(has-units, not(input.monolith))
+        back
+          build-node-esm-units
+            bind folder, folder
+            bind stem, stem
+            bind name, input.name
+            bind entry, entry
+            bind combined-source, combined-source
+            bind unit-main, input.unit-main
+            bind ordered-unit-files, ordered-unit-files
+            bind unit-edges, input.unit-edges
+
       firm file, '{stem}.ts'
       firm main, native-main('node', source, entry, true)
 
@@ -3620,7 +4025,7 @@ task build-native-typed
       firm stdlib-cargo-toml, cargo-toml-text()
       firm crates, crates-named(crate-scan, stdlib-cargo-toml)
       firm locked-mode, cargo-flag-enabled('TERM_CARGO_LOCKED')
-      firm single-crate-mode, cargo-flag-enabled('TERM_RUST_SINGLE_CRATE')
+      firm single-crate-mode, or(input.monolith, cargo-flag-enabled('TERM_RUST_SINGLE_CRATE'))
       firm force-multi-crate, cargo-flag-enabled('TERM_RUST_MULTI_CRATE')
       firm use-workspace-runtime, and(not(locked-mode), not(single-crate-mode))
       firm use-external-runtime, and(is-fast-profile, not(emit-only))
@@ -3772,6 +4177,7 @@ task build-native-typed
                       dep-lines.push 'term_shims = \{ path = "term_shims" \}'
 
                     firm sorted-crates, sort-scc-crates(multi-layout.crates)
+                    flex emitted-raise-bridge, false
 
                     walk sorted-crates
                       take component, like rust-scc-crate
@@ -3781,9 +4187,18 @@ task build-native-typed
 
                       make-folder(crate-source-directory)
 
+                      flex component-scan-parts, like list, like text
+                        make list
+                      component-scan-parts.push(component.source)
+
+                      walk component.files
+                        take module-entry, like file-text
+                        component-scan-parts.push(module-entry.text)
+
+                      firm component-combined-source, join(component-scan-parts, '\n')
                       firm component-external
                         lean-crates
-                          crates-named(component.source, stdlib-cargo-toml)
+                          crates-named(component-combined-source, stdlib-cargo-toml)
                       firm member-manifest
                         multi-crate-member-manifest
                           bind component, component
@@ -3800,12 +4215,36 @@ task build-native-typed
                             bind source, component-lib-source
                             bind import-block, '#[allow(unused_imports)]\npub use term_shims::*;'
 
+                      firm defines-data-enum
+                        or
+                          text-holds(component-combined-source, 'pub enum Data \{')
+                          text-holds(component-combined-source, 'enum Data \{')
+
+                      case
+                        and
+                          uses-shims
+                          shim-split.has-raise-codec
+                          not(emitted-raise-bridge)
+                          defines-data-enum
+
+                        save component-lib-source
+                          '{component-lib-source}\n{raise-codec-data-bridge()}\n'
+                        save emitted-raise-bridge, true
+
                       write-text-if-changed
                         path-join(crate-directory, 'Cargo.toml')
                         member-manifest
                       write-text-if-changed
                         path-join(crate-source-directory, 'lib.rs')
                         component-lib-source
+
+                      walk component.files
+                        take module-entry, like file-text
+                        firm module-disk-path
+                          path-join(crate-source-directory, module-entry.name)
+                        make-folder(path-directory(module-disk-path))
+                        write-text-if-changed(module-disk-path, module-entry.text)
+
                       dep-lines.push '{component.name} = \{ path = "{component.path}" \}'
 
                     save workspace-section
@@ -3822,8 +4261,21 @@ task build-native-typed
 
                       main-rebuilt.push('#![allow(unused_imports, dead_code, unused_variables, unused_mut)]')
 
-                      case is-unequal(trim(shim-split.main-body), '')
-                        main-rebuilt.push(shim-split.main-body)
+                      flex entry-shared-body, shim-split.main-body
+
+                      case emitted-raise-bridge
+                        save entry-shared-body
+                          entry-shared-body.replace-all('term_melt_raise(', '__term_melt_raise_main(')
+                        save entry-shared-body
+                          entry-shared-body.replace-all('map(term_melt_raise)', 'map(__term_melt_raise_main)')
+                        save entry-shared-body
+                          entry-shared-body.replace-all('term_fill_raise(', '__term_fill_raise_main(')
+
+                      case is-unequal(trim(entry-shared-body), '')
+                        main-rebuilt.push(entry-shared-body)
+
+                      case emitted-raise-bridge
+                        main-rebuilt.push(raise-codec-main-trampolines())
 
                       main-rebuilt.push('#[allow(unused_imports)]\npub use term_shims::*;')
                       main-rebuilt.push('#[allow(unused_imports)]')
@@ -3839,6 +4291,12 @@ task build-native-typed
                           replace-all main-entry-code
                             'fn main() \{'
                             'fn main() \{\n    __term_register_worker_dispatch(__term_worker_run_impl);'
+
+                      case emitted-raise-bridge
+                        save main-entry-code
+                          replace-all main-entry-code
+                            'fn main() \{'
+                            'fn main() \{\n    __term_register_raise_codec(__term_melt_raise_box, __term_fill_raise_box);'
 
                       main-rebuilt.push(main-entry-code)
                       save final-main-source, '{join(main-rebuilt, '\n\n')}\n'
@@ -4183,6 +4641,36 @@ task build-native-typed
 
       fork test, has-units
         hold
+          firm swift-user-units, count-swift-user-units(ordered-unit-files)
+          firm wants-swift-multi-target
+            and
+              not(input.monolith)
+              not(cargo-flag-enabled('TERM_SWIFT_FLAT_UNITS'))
+              is-above(swift-user-units, 1)
+
+          case wants-swift-multi-target
+            flex swift-unit-main, input.unit-main
+
+            case is-equal(swift-unit-main, '')
+              save swift-unit-main, 'Term.swift'
+
+            firm typed-swift-units, unit-files-from-pairs(swift-unit-main, ordered-unit-files)
+            firm swift-packaged
+              build-swift-multi-target-package
+                bind stem, stem
+                bind package-name, input.name
+                bind swift-units, typed-swift-units
+                bind unit-edges, input.unit-edges
+                bind main-source, 'import Foundation\n{main}\n'
+                bind unoptimized, swift-unoptimized
+
+            sift swift-packaged
+              case some
+                take built-package
+                back built-package
+              case none
+                void
+
           firm units-dir, '{stem}-units'
 
           make-folder(units-dir)
@@ -4256,6 +4744,33 @@ task build-native-typed
 
   fork test, has-units
     hold
+      firm wants-kotlin-gradle
+        and
+          not(input.monolith)
+          not(cargo-flag-enabled('TERM_KOTLIN_FLAT_UNITS'))
+
+      case wants-kotlin-gradle
+        flex kotlin-unit-main, input.unit-main
+
+        case is-equal(kotlin-unit-main, '')
+          save kotlin-unit-main, 'Term.kt'
+
+        firm typed-kotlin-units, unit-files-from-pairs(kotlin-unit-main, ordered-unit-files)
+        firm kotlin-packaged
+          build-kotlin-gradle-package
+            bind stem, stem
+            bind project-name, binary-of(input.name)
+            bind kotlin-units, typed-kotlin-units
+            bind unit-edges, input.unit-edges
+            bind main-source, '{main}\n'
+
+        sift kotlin-packaged
+          case some
+            take built-gradle
+            back built-gradle
+          case none
+            void
+
       firm units-dir, '{stem}-units'
 
       make-folder(units-dir)

@@ -1266,6 +1266,7 @@ task name-host-record
   take value, like expression
   take base, like text
   take classes, like kotlin-host-classes
+  take owner-file, like text
   like expression
   mark private
 
@@ -1280,28 +1281,34 @@ task name-host-record
       walk fields
         take field
         flex inner, field.value
-        fork test, is-anonymous-record(inner)
-          hold
+        fork
+          case is-anonymous-record(inner)
             flex nested-name, '{base}{kotlin-pascal(field.name)}'
-            flex renamed, name-host-record(inner, nested-name, classes)
+            flex renamed
+              name-host-record
+                bind value, inner
+                bind base, nested-name
+                bind classes, classes
+                bind owner-file, owner-file
 
-            push(texts, 'val {kotlin-camel(field.name)}: {nested-name}')
+            texts.push('val {kotlin-camel(field.name)}: {nested-name}')
 
             flex named-field
               make field-value
                 bind name, field.name
                 bind value, renamed
 
-            push(named-fields, named-field)
+            named-fields.push(named-field)
           miss
-            push(texts, 'val {kotlin-camel(field.name)}: {host-leaf-type(inner)}')
-            push(named-fields, field)
+            texts.push('val {kotlin-camel(field.name)}: {host-leaf-type(inner)}')
+            named-fields.push(field)
 
       save copy.name, base
       save copy.fields, named-fields
       flex defs, classes.defs
+      firm fields-text, join-with(texts, ', ')
 
-      push(defs, 'data class {base}({join-with(texts, ', ')})')
+      defs.push(mark-unit(owner-file, 'data class {base}({fields-text})'))
 
       save classes.defs, defs
 
@@ -1327,9 +1334,14 @@ task name-host-trees
         take name
         take init
 
-        fork test, is-anonymous-record(init)
-          hold
-            flex renamed, name-host-record(init, 'Host{kotlin-pascal(name)}', classes)
+        fork
+          case is-anonymous-record(init)
+            flex renamed
+              name-host-record
+                bind value, init
+                bind base, 'Host{kotlin-pascal(name)}'
+                bind classes, classes
+                bind owner-file, file-of(one)
             flex copy, kotlin-program-copy-statement(one)
 
             sift copy
@@ -1337,11 +1349,11 @@ task name-host-trees
                 save copy.init, renamed
               miss flex idle, 0
 
-            push(out, copy)
+            out.push(copy)
           miss
-            push(out, one)
+            out.push(one)
 
-      miss push(out, one)
+      miss out.push(one)
 
   back out
 
@@ -1800,46 +1812,92 @@ task trimmed
 
   back from-runes(out)
 
-# Kotlin requires every `import` at the top of the file, but a
+# `/^\s*package\s+\S/`
+task is-package-line
+  take runes, like list, like number
+  like boolean
+  mark private
+
+  flex at, 0
+
+  walk case, and(is-below(at, runes.length), is-space-code(runes.get(at)))
+    save at, add(at, 1)
+
+  case not(runes-at(runes, at, to-runes('package')))
+    back false
+
+  save at, add(at, 7)
+  flex spaces, 0
+
+  walk case, and(is-below(at, runes.length), is-space-code(runes.get(at)))
+    save at, add(at, 1)
+    save spaces, add(spaces, 1)
+
+  back
+    and
+      is-above(spaces, 0)
+      is-below(at, runes.length)
+
+# Kotlin requires every `package` declaration first and every
+# `import` immediately after it at the top of the file, but a
 # built program concatenates the runtime prelude (one or more
 # shim files, each with its own imports) with the emitted
-# program (which may also emit imports). Every `import` line
-# goes to the top, deduplicated and order-preserved, so the
-# assembled source is valid. Applied to the FINAL
-# `prelude + program` text for the kotlin target
+# program (which may also emit imports). Any `package` header
+# stays strictly above the deduplicated, order-preserved
+# `import` lines so the assembled source is valid. Applied to
+# the FINAL `prelude + program` text for the kotlin target
 task hoist-kotlin-imports
   take source, like text
   like text
 
-  flex imports, make list
-  flex seen, make hash
-  flex body, make list
+  flex package-header, ''
+  flex imports, like list, like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex body, like list, like text
+    make list
 
   walk split(source, '\n')
     take line
-    flex runes, to-runes(line)
-    fork test, is-import-line(runes)
-      hold
-        flex one, trimmed(runes)
+    firm runes, to-runes(line)
 
-        fork test, not(seen.has(one))
-          hold
-            save seen.{one}, true
+    fork
+      case is-package-line(runes)
+        case is-equal(package-header, '')
+          save package-header, trimmed(runes)
+      case is-import-line(runes)
+        firm one, trimmed(runes)
 
-            push(imports, one)
+        case not(seen.has(one))
+          seen.set(one, true)
+          imports.push(one)
       miss
-        push(body, line)
+        body.push(line)
 
-  fork test, is-above(imports.length, 0)
-    hold
-      back '{join-with(imports, '\n')}\n{join-with(body, '\n')}'
+  case or(is-unequal(package-header, ''), is-above(imports.length, 0))
+    flex sections, like list, like text
+      make list
+
+    case is-unequal(package-header, '')
+      sections.push(package-header)
+
+    case is-above(imports.length, 0)
+      sections.push(imports.join('\n'))
+
+    sections.push(body.join('\n'))
+    back sections.join('\n')
 
   back source
 
 # ---- the program ----
 # a whole program as one Kotlin file. `units` keeps each
 # module's statements marked, for the caller to write one file
-# per module (compile/unit-split.tree)
+# per module (compile/unit-split.tree). `package-name` adds a
+# `package ...` header when non-empty.
 task emit-kotlin
   take written, like list, like statement
   take wake, like list, like wake-group
@@ -1849,6 +1907,8 @@ task emit-kotlin
       take reason, like text
       like boolean
       halt failure
+  take package-name, like text
+    fall ''
   like text
 
   # a task named like a docked module is renamed, since Kotlin
@@ -2805,6 +2865,11 @@ task emit-kotlin
   # yields to the full one, and an exact repeat keeps only its
   # first appearance
   flex full-forms, make hash
+  flex form-files
+    like hash
+      like text
+      like text
+    make hash
 
   walk named-program
     take one
@@ -2814,13 +2879,17 @@ task emit-kotlin
         take name
         take fields
         take variants
-
-        fork test
+        firm is-full
           or
             is-above(fields.length, 0)
             is-above(variants.length, 0)
-          hold
-            save full-forms.{name}, true
+
+        case is-full
+          save full-forms.{name}, true
+          form-files.set(name, file-of(one))
+
+        case not(form-files.has(name))
+          form-files.set(name, file-of(one))
 
       miss flex idle, 0
 
@@ -2921,13 +2990,30 @@ task emit-kotlin
       is-above(fill-specs.length, 0)
       is-above(melt-specs.length, 0)
 
-  fork test, walks-forms
-    hold
-      push(body, kotlin-form-helpers-text())
+  case walks-forms
+    body.push(kotlin-form-helpers-text())
+    flex walker-index, 0
 
-      walk kotlin-form-walkers(fill-specs, melt-specs)
-        take walker
-        push(body, walker)
+    walk kotlin-form-walkers(fill-specs, melt-specs)
+      take walker
+      flex walker-form-name, ''
+
+      fork
+        case is-below(walker-index, fill-specs.length)
+          save walker-form-name, fill-specs.get(walker-index).form
+        miss
+          firm melt-offset, subtract(walker-index, fill-specs.length)
+
+          case is-below(melt-offset, melt-specs.length)
+            save walker-form-name, melt-specs.get(melt-offset).form
+
+      flex walker-owner, ''
+
+      case and(is-unequal(walker-form-name, ''), form-files.has(walker-form-name))
+        save walker-owner, form-files.get(walker-form-name)
+
+      body.push(mark-unit(walker-owner, walker))
+      save walker-index, add(walker-index, 1)
 
   # each reused variant's spare and the construction that
   # rebuilds it: the fields are computed by the caller as
@@ -2939,9 +3025,8 @@ task emit-kotlin
     flex key-parts, split(reuse-key, '/')
     flex label, reuse-key
 
-    fork test, is-above(key-parts.length, 1)
-      hold
-        save label, get(key-parts, 1)
+    case is-above(key-parts.length, 1)
+      save label, key-parts.get(1)
 
     flex cls, reuse-class(reuse-key, facts)
 
@@ -2956,15 +3041,14 @@ task emit-kotlin
           take field
           flex field-name, kotlin-camel(field.name)
 
-          push(params, '{field-name}: {kotlin-type-of(field.type, st, facts)}')
-          push(sets, 'held.{field-name} = {field-name}')
-          push(args, field-name)
+          params.push('{field-name}: {kotlin-type-of(field.type, st, facts)}')
+          sets.push('held.{field-name} = {field-name}')
+          args.push(field-name)
 
         flex param-text, join-with(params, ', ')
         flex arg-text, join-with(args, ', ')
         flex set-text, join-with(sets, '; ')
-
-        push body
+        firm spare-code
           text
             private val termSpare{cls}Local = ThreadLocal<{cls}?>()
             var termSpare{cls}: {cls}?
@@ -2977,6 +3061,13 @@ task emit-kotlin
                 {set-text}
                 return held
             \}
+
+        flex spare-owner, ''
+
+        case form-files.has(reused.form)
+          save spare-owner, form-files.get(reused.form)
+
+        body.push(mark-unit(spare-owner, spare-code))
 
       case none
         flex idle, 0
@@ -3065,12 +3156,17 @@ task emit-kotlin
 
   # the walkers a lowered `inspect` wrote, one per form it met
   # (term/base-v1 decision 001)
-  walk facts.inspect-walkers.values()
-    take walker
+  walk facts.inspect-walkers.keys()
+    take inspect-key
+    firm walker, facts.inspect-walkers.get(inspect-key)
 
-    fork test, is-unequal(walker, '')
-      hold
-        push(body, walker)
+    case is-unequal(walker, '')
+      flex inspect-owner, ''
+
+      case and(is-unequal(inspect-key, ''), form-files.has(inspect-key))
+        save inspect-owner, form-files.get(inspect-key)
+
+      body.push(mark-unit(inspect-owner, walker))
 
   # the worker entries by name, for a program that docks the
   # worker runtime, which calls them (ruling 1747)
@@ -3175,31 +3271,42 @@ task emit-kotlin
 
   # with `units`, each module's statements still marked, for the
   # caller to write one file per module
-  fork test, units
-    hold
-      flex parts, make list
-      walk imports
-        take one
-        push(parts, one)
+  case units
+    flex parts, make list
 
-      walk prelude
-        take one
-        push(parts, one)
+    case is-unequal(package-name, '')
+      parts.push('package {package-name}')
 
-      walk body
-        take one
-        push(parts, one)
+    walk imports
+      take one
+      parts.push(one)
 
-      walk wake-parts
-        take one
-        push(parts, one)
+    walk prelude
+      take one
+      parts.push(one)
 
-      flex marked-text, '{join-with(parts, '\n\n')}\n'
-      flex marked-formatted, format-unit-marked-code(marked-text, 96, false, 4)
+    walk body
+      take one
+      parts.push(one)
 
-      back render-document-file(verbatim-document(marked-formatted), 96, 4).text
+    walk wake-parts
+      take one
+      parts.push(one)
+
+    firm marked-text, '{join-with(parts, '\n\n')}\n'
+    firm marked-formatted
+      format-unit-marked-code
+        bind code, marked-text
+        bind max-width, 96
+        bind single-quotes-strings, false
+        bind indent-width, 4
+
+    back render-document-file(verbatim-document(marked-formatted), 96, 4).text
 
   flex plan, make-emission-plan('kotlin', kotlin-target(), 96)
+
+  case is-unequal(package-name, '')
+    add-plan-directive(plan, 'package {package-name}')
 
   walk imports
     take one
