@@ -2113,13 +2113,18 @@ task collect-mentioned-names-in-statement
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
       collect-mentioned-names-in-block(body, out)
 
-      sift catch
+      walk catches
+        take clause
+        collect-mentioned-names-in-block(clause.body, out)
+
+      sift finally
         case some
-          take clause
-          collect-mentioned-names-in-block(clause.body, out)
+          take finally-body
+          collect-mentioned-names-in-block(finally-body, out)
         case none
           back
 
@@ -2443,15 +2448,22 @@ task statement-mentions-name
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
 
       case block-mentions-name(body, target)
         back true
 
-      sift catch
+      walk catches
+        take clause
+
+        case block-mentions-name(clause.body, target)
+          back true
+
+      sift finally
         case some
-          take clause
-          back block-mentions-name(clause.body, target)
+          take finally-body
+          back block-mentions-name(finally-body, target)
         case none
           back false
 
@@ -2789,15 +2801,22 @@ task statement-may-create-local-loan
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
 
       case body-may-create-local-loan(body)
         back true
 
-      sift catch
+      walk catches
+        take clause
+
+        case body-may-create-local-loan(clause.body)
+          back true
+
+      sift finally
         case some
-          take clause
-          back body-may-create-local-loan(clause.body)
+          take finally-body
+          back body-may-create-local-loan(finally-body)
         case none
           back false
 
@@ -7008,30 +7027,51 @@ task spend-statement
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
       take span, name guard-span
-      flex body-live-after, live-after
+      flex catch-live-after, live-after
 
       case walk-in.has-local-loans
-        sift catch
+        sift finally
           case some
-            take clause
-            flex catch-names, make name-set, bind items, make hash
+            take finally-body
+            flex finally-names
+              make name-set
+                bind items, make hash
 
-            collect-mentioned-names-in-block(clause.body, catch-names)
+            collect-mentioned-names-in-block(finally-body, finally-names)
 
-            flex merged-live, clone-bool-hash(live-after)
+            flex merged-finally-live, clone-bool-hash(live-after)
 
-            walk catch-names.items.keys()
+            walk finally-names.items.keys()
               take candidate
+              merged-finally-live.set(candidate, true)
 
-              case is-unequal(candidate, clause.name)
-                merged-live.set(candidate, true)
-
-            save body-live-after, merged-live
-
+            save catch-live-after, merged-finally-live
           case none
-            save body-live-after, body-live-after
+            save catch-live-after, catch-live-after
+
+      flex body-live-after, catch-live-after
+
+      case and(walk-in.has-local-loans, is-above(catches.length, 0))
+        flex merged-live, clone-bool-hash(catch-live-after)
+
+        walk catches
+          take clause
+          flex catch-names
+            make name-set
+              bind items, make hash
+
+          collect-mentioned-names-in-block(clause.body, catch-names)
+
+          walk catch-names.items.keys()
+            take candidate
+
+            case is-unequal(candidate, clause.name)
+              merged-live.set(candidate, true)
+
+        save body-live-after, merged-live
 
       flex outer-names, make hash
 
@@ -7059,33 +7099,86 @@ task spend-statement
           tried
           throw-collector.snapshots
           guard-span
+      flex arms, make list
 
-      sift catch
-        case some
-          take clause
+      arms.push(tried)
 
-          # the handler runs after any throwing point in the
-          # body: affine values consumed by the body may be
-          # gone, while pre-guard strict linear values not
-          # guaranteed consumed before the throw remain unspent
-          # for the catch
-          flex handler, bind-fresh(handler-start, clause.name, depth)
-          save handler, spend-block(walk-in, handler, clause.body, depth, live-after)
-          flex arms, make list
+      fork
+        case is-above(catches.length, 0)
+          walk catches
+            take clause
 
-          arms.push(tried)
-          arms.push(handler)
+            # the handler runs after any throwing point in the
+            # body: affine values consumed by the body may be
+            # gone, while pre-guard strict linear values not
+            # guaranteed consumed before the throw remain unspent
+            # for the catch
+            flex handler, handler-start
 
-          back join-paths-checked(walk-in, arms, at, guard-span)
+            case is-present(clause.name)
+              save handler
+                bind-fresh
+                  bind path, handler-start
+                  bind name, clause.name
+                  bind depth, depth
 
-        case none
-          flex arms, make list
-          arms.push(tried)
-
+            save handler
+              spend-block
+                bind walk-in, walk-in
+                bind path, handler
+                bind statements, clause.body
+                bind depth, depth
+                bind live-after, catch-live-after
+            arms.push(handler)
+        miss
           case is-above(throw-collector.snapshots.length, 0)
             arms.push(handler-start)
 
-          back join-paths-checked(walk-in, arms, at, guard-span)
+      flex after-try
+        join-paths-checked
+          bind walk-in, walk-in
+          bind arms, arms
+          bind before, at
+          bind branch-span, guard-span
+
+      sift finally
+        case some
+          take finally-body
+
+          fork
+            case after-try.dead
+              flex revived
+                make sole-path
+                  bind dead, false
+                  bind vars, after-try.vars
+                  bind has-last, false
+                  bind has-loan, after-try.has-loan
+                  bind last-oneshot, false
+                  bind last-linear, false
+                  bind last-loan-of, ''
+                  bind last-loan-owners, make list
+                  bind last-loan-mutable, false
+                  bind last-loan-span, make none
+                  bind last-sort, ''
+              flex after-finally
+                spend-block
+                  bind walk-in, walk-in
+                  bind path, revived
+                  bind statements, finally-body
+                  bind depth, depth
+                  bind live-after, live-after
+
+              back ended(after-finally)
+            miss
+              back
+                spend-block
+                  bind walk-in, walk-in
+                  bind path, after-try
+                  bind statements, finally-body
+                  bind depth, depth
+                  bind live-after, live-after
+        case none
+          back after-try
 
     case function
       take name, name fn-name
@@ -7419,16 +7512,29 @@ task collect-free-variables-in-block
 
       case guard
         take body
-        take catch
+        take catches
+        take finally
         collect-free-variables-in-block(body, scope, collector)
 
-        sift catch
-          case some
-            take clause
-            flex catch-scope, clone-bool-hash(scope)
+        walk catches
+          take clause
+          flex catch-scope, clone-bool-hash(scope)
+
+          case is-present(clause.name)
             save catch-scope.{clause.name}, true
 
-            collect-free-variables-in-block(clause.body, catch-scope, collector)
+          collect-free-variables-in-block
+            bind statements, clause.body
+            bind bound-in, catch-scope
+            bind collector, collector
+
+        sift finally
+          case some
+            take finally-body
+            collect-free-variables-in-block
+              bind statements, finally-body
+              bind bound-in, scope
+              bind collector, collector
           case none
             flex nothing, 0
 
@@ -7999,13 +8105,28 @@ task scan-async-in-statement
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
       scan-async-in-block(body, async-tasks, async-docks, task-params, out)
 
-      sift catch
+      walk catches
+        take clause
+        scan-async-in-block
+          bind statements, clause.body
+          bind async-tasks, async-tasks
+          bind async-docks, async-docks
+          bind task-params, task-params
+          bind out, out
+
+      sift finally
         case some
-          take clause
-          scan-async-in-block(clause.body, async-tasks, async-docks, task-params, out)
+          take finally-body
+          scan-async-in-block
+            bind statements, finally-body
+            bind async-tasks, async-tasks
+            bind async-docks, async-docks
+            bind task-params, task-params
+            bind out, out
         case none
           back
 
@@ -8366,15 +8487,25 @@ task statement-uses-tracked
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
 
       case body-uses-tracked(body)
         back true
 
-      sift catch
+      walk catches
+        take clause
+
+        case maybe-type-needs-check(clause.type)
+          back true
+
+        case body-uses-tracked(clause.body)
+          back true
+
+      sift finally
         case some
-          take clause
-          back body-uses-tracked(clause.body)
+          take finally-body
+          back body-uses-tracked(finally-body)
         case none
           back false
 
@@ -8809,15 +8940,37 @@ task statement-may-touch-tracked
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
 
       case body-may-touch-tracked(body, forms, tracked-call-tasks, tracked-variants)
         back true
 
-      sift catch
+      walk catches
+        take clause
+
+        case maybe-type-may-be-tracked(clause.type, forms)
+          back true
+
+        firm clause-tracked
+          body-may-touch-tracked
+            bind body, clause.body
+            bind forms, forms
+            bind tracked-call-tasks, tracked-call-tasks
+            bind tracked-variants, tracked-variants
+
+        case clause-tracked
+          back true
+
+      sift finally
         case some
-          take clause
-          back body-may-touch-tracked(clause.body, forms, tracked-call-tasks, tracked-variants)
+          take finally-body
+          back
+            body-may-touch-tracked
+              bind body, finally-body
+              bind forms, forms
+              bind tracked-call-tasks, tracked-call-tasks
+              bind tracked-variants, tracked-variants
         case none
           back false
 
@@ -9192,13 +9345,18 @@ task summarize-task-statement
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
       summarize-task-block(body, out)
 
-      sift catch
+      walk catches
+        take clause
+        summarize-task-block(clause.body, out)
+
+      sift finally
         case some
-          take clause
-          summarize-task-block(clause.body, out)
+          take finally-body
+          summarize-task-block(finally-body, out)
         case none
           back
 
@@ -10103,13 +10261,28 @@ task check-sole-generics-in-statement
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
       check-sole-generics-in-block(found-collector, body, sole-names, shared-names, from)
 
-      sift catch
+      walk catches
+        take clause
+        check-sole-generics-in-block
+          bind found-collector, found-collector
+          bind body, clause.body
+          bind sole-names, sole-names
+          bind shared-names, shared-names
+          bind from, from
+
+      sift finally
         case some
-          take clause
-          check-sole-generics-in-block(found-collector, clause.body, sole-names, shared-names, from)
+          take finally-body
+          check-sole-generics-in-block
+            bind found-collector, found-collector
+            bind body, finally-body
+            bind sole-names, sole-names
+            bind shared-names, shared-names
+            bind from, from
         case none
           back
 

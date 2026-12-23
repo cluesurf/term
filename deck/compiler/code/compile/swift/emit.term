@@ -61,6 +61,7 @@ load @term/base/text
   find to-upper-case
 
 load @term/compiler/compile/node
+  find catch-clause
   find type
   find expression
   find statement
@@ -88,6 +89,8 @@ load ./names
   find open-try
   find collect-vars
   find collect-array-eq
+  find is-untyped-catch
+  find has-catch-all
   find body-throws
   find body-throws-with
   find swift-inspect-of
@@ -663,6 +666,12 @@ form swift-state, mark shared
   # cycle-breaking `[weak]` capture target for closures stored
   # on `mark shared` class instances
   link weak-capture-target, like text
+  # typed catch bindings mapped to their enclosing `TermException`
+  # carrier name so `halt kink, error` re-throws the original carrier
+  link typed-caught-carriers
+    like hash
+      like text
+      like text
 
 task new-swift-state
   take needs
@@ -725,6 +734,7 @@ task new-swift-state
       bind tail-fn-name, ''
       bind tail-fn-params, make list
       bind weak-capture-target, ''
+      bind typed-caught-carriers, make hash
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task swift-is-erased-record-type
@@ -6559,16 +6569,23 @@ task block-breaks-in-match
 
       case guard
         take body, name guarded
-        take catch, name caught
+        take catches, name guard-catches
+        take finally, name guard-finally
 
         case block-breaks-in-match(guarded, in-match)
           back true
 
-        sift caught
-          case some
-            take clause
+        walk guard-catches
+          take clause
 
-            case block-breaks-in-match(clause.body, in-match)
+          case block-breaks-in-match(clause.body, in-match)
+            back true
+
+        sift guard-finally
+          case some
+            take finally-body
+
+            case block-breaks-in-match(finally-body, in-match)
               back true
           case none
             flex nothing, 0
@@ -8178,6 +8195,15 @@ task emit-throw
       case is-present(raise-site)
         save at, '.at({swift-quote(raise-site)})'
 
+      sift thrown
+        case variable
+          take name, name thrown-name
+
+          case st.typed-caught-carriers.has(thrown-name)
+            back 'throw {st.typed-caught-carriers.get(thrown-name)}{at}'
+
+        miss flex nothing, 0
+
       case and(is-text-value, not(facts.has-hive-tell))
         back 'throw TermException(host: "", form: "failure", note: {emit-expr(thrown, field-scope, st, facts)}, code: "", time: 0, link: nil, base: nil){at}'
       case is-text-value
@@ -8271,6 +8297,119 @@ task emit-while
 
   back emit-loop(node, depth, field-scope, st, facts)
 
+task swift-identity-cond
+  take subject, like text
+  take identity, like text
+  like text
+  mark private
+
+  case is-absent(identity)
+    back ''
+
+  back ' && ({subject}.kind.isEmpty || {subject}.kind == {swift-quote(identity)})'
+
+task swift-is-assigned
+  take name, like text
+  take st, like swift-state
+  like boolean
+  mark private
+
+  sift st.current-assigned
+    case some
+      take assigned
+      back has-text(assigned, name)
+    case none
+      back false
+
+task swift-reads-outside-rethrow
+  take body, like list, like statement
+  take target, like text
+  like boolean
+  mark private
+
+  case is-absent(target)
+    back false
+
+  walk body
+    take one
+
+    sift one
+      case throw
+        take value, name thrown
+
+        sift thrown
+          case variable
+            take name, name variable-name
+
+            case is-equal(variable-name, target)
+              turn next
+
+          miss flex nothing, 0
+
+      miss flex nothing, 0
+
+    flex single, make list
+    single.push(one)
+
+    case has-text(names-in(block-handles(single)), target)
+      back true
+
+  back false
+
+task emit-swift-defer
+  take finally-body, like list, like statement
+  take defer-depth, like number
+  take field-scope
+    like hash
+      like text
+      like list, like text
+  take st, like swift-state
+  take facts, like swift-facts
+  like text
+  mark private
+
+  case is-equal(finally-body.length, 0)
+    back '{pad(defer-depth)}defer \{\}'
+
+  flex outer-guard, st.guard-depth
+  flex outer-throws, st.current-throws
+  save st.guard-depth, 0
+  save st.current-throws, false
+
+  flex raw-finally
+    emit-block
+      bind body, finally-body
+      bind depth, add(defer-depth, 1)
+      bind field-scope, field-scope
+      bind st, st
+      bind facts, facts
+
+  save st.guard-depth, outer-guard
+  save st.current-throws, outer-throws
+
+  firm try-at
+    index-of
+      bind value, raw-finally
+      bind search, 'try '
+      bind start-index, 0
+
+  firm throw-at
+    index-of
+      bind value, raw-finally
+      bind search, 'throw '
+      bind start-index, 0
+
+  flex needs-catch
+    or
+      not(is-below(try-at, 0))
+      not(is-below(throw-at, 0))
+
+  case needs-catch
+    mark-need(st, 'exception')
+    back '{pad(defer-depth)}defer \{\n{pad(add(defer-depth, 1))}do \{\n{raw-finally}\n{pad(add(defer-depth, 1))}\} catch \{\n{pad(add(defer-depth, 2))}termUnhandled(error)\n{pad(add(defer-depth, 1))}\}\n{pad(defer-depth)}\}'
+
+  back '{pad(defer-depth)}defer \{\n{raw-finally}\n{pad(defer-depth)}\}'
+
 task emit-guard
   take node, like statement
   take depth, like number
@@ -8286,17 +8425,82 @@ task emit-guard
   sift node
     case guard
       take body, name guarded
-      take catch, name caught
+      take catches, name guard-catches
+      take finally, name guard-finally
+
+      flex has-finally, false
+      flex finally-body, make list
+
+      sift guard-finally
+        case some
+          take known
+          save has-finally, true
+          save finally-body, known
+        case none
+          flex nothing, 0
+
       flex before-guard-writes, copy-bool-hash(st.arm-field-writes)
+
+      # Catch-less `risk` with `hook end`: emit `do { defer { ... }; <body> }`
+      # with no catch clause so throws propagate naturally after cleanup.
+      case and(is-equal(guard-catches.length, 0), has-finally)
+        flex body-text
+          emit-block
+            bind body, guarded
+            bind depth, add(depth, 1)
+            bind field-scope, field-scope
+            bind st, st
+            bind facts, facts
+
+        flex after-writes, copy-bool-hash(st.arm-field-writes)
+
+        flex defer-text
+          emit-swift-defer
+            bind finally-body, finally-body
+            bind defer-depth, add(depth, 1)
+            bind field-scope, field-scope
+            bind st, st
+            bind facts, facts
+
+        merge-bool-hash(after-writes, st.arm-field-writes)
+        merge-bool-hash(after-writes, before-guard-writes)
+        save st.arm-field-writes, after-writes
+
+        fork
+          case is-present(body-text)
+            back 'do \{\n{defer-text}\n{body-text}\n{pad(depth)}\}'
+          miss
+            back 'do \{\n{defer-text}\n{pad(depth)}\}'
+
+      flex do-depth, depth
+
+      case has-finally
+        save do-depth, add(depth, 1)
+
       save st.guard-depth, add(st.guard-depth, 1)
-      flex body-text, emit-block(guarded, add(depth, 1), field-scope, st, facts)
+
+      flex body-text
+        emit-block
+          bind body, guarded
+          bind depth, add(do-depth, 1)
+          bind field-scope, field-scope
+          bind st, st
+          bind facts, facts
+
       save st.guard-depth, subtract(st.guard-depth, 1)
       flex after-guard-writes, copy-bool-hash(st.arm-field-writes)
+      flex merged-writes, copy-bool-hash(after-guard-writes)
       flex handler, 'catch \{\}'
+      flex is-single-untyped, false
 
-      sift caught
-        case some
-          take clause
+      case is-equal(guard-catches.length, 1)
+        save is-single-untyped, is-untyped-catch(guard-catches.get(0))
+
+      fork
+        case is-equal(guard-catches.length, 0)
+          flex nothing, 0
+        case is-single-untyped
+          firm clause, guard-catches.get(0)
           mark-need(st, 'exception')
 
           # the caught value is bound only where the handler
@@ -8307,30 +8511,259 @@ task emit-guard
           flex outer-bound, st.bound-names
           flex catch-bound, copy-texts(outer-bound)
 
-          add-text(catch-bound, clause.name)
+          case is-present(clause.name)
+            add-text(catch-bound, clause.name)
 
           save st.bound-names, catch-bound
           save st.arm-field-writes, copy-bool-hash(after-guard-writes)
+
+          flex had-carrier, false
+          flex previous-carrier, ''
+
+          case is-present(clause.name)
+            case st.typed-caught-carriers.has(clause.name)
+              save had-carrier, true
+              save previous-carrier, st.typed-caught-carriers.get(clause.name)
+              st.typed-caught-carriers.delete(clause.name)
+
           flex binding, ''
 
-          case has-text(names-in(block-handles(clause.body)), clause.name)
+          case and(is-present(clause.name), has-text(names-in(block-handles(clause.body)), clause.name))
+            flex bind-word, 'let'
+
+            case swift-is-assigned(clause.name, st)
+              save bind-word, 'var'
+
             save binding
-              '{pad(add(depth, 1))}let {vname(clause.name)} = termException(error)\n'
+              '{pad(add(do-depth, 1))}{bind-word} {vname(clause.name)} = termException(error)\n'
+
+          flex clause-text
+            emit-block
+              bind body, clause.body
+              bind depth, add(do-depth, 1)
+              bind field-scope, field-scope
+              bind st, st
+              bind facts, facts
+
+          case had-carrier
+            save st.typed-caught-carriers.{clause.name}, previous-carrier
 
           save handler
-            'catch \{\n{binding}{emit-block(clause.body, add(depth, 1), field-scope, st, facts)}\n{pad(depth)}\}'
+            'catch \{\n{binding}{clause-text}\n{pad(do-depth)}\}'
 
-          merge-bool-hash(after-guard-writes, st.arm-field-writes)
-
+          merge-bool-hash(merged-writes, st.arm-field-writes)
           save st.bound-names, outer-bound
+        miss
+          mark-need(st, 'exception')
+          save st.carrier-count, add(st.carrier-count, 1)
+          firm carrier, '__caught{st.carrier-count}'
+          firm catch-inner, add(do-depth, 1)
+          firm branch-depth, add(do-depth, 2)
+          flex chain-parts, like list, like text
+            make list
+          flex branch-index, 0
+          flex has-all, false
 
-        case none
-          flex nothing, 0
+          walk guard-catches
+            take clause
 
-      merge-bool-hash(after-guard-writes, before-guard-writes)
+            case has-all
+              halt
 
-      save st.arm-field-writes, after-guard-writes
-      back 'do \{\n{body-text}\n{pad(depth)}\} {handler}'
+            firm type-label, named-of(clause.type)
+            firm is-typed, and(is-present(type-label), is-unequal(type-label, 'exception'))
+            firm is-exception-struct, and(is-typed, facts.exception-forms.has(type-label))
+
+            flex outer-bound, st.bound-names
+            flex catch-bound, copy-texts(outer-bound)
+
+            case is-present(clause.name)
+              add-text(catch-bound, clause.name)
+
+            save st.bound-names, catch-bound
+            save st.arm-field-writes, copy-bool-hash(after-guard-writes)
+
+            flex had-carrier, false
+            flex previous-carrier, ''
+
+            case is-present(clause.name)
+              case st.typed-caught-carriers.has(clause.name)
+                save had-carrier, true
+                save previous-carrier, st.typed-caught-carriers.get(clause.name)
+
+              fork
+                case is-exception-struct
+                  save st.typed-caught-carriers.{clause.name}, carrier
+                miss
+                  case had-carrier
+                    st.typed-caught-carriers.delete(clause.name)
+
+            fork
+              case is-typed
+                flex clause-body
+                  emit-block
+                    bind body, clause.body
+                    bind depth, branch-depth
+                    bind field-scope, field-scope
+                    bind st, st
+                    bind facts, facts
+
+                flex lines, make list
+                firm base-condition
+                  '{carrier}.form == {swift-quote(swift-raised-form(type-label))}{swift-identity-cond(carrier, clause.identity)}'
+                flex condition, base-condition
+
+                fork
+                  case is-exception-struct
+                    case swift-reads-outside-rethrow(clause.body, clause.name)
+                      save st.carrier-count, add(st.carrier-count, 1)
+                      firm typed-temp, '__typed{st.carrier-count}'
+                      save condition
+                        '{base-condition}, let {typed-temp} = {carrier}.base as? {pascal(type-label)}'
+
+                      flex bind-word, 'let'
+
+                      case swift-is-assigned(clause.name, st)
+                        save bind-word, 'var'
+
+                      lines.push('{pad(branch-depth)}{bind-word} {vname(clause.name)} = {typed-temp}')
+                  miss
+                    case and(is-present(clause.name), has-text(names-in(block-handles(clause.body)), clause.name))
+                      flex bind-word, 'let'
+
+                      case swift-is-assigned(clause.name, st)
+                        save bind-word, 'var'
+
+                      lines.push('{pad(branch-depth)}{bind-word} {vname(clause.name)} = {carrier}')
+
+                case is-present(clause-body)
+                  lines.push(clause-body)
+
+                flex opener, 'if {condition}'
+
+                case is-above(branch-index, 0)
+                  save opener, ' else if {condition}'
+
+                fork
+                  case is-equal(lines.length, 0)
+                    chain-parts.push('{opener} \{\}')
+                  miss
+                    chain-parts.push('{opener} \{\n{join-texts(lines, '\n')}\n{pad(catch-inner)}\}')
+              miss
+                save has-all, true
+
+                fork
+                  case is-equal(branch-index, 0)
+                    flex direct-lines, make list
+
+                    case and(is-present(clause.name), has-text(names-in(block-handles(clause.body)), clause.name))
+                      flex bind-word, 'let'
+
+                      case swift-is-assigned(clause.name, st)
+                        save bind-word, 'var'
+
+                      direct-lines.push('{pad(catch-inner)}{bind-word} {vname(clause.name)} = {carrier}')
+
+                    flex direct-body
+                      emit-block
+                        bind body, clause.body
+                        bind depth, catch-inner
+                        bind field-scope, field-scope
+                        bind st, st
+                        bind facts, facts
+
+                    case is-present(direct-body)
+                      direct-lines.push(direct-body)
+
+                    chain-parts.push(join-texts(direct-lines, '\n'))
+                  miss
+                    flex else-lines, make list
+
+                    case and(is-present(clause.name), has-text(names-in(block-handles(clause.body)), clause.name))
+                      flex bind-word, 'let'
+
+                      case swift-is-assigned(clause.name, st)
+                        save bind-word, 'var'
+
+                      else-lines.push('{pad(branch-depth)}{bind-word} {vname(clause.name)} = {carrier}')
+
+                    flex else-body
+                      emit-block
+                        bind body, clause.body
+                        bind depth, branch-depth
+                        bind field-scope, field-scope
+                        bind st, st
+                        bind facts, facts
+
+                    case is-present(else-body)
+                      else-lines.push(else-body)
+
+                    fork
+                      case is-equal(else-lines.length, 0)
+                        chain-parts.push(' else \{\}')
+                      miss
+                        chain-parts.push(' else \{\n{join-texts(else-lines, '\n')}\n{pad(catch-inner)}\}')
+
+            case is-present(clause.name)
+              fork
+                case had-carrier
+                  save st.typed-caught-carriers.{clause.name}, previous-carrier
+                miss
+                  case st.typed-caught-carriers.has(clause.name)
+                    st.typed-caught-carriers.delete(clause.name)
+
+            merge-bool-hash(merged-writes, st.arm-field-writes)
+            save st.bound-names, outer-bound
+            save branch-index, add(branch-index, 1)
+
+          case not(has-all)
+            flex rethrow-line, ''
+
+            fork
+              case or(st.current-throws, is-above(st.guard-depth, 0))
+                save rethrow-line, 'throw {carrier}'
+              miss
+                mark-need(st, 'exception')
+                save rethrow-line, 'termUnhandled({carrier})'
+
+            chain-parts.push(' else \{\n{pad(branch-depth)}{rethrow-line}\n{pad(catch-inner)}\}')
+
+          firm chain, join-texts(chain-parts, '')
+
+          flex catch-lines, make list
+          catch-lines.push('{pad(catch-inner)}let {carrier} = termException(error)')
+
+          case is-present(chain)
+            fork
+              case and(has-all, is-equal(branch-index, 1))
+                catch-lines.push(chain)
+              miss
+                catch-lines.push('{pad(catch-inner)}{chain}')
+
+          save handler
+            'catch \{\n{join-texts(catch-lines, '\n')}\n{pad(do-depth)}\}'
+
+      flex inner-do, 'do \{\n{body-text}\n{pad(do-depth)}\} {handler}'
+
+      case has-finally
+        save st.arm-field-writes, copy-bool-hash(merged-writes)
+
+        flex defer-text
+          emit-swift-defer
+            bind finally-body, finally-body
+            bind defer-depth, add(depth, 1)
+            bind field-scope, field-scope
+            bind st, st
+            bind facts, facts
+
+        merge-bool-hash(merged-writes, st.arm-field-writes)
+        merge-bool-hash(merged-writes, before-guard-writes)
+        save st.arm-field-writes, merged-writes
+        back 'do \{\n{defer-text}\n{pad(add(depth, 1))}{inner-do}\n{pad(depth)}\}'
+
+      merge-bool-hash(merged-writes, before-guard-writes)
+      save st.arm-field-writes, merged-writes
+      back inner-do
 
     miss back ''
 
@@ -8513,14 +8946,29 @@ task swift-collect-parallel-slots
             flex nothing, 0
 
       case guard
-        take body, name g-body
-        take catch, name g-catch
-        swift-collect-parallel-slots(g-body, index-name, bag)
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
 
-        sift g-catch
+        swift-collect-parallel-slots
+          bind stmts, guard-body
+          bind index-name, index-name
+          bind bag, bag
+
+        walk guard-catches
+          take clause
+          swift-collect-parallel-slots
+            bind stmts, clause.body
+            bind index-name, index-name
+            bind bag, bag
+
+        sift guard-finally
           case some
-            take caught
-            swift-collect-parallel-slots(caught.body, index-name, bag)
+            take finally-body
+            swift-collect-parallel-slots
+              bind stmts, finally-body
+              bind index-name, index-name
+              bind bag, bag
           case none
             flex nothing, 0
 

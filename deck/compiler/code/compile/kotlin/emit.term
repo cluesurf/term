@@ -62,6 +62,7 @@ load @term/base/text
   find replace-all
 
 load @term/compiler/compile/node
+  find catch-clause
   find type
   find expression
   find statement
@@ -681,6 +682,12 @@ form kotlin-state, mark shared
   # computed once per program)
   link elision-ready, like boolean
   link elision, like elision-facts
+  # typed catch bindings mapped to their enclosing `TermException`
+  # carrier name so `halt kink, error` re-throws the original carrier
+  link typed-caught-carriers
+    like hash
+      like text
+      like text
 
 task new-kotlin-state
   like kotlin-state
@@ -731,6 +738,7 @@ task new-kotlin-state
       bind bounded-params, make hash
       bind elision-ready, false
       bind elision, empty-elision-facts()
+      bind typed-caught-carriers, text-texts()
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task kt-is-erased-record-type
@@ -7471,6 +7479,17 @@ task kt-statement
                 node
                 facts
 
+        case variable
+          take name, name thrown-name
+
+          case st.typed-caught-carriers.has(thrown-name)
+            flex again-carrier, ''
+
+            case is-unequal(raise-frames(node), '')
+              save again-carrier, '.at({kotlin-string(raise-frames(node))})'
+
+            back 'throw {st.typed-caught-carriers.get(thrown-name)}{again-carrier}'
+
         miss flex nothing, 0
 
       # a raised carrier keeps the flow it has and gains this
@@ -7486,45 +7505,12 @@ task kt-statement
       back kt-while(node, depth, st, facts)
 
     case guard
-      take body, name guard-body
-      take catch, name guard-catch
-
-      # a coroutine's cancellation, the VM's own failures and an
-      # arithmetic stop pass through
-      needs-add('stop', st)
-
-      flex pass-on
-        '{pad(add(depth, 1))}if (thrown is kotlin.coroutines.cancellation.CancellationException || thrown is VirtualMachineError || thrown is TermStop) throw thrown'
-      flex handler, 'catch (thrown: Throwable) \{\n{pass-on}\n{pad(depth)}\}'
-
-      flex try-body, kt-block(guard-body, add(depth, 1), st, facts)
-
-      sift guard-catch
-        case some
-          take caught
-          firm had-caught, st.local-names.has(caught.name)
-          save st.local-names.{caught.name}, true
-
-          needs-add('exception', st)
-
-          flex handler-lines, make list
-
-          handler-lines.push('catch (thrown: Throwable) \{')
-          handler-lines.push(pass-on)
-          handler-lines.push
-            '{pad(add(depth, 1))}val {kotlin-camel(caught.name)} = if (thrown is IndexOutOfBoundsException) TermException("@term/base", "defect", "Invalid", "", System.currentTimeMillis(), kotlin.collections.mapOf("thing" to (thrown.message ?: "a list index out of bounds")), thrown) else termException(thrown)'
-          handler-lines.push(kt-block(caught.body, add(depth, 1), st, facts))
-          handler-lines.push('{pad(depth)}\}')
-
-          case not(had-caught)
-            st.local-names.delete(caught.name)
-
-          save handler, join-texts(handler-lines, '\n')
-
-        case none
-          flex nothing, 0
-
-      back 'try \{\n{try-body}\n{pad(depth)}\} {handler}'
+      back
+        kt-guard
+          bind node, node
+          bind depth, depth
+          bind st, st
+          bind facts, facts
 
     case for-each
       back kt-for-each(node, depth, st, facts)
@@ -8878,14 +8864,29 @@ task kt-collect-parallel-slots
             flex nothing, 0
 
       case guard
-        take body, name g-body
-        take catch, name g-catch
-        kt-collect-parallel-slots(g-body, index-name, bag)
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
 
-        sift g-catch
+        kt-collect-parallel-slots
+          bind stmts, guard-body
+          bind index-name, index-name
+          bind bag, bag
+
+        walk guard-catches
+          take clause
+          kt-collect-parallel-slots
+            bind stmts, clause.body
+            bind index-name, index-name
+            bind bag, bag
+
+        sift guard-finally
           case some
-            take caught
-            kt-collect-parallel-slots(caught.body, index-name, bag)
+            take finally-body
+            kt-collect-parallel-slots
+              bind stmts, finally-body
+              bind index-name, index-name
+              bind bag, bag
           case none
             flex nothing, 0
 
@@ -9284,6 +9285,370 @@ task form-named
       miss flex nothing, 0
 
   back make none
+
+task kt-is-untyped-catch
+  take clause, like catch-clause
+  like boolean
+  mark private
+
+  firm type-label, named-of(clause.type)
+
+  back or(is-absent(type-label), is-equal(type-label, 'exception'))
+
+task kt-is-assigned
+  take name, like text
+  take st, like kotlin-state
+  like boolean
+  mark private
+
+  sift st.fn-assigned
+    case some
+      take assigned
+      back has-text(assigned, name)
+    case none
+      back false
+
+task kt-reads-outside-rethrow
+  take body, like list, like statement
+  take target, like text
+  like boolean
+  mark private
+
+  case is-absent(target)
+    back false
+
+  walk body
+    take one
+
+    sift one
+      case throw
+        take value, name thrown
+
+        sift thrown
+          case variable
+            take name, name variable-name
+
+            case is-equal(variable-name, target)
+              turn next
+
+          miss flex nothing, 0
+
+      miss flex nothing, 0
+
+    flex single, make list
+    single.push(one)
+
+    case has-text(names-in(block-handles(single)), target)
+      back true
+
+  back false
+
+task kt-guard
+  take node, like statement
+  take depth, like number
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+  like text
+  mark private
+
+  sift node
+    case guard
+      take body, name guard-body
+      take catches, name guard-catches
+      take finally, name guard-finally
+
+      flex try-body
+        kt-block
+          bind body, guard-body
+          bind depth, add(depth, 1)
+          bind st, st
+          bind facts, facts
+
+      flex has-finally, false
+      flex finally-statements, make list
+
+      sift guard-finally
+        case some
+          take known
+          save has-finally, true
+          save finally-statements, known
+        case none
+          flex nothing, 0
+
+      # Catch-less `risk` with `hook end`: emit `try { ... } finally { ... }`
+      # with no catch clause so exceptions propagate naturally after cleanup.
+      case and(is-equal(guard-catches.length, 0), has-finally)
+        firm finally-text
+          kt-block
+            bind body, finally-statements
+            bind depth, add(depth, 1)
+            bind st, st
+            bind facts, facts
+
+        back 'try \{\n{try-body}\n{pad(depth)}\} finally \{\n{finally-text}\n{pad(depth)}\}'
+
+      # a coroutine's cancellation, the VM's own failures and an
+      # arithmetic stop pass through
+      needs-add('stop', st)
+
+      firm inner-depth, add(depth, 1)
+      firm branch-depth, add(depth, 2)
+      firm pass-on
+        '{pad(inner-depth)}if (thrown is kotlin.coroutines.cancellation.CancellationException || thrown is VirtualMachineError || thrown is TermStop) throw thrown'
+
+      # Legacy `fork / mark unsafe` without `halt take` or `hook end`
+      case is-equal(guard-catches.length, 0)
+        back 'try \{\n{try-body}\n{pad(depth)}\} catch (thrown: Throwable) \{\n{pass-on}\n{pad(depth)}\}'
+
+      flex is-single-untyped, false
+
+      case is-equal(guard-catches.length, 1)
+        save is-single-untyped, kt-is-untyped-catch(guard-catches.get(0))
+
+      flex handler, ''
+
+      fork
+        case is-single-untyped
+          firm caught, guard-catches.get(0)
+          flex had-caught, false
+          flex had-carrier, false
+          flex previous-carrier, ''
+
+          case is-present(caught.name)
+            save had-caught, st.local-names.has(caught.name)
+            save st.local-names.{caught.name}, true
+
+            case st.typed-caught-carriers.has(caught.name)
+              save had-carrier, true
+              save previous-carrier, st.typed-caught-carriers.get(caught.name)
+              st.typed-caught-carriers.delete(caught.name)
+
+          needs-add('exception', st)
+
+          flex handler-lines, make list
+
+          handler-lines.push('catch (thrown: Throwable) \{')
+          handler-lines.push(pass-on)
+
+          case is-present(caught.name)
+            flex bind-word, 'val'
+
+            case kt-is-assigned(caught.name, st)
+              save bind-word, 'var'
+
+            handler-lines.push
+              '{pad(inner-depth)}{bind-word} {kotlin-camel(caught.name)} = if (thrown is IndexOutOfBoundsException) TermException("@term/base", "defect", "Invalid", "", System.currentTimeMillis(), kotlin.collections.mapOf("thing" to (thrown.message ?: "a list index out of bounds")), thrown) else termException(thrown)'
+
+          flex caught-body
+            kt-block
+              bind body, caught.body
+              bind depth, inner-depth
+              bind st, st
+              bind facts, facts
+
+          case is-present(caught-body)
+            handler-lines.push(caught-body)
+
+          handler-lines.push('{pad(depth)}\}')
+
+          case is-present(caught.name)
+            case not(had-caught)
+              st.local-names.delete(caught.name)
+
+            case had-carrier
+              save st.typed-caught-carriers.{caught.name}, previous-carrier
+
+          save handler, join-texts(handler-lines, '\n')
+        miss
+          needs-add('exception', st)
+          save st.match-count, add(st.match-count, 1)
+          firm carrier, '__caught{st.match-count}'
+
+          flex handler-lines, make list
+
+          handler-lines.push('catch (thrown: Throwable) \{')
+          handler-lines.push(pass-on)
+          handler-lines.push
+            '{pad(inner-depth)}val {carrier} = if (thrown is IndexOutOfBoundsException) TermException("@term/base", "defect", "Invalid", "", System.currentTimeMillis(), kotlin.collections.mapOf("thing" to (thrown.message ?: "a list index out of bounds")), thrown) else termException(thrown)'
+
+          flex chain-parts, like list, like text
+            make list
+          flex branch-index, 0
+          flex has-catch-all, false
+
+          walk guard-catches
+            take clause
+
+            case has-catch-all
+              halt
+
+            firm type-label, named-of(clause.type)
+            firm is-typed, and(is-present(type-label), is-unequal(type-label, 'exception'))
+            firm is-exception-struct, and(is-typed, facts.exception-forms.has(type-label))
+
+            flex had-local, false
+            flex had-carrier, false
+            flex previous-carrier, ''
+
+            case is-present(clause.name)
+              save had-local, st.local-names.has(clause.name)
+              save st.local-names.{clause.name}, true
+
+              case st.typed-caught-carriers.has(clause.name)
+                save had-carrier, true
+                save previous-carrier, st.typed-caught-carriers.get(clause.name)
+
+              fork
+                case is-exception-struct
+                  save st.typed-caught-carriers.{clause.name}, carrier
+                miss
+                  case had-carrier
+                    st.typed-caught-carriers.delete(clause.name)
+
+            fork
+              case is-typed
+                flex clause-body
+                  kt-block
+                    bind body, clause.body
+                    bind depth, branch-depth
+                    bind st, st
+                    bind facts, facts
+
+                flex lines, make list
+                firm base-condition
+                  '{carrier}.form == {json-quote(kotlin-raised-form(type-label))}{kotlin-identity-guard(carrier, clause.identity)}'
+                flex condition, base-condition
+
+                fork
+                  case is-exception-struct
+                    case kt-reads-outside-rethrow(clause.body, clause.name)
+                      save condition, '{base-condition} && {carrier}.base is {kotlin-pascal(type-label)}'
+
+                      flex bind-word, 'val'
+
+                      case kt-is-assigned(clause.name, st)
+                        save bind-word, 'var'
+
+                      lines.push
+                        '{pad(branch-depth)}{bind-word} {kotlin-camel(clause.name)} = ({carrier}.base as? {kotlin-pascal(type-label)}) ?: throw thrown'
+                  miss
+                    case and(is-present(clause.name), has-text(names-in(block-handles(clause.body)), clause.name))
+                      flex bind-word, 'val'
+
+                      case kt-is-assigned(clause.name, st)
+                        save bind-word, 'var'
+
+                      lines.push('{pad(branch-depth)}{bind-word} {kotlin-camel(clause.name)} = {carrier}')
+
+                case is-present(clause-body)
+                  lines.push(clause-body)
+
+                flex opener, 'if ({condition})'
+
+                case is-above(branch-index, 0)
+                  save opener, ' else if ({condition})'
+
+                fork
+                  case is-equal(lines.length, 0)
+                    chain-parts.push('{opener} \{\}')
+                  miss
+                    chain-parts.push('{opener} \{\n{join-texts(lines, '\n')}\n{pad(inner-depth)}\}')
+              miss
+                save has-catch-all, true
+
+                fork
+                  case is-equal(branch-index, 0)
+                    flex direct-lines, make list
+
+                    case and(is-present(clause.name), has-text(names-in(block-handles(clause.body)), clause.name))
+                      flex bind-word, 'val'
+
+                      case kt-is-assigned(clause.name, st)
+                        save bind-word, 'var'
+
+                      direct-lines.push('{pad(inner-depth)}{bind-word} {kotlin-camel(clause.name)} = {carrier}')
+
+                    flex direct-body
+                      kt-block
+                        bind body, clause.body
+                        bind depth, inner-depth
+                        bind st, st
+                        bind facts, facts
+
+                    case is-present(direct-body)
+                      direct-lines.push(direct-body)
+
+                    chain-parts.push(join-texts(direct-lines, '\n'))
+                  miss
+                    flex else-lines, make list
+
+                    case and(is-present(clause.name), has-text(names-in(block-handles(clause.body)), clause.name))
+                      flex bind-word, 'val'
+
+                      case kt-is-assigned(clause.name, st)
+                        save bind-word, 'var'
+
+                      else-lines.push('{pad(branch-depth)}{bind-word} {kotlin-camel(clause.name)} = {carrier}')
+
+                    flex else-body
+                      kt-block
+                        bind body, clause.body
+                        bind depth, branch-depth
+                        bind st, st
+                        bind facts, facts
+
+                    case is-present(else-body)
+                      else-lines.push(else-body)
+
+                    fork
+                      case is-equal(else-lines.length, 0)
+                        chain-parts.push(' else \{\}')
+                      miss
+                        chain-parts.push(' else \{\n{join-texts(else-lines, '\n')}\n{pad(inner-depth)}\}')
+
+            case is-present(clause.name)
+              case not(had-local)
+                st.local-names.delete(clause.name)
+
+              fork
+                case had-carrier
+                  save st.typed-caught-carriers.{clause.name}, previous-carrier
+                miss
+                  case st.typed-caught-carriers.has(clause.name)
+                    st.typed-caught-carriers.delete(clause.name)
+
+            save branch-index, add(branch-index, 1)
+
+          case not(has-catch-all)
+            chain-parts.push(' else \{\n{pad(branch-depth)}throw thrown\n{pad(inner-depth)}\}')
+
+          firm chain, join-texts(chain-parts, '')
+
+          case is-present(chain)
+            fork
+              case and(has-catch-all, is-equal(branch-index, 1))
+                handler-lines.push(chain)
+              miss
+                handler-lines.push('{pad(inner-depth)}{chain}')
+
+          handler-lines.push('{pad(depth)}\}')
+          save handler, join-texts(handler-lines, '\n')
+
+      flex finally-part, ''
+
+      case has-finally
+        firm finally-body-text
+          kt-block
+            bind body, finally-statements
+            bind depth, inner-depth
+            bind st, st
+            bind facts, facts
+
+        save finally-part, ' finally \{\n{finally-body-text}\n{pad(depth)}\}'
+
+      back 'try \{\n{try-body}\n{pad(depth)}\} {handler}{finally-part}'
+
+    miss back ''
 
 # the `form` a raise of the arm's form carries: the written name
 # (check/extend `written-form`), where the program may have

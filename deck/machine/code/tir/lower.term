@@ -160,6 +160,10 @@ form guard-target-frame
   link error-type-set, like boolean
   link error-record-name, like text
   link error-boxed, like boolean
+  link catch-reached, like boolean
+  link has-finally, like boolean
+  link finally-body, like list, like statement
+  link loop-depth, like number
 
 form deferred-global-init, mark hide
   link name, like text
@@ -5187,6 +5191,29 @@ task find-loop-frame, mark private
 
   back make none
 
+task find-loop-frame-depth, mark private
+  take context, like function-lower-context
+  take label, like text
+  like number
+
+  case is-equal(context.loop-stack.length, 0)
+    back subtract(0, 1)
+
+  case is-absent(label)
+    back subtract(context.loop-stack.length, 1)
+
+  flex index, subtract(context.loop-stack.length, 1)
+
+  walk case, is-minimum(index, 0)
+    firm frame, context.loop-stack.get(index)
+
+    case is-equal(frame.label, label)
+      back index
+
+    save index, subtract(index, 1)
+
+  back subtract(0, 1)
+
 task is-string-type-maybe, mark private
   take maybe-type, like maybe, like type
   like boolean
@@ -6672,14 +6699,18 @@ task lower-statement
         case some
           take value
 
-          flex empty-args, make list
+          firm target-loop-depth, find-loop-frame-depth(context, label)
+          emit-active-guard-finallies(context, target-loop-depth)
 
-          set-terminator
-            bind context, context
-            bind term-node
-              make tir-terminator.jump
-                bind target, value.break-block
-                bind arguments, empty-args
+          case not(current-block(context).terminated)
+            flex empty-args, make list
+
+            set-terminator
+              bind context, context
+              bind term-node
+                make tir-terminator.jump
+                  bind target, value.break-block
+                  bind arguments, empty-args
 
         case none
           record-fragment-gap context.module-context
@@ -6698,14 +6729,18 @@ task lower-statement
         case some
           take value
 
-          flex empty-args, make list
+          firm target-loop-depth, find-loop-frame-depth(context, label)
+          emit-active-guard-finallies(context, target-loop-depth)
 
-          set-terminator
-            bind context, context
-            bind term-node
-              make tir-terminator.jump
-                bind target, value.continue-block
-                bind arguments, empty-args
+          case not(current-block(context).terminated)
+            flex empty-args, make list
+
+            set-terminator
+              bind context, context
+              bind term-node
+                make tir-terminator.jump
+                  bind target, value.continue-block
+                  bind arguments, empty-args
 
         case none
           record-fragment-gap context.module-context
@@ -6867,20 +6902,26 @@ task lower-statement
 
           firm ret-id, lower-expression(context, ret-expr)
 
-          set-terminator
-            bind context, context
-            bind term-node
-              make tir-terminator.ret
-                bind has-value, true
-                bind value, ret-id
+          emit-active-guard-finallies(context, subtract(0, 1))
+
+          case not(current-block(context).terminated)
+            set-terminator
+              bind context, context
+              bind term-node
+                make tir-terminator.ret
+                  bind has-value, true
+                  bind value, ret-id
 
         case none
-          set-terminator
-            bind context, context
-            bind term-node
-              make tir-terminator.ret
-                bind has-value, false
-                bind value, subtract(0, 1)
+          emit-active-guard-finallies(context, subtract(0, 1))
+
+          case not(current-block(context).terminated)
+            set-terminator
+              bind context, context
+              bind term-node
+                make tir-terminator.ret
+                  bind has-value, false
+                  bind value, subtract(0, 1)
 
     case hold
       take expr
@@ -6905,103 +6946,197 @@ task lower-statement
 
     case guard
       take body
-      take catch
+      take catches
+      take finally
 
-      sift catch
+      flex has-finally, false
+      flex finally-body, make list
+
+      sift finally
         case some
-          take clause
+          take finally-stmts
+          save has-finally, true
+          save finally-body, finally-stmts
+        case none
+          firm idle-finally, 0
 
-          firm error-slot
-            emit-instruction
-              bind context, context
-              bind op
-                make tir-op.alloca
-                  bind allocated-type, make tir-type.i64
-                  bind count, 1
-                  bind byte-size, 16
-                  bind alignment, 16
-              bind result-type, tir-ptr-type()
-              bind proven-safe, true
-              bind label, 'guard-error-slot'
+      firm has-catches, is-above(catches.length, 0)
 
-          firm catch-block, create-block(context, 'guard-catch')
-          firm merge-block, create-block(context, 'guard-merge')
-          flex empty-args, make list
-          flex any-falls-through, false
+      case and(not(has-catches), not(has-finally))
+        lower-statement-list(context, body)
+        back
 
-          firm use-boxed-errors
-            guard-body-needs-boxed-error(context.module-context, body, clause.body)
+      firm error-slot
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.alloca
+              bind allocated-type, make tir-type.i64
+              bind count, 1
+              bind byte-size, 16
+              bind alignment, 16
+          bind result-type, tir-ptr-type()
+          bind proven-safe, true
+          bind label, 'guard-error-slot'
 
-          firm frame
-            make guard-target-frame
-              bind catch-block, catch-block
-              bind error-slot, error-slot
-              bind has-catch, true
-              bind error-type
-                fork
-                  case use-boxed-errors
-                    tir-ptr-type()
-                  miss
-                    make tir-type.i64
-              bind error-type-set, use-boxed-errors
-              bind error-record-name
-                fork
-                  case use-boxed-errors
-                    '__term_boxed_error'
-                  miss
-                    ''
-              bind error-boxed, use-boxed-errors
+      flex catch-rethrow-block, subtract(0, 1)
+      flex catch-rethrow-slot, subtract(0, 1)
+      flex has-catch-rethrow, false
+      flex catch-rethrow-frame
+        make guard-target-frame
+          bind catch-block, subtract(0, 1)
+          bind error-slot, subtract(0, 1)
+          bind has-catch, false
+          bind error-type, make tir-type.i64
+          bind error-type-set, false
+          bind error-record-name, ''
+          bind error-boxed, false
+          bind catch-reached, false
+          bind has-finally, false
+          bind finally-body, make list
+          bind loop-depth, context.loop-stack.length
 
-          context.guard-stack.push(frame)
-          lower-statement-list(context, body)
-          context.guard-stack.pop()
+      case and(has-finally, has-catches)
+        save has-catch-rethrow, true
+        save catch-rethrow-block, create-block(context, 'guard-catch-rethrow')
+        save catch-rethrow-slot
+          emit-instruction
+            bind context, context
+            bind op
+              make tir-op.alloca
+                bind allocated-type, make tir-type.i64
+                bind count, 1
+                bind byte-size, 16
+                bind alignment, 16
+            bind result-type, tir-ptr-type()
+            bind proven-safe, true
+            bind label, 'guard-catch-rethrow-slot'
+
+        save catch-rethrow-frame
+          make guard-target-frame
+            bind catch-block, catch-rethrow-block
+            bind error-slot, catch-rethrow-slot
+            bind has-catch, true
+            bind error-type, make tir-type.i64
+            bind error-type-set, false
+            bind error-record-name, ''
+            bind error-boxed, false
+            bind catch-reached, false
+            bind has-finally, true
+            bind finally-body, finally-body
+            bind loop-depth, context.loop-stack.length
+
+      firm catch-block, create-block(context, 'guard-catch')
+      firm merge-block, create-block(context, 'guard-merge')
+
+      flex finally-normal-block, merge-block
+
+      case has-finally
+        save finally-normal-block, create-block(context, 'guard-finally')
+
+      flex empty-args, make list
+      flex any-falls-through, false
+
+      firm use-boxed-errors
+        guard-body-needs-boxed-error
+          bind module-context, context.module-context
+          bind body, body
+          bind catches, catches
+
+      firm frame
+        make guard-target-frame
+          bind catch-block, catch-block
+          bind error-slot, error-slot
+          bind has-catch, true
+          bind error-type
+            fork
+              case use-boxed-errors
+                tir-ptr-type()
+              miss
+                make tir-type.i64
+          bind error-type-set, use-boxed-errors
+          bind error-record-name
+            fork
+              case use-boxed-errors
+                '__term_boxed_error'
+              miss
+                ''
+          bind error-boxed, use-boxed-errors
+          bind catch-reached, false
+          bind has-finally, has-finally
+          bind finally-body, finally-body
+          bind loop-depth, context.loop-stack.length
+
+      context.guard-stack.push(frame)
+      lower-statement-list(context, body)
+      context.guard-stack.pop()
+
+      case not(current-block(context).terminated)
+        save any-falls-through, true
+
+        set-terminator
+          bind context, context
+          bind term-node
+            make tir-terminator.jump
+              bind target, finally-normal-block
+              bind arguments, empty-args
+
+      switch-block(context, catch-block)
+
+      flex caught-type, make tir-type.i64
+
+      case frame.error-type-set
+        save caught-type, frame.error-type
+
+      firm caught-align, tir-type-alignment(caught-type)
+
+      firm caught-val
+        emit-instruction
+          bind context, context
+          bind op
+            make tir-op.load
+              bind address, error-slot
+              bind value-type, caught-type
+              bind alignment, caught-align
+          bind result-type, caught-type
+          bind proven-safe, true
+          bind label, 'guard-caught-error'
+
+      case is-present(frame.error-record-name)
+        context.value-record-names.set(caught-val, frame.error-record-name)
+
+      fork
+        case not(has-catches)
+          case has-finally
+            lower-statement-list(context, finally-body)
 
           case not(current-block(context).terminated)
-            save any-falls-through, true
+            emit-throw-value(context, caught-val)
 
-            set-terminator
-              bind context, context
-              bind term-node
-                make tir-terminator.jump
-                  bind target, merge-block
-                  bind arguments, empty-args
+        case
+          and
+            is-equal(catches.length, 1)
+            is-absent(catch-clause-target-label(catches.get(0)))
 
-          switch-block(context, catch-block)
-
+          firm clause, catches.get(0)
           firm saved-immut, clone-number-hash(context.immutable-bindings)
           firm saved-mut-slots, clone-number-hash(context.mutable-slots)
           firm saved-mut-types, clone-type-hash(context.mutable-slot-types)
 
           case is-present(clause.name)
-            flex caught-type, make tir-type.i64
-
-            case frame.error-type-set
-              save caught-type, frame.error-type
-
-            firm caught-align, tir-type-alignment(caught-type)
-
-            firm caught-val
-              emit-instruction
-                bind context, context
-                bind op
-                  make tir-op.load
-                    bind address, error-slot
-                    bind value-type, caught-type
-                    bind alignment, caught-align
-                bind result-type, caught-type
-                bind proven-safe, true
-                bind label, clause.name
-
             case context.mutable-slots.has(clause.name)
               context.mutable-slots.remove(clause.name)
               context.mutable-slot-types.remove(clause.name)
 
-            case is-present(frame.error-record-name)
-              context.value-record-names.set(caught-val, frame.error-record-name)
-
             context.immutable-bindings.set(clause.name, caught-val)
 
+          case has-catch-rethrow
+            context.guard-stack.push(catch-rethrow-frame)
+
           lower-statement-list(context, clause.body)
+
+          case has-catch-rethrow
+            context.guard-stack.pop()
 
           save context.immutable-bindings, saved-immut
           save context.mutable-slots, saved-mut-slots
@@ -7014,264 +7149,624 @@ task lower-statement
               bind context, context
               bind term-node
                 make tir-terminator.jump
-                  bind target, merge-block
+                  bind target, finally-normal-block
                   bind arguments, empty-args
 
-          switch-block(context, merge-block)
-
-          case not(any-falls-through)
-            set-terminator(context, make tir-terminator.unreachable)
-
-        case none
-          lower-statement-list(context, body)
-
-    case throw
-      take value
-
-      firm err-val, lower-expression(context, value)
-
-      case is-above(context.guard-stack.length, 0)
-        firm top-frame
-          context.guard-stack.get(subtract(context.guard-stack.length, 1))
-
-        case top-frame.has-catch
-          firm err-type, value-type-of(context, err-val)
-          firm thrown-record, context.value-record-names.get-or(err-val, '')
-          firm err-oversized, is-above(tir-type-byte-size(err-type), 16)
-
-          flex should-box, or(top-frame.error-boxed, err-oversized)
-
-          case and(not(should-box), top-frame.error-type-set)
-            firm record-conflict
-              and
-                or
-                  is-present(top-frame.error-record-name)
-                  is-present(thrown-record)
-                is-unequal(top-frame.error-record-name, thrown-record)
-
-            firm needs-box-conflict
-              or
-                not(tir-type-structurally-equal(top-frame.error-type, err-type))
-                record-conflict
-
-            case needs-box-conflict
-              save should-box, true
+        miss
+          flex runtime-tag-id, 0
+          flex payload-ptr-id, caught-val
 
           fork
-            case should-box
-              save top-frame.error-boxed, true
-              save top-frame.error-type, tir-ptr-type()
-              save top-frame.error-type-set, true
-              save top-frame.error-record-name, '__term_boxed_error'
-              save context.is-alloc-zero, false
-
-              # Box payload into an arena cell and wrap in a 16-byte
-              # tagged `(type_tag, payload_ptr)` cell so >16-byte and
-              # heterogeneous errors pass cleanly through the unwind slot.
-              firm raw-payload-bytes, tir-type-byte-size(err-type)
-              firm payload-bytes, tir-larger-number(raw-payload-bytes, 8)
-              firm payload-align, tir-larger-number(tir-type-alignment(err-type), 8)
-
-              flex payload-ptr, err-val
-
-              fork
-                case context.module-context.record-table.has(thrown-record)
-                  save payload-ptr, err-val
-                miss
-                  save payload-ptr
-                    emit-instruction
-                      bind context, context
-                      bind op
-                        make tir-op.arena-alloc
-                          bind arena-id, 1
-                          bind byte-size, payload-bytes
-                          bind alignment, payload-align
-                      bind result-type, tir-ptr-type()
-                      bind proven-safe, true
-                      bind label, 'throw-payload-alloc'
-
-                  emit-void-instruction
-                    bind context, context
-                    bind op
-                      make tir-op.store
-                        bind address, payload-ptr
-                        bind value, err-val
-                        bind value-type, err-type
-                        bind alignment, tir-type-alignment(err-type)
-                    bind proven-safe, true
-                    bind label, 'throw-payload-store'
-
-              firm err-tag-const
-                emit-instruction
-                  bind context, context
-                  bind op
-                    make tir-op.const-int
-                      bind value, tir-value-runtime-tag(err-type, thrown-record)
-                      bind result-type, make tir-type.i64
-                  bind result-type, make tir-type.i64
-                  bind proven-safe, true
-                  bind label, 'throw-type-tag'
-
-              firm boxed-cell
-                emit-instruction
-                  bind context, context
-                  bind op
-                    make tir-op.arena-alloc
-                      bind arena-id, 1
-                      bind byte-size, 16
-                      bind alignment, 8
-                  bind result-type, tir-ptr-type()
-                  bind proven-safe, true
-                  bind label, 'throw-boxed-cell'
-
-              firm tag-field-addr
+            case frame.error-boxed
+              firm tag-addr
                 emit-instruction
                   bind context, context
                   bind op
                     make tir-op.gep
-                      bind base, boxed-cell
+                      bind base, caught-val
                       bind index, subtract(0, 1)
                       bind stride, 0
                       bind field-offset, 0
                       bind field-name, 'tag'
                   bind result-type, tir-typed-ptr(make tir-type.i64)
                   bind proven-safe, true
-                  bind label, 'throw-box-tag-ptr'
+                  bind label, 'guard-err-tag-ptr'
 
-              emit-void-instruction
-                bind context, context
-                bind op
-                  make tir-op.store
-                    bind address, tag-field-addr
-                    bind value, err-tag-const
-                    bind value-type, make tir-type.i64
-                    bind alignment, 8
-                bind proven-safe, true
-                bind label, 'throw-box-tag-store'
+              save runtime-tag-id
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.load
+                      bind address, tag-addr
+                      bind value-type, make tir-type.i64
+                      bind alignment, 8
+                  bind result-type, make tir-type.i64
+                  bind proven-safe, true
+                  bind label, 'guard-err-tag'
 
-              firm pay-field-addr
+              firm pay-addr
                 emit-instruction
                   bind context, context
                   bind op
                     make tir-op.gep
-                      bind base, boxed-cell
+                      bind base, caught-val
                       bind index, subtract(0, 1)
                       bind stride, 0
                       bind field-offset, 8
                       bind field-name, 'payload'
                   bind result-type, tir-typed-ptr(tir-ptr-type())
                   bind proven-safe, true
-                  bind label, 'throw-box-pay-ptr'
+                  bind label, 'guard-err-pay-ptr'
 
-              emit-void-instruction
-                bind context, context
-                bind op
-                  make tir-op.store
-                    bind address, pay-field-addr
-                    bind value, payload-ptr
-                    bind value-type, tir-ptr-type()
-                    bind alignment, 8
-                bind proven-safe, true
-                bind label, 'throw-box-pay-store'
-
-              emit-void-instruction
-                bind context, context
-                bind op
-                  make tir-op.store
-                    bind address, top-frame.error-slot
-                    bind value, boxed-cell
-                    bind value-type, tir-ptr-type()
-                    bind alignment, 8
-                bind proven-safe, true
-                bind label, 'throw-box-slot-store'
+              save payload-ptr-id
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.load
+                      bind address, pay-addr
+                      bind value-type, tir-ptr-type()
+                      bind alignment, 8
+                  bind result-type, tir-ptr-type()
+                  bind proven-safe, true
+                  bind label, 'guard-err-payload'
             miss
-              case not(top-frame.error-type-set)
-                save top-frame.error-type, err-type
-                save top-frame.error-type-set, true
+              firm static-tag
+                tir-value-runtime-tag(caught-type, frame.error-record-name)
 
-                case is-present(thrown-record)
-                  save top-frame.error-record-name, thrown-record
+              save runtime-tag-id
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.const-int
+                      bind value, static-tag
+                      bind result-type, make tir-type.i64
+                  bind result-type, make tir-type.i64
+                  bind proven-safe, true
+                  bind label, 'guard-static-tag'
 
-              emit-void-instruction
+          firm unmatched-block, create-block(context, 'guard-unmatched')
+          flex had-catch-all, false
+          flex clause-idx, 0
+
+          walk catches
+            take clause
+
+            case had-catch-all
+              turn next
+
+            firm target-label, catch-clause-target-label(clause)
+            firm is-typed, is-present(target-label)
+            flex clause-body-block, current-block(context).id
+            flex next-check-block, unmatched-block
+
+            case is-typed
+              firm next-clause-idx, add(clause-idx, 1)
+              save clause-body-block, create-block(context, 'guard-catch-arm-{clause-idx}')
+
+              case is-below(next-clause-idx, catches.length)
+                save next-check-block, create-block(context, 'guard-catch-check-{next-clause-idx}')
+
+              firm expected-tag-id
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.const-int
+                      bind value, tir-runtime-type-tag(target-label)
+                      bind result-type, make tir-type.i64
+                  bind result-type, make tir-type.i64
+                  bind proven-safe, true
+                  bind label, 'guard-want-tag'
+
+              firm tag-matches-id
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.cmp-eq
+                      bind left, runtime-tag-id
+                      bind right, expected-tag-id
+                  bind result-type, make tir-type.bool
+                  bind proven-safe, true
+                  bind label, 'guard-tag-eq'
+
+              set-terminator
+                bind context, context
+                bind term-node
+                  make tir-terminator.branch
+                    bind condition, tag-matches-id
+                    bind then-target, clause-body-block
+                    bind then-arguments, empty-args
+                    bind else-target, next-check-block
+                    bind else-arguments, empty-args
+
+              switch-block(context, clause-body-block)
+
+            case not(is-typed)
+              save had-catch-all, true
+
+            firm saved-immut, clone-number-hash(context.immutable-bindings)
+            firm saved-mut-slots, clone-number-hash(context.mutable-slots)
+            firm saved-mut-types, clone-type-hash(context.mutable-slot-types)
+
+            case is-present(clause.name)
+              flex bound-val, caught-val
+
+              case is-typed
+                fork
+                  case frame.error-boxed
+                    firm clause-tir-type
+                      tir-type-from-runtime-label(context.module-context, target-label)
+
+                    fork
+                      case context.module-context.record-table.has(target-label)
+                        save bound-val, payload-ptr-id
+                        context.value-record-names.set(bound-val, target-label)
+                      miss
+                        save bound-val
+                          emit-instruction
+                            bind context, context
+                            bind op
+                              make tir-op.load
+                                bind address, payload-ptr-id
+                                bind value-type, clause-tir-type
+                                bind alignment, tir-type-alignment(clause-tir-type)
+                            bind result-type, clause-tir-type
+                            bind proven-safe, true
+                            bind label, clause.name
+                  miss
+                    save bound-val, caught-val
+
+                    case context.module-context.record-table.has(target-label)
+                      context.value-record-names.set(bound-val, target-label)
+
+              case context.mutable-slots.has(clause.name)
+                context.mutable-slots.remove(clause.name)
+                context.mutable-slot-types.remove(clause.name)
+
+              context.immutable-bindings.set(clause.name, bound-val)
+
+            case has-catch-rethrow
+              context.guard-stack.push(catch-rethrow-frame)
+
+            lower-statement-list(context, clause.body)
+
+            case has-catch-rethrow
+              context.guard-stack.pop()
+
+            save context.immutable-bindings, saved-immut
+            save context.mutable-slots, saved-mut-slots
+            save context.mutable-slot-types, saved-mut-types
+
+            case not(current-block(context).terminated)
+              save any-falls-through, true
+
+              set-terminator
+                bind context, context
+                bind term-node
+                  make tir-terminator.jump
+                    bind target, finally-normal-block
+                    bind arguments, empty-args
+
+            case is-typed
+              switch-block(context, next-check-block)
+
+            save clause-idx, add(clause-idx, 1)
+
+          case had-catch-all
+            switch-block(context, unmatched-block)
+            set-terminator(context, make tir-terminator.unreachable)
+
+          case not(had-catch-all)
+            case has-finally
+              lower-statement-list(context, finally-body)
+
+            case not(current-block(context).terminated)
+              emit-throw-value(context, caught-val)
+
+      case has-catch-rethrow
+        switch-block(context, catch-rethrow-block)
+
+        fork
+          case catch-rethrow-frame.catch-reached
+            flex rethrow-type, make tir-type.i64
+
+            case catch-rethrow-frame.error-type-set
+              save rethrow-type, catch-rethrow-frame.error-type
+
+            firm rethrow-val
+              emit-instruction
                 bind context, context
                 bind op
-                  make tir-op.store
-                    bind address, top-frame.error-slot
-                    bind value, err-val
-                    bind value-type, err-type
-                    bind alignment, tir-type-alignment(err-type)
+                  make tir-op.load
+                    bind address, catch-rethrow-slot
+                    bind value-type, rethrow-type
+                    bind alignment, tir-type-alignment(rethrow-type)
+                bind result-type, rethrow-type
                 bind proven-safe, true
-                bind label, 'throw-store'
+                bind label, 'guard-rethrow-err'
 
-          flex empty-args, make list
+            case is-present(catch-rethrow-frame.error-record-name)
+              context.value-record-names.set(rethrow-val, catch-rethrow-frame.error-record-name)
 
-          set-terminator
-            bind context, context
-            bind term-node
-              make tir-terminator.jump
-                bind target, top-frame.catch-block
-                bind arguments, empty-args
+            lower-statement-list(context, finally-body)
 
-          back
+            case not(current-block(context).terminated)
+              emit-throw-value(context, rethrow-val)
+          miss
+            set-terminator(context, make tir-terminator.unreachable)
 
-      case context.module-context.module-has-guard
-        save context.is-leaf, false
+      case has-finally
+        switch-block(context, finally-normal-block)
 
-        firm raise-code
-          emit-instruction
-            bind context, context
-            bind op
-              make tir-op.const-int
-                bind value, 1
-                bind result-type, make tir-type.i64
-            bind result-type, make tir-type.i64
-            bind proven-safe, true
-            bind label, 'unwind-code'
+        fork
+          case any-falls-through
+            lower-statement-list(context, finally-body)
 
-        flex raise-args, make list
-        raise-args.push(raise-code)
-        raise-args.push(err-val)
+            fork
+              case not(current-block(context).terminated)
+                set-terminator
+                  bind context, context
+                  bind term-node
+                    make tir-terminator.jump
+                      bind target, merge-block
+                      bind arguments, empty-args
+              miss
+                save any-falls-through, false
+          miss
+            set-terminator(context, make tir-terminator.unreachable)
 
-        emit-void-instruction
-          bind context, context
-          bind op
-            make tir-op.call
-              bind callee, '__term_unwind_raise'
-              bind arguments, raise-args
-          bind proven-safe, false
-          bind label, 'throw-unwind-raise'
+      switch-block(context, merge-block)
 
-        emit-unwind-default-return(context)
-        back
+      case not(any-falls-through)
+        set-terminator(context, make tir-terminator.unreachable)
 
-      flex panic-args, make list
-      panic-args.push(err-val)
+    case throw
+      take value
 
-      save context.is-leaf, false
-
-      emit-void-instruction
-        bind context, context
-        bind op
-          make tir-op.call
-            bind callee, '__term_panic'
-            bind arguments, panic-args
-        bind proven-safe, false
-        bind label, 'throw-panic'
-
-      emit-void-instruction
-        bind context, context
-        bind op
-          make tir-op.trap
-            bind code, 'throw'
-            bind message, 'unhandled exception'
-        bind proven-safe, false
-        bind label, 'throw-trap'
-
-      set-terminator(context, make tir-terminator.unreachable)
+      firm err-val, lower-expression(context, value)
+      emit-throw-value(context, err-val)
 
     miss back
 
 # ---- Cross-function unwind and parallel-loop safety helpers ----
+
+task catch-clause-target-label, mark private
+  take clause, like catch-clause
+  like text
+
+  sift clause.type
+    case some
+      take declared
+
+      sift declared
+        case named
+          take name
+
+          case is-equal(name, 'exception')
+            back ''
+
+          back name
+        case number
+          back 'number'
+        case float
+          back 'float'
+        case boolean
+          back 'boolean'
+        case string
+          back 'text'
+        miss back ''
+    case none
+      back ''
+
+task emit-active-guard-finallies
+  mark private
+  mark roam
+  take context, like function-lower-context
+  take min-loop-depth, like number
+
+  case is-equal(context.guard-stack.length, 0)
+    back
+
+  firm saved-stack, context.guard-stack
+  flex idx, subtract(saved-stack.length, 1)
+
+  walk case, is-minimum(idx, 0)
+    firm active-frame, saved-stack.get(idx)
+
+    case
+      and
+        active-frame.has-finally
+        and
+          is-above(active-frame.loop-depth, min-loop-depth)
+          not(current-block(context).terminated)
+
+      flex outer-stack, like list, like guard-target-frame
+        make list
+
+      flex copy-idx, 0
+
+      walk case, is-below(copy-idx, idx)
+        outer-stack.push(saved-stack.get(copy-idx))
+        save copy-idx, add(copy-idx, 1)
+
+      save context.guard-stack, outer-stack
+      lower-statement-list(context, active-frame.finally-body)
+      save context.guard-stack, saved-stack
+
+    save idx, subtract(idx, 1)
+
+task emit-throw-value
+  mark private
+  mark roam
+  take context, like function-lower-context
+  take err-val, like number
+
+  case is-above(context.guard-stack.length, 0)
+    firm top-frame
+      context.guard-stack.get(subtract(context.guard-stack.length, 1))
+
+    case top-frame.has-catch
+      save top-frame.catch-reached, true
+      firm err-type, value-type-of(context, err-val)
+      firm thrown-record, context.value-record-names.get-or(err-val, '')
+
+      case is-equal(thrown-record, '__term_boxed_error')
+        save top-frame.error-boxed, true
+        save top-frame.error-type, tir-ptr-type()
+        save top-frame.error-type-set, true
+        save top-frame.error-record-name, '__term_boxed_error'
+
+        emit-void-instruction
+          bind context, context
+          bind op
+            make tir-op.store
+              bind address, top-frame.error-slot
+              bind value, err-val
+              bind value-type, tir-ptr-type()
+              bind alignment, 8
+          bind proven-safe, true
+          bind label, 'throw-rebox-slot-store'
+
+        flex rebox-empty-args, make list
+
+        set-terminator
+          bind context, context
+          bind term-node
+            make tir-terminator.jump
+              bind target, top-frame.catch-block
+              bind arguments, rebox-empty-args
+
+        back
+
+      firm err-oversized, is-above(tir-type-byte-size(err-type), 16)
+      flex should-box, or(top-frame.error-boxed, err-oversized)
+
+      case and(not(should-box), top-frame.error-type-set)
+        firm record-conflict
+          and
+            or
+              is-present(top-frame.error-record-name)
+              is-present(thrown-record)
+            is-unequal(top-frame.error-record-name, thrown-record)
+
+        firm needs-box-conflict
+          or
+            not(tir-type-structurally-equal(top-frame.error-type, err-type))
+            record-conflict
+
+        case needs-box-conflict
+          save should-box, true
+
+      fork
+        case should-box
+          save top-frame.error-boxed, true
+          save top-frame.error-type, tir-ptr-type()
+          save top-frame.error-type-set, true
+          save top-frame.error-record-name, '__term_boxed_error'
+          save context.is-alloc-zero, false
+
+          # Box payload into an arena cell and wrap in a 16-byte
+          # tagged `(type_tag, payload_ptr)` cell so >16-byte and
+          # heterogeneous errors pass cleanly through the unwind slot.
+          firm raw-payload-bytes, tir-type-byte-size(err-type)
+          firm payload-bytes, tir-larger-number(raw-payload-bytes, 8)
+          firm payload-align, tir-larger-number(tir-type-alignment(err-type), 8)
+
+          flex payload-ptr, err-val
+
+          fork
+            case context.module-context.record-table.has(thrown-record)
+              save payload-ptr, err-val
+            miss
+              save payload-ptr
+                emit-instruction
+                  bind context, context
+                  bind op
+                    make tir-op.arena-alloc
+                      bind arena-id, 1
+                      bind byte-size, payload-bytes
+                      bind alignment, payload-align
+                  bind result-type, tir-ptr-type()
+                  bind proven-safe, true
+                  bind label, 'throw-payload-alloc'
+
+              emit-void-instruction
+                bind context, context
+                bind op
+                  make tir-op.store
+                    bind address, payload-ptr
+                    bind value, err-val
+                    bind value-type, err-type
+                    bind alignment, tir-type-alignment(err-type)
+                bind proven-safe, true
+                bind label, 'throw-payload-store'
+
+          firm err-tag-const
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.const-int
+                  bind value, tir-value-runtime-tag(err-type, thrown-record)
+                  bind result-type, make tir-type.i64
+              bind result-type, make tir-type.i64
+              bind proven-safe, true
+              bind label, 'throw-type-tag'
+
+          firm boxed-cell
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.arena-alloc
+                  bind arena-id, 1
+                  bind byte-size, 16
+                  bind alignment, 8
+              bind result-type, tir-ptr-type()
+              bind proven-safe, true
+              bind label, 'throw-boxed-cell'
+
+          firm tag-field-addr
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.gep
+                  bind base, boxed-cell
+                  bind index, subtract(0, 1)
+                  bind stride, 0
+                  bind field-offset, 0
+                  bind field-name, 'tag'
+              bind result-type, tir-typed-ptr(make tir-type.i64)
+              bind proven-safe, true
+              bind label, 'throw-box-tag-ptr'
+
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.store
+                bind address, tag-field-addr
+                bind value, err-tag-const
+                bind value-type, make tir-type.i64
+                bind alignment, 8
+            bind proven-safe, true
+            bind label, 'throw-box-tag-store'
+
+          firm pay-field-addr
+            emit-instruction
+              bind context, context
+              bind op
+                make tir-op.gep
+                  bind base, boxed-cell
+                  bind index, subtract(0, 1)
+                  bind stride, 0
+                  bind field-offset, 8
+                  bind field-name, 'payload'
+              bind result-type, tir-typed-ptr(tir-ptr-type())
+              bind proven-safe, true
+              bind label, 'throw-box-pay-ptr'
+
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.store
+                bind address, pay-field-addr
+                bind value, payload-ptr
+                bind value-type, tir-ptr-type()
+                bind alignment, 8
+            bind proven-safe, true
+            bind label, 'throw-box-pay-store'
+
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.store
+                bind address, top-frame.error-slot
+                bind value, boxed-cell
+                bind value-type, tir-ptr-type()
+                bind alignment, 8
+            bind proven-safe, true
+            bind label, 'throw-box-slot-store'
+        miss
+          case not(top-frame.error-type-set)
+            save top-frame.error-type, err-type
+            save top-frame.error-type-set, true
+
+            case is-present(thrown-record)
+              save top-frame.error-record-name, thrown-record
+
+          emit-void-instruction
+            bind context, context
+            bind op
+              make tir-op.store
+                bind address, top-frame.error-slot
+                bind value, err-val
+                bind value-type, err-type
+                bind alignment, tir-type-alignment(err-type)
+            bind proven-safe, true
+            bind label, 'throw-store'
+
+      flex empty-args, make list
+
+      set-terminator
+        bind context, context
+        bind term-node
+          make tir-terminator.jump
+            bind target, top-frame.catch-block
+            bind arguments, empty-args
+
+      back
+
+  case context.module-context.module-has-guard
+    save context.is-leaf, false
+
+    firm raise-code
+      emit-instruction
+        bind context, context
+        bind op
+          make tir-op.const-int
+            bind value, 1
+            bind result-type, make tir-type.i64
+        bind result-type, make tir-type.i64
+        bind proven-safe, true
+        bind label, 'unwind-code'
+
+    flex raise-args, make list
+    raise-args.push(raise-code)
+    raise-args.push(err-val)
+
+    emit-void-instruction
+      bind context, context
+      bind op
+        make tir-op.call
+          bind callee, '__term_unwind_raise'
+          bind arguments, raise-args
+      bind proven-safe, false
+      bind label, 'throw-unwind-raise'
+
+    emit-unwind-default-return(context)
+    back
+
+  flex panic-args, make list
+  panic-args.push(err-val)
+
+  save context.is-leaf, false
+
+  emit-void-instruction
+    bind context, context
+    bind op
+      make tir-op.call
+        bind callee, '__term_panic'
+        bind arguments, panic-args
+    bind proven-safe, false
+    bind label, 'throw-panic'
+
+  emit-void-instruction
+    bind context, context
+    bind op
+      make tir-op.trap
+        bind code, 'throw'
+        bind message, 'unhandled exception'
+    bind proven-safe, false
+    bind label, 'throw-trap'
+
+  set-terminator(context, make tir-terminator.unreachable)
 
 task emit-unwind-default-return, mark private
   take context, like function-lower-context
@@ -7404,6 +7899,7 @@ task emit-post-call-unwind-check, mark private
 
       fork
         case top-frame.has-catch
+          save top-frame.catch-reached, true
           firm caught-value
             emit-instruction
               bind context, context
@@ -7867,20 +8363,27 @@ task stmts-are-leaf-sync-async
 
       case guard
         take body
-        take catch
+        take catches
+        take finally
 
         case not(stmts-are-leaf-sync-async(body))
           back false
 
-        sift catch
-          case some
-            take clause
+        walk catches
+          take clause
 
-            case not(stmts-are-leaf-sync-async(clause.body))
+          case not(stmts-are-leaf-sync-async(clause.body))
+            back false
+
+        sift finally
+          case some
+            take finally-body
+
+            case not(stmts-are-leaf-sync-async(finally-body))
               back false
 
           case none
-            firm ignored-catch, 0
+            firm ignored-finally, 0
 
       case throw
         take value
@@ -8775,6 +9278,33 @@ task scan-guard-throws
           case none
             save scan.count, scan.count
 
+      case guard
+        take body
+        take catches
+        take finally
+
+        scan-guard-throws
+          bind module-context, module-context
+          bind stmts, body
+          bind scan, scan
+
+        walk catches
+          take clause
+          scan-guard-throws
+            bind module-context, module-context
+            bind stmts, clause.body
+            bind scan, scan
+
+        sift finally
+          case some
+            take finally-body
+            scan-guard-throws
+              bind module-context, module-context
+              bind stmts, finally-body
+              bind scan, scan
+          case none
+            save scan.count, scan.count
+
       miss turn next
 
 task stmts-have-type-arm-match
@@ -8829,6 +9359,29 @@ task stmts-have-type-arm-match
           case none
             turn next
 
+      case guard
+        take body
+        take catches
+        take finally
+
+        case stmts-have-type-arm-match(body)
+          back true
+
+        walk catches
+          take clause
+
+          case stmts-have-type-arm-match(clause.body)
+            back true
+
+        sift finally
+          case some
+            take finally-body
+
+            case stmts-have-type-arm-match(finally-body)
+              back true
+          case none
+            turn next
+
       miss turn next
 
   back false
@@ -8838,11 +9391,17 @@ task guard-body-needs-boxed-error
   mark roam
   take module-context, like module-lower-context
   take body, like list, like statement
-  take catch-body, like list, like statement
+  take catches, like list, like catch-clause
   like boolean
 
-  case stmts-have-type-arm-match(catch-body)
-    back true
+  walk catches
+    take clause
+
+    case is-present(catch-clause-target-label(clause))
+      back true
+
+    case stmts-have-type-arm-match(clause.body)
+      back true
 
   firm scan
     make guard-throw-scan
@@ -9817,26 +10376,45 @@ task tir-rewrite-mono-stmts
 
       case guard
         take body
-        take catch
+        take catches
+        take finally
         take span
 
-        firm next-catch
-          sift catch
-            case some
-              take clause
+        flex next-catches, like list, like catch-clause
+          make list
 
+        walk catches
+          take clause
+
+          next-catches.push
+            make catch-clause
+              bind name, clause.name
+              bind body
+                tir-rewrite-mono-stmts
+                  bind state, state
+                  bind stmts, clause.body
+                  bind env, env
+              bind span, clause.span
+              bind type, tir-rewrite-mono-maybe-type(state, clause.type)
+              bind identity, clause.identity
+
+        firm next-finally
+          sift finally
+            case some
+              take finally-body
               make some
-                make catch-clause
-                  bind name, clause.name
-                  bind body, tir-rewrite-mono-stmts(state, clause.body, env)
-                  bind span, clause.span
+                tir-rewrite-mono-stmts
+                  bind state, state
+                  bind stmts, finally-body
+                  bind env, env
             case none
               make none
 
         out.push
           make statement.guard
             bind body, tir-rewrite-mono-stmts(state, body, env)
-            bind catch, next-catch
+            bind catches, next-catches
+            bind finally, next-finally
             bind span, span
 
       miss out.push(stmt)
@@ -10183,6 +10761,24 @@ task collect-async-frame-slots
           case some
             take else-body
             collect-async-frame-slots(else-body, collector)
+          case none
+            save collector.await-count, collector.await-count
+
+      case guard
+        take body
+        take catches
+        take finally
+
+        collect-async-frame-slots(body, collector)
+
+        walk catches
+          take clause
+          collect-async-frame-slots(clause.body, collector)
+
+        sift finally
+          case some
+            take finally-body
+            collect-async-frame-slots(finally-body, collector)
           case none
             save collector.await-count, collector.await-count
 

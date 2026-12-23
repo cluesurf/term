@@ -885,6 +885,11 @@ form rust-state, mark shared
       like text
       like boolean
 
+  link typed-caught-carriers
+    like hash
+      like text
+      like text
+
   link budget-uses, like number
   link budget-elided, like number
   link boxed-futures, like boolean
@@ -1112,6 +1117,7 @@ task new-rust-state
       bind guard-exits, make list
       bind awaited-calls, make list
       bind caught-names, make hash
+      bind typed-caught-carriers, make hash
       bind budget-uses, 0
       bind budget-elided, 0
       bind boxed-futures, false
@@ -2596,15 +2602,29 @@ task collect-var-types-body
             flex nothing, 0
 
       case guard
-        take body, name gbody
-        take catch, name gcatch
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
 
-        collect-var-types-body(gbody, wanted, out)
+        collect-var-types-body
+          bind body, guard-body
+          bind wanted, wanted
+          bind out, out
 
-        sift gcatch
+        walk guard-catches
+          take clause
+          collect-var-types-body
+            bind body, clause.body
+            bind wanted, wanted
+            bind out, out
+
+        sift guard-finally
           case some
-            take clause
-            collect-var-types-body(clause.body, wanted, out)
+            take finally-body
+            collect-var-types-body
+              bind body, finally-body
+              bind wanted, wanted
+              bind out, out
           case none
             flex nothing, 0
 
@@ -5157,14 +5177,11 @@ task bound-names-into
 
         case guard
           take body, name guard-body
-          take catch, name guard-catch
+          take catches, name guard-catches
 
-          sift guard-catch
-            case some
-              take clause
-              found.set(clause.name, true)
-            case none
-              flex nothing, 0
+          walk guard-catches
+            take clause
+            found.set(clause.name, true)
 
         miss flex nothing, 0
 
@@ -8648,14 +8665,19 @@ task arm-binds-into
 
       case guard
         take body, name guard-body
-        take catch, name guard-catch
+        take catches, name guard-catches
+        take finally, name guard-finally
 
         arm-binds-into(guard-body, found)
 
-        sift guard-catch
+        walk guard-catches
+          take clause
+          arm-binds-into(clause.body, found)
+
+        sift guard-finally
           case some
-            take clause
-            arm-binds-into(clause.body, found)
+            take finally-body
+            arm-binds-into(finally-body, found)
           case none
             flex nothing, 0
 
@@ -8939,6 +8961,7 @@ task emit-closure
       flex outer-raising, st.current-raising
       flex outer-guard-depth, st.guard-depth
       flex outer-guard-label, st.guard-label
+      flex outer-typed-caught-carriers, st.typed-caught-carriers
       flex outer-result, st.current-result
       flex outer-local-raising-slots, st.local-raising-slots
       flex outer-non-raising-closures, st.non-raising-closures
@@ -8981,6 +9004,7 @@ task emit-closure
       save st.current-raising, closure-raising
       save st.guard-depth, 0
       save st.guard-label, ''
+      save st.typed-caught-carriers, make hash
 
       # a guard around the closure is no guard inside it
       flex outer-guard-active, st.guard-active
@@ -9236,6 +9260,7 @@ task emit-closure
       save st.current-raising, outer-raising
       save st.guard-depth, outer-guard-depth
       save st.guard-label, outer-guard-label
+      save st.typed-caught-carriers, outer-typed-caught-carriers
       save st.guard-active, outer-guard-active
       save st.current-result, outer-result
       save st.local-raising-slots, outer-local-raising-slots
@@ -13932,8 +13957,20 @@ task emit-throw
       save st.carries, true
       flex carrier, ''
       flex form, form-of(throw-value)
+      flex typed-carrier, ''
+
+      sift throw-value
+        case variable
+          take name, name throw-var-name
+
+          case st.typed-caught-carriers.has(throw-var-name)
+            save typed-carrier, st.typed-caught-carriers.get(throw-var-name)
+        miss
+          firm idle-carrier, 0
 
       fork
+        case is-present(typed-carrier)
+          save carrier, '{typed-carrier}.clone()'
         case
           or
             is-equal(form, 'string')
@@ -13963,7 +14000,18 @@ task emit-throw
               save exception, facts.exception-forms.has(record-name)
               save exception-form-name, record-name
             miss
-              firm idle, 0
+              firm value-form, named-of(expression-type(throw-value))
+              firm value-var, variable-name-of(throw-value)
+
+              case
+                and
+                  is-present(value-form)
+                  and
+                    facts.exception-forms.has(value-form)
+                    not(and(is-present(value-var), st.caught-names.has(value-var)))
+
+                save exception, true
+                save exception-form-name, value-form
 
           fork
             case exception
@@ -14187,6 +14235,128 @@ task emit-while
 # `Ok(())`, and `return` / `break` / `continue` target the
 # enclosing function or loop natively across arbitrarily nested
 # guards with zero closure allocation (fixes T-0185)
+task catch-clause-target-name
+  take clause, like catch-clause
+  like text
+  mark private
+
+  sift clause.type
+    case some
+      take target-type
+
+      sift target-type
+        case named
+          take name, name target-name
+
+          case is-equal(target-name, 'exception')
+            back ''
+
+          back target-name
+        miss back ''
+    case none
+      back ''
+
+task emit-guard-reraise
+  take carrier, like text
+  take outer-label, like text
+  take st, like rust-state
+  like text
+  mark private
+
+  case is-present(outer-label)
+    back 'break {outer-label} std::result::Result::Err({carrier});'
+
+  case
+    or
+      st.current-raising
+      is-above(st.guard-depth, 0)
+
+    back 'return std::result::Result::Err({carrier});'
+
+  case st.current-async
+    back 'match __term_unhandled_async({carrier}).await \{\};'
+
+  back '__term_unhandled({carrier});'
+
+task handle-needs-inline-finally
+  take handle, like node-handle
+  take loop-depth, like number
+  like boolean
+  mark private
+
+  flex child-loop-depth, loop-depth
+
+  sift handle
+    case statement-handle
+      take held
+
+      sift held
+        case return
+          back true
+        case exit
+          back true
+        case break
+          take label, name break-label
+
+          case or(is-equal(loop-depth, 0), is-present(break-label))
+            back true
+        case continue
+          take label, name continue-label
+
+          case or(is-equal(loop-depth, 0), is-present(continue-label))
+            back true
+        case while
+          save child-loop-depth, add(loop-depth, 1)
+        case for-each
+          save child-loop-depth, add(loop-depth, 1)
+        case function
+          back false
+        miss flex nothing, 0
+
+    case expression-handle
+      take held
+
+      sift held
+        case await
+          back true
+        case closure
+          back false
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    case handle-needs-inline-finally(child, child-loop-depth)
+      back true
+
+  back false
+
+task body-needs-inline-finally
+  take body, like list, like statement
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  firm raises
+    body-may-raise
+      bind body, body
+      bind st, st
+      bind facts, facts
+
+  case raises
+    back true
+
+  walk statement-handles(body)
+    take handle
+
+    case handle-needs-inline-finally(handle, 0)
+      back true
+
+  back false
+
 task emit-guard
   take node, like statement
   take depth, like number
@@ -14198,30 +14368,116 @@ task emit-guard
   sift node
     case guard
       take body, name guard-body
-      take catch, name guard-catch
+      take catches, name guard-catches
+      take finally, name guard-finally
 
       save st.carries, true
       save st.guard-count, add(st.guard-count, 1)
-      flex label, '\'__guard_{to-text(st.guard-count)}'
-      flex outer-label, st.guard-label
+      firm guard-id, to-text(st.guard-count)
+      firm label, '\'__guard_{guard-id}'
+      firm fin-label, '\'__fin_{guard-id}'
+      firm outer-label, st.guard-label
+
+      flex has-finally, false
+      flex finally-stmts, make list
+
+      sift guard-finally
+        case some
+          take known-finally
+          save has-finally, true
+          save finally-stmts, known-finally
+        case none
+          firm idle-finally, 0
+
+      flex use-inline-finally, false
+
+      case has-finally
+        firm finally-needs-inline
+          body-needs-inline-finally
+            bind body, finally-stmts
+            bind st, st
+            bind facts, facts
+
+        save use-inline-finally, finally-needs-inline
+
+      firm needs-fin-wrapper
+        or
+          use-inline-finally
+          and
+            has-finally
+            and
+              is-absent(outer-label)
+              and
+                not(st.current-raising)
+                is-equal(st.guard-depth, 0)
+
+      flex catch-outer-label, outer-label
+
+      case needs-fin-wrapper
+        save catch-outer-label, fin-label
+
+      flex match-depth, depth
+
+      fork
+        case not(has-finally)
+          save match-depth, depth
+        case use-inline-finally
+          save match-depth, add(depth, 2)
+        case needs-fin-wrapper
+          save match-depth, add(depth, 3)
+        miss
+          save match-depth, add(depth, 1)
+
       save st.guard-depth, add(st.guard-depth, 1)
       save st.guard-label, label
-      flex body, emit-block(guard-body, add(depth, 2), st, facts)
+
+      firm body
+        emit-block
+          bind body, guard-body
+          bind depth, add(match-depth, 2)
+          bind st, st
+          bind facts, facts
+
       save st.guard-label, outer-label
       save st.guard-depth, subtract(st.guard-depth, 1)
 
-      # the caught value is bound only where the handler reads
-      # it
-      flex body-diverges, block-diverges(guard-body)
+      firm body-diverges, block-diverges(guard-body)
       flex catch-diverges, false
       flex handler, 'std::result::Result::Err(_) => \{\}'
 
-      sift guard-catch
-        case some
-          take clause
+      case needs-fin-wrapper
+        save st.guard-depth, add(st.guard-depth, 1)
+        save st.guard-label, fin-label
+
+      fork
+        case is-equal(guard-catches.length, 0)
+          case has-finally
+            firm caught-ident, '__caught_{guard-id}'
+            firm reraise-stmt
+              emit-guard-reraise
+                bind carrier, caught-ident
+                bind outer-label, catch-outer-label
+                bind st, st
+
+            save catch-diverges, true
+            save handler
+              'std::result::Result::Err({caught-ident}) => \{ {reraise-stmt} \}'
+
+        case
+          and
+            is-equal(guard-catches.length, 1)
+            is-absent(catch-clause-target-name(guard-catches.get(0)))
+
+          firm clause, guard-catches.get(0)
 
           save catch-diverges, block-diverges(clause.body)
-          flex had-caught, st.caught-names.has(clause.name)
+          firm had-caught, st.caught-names.has(clause.name)
+          firm had-typed, st.typed-caught-carriers.has(clause.name)
+          flex prev-typed, ''
+
+          case had-typed
+            save prev-typed, st.typed-caught-carriers.get(clause.name)
+            st.typed-caught-carriers.delete(clause.name)
 
           st.caught-names.set(clause.name, true)
 
@@ -14230,25 +14486,220 @@ task emit-guard
 
           catch-shadow.push(clause.name)
 
-          flex outer-cells, shadow-cells(catch-shadow, st)
+          firm outer-cells, shadow-cells(catch-shadow, st)
           firm outer-bindings, shadow-local-bindings(catch-shadow, st)
-          flex handler-body, emit-block(clause.body, add(depth, 2), st, facts)
+
+          firm handler-body
+            emit-block
+              bind body, clause.body
+              bind depth, add(match-depth, 2)
+              bind st, st
+              bind facts, facts
+
           restore-local-bindings(outer-bindings, st)
           save st.cell-vars, outer-cells
 
           case not(had-caught)
             st.caught-names.delete(clause.name)
 
+          case had-typed
+            st.typed-caught-carriers.set(clause.name, prev-typed)
+
           flex bound, '_'
 
-          case has-text(names-of-body(clause.body), clause.name)
+          case
+            and
+              is-present(clause.name)
+              has-text(names-of-body(clause.body), clause.name)
+
             save bound, vname(clause.name)
 
           save handler
-            'std::result::Result::Err({bound}) => \{\n{handler-body}\n{pad(add(depth, 1))}\}'
+            'std::result::Result::Err({bound}) => \{\n{handler-body}\n{pad(add(match-depth, 1))}\}'
 
-        case none
-          flex nothing, 0
+        miss
+          firm caught-ident, '__caught_{guard-id}'
+          flex has-catch-all, false
+          flex all-catches-diverge, true
+          flex branch-index, 0
+          flex chain-lines, make list
+
+          walk guard-catches
+            take clause
+
+            case has-catch-all
+              turn next
+
+            firm target-name, catch-clause-target-name(clause)
+            firm is-typed, is-present(target-name)
+            firm is-struct-exception
+              and
+                is-typed
+                facts.exception-forms.has(target-name)
+
+            firm had-caught, st.caught-names.has(clause.name)
+            firm had-typed, st.typed-caught-carriers.has(clause.name)
+            flex prev-typed, ''
+
+            case had-typed
+              save prev-typed, st.typed-caught-carriers.get(clause.name)
+
+            fork
+              case is-struct-exception
+                case had-caught
+                  st.caught-names.delete(clause.name)
+
+                st.typed-caught-carriers.set(clause.name, caught-ident)
+              miss
+                st.caught-names.set(clause.name, true)
+
+                case had-typed
+                  st.typed-caught-carriers.delete(clause.name)
+
+            flex catch-shadow, like list, like text
+              make list
+
+            catch-shadow.push(clause.name)
+
+            firm body-depth
+              fork
+                case and(not(is-typed), is-equal(branch-index, 0))
+                  add(match-depth, 2)
+                miss
+                  add(match-depth, 3)
+
+            firm outer-cells, shadow-cells(catch-shadow, st)
+            firm outer-bindings, shadow-local-bindings(catch-shadow, st)
+
+            firm handler-body
+              emit-block
+                bind body, clause.body
+                bind depth, body-depth
+                bind st, st
+                bind facts, facts
+
+            restore-local-bindings(outer-bindings, st)
+            save st.cell-vars, outer-cells
+
+            fork
+              case had-caught
+                st.caught-names.set(clause.name, true)
+              miss
+                st.caught-names.delete(clause.name)
+
+            fork
+              case had-typed
+                st.typed-caught-carriers.set(clause.name, prev-typed)
+              miss
+                st.typed-caught-carriers.delete(clause.name)
+
+            case not(block-diverges(clause.body))
+              save all-catches-diverge, false
+
+            firm name-used
+              and
+                is-present(clause.name)
+                and
+                  has-text(names-of-body(clause.body), clause.name)
+                  has-word(handler-body, vname(clause.name))
+
+            fork
+              case is-struct-exception
+                firm raised-form, rust-raised-form(target-name)
+                flex cond, '{caught-ident}.form.as_str() == {json-text(raised-form)}'
+
+                case is-present(clause.identity)
+                  save cond
+                    '{cond} && ({caught-ident}.kind.is_empty() || {caught-ident}.kind == {json-text(clause.identity)})'
+
+                flex typed-bind, '_'
+
+                case name-used
+                  save typed-bind, '__typed_{guard-id}_{to-text(branch-index)}'
+
+                flex branch-head, '{pad(add(match-depth, 2))}if'
+
+                case is-above(branch-index, 0)
+                  save branch-head, '{pad(add(match-depth, 2))}\} else if'
+
+                chain-lines.push
+                  '{branch-head} let std::option::Option::Some({typed-bind}) = (if {cond} \{ {caught-ident}.base.downcast_ref::<{pascal(target-name)}\>() \} else \{ std::option::Option::None \}) \{'
+
+                case name-used
+                  note-clone
+                    bind given, named-type(target-name)
+                    bind st, st
+                    bind facts, facts
+
+                  chain-lines.push
+                    '{pad(add(match-depth, 3))}let {vname(clause.name)} = {typed-bind}.clone();'
+
+                chain-lines.push(handler-body)
+
+              case is-typed
+                firm raised-form, rust-raised-form(target-name)
+                flex cond, '{caught-ident}.form.as_str() == {json-text(raised-form)}'
+
+                case is-present(clause.identity)
+                  save cond
+                    '{cond} && ({caught-ident}.kind.is_empty() || {caught-ident}.kind == {json-text(clause.identity)})'
+
+                flex branch-head, '{pad(add(match-depth, 2))}if'
+
+                case is-above(branch-index, 0)
+                  save branch-head, '{pad(add(match-depth, 2))}\} else if'
+
+                chain-lines.push('{branch-head} {cond} \{')
+
+                case name-used
+                  chain-lines.push
+                    '{pad(add(match-depth, 3))}let {vname(clause.name)} = {caught-ident};'
+
+                chain-lines.push(handler-body)
+
+              miss
+                save has-catch-all, true
+
+                fork
+                  case is-equal(branch-index, 0)
+                    case name-used
+                      chain-lines.push
+                        '{pad(add(match-depth, 2))}let {vname(clause.name)} = {caught-ident};'
+
+                    chain-lines.push(handler-body)
+                  miss
+                    chain-lines.push('{pad(add(match-depth, 2))}\} else \{')
+
+                    case name-used
+                      chain-lines.push
+                        '{pad(add(match-depth, 3))}let {vname(clause.name)} = {caught-ident};'
+
+                    chain-lines.push(handler-body)
+
+            save branch-index, add(branch-index, 1)
+
+          fork
+            case not(has-catch-all)
+              firm else-reraise
+                emit-guard-reraise
+                  bind carrier, caught-ident
+                  bind outer-label, catch-outer-label
+                  bind st, st
+
+              chain-lines.push('{pad(add(match-depth, 2))}\} else \{')
+              chain-lines.push('{pad(add(match-depth, 3))}{else-reraise}')
+              chain-lines.push('{pad(add(match-depth, 2))}\}')
+            miss
+              case is-above(branch-index, 1)
+                chain-lines.push('{pad(add(match-depth, 2))}\}')
+
+          save catch-diverges, all-catches-diverge
+          save handler
+            'std::result::Result::Err({caught-ident}) => \{\n{join-texts(chain-lines, '\n')}\n{pad(add(match-depth, 1))}\}'
+
+      case needs-fin-wrapper
+        save st.guard-label, outer-label
+        save st.guard-depth, subtract(st.guard-depth, 1)
 
       flex ok-arm, 'std::result::Result::Ok(()) => \{\}'
 
@@ -14259,17 +14710,139 @@ task emit-guard
 
       guard-lines.push('match {label}: \{')
       guard-lines.push(body)
-      guard-lines.push('{pad(add(depth, 1))}#[allow(unreachable_code)]')
+      guard-lines.push('{pad(add(match-depth, 1))}#[allow(unreachable_code)]')
 
       guard-lines.push
-        '{pad(add(depth, 1))}std::result::Result::Ok::<(), TermException>(())'
+        '{pad(add(match-depth, 1))}std::result::Result::Ok::<(), TermException>(())'
 
-      guard-lines.push('{pad(depth)}\} \{')
-      guard-lines.push('{pad(add(depth, 1))}{ok-arm}')
-      guard-lines.push('{pad(add(depth, 1))}{handler}')
-      guard-lines.push('{pad(depth)}\}')
+      guard-lines.push('{pad(match-depth)}\} \{')
+      guard-lines.push('{pad(add(match-depth, 1))}{ok-arm}')
+      guard-lines.push('{pad(add(match-depth, 1))}{handler}')
+      guard-lines.push('{pad(match-depth)}\}')
 
-      back join-texts(guard-lines, '\n')
+      firm match-text, join-texts(guard-lines, '\n')
+
+      case not(has-finally)
+        back match-text
+
+      case use-inline-finally
+        firm finally-rendered
+          emit-block
+            bind body, finally-stmts
+            bind depth, add(depth, 2)
+            bind st, st
+            bind facts, facts
+
+        firm inline-reraise
+          emit-guard-reraise
+            bind carrier, '__e'
+            bind outer-label, outer-label
+            bind st, st
+
+        flex out-lines, make list
+
+        out-lines.push('\{')
+        out-lines.push
+          '{pad(add(depth, 1))}let mut __term_uncaught_{guard-id}: std::option::Option<TermException> = std::option::Option::None;'
+        out-lines.push
+          '{pad(add(depth, 1))}if let std::result::Result::Err(__fin_err_{guard-id}) = {fin-label}: \{'
+        out-lines.push('{pad(match-depth)}{match-text}')
+        out-lines.push('{pad(add(depth, 2))}#[allow(unreachable_code)]')
+        out-lines.push
+          '{pad(add(depth, 2))}std::result::Result::Ok::<(), TermException>(())'
+        out-lines.push('{pad(add(depth, 1))}\} \{')
+        out-lines.push
+          '{pad(add(depth, 2))}__term_uncaught_{guard-id} = std::option::Option::Some(__fin_err_{guard-id});'
+        out-lines.push('{pad(add(depth, 1))}\}')
+        out-lines.push('{pad(add(depth, 1))}\{')
+        out-lines.push(finally-rendered)
+        out-lines.push('{pad(add(depth, 1))}\}')
+        out-lines.push('{pad(add(depth, 1))}#[allow(unreachable_code)]')
+        out-lines.push
+          '{pad(add(depth, 1))}if let std::option::Option::Some(__e) = __term_uncaught_{guard-id} \{'
+        out-lines.push('{pad(add(depth, 2))}{inline-reraise}')
+        out-lines.push('{pad(add(depth, 1))}\}')
+        out-lines.push('{pad(depth)}\}')
+
+        back join-texts(out-lines, '\n')
+
+      firm prev-closure-depth, st.closure-depth
+      firm prev-raising, st.current-raising
+      firm prev-guard-depth, st.guard-depth
+      firm prev-guard-label, st.guard-label
+      save st.closure-depth, add(st.closure-depth, 1)
+      save st.current-raising, false
+      save st.guard-depth, 0
+      save st.guard-label, ''
+
+      firm finally-depth
+        fork
+          case needs-fin-wrapper
+            add(depth, 3)
+          miss
+            add(depth, 2)
+
+      firm finally-rendered
+        emit-block
+          bind body, finally-stmts
+          bind depth, finally-depth
+          bind st, st
+          bind facts, facts
+
+      save st.closure-depth, prev-closure-depth
+      save st.current-raising, prev-raising
+      save st.guard-depth, prev-guard-depth
+      save st.guard-label, prev-guard-label
+
+      flex out-lines, make list
+
+      fork
+        case needs-fin-wrapper
+          firm wrapper-reraise
+            emit-guard-reraise
+              bind carrier, '__e'
+              bind outer-label, outer-label
+              bind st, st
+
+          out-lines.push('\{')
+          out-lines.push
+            '{pad(add(depth, 1))}let __term_fin_err_{guard-id}: std::option::Option<TermException> = \{'
+          out-lines.push
+            '{pad(add(depth, 2))}let mut __term_finally_{guard-id} = __TermFinally(|| \{'
+          out-lines.push(finally-rendered)
+          out-lines.push('{pad(add(depth, 2))}\});')
+          out-lines.push('{pad(add(depth, 2))}let _ = &mut __term_finally_{guard-id};')
+          out-lines.push
+            '{pad(add(depth, 2))}let __term_fin_res_{guard-id}: std::result::Result<(), TermException> = {fin-label}: \{'
+          out-lines.push('{pad(match-depth)}{match-text}')
+          out-lines.push('{pad(add(depth, 3))}#[allow(unreachable_code)]')
+          out-lines.push
+            '{pad(add(depth, 3))}std::result::Result::Ok::<(), TermException>(())'
+          out-lines.push('{pad(add(depth, 2))}\};')
+          out-lines.push('{pad(add(depth, 2))}#[allow(unreachable_code)]')
+          out-lines.push('{pad(add(depth, 2))}drop(__term_finally_{guard-id});')
+          out-lines.push('{pad(add(depth, 2))}#[allow(unreachable_code)]')
+          out-lines.push('{pad(add(depth, 2))}__term_fin_res_{guard-id}.err()')
+          out-lines.push('{pad(add(depth, 1))}\};')
+          out-lines.push('{pad(add(depth, 1))}#[allow(unreachable_code)]')
+          out-lines.push
+            '{pad(add(depth, 1))}if let std::option::Option::Some(__e) = __term_fin_err_{guard-id} \{'
+          out-lines.push('{pad(add(depth, 2))}{wrapper-reraise}')
+          out-lines.push('{pad(add(depth, 1))}\}')
+          out-lines.push('{pad(depth)}\}')
+        miss
+          out-lines.push('\{')
+          out-lines.push
+            '{pad(add(depth, 1))}let mut __term_finally_{guard-id} = __TermFinally(|| \{'
+          out-lines.push(finally-rendered)
+          out-lines.push('{pad(add(depth, 1))}\});')
+          out-lines.push('{pad(add(depth, 1))}let _ = &mut __term_finally_{guard-id};')
+          out-lines.push('{pad(match-depth)}{match-text}')
+          out-lines.push('{pad(add(depth, 1))}#[allow(unreachable_code)]')
+          out-lines.push('{pad(add(depth, 1))}drop(__term_finally_{guard-id});')
+          out-lines.push('{pad(depth)}\}')
+
+      back join-texts(out-lines, '\n')
 
     miss back ''
 
@@ -14485,6 +15058,7 @@ task emit-parallel-for-each
     flex prev-narrowed-type-paths, st.narrowed-type-paths
     flex prev-written-arm, st.written-arm-fields
     flex prev-caught, st.caught-names
+    flex prev-typed-caught-carriers, st.typed-caught-carriers
     flex prev-fast-loops, st.fast-loops
     flex prev-unchecked, st.unchecked-ints
     flex prev-params, st.current-params
@@ -14544,6 +15118,7 @@ task emit-parallel-for-each
     save st.narrowed-type-paths, make hash
     save st.written-arm-fields, make hash
     save st.caught-names, make hash
+    save st.typed-caught-carriers, make hash
     save st.fast-loops, make list
     save st.unchecked-ints, false
     save st.current-params, make hash
@@ -14580,6 +15155,7 @@ task emit-parallel-for-each
     save st.narrowed-type-paths, prev-narrowed-type-paths
     save st.written-arm-fields, prev-written-arm
     save st.caught-names, prev-caught
+    save st.typed-caught-carriers, prev-typed-caught-carriers
     save st.fast-loops, prev-fast-loops
     save st.unchecked-ints, prev-unchecked
     save st.current-params, prev-params
@@ -18310,7 +18886,9 @@ task emit-function
       # names a nested closure assigns to are boxed in
       # `Rc<RefCell>` for this whole body
       flex previous-cells, st.cell-vars
+      flex previous-typed-caught-carriers, st.typed-caught-carriers
       save st.cell-vars, flag-set(mutated-captures(fn-body))
+      save st.typed-caught-carriers, make hash
 
       # Determine if this function is eligible for native Rust
       # `'__tco: loop` self-tail-call lowering (non-async,
@@ -18562,6 +19140,7 @@ task emit-function
       save st.stack-names, previous-stack
       save st.move-args, previous-move-args
       save st.cell-vars, previous-cells
+      save st.typed-caught-carriers, previous-typed-caught-carriers
       save st.assigned-vars, previous-assigned
       save st.erased-vars, previous-erased-vars
 

@@ -864,10 +864,14 @@ task called-in-statement
     case guard
       called-in-block(reach, body)
 
-      sift catch
+      walk catches
+        take clause
+        called-in-block(reach, clause.body)
+
+      sift finally
         case some
-          take clause
-          called-in-block(reach, clause.body)
+          take finally-body
+          called-in-block(reach, finally-body)
         case none
           flex nothing, 0
     case for-each
@@ -952,12 +956,11 @@ task bound-names-into
               take given
               add-text(found, given)
         case guard
-          sift catch
-            case some
-              take clause
+          walk catches
+            take clause
+
+            case is-present(clause.name)
               add-text(found, clause.name)
-            case none
-              flex nothing, 0
         case function
           add-text(found, name)
           walk params
@@ -997,14 +1000,32 @@ task body-throws
       case throw
         back true
       case guard
-        sift catch
+        sift finally
           case some
-            take clause
-            case body-throws(clause.body)
+            take finally-body
+            case body-throws(finally-body)
               back true
           case none
-            case body-throws(body)
-              back true
+            flex nothing, 0
+        flex has-catch-all, false
+        walk catches
+          take clause
+          sift clause.type
+            case none
+              save has-catch-all, true
+            case some
+              take clause-type
+              sift clause-type
+                case named
+                  take name, name clause-type-name
+                  case is-equal(clause-type-name, 'exception')
+                    save has-catch-all, true
+                miss flex nothing, 0
+          case body-throws(clause.body)
+            back true
+        case not(has-catch-all)
+          case body-throws(body)
+            back true
       case while
         case body-throws(body)
           back true
@@ -2101,20 +2122,26 @@ task effect-body
       case guard
         effect-body(state, body)
 
-        sift catch
-          case some
-            take clause
-            flex outer-shadowed, state.shadowed
-            flex next-shadowed, make list
+        walk catches
+          take clause
+          flex outer-shadowed, state.shadowed
+          flex next-shadowed, make list
 
-            walk outer-shadowed
-              take existing
-              next-shadowed.push(existing)
+          walk outer-shadowed
+            take existing
+            next-shadowed.push(existing)
 
+          case is-present(clause.name)
             save next-shadowed, add-text(next-shadowed, clause.name)
-            save state.shadowed, next-shadowed
-            effect-body(state, clause.body)
-            save state.shadowed, outer-shadowed
+
+          save state.shadowed, next-shadowed
+          effect-body(state, clause.body)
+          save state.shadowed, outer-shadowed
+
+        sift finally
+          case some
+            take finally-body
+            effect-body(state, finally-body)
           case none
             flex nothing, 0
       case function
@@ -2216,10 +2243,13 @@ task lets-in
             flex nothing, 0
       case guard
         save out, lets-in(body, out)
-        sift catch
+        walk catches
+          take clause
+          save out, lets-in(clause.body, out)
+        sift finally
           case some
-            take clause
-            save out, lets-in(clause.body, out)
+            take finally-body
+            save out, lets-in(finally-body, out)
           case none
             flex nothing, 0
       # never a stub's carried shape or body: another unit's code, in its names
@@ -2638,10 +2668,14 @@ task outside-statement
     case guard
       outside-block(state, body)
 
-      sift catch
+      walk catches
+        take clause
+        outside-block(state, clause.body)
+
+      sift finally
         case some
-          take clause
-          outside-block(state, clause.body)
+          take finally-body
+          outside-block(state, finally-body)
         case none
           flex nothing, 0
     case throw
@@ -3464,10 +3498,20 @@ task collect-reach-local-aliases-in-block
       case guard
         collect-reach-local-aliases-in-block(reach, body, copy-edges)
 
-        sift catch
+        walk catches
+          take clause
+          collect-reach-local-aliases-in-block
+            bind reach, reach
+            bind statements, clause.body
+            bind copy-edges, copy-edges
+
+        sift finally
           case some
-            take clause
-            collect-reach-local-aliases-in-block(reach, clause.body, copy-edges)
+            take finally-body
+            collect-reach-local-aliases-in-block
+              bind reach, reach
+              bind statements, finally-body
+              bind copy-edges, copy-edges
           case none
             flex nothing, 0
       case function
@@ -4451,29 +4495,95 @@ task scan
         # a division in the thrown value is written checked like any other
         mark-divisions(state, thrown)
       case guard
-        # no handler: the body's raises are caught and dropped
-        sift catch
+        flex has-finally, false
+
+        sift finally
           case some
-            take clause
-            flex outer-caught, state.caught
-            flex outer-again, state.again
-            save state.caught, ''
+            save has-finally, true
+          case none
+            flex nothing, 0
 
-            case not(saves-over(clause.body, clause.name))
-              save state.caught, clause.name
+        fork
+          case and(is-equal(catches.length, 0), not(has-finally))
+            # legacy bare guard with no handler and no finally: body's raises are caught and dropped
+            scan-closures-in-block(state, body)
+          miss
+            flex has-catch-all, false
+            flex catch-all-reraises, false
+            flex subtracted, make list
+            flex subtracted-index, make hash
+            flex typed-reraised, make list
 
-            save state.again, false
-            scan(state, clause.body)
-            flex re-raised, state.again
-            save state.caught, outer-caught
-            save state.again, outer-again
+            walk catches
+              take clause
+              flex is-typed, false
+              flex typed-label, ''
 
-            # a handler that raises what it caught again raises what the guarded
-            # body raises MINUS any failure forms explicitly matched and handled
-            # without re-raising in `clause.body`
+              sift clause.type
+                case some
+                  take clause-type
+
+                  sift clause-type
+                    case named
+                      take name, name clause-type-name
+
+                      case is-unequal(clause-type-name, 'exception')
+                        save is-typed, true
+                        save typed-label, clause-type-name
+                    miss flex nothing, 0
+                case none
+                  flex nothing, 0
+
+              flex outer-caught, state.caught
+              flex outer-again, state.again
+              save state.caught, ''
+
+              case and(is-present(clause.name), not(saves-over(clause.body, clause.name)))
+                save state.caught, clause.name
+
+              save state.again, false
+              scan(state, clause.body)
+              flex re-raised, state.again
+              save state.caught, outer-caught
+              save state.again, outer-again
+
+              fork
+                case is-typed
+                  fork
+                    case re-raised
+                      typed-reraised.push(typed-label)
+                    miss
+                      add-indexed-text
+                        bind items, subtracted
+                        bind index, subtracted-index
+                        bind value, typed-label
+                miss
+                  save has-catch-all, true
+
+                  case re-raised
+                    save catch-all-reraises, true
+
+                    firm handled-forms
+                      analyze-handler-subtraction
+                        bind handler-body, clause.body
+                        bind caught-name, clause.name
+                        bind exceptions, state.exceptions
+
+                    walk handled-forms
+                      take handled-form
+                      add-indexed-text
+                        bind items, subtracted
+                        bind index, subtracted-index
+                        bind value, handled-form
+
             fork
-              case re-raised
-                firm subtracted, analyze-handler-subtraction(clause.body, clause.name, state.exceptions)
+              case and(has-catch-all, not(catch-all-reraises))
+                walk typed-reraised
+                  take reraised-label
+                  add-direct(state, reraised-label)
+
+                scan-closures-in-block(state, body)
+              miss
                 fork
                   case is-above(subtracted.length, 0)
                     firm saved-direct, state.direct
@@ -4502,12 +4612,13 @@ task scan
                     add-called(state, stand-in)
                   miss
                     scan(state, body)
-              miss
-                # closures and nested tasks constructed inside a guard body may be
-                # called after the guard exits, so their own bodies are still scanned
-                scan-closures-in-block(state, body)
+
+        sift finally
+          case some
+            take finally-body
+            scan(state, finally-body)
           case none
-            scan-closures-in-block(state, body)
+            flex nothing, 0
       case while
         expression-calls(state, cond)
         scan(state, body)
@@ -4634,10 +4745,14 @@ task scan-closures-in-block
       case guard
         scan-closures-in-block(state, body)
 
-        sift catch
+        walk catches
+          take clause
+          scan-closures-in-block(state, clause.body)
+
+        sift finally
           case some
-            take clause
-            scan-closures-in-block(state, clause.body)
+            take finally-body
+            scan-closures-in-block(state, finally-body)
           case none
             flex nothing, 0
       case function
@@ -7320,10 +7435,14 @@ task returns-in
       case guard
         inner.push(body)
 
-        sift catch
+        walk catches
+          take clause
+          inner.push(clause.body)
+
+        sift finally
           case some
-            take clause
-            inner.push(clause.body)
+            take finally-body
+            inner.push(finally-body)
           case none
             flex nothing, 0
       miss

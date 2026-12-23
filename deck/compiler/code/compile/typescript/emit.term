@@ -63,6 +63,7 @@ load @term/compiler/parser/diagnostic
   find span
 
 load @term/compiler/compile/node
+  find catch-clause
   find match-case
   find type
   find expression
@@ -5556,51 +5557,12 @@ task emit-statement
       back emit-while(node, depth, st, facts)
 
     case guard
-      take body, name guard-body
-      take catch, name guard-catch
-
-      # the handler is written first, as the original computed
-      # it before the body an integer overflow is a stop (D15):
-      # every catch passes a stop on first. It is told by its
-      # name, never by instanceof (term/compiler decision 017):
-      # each unit carries its own `__TermStop` class, so a stop
-      # raised in another unit is not an instance of this one's.
-      # A guard still asks for the int prelude, as before
-      save st.int-used, true
-      flex handler
-        ' catch (__stop: any) \{ if (__stop?.name === "__TermStop") throw __stop \}'
-
-      sift guard-catch
-        case some
-          take clause
-          flex caught, to-camel(clause.name)
-
-          # the handler reads a value with `form`, `note` and
-          # `flow` (term/compiler decision 021 point 10a as
-          # amended by 1486): the prelude's `__termCaught`
-          # passes a Term raise, decorates a host value in place
-          # or wraps it. It rides in the exception prelude,
-          # which the flow flag brings
-          save st.flow-used, true
-
-          note-runtime-symbol(st, '__termCaught')
-
-          # the guarded call the raise came out through is the
-          # last frame it gains
-          flex appended, ' {caught} = __termCaught({caught});'
-
-          case st.site-local
-            note-runtime-symbol(st, '__termFrame')
-
-            save appended, '{appended} __termFrame({caught}, __site);'
-
-          save handler
-            ' catch ({caught}: any) \{ if ({caught}?.name === "__TermStop") throw {caught};{appended}{substring(emit-block(clause.body, depth, st, facts), 1)}'
-
-        case none
-          flex nothing, 0
-
-      back 'try {emit-block(guard-body, depth, st, facts)}{handler}'
+      back
+        emit-ts-guard
+          bind node, node
+          bind depth, depth
+          bind st, st
+          bind facts, facts
 
     case for-each
       take item, name each-item
@@ -7012,6 +6974,278 @@ task field-names
 
   back out
 
+task ts-is-untyped-catch
+  take clause, like catch-clause
+  like boolean
+  mark private
+
+  firm type-label, named-of(clause.type)
+
+  back or(is-absent(type-label), is-equal(type-label, 'exception'))
+
+task emit-ts-guard
+  take node, like statement
+  take depth, like number
+  take st, like emit-state
+  take facts, like emit-facts
+  like text
+  mark private
+
+  sift node
+    case guard
+      take body, name guard-body
+      take catches, name guard-catches
+      take finally, name guard-finally
+
+      firm body-text
+        emit-block
+          bind body, guard-body
+          bind depth, depth
+          bind st, st
+          bind facts, facts
+
+      flex has-finally, false
+      flex finally-statements, make list
+
+      sift guard-finally
+        case some
+          take known
+          save has-finally, true
+          save finally-statements, known
+        case none
+          flex nothing, 0
+
+      # Catch-less `risk` with `hook end`: emit `try { ... } finally { ... }`
+      # with no catch clause so exceptions propagate after cleanup.
+      case and(is-equal(guard-catches.length, 0), has-finally)
+        firm finally-block
+          emit-block
+            bind body, finally-statements
+            bind depth, depth
+            bind st, st
+            bind facts, facts
+
+        back 'try {body-text} finally {finally-block}'
+
+      # An integer overflow is a stop (D15): every catch passes a stop on
+      # first. It is told by its name, never by instanceof (term/compiler
+      # decision 017), because each unit carries its own `__TermStop` class.
+      save st.int-used, true
+
+      # Legacy `fork / mark unsafe` without `halt take` or `hook end`
+      case is-equal(guard-catches.length, 0)
+        back 'try {body-text} catch (__stop: any) \{ if (__stop?.name === "__TermStop") throw __stop \}'
+
+      # Single untyped (or `like exception`) catch: direct binding with no
+      # redundant `if` dispatch.
+      case is-equal(guard-catches.length, 1)
+        firm only-clause, guard-catches.get(0)
+
+        case ts-is-untyped-catch(only-clause)
+          flex single-handler, ''
+
+          fork
+            case is-absent(only-clause.name)
+              firm catch-block
+                emit-block
+                  bind body, only-clause.body
+                  bind depth, depth
+                  bind st, st
+                  bind facts, facts
+
+              save single-handler
+                ' catch (__caught: any) \{ if (__caught?.name === "__TermStop") throw __caught;{substring(catch-block, 1)}'
+            miss
+              firm caught, to-camel(only-clause.name)
+              save st.flow-used, true
+              note-runtime-symbol(st, '__termCaught')
+
+              flex appended, ' {caught} = __termCaught({caught});'
+
+              case st.site-local
+                note-runtime-symbol(st, '__termFrame')
+                save appended, '{appended} __termFrame({caught}, __site);'
+
+              firm catch-block
+                emit-block
+                  bind body, only-clause.body
+                  bind depth, depth
+                  bind st, st
+                  bind facts, facts
+
+              save single-handler
+                ' catch ({caught}: any) \{ if ({caught}?.name === "__TermStop") throw {caught};{appended}{substring(catch-block, 1)}'
+
+          flex single-finally, ''
+
+          case has-finally
+            firm finally-block
+              emit-block
+                bind body, finally-statements
+                bind depth, depth
+                bind st, st
+                bind facts, facts
+
+            save single-finally, ' finally {finally-block}'
+
+          back 'try {body-text}{single-handler}{single-finally}'
+
+      # Typed catch or multi-catch dispatch in source order.
+      save st.flow-used, true
+      note-runtime-symbol(st, '__termCaught')
+
+      firm inner-depth, add(depth, 1)
+      firm inner-pad, pad(inner-depth)
+      firm branch-pad, pad(add(inner-depth, 1))
+      flex header-lines, make list
+
+      header-lines.push('{inner-pad}if (__caught?.name === "__TermStop") throw __caught')
+      header-lines.push('{inner-pad}const __termErr: any = __termCaught(__caught)')
+
+      case st.site-local
+        note-runtime-symbol(st, '__termFrame')
+        header-lines.push('{inner-pad}__termFrame(__termErr, __site)')
+
+      flex chain-parts, like list, like text
+        make list
+      flex branch-index, 0
+      flex has-catch-all, false
+
+      walk guard-catches
+        take clause
+
+        case has-catch-all
+          halt
+
+        firm type-label, named-of(clause.type)
+        firm is-typed, and(is-present(type-label), is-unequal(type-label, 'exception'))
+
+        fork
+          case is-typed
+            flex lines, make list
+
+            case is-present(clause.name)
+              flex bind-word, 'const'
+
+              case st.assigned-set.has(clause.name)
+                save bind-word, 'let'
+
+              lines.push('{branch-pad}{bind-word} {to-camel(clause.name)} = __termErr')
+
+            firm clause-lines
+              statement-lines
+                bind body, clause.body
+                bind depth, inner-depth
+                bind st, st
+                bind facts, facts
+
+            walk clause-lines
+              take line
+              lines.push(line)
+
+            firm condition
+              '(__termErr as any).form === {json-quote(ts-raised-form(type-label))}{ts-identity-guard('__termErr', clause.identity)}'
+            flex opener, 'if ({condition})'
+
+            case is-above(branch-index, 0)
+              save opener, ' else if ({condition})'
+
+            fork
+              case is-equal(lines.length, 0)
+                chain-parts.push('{opener} \{\}')
+              miss
+                chain-parts.push('{opener} \{\n{join-texts(lines, '\n')}\n{inner-pad}\}')
+          miss
+            save has-catch-all, true
+
+            fork
+              case is-equal(branch-index, 0)
+                flex direct-lines, make list
+
+                case is-present(clause.name)
+                  flex bind-word, 'const'
+
+                  case st.assigned-set.has(clause.name)
+                    save bind-word, 'let'
+
+                  direct-lines.push('{inner-pad}{bind-word} {to-camel(clause.name)} = __termErr')
+
+                firm direct-body-lines
+                  statement-lines
+                    bind body, clause.body
+                    bind depth, depth
+                    bind st, st
+                    bind facts, facts
+
+                walk direct-body-lines
+                  take line
+                  direct-lines.push(line)
+
+                chain-parts.push(join-texts(direct-lines, '\n'))
+              miss
+                flex else-lines, make list
+
+                case is-present(clause.name)
+                  flex bind-word, 'const'
+
+                  case st.assigned-set.has(clause.name)
+                    save bind-word, 'let'
+
+                  else-lines.push('{branch-pad}{bind-word} {to-camel(clause.name)} = __termErr')
+
+                firm else-body-lines
+                  statement-lines
+                    bind body, clause.body
+                    bind depth, inner-depth
+                    bind st, st
+                    bind facts, facts
+
+                walk else-body-lines
+                  take line
+                  else-lines.push(line)
+
+                fork
+                  case is-equal(else-lines.length, 0)
+                    chain-parts.push(' else \{\}')
+                  miss
+                    chain-parts.push(' else \{\n{join-texts(else-lines, '\n')}\n{inner-pad}\}')
+
+        save branch-index, add(branch-index, 1)
+
+      case not(has-catch-all)
+        chain-parts.push(' else \{\n{branch-pad}throw __termErr\n{inner-pad}\}')
+
+      firm chain, join-texts(chain-parts, '')
+
+      flex catch-lines, make list
+
+      walk header-lines
+        take line
+        catch-lines.push(line)
+
+      case is-present(chain)
+        fork
+          case and(has-catch-all, is-equal(branch-index, 1))
+            catch-lines.push(chain)
+          miss
+            catch-lines.push('{inner-pad}{chain}')
+
+      flex finally-part, ''
+
+      case has-finally
+        firm finally-block
+          emit-block
+            bind body, finally-statements
+            bind depth, depth
+            bind st, st
+            bind facts, facts
+
+        save finally-part, ' finally {finally-block}'
+
+      back 'try {body-text} catch (__caught: any) \{\n{join-texts(catch-lines, '\n')}\n{pad(depth)}\}{finally-part}'
+
+    miss back ''
+
 # the `form` a raise of the arm's form carries: the written name
 # (check/extend `written-form`), where the program may have
 # split it by file (`refusal__in0_1`, check/scope)
@@ -7115,17 +7349,24 @@ task ts-has-unlabeled-break
             flex nothing, 0
 
       case guard
-        take body, name g-body
-        take catch, name g-catch
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
 
-        case ts-has-unlabeled-break(g-body)
+        case ts-has-unlabeled-break(guard-body)
           back true
 
-        sift g-catch
-          case some
-            take caught
+        walk guard-catches
+          take clause
 
-            case ts-has-unlabeled-break(caught.body)
+          case ts-has-unlabeled-break(clause.body)
+            back true
+
+        sift guard-finally
+          case some
+            take finally-body
+
+            case ts-has-unlabeled-break(finally-body)
               back true
           case none
             flex nothing, 0
