@@ -22,6 +22,7 @@ load @term/base/bytes
   find join-bytes
   find length, name bytes-length
   find slice, name bytes-slice
+  find to-text, name macho-bytes-to-text
 
 load @term/base/cryptography/digest
   find sha256-sync
@@ -2231,3 +2232,1052 @@ task verify-macho-chained-fixups
     save seg-idx, add(seg-idx, 1)
 
   back found-seg-starts
+
+# ---- Relocatable 64-bit Mach-O Object (`MH_OBJECT`) Emitter & Reader ----
+
+firm macho-filetype-object, 1
+
+firm macho-arm64-reloc-branch26, 2
+
+firm macho-arm64-reloc-page21, 3
+
+firm macho-arm64-reloc-addend, 10
+
+firm macho-x86-64-reloc-unsigned, 0
+
+firm macho-x86-64-reloc-signed, 1
+
+firm macho-x86-64-reloc-branch, 2
+
+# Input specification for emitting a 64-bit Mach-O `MH_OBJECT`
+# relocatable `.o` file.
+form macho-object-input
+  link architecture, like macho-architecture
+  link text-bytes, like bytes
+  link const-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+    fall 0
+  link symbols, like list, like macho-symbol
+  link relocations, like list, like macho-relocation
+  link undefined-symbols, like list, like text
+    fall make list
+
+# Result returned by `emit-macho-object`.
+form macho-object-result
+  link binary, like bytes
+  link section-count, like number
+  link symbol-count, like number
+  link relocation-count, like number
+  link ok, like boolean
+    fall true
+  link diagnostics, like list, like text
+    fall make list
+
+# Decoded contents of a 64-bit Mach-O `MH_OBJECT` file.
+form macho-object-parsed
+  link ok, like boolean
+  link architecture, like macho-architecture
+  link text-bytes, like bytes
+  link const-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+  link symbols, like list, like macho-symbol
+  link undefined-symbols, like list, like text
+  link relocations, like list, like macho-relocation
+  link diagnostics, like list, like text
+
+# Internal `section_64` descriptor parsed from an `MH_OBJECT`.
+form macho-parsed-section
+  mark hide
+  link section-name, like text
+  link segment-name, like text
+  link address, like number
+  link size, like number
+  link file-offset, like number
+  link reloff, like number
+  link nreloc, like number
+  link flags, like number
+
+# Read a 64-bit little-endian unsigned integer from `buffer` at
+# `offset` without overflowing 32-bit shifts.
+task macho-read-u64-le
+  mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm low, macho-read-u32-le(buffer, offset)
+  firm high, macho-read-u32-le(buffer, add(offset, 4))
+
+  back add(low, multiply(high, 4294967296))
+
+# Read a NUL-terminated UTF-8 string starting at `start` up to
+# `limit`.
+task macho-read-c-string
+  mark private
+  take buffer, like bytes
+  take start, like number
+  take limit, like number
+  like text
+
+  case or(is-below(start, 0), is-minimum(start, limit))
+    back ''
+
+  flex cursor, start
+
+  walk case, and(is-below(cursor, limit), is-unequal(byte-at-or(buffer, cursor, 0), 0))
+    fall subtract(limit, cursor)
+
+    save cursor, add(cursor, 1)
+
+  firm sliced
+    bytes-slice
+      bind value, buffer
+      bind start, start
+      bind end, cursor
+
+  back macho-bytes-to-text(sliced)
+
+# Read a fixed-width NUL-padded ASCII field of length `width`.
+task macho-read-fixed-ascii
+  mark private
+  take buffer, like bytes
+  take start, like number
+  take width, like number
+  like text
+
+  firm total, bytes-length(buffer)
+  flex limit, add(start, width)
+
+  case is-above(limit, total)
+    save limit, total
+
+  back
+    macho-read-c-string
+      bind buffer, buffer
+      bind start, start
+      bind limit, limit
+
+# Write one 80-byte `section_64` descriptor with explicit
+# `reloff` and `nreloc` fields for `MH_OBJECT`.
+task write-macho-object-section-64
+  mark private
+  take sink, like byte-sink
+  take section-name, like text
+  take segment-name, like text
+  take address, like number
+  take size, like number
+  take file-offset, like number
+  take align-log2, like number
+  take reloff, like number
+  take nreloc, like number
+  take flags, like number
+  like byte-sink
+
+  write-fixed-ascii-field
+    bind sink, sink
+    bind label, section-name
+    bind width, 16
+  write-fixed-ascii-field
+    bind sink, sink
+    bind label, segment-name
+    bind width, 16
+  write-u64-le(sink, address)
+  write-u64-le(sink, size)
+  write-u32-le(sink, file-offset)
+  write-u32-le(sink, align-log2)
+  write-u32-le(sink, reloff)
+  write-u32-le(sink, nreloc)
+  write-u32-le(sink, flags)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+
+  back sink
+
+# Pack one 32-bit Mach-O `relocation_info` descriptor word
+# `(r_symbolnum | pcrel<<24 | length<<25 | extern<<27 | type<<28)`.
+task pack-macho-reloc-word
+  mark private
+  take symbol-num, like number
+  take pc-relative, like number
+  take length-log2, like number
+  take is-extern, like number
+  take reloc-type, like number
+  like number
+
+  firm low24, bitwise-and(symbol-num, 16777215)
+  firm pcrel-bits, multiply(pc-relative, 16777216)
+  firm len-bits, multiply(length-log2, 33554432)
+  firm extern-bits, multiply(is-extern, 134217728)
+  firm type-bits, multiply(reloc-type, 268435456)
+
+  back add(add(low24, pcrel-bits), add(add(len-bits, extern-bits), type-bits))
+
+# Emit a 64-bit relocatable Mach-O object file (`MH_OBJECT`)
+# with unnamed `LC_SEGMENT_64`, `LC_BUILD_VERSION`, `LC_SYMTAB`,
+# per-section `relocation_info` entries, and `nlist_64` symbols
+# (both defined and undefined external imports).
+task emit-macho-object
+  take input, like macho-object-input
+  like macho-object-result
+
+  flex cpu-type, macho-cpu-type-arm64
+  flex cpu-subtype, macho-cpu-subtype-arm64-all
+  flex is-arm64, true
+
+  sift input.architecture
+    case aarch64
+      save cpu-type, macho-cpu-type-arm64
+      save cpu-subtype, macho-cpu-subtype-arm64-all
+      save is-arm64, true
+    case x86-64
+      save cpu-type, macho-cpu-type-x86-64
+      save cpu-subtype, macho-cpu-subtype-x86-64-all
+      save is-arm64, false
+
+  firm text-length, bytes-length(input.text-bytes)
+  firm const-length, bytes-length(input.const-bytes)
+  firm data-length, bytes-length(input.data-bytes)
+  firm has-const, is-above(const-length, 0)
+  firm has-data, is-above(data-length, 0)
+  firm has-bss, is-above(input.bss-size, 0)
+
+  flex section-count, 1
+  flex const-ordinal, 0
+  flex data-ordinal, 0
+  flex bss-ordinal, 0
+
+  case has-const
+    save section-count, add(section-count, 1)
+    save const-ordinal, section-count
+
+  case has-data
+    save section-count, add(section-count, 1)
+    save data-ordinal, section-count
+
+  case has-bss
+    save section-count, add(section-count, 1)
+    save bss-ordinal, section-count
+
+  # Order symbols: local defined, external defined, undefined
+  # external (including any unresolved relocation targets).
+  flex local-symbols, like list, like macho-symbol
+    make list
+
+  flex external-symbols, like list, like macho-symbol
+    make list
+
+  flex defined-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk input.symbols
+    take sym
+
+    defined-names.set(sym.name, true)
+
+    fork
+      case sym.is-external
+        external-symbols.push(sym)
+      miss
+        local-symbols.push(sym)
+
+  flex undefined-list, like list, like text
+    make list
+
+  flex undef-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk input.undefined-symbols
+    take undef-name
+
+    firm add-declared-undef
+      and
+        not(defined-names.has(undef-name))
+        not(undef-seen.has(undef-name))
+
+    case add-declared-undef
+      undef-seen.set(undef-name, true)
+      undefined-list.push(undef-name)
+
+  walk input.relocations
+    take rel
+
+    firm add-reloc-undef
+      and
+        not(defined-names.has(rel.target-symbol))
+        not(undef-seen.has(rel.target-symbol))
+
+    case add-reloc-undef
+      undef-seen.set(rel.target-symbol, true)
+      undefined-list.push(rel.target-symbol)
+
+  flex all-defined, like list, like macho-symbol
+    make list
+
+  flex sym-index-map
+    like hash
+      like text
+      like number
+    make hash
+
+  flex next-sym-index, 0
+
+  walk local-symbols
+    take sym
+
+    all-defined.push(sym)
+
+    case not(sym-index-map.has(sym.name))
+      sym-index-map.set(sym.name, next-sym-index)
+
+    save next-sym-index, add(next-sym-index, 1)
+
+  walk external-symbols
+    take sym
+
+    all-defined.push(sym)
+    sym-index-map.set(sym.name, next-sym-index)
+    save next-sym-index, add(next-sym-index, 1)
+
+  walk undefined-list
+    take undef-name
+
+    sym-index-map.set(undef-name, next-sym-index)
+    save next-sym-index, add(next-sym-index, 1)
+
+  firm total-symbols, next-sym-index
+
+  # Compute exact load-command and section layout.
+  firm seg-cmd-size, add(72, multiply(section-count, 80))
+  firm build-ver-cmd-size, 24
+  firm symtab-cmd-size, 24
+  firm sizeofcmds, add(seg-cmd-size, add(build-ver-cmd-size, symtab-cmd-size))
+  firm data-start, macho-align-up(add(32, sizeofcmds), 16)
+
+  firm text-vmaddr, 0
+  firm text-file-offset, data-start
+  flex vm-cursor, text-length
+  flex file-cursor, add(text-file-offset, text-length)
+
+  flex const-vmaddr, vm-cursor
+  flex const-file-offset, file-cursor
+
+  case has-const
+    save vm-cursor, macho-align-up(vm-cursor, 8)
+    save file-cursor, macho-align-up(file-cursor, 8)
+    save const-vmaddr, vm-cursor
+    save const-file-offset, file-cursor
+    save vm-cursor, add(vm-cursor, const-length)
+    save file-cursor, add(file-cursor, const-length)
+
+  flex data-vmaddr, vm-cursor
+  flex data-file-offset, file-cursor
+
+  case has-data
+    save vm-cursor, macho-align-up(vm-cursor, 8)
+    save file-cursor, macho-align-up(file-cursor, 8)
+    save data-vmaddr, vm-cursor
+    save data-file-offset, file-cursor
+    save vm-cursor, add(vm-cursor, data-length)
+    save file-cursor, add(file-cursor, data-length)
+
+  flex bss-vmaddr, vm-cursor
+
+  case has-bss
+    save vm-cursor, macho-align-up(vm-cursor, 8)
+    save bss-vmaddr, vm-cursor
+    save vm-cursor, add(vm-cursor, input.bss-size)
+
+  firm seg-filesize, subtract(file-cursor, data-start)
+  firm seg-vmsize, vm-cursor
+
+  # Build relocation table bytes (`relocation_info` 8 bytes each).
+  firm reloc-sink, make-byte-sink()
+  flex reloc-entry-count, 0
+
+  walk input.relocations
+    take rel
+
+    firm sym-idx, sym-index-map.get(rel.target-symbol)
+
+    case and(is-arm64, is-unequal(rel.addend, 0))
+      flex raw24, rel.addend
+
+      case is-below(raw24, 0)
+        save raw24, add(16777216, modulo(raw24, 16777216))
+
+      firm addend-word
+        pack-macho-reloc-word
+          bind symbol-num, bitwise-and(raw24, 16777215)
+          bind pc-relative, 0
+          bind length-log2, 2
+          bind is-extern, 0
+          bind reloc-type, macho-arm64-reloc-addend
+
+      write-u32-le(reloc-sink, rel.at-offset)
+      write-u32-le(reloc-sink, addend-word)
+      save reloc-entry-count, add(reloc-entry-count, 1)
+
+    flex pc-rel, 1
+    flex len-log2, 2
+    flex r-type, macho-arm64-reloc-branch26
+
+    sift rel.kind
+      case aarch64-call-26
+        save pc-rel, 1
+        save len-log2, 2
+        save r-type, macho-arm64-reloc-branch26
+      case aarch64-adr-21
+        save pc-rel, 1
+        save len-log2, 2
+        save r-type, macho-arm64-reloc-page21
+      case x86-64-relative-32
+        save pc-rel, 1
+        save len-log2, 2
+        save r-type, macho-x86-64-reloc-signed
+      case x86-64-absolute-64
+        save pc-rel, 0
+        save len-log2, 3
+        save r-type, macho-x86-64-reloc-unsigned
+
+    firm reloc-word
+      pack-macho-reloc-word
+        bind symbol-num, sym-idx
+        bind pc-relative, pc-rel
+        bind length-log2, len-log2
+        bind is-extern, 1
+        bind reloc-type, r-type
+
+    write-u32-le(reloc-sink, rel.at-offset)
+    write-u32-le(reloc-sink, reloc-word)
+    save reloc-entry-count, add(reloc-entry-count, 1)
+
+  firm reloc-bytes, finish-bytes(reloc-sink)
+  flex text-reloff, 0
+
+  case is-above(reloc-entry-count, 0)
+    save text-reloff, macho-align-up(file-cursor, 8)
+    save file-cursor, add(text-reloff, bytes-length(reloc-bytes))
+
+  # Build string table (`strtab`) and 16-byte `nlist_64` table.
+  firm strtab-sink, make-byte-sink()
+
+  write-u8(strtab-sink, 0)
+
+  flex defined-strx, like list, like number
+    make list
+
+  walk all-defined
+    take sym
+
+    defined-strx.push(strtab-sink.offset)
+    write-utf8(strtab-sink, sym.name)
+    write-u8(strtab-sink, 0)
+
+  flex undef-strx, like list, like number
+    make list
+
+  walk undefined-list
+    take undef-name
+
+    undef-strx.push(strtab-sink.offset)
+    write-utf8(strtab-sink, undef-name)
+    write-u8(strtab-sink, 0)
+
+  macho-pad-to(strtab-sink, macho-align-up(strtab-sink.offset, 8))
+
+  firm strtab-bytes, finish-bytes(strtab-sink)
+  firm symtab-sink, make-byte-sink()
+  flex def-idx, 0
+  firm def-total, all-defined.length
+
+  walk case, is-below(def-idx, def-total)
+    fall subtract(def-total, def-idx)
+
+    firm sym, all-defined.get(def-idx)
+    firm name-off, defined-strx.get(def-idx)
+    flex n-type, 14
+
+    case sym.is-external
+      save n-type, 15
+
+    flex n-sect, 1
+    flex n-value, add(text-vmaddr, sym.offset)
+    firm sym-sec, sym.section
+
+    sift sym-sec
+      case text
+        save n-sect, 1
+        save n-value, add(text-vmaddr, sym.offset)
+      case const-data
+        save n-sect, const-ordinal
+        save n-value, add(const-vmaddr, sym.offset)
+      case cstring
+        save n-sect, const-ordinal
+        save n-value, add(const-vmaddr, sym.offset)
+      case data
+        save n-sect, data-ordinal
+        save n-value, add(data-vmaddr, sym.offset)
+
+    write-u32-le(symtab-sink, name-off)
+    write-u8(symtab-sink, n-type)
+    write-u8(symtab-sink, n-sect)
+    write-u16-le(symtab-sink, 0)
+    write-u64-le(symtab-sink, n-value)
+
+    save def-idx, add(def-idx, 1)
+
+  flex undef-idx, 0
+  firm undef-total, undefined-list.length
+
+  walk case, is-below(undef-idx, undef-total)
+    fall subtract(undef-total, undef-idx)
+
+    write-u32-le(symtab-sink, undef-strx.get(undef-idx))
+    write-u8(symtab-sink, 1)
+    write-u8(symtab-sink, 0)
+    write-u16-le(symtab-sink, 0)
+    write-u64-le(symtab-sink, 0)
+
+    save undef-idx, add(undef-idx, 1)
+
+  firm symtab-bytes, finish-bytes(symtab-sink)
+  firm symoff, macho-align-up(file-cursor, 8)
+  firm stroff, add(symoff, bytes-length(symtab-bytes))
+  firm strsize, bytes-length(strtab-bytes)
+
+  # Serialize complete Mach-O 64-bit `MH_OBJECT` container.
+  firm sink, make-byte-sink()
+
+  write-u32-le(sink, macho-magic-64)
+  write-u32-le(sink, cpu-type)
+  write-u32-le(sink, cpu-subtype)
+  write-u32-le(sink, macho-filetype-object)
+  write-u32-le(sink, 3)
+  write-u32-le(sink, sizeofcmds)
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+
+  # Unnamed LC_SEGMENT_64 covering all relocatable sections.
+  write-segment-command-64
+    bind sink, sink
+    bind segment-name, ''
+    bind command-size, seg-cmd-size
+    bind vmaddr, 0
+    bind vmsize, seg-vmsize
+    bind fileoff, data-start
+    bind filesize, seg-filesize
+    bind maxprot, 7
+    bind initprot, 7
+    bind section-count, section-count
+
+  write-macho-object-section-64
+    bind sink, sink
+    bind section-name, '__text'
+    bind segment-name, '__TEXT'
+    bind address, text-vmaddr
+    bind size, text-length
+    bind file-offset, text-file-offset
+    bind align-log2, 4
+    bind reloff, text-reloff
+    bind nreloc, reloc-entry-count
+    bind flags, macho-sec-flags-text
+
+  case has-const
+    write-macho-object-section-64
+      bind sink, sink
+      bind section-name, '__const'
+      bind segment-name, '__TEXT'
+      bind address, const-vmaddr
+      bind size, const-length
+      bind file-offset, const-file-offset
+      bind align-log2, 3
+      bind reloff, 0
+      bind nreloc, 0
+      bind flags, 0
+
+  case has-data
+    write-macho-object-section-64
+      bind sink, sink
+      bind section-name, '__data'
+      bind segment-name, '__DATA'
+      bind address, data-vmaddr
+      bind size, data-length
+      bind file-offset, data-file-offset
+      bind align-log2, 3
+      bind reloff, 0
+      bind nreloc, 0
+      bind flags, 0
+
+  case has-bss
+    write-macho-object-section-64
+      bind sink, sink
+      bind section-name, '__bss'
+      bind segment-name, '__DATA'
+      bind address, bss-vmaddr
+      bind size, input.bss-size
+      bind file-offset, 0
+      bind align-log2, 3
+      bind reloff, 0
+      bind nreloc, 0
+      bind flags, macho-sec-flags-zerofill
+
+  # LC_BUILD_VERSION (macOS 14.0.0)
+  write-u32-le(sink, macho-lc-build-version)
+  write-u32-le(sink, build-ver-cmd-size)
+  write-u32-le(sink, macho-platform-macos)
+  write-u32-le(sink, macho-macos-14-version)
+  write-u32-le(sink, macho-macos-14-version)
+  write-u32-le(sink, 0)
+
+  # LC_SYMTAB
+  write-u32-le(sink, macho-lc-symtab)
+  write-u32-le(sink, symtab-cmd-size)
+  write-u32-le(sink, symoff)
+  write-u32-le(sink, total-symbols)
+  write-u32-le(sink, stroff)
+  write-u32-le(sink, strsize)
+
+  # Section payloads
+  macho-pad-to(sink, text-file-offset)
+  write-bytes(sink, input.text-bytes)
+
+  case has-const
+    macho-pad-to(sink, const-file-offset)
+    write-bytes(sink, input.const-bytes)
+
+  case has-data
+    macho-pad-to(sink, data-file-offset)
+    write-bytes(sink, input.data-bytes)
+
+  case is-above(reloc-entry-count, 0)
+    macho-pad-to(sink, text-reloff)
+    write-bytes(sink, reloc-bytes)
+
+  macho-pad-to(sink, symoff)
+  write-bytes(sink, symtab-bytes)
+  write-bytes(sink, strtab-bytes)
+
+  back
+    make macho-object-result
+      bind binary, finish-bytes(sink)
+      bind section-count, section-count
+      bind symbol-count, total-symbols
+      bind relocation-count, reloc-entry-count
+
+# Verify structural integrity of a 64-bit Mach-O `MH_OBJECT`
+# file: magic, `MH_OBJECT` filetype, `LC_SEGMENT_64` sections,
+# `LC_SYMTAB` bounds, and every external relocation's symbol
+# index.
+task verify-macho-object
+  take binary, like bytes
+  like boolean
+
+  firm total, bytes-length(binary)
+
+  case is-below(total, 32)
+    back false
+
+  case is-unequal(macho-read-u32-le(binary, 0), macho-magic-64)
+    back false
+
+  firm cpu-type, macho-read-u32-le(binary, 4)
+  firm valid-cpu
+    or
+      is-equal(cpu-type, macho-cpu-type-arm64)
+      is-equal(cpu-type, macho-cpu-type-x86-64)
+
+  case not(valid-cpu)
+    back false
+
+  case is-unequal(macho-read-u32-le(binary, 12), macho-filetype-object)
+    back false
+
+  firm command-count, macho-read-u32-le(binary, 16)
+  firm sizeofcmds, macho-read-u32-le(binary, 20)
+  firm commands-end, add(32, sizeofcmds)
+
+  case is-above(commands-end, total)
+    back false
+
+  flex cursor, 32
+  flex cmd-idx, 0
+  flex saw-segment, false
+  flex saw-symtab, false
+  flex symoff, 0
+  flex nsyms, 0
+  flex stroff, 0
+  flex strsize, 0
+  flex text-reloff, 0
+  flex text-nreloc, 0
+
+  walk case, is-below(cmd-idx, command-count)
+    fall subtract(command-count, cmd-idx)
+
+    case is-above(add(cursor, 8), commands-end)
+      back false
+
+    firm cmd, macho-read-u32-le(binary, cursor)
+    firm cmdsize, macho-read-u32-le(binary, add(cursor, 4))
+
+    case or(is-below(cmdsize, 8), is-above(add(cursor, cmdsize), commands-end))
+      back false
+
+    case is-equal(cmd, macho-lc-segment-64)
+      case is-below(cmdsize, 72)
+        back false
+
+      firm nsects, macho-read-u32-le(binary, add(cursor, 64))
+
+      case is-above(add(72, multiply(nsects, 80)), cmdsize)
+        back false
+
+      flex sec-idx, 0
+
+      walk case, is-below(sec-idx, nsects)
+        fall subtract(nsects, sec-idx)
+
+        firm sec-pos, add(add(cursor, 72), multiply(sec-idx, 80))
+        firm sec-size, macho-read-u64-le(binary, add(sec-pos, 40))
+        firm sec-off, macho-read-u32-le(binary, add(sec-pos, 48))
+        firm sec-reloff, macho-read-u32-le(binary, add(sec-pos, 56))
+        firm sec-nreloc, macho-read-u32-le(binary, add(sec-pos, 60))
+        firm sec-flags, macho-read-u32-le(binary, add(sec-pos, 64))
+        firm is-zerofill, is-equal(bitwise-and(sec-flags, 255), macho-sec-flags-zerofill)
+
+        case and(not(is-zerofill), is-above(add(sec-off, sec-size), total))
+          back false
+
+        case is-above(sec-nreloc, 0)
+          case is-above(add(sec-reloff, multiply(sec-nreloc, 8)), total)
+            back false
+
+        case is-equal(sec-idx, 0)
+          save text-reloff, sec-reloff
+          save text-nreloc, sec-nreloc
+
+        save sec-idx, add(sec-idx, 1)
+
+      save saw-segment, is-above(nsects, 0)
+
+    case is-equal(cmd, macho-lc-symtab)
+      case is-below(cmdsize, 24)
+        back false
+
+      save symoff, macho-read-u32-le(binary, add(cursor, 8))
+      save nsyms, macho-read-u32-le(binary, add(cursor, 12))
+      save stroff, macho-read-u32-le(binary, add(cursor, 16))
+      save strsize, macho-read-u32-le(binary, add(cursor, 20))
+      save saw-symtab, true
+
+    save cursor, add(cursor, cmdsize)
+    save cmd-idx, add(cmd-idx, 1)
+
+  case or(not(saw-segment), not(saw-symtab))
+    back false
+
+  firm bad-symtab
+    or
+      is-above(add(symoff, multiply(nsyms, 16)), total)
+      is-above(add(stroff, strsize), total)
+
+  case bad-symtab
+    back false
+
+  flex rel-idx, 0
+
+  walk case, is-below(rel-idx, text-nreloc)
+    fall subtract(text-nreloc, rel-idx)
+
+    firm rel-pos, add(text-reloff, multiply(rel-idx, 8))
+    firm word, macho-read-u32-le(binary, add(rel-pos, 4))
+    firm is-extern, bitwise-and(unsigned-shift-right(word, 27), 1)
+    firm sym-num, bitwise-and(word, 16777215)
+
+    case and(is-equal(is-extern, 1), is-minimum(sym-num, nsyms))
+      back false
+
+    save rel-idx, add(rel-idx, 1)
+
+  back true
+
+# Decode a verified 64-bit Mach-O `MH_OBJECT` binary back into
+# its sections, defined and undefined symbols, and relocations.
+task read-macho-object
+  take binary, like bytes
+  like macho-object-parsed
+
+  firm empty-bytes, from-text('')
+
+  flex empty-syms, like list, like macho-symbol
+    make list
+
+  flex empty-undefs, like list, like text
+    make list
+
+  flex empty-relocs, like list, like macho-relocation
+    make list
+
+  flex diagnostics, like list, like text
+    make list
+
+  case not(verify-macho-object(binary))
+    diagnostics.push('invalid 64-bit Mach-O MH_OBJECT header or table bounds')
+
+    back
+      make macho-object-parsed
+        bind ok, false
+        bind architecture, make macho-architecture.aarch64
+        bind text-bytes, empty-bytes
+        bind const-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind symbols, empty-syms
+        bind undefined-symbols, empty-undefs
+        bind relocations, empty-relocs
+        bind diagnostics, diagnostics
+
+  firm cpu-type, macho-read-u32-le(binary, 4)
+  flex arch, make macho-architecture.aarch64
+  flex is-arm64, true
+
+  case is-equal(cpu-type, macho-cpu-type-x86-64)
+    save arch, make macho-architecture.x86-64
+    save is-arm64, false
+
+  firm command-count, macho-read-u32-le(binary, 16)
+  flex cursor, 32
+  flex cmd-idx, 0
+  flex sections, like list, like macho-parsed-section
+    make list
+  flex symoff, 0
+  flex nsyms, 0
+  flex stroff, 0
+  flex strsize, 0
+
+  walk case, is-below(cmd-idx, command-count)
+    fall subtract(command-count, cmd-idx)
+
+    firm cmd, macho-read-u32-le(binary, cursor)
+    firm cmdsize, macho-read-u32-le(binary, add(cursor, 4))
+
+    case is-equal(cmd, macho-lc-segment-64)
+      firm nsects, macho-read-u32-le(binary, add(cursor, 64))
+      flex sec-idx, 0
+
+      walk case, is-below(sec-idx, nsects)
+        fall subtract(nsects, sec-idx)
+
+        firm sec-pos, add(add(cursor, 72), multiply(sec-idx, 80))
+
+        firm sec-name
+          macho-read-fixed-ascii
+            bind buffer, binary
+            bind start, sec-pos
+            bind width, 16
+
+        firm seg-name
+          macho-read-fixed-ascii
+            bind buffer, binary
+            bind start, add(sec-pos, 16)
+            bind width, 16
+
+        sections.push
+          make macho-parsed-section
+            bind section-name, sec-name
+            bind segment-name, seg-name
+            bind address, macho-read-u64-le(binary, add(sec-pos, 32))
+            bind size, macho-read-u64-le(binary, add(sec-pos, 40))
+            bind file-offset, macho-read-u32-le(binary, add(sec-pos, 48))
+            bind reloff, macho-read-u32-le(binary, add(sec-pos, 56))
+            bind nreloc, macho-read-u32-le(binary, add(sec-pos, 60))
+            bind flags, macho-read-u32-le(binary, add(sec-pos, 64))
+
+        save sec-idx, add(sec-idx, 1)
+
+    case is-equal(cmd, macho-lc-symtab)
+      save symoff, macho-read-u32-le(binary, add(cursor, 8))
+      save nsyms, macho-read-u32-le(binary, add(cursor, 12))
+      save stroff, macho-read-u32-le(binary, add(cursor, 16))
+      save strsize, macho-read-u32-le(binary, add(cursor, 20))
+
+    save cursor, add(cursor, cmdsize)
+    save cmd-idx, add(cmd-idx, 1)
+
+  flex text-bytes, empty-bytes
+  flex const-bytes, empty-bytes
+  flex data-bytes, empty-bytes
+  flex bss-size, 0
+  flex text-reloff, 0
+  flex text-nreloc, 0
+  flex sec-index, 0
+  firm sec-total, sections.length
+
+  walk case, is-below(sec-index, sec-total)
+    fall subtract(sec-total, sec-index)
+
+    firm sec, sections.get(sec-index)
+    firm end-off, add(sec.file-offset, sec.size)
+
+    fork
+      case is-equal(sec.section-name, '__text')
+        firm sliced-text
+          bytes-slice
+            bind value, binary
+            bind start, sec.file-offset
+            bind end, end-off
+
+        save text-bytes, sliced-text
+        save text-reloff, sec.reloff
+        save text-nreloc, sec.nreloc
+      case or(is-equal(sec.section-name, '__const'), is-equal(sec.section-name, '__cstring'))
+        firm sliced-const
+          bytes-slice
+            bind value, binary
+            bind start, sec.file-offset
+            bind end, end-off
+
+        save const-bytes, sliced-const
+      case is-equal(sec.section-name, '__data')
+        firm sliced-data
+          bytes-slice
+            bind value, binary
+            bind start, sec.file-offset
+            bind end, end-off
+
+        save data-bytes, sliced-data
+      case is-equal(sec.section-name, '__bss')
+        save bss-size, sec.size
+
+    save sec-index, add(sec-index, 1)
+
+  firm str-limit, add(stroff, strsize)
+  flex sym-names-by-index, like list, like text
+    make list
+  flex defined-syms, like list, like macho-symbol
+    make list
+  flex undef-syms, like list, like text
+    make list
+  flex sym-idx, 0
+
+  walk case, is-below(sym-idx, nsyms)
+    fall subtract(nsyms, sym-idx)
+
+    firm sym-pos, add(symoff, multiply(sym-idx, 16))
+    firm n-strx, macho-read-u32-le(binary, sym-pos)
+    firm n-type, byte-at-or(binary, add(sym-pos, 4), 0)
+    firm n-sect, byte-at-or(binary, add(sym-pos, 5), 0)
+    firm n-value, macho-read-u64-le(binary, add(sym-pos, 8))
+    firm sym-name, macho-read-c-string(binary, add(stroff, n-strx), str-limit)
+
+    sym-names-by-index.push(sym-name)
+
+    firm is-external, is-unequal(bitwise-and(n-type, 1), 0)
+    firm base-type, bitwise-and(n-type, 14)
+
+    firm is-defined-section-sym
+      and
+        is-equal(base-type, 14)
+        is-above(n-sect, 0)
+        is-maximum(n-sect, sec-total)
+
+    fork
+      case is-defined-section-sym
+        firm owning, sections.get(subtract(n-sect, 1))
+        flex sec-kind, make macho-section-kind.text
+
+        fork
+          case is-equal(owning.section-name, '__const')
+            save sec-kind, make macho-section-kind.const-data
+          case is-equal(owning.section-name, '__cstring')
+            save sec-kind, make macho-section-kind.cstring
+          case is-equal(owning.section-name, '__data')
+            save sec-kind, make macho-section-kind.data
+
+        defined-syms.push
+          make macho-symbol
+            bind name, sym-name
+            bind section, sec-kind
+            bind offset, subtract(n-value, owning.address)
+            bind is-external, is-external
+      miss
+        case is-unequal(sym-name, '')
+          undef-syms.push(sym-name)
+
+    save sym-idx, add(sym-idx, 1)
+
+  flex parsed-relocs, like list, like macho-relocation
+    make list
+  flex pending-addend, 0
+  flex rel-idx, 0
+
+  walk case, is-below(rel-idx, text-nreloc)
+    fall subtract(text-nreloc, rel-idx)
+
+    firm rel-pos, add(text-reloff, multiply(rel-idx, 8))
+    firm r-addr, macho-read-u32-le(binary, rel-pos)
+    firm word, macho-read-u32-le(binary, add(rel-pos, 4))
+    firm sym-num, bitwise-and(word, 16777215)
+    firm is-extern, bitwise-and(unsigned-shift-right(word, 27), 1)
+    firm r-type, bitwise-and(unsigned-shift-right(word, 28), 15)
+
+    firm is-arm64-addend-entry
+      and
+        is-arm64
+        is-equal(is-extern, 0)
+        is-equal(r-type, macho-arm64-reloc-addend)
+
+    fork
+      case is-arm64-addend-entry
+        flex decoded-addend, sym-num
+
+        case is-minimum(decoded-addend, 8388608)
+          save decoded-addend, subtract(decoded-addend, 16777216)
+
+        save pending-addend, decoded-addend
+      miss
+        firm target-name, sym-names-by-index.get(sym-num)
+        flex rel-kind, make macho-relocation-kind.aarch64-call-26
+
+        fork
+          case is-arm64
+            case is-equal(r-type, macho-arm64-reloc-page21)
+              save rel-kind, make macho-relocation-kind.aarch64-adr-21
+          miss
+            fork
+              case is-equal(r-type, macho-x86-64-reloc-unsigned)
+                save rel-kind, make macho-relocation-kind.x86-64-absolute-64
+              miss
+                save rel-kind, make macho-relocation-kind.x86-64-relative-32
+
+        parsed-relocs.push
+          make macho-relocation
+            bind kind, rel-kind
+            bind at-offset, r-addr
+            bind target-symbol, target-name
+            bind addend, pending-addend
+
+        save pending-addend, 0
+
+    save rel-idx, add(rel-idx, 1)
+
+  back
+    make macho-object-parsed
+      bind ok, true
+      bind architecture, arch
+      bind text-bytes, text-bytes
+      bind const-bytes, const-bytes
+      bind data-bytes, data-bytes
+      bind bss-size, bss-size
+      bind symbols, defined-syms
+      bind undefined-symbols, undef-syms
+      bind relocations, parsed-relocs
+      bind diagnostics, diagnostics

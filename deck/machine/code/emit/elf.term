@@ -18,6 +18,8 @@ load @term/base/bytes
   find byte-at-or
   find from-text
   find length, name bytes-length
+  find slice, name elf-bytes-slice
+  find to-text, name elf-bytes-to-text
 
 load @term/base/hash
   find hash
@@ -2979,3 +2981,1003 @@ task verify-elf64-dynamic-invariants
     save index, add(index, 1)
 
   back and(saw-interp, saw-dynamic)
+
+# ---- Relocatable ELF64 Object (`ET_REL`) Emitter & Reader ----
+
+firm elf-type-rel, 1
+
+firm elf-r-x86-64-64, 1
+
+firm elf-r-x86-64-pc32, 2
+
+firm elf-r-x86-64-32, 10
+
+firm elf-r-aarch64-adr-prel-lo21, 274
+
+firm elf-r-aarch64-call26, 283
+
+firm elf-r-riscv-jal, 17
+
+# Input specification for emitting a relocatable ELF64 `ET_REL`
+# `.o` object file.
+form elf-object-input
+  link machine, like elf-machine
+  link text-bytes, like bytes
+  link rodata-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+    fall 0
+  link symbols, like list, like elf-symbol
+  link relocations, like list, like elf-relocation
+  link undefined-symbols, like list, like text
+    fall make list
+
+# Result returned by `emit-elf-object`.
+form elf-object-result
+  link binary, like bytes
+  link section-count, like number
+  link symbol-count, like number
+  link relocation-count, like number
+  link ok, like boolean
+    fall true
+  link diagnostics, like list, like text
+    fall make list
+
+# Decoded contents of an ELF64 `ET_REL` relocatable object file.
+form elf-object-parsed
+  link ok, like boolean
+  link machine, like elf-machine
+  link text-bytes, like bytes
+  link rodata-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+  link symbols, like list, like elf-symbol
+  link undefined-symbols, like list, like text
+  link relocations, like list, like elf-relocation
+  link diagnostics, like list, like text
+
+# Read a 64-bit little-endian unsigned integer from `buffer` at
+# `offset`.
+task elf-read-u64-le
+  mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm low, read-u32-le-at(buffer, offset)
+  firm high, read-u32-le-at(buffer, add(offset, 4))
+
+  back add(low, multiply(high, 4294967296))
+
+# Write a signed 64-bit two's-complement addend into `sink` as
+# two 32-bit little-endian words.
+task write-elf-i64-le
+  mark private
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  fork
+    case is-below(value, 0)
+      firm low-signed, add(4294967296, modulo(value, 4294967296))
+      firm low-word, bitwise-and(low-signed, 4294967295)
+
+      write-u32-le(sink, low-word)
+      write-u32-le(sink, 4294967295)
+    miss
+      firm low-word, bitwise-and(value, 4294967295)
+      firm high-word, divide(subtract(value, low-word), 4294967296)
+
+      write-u32-le(sink, low-word)
+      write-u32-le(sink, bitwise-and(high-word, 4294967295))
+
+  back sink
+
+# Read a signed 64-bit two's-complement addend from `buffer`.
+task read-elf-i64-le
+  mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm low, read-u32-le-at(buffer, offset)
+  firm high, read-u32-le-at(buffer, add(offset, 4))
+
+  case is-equal(high, 4294967295)
+    back subtract(low, 4294967296)
+
+  back add(low, multiply(high, 4294967296))
+
+# Read a NUL-terminated UTF-8 string from `buffer` between
+# `start` and `limit`.
+task elf-read-c-string
+  mark private
+  take buffer, like bytes
+  take start, like number
+  take limit, like number
+  like text
+
+  case or(is-below(start, 0), is-minimum(start, limit))
+    back ''
+
+  flex cursor, start
+
+  walk case, and(is-below(cursor, limit), is-unequal(byte-at-or(buffer, cursor, 0), 0))
+    fall subtract(limit, cursor)
+
+    save cursor, add(cursor, 1)
+
+  firm sliced
+    elf-bytes-slice
+      bind value, buffer
+      bind start, start
+      bind end, cursor
+
+  back elf-bytes-to-text(sliced)
+
+# Map an `elf-relocation-kind` to its standard ELF64 `R_*` type
+# code.
+task elf-object-reloc-type
+  mark private
+  take kind, like elf-relocation-kind
+  like number
+
+  sift kind
+    case x86-64-relative-32
+      back elf-r-x86-64-pc32
+    case x86-64-absolute-64
+      back elf-r-x86-64-64
+    case absolute-32
+      back elf-r-x86-64-32
+    case aarch64-adr-21
+      back elf-r-aarch64-adr-prel-lo21
+    case aarch64-call-26
+      back elf-r-aarch64-call26
+    case riscv-jal-21
+      back elf-r-riscv-jal
+
+# Map an ELF `e_machine` code back to `elf-machine`.
+task elf-machine-from-code
+  mark private
+  take code, like number
+  like elf-machine
+
+  sift code
+    case 183
+      back make elf-machine.aarch64
+    case 243
+      back make elf-machine.riscv64
+    case 3
+      back make elf-machine.i386
+    case 40
+      back make elf-machine.arm
+    miss
+      back make elf-machine.x86-64
+
+# Map a standard ELF64 `R_*` relocation code and `machine` back
+# to `elf-relocation-kind`.
+task elf-reloc-kind-from-code
+  mark private
+  take machine, like elf-machine
+  take code, like number
+  like elf-relocation-kind
+
+  sift machine
+    case aarch64
+      case is-equal(code, elf-r-aarch64-adr-prel-lo21)
+        back make elf-relocation-kind.aarch64-adr-21
+
+      back make elf-relocation-kind.aarch64-call-26
+    case riscv64
+      back make elf-relocation-kind.riscv-jal-21
+    miss
+      case is-equal(code, elf-r-x86-64-64)
+        back make elf-relocation-kind.x86-64-absolute-64
+
+      case is-equal(code, elf-r-x86-64-32)
+        back make elf-relocation-kind.absolute-32
+
+      back make elf-relocation-kind.x86-64-relative-32
+
+# Emit a complete ELF64 relocatable object file (`ET_REL`) with
+# `.text`, `.rodata`, `.data`, `.bss`, `.rela.text`, `.symtab`,
+# `.strtab`, `.shstrtab`, and `.note.GNU-stack`.
+task emit-elf-object
+  take input, like elf-object-input
+  like elf-object-result
+
+  # Partition local vs global defined symbols and append
+  # undefined external imports referenced by relocations.
+  flex local-symbols, like list, like elf-symbol
+    make list
+
+  flex global-symbols, like list, like elf-symbol
+    make list
+
+  flex defined-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk input.symbols
+    take sym
+
+    defined-names.set(sym.name, true)
+
+    fork
+      case sym.is-global
+        global-symbols.push(sym)
+      miss
+        local-symbols.push(sym)
+
+  flex undefined-list, like list, like text
+    make list
+
+  flex undef-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk input.undefined-symbols
+    take undef-name
+
+    firm add-undef
+      and
+        not(defined-names.has(undef-name))
+        not(undef-seen.has(undef-name))
+
+    case add-undef
+      undef-seen.set(undef-name, true)
+      undefined-list.push(undef-name)
+
+  walk input.relocations
+    take rel
+
+    firm add-reloc-undef
+      and
+        not(defined-names.has(rel.target-symbol))
+        not(undef-seen.has(rel.target-symbol))
+
+    case add-reloc-undef
+      undef-seen.set(rel.target-symbol, true)
+      undefined-list.push(rel.target-symbol)
+
+  flex all-defined, like list, like elf-symbol
+    make list
+
+  flex sym-index-map
+    like hash
+      like text
+      like number
+    make hash
+
+  # Symbol 0 is always STN_UNDEF.
+  flex next-sym-index, 1
+
+  walk local-symbols
+    take sym
+
+    all-defined.push(sym)
+
+    case not(sym-index-map.has(sym.name))
+      sym-index-map.set(sym.name, next-sym-index)
+
+    save next-sym-index, add(next-sym-index, 1)
+
+  firm first-global-index, next-sym-index
+
+  walk global-symbols
+    take sym
+
+    all-defined.push(sym)
+    sym-index-map.set(sym.name, next-sym-index)
+    save next-sym-index, add(next-sym-index, 1)
+
+  walk undefined-list
+    take undef-name
+
+    sym-index-map.set(undef-name, next-sym-index)
+    save next-sym-index, add(next-sym-index, 1)
+
+  firm total-sym-count, next-sym-index
+
+  # Build `.strtab` and 24-byte `Elf64_Sym` `.symtab`.
+  firm strtab-sink, make-byte-sink()
+
+  write-u8(strtab-sink, 0)
+
+  flex defined-str-offsets, like list, like number
+    make list
+
+  walk all-defined
+    take sym
+
+    defined-str-offsets.push(strtab-sink.offset)
+    write-utf8(strtab-sink, sym.name)
+    write-u8(strtab-sink, 0)
+
+  flex undef-str-offsets, like list, like number
+    make list
+
+  walk undefined-list
+    take undef-name
+
+    undef-str-offsets.push(strtab-sink.offset)
+    write-utf8(strtab-sink, undef-name)
+    write-u8(strtab-sink, 0)
+
+  firm strtab-bytes, finish-bytes(strtab-sink)
+  firm symtab-sink, make-byte-sink()
+
+  # [0] STN_UNDEF
+  write-zero-padding(symtab-sink, 24)
+
+  flex def-idx, 0
+  firm def-total, all-defined.length
+
+  walk case, is-below(def-idx, def-total)
+    fall subtract(def-total, def-idx)
+
+    firm sym, all-defined.get(def-idx)
+    firm name-off, defined-str-offsets.get(def-idx)
+    firm sym-sec, sym.section
+    flex shndx, 1
+    flex sym-type, 2
+
+    sift sym-sec
+      case text
+        save shndx, 1
+        save sym-type, 2
+      case rodata
+        save shndx, 2
+        save sym-type, 1
+      case data
+        save shndx, 3
+        save sym-type, 1
+      case bss
+        save shndx, 4
+        save sym-type, 1
+
+    flex sym-binding, 0
+
+    case sym.is-global
+      save sym-binding, 1
+
+    firm st-info, bitwise-or(shift-left(sym-binding, 4), sym-type)
+
+    write-u32-le(symtab-sink, name-off)
+    write-u8(symtab-sink, st-info)
+    write-u8(symtab-sink, 0)
+    write-u16-le(symtab-sink, shndx)
+    write-u64-le(symtab-sink, sym.offset)
+    write-u64-le(symtab-sink, sym.size)
+
+    save def-idx, add(def-idx, 1)
+
+  flex undef-idx, 0
+  firm undef-total, undefined-list.length
+
+  walk case, is-below(undef-idx, undef-total)
+    fall subtract(undef-total, undef-idx)
+
+    # STB_GLOBAL (1) << 4 | STT_NOTYPE (0) = 16, SHN_UNDEF = 0
+    write-u32-le(symtab-sink, undef-str-offsets.get(undef-idx))
+    write-u8(symtab-sink, 16)
+    write-u8(symtab-sink, 0)
+    write-u16-le(symtab-sink, 0)
+    write-u64-le(symtab-sink, 0)
+    write-u64-le(symtab-sink, 0)
+
+    save undef-idx, add(undef-idx, 1)
+
+  firm symtab-bytes, finish-bytes(symtab-sink)
+
+  # Build 24-byte `Elf64_Rela` `.rela.text` entries.
+  firm rela-sink, make-byte-sink()
+
+  walk input.relocations
+    take rel
+
+    firm sym-index, sym-index-map.get(rel.target-symbol)
+    firm reloc-type, elf-object-reloc-type(rel.kind)
+
+    write-u64-le(rela-sink, rel.at-offset)
+    write-u32-le(rela-sink, reloc-type)
+    write-u32-le(rela-sink, sym-index)
+    write-elf-i64-le(rela-sink, rel.addend)
+
+  firm rela-bytes, finish-bytes(rela-sink)
+
+  # Build `.shstrtab` covering all 10 standard sections.
+  firm shstr-sink, make-byte-sink()
+
+  write-u8(shstr-sink, 0)
+
+  firm sh-text, shstr-sink.offset
+  write-utf8(shstr-sink, '.text')
+  write-u8(shstr-sink, 0)
+
+  firm sh-rodata, shstr-sink.offset
+  write-utf8(shstr-sink, '.rodata')
+  write-u8(shstr-sink, 0)
+
+  firm sh-data, shstr-sink.offset
+  write-utf8(shstr-sink, '.data')
+  write-u8(shstr-sink, 0)
+
+  firm sh-bss, shstr-sink.offset
+  write-utf8(shstr-sink, '.bss')
+  write-u8(shstr-sink, 0)
+
+  firm sh-rela-text, shstr-sink.offset
+  write-utf8(shstr-sink, '.rela.text')
+  write-u8(shstr-sink, 0)
+
+  firm sh-symtab, shstr-sink.offset
+  write-utf8(shstr-sink, '.symtab')
+  write-u8(shstr-sink, 0)
+
+  firm sh-strtab, shstr-sink.offset
+  write-utf8(shstr-sink, '.strtab')
+  write-u8(shstr-sink, 0)
+
+  firm sh-shstrtab, shstr-sink.offset
+  write-utf8(shstr-sink, '.shstrtab')
+  write-u8(shstr-sink, 0)
+
+  firm sh-gnu-stack, shstr-sink.offset
+  write-utf8(shstr-sink, '.note.GNU-stack')
+  write-u8(shstr-sink, 0)
+
+  firm shstrtab-bytes, finish-bytes(shstr-sink)
+
+  # Compute aligned section offsets after 64-byte Elf64_Ehdr.
+  firm text-len, bytes-length(input.text-bytes)
+  firm rodata-len, bytes-length(input.rodata-bytes)
+  firm data-len, bytes-length(input.data-bytes)
+  firm rela-len, bytes-length(rela-bytes)
+  firm symtab-len, bytes-length(symtab-bytes)
+  firm strtab-len, bytes-length(strtab-bytes)
+  firm shstrtab-len, bytes-length(shstrtab-bytes)
+
+  firm text-off, 64
+  firm rodata-off, elf-align-up(add(text-off, text-len), 16)
+  firm data-off, elf-align-up(add(rodata-off, rodata-len), 8)
+  firm bss-off, add(data-off, data-len)
+  firm rela-off, elf-align-up(bss-off, 8)
+  firm symtab-off, elf-align-up(add(rela-off, rela-len), 8)
+  firm strtab-off, add(symtab-off, symtab-len)
+  firm shstrtab-off, add(strtab-off, strtab-len)
+  firm shdr-off, elf-align-up(add(shstrtab-off, shstrtab-len), 8)
+
+  firm sink, make-byte-sink()
+
+  # 64-byte Elf64_Ehdr (e_type = ET_REL, e_phnum = 0, e_shnum = 10)
+  write-u8(sink, 127)
+  write-u8(sink, 69)
+  write-u8(sink, 76)
+  write-u8(sink, 70)
+  write-u8(sink, 2)
+  write-u8(sink, 1)
+  write-u8(sink, 1)
+  write-u8(sink, 0)
+  write-zero-padding(sink, 8)
+  write-u16-le(sink, elf-type-rel)
+  write-u16-le(sink, elf-machine-code(input.machine))
+  write-u32-le(sink, 1)
+  write-u64-le(sink, 0)
+  write-u64-le(sink, 0)
+  write-u64-le(sink, shdr-off)
+  write-u32-le(sink, elf-machine-flags(input.machine))
+  write-u16-le(sink, 64)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 0)
+  write-u16-le(sink, 64)
+  write-u16-le(sink, 10)
+  write-u16-le(sink, 8)
+
+  # Section payloads
+  pad-sink-to(sink, text-off)
+  write-bytes(sink, input.text-bytes)
+  pad-sink-to(sink, rodata-off)
+  write-bytes(sink, input.rodata-bytes)
+  pad-sink-to(sink, data-off)
+  write-bytes(sink, input.data-bytes)
+  pad-sink-to(sink, rela-off)
+  write-bytes(sink, rela-bytes)
+  pad-sink-to(sink, symtab-off)
+  write-bytes(sink, symtab-bytes)
+  pad-sink-to(sink, strtab-off)
+  write-bytes(sink, strtab-bytes)
+  pad-sink-to(sink, shstrtab-off)
+  write-bytes(sink, shstrtab-bytes)
+  pad-sink-to(sink, shdr-off)
+
+  # [0] SHT_NULL
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, 0
+    bind section-type, elf-sht-null
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, 0
+    bind section-size, 0
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 0
+    bind entry-size, 0
+
+  # [1] .text
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-text
+    bind section-type, elf-sht-progbits
+    bind section-flags, bitwise-or(elf-shf-alloc, elf-shf-execinstr)
+    bind virtual-address, 0
+    bind file-offset, text-off
+    bind section-size, text-len
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 16
+    bind entry-size, 0
+
+  # [2] .rodata
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-rodata
+    bind section-type, elf-sht-progbits
+    bind section-flags, elf-shf-alloc
+    bind virtual-address, 0
+    bind file-offset, rodata-off
+    bind section-size, rodata-len
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 16
+    bind entry-size, 0
+
+  # [3] .data
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-data
+    bind section-type, elf-sht-progbits
+    bind section-flags, bitwise-or(elf-shf-write, elf-shf-alloc)
+    bind virtual-address, 0
+    bind file-offset, data-off
+    bind section-size, data-len
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 8
+    bind entry-size, 0
+
+  # [4] .bss
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-bss
+    bind section-type, elf-sht-nobits
+    bind section-flags, bitwise-or(elf-shf-write, elf-shf-alloc)
+    bind virtual-address, 0
+    bind file-offset, bss-off
+    bind section-size, input.bss-size
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 8
+    bind entry-size, 0
+
+  # [5] .rela.text (sh_link = .symtab [6], sh_info = .text [1])
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-rela-text
+    bind section-type, elf-sht-rela
+    bind section-flags, elf-shf-info-link
+    bind virtual-address, 0
+    bind file-offset, rela-off
+    bind section-size, rela-len
+    bind section-link, 6
+    bind section-info, 1
+    bind address-align, 8
+    bind entry-size, 24
+
+  # [6] .symtab (sh_link = .strtab [7], sh_info = first-global)
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-symtab
+    bind section-type, elf-sht-symtab
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, symtab-off
+    bind section-size, symtab-len
+    bind section-link, 7
+    bind section-info, first-global-index
+    bind address-align, 8
+    bind entry-size, 24
+
+  # [7] .strtab
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-strtab
+    bind section-type, elf-sht-strtab
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, strtab-off
+    bind section-size, strtab-len
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 1
+    bind entry-size, 0
+
+  # [8] .shstrtab
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-shstrtab
+    bind section-type, elf-sht-strtab
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, shstrtab-off
+    bind section-size, shstrtab-len
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 1
+    bind entry-size, 0
+
+  # [9] .note.GNU-stack (non-executable stack marker)
+  write-elf64-shdr
+    bind sink, sink
+    bind name-offset, sh-gnu-stack
+    bind section-type, elf-sht-progbits
+    bind section-flags, 0
+    bind virtual-address, 0
+    bind file-offset, shdr-off
+    bind section-size, 0
+    bind section-link, 0
+    bind section-info, 0
+    bind address-align, 1
+    bind entry-size, 0
+
+  back
+    make elf-object-result
+      bind binary, finish-bytes(sink)
+      bind section-count, 10
+      bind symbol-count, total-sym-count
+      bind relocation-count, input.relocations.length
+
+# Verify structural integrity of an ELF64 `ET_REL` relocatable
+# object file: `\x7fELF`, `ELFCLASS64`, `ET_REL`, zero program
+# headers, valid section table, `.symtab`/`.strtab`, and valid
+# `.rela.*` symbol indices.
+task verify-elf-object
+  take binary, like bytes
+  like boolean
+
+  firm total, bytes-length(binary)
+
+  case is-below(total, 64)
+    back false
+
+  firm m0
+    byte-at-or
+      bind value, binary
+      bind index, 0
+      bind fallback, 0
+  firm m1
+    byte-at-or
+      bind value, binary
+      bind index, 1
+      bind fallback, 0
+  firm m2
+    byte-at-or
+      bind value, binary
+      bind index, 2
+      bind fallback, 0
+  firm m3
+    byte-at-or
+      bind value, binary
+      bind index, 3
+      bind fallback, 0
+  firm m4
+    byte-at-or
+      bind value, binary
+      bind index, 4
+      bind fallback, 0
+  firm m5
+    byte-at-or
+      bind value, binary
+      bind index, 5
+      bind fallback, 0
+
+  firm bad-magic
+    or
+      is-unequal(m0, 127)
+      is-unequal(m1, 69)
+      is-unequal(m2, 76)
+      is-unequal(m3, 70)
+      is-unequal(m4, 2)
+      is-unequal(m5, 1)
+
+  case bad-magic
+    back false
+
+  case is-unequal(read-u16-le-at(binary, 16), elf-type-rel)
+    back false
+
+  firm phnum, read-u16-le-at(binary, 56)
+
+  case is-unequal(phnum, 0)
+    back false
+
+  firm shoff, elf-read-u64-le(binary, 40)
+  firm shentsize, read-u16-le-at(binary, 58)
+  firm shnum, read-u16-le-at(binary, 60)
+  firm shstrndx, read-u16-le-at(binary, 62)
+
+  firm bad-shdr-table
+    or
+      is-unequal(shentsize, 64)
+      is-below(shnum, 5)
+      is-minimum(shstrndx, shnum)
+      is-above(add(shoff, multiply(shnum, 64)), total)
+
+  case bad-shdr-table
+    back false
+
+  flex saw-symtab, false
+  flex symtab-count, 0
+  flex rela-off, 0
+  flex rela-size, 0
+  flex sec-idx, 0
+
+  walk case, is-below(sec-idx, shnum)
+    fall subtract(shnum, sec-idx)
+
+    firm hdr, add(shoff, multiply(sec-idx, 64))
+    firm sh-type, read-u32-le-at(binary, add(hdr, 4))
+    firm sh-off, elf-read-u64-le(binary, add(hdr, 24))
+    firm sh-size, elf-read-u64-le(binary, add(hdr, 32))
+    firm sh-link, read-u32-le-at(binary, add(hdr, 40))
+    firm sh-entsize, elf-read-u64-le(binary, add(hdr, 56))
+
+    firm check-file-bounds
+      and
+        is-unequal(sh-type, elf-sht-null)
+        is-unequal(sh-type, elf-sht-nobits)
+        is-above(add(sh-off, sh-size), total)
+
+    case check-file-bounds
+      back false
+
+    case is-equal(sh-type, elf-sht-symtab)
+      firm bad-symtab
+        or
+          is-unequal(sh-entsize, 24)
+          is-unequal(modulo(sh-size, 24), 0)
+          is-minimum(sh-link, shnum)
+
+      case bad-symtab
+        back false
+
+      save saw-symtab, true
+      save symtab-count, divide(sh-size, 24)
+
+    case is-equal(sh-type, elf-sht-rela)
+      firm bad-rela
+        or
+          is-unequal(sh-entsize, 24)
+          is-unequal(modulo(sh-size, 24), 0)
+          is-minimum(sh-link, shnum)
+
+      case bad-rela
+        back false
+
+      save rela-off, sh-off
+      save rela-size, sh-size
+
+    save sec-idx, add(sec-idx, 1)
+
+  case not(saw-symtab)
+    back false
+
+  firm rela-count, divide(rela-size, 24)
+  flex rel-idx, 0
+
+  walk case, is-below(rel-idx, rela-count)
+    fall subtract(rela-count, rel-idx)
+
+    firm entry-pos, add(rela-off, multiply(rel-idx, 24))
+    firm sym-idx, read-u32-le-at(binary, add(entry-pos, 12))
+
+    case is-minimum(sym-idx, symtab-count)
+      back false
+
+    save rel-idx, add(rel-idx, 1)
+
+  back true
+
+# Decode a verified ELF64 `ET_REL` relocatable object file back
+# into its sections, symbols, and `.rela.text` relocations.
+task read-elf-object
+  take binary, like bytes
+  like elf-object-parsed
+
+  firm empty-bytes, from-text('')
+
+  flex empty-syms, like list, like elf-symbol
+    make list
+
+  flex empty-undefs, like list, like text
+    make list
+
+  flex empty-relocs, like list, like elf-relocation
+    make list
+
+  flex diagnostics, like list, like text
+    make list
+
+  case not(verify-elf-object(binary))
+    diagnostics.push('invalid ELF64 ET_REL header or section table')
+
+    back
+      make elf-object-parsed
+        bind ok, false
+        bind machine, make elf-machine.x86-64
+        bind text-bytes, empty-bytes
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind symbols, empty-syms
+        bind undefined-symbols, empty-undefs
+        bind relocations, empty-relocs
+        bind diagnostics, diagnostics
+
+  firm machine, elf-machine-from-code(read-u16-le-at(binary, 18))
+  firm shoff, elf-read-u64-le(binary, 40)
+  firm shnum, read-u16-le-at(binary, 60)
+  firm shstrndx, read-u16-le-at(binary, 62)
+
+  firm shstr-hdr, add(shoff, multiply(shstrndx, 64))
+  firm shstr-off, elf-read-u64-le(binary, add(shstr-hdr, 24))
+  firm shstr-size, elf-read-u64-le(binary, add(shstr-hdr, 32))
+  firm shstr-limit, add(shstr-off, shstr-size)
+
+  flex text-bytes, empty-bytes
+  flex rodata-bytes, empty-bytes
+  flex data-bytes, empty-bytes
+  flex bss-size, 0
+  flex text-shndx, 1
+  flex rodata-shndx, 2
+  flex data-shndx, 3
+  flex bss-shndx, 4
+  flex symtab-off, 0
+  flex symtab-size, 0
+  flex strtab-shndx, 0
+  flex rela-off, 0
+  flex rela-size, 0
+  flex sec-idx, 0
+
+  walk case, is-below(sec-idx, shnum)
+    fall subtract(shnum, sec-idx)
+
+    firm hdr, add(shoff, multiply(sec-idx, 64))
+    firm sh-name-off, read-u32-le-at(binary, hdr)
+    firm sh-type, read-u32-le-at(binary, add(hdr, 4))
+    firm sh-off, elf-read-u64-le(binary, add(hdr, 24))
+    firm sh-size, elf-read-u64-le(binary, add(hdr, 32))
+    firm sh-link, read-u32-le-at(binary, add(hdr, 40))
+    firm sec-name, elf-read-c-string(binary, add(shstr-off, sh-name-off), shstr-limit)
+
+    fork
+      case is-equal(sec-name, '.text')
+        firm sliced-text, elf-bytes-slice(binary, sh-off, add(sh-off, sh-size))
+        save text-bytes, sliced-text
+        save text-shndx, sec-idx
+      case is-equal(sec-name, '.rodata')
+        firm sliced-rodata, elf-bytes-slice(binary, sh-off, add(sh-off, sh-size))
+        save rodata-bytes, sliced-rodata
+        save rodata-shndx, sec-idx
+      case is-equal(sec-name, '.data')
+        firm sliced-data, elf-bytes-slice(binary, sh-off, add(sh-off, sh-size))
+        save data-bytes, sliced-data
+        save data-shndx, sec-idx
+      case is-equal(sec-name, '.bss')
+        save bss-size, sh-size
+        save bss-shndx, sec-idx
+      case is-equal(sh-type, elf-sht-symtab)
+        save symtab-off, sh-off
+        save symtab-size, sh-size
+        save strtab-shndx, sh-link
+      case is-equal(sh-type, elf-sht-rela)
+        save rela-off, sh-off
+        save rela-size, sh-size
+
+    save sec-idx, add(sec-idx, 1)
+
+  firm str-hdr, add(shoff, multiply(strtab-shndx, 64))
+  firm str-off, elf-read-u64-le(binary, add(str-hdr, 24))
+  firm str-size, elf-read-u64-le(binary, add(str-hdr, 32))
+  firm str-limit, add(str-off, str-size)
+
+  firm sym-count, divide(symtab-size, 24)
+  flex sym-names, like list, like text
+    make list
+  flex defined-syms, like list, like elf-symbol
+    make list
+  flex undef-syms, like list, like text
+    make list
+  flex sym-idx, 0
+
+  walk case, is-below(sym-idx, sym-count)
+    fall subtract(sym-count, sym-idx)
+
+    firm pos, add(symtab-off, multiply(sym-idx, 24))
+    firm st-name, read-u32-le-at(binary, pos)
+    firm st-info, byte-at-or(binary, add(pos, 4), 0)
+    firm st-shndx, read-u16-le-at(binary, add(pos, 6))
+    firm st-value, elf-read-u64-le(binary, add(pos, 8))
+    firm st-size, elf-read-u64-le(binary, add(pos, 16))
+    firm sym-name, elf-read-c-string(binary, add(str-off, st-name), str-limit)
+
+    sym-names.push(sym-name)
+
+    case is-above(sym-idx, 0)
+      firm is-global, is-equal(unsigned-shift-right(st-info, 4), 1)
+
+      fork
+        case is-equal(st-shndx, 0)
+          case is-unequal(sym-name, '')
+            undef-syms.push(sym-name)
+        miss
+          flex sec-kind, make elf-section-kind.text
+
+          fork
+            case is-equal(st-shndx, rodata-shndx)
+              save sec-kind, make elf-section-kind.rodata
+            case is-equal(st-shndx, data-shndx)
+              save sec-kind, make elf-section-kind.data
+            case is-equal(st-shndx, bss-shndx)
+              save sec-kind, make elf-section-kind.bss
+
+          defined-syms.push
+            make elf-symbol
+              bind name, sym-name
+              bind section, sec-kind
+              bind offset, st-value
+              bind size, st-size
+              bind is-global, is-global
+
+    save sym-idx, add(sym-idx, 1)
+
+  firm rela-count, divide(rela-size, 24)
+  flex parsed-relocs, like list, like elf-relocation
+    make list
+  flex rel-idx, 0
+
+  walk case, is-below(rel-idx, rela-count)
+    fall subtract(rela-count, rel-idx)
+
+    firm pos, add(rela-off, multiply(rel-idx, 24))
+    firm r-offset, elf-read-u64-le(binary, pos)
+    firm r-type, read-u32-le-at(binary, add(pos, 8))
+    firm r-sym, read-u32-le-at(binary, add(pos, 12))
+    firm r-addend, read-elf-i64-le(binary, add(pos, 16))
+
+    parsed-relocs.push
+      make elf-relocation
+        bind kind, elf-reloc-kind-from-code(machine, r-type)
+        bind at-offset, r-offset
+        bind target-symbol, sym-names.get(r-sym)
+        bind addend, r-addend
+
+    save rel-idx, add(rel-idx, 1)
+
+  back
+    make elf-object-parsed
+      bind ok, true
+      bind machine, machine
+      bind text-bytes, text-bytes
+      bind rodata-bytes, rodata-bytes
+      bind data-bytes, data-bytes
+      bind bss-size, bss-size
+      bind symbols, defined-syms
+      bind undefined-symbols, undef-syms
+      bind relocations, parsed-relocs
+      bind diagnostics, diagnostics

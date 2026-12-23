@@ -171,6 +171,9 @@ load ../unit/split
   find mark-unit
   find unmarked
 
+load @term/compiler/compile/swift-package
+  find promote-swift-visibility
+
 load ../code-format
   find format-unit-marked-code
 
@@ -1317,6 +1320,7 @@ task name-host-record
   take value, like expression
   take base, like text
   take structs, like swift-host-structs
+  take owner-file, like text
   like expression
   mark private
 
@@ -1331,28 +1335,33 @@ task name-host-record
       walk fields
         take field
         flex inner, field.value
-        fork test, is-anonymous-record(inner)
-          hold
+        fork
+          case is-anonymous-record(inner)
             flex nested-name, '{base}{pascal(field.name)}'
-            flex renamed, name-host-record(inner, nested-name, structs)
+            flex renamed
+              name-host-record
+                bind value, inner
+                bind base, nested-name
+                bind structs, structs
+                bind owner-file, owner-file
 
-            push(texts, 'var {camel(field.name)}: {nested-name}')
+            texts.push('var {camel(field.name)}: {nested-name}')
 
             flex named-field
               make field-value
                 bind name, field.name
                 bind value, renamed
 
-            push(named-fields, named-field)
+            named-fields.push(named-field)
           miss
-            push(texts, 'var {camel(field.name)}: {host-leaf-type(inner)}')
-            push(named-fields, field)
+            texts.push('var {camel(field.name)}: {host-leaf-type(inner)}')
+            named-fields.push(field)
 
       save copy.name, base
       save copy.fields, named-fields
       flex defs, structs.defs
 
-      push(defs, 'struct {base} \{ {join-with(texts, '; ')} \}')
+      defs.push(mark-unit(owner-file, 'struct {base} \{ {join-with(texts, '; ')} \}'))
 
       save structs.defs, defs
 
@@ -1378,9 +1387,14 @@ task name-host-trees
         take name
         take init
 
-        fork test, is-anonymous-record(init)
-          hold
-            flex renamed, name-host-record(init, 'Host{pascal(name)}', structs)
+        fork
+          case is-anonymous-record(init)
+            flex renamed
+              name-host-record
+                bind value, init
+                bind base, 'Host{pascal(name)}'
+                bind structs, structs
+                bind owner-file, file-of(one)
             flex copy, swift-program-copy-statement(one)
 
             sift copy
@@ -1388,11 +1402,11 @@ task name-host-trees
                 save copy.init, renamed
               miss flex idle, 0
 
-            push(out, copy)
+            out.push(copy)
           miss
-            push(out, one)
+            out.push(one)
 
-      miss push(out, one)
+      miss out.push(one)
 
   back out
 
@@ -1906,7 +1920,7 @@ task key-conformances
         push ext-lines
           '  func termEq(_ other: Any) -> Bool \{ guard let o = other as? Self else \{ return false \}; return {or-true(join-with(tests, ' && '))} \}'
         push(ext-lines, '\}')
-        push(out, join-with(ext-lines, '\n'))
+        out.push(mark-unit(file-of(node), join-with(ext-lines, '\n')))
 
         turn next
 
@@ -1963,7 +1977,7 @@ task key-conformances
     push union-ext
       '  func termEq(_ other: Any) -> Bool \{ guard let o = other as? Self else \{ return false \}; switch (self, o) \{ {join-with(eq-arms, '; ')}{default-arm} \} \}'
     push(union-ext, '\}')
-    push(out, join-with(union-ext, '\n'))
+    out.push(mark-unit(file-of(node), join-with(union-ext, '\n')))
 
     sift held
       case some
@@ -1984,7 +1998,7 @@ task key-conformances
         push cls-ext
           '  func termEq(_ other: Any) -> Bool \{ guard let o = other as? {known.name} else \{ return false \}; return self === o || ({or-true(join-with(tests, ' && '))}) \}'
         push(cls-ext, '\}')
-        push(out, join-with(cls-ext, '\n'))
+        out.push(mark-unit(file-of(node), join-with(cls-ext, '\n')))
 
       case none
         flex idle, 0
@@ -2659,6 +2673,8 @@ task emit-swift
   take written, like list, like statement
   take wake, like list, like wake-group
   take units, like boolean
+  take public-declarations, like boolean
+    fall false
   like text
 
   # a task named like a docked module is renamed, since Swift
@@ -3844,10 +3860,18 @@ task emit-swift
     fork test, not(found)
       hold turn next
 
-    push conformances
+    flex shared-owner, ''
+
+    case form-decls.has(name)
+      save shared-owner, file-of(form-decls.get(name))
+
+    firm equatable-extension
       'extension {swift-name}: Equatable \{ static func == (a: {swift-name}, b: {swift-name}) -> Bool \{ a === b \} \}'
-    push conformances
+    firm hashable-extension
       'extension {swift-name}: Hashable \{ func hash(into hasher: inout Hasher) \{ hasher.combine(ObjectIdentifier(self)) \} \}'
+
+    conformances.push(mark-unit(shared-owner, equatable-extension))
+    conformances.push(mark-unit(shared-owner, hashable-extension))
 
   # the key rule for a record (`TermKeyed`, in the map runtime):
   # only a form that can hold a float somewhere gets one, since
@@ -3890,7 +3914,7 @@ task emit-swift
         push tag-ext
           '  var termTag: String \{ switch self \{ {join-with(arms, '; ')} \} \}'
         push(tag-ext, '\}')
-        push(conformances, join-with(tag-ext, '\n'))
+        conformances.push(mark-unit(file-of(node), join-with(tag-ext, '\n')))
 
   walk conformances
     take one
@@ -4018,53 +4042,100 @@ task emit-swift
     take spec
     push(melt-specs, spec)
 
-  flex form-walkers, swift-form-walk(fill-specs, melt-specs, swift-form-helpers-text())
-  flex inspect-list, make list
+  firm raw-form-walkers, swift-form-walk(fill-specs, melt-specs, swift-form-helpers-text())
+  flex form-walkers, like list, like text
+    make list
+  flex walker-index, 0
+
+  walk raw-form-walkers
+    take walker-text
+
+    fork
+      case is-equal(walker-index, 0)
+        form-walkers.push(walker-text)
+      miss
+        firm spec-offset, subtract(walker-index, 1)
+        flex walker-form-name, ''
+
+        fork
+          case is-below(spec-offset, fill-specs.length)
+            save walker-form-name, fill-specs.get(spec-offset).form
+          miss
+            firm melt-offset, subtract(spec-offset, fill-specs.length)
+
+            case is-below(melt-offset, melt-specs.length)
+              save walker-form-name, melt-specs.get(melt-offset).form
+
+        flex walker-owner, ''
+
+        case and(is-unequal(walker-form-name, ''), form-decls.has(walker-form-name))
+          save walker-owner, file-of(form-decls.get(walker-form-name))
+
+        form-walkers.push(mark-unit(walker-owner, walker-text))
+
+    save walker-index, add(walker-index, 1)
+
+  flex inspect-list, like list, like text
+    make list
 
   # the walkers a lowered `inspect` wrote, one per form it met
   # (term/base-v1 decision 001)
-  walk inspect-walkers.values()
-    take walker
+  walk inspect-walkers.keys()
+    take inspect-key
+    firm walker, inspect-walkers.get(inspect-key)
 
-    fork test, is-unequal(walker, '')
-      hold
-        push(inspect-list, walker)
+    case is-unequal(walker, '')
+      flex inspect-owner, ''
+
+      case and(is-unequal(inspect-key, ''), form-decls.has(inspect-key))
+        save inspect-owner, file-of(form-decls.get(inspect-key))
+
+      inspect-list.push(mark-unit(inspect-owner, walker))
 
   flex wake-parts, wake-chain(program, wake)
 
   # with `units`, each module's statements still marked, for the
   # caller to write one file per module
-  fork test, units
-    hold
-      flex parts, make list
-      walk imports
-        take one
-        push(parts, one)
+  case units
+    flex parts, make list
+    walk imports
+      take one
+      parts.push(one)
 
-      walk prelude
-        take one
-        push(parts, one)
+    walk prelude
+      take one
+      parts.push(one)
 
-      walk body
-        take one
-        push(parts, one)
+    walk body
+      take one
+      parts.push(one)
 
-      walk form-walkers
-        take one
-        push(parts, one)
+    walk form-walkers
+      take one
+      parts.push(one)
 
-      walk inspect-list
-        take one
-        push(parts, one)
+    walk inspect-list
+      take one
+      parts.push(one)
 
-      walk wake-parts
-        take one
-        push(parts, one)
+    walk wake-parts
+      take one
+      parts.push(one)
 
-      flex marked-text, '{join-with(parts, '\n\n')}\n'
-      flex marked-formatted, format-unit-marked-code(marked-text, 96, false, 2)
+    firm marked-text, '{join-with(parts, '\n\n')}\n'
+    firm marked-formatted
+      format-unit-marked-code
+        bind code, marked-text
+        bind max-width, 96
+        bind single-quotes-strings, false
+        bind indent-width, 2
 
-      back render-document-file(verbatim-document(marked-formatted), 96, 2).text
+    firm rendered-marked, render-document-file(verbatim-document(marked-formatted), 96, 2).text
+
+    case public-declarations
+      back promote-swift-visibility(rendered-marked)
+
+    back rendered-marked
 
   flex plan, make-emission-plan('swift', swift-target(), 96)
 
@@ -4097,7 +4168,19 @@ task emit-swift
   flex empty-footer, like list, like text
     make list
 
-  back assemble-emission-file(plan, chunks, false, empty-footer).text
+  firm assembled-file
+    assemble-emission-file
+      bind plan, plan
+      bind legacy-chunks, chunks
+      bind include-inline-helpers, false
+      bind footer-lines, empty-footer
+
+  firm assembled, assembled-file.text
+
+  case public-declarations
+    back promote-swift-visibility(assembled)
+
+  back assembled
 
 # ---- the runtime texts ----
 # a list key by its items, under the key rule
