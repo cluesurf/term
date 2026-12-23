@@ -85,6 +85,11 @@ load @term/compiler/compile/node
   find function-param
   find closure-param
 
+load @term/compiler/check/alias
+  find type-alias
+  find transparent-aliases
+  find through-alias
+
 load @term/compiler/check/effects
   find raise-sets-of
 
@@ -234,6 +239,10 @@ form sole-forms
       like boolean
   link field-inventory, like sole-field-inventory
   link parallel-escapes, like parallel-escape-summary
+  link aliases
+    like hash
+      like text
+      like type-alias
 
 # the refusals so far, in order, and the keys already told
 form sole-found, mark shared
@@ -1322,18 +1331,70 @@ task is-channel-conduit-name
           is-equal(name, 'receiver')
           or(is-equal(name, 'bounded-channel'), is-equal(name, 'channel-pair'))
 
+task unfold-sole-type
+  take given, like type
+  take forms, like sole-forms
+  like type
+  mark private
+
+  flex current, given
+  flex seen, like list, like text
+    make list
+  flex step-count, 0
+
+  walk case, is-below(step-count, 16)
+    flex head-name, ''
+    sift current
+      case named
+        take name
+        save head-name, name
+      miss halt
+
+    case seen.contains(head-name)
+      halt
+
+    firm unfolded, through-alias(current, forms.aliases)
+    case not(unfolded.found)
+      halt
+
+    seen.push(head-name)
+    save current, unfolded.type
+    save step-count, add(step-count, 1)
+
+  back current
+
+task subject-type-name
+  take given, like maybe, like type
+  take forms, like sole-forms
+  like text
+  mark private
+
+  sift given
+    case some
+      take held
+      firm unfolded, unfold-sole-type(held, forms)
+      sift unfolded
+        case named
+          take name
+          back name
+        miss back ''
+    case none
+      back ''
+
 task is-linear-raw
   take given, like type
   take forms, like sole-forms
   like boolean
   mark private
 
-  sift given
+  firm resolved, unfold-sole-type(given, forms)
+
+  sift resolved
     case named
       take name
       take args
 
-      case is-loan-raw(given)
+      case is-loan-raw(resolved)
         back false
       case is-channel-conduit-name(name)
         back false
@@ -1401,14 +1462,16 @@ task is-sole-raw
   like boolean
   mark private
 
-  sift given
+  firm resolved, unfold-sole-type(given, forms)
+
+  sift resolved
     case named
       take name
       take args
 
       # a scoped `loan<T>` / `loan-mutable<T>` is a borrow, not an
       # owned sole value
-      case is-loan-raw(given)
+      case is-loan-raw(resolved)
         back false
 
       # synchronized channel conduits transfer owned sole
@@ -6570,9 +6633,11 @@ task spend-statement
 
       flex subject-type, expression-type(subject)
       flex subject-args, subject-type-arguments(subject-type)
+      firm subject-owner, subject-type-name(subject-type, forms)
       save at, spend-expression(walk-in, at, subject, takes, depth)
       flex before, at
       flex arms, make list
+      flex any-guarded-arm, false
 
       walk cases
         take arm
@@ -6580,15 +6645,21 @@ task spend-statement
         flex field-types, make list
         flex vfield-names, make list
         flex form-params, make list
+        flex variant-key, arm.label
 
-        case forms.variant-fields.has(arm.label)
-          save field-types, forms.variant-fields.get(arm.label)
+        case is-present(subject-owner)
+          firm qualified-key, '{subject-owner}.{arm.label}'
+          case forms.variant-fields.has(qualified-key)
+            save variant-key, qualified-key
 
-          case forms.variant-field-names.has(arm.label)
-            save vfield-names, forms.variant-field-names.get(arm.label)
+        case forms.variant-fields.has(variant-key)
+          save field-types, forms.variant-fields.get(variant-key)
 
-          case forms.variant-form-params.has(arm.label)
-            save form-params, forms.variant-form-params.get(arm.label)
+          case forms.variant-field-names.has(variant-key)
+            save vfield-names, forms.variant-field-names.get(variant-key)
+
+          case forms.variant-form-params.has(variant-key)
+            save form-params, forms.variant-form-params.get(variant-key)
 
         walk arm.binds
           take each-name
@@ -6671,6 +6742,20 @@ task spend-statement
               make some, match-span
               forms
 
+        sift arm.guard
+          case some
+            take guard-expression
+            save any-guarded-arm, true
+            save one
+              spend-expression
+                bind walk-in, walk-in
+                bind path, one
+                bind node, guard-expression
+                bind consuming, false
+                bind depth, depth
+          case none
+            flex unguarded-arm, 0
+
         flex arm-after, spend-block(walk-in, one, arm.body, depth, live-after)
 
         check-arm-linear-exit(walk-in, arm-after, arm.binds, match-span)
@@ -6681,9 +6766,9 @@ task spend-statement
           take other
           arms.push(spend-block(walk-in, at, other, depth, live-after))
         case none
-          # if match is not closed (and has no otherwise),
-          # fall-through is a live arm
-          flex is-closed, closed
+          # if match is not unconditionally closed (or any arm has a guard)
+          # and has no otherwise, fall-through is a live arm
+          firm is-closed, and(closed, not(any-guarded-arm))
 
           case not(is-closed)
             arms.push(at)
@@ -9237,6 +9322,7 @@ task run-sole-typestate
   mark private
 
   flex field-inventory, collect-sole-field-inventory(program)
+  firm program-aliases, transparent-aliases(program)
   flex parallel-escapes
     make parallel-escape-summary
       bind tasks, make hash
@@ -9496,6 +9582,7 @@ task run-sole-typestate
       bind raising-tasks, raising-task-names
       bind field-inventory, field-inventory
       bind parallel-escapes, parallel-escapes
+      bind aliases, program-aliases
 
   # Pass 1: collect per-task ownership, move, loan, closure, and
   # escape summaries (only when requested by `analyze-sole-typestate`)

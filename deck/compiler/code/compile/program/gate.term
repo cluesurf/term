@@ -70,6 +70,10 @@ load @term/base/text
   find substring
   find split
   find trim
+  find to-lower-case, name gate-to-lower-case
+
+load @term/base/text/unicode
+  find to-runes, name gate-to-runes
 
 load @term/base/environment
   find variable
@@ -89,6 +93,10 @@ load @term/compiler/manifest-read
 load @term/compiler/parser/diagnostic
   find diagnostic
   find severity
+
+load @term/compiler/parser/diagnostic-batch
+  find diagnostic-batch-options
+  find budget-and-suppress-diagnostics
 
 load @term/compiler/parser/token
   find token-source
@@ -214,6 +222,28 @@ load @term/compiler/check/cite-roots
 load @term/compiler/check/draft-holes
   find lower-draft-holes
 
+load @term/compiler/check/checker-switches
+  find switches-from-env
+
+load @term/compiler/check/claim
+  find fill-claims
+
+load @term/compiler/check/inferring/state
+  find infer-profile
+
+load @term/compiler/check/inferring/main
+  find infer-program
+
+load @term/compiler/check/sole/holding
+  find check-sole-earned
+
+load @term/compiler/check/sole/spending
+  find check-sole-generics
+  find check-sole-uses
+
+load @term/compiler/check/frontier/borrow-lifetime
+  find check-borrow-lifetimes
+
 load @term/compiler/ir/selection
   find apply-twins
   find expose-twins
@@ -269,6 +299,10 @@ form gate-given
   # is saved (item term-self-host-001-1639)
   link sources, like list, like token-source
   link draft, like boolean
+    need false
+  link fail-fast, like boolean
+    need false
+  link maximum-errors, like number
     need false
 
 # the overload groups and the render runtime names as the
@@ -1247,6 +1281,195 @@ task strict-unowned-foreign-gate, mark private
 
   back false
 
+task gate-parse-positive-integer, mark private
+  take raw, like text
+  take fallback, like number
+  like number
+
+  firm cleaned, trim(raw)
+
+  case is-absent(cleaned)
+    back fallback
+
+  firm runes, gate-to-runes(cleaned)
+  flex result, 0
+  flex saw-digit, false
+
+  walk runes
+    take code
+
+    case
+      or
+        is-below(code, 48)
+        is-above(code, 57)
+      back fallback
+
+    save saw-digit, true
+    save result, add(multiply(result, 10), subtract(code, 48))
+
+  case and(saw-digit, is-above(result, 0))
+    back result
+
+  back fallback
+
+task gate-fail-fast-enabled, mark private
+  take given, like gate-given
+  like boolean
+
+  case given.fail-fast
+    back true
+
+  case has-variable('TERM_FAIL_FAST')
+    firm raw, trim(variable('TERM_FAIL_FAST'))
+    firm lower, gate-to-lower-case(raw)
+
+    back or(is-same(lower, '1'), is-same(lower, 'true'))
+
+  back false
+
+task gate-show-all-enabled, mark private
+  like boolean
+
+  case has-variable('TERM_SHOW_ALL_ERRORS')
+    firm raw, trim(variable('TERM_SHOW_ALL_ERRORS'))
+    firm lower, gate-to-lower-case(raw)
+
+    back or(is-same(lower, '1'), is-same(lower, 'true'))
+
+  back false
+
+task gate-batch-options, mark private
+  take given, like gate-given
+  like diagnostic-batch-options
+
+  flex budget, 50
+
+  case is-above(given.maximum-errors, 0)
+    save budget, given.maximum-errors
+
+  case
+    and
+      not(is-above(given.maximum-errors, 0))
+      has-variable('TERM_MAXIMUM_ERRORS')
+    save budget
+      gate-parse-positive-integer(variable('TERM_MAXIMUM_ERRORS'), 50)
+
+  flex group-mode, 'location'
+
+  case has-variable('TERM_GROUP_BY')
+    firm raw-group, gate-to-lower-case(trim(variable('TERM_GROUP_BY')))
+
+    case is-same(raw-group, 'cause')
+      save group-mode, 'cause'
+
+  back
+    make diagnostic-batch-options
+      bind maximum-errors, budget
+      bind show-all, gate-show-all-enabled()
+      bind maximum-parse-per-file, 5
+      bind group-by, group-mode
+      bind suppress-cascades, true
+
+task push-gate-diagnostics, mark private
+  take target, like list, like diagnostic
+  take items, like list, like diagnostic
+
+  walk items
+    take item
+    target.push(item)
+
+task gate-is-error-diagnostic, mark private
+  take item, like diagnostic
+  like boolean
+
+  sift item.severity
+    case error
+      back true
+    case warning
+      back false
+    case info
+      back false
+
+# Run guarded downstream type-checking and ownership/borrow passes
+# after earlier gate errors so independent errors across phases
+# surface in a single batched check pass.
+task collect-downstream-diagnostics, mark private
+  take run, like program-run
+  take given, like gate-given
+  take group-table
+    like hash
+      like text
+      like list, like text
+  take collected, like list, like diagnostic
+
+  fork
+    mark unsafe
+
+    firm filled, fill-claims(run.program)
+    firm every-body, like maybe, like text
+      make none
+    firm no-profile, like maybe, like infer-profile
+      make none
+    firm checked
+      infer-program
+        bind program, filled
+        bind file, run.file
+        bind merged, run.merged
+        bind only, every-body
+        bind switches, switches-from-env()
+        bind profile, no-profile
+        bind overload-groups, group-table
+        bind scopes, given.scopes
+
+    flex inferred-error-count, 0
+
+    walk checked.diagnostics
+      take item
+
+      case gate-is-error-diagnostic(item)
+        collected.push(item)
+        save inferred-error-count, add(inferred-error-count, 1)
+
+    # When `infer-program` found 0 type errors, its internal
+    # ownership continuation did not run; run ownership & borrow
+    # checks here so ownership violations still batch alongside
+    # gate/resolution errors.
+    case is-same(inferred-error-count, 0)
+      walk check-sole-earned(checked.program, run.file)
+        take sole-item
+        case gate-is-error-diagnostic(sole-item)
+          collected.push(sole-item)
+
+      walk check-sole-generics(checked.program, run.file)
+        take generic-item
+        case gate-is-error-diagnostic(generic-item)
+          collected.push(generic-item)
+
+      walk check-sole-uses(checked.program, run.file)
+        take use-item
+        case gate-is-error-diagnostic(use-item)
+          collected.push(use-item)
+
+      walk check-borrow-lifetimes(checked.program, run.file)
+        take borrow-item
+        case gate-is-error-diagnostic(borrow-item)
+          collected.push(borrow-item)
+
+  halt take
+    take ignored-error
+    firm recovered, ignored-error
+
+task batched-gate-refusal, mark private
+  take collected, like list, like diagnostic
+  take bound, like maybe, like gate-bound
+  take given, like gate-given
+  like gate-answer
+
+  firm options, gate-batch-options(given)
+  firm batched, budget-and-suppress-diagnostics(collected, options)
+
+  back refusal(batched.diagnostics, bound)
+
 # ---- the gate ----
 task program-gate
   take run, like program-run
@@ -1255,6 +1478,9 @@ task program-gate
 
   firm file, run.file
   firm deck-of, given.deck-of
+  firm fail-fast, gate-fail-fast-enabled(given)
+  flex collected, like list, like diagnostic
+    make list
 
   # a console the driver lowered for Rust: its routes are its
   # match, so no route task is a root, and its shake is the
@@ -1273,8 +1499,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, route-methods)
-      miss
+      case fail-fast
         back refusal(route-methods, no-bound())
+      miss
+        push-gate-diagnostics(collected, route-methods)
 
   # ROUTE TABLES LOWER HERE, before any name is bound and
   # checked, form names too. The dispatcher and the router name
@@ -1317,8 +1545,10 @@ task program-gate
     fork
       case given.draft
         record-gate-draft-notes(run, form-scope.diagnostics, make severity.warning)
-      miss
+      case fail-fast
         back refusal(form-scope.diagnostics, no-bound())
+      miss
+        push-gate-diagnostics(collected, form-scope.diagnostics)
 
   flex bound-program, make list
   flex bound-docks, make list
@@ -1358,8 +1588,10 @@ task program-gate
     fork
       case given.draft
         record-gate-draft-notes(run, extended.diagnostics, make severity.warning)
-      miss
+      case fail-fast
         back refusal(extended.diagnostics, no-bound())
+      miss
+        push-gate-diagnostics(collected, extended.diagnostics)
 
   save run.program, extended.program
 
@@ -1382,8 +1614,10 @@ task program-gate
         record-gate-draft-notes(run, run.type-name-diagnostics, make severity.warning)
       case given.draft
         defer-gate-diagnostics(run, run.type-name-diagnostics)
-      miss
+      case fail-fast
         back refusal(run.type-name-diagnostics, no-bound())
+      miss
+        push-gate-diagnostics(collected, run.type-name-diagnostics)
 
   # In a separate unit checked as an import
   # (`<first-file>#unit`) or in a multi-file cycle, `file`
@@ -1447,8 +1681,10 @@ task program-gate
       fork
         case given.draft
           defer-gate-diagnostics(run, extra-type-names)
-        miss
+        case fail-fast
           back refusal(extra-type-names, no-bound())
+        miss
+          push-gate-diagnostics(collected, extra-type-names)
 
   # every number literal is one the backends can hold
   firm literals, check-literals(run.program, file, route-env)
@@ -1457,8 +1693,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, literals.errors)
-      miss
+      case fail-fast
         back refusal(literals.errors, no-bound())
+      miss
+        push-gate-diagnostics(collected, literals.errors)
 
   save run.literal-warnings, literals.warnings
 
@@ -1470,8 +1708,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, patterns.errors)
-      miss
+      case fail-fast
         back refusal(patterns.errors, no-bound())
+      miss
+        push-gate-diagnostics(collected, patterns.errors)
 
   save run.pattern-warnings, patterns.warnings
 
@@ -1482,8 +1722,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, constants)
-      miss
+      case fail-fast
         back refusal(constants, no-bound())
+      miss
+        push-gate-diagnostics(collected, constants)
 
   # compile-time literal-origin SQL and shell injection guard
   # (skipped under `mark unsafe`)
@@ -1491,23 +1733,39 @@ task program-gate
     firm injection-errors, check-literal-origin(run.program, file)
 
     case is-above(injection-errors.length, 0)
-      back refusal(injection-errors, no-bound())
+      fork
+        case fail-fast
+          back refusal(injection-errors, no-bound())
+        miss
+          push-gate-diagnostics(collected, injection-errors)
 
     case not(gate-emit-build-enabled())
       firm session-errors, check-session-types(run.program, file)
 
       case is-above(session-errors.length, 0)
-        back refusal(session-errors, no-bound())
+        fork
+          case fail-fast
+            back refusal(session-errors, no-bound())
+          miss
+            push-gate-diagnostics(collected, session-errors)
 
       firm separation-errors, check-separation-logic(run.program, file)
 
       case is-above(separation-errors.length, 0)
-        back refusal(separation-errors, no-bound())
+        fork
+          case fail-fast
+            back refusal(separation-errors, no-bound())
+          miss
+            push-gate-diagnostics(collected, separation-errors)
 
       firm resource-errors, check-resource-bounds(run.program, file)
 
       case is-above(resource-errors.length, 0)
-        back refusal(resource-errors, no-bound())
+        fork
+          case fail-fast
+            back refusal(resource-errors, no-bound())
+          miss
+            push-gate-diagnostics(collected, resource-errors)
 
   # a shared bind has a case for every backend
   firm bind-checks, check-bind-targets(run.program, file, '')
@@ -1516,8 +1774,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, bind-checks.errors)
-      miss
+      case fail-fast
         back refusal(bind-checks.errors, no-bound())
+      miss
+        push-gate-diagnostics(collected, bind-checks.errors)
 
   save run.bind-warnings, bind-checks.warnings
 
@@ -1529,8 +1789,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, dollar-bind-errors)
-      miss
+      case fail-fast
         back refusal(dollar-bind-errors, no-bound())
+      miss
+        push-gate-diagnostics(collected, dollar-bind-errors)
 
   # Fail-closed default foreign boundary gate: block untrusted
   # user/third-party decks from injecting raw `bind` (`role <lang>`)
@@ -1547,14 +1809,22 @@ task program-gate
         strict-unowned-foreign-gate()
 
     case is-above(foreign-gate-errors.length, 0)
-      back refusal(foreign-gate-errors, no-bound())
+      fork
+        case fail-fast
+          back refusal(foreign-gate-errors, no-bound())
+        miss
+          push-gate-diagnostics(collected, foreign-gate-errors)
 
     # Copy-on-mutation and exclusive-borrow aliasing guard across
     # native `bind` templates and call sites.
     firm bind-alias-errors, check-bind-borrow-aliasing(run.program, file, route-env)
 
     case is-above(bind-alias-errors.length, 0)
-      back refusal(bind-alias-errors, no-bound())
+      fork
+        case fail-fast
+          back refusal(bind-alias-errors, no-bound())
+        miss
+          push-gate-diagnostics(collected, bind-alias-errors)
 
   # a call reaches a task something in the build defines
   firm bodiless, check-bodiless-calls(run.program, file)
@@ -1563,8 +1833,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, bodiless)
-      miss
+      case fail-fast
         back refusal(bodiless, no-bound())
+      miss
+        push-gate-diagnostics(collected, bodiless)
 
   # `mark private`: a `find` of a name private to the file it
   # names, before overloads rename anything
@@ -1577,8 +1849,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, private-finds)
-      miss
+      case fail-fast
         back refusal(private-finds, no-bound())
+      miss
+        push-gate-diagnostics(collected, private-finds)
 
   # every `find` names something the module it loads defines,
   # before overloads rename anything. Host-description stale
@@ -1592,8 +1866,10 @@ task program-gate
         record-gate-draft-notes(run, run.stale-finds, make severity.warning)
       case given.draft
         defer-gate-diagnostics(run, run.stale-finds)
-      miss
+      case fail-fast
         back refusal(run.stale-finds, no-bound())
+      miss
+        push-gate-diagnostics(collected, run.stale-finds)
 
   # trait checking, before the duplicate tasks. @term/platform
   # `unknown-name` trait diagnostics are recorded in `draft-notes`
@@ -1626,8 +1902,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, kept-traits)
-      miss
+      case fail-fast
         back refusal(kept-traits, no-bound())
+      miss
+        push-gate-diagnostics(collected, kept-traits)
 
   # one file defines a task once per parameter list
   firm duplicates, check-duplicate-tasks(run.program, file)
@@ -1636,8 +1914,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, duplicates)
-      miss
+      case fail-fast
         back refusal(duplicates, no-bound())
+      miss
+        push-gate-diagnostics(collected, duplicates)
 
   # a parameter or local named like an aliased find's original
   # name, in a scope that reads the alias, before the types read
@@ -1648,8 +1928,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, alias-shadows)
-      miss
+      case fail-fast
         back refusal(alias-shadows, no-bound())
+      miss
+        push-gate-diagnostics(collected, alias-shadows)
 
   # a ticked call used as a value is the pending job, before
   # overloads and names are bound
@@ -1659,8 +1941,10 @@ task program-gate
     fork
       case given.draft
         record-gate-draft-notes(run, pending.diagnostics, make severity.warning)
-      miss
+      case fail-fast
         back refusal(pending.diagnostics, no-bound())
+      miss
+        push-gate-diagnostics(collected, pending.diagnostics)
 
   save run.program, pending.program
 
@@ -1716,8 +2000,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, answer.diagnostics)
-      miss
+      case fail-fast
         back refusal(answer.diagnostics, bound)
+      miss
+        push-gate-diagnostics(collected, answer.diagnostics)
 
   # the tasks a `hook` route names or calls, and an entry task
   # the arity pass renamed apart, are roots. A lowered console's
@@ -1792,8 +2078,10 @@ task program-gate
       fork
         case given.draft
           defer-gate-diagnostics(run, chosen.diagnostics)
-        miss
+        case fail-fast
           back refusal(chosen.diagnostics, bound)
+        miss
+          push-gate-diagnostics(collected, chosen.diagnostics)
 
   # hole-filling: bind names to definitions
   firm no-scope, global-scope-none()
@@ -1804,8 +2092,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, resolved)
-      miss
+      case fail-fast
         back refusal(resolved, bound)
+      miss
+        push-gate-diagnostics(collected, resolved)
 
   # `mark private`: a call to, or a value reference of, a task
   # private to another file
@@ -1819,8 +2109,10 @@ task program-gate
     fork
       case given.draft
         defer-gate-diagnostics(run, private-references)
-      miss
+      case fail-fast
         back refusal(private-references, bound)
+      miss
+        push-gate-diagnostics(collected, private-references)
 
   # per-task `mark pure` and `need <capability>` capability rows
   case not(described)
@@ -1830,7 +2122,29 @@ task program-gate
       check-task-capability-rows(run.program, foreign-module-caps)
 
     case is-above(capability-row-errors.length, 0)
-      back refusal(capability-row-errors, bound)
+      fork
+        case fail-fast
+          back refusal(capability-row-errors, bound)
+        miss
+          push-gate-diagnostics(collected, capability-row-errors)
+
+  # Multi-phase batched error recovery: when earlier gate phases
+  # reported errors and `--fail-fast` is not active, continue into
+  # non-poisoned type checking and ownership checks before returning
+  # the prioritized, cascade-suppressed diagnostic batch.
+  case is-above(collected.length, 0)
+    save run.overload-groups, groups
+    collect-downstream-diagnostics
+      bind run, run
+      bind given, given
+      bind group-table, group-table
+      bind collected, collected
+
+    back
+      batched-gate-refusal
+        bind collected, collected
+        bind bound, bound
+        bind given, given
 
   # tree-shaking: drop the definitions the entry never reaches
   case and(given.tree-shake, given.has-roots)

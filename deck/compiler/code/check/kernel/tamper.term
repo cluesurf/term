@@ -702,25 +702,22 @@ task is-banned-attribute-head
   back
     or
       is-equal(tail, 'implemented_by')
-      or
-        is-equal(tail, 'csimp')
-        or
-          is-equal(tail, 'extern')
-          or
-            is-equal(tail, 'macro')
-            or
-              is-equal(tail, 'term_elab')
-              or
-                is-equal(tail, 'tactic')
-                or
-                  is-equal(tail, 'command_elab')
-                  or
-                    is-equal(tail, 'builtin_macro')
-                    or
-                      is-equal(tail, 'builtin_term_elab')
-                      or
-                        is-equal(tail, 'builtin_tactic')
-                        or(is-equal(tail, 'init'), is-equal(tail, 'builtin_init'))
+      is-equal(tail, 'csimp')
+      is-equal(tail, 'extern')
+      is-equal(tail, 'macro')
+      is-equal(tail, 'term_elab')
+      is-equal(tail, 'tactic')
+      is-equal(tail, 'command_elab')
+      is-equal(tail, 'builtin_macro')
+      is-equal(tail, 'builtin_term_elab')
+      is-equal(tail, 'builtin_tactic')
+      is-equal(tail, 'builtin_command_elab')
+      is-equal(tail, 'app_unexpander')
+      is-equal(tail, 'builtin_app_unexpander')
+      is-equal(tail, 'delab')
+      is-equal(tail, 'builtin_delab')
+      is-equal(tail, 'init')
+      is-equal(tail, 'builtin_init')
 
 task is-whitelisted-set-option
   take option-name, like text
@@ -807,21 +804,28 @@ task audit-lean-source-with
 
       case is-below(next-index, total)
         flex command-token, get(tokens, next-index)
+        firm is-command-word
+          or
+            is-equal(command-token.kind, 'word')
+            is-equal(command-token.kind, 'quoted')
 
-        case is-equal(command-token.kind, 'word')
-          flex command-name, command-token.value
+        case is-command-word
+          flex command-name, strip-guillemets(command-token.value)
 
-          case
+          firm is-banned-hash-command
             or
               is-equal(command-name, 'eval')
-              or
-                is-equal(command-name, 'reduce')
-                or
-                  is-equal(command-name, 'run_cmd')
-                  or(is-equal(command-name, 'guard_msgs'), is-equal(command-name, 'synth'))
+              is-equal(command-name, 'reduce')
+              is-equal(command-name, 'run_cmd')
+              is-equal(command-name, 'guard_msgs')
+              is-equal(command-name, 'synth')
 
+          case is-banned-hash-command
             findings.push
-              make-finding('banned-command', token.line, 'banned Lean command #{command-name}')
+              make-finding
+                bind rule, 'banned-command'
+                bind line, token.line
+                bind detail, 'banned Lean command #{command-name}'
 
           case is-equal(command-name, 'print')
             flex after-print
@@ -830,13 +834,20 @@ task audit-lean-source-with
             fork
               case is-below(after-print, total)
                 flex subcommand, get(tokens, after-print)
+                firm subcommand-name, strip-guillemets(subcommand.value)
 
-                case is-unequal(subcommand.value, 'axioms')
+                case is-unequal(subcommand-name, 'axioms')
                   findings.push
-                    make-finding('banned-command', token.line, 'only #print axioms is permitted in verified Lean exports')
+                    make-finding
+                      bind rule, 'banned-command'
+                      bind line, token.line
+                      bind detail, 'only #print axioms is permitted in verified Lean exports'
               miss
                 findings.push
-                  make-finding('banned-command', token.line, 'incomplete #print command in Lean export')
+                  make-finding
+                    bind rule, 'banned-command'
+                    bind line, token.line
+                    bind detail, 'incomplete #print command in Lean export'
 
       save index, add(index, 1)
       turn next
@@ -1507,10 +1518,242 @@ task extract-printed-conclusion, mark private
 
   back canonicalize-lean-type(printed)
 
+form decomposed-lean-signature
+  link domains, like list, like text
+  link conclusion, like text
+
+task strip-redundant-numeric-ascriptions, mark private
+  take given, like text
+  like text
+
+  flex cleaned, split(given, ' : Int').join('')
+  save cleaned, split(cleaned, ' : Nat').join('')
+  back canonicalize-lean-type(cleaned)
+
+task lean-type-fragment-matches, mark private
+  take expected-fragment, like text
+  take printed-fragment, like text
+  like boolean
+
+  firm expected-canonical, canonicalize-lean-type(expected-fragment)
+  firm printed-canonical, canonicalize-lean-type(printed-fragment)
+
+  case is-equal(printed-canonical, expected-canonical)
+    back true
+
+  firm stripped-expected, strip-redundant-numeric-ascriptions(expected-canonical)
+  firm stripped-printed, strip-redundant-numeric-ascriptions(printed-canonical)
+  back is-equal(stripped-printed, stripped-expected)
+
+task append-binder-group-domains, mark private
+  take group-body, like text
+  take domains, like list, like text
+
+  firm trimmed-group, trim(group-body)
+
+  case is-absent(trimmed-group)
+    back
+
+  firm colon-index, top-level-colon-index(trimmed-group)
+
+  case is-below(colon-index, 0)
+    domains.push(canonicalize-lean-type(trimmed-group))
+    back
+
+  firm names-text
+    trim
+      substring
+        bind value, trimmed-group
+        bind start-index, 0
+        bind end-index, colon-index
+  firm domain-text
+    canonicalize-lean-type
+      substring
+        bind value, trimmed-group
+        bind start-index, add(colon-index, 1)
+        bind end-index, trimmed-group.length
+  flex binder-count, 0
+
+  walk split(names-text, ' ')
+    take raw-name
+    case is-present(trim(raw-name))
+      save binder-count, add(binder-count, 1)
+
+  case is-equal(binder-count, 0)
+    save binder-count, 1
+
+  flex repeat-index, 0
+
+  walk case, is-below(repeat-index, binder-count)
+    domains.push(domain-text)
+    save repeat-index, add(repeat-index, 1)
+
+task parse-lean-binder-domains, mark private
+  take binder-section, like text
+  take domains, like list, like text
+
+  firm trimmed-section, trim(binder-section)
+
+  case is-absent(trimmed-section)
+    back
+
+  firm runes, split(trimmed-section, '')
+  flex index, 0
+  flex found-grouped, false
+
+  walk case, is-below(index, runes.length)
+    firm current-rune, runes.get(index)
+    firm is-open-group
+      or
+        is-equal(current-rune, '(')
+        is-equal(current-rune, '{')
+        is-equal(current-rune, '[')
+
+    fork
+      case is-open-group
+        save found-grouped, true
+        flex depth, 1
+        flex scan, add(index, 1)
+
+        walk case, is-below(scan, runes.length)
+          firm scan-rune, runes.get(scan)
+          firm opens-inner
+            or
+              is-equal(scan-rune, '(')
+              is-equal(scan-rune, '{')
+              is-equal(scan-rune, '[')
+          firm closes-inner
+            or
+              is-equal(scan-rune, ')')
+              is-equal(scan-rune, '}')
+              is-equal(scan-rune, ']')
+
+          case opens-inner
+            save depth, add(depth, 1)
+          case closes-inner
+            save depth, subtract(depth, 1)
+            case is-equal(depth, 0)
+              halt
+
+          save scan, add(scan, 1)
+
+        firm group-inner
+          substring
+            bind value, trimmed-section
+            bind start-index, add(index, 1)
+            bind end-index, scan
+        append-binder-group-domains(group-inner, domains)
+        save index, add(scan, 1)
+      miss
+        save index, add(index, 1)
+
+  case not(found-grouped)
+    append-binder-group-domains(trimmed-section, domains)
+
+task find-top-level-rune-index, mark private
+  take source-text, like text
+  take target-rune, like text
+  like number
+
+  firm runes, split(source-text, '')
+  flex depth, 0
+  flex index, 0
+
+  walk case, is-below(index, runes.length)
+    firm current-rune, runes.get(index)
+    firm opens-group
+      or
+        is-equal(current-rune, '(')
+        is-equal(current-rune, '{')
+        is-equal(current-rune, '[')
+    firm closes-group
+      or
+        is-equal(current-rune, ')')
+        is-equal(current-rune, '}')
+        is-equal(current-rune, ']')
+
+    case opens-group
+      save depth, add(depth, 1)
+    case closes-group
+      case is-above(depth, 0)
+        save depth, subtract(depth, 1)
+
+    case and(is-equal(depth, 0), is-equal(current-rune, target-rune))
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task decompose-lean-signature, mark private
+  take raw-type, like text
+  like decomposed-lean-signature
+
+  flex domains, like list, like text
+    make list
+  flex remaining, canonicalize-lean-type(raw-type)
+  flex step-count, 0
+
+  walk case, is-below(step-count, 64)
+    save remaining, strip-outer-parentheses(remaining)
+
+    fork
+      case starts-with(remaining, '∀ ')
+        firm after-quantifier
+          trim
+            substring
+              bind value, remaining
+              bind start-index, 2
+              bind end-index, remaining.length
+        firm comma-index, find-top-level-rune-index(after-quantifier, ',')
+
+        case is-below(comma-index, 0)
+          halt
+
+        firm binder-slice
+          substring
+            bind value, after-quantifier
+            bind start-index, 0
+            bind end-index, comma-index
+        parse-lean-binder-domains(binder-slice, domains)
+        save remaining
+          trim
+            substring
+              bind value, after-quantifier
+              bind start-index, add(comma-index, 1)
+              bind end-index, after-quantifier.length
+      miss
+        firm arrow-index, find-top-level-rune-index(remaining, '→')
+
+        case is-below(arrow-index, 0)
+          halt
+
+        firm domain-slice
+          substring
+            bind value, remaining
+            bind start-index, 0
+            bind end-index, arrow-index
+        domains.push(canonicalize-lean-type(domain-slice))
+        save remaining
+          trim
+            substring
+              bind value, remaining
+              bind start-index, add(arrow-index, 1)
+              bind end-index, remaining.length
+
+    save step-count, add(step-count, 1)
+
+  back
+    make decomposed-lean-signature
+      bind domains, domains
+      bind conclusion, canonicalize-lean-type(remaining)
+
 # Verifies that Lean's `#check @TermExport.<name>` printed type
 # matches the FULL expected theorem signature extracted from
-# exported source (rejecting weakened types like `True`, `Unit`,
-# `0 = 0`, `Nat → True`, or altered propositions).
+# exported source — including exact binder count, every binder
+# domain type, and the concluding proposition (rejecting
+# weakened types like `True`, `Unit`, `0 = 0`, narrowed domains,
+# or injected extra hypotheses such as `∀ (h : False), ...`).
 task verify-theorem-signature
   take expected-sig, like text
   take printed-type, like text
@@ -1530,39 +1773,35 @@ task verify-theorem-signature
     save exp-binders, trim(substring(exp-clean, 0, colon-at))
     save exp-return, trim(substring(exp-clean, add(colon-at, 1), exp-clean.length))
 
-  flex exp-return-canon, canonicalize-lean-type(exp-return)
-  flex prt-conclusion, extract-printed-conclusion(prt-clean)
+  flex expected-domains, like list, like text
+    make list
 
-  # If the expected declaration has binders, the printed type
-  # MUST preserve quantification/arrow structure (rejects
-  # collapsing `(n : Int) : P n` into bare `0 = 0` or `True`).
   case is-present(exp-binders)
-    case
-      and
-        not(contains(prt-clean, '∀'))
-        not(contains(prt-clean, '→'))
+    parse-lean-binder-domains(canonicalize-lean-type(exp-binders), expected-domains)
 
+  firm decomposed-expected, decompose-lean-signature(exp-return)
+
+  walk decomposed-expected.domains
+    take return-domain
+    expected-domains.push(return-domain)
+
+  firm decomposed-printed, decompose-lean-signature(prt-clean)
+
+  case is-unequal(decomposed-printed.domains.length, expected-domains.length)
+    back false
+
+  flex domain-index, 0
+
+  walk case, is-below(domain-index, expected-domains.length)
+    firm expected-domain, expected-domains.get(domain-index)
+    firm printed-domain, decomposed-printed.domains.get(domain-index)
+
+    case not(lean-type-fragment-matches(expected-domain, printed-domain))
       back false
 
-  # Exact full match or exact concluding-proposition match
-  case is-equal(prt-clean, exp-return-canon)
-    back true
+    save domain-index, add(domain-index, 1)
 
-  case is-equal(prt-conclusion, exp-return-canon)
-    back true
-
-  # Allow Lean pretty-printing that omits redundant `: Int` /
-  # `: Nat` ascriptions on simple numerals/terms inside the
-  # concluding proposition while still requiring identical
-  # proposition structure
-  flex stripped-exp, join(split(exp-return-canon, ' : Int'), '')
-  save stripped-exp, join(split(stripped-exp, ' : Nat'), '')
-  save stripped-exp, canonicalize-lean-type(stripped-exp)
-  flex stripped-prt, join(split(prt-conclusion, ' : Int'), '')
-  save stripped-prt, join(split(stripped-prt, ' : Nat'), '')
-  save stripped-prt, canonicalize-lean-type(stripped-prt)
-
-  back is-equal(stripped-prt, stripped-exp)
+  back lean-type-fragment-matches(decomposed-expected.conclusion, decomposed-printed.conclusion)
 
 # ---- per-run nonce fencing & transcript parsing ----
 task make-verification-nonce
@@ -4628,6 +4867,7 @@ task audit-induction-mutations
         bind eliminator-name, 'matchDepProp__nat'
         bind expected-variants, expected-variants
         bind expected-arities
+<<<<<<< HEAD
           make list
             0
             2
@@ -4637,6 +4877,13 @@ task audit-induction-mutations
             make list
               0
               0
+=======
+          make list, 0, 2
+        bind expected-recursive
+          make list
+            make list
+            make list, 0, 0
+>>>>>>> make
         bind induct-var, 'n'
         bind has-base-case, true
         bind branches
@@ -4647,9 +4894,13 @@ task audit-induction-mutations
               bind ctor-key, 'nat__succ'
               bind field-count, 2
               bind recursive-fields
+<<<<<<< HEAD
                 make list
                   0
                   0
+=======
+                make list, 0, 0
+>>>>>>> make
               bind ih-count, 1
               bind closed-by, 'rewrite'
               bind kernel-checked, true
@@ -4663,6 +4914,7 @@ task audit-induction-mutations
         bind eliminator-name, 'matchDepProp__nat'
         bind expected-variants, expected-variants
         bind expected-arities
+<<<<<<< HEAD
           make list
             0
             2
@@ -4672,6 +4924,13 @@ task audit-induction-mutations
             make list
               1
               0
+=======
+          make list, 0, 2
+        bind expected-recursive
+          make list
+            make list
+            make list, 1, 0
+>>>>>>> make
         bind induct-var, 'n'
         bind has-base-case, true
         bind branches
@@ -4682,9 +4941,13 @@ task audit-induction-mutations
               bind ctor-key, 'nat__succ'
               bind field-count, 2
               bind recursive-fields
+<<<<<<< HEAD
                 make list
                   1
                   0
+=======
+                make list, 1, 0
+>>>>>>> make
               bind ih-count, 1
               bind closed-by, 'rewrite'
               bind kernel-checked, true

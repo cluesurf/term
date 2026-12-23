@@ -47,6 +47,12 @@ load @term/base/text
 load @term/base/maybe
   find maybe
 
+load @term/base/environment
+  find has-variable, name check-has-variable
+  find variable, name check-variable
+  find set-variable, name check-set-variable
+  find remove-variable, name check-remove-variable
+
 load @term/base/path
   find resolve-path
   find relative-path
@@ -109,6 +115,7 @@ load @term/command/work/need/running-install
 load @term/command/work/serve/daemon-client
   find daemon-disabled
   find daemon-check-file
+  find daemon-check-file-batched
 
 load @term/command/work/output/agent-report
   find agent-check-report
@@ -163,6 +170,11 @@ load @term/compiler/parser/diagnostic
   find fix
   find edit
   find position
+
+load @term/compiler/parser/diagnostic-batch
+  find diagnostic-batch-options
+  find diagnostic-batch-result
+  find budget-and-suppress-diagnostics
 
 load @term/compiler/parser/token
   find token-source
@@ -247,6 +259,14 @@ form scan-ask
     fall false
   link agent, like boolean
     fall false
+  link maximum-errors, like number
+    fall 50
+  link show-all-errors, like boolean
+    fall false
+  link fail-fast, like boolean
+    fall false
+  link group-by, like text
+    fall 'location'
 
 # one file compiled the way `term make` reads it: its role, its
 # lean flag, and a test file rewritten. `ok` and `diagnostics`
@@ -438,6 +458,134 @@ task scan-once, mark private
   like scanned
 
   back scan-once-in(make-scan-session(root), file)
+
+task scan-batch-options, mark private
+  take input, like scan-ask
+  like diagnostic-batch-options
+
+  flex budget, input.maximum-errors
+
+  case is-maximum(budget, 0)
+    save budget, 50
+
+  firm show-all, or(input.show-all-errors, input.all-warnings)
+  flex group-mode, input.group-by
+
+  case is-absent(group-mode)
+    save group-mode, 'location'
+
+  back
+    make diagnostic-batch-options
+      bind maximum-errors, budget
+      bind show-all, show-all
+      bind maximum-parse-per-file, 5
+      bind group-by, group-mode
+      bind suppress-cascades, true
+
+task should-print-batch-footer, mark private
+  take batch, like diagnostic-batch-result
+  like boolean
+
+  case is-absent(batch.footer)
+    back false
+
+  back
+    or
+      batch.truncated
+      is-above(batch.suppressed-cascade-count, 0)
+      is-above(batch.root-cause-count, 1)
+
+task scan-batch-json-suffix, mark private
+  take batch, like diagnostic-batch-result
+  like text
+
+  case is-same(batch.root-cause-count, 0)
+    back ''
+
+  back
+    ',"shown":{batch.shown-count},"root_causes":{batch.root-cause-count},"suppressed_cascades":{batch.suppressed-cascade-count},"truncated":{scan-truth(batch.truncated)},"footer":{scan-quoted(batch.footer)}'
+
+task restore-environment-variable, mark private
+  take key, like text
+  take had-value, like boolean
+  take previous-value, like text
+
+  fork
+    case had-value
+      check-set-variable(key, previous-value)
+    miss
+      check-remove-variable(key)
+
+task scan-once-configured, mark private
+  take session, like scan-session
+  take file, like text
+  take input, like scan-ask
+  like scanned
+
+  firm had-fail-fast, check-has-variable('TERM_FAIL_FAST')
+  flex prior-fail-fast, ''
+
+  case had-fail-fast
+    save prior-fail-fast, check-variable('TERM_FAIL_FAST')
+
+  firm had-maximum, check-has-variable('TERM_MAXIMUM_ERRORS')
+  flex prior-maximum, ''
+
+  case had-maximum
+    save prior-maximum, check-variable('TERM_MAXIMUM_ERRORS')
+
+  firm had-show-all, check-has-variable('TERM_SHOW_ALL_ERRORS')
+  flex prior-show-all, ''
+
+  case had-show-all
+    save prior-show-all, check-variable('TERM_SHOW_ALL_ERRORS')
+
+  firm had-group-by, check-has-variable('TERM_GROUP_BY')
+  flex prior-group-by, ''
+
+  case had-group-by
+    save prior-group-by, check-variable('TERM_GROUP_BY')
+
+  fork
+    case input.fail-fast
+      check-set-variable('TERM_FAIL_FAST', '1')
+    miss
+      check-remove-variable('TERM_FAIL_FAST')
+
+  firm effective-maximum, input.maximum-errors
+
+  case is-above(effective-maximum, 0)
+    check-set-variable('TERM_MAXIMUM_ERRORS', '{effective-maximum}')
+
+  fork
+    case or(input.show-all-errors, input.all-warnings)
+      check-set-variable('TERM_SHOW_ALL_ERRORS', '1')
+    miss
+      check-remove-variable('TERM_SHOW_ALL_ERRORS')
+
+  case is-present(input.group-by)
+    check-set-variable('TERM_GROUP_BY', input.group-by)
+
+  firm scanned-result, scan-once-in(session, file)
+
+  restore-environment-variable
+    bind key, 'TERM_FAIL_FAST'
+    bind had-value, had-fail-fast
+    bind previous-value, prior-fail-fast
+  restore-environment-variable
+    bind key, 'TERM_MAXIMUM_ERRORS'
+    bind had-value, had-maximum
+    bind previous-value, prior-maximum
+  restore-environment-variable
+    bind key, 'TERM_SHOW_ALL_ERRORS'
+    bind had-value, had-show-all
+    bind previous-value, prior-show-all
+  restore-environment-variable
+    bind key, 'TERM_GROUP_BY'
+    bind had-value, had-group-by
+    bind previous-value, prior-group-by
+
+  back scanned-result
 
 # the fixes of a diagnostic in the scanned file. `place-problem`
 # already maps preprocessed test spans back to `one.source`, and
@@ -684,6 +832,8 @@ task scan-json-answer, mark private
   take fixing, like boolean
   take applied, like list, like fix
   take refused, like list, like refusal
+  take batch-suffix, like text
+    fall ''
   like text
 
   flex more, ''
@@ -701,7 +851,7 @@ task scan-json-answer, mark private
 
     save more, ',"applied":{scan-array(titles)},"refused":{scan-array(refusals)}'
 
-  back '\{"ok":{scan-truth(ok)},"diagnostics":{scan-array(diagnostics)}{more}\}'
+  back '\{"ok":{scan-truth(ok)},"diagnostics":{scan-array(diagnostics)}{more}{batch-suffix}\}'
 
 # ---- the run ----
 # the fixed text written over the file, raising when it could
@@ -830,6 +980,8 @@ task project-json-answer, mark private
   take fixing, like boolean
   take applied, like list, like fix
   take refused, like list, like refusal
+  take batch-suffix, like text
+    fall ''
   like text
 
   flex more, ''
@@ -847,7 +999,7 @@ task project-json-answer, mark private
 
     save more, ',"applied":{scan-array(titles)},"refused":{scan-array(refusals)}'
 
-  back '\{"ok":{scan-truth(ok)},"files":{file-count},"diagnostics":{scan-array(diagnostics)}{more}\}'
+  back '\{"ok":{scan-truth(ok)},"files":{file-count},"diagnostics":{scan-array(diagnostics)}{more}{batch-suffix}\}'
 
 # Stop transitive sandbox graph collection at platform and
 # standard-library capability boundaries so `sandbox.term`
@@ -1044,9 +1196,10 @@ task make-agent-diagnostic, mark private
       bind message, item.message
       bind hint, item.hint
 
-task call-scan-project, mark private
+task call-scan-project
+  mark async
+  mark private
   take input, like scan-ask
-  like void
 
   firm root, input.root
   firm agent-mode, input.agent
@@ -1086,6 +1239,7 @@ task call-scan-project, mark private
     back
 
   firm include-all-warnings, or(input.all-warnings, is-showing-all())
+  firm batch-options, scan-batch-options(input)
   firm sandbox-active, is-sandbox-active(input)
   flex policy, make-sandbox-policy('pure')
 
@@ -1101,6 +1255,13 @@ task call-scan-project, mark private
     make list
   flex all-refused, like list, like refusal
     make list
+  flex all-raw-diagnostics, like list, like diagnostic
+    make list
+  flex file-scans
+    like hash
+      like text
+      like scanned
+    make hash
   flex all-problems, like list, like problem-entry
     make list
   flex all-shaped, like list, like text
@@ -1126,10 +1287,56 @@ task call-scan-project, mark private
     make hash
 
   firm session, make-scan-session(root)
+  firm daemon-eligible
+    and
+      not(fixing)
+      not(sandbox-active)
+      not(include-all-warnings)
+      not(daemon-disabled())
 
   walk files
     take file
-    flex one, scan-once-in(session, file)
+    flex one
+      make scanned
+        bind ok, false
+        bind diagnostics, make list
+        bind source, ''
+        bind text, ''
+    flex used-daemon, false
+
+    case daemon-eligible
+      sift
+        daemon-check-file-batched
+          bind root, root
+          bind file, file
+          bind maximum-errors, batch-options.maximum-errors
+          bind show-all, batch-options.show-all
+          bind fail-fast, input.fail-fast
+          bind group-by, batch-options.group-by
+        case some
+          take res
+          flex source-loaded, ''
+
+          case is-above(res.diagnostics.length, 0)
+            save source-loaded, read-whole(file)
+
+          save one
+            make scanned
+              bind ok, res.ok
+              bind diagnostics, res.diagnostics
+              bind source, source-loaded
+              bind text, source-loaded
+          save used-daemon, true
+        case none
+          save used-daemon, false
+
+    case not(used-daemon)
+      save one
+        scan-once-configured
+          bind session, session
+          bind file, file
+          bind input, input
+
     flex diagnostics
       filter-scan-diagnostics(root, file, one.diagnostics, include-all-warnings)
     flex round, 0
@@ -1159,7 +1366,11 @@ task call-scan-project, mark private
       scan-write(file, done.text)
       invalidate-scan-session(session)
 
-      save one, scan-once-in(session, file)
+      save one
+        scan-once-configured
+          bind session, session
+          bind file, file
+          bind input, input
       save diagnostics
         filter-scan-diagnostics(root, file, one.diagnostics, include-all-warnings)
 
@@ -1168,43 +1379,11 @@ task call-scan-project, mark private
 
     save entry-sources.{file}, one.source
     save source-text-by-file.{file}, one.text
+    file-scans.set(file, one)
 
-    fork
-      case agent-mode
-        walk diagnostics
-          take d, like diagnostic
-
-          fork
-            case is-equal(severity-text(d.severity), 'error')
-              agent-errors.push(make-agent-diagnostic(root, d))
-            miss
-              agent-warnings.push(make-agent-diagnostic(root, d))
-      case json
-        walk diagnostics
-          take d, like diagnostic
-          all-shaped.push scan-json-diagnostic(root, d, fixes-for(root, file, d, one))
-      miss
-        walk diagnostics
-          take d, like diagnostic
-
-          fork
-            case is-equal(d.file, file)
-              all-problems.push
-                make problem-entry
-                  bind diagnostic, d
-                  bind text, one.text
-            miss
-              all-problems.push make problem-entry, bind diagnostic, d
-
-          fork
-            case is-equal(severity-text(d.severity), 'error')
-              save errors, add(errors, 1)
-            miss
-              save warnings, add(warnings, 1)
-
-        case not(fixing)
-          save sure-count
-            add(sure-count, sure-fixes(root, file, diagnostics, one).length)
+    walk diagnostics
+      take item, like diagnostic
+      all-raw-diagnostics.push(item)
 
   case sandbox-active
     firm units, collect-sandbox-units(root, files, entry-sources)
@@ -1219,33 +1398,7 @@ task call-scan-project, mark private
 
     walk checked-sandbox.findings
       take sandbox-item, like sandbox-finding
-      firm sandbox-diagnostic, finding-to-diagnostic(sandbox-item)
-
-      fork
-        case agent-mode
-          fork
-            case is-equal(severity-text(sandbox-diagnostic.severity), 'error')
-              agent-errors.push(make-agent-diagnostic(root, sandbox-diagnostic))
-            miss
-              agent-warnings.push(make-agent-diagnostic(root, sandbox-diagnostic))
-        case json
-          all-shaped.push scan-json-diagnostic(root, sandbox-diagnostic, make list)
-        miss
-          fork
-            case source-text-by-file.has(sandbox-diagnostic.file)
-              all-problems.push
-                make problem-entry
-                  bind diagnostic, sandbox-diagnostic
-                  bind text, source-text-by-file.get(sandbox-diagnostic.file)
-            miss
-              all-problems.push
-                make problem-entry, bind diagnostic, sandbox-diagnostic
-
-          fork
-            case is-equal(severity-text(sandbox-diagnostic.severity), 'error')
-              save errors, add(errors, 1)
-            miss
-              save warnings, add(warnings, 1)
+      all-raw-diagnostics.push(finding-to-diagnostic(sandbox-item))
 
     case not(checked-sandbox.ok)
       save overall-ok, false
@@ -1255,6 +1408,60 @@ task call-scan-project, mark private
 
       case is-present(rendered)
         audit-texts.push(rendered)
+
+  firm batched, budget-and-suppress-diagnostics(all-raw-diagnostics, batch-options)
+
+  fork
+    case agent-mode
+      walk batched.diagnostics
+        take d, like diagnostic
+
+        fork
+          case is-equal(severity-text(d.severity), 'error')
+            agent-errors.push(make-agent-diagnostic(root, d))
+          miss
+            agent-warnings.push(make-agent-diagnostic(root, d))
+    case json
+      walk batched.diagnostics
+        take d, like diagnostic
+
+        flex item-fixes, like list, like fix
+          make list
+
+        case file-scans.has(d.file)
+          save item-fixes, fixes-for(root, d.file, d, file-scans.get(d.file))
+
+        all-shaped.push
+          scan-json-diagnostic
+            bind root, root
+            bind d, d
+            bind fixes, item-fixes
+    miss
+      walk batched.diagnostics
+        take d, like diagnostic
+
+        fork
+          case source-text-by-file.has(d.file)
+            all-problems.push
+              make problem-entry
+                bind diagnostic, d
+                bind text, source-text-by-file.get(d.file)
+          miss
+            all-problems.push make problem-entry, bind diagnostic, d
+
+        fork
+          case is-equal(severity-text(d.severity), 'error')
+            save errors, add(errors, 1)
+          miss
+            save warnings, add(warnings, 1)
+
+        case and(not(fixing), file-scans.has(d.file))
+          flex single-list, like list, like diagnostic
+            make list
+
+          single-list.push(d)
+          save sure-count
+            add(sure-count, sure-fixes(root, d.file, single-list, file-scans.get(d.file)).length)
 
   case agent-mode
     firm project-agent-report
@@ -1273,7 +1480,9 @@ task call-scan-project, mark private
     back
 
   case json
-    print-data '{project-json-answer(overall-ok, files.length, all-shaped, fixing, all-applied, all-refused)}\n'
+    firm batch-suffix, scan-batch-json-suffix(batched)
+
+    print-data '{project-json-answer(overall-ok, files.length, all-shaped, fixing, all-applied, all-refused, batch-suffix)}\n'
 
     case not(overall-ok)
       set-exit-code(1)
@@ -1304,6 +1513,9 @@ task call-scan-project, mark private
       make-typed-item(make item-input, bind(glyph, 'warning'), bind(kind, 'problem'), bind(verb, 'fix'), bind(subject, 'Not applied: {refusal.fix.title}'), bind fields, fields)
 
   report-problems(all-problems, root)
+
+  case should-print-batch-footer(batched)
+    print-data('{batched.footer}\n')
 
   case
     and
@@ -1449,10 +1661,15 @@ task call-scan-single
         bind audit-capabilities, input.audit-capabilities
         bind all-warnings, input.all-warnings
         bind agent, input.agent
+        bind maximum-errors, input.maximum-errors
+        bind show-all-errors, input.show-all-errors
+        bind fail-fast, input.fail-fast
+        bind group-by, input.group-by
 
     back
 
   firm include-all-warnings, or(input.all-warnings, is-showing-all())
+  firm batch-options, scan-batch-options(input)
   firm sandbox-active, is-sandbox-active(input)
 
   flex one
@@ -1470,7 +1687,14 @@ task call-scan-single
       not(include-all-warnings)
       not(daemon-disabled())
 
-    sift daemon-check-file(root, file)
+    sift
+      daemon-check-file-batched
+        bind root, root
+        bind file, file
+        bind maximum-errors, batch-options.maximum-errors
+        bind show-all, batch-options.show-all
+        bind fail-fast, input.fail-fast
+        bind group-by, batch-options.group-by
       case some
         take res
         firm source, read-whole(file)
@@ -1488,7 +1712,11 @@ task call-scan-single
   firm session, make-scan-session(root)
 
   case not(used-daemon)
-    save one, scan-once-in(session, file)
+    save one
+      scan-once-configured
+        bind session, session
+        bind file, file
+        bind input, input
 
   flex diagnostics
     filter-scan-diagnostics(root, file, one.diagnostics, include-all-warnings)
@@ -1524,7 +1752,11 @@ task call-scan-single
     scan-write(file, done.text)
     invalidate-scan-session(session)
 
-    save one, scan-once-in(session, file)
+    save one
+      scan-once-configured
+        bind session, session
+        bind file, file
+        bind input, input
     save diagnostics
       filter-scan-diagnostics(root, file, one.diagnostics, include-all-warnings)
 
@@ -1560,6 +1792,9 @@ task call-scan-single
 
     case input.audit-capabilities
       save audit-text, format-capability-audit(checked-sandbox.audit)
+
+  firm batched, budget-and-suppress-diagnostics(diagnostics, batch-options)
+  save diagnostics, batched.diagnostics
 
   case agent-mode
     flex single-errors, like list, like agent-diagnostic
@@ -1599,7 +1834,9 @@ task call-scan-single
       take d, like diagnostic
       shaped.push(scan-json-diagnostic(root, d, fixes-for(root, file, d, one)))
 
-    print-data '{scan-json-answer(overall-ok, shaped, fixing, applied, refused)}\n'
+    firm batch-suffix, scan-batch-json-suffix(batched)
+
+    print-data '{scan-json-answer(overall-ok, shaped, fixing, applied, refused, batch-suffix)}\n'
 
     case not(overall-ok)
       set-exit-code(1)
@@ -1648,6 +1885,9 @@ task call-scan-single
       save errors, add(errors, 1)
 
   report-problems(problems, root)
+
+  case should-print-batch-footer(batched)
+    print-data('{batched.footer}\n')
 
   case
     and

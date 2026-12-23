@@ -171,6 +171,9 @@ load @term/compiler/compile/typescript/preludes
   find emit-shared-runtime-ts
   find shared-runtime-path
 
+load @term/compiler/compile/typescript-modules
+  find relative-esm-specifier
+
 load @term/command/work/need/running-install
   find find-install-root
 
@@ -427,6 +430,10 @@ form run-ask
   # unit-linked ESM modules (`--bundle`)
   link force-bundle, like boolean
     need false
+  # explicit monolith fallback (`--monolith`) bypassing cached
+  # per-unit ESM execution
+  link monolith, like boolean
+    need false
   # isolated per-file TMPDIR injected into the child process for
   # batched manifest runs
   link temporary-directory, like text
@@ -451,6 +458,9 @@ form test-units
   link graph, like build-graph
   # force monolithic esbuild bundling when true (`--bundle`)
   link force-bundle, like boolean
+    need false
+  # explicit monolith fallback (`--monolith`)
+  link monolith, like boolean
     need false
 
 form source-ask
@@ -2165,6 +2175,30 @@ task write-whole
       bind operation, 'write'
       bind path, file
 
+# Write `text` to `file` atomically ONLY when `file` is absent or
+# its content differs, preserving mtime on unchanged test units.
+task write-whole-if-changed
+  take file, like text
+  take text, like text
+  like boolean
+
+  case exists(file)
+    flex identical, false
+
+    fork
+      mark unsafe
+      save identical, is-equal(read-path(file), text)
+
+    halt take
+      take ignored-read
+      save identical, false
+
+    case identical
+      back false
+
+  write-whole(file, text)
+  back true
+
 # the inlined sources a kept bundle's list holds, as
 # `json-of-inlined` wrote them. Anything else raises
 task inlined-of
@@ -2384,6 +2418,8 @@ task rewrite-esm-import-line
       like boolean
   take tsconfig-keys, like list, like text
   take host-unit-directory, like text
+  take runtime-specifier, like text
+    fall ''
   like unit-link-rewrite
   mark private
 
@@ -2465,6 +2501,18 @@ task rewrite-esm-import-line
           bind ok, false
           bind code, ''
 
+    case and(is-present(runtime-specifier), is-equal(target-slug, shared-runtime-path()))
+      firm runtime-prefix
+        substring
+          bind value, line
+          bind start-index, 0
+          bind end-index, specifier-start
+
+      back
+        make unit-link-rewrite
+          bind ok, true
+          bind code, '{runtime-prefix}{runtime-specifier}{rest}'
+
     case known-slugs.has(target-slug)
       flex next-specifier, ensure-mjs-specifier(specifier)
       flex prefix, substring(line, 0, specifier-start)
@@ -2515,6 +2563,8 @@ task rewrite-esm-unit-imports
       like boolean
   take tsconfig-keys, like list, like text
   take host-unit-directory, like text
+  take runtime-specifier, like text
+    fall ''
   like unit-link-rewrite
   mark private
 
@@ -2543,11 +2593,13 @@ task rewrite-esm-unit-imports
   walk split(javascript-code, '\n')
     take line, like text
     flex updated
-      rewrite-esm-import-line line
-        module-slug
-        known-slugs
-        tsconfig-keys
-        host-unit-directory
+      rewrite-esm-import-line
+        bind line, line
+        bind module-slug, module-slug
+        bind known-slugs, known-slugs
+        bind tsconfig-keys, tsconfig-keys
+        bind host-unit-directory, host-unit-directory
+        bind runtime-specifier, runtime-specifier
 
     case not(updated.ok)
       back
@@ -2617,11 +2669,177 @@ task transpile-unit-cached
 
   back output-code
 
-# Link a unit-compiled test closure against shared
-# content-addressed thin ESM units instead of re-bundling all
-# transitive dependencies with esbuild on every test file.
-# Returns empty text whenever the closure requires monolithic
-# bundling so the caller falls back safely to `bundle-units`.
+# One module unit participating in cached per-unit ESM test
+# execution under `<root>/.base/@term/test-units/`.
+form cached-test-unit-entry
+  link source-file, like text
+  link module-slug, like text
+  link cache-key, like text
+  link output-path, like text
+
+# Layout and dirty-unit invalidation plan for cached per-unit ESM
+# test execution under `<root>/.base/@term/test-units/`.
+form cached-test-units-plan
+  link units-root, like text
+  link bucket-directory, like text
+  link runtime-path, like text
+  link prelude-path, like text
+  link entry-path, like text
+  link dirty-entries, like list, like cached-test-unit-entry
+  link clean-entries, like list, like cached-test-unit-entry
+  link total-units, like number
+  link dirty-count, like number
+  link clean-count, like number
+  link next-hashes
+    like hash
+      like text
+      like text
+
+# Process-scoped memo of emitted test-unit hashes so subsequent
+# test files in a multi-suite run skip unchanged shared compiler
+# and stdlib units without touching disk.
+form test-unit-hash-store, mark shared
+  link known
+    like hash
+      like text
+      like text
+
+firm test-unit-hash-memo
+  make test-unit-hash-store
+    bind known, make hash
+
+# Clear the process-scoped test-unit hash memo (used by isolated
+# tests).
+task reset-test-unit-hash-memo
+  save test-unit-hash-memo.known, make hash
+
+# Return `<root>/.base/@term/test-units` where shared ESM test
+# units and `_runtime/index.mjs` are cached across test runs.
+task test-units-directory
+  take root, like text
+  like text
+
+  back join-path(join-path(join-path(root, '.base'), '@term'), 'test-units')
+
+# Return `<root>/.base/@term/test-units/_runtime/index.mjs`.
+task test-units-runtime-path
+  take root, like text
+  like text
+
+  back join-path(join-path(test-units-directory(root), '_runtime'), 'index.mjs')
+
+task read-unit-hash-sidecar, mark private
+  take hash-file, like text
+  like text
+
+  case not(exists(hash-file))
+    back ''
+
+  flex stored, ''
+
+  fork
+    mark unsafe
+    save stored, trim(read-path(hash-file))
+
+  halt take
+    take ignored-sidecar-error
+    save stored, ''
+
+  back stored
+
+# Plan the shared `.base/@term/test-units/` layout and partition
+# module entries into dirty units (must re-emit) and clean units
+# (unchanged cache key with output present on disk).
+task plan-cached-test-units-layout
+  take root, like text
+  take bucket-key, like text
+  take entry-key, like text
+  take unit-entries, like list, like cached-test-unit-entry
+  take previous-hashes
+    like hash
+      like text
+      like text
+  take existing-paths
+    like hash
+      like text
+      like boolean
+  take check-disk, like boolean
+    fall false
+  like cached-test-units-plan
+
+  firm units-root, test-units-directory(root)
+  firm bucket-directory, join-path(units-root, 'u-{bucket-key}')
+  firm runtime-path, test-units-runtime-path(root)
+  firm prelude-path, join-path(bucket-directory, 'prelude.mjs')
+  firm entry-path, join-path(join-path(bucket-directory, '_entries'), '{entry-key}.mjs')
+  flex dirty-entries, like list, like cached-test-unit-entry
+    make list
+  flex clean-entries, like list, like cached-test-unit-entry
+    make list
+  flex next-hashes
+    like hash
+      like text
+      like text
+    make hash
+
+  walk unit-entries
+    take raw-entry
+    flex resolved-output, raw-entry.output-path
+
+    case is-absent(resolved-output)
+      save resolved-output, join-path(bucket-directory, '{raw-entry.module-slug}.mjs')
+
+    firm normalized-entry
+      make cached-test-unit-entry
+        bind source-file, raw-entry.source-file
+        bind module-slug, raw-entry.module-slug
+        bind cache-key, raw-entry.cache-key
+        bind output-path, resolved-output
+
+    next-hashes.set(normalized-entry.module-slug, normalized-entry.cache-key)
+
+    flex hash-matches, false
+
+    case previous-hashes.has(normalized-entry.module-slug)
+      save hash-matches
+        is-equal(previous-hashes.get(normalized-entry.module-slug), normalized-entry.cache-key)
+
+    flex file-present, false
+
+    fork
+      case existing-paths.has(normalized-entry.output-path)
+        save file-present, existing-paths.get(normalized-entry.output-path)
+      case check-disk
+        save file-present, exists(normalized-entry.output-path)
+      miss
+        save file-present, false
+
+    fork
+      case and(hash-matches, file-present)
+        clean-entries.push(normalized-entry)
+      miss
+        dirty-entries.push(normalized-entry)
+
+  back
+    make cached-test-units-plan
+      bind units-root, units-root
+      bind bucket-directory, bucket-directory
+      bind runtime-path, runtime-path
+      bind prelude-path, prelude-path
+      bind entry-path, entry-path
+      bind dirty-entries, dirty-entries
+      bind clean-entries, clean-entries
+      bind total-units, unit-entries.length
+      bind dirty-count, dirty-entries.length
+      bind clean-count, clean-entries.length
+      bind next-hashes, next-hashes
+
+# Link a unit-compiled test closure into shared cached ESM units
+# under `<root>/.base/@term/test-units/` with once-emitted
+# `_runtime/index.mjs`, re-emitting ONLY dirty units while
+# skipping unchanged compiler/stdlib modules cleanly. Returns
+# empty text whenever the closure requires monolithic bundling so
+# the caller falls back safely to `bundle-units`.
 task link-units
   take built, like units-built
   take prelude, like text
@@ -2631,24 +2849,21 @@ task link-units
   mark async
   mark private
 
-  flex choice, dock-options(root)
+  firm choice, dock-options(root)
   flex tsconfig-keys, like list, like text
     make list
 
   case is-present(choice.tsconfig)
     save tsconfig-keys, tsconfig-path-keys(choice.tsconfig)
 
-  flex kept, units.bundles
-  flex version, version-for(compile-cache-state(units.cache), 'unit')
-  flex docks, dock-key(root)
-  flex closure-link-key
-    hash-key 'esm-link-2\nesbuild@{bundler-version()}\n{version}\n{docks}\n{built.closure-key}\n{prelude}'
-  flex esm-root, join-path(kept, 'esm-unit')
-  flex object-directory, join-path(esm-root, 'obj')
-  flex link-directory, join-path(join-path(esm-root, 'link'), closure-link-key)
-  flex ready-marker, join-path(link-directory, '__ready')
-  flex module-entries, entries-of(built.modules)
-  flex make-slug, built.names
+  firm version, version-for(compile-cache-state(units.cache), 'unit')
+  firm docks, dock-key(root)
+  firm test-units-root, test-units-directory(root)
+  firm object-directory, join-path(test-units-root, '_objects')
+  firm runtime-output-path, test-units-runtime-path(root)
+  firm runtime-hash-path, join-path(join-path(test-units-root, '_runtime'), 'index.hash')
+  firm module-entries, entries-of(built.modules)
+  firm make-slug, built.names
   flex codes, like list, like text
     make list
   flex known-slugs
@@ -2657,148 +2872,234 @@ task link-units
       like boolean
     make hash
   flex needs-runtime, false
-  flex app-taken, false
   flex entry-code, ''
 
   walk module-entries
     take pair
-    flex module-file, json-as-text(json-item(pair, 0))
-    flex module-code, json-field-text(json-item(pair, 1), 'code')
+    firm module-file, json-as-text(json-item(pair, 0))
+    firm module-code, json-field-text(json-item(pair, 1), 'code')
 
     codes.push(module-code)
 
     case uses-shared-runtime(module-code)
       save needs-runtime, true
 
-    flex slugged, make-slug(module-file)
-
-    case is-equal(slugged, 'app')
-      save app-taken, true
+    firm slugged, make-slug(module-file)
 
     save known-slugs.{slugged}, true
 
     case is-equal(module-file, built.entry)
       save entry-code, module-code
 
-  flex app-name, 'app'
-
-  case app-taken
-    save app-name, '__term_entry'
-
-  flex app-output-path, join-path(link-directory, '{app-name}.mjs')
-
-  case
-    and
-      exists(ready-marker)
-      exists(app-output-path)
-
-    link-install-modules(link-directory)
-    back app-output-path
-
   known-slugs.set('prelude', true)
 
-  flex runtime-slug, shared-runtime-path()
+  firm runtime-slug, shared-runtime-path()
 
   case needs-runtime
     known-slugs.set(runtime-slug, true)
 
-  flex host-unit-directory, join-path(join-path(root, 'host'), 'unit')
-  flex banner, project-banner(root)
-  flex docked, docked-of(codes)
-  flex offered, offered-of(prelude, docked)
-  flex prelude-ts, prelude-module(prelude, offered)
-  flex prelude-js
-    transpile-unit-cached(object-directory, version, 'prelude', prelude-ts, banner)
+  firm banner, project-banner(root)
+  firm docked, docked-of(codes)
+  firm offered, offered-of(prelude, docked)
+  firm prelude-ts, prelude-module(prelude, offered)
+  firm bucket-key
+    hash-key('test-bucket-v2\nesbuild@{bundler-version()}\n{version}\n{docks}\n{banner}\n{prelude-ts}')
+  firm entry-key
+    hash-key('test-entry-v2\n{bucket-key}\n{built.entry}\n{built.closure-key}')
+  firm bucket-directory, join-path(test-units-root, 'u-{bucket-key}')
+  firm hashes-directory, join-path(bucket-directory, '_hashes')
+  firm entries-directory, join-path(bucket-directory, '_entries')
+  firm entry-output-path, join-path(entries-directory, '{entry-key}.mjs')
+  firm entry-ready-path, join-path(entries-directory, '{entry-key}.ready')
+  firm host-unit-directory, join-path(join-path(root, 'host'), 'unit')
+  firm prelude-output-path, join-path(bucket-directory, 'prelude.mjs')
+  firm prelude-hash-path, join-path(bucket-directory, 'prelude.hash')
 
-  case is-absent(prelude-js)
-    back ''
-
-  flex prelude-rewritten
-    rewrite-esm-unit-imports prelude-js
-      'prelude'
-      known-slugs
-      tsconfig-keys
-      host-unit-directory
-
-  case not(prelude-rewritten.ok)
-    back ''
-
-  flex runtime-js, ''
-
+  # Emit shared `_runtime/index.mjs` once across all test files.
   case needs-runtime
-    flex runtime-ts, emit-shared-runtime-ts()
-    save runtime-js
-      transpile-unit-cached(object-directory, version, runtime-slug, runtime-ts, '')
+    firm runtime-memo-key, 'runtime:{runtime-output-path}'
+    firm runtime-version-key, hash-key('test-runtime-v2\nesbuild@{bundler-version()}\n{version}')
+    flex runtime-fresh, false
 
-    case is-absent(runtime-js)
+    case test-unit-hash-memo.known.has(runtime-memo-key)
+      case is-equal(test-unit-hash-memo.known.get(runtime-memo-key), runtime-version-key)
+        save runtime-fresh, exists(runtime-output-path)
+
+    case and(not(runtime-fresh), exists(runtime-output-path))
+      case is-equal(read-unit-hash-sidecar(runtime-hash-path), runtime-version-key)
+        save runtime-fresh, true
+        test-unit-hash-memo.known.set(runtime-memo-key, runtime-version-key)
+
+    case not(runtime-fresh)
+      firm runtime-ts, emit-shared-runtime-ts()
+      firm runtime-js
+        transpile-unit-cached
+          bind object-directory, object-directory
+          bind unit-version, version
+          bind unit-name, runtime-slug
+          bind typescript-code, runtime-ts
+          bind banner-prefix, ''
+
+      case is-absent(runtime-js)
+        back ''
+
+      make-folder(directory(runtime-output-path))
+      write-whole-if-changed(runtime-output-path, runtime-js)
+      write-whole-if-changed(runtime-hash-path, '{runtime-version-key}\n')
+      test-unit-hash-memo.known.set(runtime-memo-key, runtime-version-key)
+
+  # Emit bucket `prelude.mjs` once per unique prelude/tsconfig
+  # bucket.
+  firm prelude-memo-key, 'prelude:{prelude-output-path}'
+  flex prelude-fresh, false
+
+  case test-unit-hash-memo.known.has(prelude-memo-key)
+    case is-equal(test-unit-hash-memo.known.get(prelude-memo-key), bucket-key)
+      save prelude-fresh, exists(prelude-output-path)
+
+  case and(not(prelude-fresh), exists(prelude-output-path))
+    case is-equal(read-unit-hash-sidecar(prelude-hash-path), bucket-key)
+      save prelude-fresh, true
+      test-unit-hash-memo.known.set(prelude-memo-key, bucket-key)
+
+  case not(prelude-fresh)
+    firm prelude-js
+      transpile-unit-cached
+        bind object-directory, object-directory
+        bind unit-version, version
+        bind unit-name, 'prelude'
+        bind typescript-code, prelude-ts
+        bind banner-prefix, banner
+
+    case is-absent(prelude-js)
       back ''
 
-  make-folder(link-directory)
-  write-whole(join-path(link-directory, 'prelude.mjs'), prelude-rewritten.code)
+    firm prelude-runtime-specifier
+      relative-esm-specifier('u-{bucket-key}/prelude.mjs', '_runtime/index.mjs')
+    firm prelude-rewritten
+      rewrite-esm-unit-imports
+        bind javascript-code, prelude-js
+        bind module-slug, 'prelude'
+        bind known-slugs, known-slugs
+        bind tsconfig-keys, tsconfig-keys
+        bind host-unit-directory, host-unit-directory
+        bind runtime-specifier, prelude-runtime-specifier
 
-  case needs-runtime
-    flex runtime-output-path, join-path(link-directory, '{runtime-slug}.mjs')
+    case not(prelude-rewritten.ok)
+      back ''
 
-    make-folder(directory(runtime-output-path))
-    write-whole(runtime-output-path, runtime-js)
+    make-folder(bucket-directory)
+    write-whole-if-changed(prelude-output-path, prelude-rewritten.code)
+    write-whole-if-changed(prelude-hash-path, '{bucket-key}\n')
+    test-unit-hash-memo.known.set(prelude-memo-key, bucket-key)
 
-  flex prelude-base, join-path(link-directory, 'prelude')
+  # Emit ONLY dirty module units; skip unchanged compiler and
+  # stdlib modules in O(1) without transpiling or writing disk.
+  firm prelude-base, join-path(bucket-directory, 'prelude')
+  flex hashes-folder-ensured, false
+  flex any-unit-dirty, false
 
   walk module-entries
     take pair
-    flex module-file, json-as-text(json-item(pair, 0))
-    flex module-code, json-field-text(json-item(pair, 1), 'code')
-    flex slugged, make-slug(module-file)
-    flex unit-output-path, join-path(link-directory, '{slugged}.mjs')
-    flex unit-parent, directory(unit-output-path)
+    firm module-file, json-as-text(json-item(pair, 0))
+    firm module-code, json-field-text(json-item(pair, 1), 'code')
+    firm slugged, make-slug(module-file)
+    firm unit-output-path, join-path(bucket-directory, '{slugged}.mjs')
+    firm unit-cache-key
+      hash-key('test-unit-v2\nesbuild@{bundler-version()}\n{version}\n{slugged}\n{bucket-key}\n{module-code}')
+    firm sidecar-path, join-path(hashes-directory, '{hash-key(slugged)}.key')
+    flex unit-fresh, false
+
+    case test-unit-hash-memo.known.has(unit-output-path)
+      case is-equal(test-unit-hash-memo.known.get(unit-output-path), unit-cache-key)
+        save unit-fresh, exists(unit-output-path)
+
+    case and(not(unit-fresh), exists(unit-output-path))
+      case is-equal(read-unit-hash-sidecar(sidecar-path), unit-cache-key)
+        save unit-fresh, true
+        test-unit-hash-memo.known.set(unit-output-path, unit-cache-key)
+
+    case unit-fresh
+      turn next
+
+    save any-unit-dirty, true
+
+    firm unit-parent, directory(unit-output-path)
     flex prelude-relative, relative-path(unit-parent, prelude-base)
 
-    case
-      not
-        or(starts-with(prelude-relative, './'), starts-with(prelude-relative, '../'))
-
+    case not(or(starts-with(prelude-relative, './'), starts-with(prelude-relative, '../')))
       save prelude-relative, './{prelude-relative}'
 
-    flex docked-rewritten, rewrite-docked(module-code, offered, prelude-relative)
+    firm docked-rewritten
+      rewrite-docked
+        bind code, module-code
+        bind offered, offered
+        bind prelude-path, prelude-relative
     flex unit-banner, ''
 
     case text-contains(docked-rewritten, 'require(')
       save unit-banner, banner
 
-    flex unit-js
-      transpile-unit-cached object-directory
-        version
-        slugged
-        docked-rewritten
-        unit-banner
+    firm unit-js
+      transpile-unit-cached
+        bind object-directory, object-directory
+        bind unit-version, version
+        bind unit-name, slugged
+        bind typescript-code, docked-rewritten
+        bind banner-prefix, unit-banner
 
     case is-absent(unit-js)
       back ''
 
-    flex rewritten-unit
-      rewrite-esm-unit-imports unit-js
-        slugged
-        known-slugs
-        tsconfig-keys
-        host-unit-directory
+    firm unit-runtime-specifier
+      relative-esm-specifier('u-{bucket-key}/{slugged}.mjs', '_runtime/index.mjs')
+    firm rewritten-unit
+      rewrite-esm-unit-imports
+        bind javascript-code, unit-js
+        bind module-slug, slugged
+        bind known-slugs, known-slugs
+        bind tsconfig-keys, tsconfig-keys
+        bind host-unit-directory, host-unit-directory
+        bind runtime-specifier, unit-runtime-specifier
 
     case not(rewritten-unit.ok)
       back ''
 
     make-folder(unit-parent)
-    write-whole(unit-output-path, rewritten-unit.code)
+    write-whole-if-changed(unit-output-path, rewritten-unit.code)
+
+    case not(hashes-folder-ensured)
+      make-folder(hashes-directory)
+      save hashes-folder-ensured, true
+
+    write-whole-if-changed(sidecar-path, '{unit-cache-key}\n')
+    test-unit-hash-memo.known.set(unit-output-path, unit-cache-key)
+
+  # Fast path when this exact entry shim and all its units are
+  # already cached on disk.
+  firm entry-cached
+    and
+      not(any-unit-dirty)
+      exists(entry-ready-path)
+      exists(entry-output-path)
+
+  case entry-cached
+    link-install-modules(test-units-root)
+    link-install-modules(bucket-directory)
+    back entry-output-path
 
   flex export-names, like list, like export-name
     make list
 
   walk built.exports
     take one-export
+
     export-names.push
       make export-name
         bind name, one-export.name
         bind file, one-export.file
 
-  flex camel-fn
+  firm camel-fn
     task
       take name, like text
       like text
@@ -2806,8 +3107,13 @@ task link-units
       back to-camel(name)
   flex empty-keep, like list, like text
     make list
-  flex kept-flags
-    unit-kept-by-place(built.entry, entry-code, export-names, empty-keep, camel-fn)
+  firm kept-flags
+    unit-kept-by-place
+      bind entry, built.entry
+      bind entry-code, entry-code
+      bind exports, export-names
+      bind keep, empty-keep
+      bind camel, camel-fn
   flex kept-exports, like list, like shim-export
     make list
   flex export-index, 0
@@ -2820,37 +3126,51 @@ task link-units
 
     save export-index, add(export-index, 1)
 
-  flex slug-lookup
+  firm slug-lookup
     task
       take module-path, like text
       like text
 
       back make-slug(module-path)
-  flex shim-ts
-    entry-shim link-directory
-      join-path(link-directory, '{app-name}.term')
-      kept-exports
-      slug-lookup
-  flex shim-js, transpile-unit-cached(object-directory, version, app-name, shim-ts, '')
+  firm entry-slug, '_entries/{entry-key}'
+  firm shim-ts
+    entry-shim
+      bind root, bucket-directory
+      bind file, join-path(bucket-directory, '{entry-slug}.term')
+      bind exports, kept-exports
+      bind slug, slug-lookup
+  firm shim-js
+    transpile-unit-cached
+      bind object-directory, object-directory
+      bind unit-version, version
+      bind unit-name, entry-slug
+      bind typescript-code, shim-ts
+      bind banner-prefix, ''
 
   case is-absent(shim-js)
     back ''
 
-  flex shim-rewritten
-    rewrite-esm-unit-imports shim-js
-      app-name
-      known-slugs
-      tsconfig-keys
-      host-unit-directory
+  firm entry-runtime-specifier
+    relative-esm-specifier('u-{bucket-key}/{entry-slug}.mjs', '_runtime/index.mjs')
+  firm shim-rewritten
+    rewrite-esm-unit-imports
+      bind javascript-code, shim-js
+      bind module-slug, entry-slug
+      bind known-slugs, known-slugs
+      bind tsconfig-keys, tsconfig-keys
+      bind host-unit-directory, host-unit-directory
+      bind runtime-specifier, entry-runtime-specifier
 
   case not(shim-rewritten.ok)
     back ''
 
-  write-whole(app-output-path, shim-rewritten.code)
-  write-whole(ready-marker, 'ok\n')
-  link-install-modules(link-directory)
+  make-folder(entries-directory)
+  write-whole-if-changed(entry-output-path, shim-rewritten.code)
+  write-whole-if-changed(entry-ready-path, '{entry-key}\n')
+  link-install-modules(test-units-root)
+  link-install-modules(bucket-directory)
 
-  back app-output-path
+  back entry-output-path
 
 # Every module of a unit build written beside one another, and
 # bundled from the test file's own into one module with the
@@ -3206,10 +3526,14 @@ task run-test-file
     case some
       take units-built-rec
       flex units-record, test-units-of(input.units)
-      flex force-bundle
+      firm force-bundle
         or
           is-truthy(input.force-bundle)
-          or(is-truthy(units-record.force-bundle), is-equal(env-variable('TERM_TEST_FORCE_BUNDLE'), '1'))
+          is-truthy(input.monolith)
+          is-truthy(units-record.force-bundle)
+          is-truthy(units-record.monolith)
+          is-equal(env-variable('TERM_TEST_FORCE_BUNDLE'), '1')
+          is-equal(env-variable('TERM_TEST_MONOLITH'), '1')
 
       case not(force-bundle)
         flex linked-output, link-units(units-built-rec, prelude, root, units-record)

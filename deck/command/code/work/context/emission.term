@@ -267,6 +267,17 @@ load @term/compiler/compile/typescript-modules
   find relative-esm-specifier
   find plan-typescript-esm-from-units
 
+load @term/compiler/compile/cache/store
+  find normalize-cache-target
+
+load @term/compiler/compile/separate-units
+  find unit-emit-cache-entry
+  find unit-emit-extension-for-target
+  find compute-unit-emit-cache-key
+  find unit-emit-cache-relative-path
+  find make-unit-emit-cache-entry
+  find plan-dirty-unit-emissions
+
 load @term/compiler/compile/query-engine
   find query-database
   find make-query-database
@@ -276,6 +287,7 @@ load @term/compiler/compile/query-engine
   find query-memo
 
 load @term/compiler/term/hash
+  find hash-key
   find hash-text
 
 # the native build: the native lane's port of native-build.ts
@@ -287,6 +299,7 @@ load @term/command/work/native/building
   find build-through-rust-typed
   find rust-build-ask
   find write-text-if-changed
+  find write-text-if-changed-atomic
   find run-built
   find built
 
@@ -431,6 +444,8 @@ form emit-call-ask
   link wit, like boolean
     fall false
   link monolith, like boolean
+    fall false
+  link check-only, like boolean
     fall false
 
 # what `emit-program` is asked (work/native/project.tree asks it
@@ -1646,6 +1661,465 @@ task decode-units-emitted, mark private
 
   back make some, rebuilt
 
+# Summary of one incremental per-unit disk emit pass: how many
+# units hit `.base/@term/emit/<target>/`, how many files were
+# written, and how many unchanged files preserved their mtime.
+form unit-disk-emit-summary
+  link target, like text
+  link total-units, like number
+  link cache-hits, like number
+  link cache-misses, like number
+  link written-files, like number
+  link skipped-files, like number
+  link dirty-files, like list, like text
+  link clean-files, like list, like text
+
+# Return `<project-root>/.base/@term/emit/<target>` for storing
+# content-addressed per-unit emitted source artifacts.
+task unit-emit-cache-directory
+  take project-root, like text
+  take target, like text
+  like text
+
+  firm normalized-target, to-lower-case(normalize-cache-target(target))
+  firm emit-base, path-join(path-join(path-join(project-root, '.base'), '@term'), 'emit')
+
+  back path-join(emit-base, normalized-target)
+
+# Resolve the absolute disk cache file path for one unit under
+# `<project-root>/.base/@term/emit/<target>/<shard>/<key>.<ext>`.
+task unit-emit-cache-disk-path
+  take project-root, like text
+  take target, like text
+  take cache-key, like text
+  take extension, like text
+  like text
+
+  firm relative-cache-path
+    unit-emit-cache-relative-path
+      bind target, target
+      bind cache-key, cache-key
+      bind extension, extension
+
+  back path-join(project-root, relative-cache-path)
+
+# Read a cached emitted unit from
+# `<project-root>/.base/@term/emit/<target>/...` or `none` on
+# miss/unreadable file.
+task read-cached-emitted-unit
+  take project-root, like text
+  take target, like text
+  take cache-key, like text
+  take extension, like text
+  like maybe, like text
+
+  firm cache-path
+    unit-emit-cache-disk-path
+      bind project-root, project-root
+      bind target, target
+      bind cache-key, cache-key
+      bind extension, extension
+
+  case not(path-exists(cache-path))
+    back make none
+
+  flex loaded, like maybe, like text
+    make none
+
+  fork
+    mark unsafe
+    firm body, read-whole(cache-path)
+    save loaded, make some, body
+
+  halt take
+    take ignored-read-error
+    save loaded, make none
+
+  back loaded
+
+# Atomically write a content-addressed emitted unit into
+# `<project-root>/.base/@term/emit/<target>/...` only if missing
+# or changed, returning true when a disk write occurred.
+task write-cached-emitted-unit
+  take project-root, like text
+  take target, like text
+  take cache-key, like text
+  take extension, like text
+  take content, like text
+  like boolean
+
+  firm cache-path
+    unit-emit-cache-disk-path
+      bind project-root, project-root
+      bind target, target
+      bind cache-key, cache-key
+      bind extension, extension
+  flex wrote, false
+
+  fork
+    mark unsafe
+    make-folder(directory(cache-path))
+    save wrote, write-text-if-changed-atomic(cache-path, content)
+
+  halt take
+    take ignored-write-error
+    save wrote, false
+
+  back wrote
+
+task emit-file-extension-of, mark private
+  take file-name, like text
+  take target, like text
+  like text
+
+  case ends-with(file-name, '.d.ts')
+    back 'd.ts'
+  case ends-with(file-name, '.mjs')
+    back 'mjs'
+  case ends-with(file-name, '.json')
+    back 'json'
+  case ends-with(file-name, '.rs')
+    back 'rs'
+  case ends-with(file-name, '.swift')
+    back 'swift'
+  case ends-with(file-name, '.kt')
+    back 'kt'
+  case ends-with(file-name, '.txt')
+    back 'txt'
+
+  back unit-emit-extension-for-target(target)
+
+# Sync emitted unit `[relative-name, body]` pairs into
+# `destination-directory` using write-only-if-changed disk IO so
+# unchanged units perform zero writes and preserve Cargo/Node
+# mtimes, while populating the content-addressed per-unit emit
+# cache under `<project-root>/.base/@term/emit/<target>/`.
+task sync-units-to-disk-if-changed
+  take destination-directory, like text
+  take unit-pairs, like list, like list, like text
+  take project-root, like text
+  take target, like text
+  take target-flags, like text
+    fall 'default'
+  take compiler-digest, like text
+    fall ''
+  take populate-emit-cache, like boolean
+    fall true
+  like unit-disk-emit-summary
+
+  make-folder(destination-directory)
+
+  firm normalized-target, to-lower-case(normalize-cache-target(target))
+  flex effective-digest, trim(compiler-digest)
+
+  case is-absent(effective-digest)
+    save effective-digest, safe-unit-version('unit')
+
+  firm allow-cache, and(populate-emit-cache, not(compile-memo-disabled()))
+  flex cache-hits, 0
+  flex cache-misses, 0
+  flex written-files, 0
+  flex skipped-files, 0
+  flex dirty-files, like list, like text
+    make list
+  flex clean-files, like list, like text
+    make list
+
+  walk unit-pairs
+    take pair, like list, like text
+
+    case is-below(pair.length, 2)
+      turn next
+
+    firm relative-name, pair.get(0)
+    firm body, pair.get(1)
+    firm extension, emit-file-extension-of(relative-name, normalized-target)
+
+    case allow-cache
+      firm entry
+        make-unit-emit-cache-entry
+          bind unit-identifier, relative-name
+          bind relative-output-path, relative-name
+          bind interface-hash, hash-key(relative-name)
+          bind body-hash, hash-key(body)
+          bind target, normalized-target
+          bind target-flags, target-flags
+          bind compiler-digest, effective-digest
+          bind extension, extension
+      firm existing
+        read-cached-emitted-unit
+          bind project-root, project-root
+          bind target, normalized-target
+          bind cache-key, entry.cache-key
+          bind extension, extension
+      flex hit-matched, false
+
+      sift existing
+        case some
+          take cached-body
+          save hit-matched, is-equal(cached-body, body)
+        case none
+          save hit-matched, false
+
+      fork
+        case hit-matched
+          save cache-hits, add(cache-hits, 1)
+        miss
+          save cache-misses, add(cache-misses, 1)
+          write-cached-emitted-unit
+            bind project-root, project-root
+            bind target, normalized-target
+            bind cache-key, entry.cache-key
+            bind extension, extension
+            bind content, body
+
+    firm destination-path, path-join(destination-directory, relative-name)
+
+    make-folder(directory(destination-path))
+
+    fork
+      case write-text-if-changed(destination-path, body)
+        save written-files, add(written-files, 1)
+        dirty-files.push(relative-name)
+      miss
+        save skipped-files, add(skipped-files, 1)
+        clean-files.push(relative-name)
+
+  back
+    make unit-disk-emit-summary
+      bind target, normalized-target
+      bind total-units, add(written-files, skipped-files)
+      bind cache-hits, cache-hits
+      bind cache-misses, cache-misses
+      bind written-files, written-files
+      bind skipped-files, skipped-files
+      bind dirty-files, dirty-files
+      bind clean-files, clean-files
+
+task save-emitted-units-to-emit-cache, mark private
+  take project-root, like text
+  take target, like text
+  take manifest-key, like text
+  take units, like units-emitted
+  take target-flags, like text
+  take compiler-digest, like text
+
+  firm normalized-target, to-lower-case(normalize-cache-target(target))
+  flex encoded-files, make-array()
+
+  walk units.files
+    take pair, like list, like text
+
+    case is-below(pair.length, 2)
+      turn next
+
+    firm relative-name, pair.get(0)
+    firm body, pair.get(1)
+    firm extension, emit-file-extension-of(relative-name, normalized-target)
+    firm unit-key
+      compute-unit-emit-cache-key
+        bind unit-identifier, relative-name
+        bind interface-hash, hash-key(relative-name)
+        bind body-hash, hash-key(body)
+        bind target, normalized-target
+        bind target-flags, target-flags
+        bind compiler-digest, compiler-digest
+
+    write-cached-emitted-unit
+      bind project-root, project-root
+      bind target, normalized-target
+      bind cache-key, unit-key
+      bind extension, extension
+      bind content, body
+
+    flex row, make-array()
+    firm name-json, json-text(relative-name)
+    firm key-json, json-text(unit-key)
+    firm extension-json, json-text(extension)
+
+    save row, push-item(row, name-json)
+    save row, push-item(row, key-json)
+    save row, push-item(row, extension-json)
+    save encoded-files, push-item(encoded-files, row)
+
+  flex encoded-edges, make-array()
+
+  walk units.edges
+    take edge, like module-edge
+    flex edge-row, make-array()
+    firm from-json, json-text(edge.from)
+    firm to-json, json-text(edge.to)
+
+    save edge-row, push-item(edge-row, from-json)
+    save edge-row, push-item(edge-row, to-json)
+    save encoded-edges, push-item(encoded-edges, edge-row)
+
+  flex manifest-object, make-object()
+  firm main-json, json-text(units.main)
+
+  save manifest-object
+    json-set
+      bind value, manifest-object
+      bind key, 'main'
+      bind field, main-json
+  save manifest-object
+    json-set
+      bind value, manifest-object
+      bind key, 'files'
+      bind field, encoded-files
+  save manifest-object
+    json-set
+      bind value, manifest-object
+      bind key, 'edges'
+      bind field, encoded-edges
+
+  write-cached-emitted-unit
+    bind project-root, project-root
+    bind target, normalized-target
+    bind cache-key, manifest-key
+    bind extension, 'manifest.json'
+    bind content, json-stringify(manifest-object)
+
+task load-emitted-units-from-emit-cache, mark private
+  take project-root, like text
+  take target, like text
+  take manifest-key, like text
+  like maybe, like units-emitted
+
+  firm normalized-target, to-lower-case(normalize-cache-target(target))
+  firm manifest-raw
+    read-cached-emitted-unit
+      bind project-root, project-root
+      bind target, normalized-target
+      bind cache-key, manifest-key
+      bind extension, 'manifest.json'
+
+  flex raw-text, ''
+
+  sift manifest-raw
+    case some
+      take found-manifest
+      save raw-text, found-manifest
+    case none
+      back make none
+
+  flex parsed-ok, true
+  flex decoded-main, ''
+  flex decoded-files, like list, like list, like text
+    make list
+  flex decoded-edges, like list, like module-edge
+    make list
+
+  fork
+    mark unsafe
+    firm root, json-parse(raw-text)
+
+    case not(json-is-object(root))
+      save parsed-ok, false
+
+    case parsed-ok
+      firm main-node, json-field(root, 'main')
+      firm files-node, json-field(root, 'files')
+
+      fork
+        case and(json-is-text(main-node), is-array(files-node))
+          save decoded-main, json-as-text(main-node)
+
+          firm total, array-size(files-node)
+          flex index, 0
+
+          walk case, and(parsed-ok, is-below(index, total))
+            firm row, array-item(files-node, index)
+
+            fork
+              case and(is-array(row), is-minimum(array-size(row), 3))
+                firm name-node, array-item(row, 0)
+                firm key-node, array-item(row, 1)
+                firm extension-node, array-item(row, 2)
+
+                firm row-types-ok
+                  and
+                    json-is-text(name-node)
+                    json-is-text(key-node)
+                    json-is-text(extension-node)
+
+                fork
+                  case row-types-ok
+                    firm relative-name, json-as-text(name-node)
+                    firm unit-key, json-as-text(key-node)
+                    firm extension, json-as-text(extension-node)
+                    firm cached-body
+                      read-cached-emitted-unit
+                        bind project-root, project-root
+                        bind target, normalized-target
+                        bind cache-key, unit-key
+                        bind extension, extension
+
+                    sift cached-body
+                      case some
+                        take unit-text
+                        flex pair, like list, like text
+                          make list
+
+                        pair.push(relative-name)
+                        pair.push(unit-text)
+                        decoded-files.push(pair)
+                      case none
+                        save parsed-ok, false
+                  miss
+                    save parsed-ok, false
+              miss
+                save parsed-ok, false
+
+            save index, add(index, 1)
+
+          firm edges-node, json-field(root, 'edges')
+
+          case and(parsed-ok, is-array(edges-node))
+            firm edge-total, array-size(edges-node)
+            flex edge-index, 0
+
+            walk case, is-below(edge-index, edge-total)
+              firm edge-row, array-item(edges-node, edge-index)
+
+              case and(is-array(edge-row), is-minimum(array-size(edge-row), 2))
+                firm from-node, array-item(edge-row, 0)
+                firm to-node, array-item(edge-row, 1)
+
+                case and(json-is-text(from-node), json-is-text(to-node))
+                  firm edge-from, json-as-text(from-node)
+                  firm edge-to, json-as-text(to-node)
+
+                  decoded-edges.push
+                    make module-edge
+                      bind from, edge-from
+                      bind to, edge-to
+
+              save edge-index, add(edge-index, 1)
+        miss
+          save parsed-ok, false
+
+  halt take
+    take ignored-cache-error
+    save parsed-ok, false
+
+  firm cache-complete
+    and
+      parsed-ok
+      is-present(decoded-main)
+      is-above(decoded-files.length, 0)
+
+  case not(cache-complete)
+    back make none
+
+  firm restored
+    make units-emitted
+      bind main, decoded-main
+      bind files, decoded-files
+      bind edges, decoded-edges
+
+  back make some, restored
+
 task rewrite-esm-import-line, mark private
   take raw-line, like text
   take marker, like text
@@ -2039,6 +2513,12 @@ task emit-program
       case none
         void
 
+    firm node-source-digest
+      program-closure-digest
+        bind entry-file, file
+        bind entry-text, text
+        bind program, ts-program
+        bind walked-closure, walked-closure
     flex node-known
       like hash
         like text
@@ -2053,11 +2533,46 @@ task emit-program
 
     walked-closure.clear()
 
+    firm node-unit-version, safe-unit-version('unit')
+    firm node-manifest-key
+      hash-key('node-esm-units-v1\n{node-unit-version}\n{file}\n{node-source-digest}')
+    firm use-node-emit-cache, not(compile-memo-disabled())
+
+    case use-node-emit-cache
+      firm cached-node
+        load-emitted-units-from-emit-cache
+          bind project-root, input.root
+          bind target, 'node'
+          bind manifest-key, node-manifest-key
+
+      sift cached-node
+        case some
+          take restored-node-units
+
+          back
+            make emitted
+              bind ok, true
+              bind source, main-source(restored-node-units)
+              bind files, make some, restored-node-units
+              bind errors, make list
+              bind warnings, warnings
+        case none
+          firm node-emit-miss, 0
+
     firm node-units
       emit-node-esm-units
         bind ts-program, ts-program
         bind entry-file, file
         bind semantic-edges, node-edges
+
+    case and(use-node-emit-cache, is-above(node-units.files.length, 0))
+      save-emitted-units-to-emit-cache
+        bind project-root, input.root
+        bind target, 'node'
+        bind manifest-key, node-manifest-key
+        bind units, node-units
+        bind target-flags, 'esm-units'
+        bind compiler-digest, node-unit-version
 
     back
       make emitted
@@ -2117,6 +2632,19 @@ task emit-program
         like units-emitted
 
         case use-disk-cache
+          firm cached-per-unit
+            load-emitted-units-from-emit-cache
+              bind project-root, input.root
+              bind target, env
+              bind manifest-key, disk-key
+
+          sift cached-per-unit
+            case some
+              take per-unit-restored
+              back filter-unit-edges-for-emitted(per-unit-restored, semantic-edges)
+            case none
+              firm per-unit-miss, 0
+
           firm store, unit-disk-store-for(input.root)
 
           sift load-entry(store, 'unit', disk-key)
@@ -2164,6 +2692,13 @@ task emit-program
         case save-to-disk
           firm store, unit-disk-store-for(input.root)
           save-entry(store, 'unit', disk-key, encode-units-emitted(built-units))
+          save-emitted-units-to-emit-cache
+            bind project-root, input.root
+            bind target, env
+            bind manifest-key, disk-key
+            bind units, built-units
+            bind target-flags, format-tag
+            bind compiler-digest, unit-version
 
         back built-units
 
@@ -3257,22 +3792,35 @@ task finish-built, mark private
   take target, like text
   take input, like emit-call-ask
   take started, like number
-  like void
 
   flex fields, make list
 
   fields.push(location(show-path(built.artifact, input.root)))
 
-  firm item, item-of('done', 'step', 'build', target, fields, no-facts())
+  flex step-verb, 'build'
+  flex done-verdict, 'Built {target}'
+
+  case input.check-only
+    save step-verb, 'check'
+    save done-verdict, 'Checked {target}'
+
+  firm item
+    item-of
+      bind glyph, 'done'
+      bind kind, 'step'
+      bind verb, step-verb
+      bind subject, target
+      bind fields, fields
+      bind facts, no-facts()
   save item.duration, subtract(now-instant().to-epoch-milliseconds(), started)
 
   report-typed(item)
 
   fork
-    case not(input.run)
+    case or(not(input.run), input.check-only)
       close-typed-run
         make run-closing
-          bind verdict, 'Built {target}'
+          bind verdict, done-verdict
           bind next, command-line(built.command)
           bind counts, no-tallies()
     miss
@@ -3288,7 +3836,6 @@ task write-units, mark private
   take units, like units-emitted
   take input, like emit-call-ask
   take started, like number
-  like void
 
   flex folder, resolve-path(input.root, given(input.out))
 
@@ -3300,28 +3847,19 @@ task write-units, mark private
     names.push(get(one, 0))
 
   firm count-files, names.length
+  firm sync-summary
+    sync-units-to-disk-if-changed
+      bind destination-directory, folder
+      bind unit-pairs, units.files
+      bind project-root, input.root
+      bind target, input.target
+      bind target-flags, 'units'
+      bind compiler-digest, safe-unit-version('unit')
+      bind populate-emit-cache, true
+  flex changed, sync-summary.written-files
 
-  flex changed, 0
-  flex pairs, like list, like list, like text
-    make list
-
-  walk units.files
-    take one, like list, like text
-    pairs.push(one)
-
-  flex listing, make list
-
-  listing.push('units.txt')
-  listing.push('{join(names, '\n')}\n')
-  pairs.push(listing)
-
-  walk pairs
-    take one, like list, like text
-    flex at, path-join(folder, get(one, 0))
-    make-folder(directory(at))
-
-    case write-text-if-changed(at, get(one, 1))
-      save changed, add(changed, 1)
+  case write-text-if-changed(path-join(folder, 'units.txt'), '{join(names, '\n')}\n')
+    save changed, add(changed, 1)
 
   flex counts, make list
 
@@ -3388,7 +3926,11 @@ task call-native
   # one file per module goes in a folder, and needs a native
   # target (with --out when emitting only; --compile/--run
   # defaults to host/<target>/)
-  firm wants-build, or(input.build, input.run)
+  firm wants-build
+    or
+      input.build
+      input.run
+      input.check-only
   firm monolith-mode, rust-monolith-requested(input.monolith)
   firm effective-units, and(input.units, not(monolith-mode))
   firm auto-rust-units
@@ -3515,6 +4057,7 @@ task build-native-units, mark private
       bind unit-main, units.main
       bind unit-edges, units.edges
       bind monolith, rust-monolith-requested(input.monolith)
+      bind check-only, input.check-only
   flex built, build-native-typed(asked)
 
   case not(built.ok)
@@ -3542,6 +4085,7 @@ task build-native, mark private
       bind entry, given(input.main)
       bind profile, input.profile
       bind monolith, rust-monolith-requested(input.monolith)
+      bind check-only, input.check-only
   flex built, build-native-typed(asked)
 
   case not(built.ok)

@@ -48,8 +48,13 @@ bind smt-node-path, name 'node:path'
 
 bind smt-node-url, name 'node:url'
 
+load @term/base/list
+  find list
+
 load @term/base/text
   find trim-start, name smt-trim-start
+  find trim, name smt-trim
+  find split, name smt-split
   find starts-with, name smt-starts-with
 
 # --- the module's own cell: the solver once opened, its
@@ -330,6 +335,103 @@ task smt-ask-on
   smt-heap-free(solver, at)
   back answer
 
+# Isolate each query on the shared Z3 WASM context by hoisting
+# leading `(set-option ...)` commands outside `(push 1)` /
+# `(pop 1)` (or appending `(reset)` when the script itself
+# calls `(reset)`) so declarations never leak across queries.
+task frame-node-script, mark private
+  take script, like text
+  like text
+
+  firm raw-lines, smt-split(script, '\n')
+  firm raw-count, raw-lines.length
+  flex start-index, 0
+
+  walk case, is-below(start-index, raw-count)
+    firm trimmed-leading, smt-trim(raw-lines.get(start-index))
+    firm is-skippable
+      or
+        is-equal(trimmed-leading, '')
+        smt-starts-with(trimmed-leading, ';')
+    case not(is-skippable)
+      halt
+
+    save start-index, add(start-index, 1)
+
+  firm leading-is-reset
+    and
+      is-below(start-index, raw-count)
+      is-equal(smt-trim(raw-lines.get(start-index)), '(reset)')
+
+  case leading-is-reset
+    save start-index, add(start-index, 1)
+
+  flex body-lines, like list, like text
+    make list
+
+  flex has-inner-reset, false
+  flex cursor, start-index
+
+  walk case, is-below(cursor, raw-count)
+    firm current-line, raw-lines.get(cursor)
+    firm trimmed-current, smt-trim(current-line)
+
+    case is-equal(trimmed-current, '(reset)')
+      save has-inner-reset, true
+
+    body-lines.push(current-line)
+    save cursor, add(cursor, 1)
+
+  case has-inner-reset
+    flex reset-parts, like list, like text
+      make list
+
+    reset-parts.push(body-lines.join('\n'))
+    reset-parts.push('(reset)')
+    back reset-parts.join('\n')
+
+  firm body-count, body-lines.length
+  flex hoisted-options, like list, like text
+    make list
+  flex first-non-option, 0
+
+  walk case, is-below(first-non-option, body-count)
+    firm trimmed-line, smt-trim(body-lines.get(first-non-option))
+    firm is-option-prefix
+      or
+        is-absent(trimmed-line)
+        smt-starts-with(trimmed-line, ';')
+        smt-starts-with(trimmed-line, '(set-option ')
+
+    case not(is-option-prefix)
+      halt
+
+    case smt-starts-with(trimmed-line, '(set-option ')
+      hoisted-options.push(trimmed-line)
+
+    save first-non-option, add(first-non-option, 1)
+
+  flex inner-lines, like list, like text
+    make list
+  flex inner-cursor, first-non-option
+
+  walk case, is-below(inner-cursor, body-count)
+    inner-lines.push(body-lines.get(inner-cursor))
+    save inner-cursor, add(inner-cursor, 1)
+
+  flex assembled, like list, like text
+    make list
+
+  walk hoisted-options
+    take option-line
+    assembled.push(option-line)
+
+  assembled.push('(push 1)')
+  assembled.push(inner-lines.join('\n'))
+  assembled.push('(pop 1)')
+
+  back assembled.join('\n')
+
 # one call, on its turn: an answer whose first line is an error
 # is asked once more on a fresh context
 task smt-evaluate-now
@@ -338,15 +440,24 @@ task smt-evaluate-now
   take script, like text
   like text
 
+  firm framed, frame-node-script(script)
   firm solver, smt-solver()
   firm context, smt-context-held(smt-cell, solver)
-  flex answer, smt-ask-on(solver, context, script)
+  flex answer
+    smt-ask-on
+      bind solver, solver
+      bind context, context
+      bind script, framed
 
   case not(smt-starts-with(smt-trim-start(answer), '(error'))
     back answer
 
   firm renewed, smt-context-renew(smt-cell, solver)
-  back smt-ask-on(solver, renewed, script)
+  back
+    smt-ask-on
+      bind solver, solver
+      bind context, renewed
+      bind script, framed
 
 # Z3's answer to one SMT-LIB2 script, one call at a time. The
 # turn is taken before the first wait, so calls run in the order

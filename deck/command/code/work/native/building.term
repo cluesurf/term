@@ -48,6 +48,16 @@ load @term/base/ordering
 load @term/base/maybe
   find maybe
 
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find parse, name building-json-parse
+  find get-field, name building-json-field
+  find is-object, name building-json-is-object
+  find is-text, name building-json-is-text
+  find as-text, name building-json-as-text
+
 load @term/base/text
   find trim
   find contains, name text-holds
@@ -294,6 +304,12 @@ form native-build-ask
     fall make list
   link monolith, like boolean
     fall false
+  link check-only, like boolean
+    fall false
+  link dirty-crates, like list, like text
+    fall make list
+  link message-format, like text
+    fall ''
 
 form rust-build-ask
   link source, like text
@@ -1536,19 +1552,29 @@ task write-rust-runtime-crate, mark private
   take manifest, like text
   take lib-source, like text
   take atomic, like boolean
-  like void
+  like boolean
 
   firm src-dir, path-join(runtime-dir, 'src')
 
   make-folder(src-dir)
 
+  flex changed, false
+
   fork
     case atomic
-      write-text-if-changed-atomic(path-join(runtime-dir, 'Cargo.toml'), manifest)
-      write-text-if-changed-atomic(path-join(src-dir, 'lib.rs'), lib-source)
+      case write-text-if-changed-atomic(path-join(runtime-dir, 'Cargo.toml'), manifest)
+        save changed, true
+
+      case write-text-if-changed-atomic(path-join(src-dir, 'lib.rs'), lib-source)
+        save changed, true
     miss
-      write-text-if-changed(path-join(runtime-dir, 'Cargo.toml'), manifest)
-      write-text-if-changed(path-join(src-dir, 'lib.rs'), lib-source)
+      case write-text-if-changed(path-join(runtime-dir, 'Cargo.toml'), manifest)
+        save changed, true
+
+      case write-text-if-changed(path-join(src-dir, 'lib.rs'), lib-source)
+        save changed, true
+
+  back changed
 
 task compare-unit-file-pair, mark private
   take left, like list, like text
@@ -2868,6 +2894,406 @@ task prepare-rust-multi-crate-plan
       bind main-suffix, main-suffix
       bind target-crate-count, effective-crate-target
 
+# Planned `cargo check -p <crate> --message-format=json`
+# command for fast per-crate Rust smoke verification without
+# LLVM codegen or binary linking.
+form cargo-check-plan
+  link workspace-directory, like text
+  link crates, like list, like text
+  link arguments, like list, like text
+  link message-format, like text
+  link check-all-workspace, like boolean
+
+# One structured compiler diagnostic parsed from
+# `cargo check --message-format=json`.
+form cargo-check-diagnostic
+  link crate-name, like text
+  link level, like text
+  link code, like text
+  link message, like text
+  link rendered, like text
+
+# Result of running `cargo check` across dirty workspace crates.
+form cargo-check-outcome
+  link ok, like boolean
+  link command, like list, like text
+  link crates-checked, like list, like text
+  link diagnostics, like list, like cargo-check-diagnostic
+  link summary, like text
+
+# Map dirty emitted module file names onto their owning Rust SCC
+# crate names in O(N) time, optionally including direct/transitive
+# dependent crates in topological order.
+task resolve-dirty-crates-for-check
+  take components, like list, like rust-scc-crate
+  take dirty-module-files, like list, like text
+  take explicit-crates, like list, like text
+    fall make list
+  take root-binary-name, like text
+    fall ''
+  take include-dependents, like boolean
+    fall false
+  like list, like text
+
+  flex crate-by-file
+    like hash
+      like text
+      like text
+    make hash
+  flex ordered-components, sort-scc-crates(components)
+
+  walk ordered-components
+    take component
+
+    walk component.modules
+      take module-name
+
+      crate-by-file.set(module-name, component.name)
+
+    walk component.files
+      take file-entry
+
+      crate-by-file.set(file-entry.name, component.name)
+
+  flex dirty-set
+    like hash
+      like text
+      like boolean
+    make hash
+  flex selected, like list, like text
+    make list
+
+  walk explicit-crates
+    take explicit-name
+    firm cleaned, trim(explicit-name)
+    firm should-add, and(is-present(cleaned), not(dirty-set.has(cleaned)))
+
+    case should-add
+      dirty-set.set(cleaned, true)
+      selected.push(cleaned)
+
+  walk dirty-module-files
+    take module-file
+    firm cleaned-file, trim(module-file)
+
+    case crate-by-file.has(cleaned-file)
+      firm owner-crate, crate-by-file.get(cleaned-file)
+
+      case not(dirty-set.has(owner-crate))
+        dirty-set.set(owner-crate, true)
+        selected.push(owner-crate)
+
+  case and(include-dependents, is-above(selected.length, 0))
+    flex changed, true
+
+    walk case, changed
+      save changed, false
+
+      walk ordered-components
+        take component
+
+        case not(dirty-set.has(component.name))
+          flex depends-on-dirty, false
+
+          walk component.dependencies
+            take dependency-crate
+
+            case dirty-set.has(dependency-crate)
+              save depends-on-dirty, true
+
+          case depends-on-dirty
+            dirty-set.set(component.name, true)
+            selected.push(component.name)
+            save changed, true
+
+  case and(is-maximum(selected.length, 0), is-present(trim(root-binary-name)))
+    selected.push(trim(root-binary-name))
+
+  back sort(selected, from-texts)
+
+# Plan the exact `cargo check -p <crate> --message-format=json`
+# command line for verifying dirty crates without LLVM codegen
+# or linking.
+task plan-cargo-check-command
+  take workspace-directory, like text
+  take crates, like list, like text
+  take profile, like text
+    fall 'dev'
+  take target-directory, like text
+    fall ''
+  take target-triple, like text
+    fall ''
+  take locked, like boolean
+    fall false
+  take message-format, like text
+    fall 'json'
+  like cargo-check-plan
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex unique-crates, like list, like text
+    make list
+
+  walk sort(crates, from-texts)
+    take crate-name
+    firm cleaned, trim(crate-name)
+    firm add-crate, and(is-present(cleaned), not(seen.has(cleaned)))
+
+    case add-crate
+      seen.set(cleaned, true)
+      unique-crates.push(cleaned)
+
+  flex effective-format, trim(message-format)
+
+  case is-absent(effective-format)
+    save effective-format, 'json'
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('check')
+
+  flex check-all-workspace, is-maximum(unique-crates.length, 0)
+
+  fork
+    case check-all-workspace
+      arguments.push('--workspace')
+    miss
+      walk unique-crates
+        take crate-name
+
+        arguments.push('-p')
+        arguments.push(crate-name)
+
+  firm cleaned-profile, trim(profile)
+
+  sift cleaned-profile
+    case 'standard'
+      arguments.push('--profile')
+      arguments.push('standard')
+    case 'release'
+      arguments.push('--release')
+    case 'distro'
+      arguments.push('--release')
+    miss
+      firm keep-dev-default, 0
+
+  firm cleaned-target-directory, trim(target-directory)
+
+  case is-present(cleaned-target-directory)
+    arguments.push('--target-dir')
+    arguments.push(cleaned-target-directory)
+
+  case locked
+    arguments.push('--locked')
+
+  firm cleaned-triple, trim(target-triple)
+
+  case is-present(cleaned-triple)
+    arguments.push('--target')
+    arguments.push(cleaned-triple)
+
+  arguments.push('--message-format={effective-format}')
+
+  back
+    make cargo-check-plan
+      bind workspace-directory, workspace-directory
+      bind crates, unique-crates
+      bind arguments, arguments
+      bind message-format, effective-format
+      bind check-all-workspace, check-all-workspace
+
+# Parse compiler error diagnostics emitted by
+# `cargo check --message-format=json` (one JSON object per line).
+task parse-cargo-check-json-diagnostics
+  take raw-output, like text
+  like list, like cargo-check-diagnostic
+
+  flex parsed-diagnostics, like list, like cargo-check-diagnostic
+    make list
+
+  case is-absent(trim(raw-output))
+    back parsed-diagnostics
+
+  walk split(raw-output, '\n')
+    take raw-line
+    firm trimmed-line, trim(raw-line)
+
+    case not(starts-with(trimmed-line, '\{'))
+      turn next
+
+    fork
+      mark unsafe
+      firm record, building-json-parse(trimmed-line)
+
+      case building-json-is-object(record)
+        firm reason-node, building-json-field(record, 'reason')
+
+        case building-json-is-text(reason-node)
+          firm reason-text, building-json-as-text(reason-node)
+
+          case is-equal(reason-text, 'compiler-message')
+            firm message-node, building-json-field(record, 'message')
+
+            case building-json-is-object(message-node)
+              firm level-node, building-json-field(message-node, 'level')
+              flex level-text, ''
+
+              case building-json-is-text(level-node)
+                save level-text, building-json-as-text(level-node)
+
+              case is-equal(level-text, 'error')
+                flex crate-name, ''
+                firm target-node, building-json-field(record, 'target')
+
+                case building-json-is-object(target-node)
+                  firm target-name-node, building-json-field(target-node, 'name')
+
+                  case building-json-is-text(target-name-node)
+                    save crate-name, building-json-as-text(target-name-node)
+
+                flex code-text, ''
+                firm code-node, building-json-field(message-node, 'code')
+
+                case building-json-is-object(code-node)
+                  firm inner-code-node, building-json-field(code-node, 'code')
+
+                  case building-json-is-text(inner-code-node)
+                    save code-text, building-json-as-text(inner-code-node)
+
+                flex message-text, ''
+                firm body-node, building-json-field(message-node, 'message')
+
+                case building-json-is-text(body-node)
+                  save message-text, building-json-as-text(body-node)
+
+                flex rendered-text, message-text
+                firm rendered-node, building-json-field(message-node, 'rendered')
+
+                case building-json-is-text(rendered-node)
+                  firm candidate-rendered, trim(building-json-as-text(rendered-node))
+
+                  case is-present(candidate-rendered)
+                    save rendered-text, candidate-rendered
+
+                parsed-diagnostics.push
+                  make cargo-check-diagnostic
+                    bind crate-name, crate-name
+                    bind level, level-text
+                    bind code, code-text
+                    bind message, message-text
+                    bind rendered, rendered-text
+
+    halt take
+      take ignored-parse-problem
+      firm skip-invalid-line, 0
+
+  back parsed-diagnostics
+
+# Run fast `cargo check -p <crate> --message-format=json` across
+# dirty crates in an emitted multi-crate Cargo workspace (zero
+# LLVM codegen, zero binary link).
+task cargo-check-dirty-crates
+  take workspace-directory, like text
+  take dirty-crates, like list, like text
+  take profile, like text
+    fall 'dev'
+  take target-directory, like text
+    fall ''
+  take target-triple, like text
+    fall ''
+  take locked, like boolean
+    fall false
+  take message-format, like text
+    fall 'json'
+  like cargo-check-outcome
+
+  firm plan
+    plan-cargo-check-command
+      bind workspace-directory, workspace-directory
+      bind crates, dirty-crates
+      bind profile, profile
+      bind target-directory, target-directory
+      bind target-triple, target-triple
+      bind locked, locked
+      bind message-format, message-format
+  flex full-command, like list, like text
+    make list
+
+  full-command.push('cargo')
+
+  walk plan.arguments
+    take argument
+
+    full-command.push(argument)
+
+  flex exit-code, 1
+  flex raw-stdout, ''
+  flex raw-stderr, ''
+  flex launch-error, ''
+
+  fork
+    mark unsafe
+    firm ran
+      run-wait
+        bind command, 'cargo'
+        bind argument-list, plan.arguments
+        bind input, ''
+        bind directory, workspace-directory
+
+    save exit-code, ran.code
+    save raw-stdout, bytes-to-text(ran.output)
+    save raw-stderr, bytes-to-text(ran.error)
+
+  halt take
+    take problem
+    save launch-error, raised-message(problem)
+
+  firm diagnostics, parse-cargo-check-json-diagnostics(raw-stdout)
+
+  case and(is-equal(exit-code, 0), is-absent(launch-error))
+    back
+      make cargo-check-outcome
+        bind ok, true
+        bind command, full-command
+        bind crates-checked, plan.crates
+        bind diagnostics, diagnostics
+        bind summary, ''
+
+  flex summary-parts, like list, like text
+    make list
+
+  walk diagnostics
+    take entry
+
+    case is-present(entry.rendered)
+      summary-parts.push(entry.rendered)
+
+  flex summary, ''
+
+  fork
+    case is-above(summary-parts.length, 0)
+      save summary, unit-slice(join(summary-parts, '\n'), 4000)
+    case is-present(launch-error)
+      save summary, errors-of(launch-error)
+    case is-present(trim(raw-stderr))
+      save summary, errors-of(raw-stderr)
+    case is-present(trim(raw-stdout))
+      save summary, errors-of(raw-stdout)
+    miss
+      save summary, 'cargo check exited with status {exit-code}'
+
+  back
+    make cargo-check-outcome
+      bind ok, false
+      bind command, full-command
+      bind crates-checked, plan.crates
+      bind diagnostics, diagnostics
+      bind summary, summary
+
 task building-is-directory-kind, mark private
   take kind, like entry-kind
   like boolean
@@ -4030,6 +4456,14 @@ task build-native-typed
 
           firm dep-lines, lean-crates(crates)
           flex workspace-section, ''
+          flex written-dirty-crates, like list, like text
+            make list
+          flex written-dirty-seen
+            like hash
+              like text
+              like boolean
+            make hash
+          flex runtime-or-shims-dirty, false
 
           fork test, use-workspace-runtime
             hold
@@ -4076,11 +4510,15 @@ task build-native-typed
                           firm runtime-dir
                             path-join(effective-target-dir, 'term-runtime')
 
-                          write-rust-runtime-crate
-                            bind runtime-dir, runtime-dir
-                            bind manifest, multi-layout.runtime-manifest
-                            bind lib-source, multi-layout.runtime-lib
-                            bind atomic, true
+                          firm runtime-changed
+                            write-rust-runtime-crate
+                              bind runtime-dir, runtime-dir
+                              bind manifest, multi-layout.runtime-manifest
+                              bind lib-source, multi-layout.runtime-lib
+                              bind atomic, true
+
+                          case runtime-changed
+                            save runtime-or-shims-dirty, true
 
                           save runtime-relative-path, toml-path(runtime-dir)
                           save shims-runtime-path, toml-path(runtime-dir)
@@ -4089,11 +4527,16 @@ task build-native-typed
                         miss
                           firm runtime-dir, path-join(project, 'term_runtime')
 
-                          write-rust-runtime-crate
-                            bind runtime-dir, runtime-dir
-                            bind manifest, multi-layout.runtime-manifest
-                            bind lib-source, multi-layout.runtime-lib
-                            bind atomic, false
+                          firm runtime-changed
+                            write-rust-runtime-crate
+                              bind runtime-dir, runtime-dir
+                              bind manifest, multi-layout.runtime-manifest
+                              bind lib-source, multi-layout.runtime-lib
+                              bind atomic, false
+
+                          case runtime-changed
+                            save runtime-or-shims-dirty, true
+
                           dep-lines.push 'term_runtime = \{ path = "term_runtime" \}'
 
                     firm uses-shims, shim-split.has-shims
@@ -4113,11 +4556,16 @@ task build-native-typed
                           bind uses-runtime, multi-layout.uses-runtime-crate
                           bind shims-source, shim-split.shims-source
 
-                      write-rust-runtime-crate
-                        bind runtime-dir, shims-dir
-                        bind manifest, shims-manifest
-                        bind lib-source, shims-lib
-                        bind atomic, false
+                      firm shims-changed
+                        write-rust-runtime-crate
+                          bind runtime-dir, shims-dir
+                          bind manifest, shims-manifest
+                          bind lib-source, shims-lib
+                          bind atomic, false
+
+                      case shims-changed
+                        save runtime-or-shims-dirty, true
+
                       dep-lines.push 'term_shims = \{ path = "term_shims" \}'
 
                     firm sorted-crates, sort-scc-crates(multi-layout.crates)
@@ -4175,19 +4623,26 @@ task build-native-typed
                           '{component-lib-source}\n{raise-codec-data-bridge()}\n'
                         save emitted-raise-bridge, true
 
-                      write-text-if-changed
-                        path-join(crate-directory, 'Cargo.toml')
-                        member-manifest
-                      write-text-if-changed
-                        path-join(crate-source-directory, 'lib.rs')
-                        component-lib-source
+                      flex crate-dirty, false
+
+                      case write-text-if-changed(path-join(crate-directory, 'Cargo.toml'), member-manifest)
+                        save crate-dirty, true
+
+                      case write-text-if-changed(path-join(crate-source-directory, 'lib.rs'), component-lib-source)
+                        save crate-dirty, true
 
                       walk component.files
                         take module-entry, like file-text
                         firm module-disk-path
                           path-join(crate-source-directory, module-entry.name)
                         make-folder(path-directory(module-disk-path))
-                        write-text-if-changed(module-disk-path, module-entry.text)
+
+                        case write-text-if-changed(module-disk-path, module-entry.text)
+                          save crate-dirty, true
+
+                      case and(crate-dirty, not(written-dirty-seen.has(component.name)))
+                        written-dirty-seen.set(component.name, true)
+                        written-dirty-crates.push(component.name)
 
                       dep-lines.push '{component.name} = \{ path = "{component.path}" \}'
 
@@ -4245,8 +4700,12 @@ task build-native-typed
                       main-rebuilt.push(main-entry-code)
                       save final-main-source, '{join(main-rebuilt, '\n\n')}\n'
 
-                    write-text-if-changed path-join(source-dir, 'main.rs')
-                      final-main-source
+                    firm main-changed
+                      write-text-if-changed(path-join(source-dir, 'main.rs'), final-main-source)
+
+                    case and(main-changed, not(written-dirty-seen.has(binary)))
+                      written-dirty-seen.set(binary, true)
+                      written-dirty-crates.push(binary)
 
                     flex workspace-crate-count, sorted-crates.length
 
@@ -4361,10 +4820,51 @@ task build-native-typed
 
           pin-cargo-project(project, profile, emit-only)
 
-          fork test, emit-only
-            hold
-              flex none-to-run, make list
-              back built-ok(none-to-run, project)
+          case emit-only
+            flex none-to-run, make list
+            back built-ok(none-to-run, project)
+
+          firm check-only-mode
+            or
+              input.check-only
+              cargo-flag-enabled('TERM_CARGO_CHECK_ONLY')
+
+          case check-only-mode
+            flex crates-to-check, like list, like text
+              make list
+
+            fork
+              case is-above(input.dirty-crates.length, 0)
+                save crates-to-check, input.dirty-crates
+              case and(is-above(written-dirty-crates.length, 0), not(runtime-or-shims-dirty))
+                save crates-to-check, written-dirty-crates
+              miss
+                crates-to-check.push(binary)
+
+            flex check-profile, 'dev'
+
+            case is-present(trim(input.profile))
+              save check-profile, profile
+
+            flex check-target-dir, ''
+
+            case is-unequal(effective-target-dir, project-target-dir)
+              save check-target-dir, effective-target-dir
+
+            firm checked
+              cargo-check-dirty-crates
+                bind workspace-directory, project
+                bind dirty-crates, crates-to-check
+                bind profile, check-profile
+                bind target-directory, check-target-dir
+                bind target-triple, triple
+                bind locked, locked-mode
+                bind message-format, input.message-format
+
+            case not(checked.ok)
+              back refused-build(checked.summary)
+
+            back built-ok(checked.command, project)
 
           flex cargo-args, make list
           cargo-args.push('build')
@@ -4526,6 +5026,40 @@ task build-native-typed
       walk rustc-host-flags.rustc-args
         take rustc-link-arg
         args.push(rustc-link-arg)
+
+      firm rustc-check-only
+        or
+          input.check-only
+          cargo-flag-enabled('TERM_CARGO_CHECK_ONLY')
+
+      case rustc-check-only
+        firm metadata-output, '{stem}.rmeta'
+
+        args.push('--emit=metadata')
+        args.push('-o')
+        args.push(metadata-output)
+        args.push(rust-entry-file)
+
+        firm metadata-failed
+          run-tool
+            bind command, 'rustc'
+            bind args, args
+            bind cwd, ''
+
+        case is-present(metadata-failed)
+          back refused-build(metadata-failed)
+
+        flex check-command, like list, like text
+          make list
+
+        check-command.push('rustc')
+
+        walk args
+          take argument
+
+          check-command.push(argument)
+
+        back built-ok(check-command, metadata-output)
 
       args.push('-o')
       args.push(tmp-bin)
