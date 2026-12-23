@@ -111,6 +111,7 @@ load @term/compiler/compile/node
   find statement-branch
   find match-case
   find exception-arm
+  find catch-clause
   find map-entry
 
 load @term/compiler/compile/type-text
@@ -515,13 +516,18 @@ task hands-back
           back true
       case guard
         take body, name guard-body
-        take catch, name guard-catch
+        take catches, name guard-catches
+        take finally, name guard-finally
         case hands-back(guard-body, name)
           back true
-        sift guard-catch
+        walk guard-catches
+          take guard-handler
+          case hands-back(guard-handler.body, name)
+            back true
+        sift guard-finally
           case some
-            take guard-handler
-            case hands-back(guard-handler.body, name)
+            take guard-finally-body
+            case hands-back(guard-finally-body, name)
               back true
           case none
             flex nothing, 0
@@ -646,7 +652,11 @@ task check-statement-at
       flex thrown-found, infer-expression(st, thrown-value, env)
       save node.value, thrown-found.node
       case is-raised-again(node)
-        check-again(st, thrown-found.type, thrown-span)
+        check-again
+          bind st, st
+          bind thrown-node, thrown-found.node
+          bind given, thrown-found.type
+          bind at, thrown-span
       back node
     case break
       take label, name break-label
@@ -697,6 +707,7 @@ task is-raised-again
 # caught value as a fresh variable (fresh-type-or-exception), which passes
 task check-again
   take st, like infer-state
+  take thrown-node, like expression
   take given, like type
   take at, like span
 
@@ -705,13 +716,20 @@ task check-again
   flex held, resolve-held(st, given)
   flex caught, false
 
-  sift held
-    case named
-      take name, name held-name
-      save caught, is-equal(held-name, 'exception')
+  sift thrown-node
     case variable
-      save caught, not(st.records.has('exception'))
+      take name, name thrown-name
+      case st.caught-raises.has(thrown-name)
+        save caught, true
     miss flex nothing, 0
+  case not(caught)
+    sift held
+      case named
+        take name, name held-name
+        save caught, is-equal(held-name, 'exception')
+      case variable
+        save caught, not(st.records.has('exception'))
+      miss flex nothing, 0
   case not(caught)
     say-hinted st
       make type-mismatch
@@ -6036,13 +6054,18 @@ task assigns-path
             turn next
       case guard
         take body, name guarded-body
-        take catch, name guarded-catch
+        take catches, name guarded-catches
+        take finally, name guarded-finally
         case assigns-path(guarded-body, path)
           back true
-        sift guarded-catch
+        walk guarded-catches
+          take handler
+          case assigns-path(handler.body, path)
+            back true
+        sift guarded-finally
           case some
-            take handler
-            case assigns-path(handler.body, path)
+            take finally-body
+            case assigns-path(finally-body, path)
               back true
           case none
             turn next
@@ -6438,6 +6461,115 @@ task check-if
 # gathered at the first guard met) is
 # kept by the name it is caught as, so a `sift` over it is held exhaustive against
 # exactly that
+# find any `back` (`return`) inside a `hook end` (`finally`) block, walking nested
+# control flow and stopping at nested function definitions (closures live in
+# expressions and are not entered)
+task find-return-in-finally
+  take statements, like list, like statement
+
+  like maybe, like span
+
+  mark private
+  mark roam
+
+  walk statements
+    take one
+    sift one
+      case return
+        take span, name return-span
+        back make some, return-span
+      case if
+        take branches
+        take otherwise
+        walk branches
+          take branch
+          sift find-return-in-finally(branch.body)
+            case some
+              take found
+              back make some, found
+            case none
+              flex nothing, 0
+        sift otherwise
+          case some
+            take rest
+            sift find-return-in-finally(rest)
+              case some
+                take found
+                back make some, found
+              case none
+                flex nothing, 0
+          case none
+            flex nothing, 0
+      case match
+        take cases
+        take otherwise
+        walk cases
+          take arm
+          sift find-return-in-finally(arm.body)
+            case some
+              take found
+              back make some, found
+            case none
+              flex nothing, 0
+        sift otherwise
+          case some
+            take rest
+            sift find-return-in-finally(rest)
+              case some
+                take found
+                back make some, found
+              case none
+                flex nothing, 0
+          case none
+            flex nothing, 0
+      case while
+        take body
+        sift find-return-in-finally(body)
+          case some
+            take found
+            back make some, found
+          case none
+            flex nothing, 0
+      case for-each
+        take body
+        sift find-return-in-finally(body)
+          case some
+            take found
+            back make some, found
+          case none
+            flex nothing, 0
+      case guard
+        take body
+        take catches
+        take finally
+        sift find-return-in-finally(body)
+          case some
+            take found
+            back make some, found
+          case none
+            flex nothing, 0
+        walk catches
+          take clause
+          sift find-return-in-finally(clause.body)
+            case some
+              take found
+              back make some, found
+            case none
+              flex nothing, 0
+        sift finally
+          case some
+            take nested-finally
+            sift find-return-in-finally(nested-finally)
+              case some
+                take found
+                back make some, found
+              case none
+                flex nothing, 0
+          case none
+            flex nothing, 0
+      miss flex nothing, 0
+  back make none
+
 task check-guard
   take st, like infer-state
   take node, like statement
@@ -6455,43 +6587,170 @@ task check-guard
   sift node
     case guard
       take body, name guarded-body
-      take catch, name guarded-catch
-      flex body-checked, check-body-at(st, guarded-body, env, result, in-tail)
-      save node.body, body-checked
-      sift guarded-catch
+      take catches, name guarded-catches
+      take finally, name guarded-finally
+      flex has-finally, false
+      sift guarded-finally
         case some
-          take handler
-          flex handler-undo, like list, like env-undo-entry
-            make list
-          firm handler-local-mark, st.local-keys.length
-          flex caught-type, fresh-type-or-exception(st)
-          scoped-env-set(env, handler-undo, handler.name, plain-scheme(st, caught-type))
-          push-local-key(st, handler.name)
-          flex raises, program-raises-of(st)
-          # the set is the caught name's only inside its handler (item
-          # term-self-host-001-1892): a value of the same
-          # name met later, such as another task's parameter, was held to this
-          # guard's set, so a `fork case` over a
-          # `take problem` in a second file was refused for a form only this guard
-          # could not raise. An enclosing
-          # handler's set of the same name comes back after
-          flex caught-name, handler.name
-          flex had-caught, st.caught-raises.has(caught-name)
-          flex outer-caught, make list
+          save has-finally, true
+        case none
+          flex nothing, 0
+      firm inner-in-tail, and(in-tail, not(has-finally))
+      flex body-checked
+        check-body-at
+          bind st, st
+          bind body, guarded-body
+          bind env, env
+          bind result, result
+          bind in-tail, inner-in-tail
+      save node.body, body-checked
+      flex raises, program-raises-of(st)
+      flex remaining-raises, body-raises(body-checked, raises)
+      flex seen-types, make hash
+      flex saw-catch-all, false
+      flex checked-catches, like list, like catch-clause
+        make list
+      walk guarded-catches
+        take handler
+        flex handler-undo, like list, like env-undo-entry
+          make list
+        firm handler-local-mark, st.local-keys.length
+        flex caught-type, fresh-type-or-exception(st)
+        flex caught-raises-list, remaining-raises
+        flex identity-text, ''
+        sift handler.type
+          case some
+            take raw-type
+            flex no-generics, make hash
+            flex resolved-type
+              seed-given-type
+                bind st, st
+                bind given, raw-type
+                bind generics, no-generics
+            flex label, ''
+            sift raw-type
+              case named
+                take name, name raw-name
+                save label, raw-name
+              miss flex nothing, 0
+            fork
+              case is-equal(label, 'exception')
+                case saw-catch-all
+                  say-hinted st
+                    make unexpected-node
+                    handler.span
+                    'unreachable `hook halt`: a catch-all `hook halt` already handles every remaining halt before this clause'
+                    'move specific typed `hook halt` clauses above the catch-all clause, or remove this clause'
+                save saw-catch-all, true
+                save caught-type, fresh-type-or-exception(st)
+                save identity-text, ''
+                save caught-raises-list, remaining-raises
+              case is-present(label)
+                case saw-catch-all
+                  say-hinted st
+                    make unexpected-node
+                    handler.span
+                    'unreachable `hook halt`: a catch-all `hook halt` already handles every remaining halt before this clause'
+                    'move specific typed `hook halt` clauses above the catch-all clause, or remove this clause'
+                case seen-types.has(label)
+                  say-hinted st
+                    make duplicate-definition
+                    handler.span
+                    'duplicate `hook halt` for `{label}`: an earlier clause in this `risk` block already catches `{label}`'
+                    'merge the handling into the first `hook halt` for `{label}` or remove the duplicate'
+                save seen-types.{label}, true
+                save identity-text, caught-identity-of(st, label)
+                fork
+                  case or(st.records.has(label), st.enums.has(label))
+                    save caught-type, resolved-type
+                  case or(is-equal(label, 'failure'), is-equal(label, 'defect'))
+                    save caught-type, fresh-type-or-exception(st)
+                  miss
+                    save caught-type, resolved-type
+                flex one-raise, make list
+                one-raise.push(label)
+                save caught-raises-list, one-raise
+                flex next-remaining, make list
+                walk remaining-raises
+                  take raised-name
+                  case is-unequal(raised-name, label)
+                    next-remaining.push(raised-name)
+                save remaining-raises, next-remaining
+              miss
+                case saw-catch-all
+                  say-hinted st
+                    make unexpected-node
+                    handler.span
+                    'unreachable `hook halt`: a catch-all `hook halt` already handles every remaining halt before this clause'
+                    'move specific typed `hook halt` clauses above the catch-all clause, or remove this clause'
+                say-hinted st
+                  make type-mismatch
+                  handler.span
+                  'a typed `hook halt` expects an exception form name, not {show-type(resolved-type)}'
+                  'write `take error, like <form>` with an exception form name, or omit `like` to catch any halt'
+                save caught-type, resolved-type
+                save identity-text, ''
+          case none
+            case saw-catch-all
+              say-hinted st
+                make unexpected-node
+                handler.span
+                'unreachable `hook halt`: a catch-all `hook halt` already handles every remaining halt before this clause'
+                'move specific typed `hook halt` clauses above the catch-all clause, or remove this clause'
+            save saw-catch-all, true
+            save caught-type, fresh-type-or-exception(st)
+            save identity-text, ''
+            save caught-raises-list, remaining-raises
+        flex caught-name, handler.name
+        flex had-caught, false
+        flex outer-caught, make list
+        case is-present(caught-name)
+          scoped-env-set(env, handler-undo, caught-name, plain-scheme(st, caught-type))
+          push-local-key(st, caught-name)
+          save had-caught, st.caught-raises.has(caught-name)
           case had-caught
             save outer-caught, st.caught-raises.get(caught-name)
-          save st.caught-raises.{caught-name}, body-raises(body-checked, raises)
-          flex handler-checked
-            check-body-at(st, handler.body, env, result, in-tail)
-          restore-env-undo(env, handler-undo)
-          restore-local-keys(st, handler-local-mark)
+          save st.caught-raises.{caught-name}, caught-raises-list
+        flex handler-checked
+          check-body-at
+            bind st, st
+            bind body, handler.body
+            bind env, env
+            bind result, result
+            bind in-tail, inner-in-tail
+        restore-env-undo(env, handler-undo)
+        restore-local-keys(st, handler-local-mark)
+        case is-present(caught-name)
           fork
             case had-caught
               save st.caught-raises.{caught-name}, outer-caught
             miss
               st.caught-raises.delete(caught-name)
-          save handler.body, handler-checked
-          save node.catch, make some, handler
+        save handler.body, handler-checked
+        save handler.identity, identity-text
+        checked-catches.push(handler)
+      save node.catches, checked-catches
+      sift guarded-finally
+        case some
+          take finally-body
+          sift find-return-in-finally(finally-body)
+            case some
+              take return-span
+              say-hinted st
+                make unexpected-node
+                return-span
+                '`back` is not allowed inside `hook end`: returning from a cleanup block discards any active return value or halt'
+                'compute the result before `hook end`, or store it in a `flex` variable instead'
+            case none
+              flex nothing, 0
+          flex finally-checked
+            check-body-at
+              bind st, st
+              bind body, finally-body
+              bind env, env
+              bind result, result
+              bind in-tail, false
+          save node.finally, make some, finally-checked
         case none
           flex nothing, 0
       back node
@@ -8131,10 +8390,14 @@ task body-returns-value
       case guard
         case body-returns-value(body)
           back true
-        sift catch
+        walk catches
+          take catch-clause
+          case body-returns-value(catch-clause.body)
+            back true
+        sift finally
           case some
-            take catch-clause
-            case body-returns-value(catch-clause.body)
+            take finally-body
+            case body-returns-value(finally-body)
               back true
           case none
             flex nothing, 0
@@ -11060,13 +11323,18 @@ task closure-returns-or-throws
           back true
       case guard
         take body
-        take catch
+        take catches
+        take finally
         case closure-returns-or-throws(body)
           back true
-        sift catch
+        walk catches
+          take clause
+          case closure-returns-or-throws(clause.body)
+            back true
+        sift finally
           case some
-            take clause
-            case closure-returns-or-throws(clause.body)
+            take finally-body
+            case closure-returns-or-throws(finally-body)
               back true
           case none
             turn next

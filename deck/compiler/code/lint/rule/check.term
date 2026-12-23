@@ -26,6 +26,10 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/ordering
+  find ordering
+  find from-numbers
+
 load @term/base/hash
   find hash
   find keys
@@ -144,6 +148,7 @@ load ./surface-syntax-check
   find check-no-shell-hacks
   find check-no-abbreviated-name
   find check-prefer-compact-declarations
+  find check-prefer-risk-block
 
 load ./inline-role-check
   find inline-role-finding
@@ -1491,11 +1496,17 @@ task no-empty-block
       case is-equal(body.length, 0)
         save empty, true
 
-      sift catch
-        case some
-          take clause
+      walk catches
+        take clause
 
-          case is-equal(clause.body.length, 0)
+        case is-equal(clause.body.length, 0)
+          save empty, true
+
+      sift finally
+        case some
+          take final-body
+
+          case is-equal(final-body.length, 0)
             save empty, true
 
         case none
@@ -2307,10 +2318,15 @@ task bodies-of
     case guard
       out.push(body)
 
-      sift catch
+      walk catches
+        take clause
+
+        out.push(clause.body)
+
+      sift finally
         case some
-          take clause
-          out.push(clause.body)
+          take final-body
+          out.push(final-body)
         case none
           back out
 
@@ -2591,10 +2607,15 @@ task collect-returns
       case guard
         collect-returns(body, returns)
 
-        sift catch
+        walk catches
+          take clause
+
+          collect-returns(clause.body, returns)
+
+        sift finally
           case some
-            take clause
-            collect-returns(clause.body, returns)
+            take final-body
+            collect-returns(final-body, returns)
           case none
             turn next
 
@@ -3067,6 +3088,8 @@ form ported-rule, mark text
     text 'no-abbreviated-name'
   case prefer-compact-declarations
     text 'prefer-compact-declarations'
+  case prefer-risk-block
+    text 'prefer-risk-block'
   case unhandled-raise
     text 'unhandled-raise'
   case tell-missing
@@ -3156,6 +3179,7 @@ task ported-rules
       make no-shell-hacks
       make no-abbreviated-name
       make prefer-compact-declarations
+      make prefer-risk-block
       make tell-missing
       make tell-of-failure
       make tell-reveals
@@ -3686,6 +3710,13 @@ task meta-of
           'use firm for zero-arg literal tasks, inline simple fall defaults on take, and remove blank lines between consecutive bear exports'
           true
 
+    case prefer-risk-block
+      back
+        meta 'prefer-risk-block'
+          'L095'
+          'use risk with hook halt instead of legacy fork / mark unsafe + halt take'
+          true
+
     case tell-missing
       back
         meta 'tell-missing'
@@ -4051,6 +4082,8 @@ task check-source-in-file
       back wrap-surface-findings(check-no-abbreviated-name(tree, source))
     case prefer-compact-declarations
       back wrap-surface-findings(check-prefer-compact-declarations(tree, source))
+    case prefer-risk-block
+      back wrap-surface-findings(check-prefer-risk-block(tree, source))
     miss back none-reported()
 
 # whether a rule reads the concrete tree and the source
@@ -4137,6 +4170,8 @@ task reads-source
     case no-abbreviated-name
       back true
     case prefer-compact-declarations
+      back true
+    case prefer-risk-block
       back true
     miss back false
 
@@ -4876,15 +4911,18 @@ task replace-source-line, mark private
 
   back join-texts(updated, '\n')
 
-task build-escaped-blob-fix, mark private
+form escaped-blob-plan, mark private
+  link replace-span, like span
+  link replacement, like text
+  link baseline-line, like maybe, like text
+
+task build-escaped-blob-plan, mark private
   take lines, like list, like text
-  take source, like text
   take row, like number
   take start-column, like number
   take end-column, like number
   take frame, like blob-quote-frame
-  take lean, like boolean
-  like maybe, like rule-fix
+  like maybe, like escaped-blob-plan
 
   case or(frame.interpolated, frame.unsafe-escape)
     back make none
@@ -5039,8 +5077,8 @@ task build-escaped-blob-fix, mark private
         rendered.push('{body-indent}{escape-text-block-line(body-line)}')
 
   firm replacement, join-texts(rendered, '\n')
-  firm fixed-source, replace-source-line(lines, row, replacement)
-  flex baseline-source, source
+  flex baseline-line, like maybe, like text
+    make none
 
   case stripped-trailing-newline
     firm raw-literal
@@ -5050,23 +5088,12 @@ task build-escaped-blob-fix, mark private
         bind end, end-column
 
     case ends-with(raw-literal, '\\n\'')
-      firm normalized-literal
-        '{substring(raw-literal, 0, subtract(rune-count(raw-literal), 3))}\''
-      firm baseline-line, '{before-part}{normalized-literal}{after-part}'
-      save baseline-source
-        replace-source-line
-          bind lines, lines
-          bind target-row, row
-          bind replacement, baseline-line
-
-  firm blob-same
-    style-same-program
-      bind before-source, baseline-source
-      bind after-source, fixed-source
-      bind lean, lean
-
-  case not(blob-same)
-    back make none
+      firm normalized-prefix
+        substring
+          bind value, raw-literal
+          bind start-index, 0
+          bind end-index, subtract(rune-count(raw-literal), 3)
+      save baseline-line, make some, '{before-part}{normalized-prefix}\'{after-part}'
 
   firm replace-span
     make span
@@ -5079,12 +5106,13 @@ task build-escaped-blob-fix, mark private
           bind line, row
           bind column, utf16-units(line-text).length
 
-  firm fix-value
-    make put
-      bind span, replace-span
-      bind text, replacement
+  firm plan
+    make escaped-blob-plan
+      bind replace-span, replace-span
+      bind replacement, replacement
+      bind baseline-line, baseline-line
 
-  back make some, fix-value
+  back make some, plan
 
 task no-escaped-code-blob-with-lean, mark private
   take source, like text
@@ -5107,6 +5135,12 @@ task no-escaped-code-blob-with-lean, mark private
   firm lines, split(source, '\n')
 
   flex stack, like list, like blob-quote-frame
+    make list
+  flex normal-candidates, like list, like style-candidate
+    make list
+  flex stripped-candidates, like list, like stripped-blob-candidate
+    make list
+  flex from-stripped, like list, like boolean
     make list
 
   walk tokens.tokens.list
@@ -5179,23 +5213,104 @@ task no-escaped-code-blob-with-lean, mark private
               firm message
                 'single-line string literal contains escaped newlines, use an indented `text` block or `role <lang>` block instead'
 
-              firm offered
-                build-escaped-blob-fix lines
-                  source
-                  top.start.line
-                  top.start.column
-                  token.span.end.column
-                  top
-                  lean
+              firm planned
+                build-escaped-blob-plan
+                  bind lines, lines
+                  bind row, top.start.line
+                  bind start-column, top.start.column
+                  bind end-column, token.span.end.column
+                  bind frame, top
 
-              sift offered
+              sift planned
                 case some
-                  take fix-value
-                  out.push(fixed-report(message, at, fix-value))
+                  take plan
+
+                  sift plan.baseline-line
+                    case some
+                      take baseline-text
+
+                      stripped-candidates.push
+                        make stripped-blob-candidate
+                          bind message, message
+                          bind span, at
+                          bind baseline-span, plan.replace-span
+                          bind baseline-text, baseline-text
+                          bind fix-span, plan.replace-span
+                          bind fix-text, plan.replacement
+
+                      from-stripped.push(true)
+                    case none
+                      normal-candidates.push
+                        make style-candidate
+                          bind message, message
+                          bind span, at
+                          bind has-fix, true
+                          bind fix-span, plan.replace-span
+                          bind fix-text, plan.replacement
+                          bind require-same-to-report, false
+                          bind fallback-span, make none
+                          bind fallback-text, make none
+
+                      from-stripped.push(false)
                 case none
-                  out.push(report(message, at))
+                  normal-candidates.push
+                    make style-candidate
+                      bind message, message
+                      bind span, at
+                      bind has-fix, false
+                      bind fix-span, at
+                      bind fix-text, ''
+                      bind require-same-to-report, false
+                      bind fallback-span, make none
+                      bind fallback-text, make none
+
+                  from-stripped.push(false)
 
       miss turn next
+
+  case is-equal(from-stripped.length, 0)
+    back out
+
+  flex normal-reports, like list, like rule-report
+    make list
+
+  case is-above(normal-candidates.length, 0)
+    flex before-meaning, like maybe, like text
+      make none
+
+    case has-fixable-candidate(normal-candidates)
+      save before-meaning, style-meaning-of-source(source, lean)
+
+    verify-style-candidates
+      bind before-meaning, before-meaning
+      bind lines, lines
+      bind candidates, normal-candidates
+      bind lean, lean
+      bind out, normal-reports
+
+  flex stripped-reports, like list, like rule-report
+    make list
+
+  case is-above(stripped-candidates.length, 0)
+    verify-stripped-blob-candidates
+      bind lines, lines
+      bind candidates, stripped-candidates
+      bind lean, lean
+      bind out, stripped-reports
+
+  flex normal-index, 0
+  flex stripped-index, 0
+
+  walk from-stripped
+    take is-stripped-entry
+
+    fork
+      case is-stripped-entry
+        out.push(get(stripped-reports, stripped-index))
+        save stripped-index, add(stripped-index, 1)
+      miss
+        out.push(get(normal-reports, normal-index))
+        save normal-index, add(normal-index, 1)
 
   back out
 
@@ -5344,14 +5459,40 @@ task raise-statements
             flex nothing, 0
 
       case guard
-        # the body is handled by the handler, or by nothing (a
-        # guard with no handler catches everything)
-        raise-statements(out, body, true, sets)
+        # the body is handled by a `hook halt` clause (or legacy
+        # catchless `mark unsafe` without `finally`); a `risk` block
+        # with only `hook end` still propagates raises
+        flex body-guarded, or(guarded, is-above(catches.length, 0))
 
-        sift catch
+        case is-equal(catches.length, 0)
+          sift finally
+            case some
+              void
+            case none
+              save body-guarded, true
+
+        raise-statements
+          bind out
+          bind body
+          bind guarded, body-guarded
+          bind sets
+
+        walk catches
+          take clause
+          raise-statements
+            bind out
+            bind body, clause.body
+            bind guarded
+            bind sets
+
+        sift finally
           case some
-            take clause
-            raise-statements(out, clause.body, guarded, sets)
+            take final-body
+            raise-statements
+              bind out
+              bind body, final-body
+              bind guarded
+              bind sets
           case none
             flex nothing, 0
 
@@ -5388,7 +5529,7 @@ task raise-expression
                 flex listed, join-texts(sort(named, utf16-order), ', ')
 
                 out.push
-                  report('"{callee-name}" can raise {listed}: handle it in a fork marked mark unsafe, with halt take after it, or pass it on with halt kink', span)
+                  report('"{callee-name}" can raise {listed}: handle it in a risk block with hook halt, or pass it on with halt kink', span)
 
         miss flex nothing, 0
 
@@ -5971,44 +6112,615 @@ task style-opens-paren
 
     miss back false
 
-task style-same-program
+form style-edit, mark private
+  link span, like span
+  link text, like text
+
+form style-candidate, mark private
+  link message, like text
+  link span, like span
+  link has-fix, like boolean
+  link fix-span, like span
+  link fix-text, like text
+  link require-same-to-report, like boolean
+  link fallback-span, like maybe, like span
+  link fallback-text, like maybe, like text
+
+form stripped-blob-candidate, mark private
+  link message, like text
+  link span, like span
+  link baseline-span, like span
+  link baseline-text, like text
+  link fix-span, like span
+  link fix-text, like text
+
+task style-meaning-of-tree, mark private
+  take tree, like root-node
+  take lean, like boolean
+  like maybe, like text
+
+  back
+    program-of
+      bind tree, tree
+      bind file, 'lint-check.term'
+      bind lean, lean
+
+task style-meaning-of-source, mark private
+  take source, like text
+  take lean, like boolean
+  like maybe, like text
+
+  firm parsed
+    parse
+      make token-source
+        bind file, 'lint-check.term'
+        bind text, source
+
+  case not(parsed.ok)
+    back make none
+
+  back style-meaning-of-tree(parsed.tree, lean)
+
+task style-matches-meaning, mark private
+  take before-meaning, like text
+  take after-source, like text
+  take lean, like boolean
+  like boolean
+
+  sift style-meaning-of-source(after-source, lean)
+    case some
+      take after-meaning
+      back is-equal(before-meaning, after-meaning)
+    case none
+      back false
+
+task style-same-program, mark private
   take before-source, like text
   take after-source, like text
   take lean, like boolean
   like boolean
-  mark private
 
-  flex before-parsed
-    parse
-      make token-source
-        bind file, 'lint-check.term'
-        bind text, before-source
-
-  case not(before-parsed.ok)
-    back false
-
-  flex after-parsed
-    parse
-      make token-source
-        bind file, 'lint-check.term'
-        bind text, after-source
-
-  case not(after-parsed.ok)
-    back false
-
-  sift program-of(before-parsed.tree, 'lint-check.term', lean)
+  sift style-meaning-of-source(before-source, lean)
     case some
       take before-meaning
-
-      sift program-of(after-parsed.tree, 'lint-check.term', lean)
-        case some
-          take after-meaning
-          back is-equal(before-meaning, after-meaning)
-        case none
-          back false
-
+      back
+        style-matches-meaning
+          bind before-meaning, before-meaning
+          bind after-source, after-source
+          bind lean, lean
     case none
       back false
+
+task style-position-is-after, mark private
+  take left, like position
+  take right, like position
+  like boolean
+
+  case is-above(left.line, right.line)
+    back true
+  case is-below(left.line, right.line)
+    back false
+
+  back is-above(left.column, right.column)
+
+task style-position-is-equal, mark private
+  take left, like position
+  take right, like position
+  like boolean
+
+  back
+    and
+      is-equal(left.line, right.line)
+      is-equal(left.column, right.column)
+
+task style-edit-earlier, mark private
+  take left, like style-edit
+  take right, like style-edit
+  like ordering
+
+  case is-unequal(left.span.start.line, right.span.start.line)
+    back from-numbers(left.span.start.line, right.span.start.line)
+
+  case is-unequal(left.span.start.column, right.span.start.column)
+    back from-numbers(left.span.start.column, right.span.start.column)
+
+  case is-unequal(left.span.end.line, right.span.end.line)
+    back from-numbers(left.span.end.line, right.span.end.line)
+
+  back from-numbers(left.span.end.column, right.span.end.column)
+
+task apply-style-edits, mark private
+  take lines, like list, like text
+  take edits, like list, like style-edit
+  like maybe, like text
+
+  case is-equal(edits.length, 0)
+    back make some, join-texts(lines, '\n')
+
+  walk edits
+    take edit
+
+    case
+      or
+        is-below(edit.span.start.line, 0)
+        is-minimum(edit.span.start.line, lines.length)
+        is-below(edit.span.end.line, edit.span.start.line)
+        is-minimum(edit.span.end.line, lines.length)
+        is-below(edit.span.start.column, 0)
+        is-below(edit.span.end.column, 0)
+
+      back make none
+
+    case
+      and
+        is-equal(edit.span.start.line, edit.span.end.line)
+        is-above(edit.span.start.column, edit.span.end.column)
+
+      back make none
+
+  firm ordered, sort(edits, style-edit-earlier)
+  flex check-index, 1
+
+  walk case, is-below(check-index, ordered.length)
+    firm previous, get(ordered, subtract(check-index, 1))
+    firm current, get(ordered, check-index)
+
+    case style-position-is-after(previous.span.end, current.span.start)
+      back make none
+
+    case
+      and
+        style-position-is-equal(previous.span.start, previous.span.end)
+        style-position-is-equal(current.span.start, current.span.end)
+        style-position-is-equal(previous.span.end, current.span.start)
+
+      back make none
+
+    save check-index, add(check-index, 1)
+
+  flex chunks, like list, like text
+    make list
+  flex cursor-line, 0
+  flex cursor-column, 0
+  flex cached-line-index, -1
+  flex cached-line-units, like list, like number
+    make list
+
+  walk ordered
+    take edit
+
+    firm target-line, edit.span.start.line
+    firm target-column, edit.span.start.column
+
+    fork
+      case is-equal(cursor-line, target-line)
+        case is-above(target-column, cursor-column)
+          case is-unequal(cached-line-index, cursor-line)
+            save cached-line-index, cursor-line
+            save cached-line-units, utf16-units(get(lines, cursor-line))
+
+          chunks.push
+            utf16-slice-units
+              bind units, cached-line-units
+              bind start, cursor-column
+              bind stop, target-column
+      miss
+        fork
+          case is-equal(cursor-column, 0)
+            chunks.push(get(lines, cursor-line))
+          miss
+            case is-unequal(cached-line-index, cursor-line)
+              save cached-line-index, cursor-line
+              save cached-line-units, utf16-units(get(lines, cursor-line))
+
+            chunks.push
+              utf16-slice-units
+                bind units, cached-line-units
+                bind start, cursor-column
+                bind stop, cached-line-units.length
+
+        chunks.push('\n')
+
+        flex skip-line, add(cursor-line, 1)
+
+        walk case, is-below(skip-line, target-line)
+          chunks.push(get(lines, skip-line))
+          chunks.push('\n')
+          save skip-line, add(skip-line, 1)
+
+        case is-above(target-column, 0)
+          case is-unequal(cached-line-index, target-line)
+            save cached-line-index, target-line
+            save cached-line-units, utf16-units(get(lines, target-line))
+
+          chunks.push
+            utf16-slice-units
+              bind units, cached-line-units
+              bind start, 0
+              bind stop, target-column
+
+    chunks.push(edit.text)
+    save cursor-line, edit.span.end.line
+    save cursor-column, edit.span.end.column
+
+  case is-below(cursor-line, lines.length)
+    fork
+      case is-equal(cursor-column, 0)
+        chunks.push(get(lines, cursor-line))
+      miss
+        case is-unequal(cached-line-index, cursor-line)
+          save cached-line-index, cursor-line
+          save cached-line-units, utf16-units(get(lines, cursor-line))
+
+        chunks.push
+          utf16-slice-units
+            bind units, cached-line-units
+            bind start, cursor-column
+            bind stop, cached-line-units.length
+
+    flex tail-line, add(cursor-line, 1)
+
+    walk case, is-below(tail-line, lines.length)
+      chunks.push('\n')
+      chunks.push(get(lines, tail-line))
+      save tail-line, add(tail-line, 1)
+
+  back make some, join-texts(chunks, '')
+
+task apply-candidate-batch, mark private
+  take lines, like list, like text
+  take candidates, like list, like style-candidate
+  like maybe, like text
+
+  flex edits, like list, like style-edit
+    make list
+
+  walk candidates
+    take candidate
+
+    case candidate.has-fix
+      edits.push
+        make style-edit
+          bind span, candidate.fix-span
+          bind text, candidate.fix-text
+
+  back apply-style-edits(lines, edits)
+
+task apply-single-style-edit, mark private
+  take lines, like list, like text
+  take fix-span, like span
+  take fix-text, like text
+  like maybe, like text
+
+  flex edits, like list, like style-edit
+    make list
+
+  edits.push
+    make style-edit
+      bind span, fix-span
+      bind text, fix-text
+
+  back apply-style-edits(lines, edits)
+
+task has-fixable-candidate, mark private
+  take candidates, like list, like style-candidate
+  like boolean
+
+  walk candidates
+    take candidate
+
+    case candidate.has-fix
+      back true
+
+  back false
+
+task push-fixed-style-report, mark private
+  take out, like list, like rule-report
+  take message, like text
+  take report-span, like span
+  take fix-span, like span
+  take fix-text, like text
+
+  firm fix-value
+    make put
+      bind span, fix-span
+      bind text, fix-text
+
+  firm built-report
+    fixed-report
+      bind message, message
+      bind span, report-span
+      bind fix, fix-value
+
+  out.push(built-report)
+
+task emit-unfixed-candidates, mark private
+  take candidates, like list, like style-candidate
+  take out, like list, like rule-report
+
+  walk candidates
+    take candidate
+
+    case not(candidate.require-same-to-report)
+      out.push(report(candidate.message, candidate.span))
+
+task emit-single-failed-candidate, mark private
+  take known-before, like text
+  take lines, like list, like text
+  take candidate, like style-candidate
+  take lean, like boolean
+  take out, like list, like rule-report
+
+  sift candidate.fallback-span
+    case some
+      take fallback-span
+
+      sift candidate.fallback-text
+        case some
+          take fallback-text
+
+          sift
+            apply-single-style-edit
+              bind lines, lines
+              bind fix-span, fallback-span
+              bind fix-text, fallback-text
+            case some
+              take fallback-source
+
+              firm fallback-same
+                style-matches-meaning
+                  bind before-meaning, known-before
+                  bind after-source, fallback-source
+                  bind lean, lean
+
+              case fallback-same
+                push-fixed-style-report
+                  bind out, out
+                  bind message, candidate.message
+                  bind report-span, candidate.span
+                  bind fix-span, fallback-span
+                  bind fix-text, fallback-text
+
+                back
+            case none
+              void
+        case none
+          void
+    case none
+      void
+
+  case not(candidate.require-same-to-report)
+    out.push(report(candidate.message, candidate.span))
+
+task verify-style-candidates-with-meaning
+  mark private
+  mark roam
+  take known-before, like text
+  take lines, like list, like text
+  take candidates, like list, like style-candidate
+  take lean, like boolean
+  take out, like list, like rule-report
+
+  case is-equal(candidates.length, 0)
+    back
+
+  flex fixable-count, 0
+
+  walk candidates
+    take candidate
+
+    case candidate.has-fix
+      save fixable-count, add(fixable-count, 1)
+
+  case is-equal(fixable-count, 0)
+    emit-unfixed-candidates(candidates, out)
+    back
+
+  flex batch-ok, false
+
+  sift apply-candidate-batch(lines, candidates)
+    case some
+      take batch-source
+
+      save batch-ok
+        style-matches-meaning
+          bind before-meaning, known-before
+          bind after-source, batch-source
+          bind lean, lean
+    case none
+      save batch-ok, false
+
+  case batch-ok
+    walk candidates
+      take candidate
+
+      fork
+        case candidate.has-fix
+          push-fixed-style-report
+            bind out, out
+            bind message, candidate.message
+            bind report-span, candidate.span
+            bind fix-span, candidate.fix-span
+            bind fix-text, candidate.fix-text
+        miss
+          case not(candidate.require-same-to-report)
+            out.push(report(candidate.message, candidate.span))
+
+    back
+
+  case is-equal(fixable-count, 1)
+    walk candidates
+      take candidate
+
+      fork
+        case candidate.has-fix
+          emit-single-failed-candidate
+            bind known-before, known-before
+            bind lines, lines
+            bind candidate, candidate
+            bind lean, lean
+            bind out, out
+        miss
+          case not(candidate.require-same-to-report)
+            out.push(report(candidate.message, candidate.span))
+
+    back
+
+  firm remainder, modulo(fixable-count, 2)
+  firm half, divide(subtract(fixable-count, remainder), 2)
+
+  flex left, like list, like style-candidate
+    make list
+  flex right, like list, like style-candidate
+    make list
+  flex seen-fixable, 0
+
+  walk candidates
+    take candidate
+
+    fork
+      case is-below(seen-fixable, half)
+        left.push(candidate)
+
+        case candidate.has-fix
+          save seen-fixable, add(seen-fixable, 1)
+      miss
+        right.push(candidate)
+
+  verify-style-candidates-with-meaning
+    bind known-before, known-before
+    bind lines, lines
+    bind candidates, left
+    bind lean, lean
+    bind out, out
+
+  verify-style-candidates-with-meaning
+    bind known-before, known-before
+    bind lines, lines
+    bind candidates, right
+    bind lean, lean
+    bind out, out
+
+task verify-style-candidates, mark private
+  take before-meaning, like maybe, like text
+  take lines, like list, like text
+  take candidates, like list, like style-candidate
+  take lean, like boolean
+  take out, like list, like rule-report
+
+  case is-equal(candidates.length, 0)
+    back
+
+  sift before-meaning
+    case none
+      emit-unfixed-candidates(candidates, out)
+    case some
+      take known-before
+
+      verify-style-candidates-with-meaning
+        bind known-before, known-before
+        bind lines, lines
+        bind candidates, candidates
+        bind lean, lean
+        bind out, out
+
+task verify-stripped-blob-candidates
+  mark private
+  mark roam
+  take lines, like list, like text
+  take candidates, like list, like stripped-blob-candidate
+  take lean, like boolean
+  take out, like list, like rule-report
+
+  case is-equal(candidates.length, 0)
+    back
+
+  flex baseline-edits, like list, like style-edit
+    make list
+  flex fixed-edits, like list, like style-edit
+    make list
+
+  walk candidates
+    take candidate
+
+    baseline-edits.push
+      make style-edit
+        bind span, candidate.baseline-span
+        bind text, candidate.baseline-text
+
+    fixed-edits.push
+      make style-edit
+        bind span, candidate.fix-span
+        bind text, candidate.fix-text
+
+  flex batch-ok, false
+
+  sift apply-style-edits(lines, baseline-edits)
+    case some
+      take baseline-source
+
+      sift apply-style-edits(lines, fixed-edits)
+        case some
+          take fixed-source
+
+          save batch-ok
+            style-same-program
+              bind before-source, baseline-source
+              bind after-source, fixed-source
+              bind lean, lean
+        case none
+          save batch-ok, false
+    case none
+      save batch-ok, false
+
+  case batch-ok
+    walk candidates
+      take candidate
+
+      push-fixed-style-report
+        bind out, out
+        bind message, candidate.message
+        bind report-span, candidate.span
+        bind fix-span, candidate.fix-span
+        bind fix-text, candidate.fix-text
+
+    back
+
+  case is-equal(candidates.length, 1)
+    firm only, get(candidates, 0)
+    out.push(report(only.message, only.span))
+    back
+
+  firm count, candidates.length
+  firm remainder, modulo(count, 2)
+  firm middle, divide(subtract(count, remainder), 2)
+
+  flex left, like list, like stripped-blob-candidate
+    make list
+  flex right, like list, like stripped-blob-candidate
+    make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    fork
+      case is-below(index, middle)
+        left.push(get(candidates, index))
+      miss
+        right.push(get(candidates, index))
+
+    save index, add(index, 1)
+
+  verify-stripped-blob-candidates
+    bind lines, lines
+    bind candidates, left
+    bind lean, lean
+    bind out, out
+
+  verify-stripped-blob-candidates
+    bind lines, lines
+    bind candidates, right
+    bind lean, lean
+    bind out, out
 
 task style-leading-indent
   take line, like text
@@ -6123,22 +6835,19 @@ task is-single-word-node, mark private
 task check-mark-order-node, mark private
   take current, like node
   take lines, like list, like text
-  take source, like text
-  take lean, like boolean
-  take out, like list, like rule-report
-  like void
+  take candidates, like list, like style-candidate
 
   sift current
     case group
-      flex head, style-head-text(current)
+      firm head, style-head-text(current)
 
       case
         and
           has-text(split('task form mask rule', ' '), head)
           is-above(nodes.length, 2)
 
-        flex decl-bounds, style-bounds-of(get(nodes, 0))
-        flex decl-line, decl-bounds.start-line
+        firm declaration-bounds, style-bounds-of(get(nodes, 0))
+        firm declaration-line, declaration-bounds.start-line
         flex start-index, 1
 
         case is-single-word-node(get(nodes, 1))
@@ -6146,16 +6855,17 @@ task check-mark-order-node, mark private
 
         flex seen-non-mark, false
         flex first-non-mark-line, -1
-        flex previous-end-line, decl-line
-        flex late-marks, make list
+        flex previous-end-line, declaration-line
+        flex late-marks, like list, like late-mark-item
+          make list
         flex at, start-index
 
         walk case, is-below(at, nodes.length)
-          flex child, get(nodes, at)
-          flex child-bounds, style-bounds-of(child)
-          flex child-head, style-head-text(child)
+          firm child, get(nodes, at)
+          firm child-bounds, style-bounds-of(child)
+          firm child-head, style-head-text(child)
 
-          flex child-block-start
+          firm child-block-start
             style-first-line-with-comments(child, child-bounds.start-line)
 
           fork
@@ -6166,12 +6876,12 @@ task check-mark-order-node, mark private
                 case is-below(child-bounds.start-line, lines.length)
                   save row-text, get(lines, child-bounds.start-line)
 
-                flex on-own-line
+                firm on-own-line
                   and
                     is-above(child-block-start, previous-end-line)
                     starts-with(trim(row-text), 'mark')
 
-                flex mark-span
+                firm mark-span
                   make span
                     bind start
                       make position
@@ -6203,7 +6913,7 @@ task check-mark-order-node, mark private
         case is-above(late-marks.length, 0)
           flex can-fix
             and
-              is-above(first-non-mark-line, decl-line)
+              is-above(first-non-mark-line, declaration-line)
               is-below(first-non-mark-line, lines.length)
 
           flex last-mark-end, first-non-mark-line
@@ -6217,15 +6927,19 @@ task check-mark-order-node, mark private
             case is-above(item.block-end, last-mark-end)
               save last-mark-end, item.block-end
 
-          flex offered-fix, make none
+          flex has-hoist-fix, false
+          flex hoist-span, get(late-marks, 0).span
+          flex hoist-text, ''
 
           case
             and
               can-fix
               is-below(last-mark-end, lines.length)
 
-            flex hoisted, make list
-            flex kept, make list
+            flex hoisted, like list, like text
+              make list
+            flex kept, like list, like text
+              make list
 
             walk late-marks
               take item
@@ -6234,7 +6948,6 @@ task check-mark-order-node, mark private
 
               walk case, is-maximum(line-index, item.block-end)
                 hoisted.push(get(lines, line-index))
-
                 save line-index, add(line-index, 1)
 
             flex scan-line, first-non-mark-line
@@ -6253,14 +6966,13 @@ task check-mark-order-node, mark private
                   save is-hoisted, true
 
               case not(is-hoisted)
-                flex line-value, get(lines, scan-line)
+                firm line-value, get(lines, scan-line)
 
-                flex drop-extra-blank
+                firm drop-extra-blank
                   and
                     is-equal(trim(line-value), '')
-                    and
-                      is-above(kept.length, 0)
-                      is-equal(trim(get(kept, subtract(kept.length, 1))), '')
+                    is-above(kept.length, 0)
+                    is-equal(trim(get(kept, subtract(kept.length, 1))), '')
 
                 case not(drop-extra-blank)
                   kept.push(line-value)
@@ -6274,7 +6986,9 @@ task check-mark-order-node, mark private
 
               kept.pop()
 
-            flex replacement-lines, make list
+            flex replacement-lines, like list, like text
+              make list
+
             walk hoisted
               take line-value
 
@@ -6285,74 +6999,68 @@ task check-mark-order-node, mark private
 
               replacement-lines.push(line-value)
 
-            flex replacement, join-texts(replacement-lines, '\n')
-            flex fixed-lines, make list
-            flex prefix-index, 0
+            firm replacement, join-texts(replacement-lines, '\n')
 
-            walk case, is-below(prefix-index, first-non-mark-line)
-              fixed-lines.push(get(lines, prefix-index))
+            firm replace-span
+              make span
+                bind start
+                  make position
+                    bind line, first-non-mark-line
+                    bind column, 0
+                bind end
+                  make position
+                    bind line, last-mark-end
+                    bind column, utf16-units(get(lines, last-mark-end)).length
 
-              save prefix-index, add(prefix-index, 1)
-
-            fixed-lines.push(replacement)
-
-            flex suffix-index, add(last-mark-end, 1)
-
-            walk case, is-below(suffix-index, lines.length)
-              fixed-lines.push(get(lines, suffix-index))
-
-              save suffix-index, add(suffix-index, 1)
-
-            flex fixed-source, join-texts(fixed-lines, '\n')
-
-            case style-same-program(source, fixed-source, lean)
-              flex replace-span
-                make span
-                  bind start
-                    make position
-                      bind line, first-non-mark-line
-                      bind column, 0
-                  bind end
-                    make position
-                      bind line, last-mark-end
-                      bind column, utf16-units(get(lines, last-mark-end)).length
-
-              flex fix-value
-                make put
-                  bind span, replace-span
-                  bind text, replacement
-
-              save offered-fix, make some, fix-value
+            save has-hoist-fix, true
+            save hoist-span, replace-span
+            save hoist-text, replacement
 
           flex report-index, 0
 
           walk late-marks
             take item
 
-            flex message
+            firm message
               'declaration `mark` belongs at the top of the declaration, before `take` and `like`'
 
             fork
-              case is-equal(report-index, 0)
-                sift offered-fix
-                  case some
-                    take fix-value
-                    out.push(fixed-report(message, item.span, fix-value))
-                  case none
-                    out.push(report(message, item.span))
+              case and(is-equal(report-index, 0), has-hoist-fix)
+                candidates.push
+                  make style-candidate
+                    bind message, message
+                    bind span, item.span
+                    bind has-fix, true
+                    bind fix-span, hoist-span
+                    bind fix-text, hoist-text
+                    bind require-same-to-report, false
+                    bind fallback-span, make none
+                    bind fallback-text, make none
               miss
-                out.push(report(message, item.span))
+                candidates.push
+                  make style-candidate
+                    bind message, message
+                    bind span, item.span
+                    bind has-fix, false
+                    bind fix-span, item.span
+                    bind fix-text, ''
+                    bind require-same-to-report, false
+                    bind fallback-span, make none
+                    bind fallback-text, make none
 
             save report-index, add(report-index, 1)
 
       flex child-index, 1
 
       walk case, is-below(child-index, nodes.length)
-        check-mark-order-node(get(nodes, child-index), lines, source, lean, out)
+        check-mark-order-node
+          bind current, get(nodes, child-index)
+          bind lines, lines
+          bind candidates, candidates
 
         save child-index, add(child-index, 1)
 
-    miss flex nothing, 0
+    miss void
 
 task mark-order
   take tree, like root-node
@@ -6360,28 +7068,46 @@ task mark-order
   take lean, like boolean
   like list, like rule-report
 
-  flex out, make list
-  flex lines, split(source, '\n')
+  flex out, like list, like rule-report
+    make list
+  flex candidates, like list, like style-candidate
+    make list
+  firm lines, split(source, '\n')
 
   sift tree
     case root
       walk nodes
         take top-node
 
-        check-mark-order-node(top-node, lines, source, lean, out)
+        check-mark-order-node
+          bind current, top-node
+          bind lines, lines
+          bind candidates, candidates
+
+  case is-equal(candidates.length, 0)
+    back out
+
+  flex before-meaning, like maybe, like text
+    make none
+
+  case has-fixable-candidate(candidates)
+    save before-meaning, style-meaning-of-tree(tree, lean)
+
+  verify-style-candidates
+    bind before-meaning, before-meaning
+    bind lines, lines
+    bind candidates, candidates
+    bind lean, lean
+    bind out, out
 
   back out
 
 # L058: forbid parenthesized `make(...)` and `make <name>(...)`
 # (Rule 86).
-task check-make-node
+task check-make-node, mark private
   take current, like node
   take lines, like list, like text
-  take source, like text
-  take lean, like boolean
-  take out, like list, like rule-report
-  like void
-  mark private
+  take candidates, like list, like style-candidate
 
   sift current
     case group
@@ -6393,60 +7119,63 @@ task check-make-node
             case is-equal(head-chunk.text, 'make')
               # Case A: `make(...)`
               case style-opens-paren(get(nodes, 0))
-                flex row, head-chunk.span.start.line
-                flex col, head-chunk.span.start.column
-                flex open-col, head-chunk.span.end.column
+                firm row, head-chunk.span.start.line
+                firm column, head-chunk.span.start.column
+                firm open-column, head-chunk.span.end.column
 
-                flex message
+                firm message
                   'do not parenthesize `make`: write `make <name>, ...` or stack `make <name>`'
 
-                flex offered-fix, make none
+                flex has-fix, false
                 flex report-span, head-chunk.span
+                flex fix-span, head-chunk.span
+                flex fix-text, ''
+                flex fallback-span, like maybe, like span
+                  make none
+                flex fallback-text, like maybe, like text
+                  make none
 
                 case is-below(row, lines.length)
-                  flex line-text, get(lines, row)
+                  firm line-text, get(lines, row)
 
-                  flex close-col
-                    style-matching-close-paren(line-text, open-col)
+                  firm close-column
+                    style-matching-close-paren(line-text, open-column)
 
-                  case is-above(close-col, open-col)
-                    flex full-span
+                  case is-above(close-column, open-column)
+                    firm full-span
                       make span
                         bind start, head-chunk.span.start
                         bind end
                           make position
                             bind line, row
-                            bind column, add(close-col, 1)
+                            bind column, add(close-column, 1)
 
                     save report-span, full-span
 
-                    flex inner
-                      trim slice-utf16(line-text, add(open-col, 1), close-col)
+                    firm inner-slice
+                      slice-utf16
+                        bind line, line-text
+                        bind start, add(open-column, 1)
+                        bind end, close-column
 
+                    firm inner, trim(inner-slice)
                     flex replacement, 'make'
 
                     case is-present(inner)
                       save replacement, 'make {inner}'
 
-                    flex before-part, slice-utf16(line-text, 0, col)
+                    save has-fix, true
+                    save fix-span, full-span
+                    save fix-text, replacement
 
-                    flex after-part
-                      slice-utf16-from(line-text, add(close-col, 1))
+                    firm before-part
+                      slice-utf16
+                        bind line, line-text
+                        bind start, 0
+                        bind end, column
 
-                    flex fixed-line, '{before-part}{replacement}{after-part}'
-                    flex fixed-lines, make list
-                    flex li, 0
-
-                    walk case, is-below(li, lines.length)
-                      fork
-                        case is-equal(li, row)
-                          fixed-lines.push(fixed-line)
-                        miss
-                          fixed-lines.push(get(lines, li))
-
-                      save li, add(li, 1)
-
-                    flex fixed-source, join-texts(fixed-lines, '\n')
+                    firm after-part
+                      slice-utf16-from(line-text, add(close-column, 1))
 
                     # sole argument of a call on its
                     # own line: stack cleanly first
@@ -6459,9 +7188,10 @@ task check-make-node
                         is-equal(trim(after-part), ')')
 
                       firm call-head
-                        substring before-trimmed
-                          0
-                          subtract(rune-count(before-trimmed), 1)
+                        substring
+                          bind value, before-trimmed
+                          bind start-index, 0
+                          bind end-index, subtract(rune-count(before-trimmed), 1)
 
                       case is-unequal(trim(call-head), '')
                         firm line-indent, style-leading-indent(line-text)
@@ -6469,172 +7199,127 @@ task check-make-node
                         firm stacked-replacement
                           '{call-head}\n{line-indent}  {replacement}'
 
-                        firm stacked-source
-                          replace-source-line lines
-                            row
-                            stacked-replacement
+                        firm whole-line-span
+                          make span
+                            bind start
+                              make position
+                                bind line, row
+                                bind column, 0
+                            bind end
+                              make position
+                                bind line, row
+                                bind column, utf16-units(line-text).length
 
-                        case style-same-program(source, stacked-source, lean)
-                          firm whole-line-span
-                            make span
-                              bind start
-                                make position
-                                  bind line, row
-                                  bind column, 0
-                              bind end
-                                make position
-                                  bind line, row
-                                  bind column
-                                    utf16-units(line-text).length
+                        save fix-span, whole-line-span
+                        save fix-text, stacked-replacement
+                        save fallback-span, make some, full-span
+                        save fallback-text, make some, replacement
 
-                          firm stacked-fix
-                            make put
-                              bind span, whole-line-span
-                              bind text, stacked-replacement
-
-                          save offered-fix, make some, stacked-fix
-
-                    sift offered-fix
-                      case some
-                        take already-fixed
-                        flex keep-stacked, 0
-
-                      case none
-                        case style-same-program(source, fixed-source, lean)
-                          flex fix-value
-                            make put
-                              bind span, full-span
-                              bind text, replacement
-
-                          save offered-fix, make some, fix-value
-
-                sift offered-fix
-                  case some
-                    take fix-value
-                    out.push(fixed-report(message, report-span, fix-value))
-                  case none
-                    out.push(report(message, report-span))
+                candidates.push
+                  make style-candidate
+                    bind message, message
+                    bind span, report-span
+                    bind has-fix, has-fix
+                    bind fix-span, fix-span
+                    bind fix-text, fix-text
+                    bind require-same-to-report, false
+                    bind fallback-span, fallback-span
+                    bind fallback-text, fallback-text
 
               # Case B: `make <name>(...)`
               case is-above(nodes.length, 1)
-                flex ctor-node, get(nodes, 1)
+                firm constructor-node, get(nodes, 1)
 
-                sift ctor-node
+                sift constructor-node
                   case group
-                    take nodes, name ctor-parts
+                    take nodes, name constructor-parts
 
-                    case is-above(ctor-parts.length, 0)
-                      sift plain-word(get(ctor-parts, 0))
+                    case is-above(constructor-parts.length, 0)
+                      sift plain-word(get(constructor-parts, 0))
                         case some
-                          take ctor-chunk
+                          take constructor-chunk
 
-                          case style-opens-paren(get(ctor-parts, 0))
-                            flex row, ctor-chunk.span.start.line
-                            flex col, ctor-chunk.span.start.column
-                            flex open-col, ctor-chunk.span.end.column
+                          case style-opens-paren(get(constructor-parts, 0))
+                            firm row, constructor-chunk.span.start.line
+                            firm open-column, constructor-chunk.span.end.column
 
-                            flex message
-                              'do not parenthesize the constructor name in `make {ctor-chunk.text}(...)`: write `make {ctor-chunk.text}, ...`'
+                            firm message
+                              'do not parenthesize the constructor name in `make {constructor-chunk.text}(...)`: write `make {constructor-chunk.text}, ...`'
 
-                            flex offered-fix, make none
-                            flex report-span, ctor-chunk.span
+                            flex has-fix, false
+                            flex report-span, constructor-chunk.span
+                            flex fix-span, constructor-chunk.span
+                            flex fix-text, ''
 
                             case is-below(row, lines.length)
-                              flex line-text, get(lines, row)
+                              firm line-text, get(lines, row)
 
-                              flex close-col
-                                style-matching-close-paren line-text
-                                  open-col
+                              firm close-column
+                                style-matching-close-paren(line-text, open-column)
 
-                              case is-above(close-col, open-col)
-                                flex full-span
+                              case is-above(close-column, open-column)
+                                firm full-span
                                   make span
-                                    bind start, ctor-chunk.span.start
+                                    bind start, constructor-chunk.span.start
                                     bind end
                                       make position
                                         bind line, row
-                                        bind column, add(close-col, 1)
+                                        bind column, add(close-column, 1)
 
                                 save report-span, full-span
 
-                                flex inner
-                                  trim
-                                    slice-utf16(line-text, add(open-col, 1), close-col)
+                                firm inner-slice
+                                  slice-utf16
+                                    bind line, line-text
+                                    bind start, add(open-column, 1)
+                                    bind end, close-column
 
-                                flex after-part
-                                  slice-utf16-from line-text
-                                    add(close-col, 1)
+                                firm inner, trim(inner-slice)
+
+                                firm after-part
+                                  slice-utf16-from(line-text, add(close-column, 1))
 
                                 case is-equal(trim(after-part), '')
-                                  flex replacement, ctor-chunk.text
+                                  flex replacement, constructor-chunk.text
 
                                   case is-present(inner)
                                     save replacement
-                                      '{ctor-chunk.text}, {inner}'
+                                      '{constructor-chunk.text}, {inner}'
 
-                                  flex before-part
-                                    slice-utf16(line-text, 0, col)
+                                  save has-fix, true
+                                  save fix-span, full-span
+                                  save fix-text, replacement
 
-                                  flex fixed-line
-                                    '{before-part}{replacement}{after-part}'
-
-                                  flex fixed-lines, make list
-                                  flex li, 0
-
-                                  walk case
-                                    is-below(li, lines.length)
-
-                                    fork
-                                      case is-equal(li, row)
-                                        fixed-lines.push(fixed-line)
-                                      miss
-                                        fixed-lines.push
-                                          get(lines, li)
-
-                                    save li, add(li, 1)
-
-                                  flex fixed-source
-                                    join-texts(fixed-lines, '\n')
-
-                                  case
-                                    style-same-program source
-                                      fixed-source
-                                      lean
-
-                                    flex fix-value
-                                      make put
-                                        bind span, full-span
-                                        bind text, replacement
-
-                                    save offered-fix
-                                      make some, fix-value
-
-                            sift offered-fix
-                              case some
-                                take fix-value
-
-                                out.push
-                                  fixed-report(message, report-span, fix-value)
-
-                              case none
-                                out.push(report(message, report-span))
+                            candidates.push
+                              make style-candidate
+                                bind message, message
+                                bind span, report-span
+                                bind has-fix, has-fix
+                                bind fix-span, fix-span
+                                bind fix-text, fix-text
+                                bind require-same-to-report, false
+                                bind fallback-span, make none
+                                bind fallback-text, make none
 
                         case none
-                          flex nothing, 0
+                          void
 
-                  miss flex nothing, 0
+                  miss void
 
           case none
-            flex nothing, 0
+            void
 
       flex child-index, 1
 
       walk case, is-below(child-index, nodes.length)
-        check-make-node(get(nodes, child-index), lines, source, lean, out)
+        check-make-node
+          bind current, get(nodes, child-index)
+          bind lines, lines
+          bind candidates, candidates
 
         save child-index, add(child-index, 1)
 
-    miss flex nothing, 0
+    miss void
 
 task no-parenthesized-make
   take tree, like root-node
@@ -6642,15 +7327,37 @@ task no-parenthesized-make
   take lean, like boolean
   like list, like rule-report
 
-  flex out, make list
-  flex lines, split(source, '\n')
+  flex out, like list, like rule-report
+    make list
+  flex candidates, like list, like style-candidate
+    make list
+  firm lines, split(source, '\n')
 
   sift tree
     case root
       walk nodes
         take top-node
 
-        check-make-node(top-node, lines, source, lean, out)
+        check-make-node
+          bind current, top-node
+          bind lines, lines
+          bind candidates, candidates
+
+  case is-equal(candidates.length, 0)
+    back out
+
+  flex before-meaning, like maybe, like text
+    make none
+
+  case has-fixable-candidate(candidates)
+    save before-meaning, style-meaning-of-tree(tree, lean)
+
+  verify-style-candidates
+    bind before-meaning, before-meaning
+    bind lines, lines
+    bind candidates, candidates
+    bind lean, lean
+    bind out, out
 
   back out
 
@@ -8915,10 +9622,7 @@ task flat-boolean-chain
 task check-concise-node, mark private
   take current, like node
   take lines, like list, like text
-  take source, like text
-  take lean, like boolean
-  take out, like list, like rule-report
-  like void
+  take candidates, like list, like style-candidate
 
   sift current
     case group
@@ -8944,58 +9648,50 @@ task check-concise-node, mark private
                 is-below(send-chunk.span.start.line, lines.length)
 
               firm row, send-chunk.span.start.line
-              firm col, send-chunk.span.start.column
+              firm column, send-chunk.span.start.column
               firm line-text, get(lines, row)
-              firm prefix, slice-utf16(line-text, 0, col)
-              firm rest, slice-utf16-from(line-text, col)
-              flex prefix-len, 0
+              firm rest, slice-utf16-from(line-text, column)
+              flex prefix-length, 0
               flex prefix-text, ''
-              flex replacement, ''
 
               fork
                 case starts-with(rest, 'send back, ')
-                  save prefix-len, 11
+                  save prefix-length, 11
                   save prefix-text, 'back '
-                  save replacement, 'back {substring(rest, 11)}'
                 miss
                   fork
                     case starts-with(rest, 'send back ')
-                      save prefix-len, 10
+                      save prefix-length, 10
                       save prefix-text, 'back '
-                      save replacement, 'back {substring(rest, 10)}'
                     miss
                       case is-equal(trim(rest), 'send back')
-                        save prefix-len, 9
+                        save prefix-length, 9
                         save prefix-text, 'back'
-                        save replacement, 'back'
 
-              case is-present(replacement)
-                firm fixed-line, '{prefix}{replacement}'
-                firm fixed-source, replace-source-line(lines, row, fixed-line)
-
+              case is-above(prefix-length, 0)
                 firm report-span
                   make span
                     bind start, send-chunk.span.start
                     bind end
                       make position
                         bind line, row
-                        bind column, add(col, prefix-len)
+                        bind column, add(column, prefix-length)
 
                 firm message, 'use concise `back` instead of legacy `send back`'
 
-                fork
-                  case style-same-program(source, fixed-source, lean)
-                    firm fix-value
-                      make put
-                        bind span, report-span
-                        bind text, prefix-text
-
-                    out.push(fixed-report(message, report-span, fix-value))
-                  miss
-                    out.push(report(message, report-span))
+                candidates.push
+                  make style-candidate
+                    bind message, message
+                    bind span, report-span
+                    bind has-fix, true
+                    bind fix-span, report-span
+                    bind fix-text, prefix-text
+                    bind require-same-to-report, false
+                    bind fallback-span, make none
+                    bind fallback-text, make none
 
           case none
-            flex nothing, 0
+            void
 
       # Legacy single-line `call <fn>, <args>` -> `<fn>(<args>)`
       case
@@ -9020,24 +9716,22 @@ task check-concise-node, mark private
                   take callee-chunk
 
                   firm row, call-chunk.span.start.line
-                  firm col, call-chunk.span.start.column
                   firm line-text, get(lines, row)
-                  firm end-col, utf16-units(line-text).length
-                  firm prefix, slice-utf16(line-text, 0, col)
-                  firm after, slice-utf16-from(line-text, end-col)
+                  firm end-column, utf16-units(line-text).length
 
-                  firm tail
-                    trim
-                      slice-utf16(line-text, callee-chunk.span.end.column, end-col)
+                  firm tail-slice
+                    slice-utf16
+                      bind line, line-text
+                      bind start, callee-chunk.span.end.column
+                      bind end, end-column
 
-                  flex args-text, ''
+                  firm tail, trim(tail-slice)
+                  flex arguments-text, ''
 
                   case starts-with(tail, ',')
-                    save args-text, trim(substring(tail, 1))
+                    save arguments-text, trim(substring(tail, 1))
 
-                  firm replacement, '{callee-chunk.text}({args-text})'
-                  firm fixed-line, '{prefix}{replacement}{after}'
-                  firm fixed-source, replace-source-line(lines, row, fixed-line)
+                  firm replacement, '{callee-chunk.text}({arguments-text})'
 
                   firm report-span
                     make span
@@ -9045,29 +9739,29 @@ task check-concise-node, mark private
                       bind end
                         make position
                           bind line, row
-                          bind column, end-col
+                          bind column, end-column
 
                   firm message
                     'use direct call `{callee-chunk.text}(...)` instead of legacy `call {callee-chunk.text}`'
 
-                  fork
-                    case style-same-program(source, fixed-source, lean)
-                      firm fix-value
-                        make put
-                          bind span, report-span
-                          bind text, replacement
-
-                      out.push(fixed-report(message, report-span, fix-value))
-                    miss
-                      out.push(report(message, report-span))
+                  candidates.push
+                    make style-candidate
+                      bind message, message
+                      bind span, report-span
+                      bind has-fix, true
+                      bind fix-span, report-span
+                      bind fix-text, replacement
+                      bind require-same-to-report, false
+                      bind fallback-span, make none
+                      bind fallback-text, make none
 
                   back
 
                 case none
-                  flex nothing, 0
+                  void
 
           case none
-            flex nothing, 0
+            void
 
       # Legacy `read <ident>` and `read(<ident>)` -> `<ident>`
       case
@@ -9092,37 +9786,23 @@ task check-concise-node, mark private
 
                   # Defer `walk\n  read <xs>` to L085 (`prefer-direct-walk-take`)
                   # so the whole `walk` header rewrites cleanly to `walk <xs>`.
-                  firm prev-is-bare-walk
+                  firm previous-is-bare-walk
                     and
                       is-above(row, 0)
                       is-equal(trim(get(lines, subtract(row, 1))), 'walk')
 
-                  case not(prev-is-bare-walk)
+                  case not(previous-is-bare-walk)
                     firm line-text, get(lines, row)
-                    firm start-col, read-chunk.span.start.column
-                    flex end-col, target-chunk.span.end.column
+                    flex end-column, target-chunk.span.end.column
 
                     case style-opens-paren(get(nodes, 0))
-                      firm close-col
-                        style-matching-close-paren line-text
-                          read-chunk.span.end.column
+                      firm close-column
+                        style-matching-close-paren(line-text, read-chunk.span.end.column)
 
-                      case is-above(close-col, read-chunk.span.end.column)
-                        save end-col, add(close-col, 1)
+                      case is-above(close-column, read-chunk.span.end.column)
+                        save end-column, add(close-column, 1)
 
-                    firm prefix
-                      slice-utf16
-                        bind line, line-text
-                        bind start, 0
-                        bind end, start-col
-                    firm after, slice-utf16-from(line-text, end-col)
                     firm replacement, target-chunk.text
-                    firm fixed-line, '{prefix}{replacement}{after}'
-                    firm fixed-source
-                      replace-source-line
-                        bind lines, lines
-                        bind target-row, row
-                        bind replacement, fixed-line
 
                     firm report-span
                       make span
@@ -9130,40 +9810,29 @@ task check-concise-node, mark private
                         bind end
                           make position
                             bind line, row
-                            bind column, end-col
+                            bind column, end-column
 
                     firm message
                       'write `{target-chunk.text}` directly instead of legacy `read {target-chunk.text}`'
 
-                    firm read-same
-                      style-same-program
-                        bind before-source, source
-                        bind after-source, fixed-source
-                        bind lean, lean
-
-                    fork
-                      case read-same
-                        firm fix-value
-                          make put
-                            bind span, report-span
-                            bind text, replacement
-
-                        firm read-report
-                          fixed-report
-                            bind message, message
-                            bind span, report-span
-                            bind fix, fix-value
-                        out.push(read-report)
-                      miss
-                        out.push(report(message, report-span))
+                    candidates.push
+                      make style-candidate
+                        bind message, message
+                        bind span, report-span
+                        bind has-fix, true
+                        bind fix-span, report-span
+                        bind fix-text, replacement
+                        bind require-same-to-report, false
+                        bind fallback-span, make none
+                        bind fallback-text, make none
 
                     back
 
               case none
-                flex nothing, 0
+                void
 
           case none
-            flex nothing, 0
+            void
 
       # Legacy `text '...'` or `code '...'` -> `'...'`
       case
@@ -9188,65 +9857,62 @@ task check-concise-node, mark private
             case is-plain-quote
               sift plain-word(get(nodes, 0))
                 case some
-                  take kw-chunk
+                  take keyword-chunk
 
                   firm bounds, style-bounds-of(current)
 
                   case
                     and
                       bounds.found
-                      is-equal(kw-chunk.span.start.line, bounds.end-line)
-                      is-below(kw-chunk.span.start.line, lines.length)
+                      is-equal(keyword-chunk.span.start.line, bounds.end-line)
+                      is-below(keyword-chunk.span.start.line, lines.length)
 
-                    firm row, kw-chunk.span.start.line
+                    firm row, keyword-chunk.span.start.line
                     firm line-text, get(lines, row)
-                    firm start-col, kw-chunk.span.start.column
 
-                    firm after-kw
-                      slice-utf16-from(line-text, kw-chunk.span.end.column)
+                    firm after-keyword
+                      slice-utf16-from(line-text, keyword-chunk.span.end.column)
 
-                    firm quote-offset, index-of(after-kw, '\'')
+                    firm quote-offset, index-of(after-keyword, '\'')
 
                     case is-minimum(quote-offset, 0)
-                      firm quote-col
-                        add(kw-chunk.span.end.column, quote-offset)
-
-                      firm prefix, slice-utf16(line-text, 0, start-col)
-                      firm rest, slice-utf16-from(line-text, quote-col)
-                      firm fixed-line, '{prefix}{rest}'
-
-                      firm fixed-source
-                        replace-source-line(lines, row, fixed-line)
+                      firm quote-column
+                        add(keyword-chunk.span.end.column, quote-offset)
 
                       firm drop-span
                         make span
-                          bind start, kw-chunk.span.start
+                          bind start, keyword-chunk.span.start
                           bind end
                             make position
                               bind line, row
-                              bind column, quote-col
+                              bind column, quote-column
 
                       firm message
                         'omit legacy `{head}` wrapper before a quoted literal'
 
-                      case style-same-program(source, fixed-source, lean)
-                        firm fix-value
-                          make put
-                            bind span, drop-span
-                            bind text, ''
-
-                        out.push(fixed-report(message, drop-span, fix-value))
-                        back
+                      candidates.push
+                        make style-candidate
+                          bind message, message
+                          bind span, drop-span
+                          bind has-fix, true
+                          bind fix-span, drop-span
+                          bind fix-text, ''
+                          bind require-same-to-report, true
+                          bind fallback-span, make none
+                          bind fallback-text, make none
 
                 case none
-                  flex nothing, 0
+                  void
 
-          miss flex nothing, 0
+          miss void
 
       flex child-index, 0
 
       walk case, is-below(child-index, nodes.length)
-        check-concise-node(get(nodes, child-index), lines, source, lean, out)
+        check-concise-node
+          bind current, get(nodes, child-index)
+          bind lines, lines
+          bind candidates, candidates
 
         save child-index, add(child-index, 1)
 
@@ -9267,9 +9933,7 @@ task check-concise-node, mark private
                 check-concise-node
                   bind current, inner
                   bind lines, lines
-                  bind source, source
-                  bind lean, lean
-                  bind out, out
+                  bind candidates, candidates
               case none
                 void
           miss void
@@ -9291,14 +9955,12 @@ task check-concise-node, mark private
                 check-concise-node
                   bind current, inner
                   bind lines, lines
-                  bind source, source
-                  bind lean, lean
-                  bind out, out
+                  bind candidates, candidates
               case none
                 void
           miss void
 
-    miss flex nothing, 0
+    miss void
 
 task prefer-concise
   take tree, like root-node
@@ -9308,7 +9970,8 @@ task prefer-concise
 
   flex out, like list, like rule-report
     make list
-
+  flex candidates, like list, like style-candidate
+    make list
   firm lines, split(source, '\n')
 
   sift tree
@@ -9316,7 +9979,22 @@ task prefer-concise
       walk nodes
         take top-node
 
-        check-concise-node(top-node, lines, source, lean, out)
+        check-concise-node
+          bind current, top-node
+          bind lines, lines
+          bind candidates, candidates
+
+  case is-equal(candidates.length, 0)
+    back out
+
+  firm before-meaning, style-meaning-of-tree(tree, lean)
+
+  verify-style-candidates
+    bind before-meaning, before-meaning
+    bind lines, lines
+    bind candidates, candidates
+    bind lean, lean
+    bind out, out
 
   back out
 
@@ -10243,16 +10921,27 @@ task walk-shadow-block, mark private
 
       case guard
         take body, name guard-body
-        take catch
+        take catches
+        take finally
 
         firm next-outer, merge-name-sets(outer, local-seen)
 
         walk-shadow-block(guard-body, next-outer, out)
 
-        sift catch
+        walk catches
+          take clause
+          walk-shadow-block
+            bind body, clause.body
+            bind outer, next-outer
+            bind out
+
+        sift finally
           case some
-            take clause
-            walk-shadow-block(clause.body, next-outer, out)
+            take final-body
+            walk-shadow-block
+              bind body, final-body
+              bind outer, next-outer
+              bind out
           case none
             flex nothing, 0
 

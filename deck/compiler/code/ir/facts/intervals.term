@@ -89,6 +89,12 @@ load @term/compiler/compile/node
   find type
   find binding
   find method-of
+  find view-node
+  find dock-route
+  find dock-call
+  find form-extend
+  find dock-component
+  find proof
 
 load @term/compiler/compile/node/reach
   find reached
@@ -1085,16 +1091,13 @@ task scan-statement, mark private
 
     case guard
       take body
-      take catch, name handler
+      take catches
 
-      sift handler
-        case some
-          take clause
+      walk catches
+        take clause
 
-          case is-present(clause.name)
-            save one.excluded.{clause.name}, true
-        case none
-          firm idle, 0
+        case is-present(clause.name)
+          save one.excluded.{clause.name}, true
 
     miss firm idle, 0
 
@@ -1451,90 +1454,781 @@ task scan-task, mark private
 
   back one
 
-# every variable name an assignment inside some closure writes
-task names-written-in-closures, mark private
-  take nb, like numbered
-  like hash
-    like text
-    like boolean
+# Zero-clone whole-program AST scan replacing `numbered-of(program)` +
+# `names-written-in-closures` + `names-referenced`, avoiding flattening
+# millions of nested subtrees into a gigabyte-scale `ReachNode` list.
+form program-global-scan, mark shared
+  link named, like hash text boolean
+  link closure-writes, like hash text boolean
 
-  flex names, make hash
-  flex inside-until, -1
+task scan-global-maybe-expr
+  mark private
+  mark roam
+  take value, like maybe expression
+  take scan, like program-global-scan
+  take in-closure, like boolean
 
-  walk nb.nodes
-    take node
-    take at
+  sift value
+    case some
+      take inner
+      scan-global-expr
+        bind value, inner
+        bind scan
+        bind in-closure
+        bind is-callee, false
+    case none
+      back
 
-    sift node
-      case expression-at
-        take e
+task scan-global-expr-list
+  mark private
+  mark roam
+  take values, like list expression
+  take scan, like program-global-scan
+  take in-closure, like boolean
 
-        sift e
-          case closure
-            firm end, add(at, extent(nb, at))
+  walk values
+    take one
+    scan-global-expr
+      bind value, one
+      bind scan
+      bind in-closure
+      bind is-callee, false
 
-            case is-above(end, inside-until)
-              save inside-until, end
-          miss firm idle, 0
+task scan-global-expr
+  mark private
+  mark roam
+  take value, like expression
+  take scan, like program-global-scan
+  take in-closure, like boolean
+  take is-callee, like boolean
 
-      case statement-at
-        take s
+  sift value
+    case variable
+      take name
+      take binding
+      firm kind, binding-kind(binding)
 
-        case is-below(at, inside-until)
-          sift s
-            case assign
-              take target
-              firm written, variable-name(target)
+      case
+        and
+          not(is-callee)
+          is-unequal(kind, 'local')
+          is-unequal(kind, 'parameter')
 
-              case is-present(written)
-                save names.{written}, true
+        save scan.named.{name}, true
 
-            miss firm idle, 0
+    case template
+      take parts
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            scan-global-expr
+              bind value, inner
+              bind scan
+              bind in-closure
+              bind is-callee, false
+          case chunk
+            turn next
 
-  back names
+    case binary
+      take left
+      take right
+      scan-global-expr
+        bind value, left
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-expr
+        bind value, right
+        bind scan
+        bind in-closure
+        bind is-callee, false
 
-# every name read as a value other than a local or a parameter,
-# and not as a call's callee
-task names-referenced, mark private
-  take nb, like numbered
-  like hash
-    like text
-    like boolean
+    case unary
+      take operand
+      scan-global-expr
+        bind value, operand
+        bind scan
+        bind in-closure
+        bind is-callee, false
 
-  flex named, make hash
-  flex callees, make hash
+    case call
+      take callee
+      take args
+      take lace-into
+      scan-global-expr
+        bind value, callee
+        bind scan
+        bind in-closure
+        bind is-callee, true
+      scan-global-expr-list
+        bind values, args
+        bind scan
+        bind in-closure
+      scan-global-maybe-expr
+        bind value, lace-into
+        bind scan
+        bind in-closure
 
-  walk nb.nodes
-    take node
-    take at
+    case array
+      take items
+      scan-global-expr-list
+        bind values, items
+        bind scan
+        bind in-closure
 
-    sift node
-      case expression-at
-        take e
+    case map
+      take entries
+      walk entries
+        take entry
+        scan-global-expr
+          bind value, entry.key
+          bind scan
+          bind in-closure
+          bind is-callee, false
+        scan-global-expr
+          bind value, entry.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
 
-        sift e
-          case call
-            save callees.{add(at, 1)}, true
+    case record
+      take fields
+      take positional
+      walk fields
+        take field
+        scan-global-expr
+          bind value, field.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      walk positional
+        take one
+        scan-global-expr
+          bind value, one
+          bind scan
+          bind in-closure
+          bind is-callee, false
 
-          case variable
-            take name
-            take binding
-            firm kind, binding-kind(binding)
+    case member
+      take target
+      take index
+      scan-global-expr
+        bind value, target
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-maybe-expr
+        bind value, index
+        bind scan
+        bind in-closure
 
-            case
-              and
-                not(callees.has(at))
-                is-unequal(kind, 'local')
-                is-unequal(kind, 'parameter')
+    case await
+      take expr
+      scan-global-expr
+        bind value, expr
+        bind scan
+        bind in-closure
+        bind is-callee, false
 
-              save named.{name}, true
+    case closure
+      take body
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure, true
 
-          miss firm idle, 0
+    case conditional
+      take branches
+      take otherwise
+      walk branches
+        take branch
+        scan-global-expr
+          bind value, branch.cond
+          bind scan
+          bind in-closure
+          bind is-callee, false
+        scan-global-expr
+          bind value, branch.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      scan-global-maybe-expr
+        bind value, otherwise
+        bind scan
+        bind in-closure
 
-      case statement-at
-        firm idle, 0
+    miss
+      back
 
-  back named
+task scan-global-block
+  mark private
+  mark roam
+  take statements, like list statement
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk statements
+    take one
+    scan-global-statement
+      bind value, one
+      bind scan
+      bind in-closure
+
+task scan-global-maybe-block
+  mark private
+  mark roam
+  take block, like maybe list statement
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift block
+    case some
+      take body
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+    case none
+      back
+
+task scan-global-proofs
+  mark private
+  mark roam
+  take steps, like list proof
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk steps
+    take one
+    scan-global-proofs
+      bind steps, one.children
+      bind scan
+      bind in-closure
+    scan-global-maybe-expr
+      bind value, one.expr
+      bind scan
+      bind in-closure
+    scan-global-expr-list
+      bind values, one.args
+      bind scan
+      bind in-closure
+
+task scan-global-extend
+  mark private
+  mark roam
+  take extend, like maybe form-extend
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift extend
+    case some
+      take extended
+      walk extended.links
+        take one
+        scan-global-maybe-expr
+          bind value, one.fallback
+          bind scan
+          bind in-closure
+      walk extended.pins
+        take pin
+        scan-global-expr
+          bind value, pin.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+    case none
+      back
+
+task scan-global-views
+  mark private
+  mark roam
+  take nodes, like list view-node
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk nodes
+    take one
+    scan-global-view
+      bind one
+      bind scan
+      bind in-closure
+
+task scan-global-view
+  mark private
+  mark roam
+  take one, like view-node
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift one
+    case element
+      take attributes
+      take props
+      take children
+      walk attributes
+        take attribute
+        scan-global-expr
+          bind value, attribute.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      walk props
+        take prop
+        scan-global-expr
+          bind value, prop.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      scan-global-views
+        bind nodes, children
+        bind scan
+        bind in-closure
+    case read
+      take value
+      scan-global-expr
+        bind value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+    case fork
+      take branches
+      take otherwise
+      walk branches
+        take branch
+        scan-global-expr
+          bind value, branch.cond
+          bind scan
+          bind in-closure
+          bind is-callee, false
+        scan-global-views
+          bind nodes, branch.body
+          bind scan
+          bind in-closure
+      walk otherwise
+        take inner
+        scan-global-view
+          bind one, inner
+          bind scan
+          bind in-closure
+    case walk
+      take iterable
+      take body
+      scan-global-expr
+        bind value, iterable
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-views
+        bind nodes, body
+        bind scan
+        bind in-closure
+    case save
+      take value
+      scan-global-expr
+        bind value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+    case call
+      take value
+      scan-global-expr
+        bind value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+    miss
+      back
+
+task scan-global-calls
+  mark private
+  mark roam
+  take calls, like list dock-call
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk calls
+    take one-call
+    walk one-call.args
+      take argument
+      scan-global-expr
+        bind value, argument.value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+task scan-global-component
+  mark private
+  mark roam
+  take component, like maybe dock-component
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift component
+    case some
+      take given
+      walk given.props
+        take prop
+        scan-global-expr
+          bind value, prop.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+    case none
+      back
+
+task scan-global-route
+  mark private
+  mark roam
+  take route, like dock-route
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  walk route.methods
+    take method
+    scan-global-calls
+      bind calls, method.calls
+      bind scan
+      bind in-closure
+    walk method.sends
+      take send
+      scan-global-maybe-expr
+        bind value, send.value
+        bind scan
+        bind in-closure
+
+  scan-global-calls
+    bind calls, route.calls
+    bind scan
+    bind in-closure
+  scan-global-component
+    bind component, route.component
+    bind scan
+    bind in-closure
+
+  walk route.directives
+    take send
+    scan-global-maybe-expr
+      bind value, send.value
+      bind scan
+      bind in-closure
+
+  walk route.sends
+    take send
+    scan-global-maybe-expr
+      bind value, send.value
+      bind scan
+      bind in-closure
+
+  walk route.hooks
+    take hook
+    scan-global-calls
+      bind calls, hook.calls
+      bind scan
+      bind in-closure
+
+  walk route.children
+    take child
+    scan-global-route
+      bind route, child
+      bind scan
+      bind in-closure
+
+task scan-global-statement
+  mark private
+  mark roam
+  take value, like statement
+  take scan, like program-global-scan
+  take in-closure, like boolean
+
+  sift value
+    case let
+      take init
+      scan-global-expr
+        bind value, init
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case assign
+      take target
+      take value, name assigned-value
+
+      case in-closure
+        firm written, variable-name(target)
+
+        case is-present(written)
+          save scan.closure-writes.{written}, true
+
+      scan-global-expr
+        bind value, target
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-expr
+        bind value, assigned-value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case expression
+      take expr
+      scan-global-expr
+        bind value, expr
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case if
+      take branches
+      take otherwise
+      walk branches
+        take branch
+        scan-global-expr
+          bind value, branch.cond
+          bind scan
+          bind in-closure
+          bind is-callee, false
+        scan-global-block
+          bind statements, branch.body
+          bind scan
+          bind in-closure
+      scan-global-maybe-block
+        bind block, otherwise
+        bind scan
+        bind in-closure
+
+    case while
+      take cond
+      take body
+      take must, name must-list
+      take down
+      scan-global-expr
+        bind value, cond
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+      scan-global-expr-list
+        bind values, must-list
+        bind scan
+        bind in-closure
+      scan-global-maybe-expr
+        bind value, down
+        bind scan
+        bind in-closure
+
+    case match
+      take subject
+      take cases
+      take otherwise
+      scan-global-expr
+        bind value, subject
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      walk cases
+        take arm
+        scan-global-block
+          bind statements, arm.body
+          bind scan
+          bind in-closure
+      scan-global-maybe-block
+        bind block, otherwise
+        bind scan
+        bind in-closure
+
+    case for-each
+      take iterable
+      take body
+      take must, name must-list
+      scan-global-expr
+        bind value, iterable
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+      scan-global-expr-list
+        bind values, must-list
+        bind scan
+        bind in-closure
+
+    case return
+      take value, name return-value
+      scan-global-maybe-expr
+        bind value, return-value
+        bind scan
+        bind in-closure
+
+    case throw
+      take value, name thrown-value
+      scan-global-expr
+        bind value, thrown-value
+        bind scan
+        bind in-closure
+        bind is-callee, false
+
+    case guard
+      take body
+      take catches
+      take finally
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+      walk catches
+        take clause
+        scan-global-block
+          bind statements, clause.body
+          bind scan
+          bind in-closure
+      scan-global-maybe-block
+        bind block, finally
+        bind scan
+        bind in-closure
+
+    case hold
+      take expr
+      take proof, name proof-steps
+      scan-global-expr
+        bind value, expr
+        bind scan
+        bind in-closure
+        bind is-callee, false
+      scan-global-proofs
+        bind steps, proof-steps
+        bind scan
+        bind in-closure
+
+    case function
+      take params
+      take body
+      take universals
+      take have, name have-list
+      take must, name must-list
+      take down
+      take stub-shape
+      take stub-body
+      walk params
+        take param
+        scan-global-maybe-expr
+          bind value, param.fallback
+          bind scan
+          bind in-closure
+      scan-global-block
+        bind statements, body
+        bind scan
+        bind in-closure
+      walk universals
+        take one
+        scan-global-expr
+          bind value, one.expr
+          bind scan
+          bind in-closure
+          bind is-callee, false
+      scan-global-expr-list
+        bind values, have-list
+        bind scan
+        bind in-closure
+      scan-global-expr-list
+        bind values, must-list
+        bind scan
+        bind in-closure
+      scan-global-maybe-expr
+        bind value, down
+        bind scan
+        bind in-closure
+      sift stub-shape
+        case some
+          take shape
+          scan-global-statement
+            bind value, shape
+            bind scan
+            bind in-closure
+        case none
+          void
+      scan-global-block
+        bind statements, stub-body
+        bind scan
+        bind in-closure
+
+    case record-type
+      take fields
+      take variants
+      take extend
+      take pins
+      walk fields
+        take field
+        scan-global-maybe-expr
+          bind value, field.fallback
+          bind scan
+          bind in-closure
+      walk variants
+        take variant
+        scan-global-expr-list
+          bind values, variant.index-values
+          bind scan
+          bind in-closure
+      scan-global-extend
+        bind extend
+        bind scan
+        bind in-closure
+      walk pins
+        take pin
+        scan-global-expr
+          bind value, pin.value
+          bind scan
+          bind in-closure
+          bind is-callee, false
+
+    case mask
+      take fields
+      walk fields
+        take field
+        scan-global-maybe-expr
+          bind value, field.fallback
+          bind scan
+          bind in-closure
+
+    case view
+      take body
+      scan-global-views
+        bind nodes, body
+        bind scan
+        bind in-closure
+
+    case dock
+      take route
+      scan-global-route
+        bind route
+        bind scan
+        bind in-closure
+
+    miss
+      back
+
+task scan-program-globals, mark private
+  take statements, like list statement
+  like program-global-scan
+
+  firm scan
+    make program-global-scan
+      bind named, make hash
+      bind closure-writes, make hash
+
+  scan-global-block
+    bind statements
+    bind scan
+    bind in-closure, false
+
+  back scan
 
 # ---- the walk of one task ----
 task count-step, mark private
@@ -2683,7 +3377,8 @@ task run-statement, mark private
 
     case guard
       take body
-      take catch, name handler
+      take catches
+      take finally
       firm done, run(ctx, one, body, first, copy-state(state))
 
       # the handler may follow any prefix of the body, so
@@ -2697,17 +3392,71 @@ task run-statement, mark private
 
       flex outs, make list
       outs.push(done)
+      flex q, body-end
 
-      sift handler
+      walk catches
+        take clause
+        firm catch-state
+          run
+            bind ctx
+            bind one
+            bind body, clause.body
+            bind start, q
+            bind state
+              make some, copy-names(caught)
+        outs.push(catch-state)
+
+        firm clause-size
+          block-size
+            bind nb, one.nb
+            bind body, clause.body
+            bind start, q
+        save q, add(q, clause-size)
+
+      case is-equal(catches.length, 0)
+        outs.push
+          make some, copy-names(caught)
+
+      firm before-finally, join-states(outs)
+
+      sift finally
         case some
-          take clause
-          outs.push
-            run(ctx, one, clause.body, body-end, make some, caught)
-        case none
-          outs.push
-            make some, caught
+          take final-body
+          firm final-thrown, copy-names(vars)
+          firm written-names
+            assigned-names
+              bind nb, one.nb
+              bind start, first
+              bind stop, q
 
-      back join-states(outs)
+          walk written-names
+            take written
+            set-name
+              bind one
+              bind vars, final-thrown
+              bind name, written
+              bind v, make any-value
+
+          flex final-inputs, make list
+          final-inputs.push(before-finally)
+          final-inputs.push
+            make some, final-thrown
+
+          firm after-finally
+            run
+              bind ctx
+              bind one
+              bind body, final-body
+              bind start, q
+              bind state, join-states(final-inputs)
+
+          sift before-finally
+            case some
+              back after-finally
+            case none
+              back make none
+        case none
+          back before-finally
 
     miss back state
 
@@ -2894,7 +3643,7 @@ task bounded-arithmetic
 
       miss firm idle, 0
 
-  firm program-nb, numbered-of(program)
+  firm program-scan, scan-program-globals(program)
 
   # the tasks whose every call is in the program and seen here,
   # and the tasks whose answer is the hull of their returns
@@ -2905,7 +3654,7 @@ task bounded-arithmetic
     firm name, function-name(fn)
     save defined.{name}, add(defined.get-or(name, 0), 1)
 
-  firm named, names-referenced(program-nb)
+  firm named, program-scan.named
 
   flex closed, make hash
   flex answers, make hash
@@ -2952,7 +3701,7 @@ task bounded-arithmetic
       bind number-fields, number-fields
       bind closed, closed
       bind answers, answers
-      bind closure-writes, names-written-in-closures(program-nb)
+      bind closure-writes, program-scan.closure-writes
       bind unknown-keys, make hash
       bind arities, make hash
       bind walkers, false
