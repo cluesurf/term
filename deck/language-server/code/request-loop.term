@@ -72,6 +72,14 @@ load ./language-server
   find set-has
   find set-delete
   find renew-graph-readers
+  find clear-preamble-caches
+
+load ./generated-sync
+  find find-generated-workspace-root
+  find missing-generated-paths
+  find ensure-generated-for-root
+  find generated-command-text
+  find generated-execute-command-name
 
 load ./document/sync
   find did-open
@@ -141,6 +149,8 @@ load ./server/reply
   find respond
   find error-reply
   find log-message
+  find info-log-message
+  find show-warning-message
   find null-value
   find is-params-error
   find problem-text
@@ -169,6 +179,9 @@ form trigger-options
 
 form code-action-options
   link code-action-kinds, like list, like text
+
+form execute-command-options
+  link commands, like list, like text
 
 form token-legend
   link token-types, like list, like text
@@ -219,6 +232,8 @@ form server-capabilities
   link completion-provider, like trigger-options
   link signature-help-provider, like trigger-options
   link code-action-provider, like code-action-options
+  link execute-command-provider, like execute-command-options
+    need false
   link code-lens-provider, like resolve-options
   link inlay-hint-provider, like boolean
   link semantic-tokens-provider, like semantic-token-options
@@ -596,6 +611,9 @@ task initialize
         make trigger-options, bind trigger-characters, signature-triggers
       bind code-action-provider
         make code-action-options, bind code-action-kinds, action-kinds
+      bind execute-command-provider
+        make execute-command-options
+          bind commands, texts-of(generated-execute-command-name())
       bind code-lens-provider, make resolve-options, bind resolve-provider, false
       bind inlay-hint-provider, true
       bind semantic-tokens-provider
@@ -1054,6 +1072,147 @@ task workspace-status-request
 
   back respond(message, payload)
 
+# Automatically generate missing gitignored `generated/` grammar files
+# once per workspace root (single-flight locked) before diagnostics run.
+task sync-generated-for-root
+  mark async
+  mark private
+  take server, like language-server
+  take workspace-root, like text
+  take force-retry, like boolean
+  take outbox, like list, like dynamic
+  like boolean
+
+  case is-absent(workspace-root)
+    back false
+
+  firm missing-before, missing-generated-paths(workspace-root)
+
+  case is-equal(missing-before.length, 0)
+    back false
+
+  case and(not(force-retry), server.generated-sync.status.has(workspace-root))
+    back false
+
+  outbox.push
+    info-log-message
+      'generating {missing-before.length} missing generated grammar modules via task/make-generated.term'
+
+  firm outcome
+    ensure-generated-for-root
+      bind state, server.generated-sync
+      bind workspace-root, workspace-root
+      bind force-retry, force-retry
+
+  case not(outcome.attempted)
+    back false
+
+  fork
+    case outcome.succeeded
+      server.exporting.clear()
+      server.graphs.clear()
+      renew-graph-readers(server)
+      clear-preamble-caches(server)
+      outbox.push(info-log-message('generated missing grammar modules in {workspace-root}'))
+
+      walk server.documents.values()
+        take open-document
+        save open-document.stale, true
+
+        fork
+          case is-deferred-server(server)
+            schedule
+              bind server, server
+              bind doc, open-document
+              bind cascade, false
+          miss
+            firm refreshed-notes
+              run-document
+                bind server, server
+                bind doc, open-document
+                bind cascade, false
+            walk refreshed-notes
+              take note
+              outbox.push(note)
+
+      back true
+
+    miss
+      firm command-text, generated-command-text()
+      firm warning-text
+        'Term could not auto-generate missing grammar modules ({outcome.detail}). Run `{command-text}` from {workspace-root}.'
+      outbox.push(log-message(warning-text))
+      outbox.push(show-warning-message(warning-text))
+
+      back false
+
+task opened-document-path-of, mark private
+  take message, like dynamic
+  like text
+
+  firm params, message-params(message)
+
+  case not(is-object(params))
+    back ''
+
+  firm document-field, get-field(params, 'textDocument')
+
+  case not(is-object(document-field))
+    back ''
+
+  firm uri-field, get-field(document-field, 'uri')
+
+  case not(is-text(uri-field))
+    back ''
+
+  back path-for(as-text(uri-field))
+
+task execute-command-request
+  mark async
+  mark private
+  take server, like language-server
+  take message, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm params, message-params(message)
+  flex command-name, ''
+
+  case is-object(params)
+    firm command-field, get-field(params, 'command')
+
+    case is-text(command-field)
+      save command-name, as-text(command-field)
+
+  case is-equal(command-name, generated-execute-command-name())
+    flex target-root, ''
+
+    case is-object(params)
+      firm arguments-field, get-field(params, 'arguments')
+
+      case and(is-array(arguments-field), is-above(array-size(arguments-field), 0))
+        firm first-argument, array-item(arguments-field, 0)
+
+        case is-text(first-argument)
+          save target-root, as-text(first-argument)
+
+    case is-absent(target-root)
+      save target-root, find-generated-workspace-root('', server.workspace-folders)
+
+    firm ok
+      sync-generated-for-root
+        bind server, server
+        bind workspace-root, target-root
+        bind force-retry, true
+        bind outbox, outbox
+
+    flex payload, set-field(make-object(), 'ok', status-loop-from-boolean(ok))
+    save payload, set-field(payload, 'workspaceRoot', from-text(target-root))
+
+    back respond(message, payload)
+
+  back respond(message, null-value())
+
 # ---- the dispatcher ----
 task dispatch, mark async
   take server, like language-server
@@ -1081,7 +1240,49 @@ task dispatch, mark async
 
   fork
     mark unsafe
+    case is-method(message, 'workspace/executeCommand')
+      firm reply
+        execute-command-request
+          bind server, server
+          bind message, message
+          bind outbox, outbox
+      walk outbox
+        take sent
+        out.push(sent)
+      out.push(reply)
+      back out
+
+    case is-method(message, 'initialized')
+      walk server.workspace-folders
+        take folder
+        firm generated-root, find-generated-workspace-root(folder, make list)
+        sync-generated-for-root
+          bind server, server
+          bind workspace-root, generated-root
+          bind force-retry, false
+          bind outbox, outbox
+
+    case is-method(message, 'textDocument/didOpen')
+      firm opened-path, opened-document-path-of(message)
+      firm generated-root, find-generated-workspace-root(opened-path, server.workspace-folders)
+      sync-generated-for-root
+        bind server, server
+        bind workspace-root, generated-root
+        bind force-retry, false
+        bind outbox, outbox
+
     firm answer, handle(server, message, outbox)
+
+    case is-method(message, 'workspace/didChangeWorkspaceFolders')
+      walk server.workspace-folders
+        take folder
+        firm generated-root, find-generated-workspace-root(folder, make list)
+        sync-generated-for-root
+          bind server, server
+          bind workspace-root, generated-root
+          bind force-retry, false
+          bind outbox, outbox
+
     walk outbox
       take sent
       out.push(sent)

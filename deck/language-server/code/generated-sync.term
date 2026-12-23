@@ -1,0 +1,671 @@
+# Automatic workspace generation and diagnostic deduplication for
+# gitignored `generated/` grammar modules (`task/make-generated.term`).
+#
+# On workspace initialization or first document open inside a checkout
+# that defines `task/make-generated.term`, missing `generated/` files
+# are generated once under a per-workspace single-flight lock before
+# diagnostics are computed. If automatic generation cannot run or
+# fails, identical missing `/generated/` diagnostics across transitive
+# imports are enriched with the exact command and collapsed to a single
+# clean workspace diagnostic.
+
+load @term/base/boolean
+  find not, name generated-sync-not
+
+load @term/base/environment
+  find variable, name generated-sync-environment
+
+load @term/base/file/blocking
+  find exists, name generated-sync-exists
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find as-text, name generated-sync-json-text
+  find from-boolean, name generated-sync-json-from-boolean
+  find from-text, name generated-sync-json-from-text
+  find get-field, name generated-sync-json-field
+  find is-object, name generated-sync-json-is-object
+  find is-text, name generated-sync-json-is-text
+  find make-object, name generated-sync-json-object
+  find set-field, name generated-sync-json-set
+
+load @term/base/list
+  find get, name generated-sync-list-get
+  find join, name generated-sync-list-join
+  find list
+
+load @term/base/path
+  find directory, name generated-sync-path-directory
+  find join, name generated-sync-path-join
+
+load @term/base/process/current
+  find program-file, name generated-sync-program-file
+
+load @term/base/process/run
+  find run, name generated-sync-run-command
+
+load @term/base/process/tool
+  find find-tool, name generated-sync-find-tool
+
+load @term/base/text
+  find contains, name generated-sync-contains
+  find ends-with, name generated-sync-ends-with
+  find index-of, name generated-sync-index-of
+  find starts-with, name generated-sync-starts-with
+  find substring, name generated-sync-substring
+  find trim, name generated-sync-trim
+
+# Per-workspace single-flight generation state stored on `language-server`.
+form generated-sync-state, mark shared
+  # `workspace-root` -> `'running'`, `'ready'`, or `'failed'`
+  link status
+    like hash
+      like text
+      like text
+  # `workspace-root` -> last failure summary when status is `'failed'`
+  link errors
+    like hash
+      like text
+      like text
+
+# Result returned by `ensure-generated-for-root`.
+form generated-sync-outcome
+  link workspace-root, like text
+  link attempted, like boolean
+  link succeeded, like boolean
+  link detail, like text
+
+# Resolved command and argument list for invoking `task/make-generated.term`.
+form generated-runner-command, mark private
+  link command, like text
+  link argument-list, like list, like text
+
+task make-generated-sync-state
+  like generated-sync-state
+
+  back
+    make generated-sync-state
+      bind status, make hash
+      bind errors, make hash
+
+# Canonical command shown in hints, notifications, and Quick Fixes.
+task generated-command-text
+  like text
+
+  back 'term run task/make-generated.term -- make-generated --commit'
+
+# LSP command identifier wired through `workspace/executeCommand`.
+task generated-execute-command-name
+  like text
+
+  back 'term.generateGrammars'
+
+# Canonical relative paths materialized by `task/make-generated.term`.
+task expected-generated-relative-paths
+  like list, like text
+
+  flex outputs, like list, like text
+    make list
+
+  outputs.push('deck/compiler/code/compile/mill/generated/grammar.term')
+  outputs.push('deck/grammar/code/text/latex/generated/grammar.term')
+  outputs.push('deck/grammar/code/text/latex/generated/scope-grammar.term')
+  outputs.push('deck/grammar/code/text/math/generated/grammar.term')
+  outputs.push('deck/grammar/code/text/query/generated/grammar.term')
+  outputs.push('deck/grammar/code/text/pattern/generated/grammar.term')
+  outputs.push('deck/grammar/code/text/bibtex/generated/grammar.term')
+  outputs.push('deck/grammar/code/text/note/generated/grammar.term')
+  outputs.push('deck/grammar/code/text/glob/generated/grammar.term')
+  outputs.push('deck/grammar/code/text/schedule/generated/grammar.term')
+  outputs.push('deck/package/code/generated/deck-grammar-text.term')
+  outputs.push('deck/package/code/generated/lock-grammar-text.term')
+  outputs.push('deck/grammar/code/text/latex/generated/compiled.term')
+  outputs.push('deck/compiler/code/compile/cache/generated/scope.term')
+
+  back outputs
+
+task has-make-generated-script
+  take workspace-root, like text
+  like boolean
+
+  case is-absent(workspace-root)
+    back false
+
+  firm script-path, generated-sync-path-join(workspace-root, 'task/make-generated.term')
+
+  back generated-sync-exists(script-path)
+
+# Walk upward from `start-path` up to 16 parent folders to find a
+# workspace root containing `task/make-generated.term`.
+task climb-for-make-generated, mark private
+  take start-path, like text
+  like text
+
+  case is-absent(start-path)
+    back ''
+
+  flex current, start-path
+  flex step, 0
+
+  walk case, is-below(step, 16)
+    case has-make-generated-script(current)
+      back current
+
+    firm parent, generated-sync-path-directory(current)
+
+    case or(is-absent(parent), is-equal(parent, current))
+      back ''
+
+    save current, parent
+    save step, add(step, 1)
+
+  back ''
+
+# Locate the workspace root containing `task/make-generated.term` from
+# configured workspace folders or an open document path.
+task find-generated-workspace-root
+  take document-path, like text
+  take workspace-folders, like list, like text
+  like text
+
+  case is-present(document-path)
+    firm climbed, climb-for-make-generated(document-path)
+
+    case is-present(climbed)
+      back climbed
+
+  walk workspace-folders
+    take folder
+    firm found, climb-for-make-generated(folder)
+
+    case is-present(found)
+      back found
+
+  back ''
+
+# List every expected generated grammar file missing on disk under
+# `workspace-root`. Returns an empty list when `task/make-generated.term`
+# is not present.
+task missing-generated-paths
+  take workspace-root, like text
+  like list, like text
+
+  flex missing, like list, like text
+    make list
+
+  case generated-sync-not(has-make-generated-script(workspace-root))
+    back missing
+
+  walk expected-generated-relative-paths()
+    take relative-path
+    firm full-path, generated-sync-path-join(workspace-root, relative-path)
+
+    case generated-sync-not(generated-sync-exists(full-path))
+      missing.push(relative-path)
+
+  back missing
+
+# Whether a diagnostic represents an unresolved `load` targeting a
+# `/generated/` grammar or cache-scope module.
+task is-generated-unresolved-load
+  take diagnostic-name-text, like text
+  take message-text, like text
+  like boolean
+
+  firm looks-unresolved
+    or
+      is-equal(diagnostic-name-text, 'unresolved-load')
+      generated-sync-contains(message-text, 'nothing answers load')
+      generated-sync-contains(message-text, 'unresolved load')
+
+  case generated-sync-not(looks-unresolved)
+    back false
+
+  back
+    or
+      generated-sync-contains(message-text, '/generated/')
+      generated-sync-contains(message-text, './generated/')
+      generated-sync-contains(message-text, 'generated/grammar')
+      generated-sync-contains(message-text, 'generated/scope')
+      generated-sync-contains(message-text, 'generated/deck-grammar-text')
+      generated-sync-contains(message-text, 'generated/lock-grammar-text')
+      generated-sync-contains(message-text, 'generated/compiled')
+
+# Canonical key for a missing `/generated/` load target so duplicate
+# transitive import errors collapse cleanly.
+task generated-load-target-key
+  take message-text, like text
+  like text
+
+  firm generated-marker, generated-sync-index-of(message-text, 'generated/')
+
+  case is-below(generated-marker, 0)
+    back 'generated/grammar'
+
+  flex tail, generated-sync-substring(message-text, generated-marker)
+  flex cut, tail.length
+
+  walk
+    make list
+      ' '
+      '\n'
+      '\r'
+      '\t'
+      ','
+      ';'
+      ')'
+      '"'
+      '\''
+      '`'
+    take stopper
+    firm found-at, generated-sync-index-of(tail, stopper)
+
+    case and(is-above(found-at, 0), is-below(found-at, cut))
+      save cut, found-at
+
+  firm raw-slice
+    generated-sync-substring
+      bind value, tail
+      bind start-index, 0
+      bind end-index, cut
+  firm extracted, generated-sync-trim(raw-slice)
+
+  case is-absent(extracted)
+    back 'generated/grammar'
+
+  back extracted
+
+# Actionable developer hint attached when generated grammar modules are
+# missing on disk and automatic generation either failed or did not run.
+task generated-missing-hint
+  take workspace-root, like text
+  take failure-detail, like text
+  like text
+
+  firm command-text, generated-command-text()
+
+  case is-present(failure-detail)
+    back 'Generated grammar modules are missing and automatic generation failed ({failure-detail}). Run `{command-text}` from {workspace-root} to generate them.'
+
+  case is-present(workspace-root)
+    back 'Generated grammar modules are missing. Run `{command-text}` from {workspace-root} to generate them.'
+
+  back 'Generated grammar modules are missing. Run `{command-text}` from the workspace root to generate them.'
+
+# Lookup stored automatic-generation failure summary for a workspace.
+task generated-sync-error-for
+  take state, like generated-sync-state
+  take workspace-root, like text
+  like text
+
+  case is-absent(workspace-root)
+    back ''
+
+  case state.errors.has(workspace-root)
+    back state.errors.get(workspace-root)
+
+  back ''
+
+# Deduplicate identical or transitive missing `/generated/` diagnostics
+# into a single clean workspace diagnostic enriched with the exact
+# remediation hint and Quick Fix metadata.
+task deduplicate-generated-diagnostics
+  take diagnostics, like list, like dynamic
+  take workspace-root, like text
+  take failure-detail, like text
+  like list, like dynamic
+
+  flex kept, like list, like dynamic
+    make list
+  flex seen-generated-targets
+    like hash
+      like text
+      like boolean
+    make hash
+  flex generated-targets, like list, like text
+    make list
+  flex first-generated-index, -1
+  flex collapsed-count, 0
+
+  walk diagnostics
+    take item
+    firm data-field, generated-sync-json-field(item, 'data')
+    firm name-field, generated-sync-json-field(data-field, 'name')
+    firm message-field, generated-sync-json-field(item, 'message')
+
+    flex name-text, ''
+
+    case generated-sync-json-is-text(name-field)
+      save name-text, generated-sync-json-text(name-field)
+
+    flex message-text, ''
+
+    case generated-sync-json-is-text(message-field)
+      save message-text, generated-sync-json-text(message-field)
+
+    case is-generated-unresolved-load(name-text, message-text)
+      firm target-key, generated-load-target-key(message-text)
+
+      case generated-sync-not(seen-generated-targets.has(target-key))
+        seen-generated-targets.set(target-key, true)
+        generated-targets.push(target-key)
+
+      fork
+        case is-below(first-generated-index, 0)
+          save first-generated-index, kept.length
+          kept.push(item)
+        miss
+          save collapsed-count, add(collapsed-count, 1)
+
+      turn next
+
+    kept.push(item)
+
+  case is-below(first-generated-index, 0)
+    back kept
+
+  firm base-item, generated-sync-list-get(kept, first-generated-index)
+  firm base-message-field, generated-sync-json-field(base-item, 'message')
+  flex base-message, ''
+
+  case generated-sync-json-is-text(base-message-field)
+    save base-message, generated-sync-json-text(base-message-field)
+
+  firm hint-text, generated-missing-hint(workspace-root, failure-detail)
+  firm target-summary, generated-sync-list-join(generated-targets, ', ')
+  flex final-message, base-message
+
+  case is-above(collapsed-count, 0)
+    firm total-count, add(collapsed-count, 1)
+    save final-message
+      'Missing generated modules ({target-summary}; {total-count} unresolved imports collapsed). {hint-text}'
+
+  case
+    and
+      is-equal(collapsed-count, 0)
+      generated-sync-not(generated-sync-contains(final-message, 'make-generated'))
+
+    save final-message, '{base-message}\n{hint-text}'
+
+  firm existing-data, generated-sync-json-field(base-item, 'data')
+  flex next-data, generated-sync-json-object()
+
+  case generated-sync-json-is-object(existing-data)
+    save next-data, existing-data
+
+  firm generated-flag, generated-sync-json-from-boolean(true)
+  firm workspace-json, generated-sync-json-from-text(workspace-root)
+  firm command-json, generated-sync-json-from-text(generated-command-text())
+  save next-data
+    generated-sync-json-set
+      bind value, next-data
+      bind key, 'generatedMissing'
+      bind field, generated-flag
+  save next-data
+    generated-sync-json-set
+      bind value, next-data
+      bind key, 'workspaceRoot'
+      bind field, workspace-json
+  save next-data
+    generated-sync-json-set
+      bind value, next-data
+      bind key, 'generatedCommand'
+      bind field, command-json
+
+  firm final-message-json, generated-sync-json-from-text(final-message)
+  flex updated
+    generated-sync-json-set
+      bind value, base-item
+      bind key, 'message'
+      bind field, final-message-json
+  save updated
+    generated-sync-json-set
+      bind value, updated
+      bind key, 'data'
+      bind field, next-data
+
+  flex rebuilt, like list, like dynamic
+    make list
+  flex index, 0
+
+  walk kept
+    take entry
+
+    fork
+      case is-equal(index, first-generated-index)
+        rebuilt.push(updated)
+      miss
+        rebuilt.push(entry)
+
+    save index, add(index, 1)
+
+  back rebuilt
+
+# Resolve an executable command capable of running
+# `task/make-generated.term -- make-generated --commit`.
+task resolve-generated-runner
+  mark async
+  mark private
+  take workspace-root, like text
+  like generated-runner-command
+
+  flex run-arguments, like list, like text
+    make list
+
+  run-arguments.push('run')
+  run-arguments.push('task/make-generated.term')
+  run-arguments.push('--')
+  run-arguments.push('make-generated')
+  run-arguments.push('--commit')
+
+  firm native-binary, generated-sync-path-join(workspace-root, 'host/native/term')
+
+  case generated-sync-exists(native-binary)
+    back
+      make generated-runner-command
+        bind command, native-binary
+        bind argument-list, run-arguments
+
+  firm local-binary, generated-sync-path-join(workspace-root, 'host/term')
+
+  case generated-sync-exists(local-binary)
+    back
+      make generated-runner-command
+        bind command, local-binary
+        bind argument-list, run-arguments
+
+  flex current-program, ''
+
+  fork
+    mark unsafe
+    save current-program, generated-sync-program-file()
+  halt take
+    take problem
+    save current-program, ''
+
+  case
+    and
+      is-present(current-program)
+      or
+        generated-sync-ends-with(current-program, '/term')
+        generated-sync-ends-with(current-program, '\\term.exe')
+
+    back
+      make generated-runner-command
+        bind command, current-program
+        bind argument-list, run-arguments
+
+  firm path-term, generated-sync-find-tool('term')
+
+  case is-present(path-term)
+    back
+      make generated-runner-command
+        bind command, path-term
+        bind argument-list, run-arguments
+
+  firm line-script, generated-sync-path-join(workspace-root, 'host/line.js')
+
+  case generated-sync-exists(line-script)
+    firm node-binary, generated-sync-find-tool('node')
+
+    case is-present(node-binary)
+      flex node-arguments, like list, like text
+        make list
+
+      node-arguments.push(line-script)
+
+      walk run-arguments
+        take part
+        node-arguments.push(part)
+
+      back
+        make generated-runner-command
+          bind command, node-binary
+          bind argument-list, node-arguments
+
+  back
+    make generated-runner-command
+      bind command, ''
+      bind argument-list, make list
+
+# Ensure generated grammar modules exist for `workspace-root` by running
+# `task/make-generated.term -- make-generated --commit` at most once
+# under a per-workspace single-flight lock (unless `force-retry` is true).
+task ensure-generated-for-root, mark async
+  take state, like generated-sync-state
+  take workspace-root, like text
+  take force-retry, like boolean
+  like generated-sync-outcome
+
+  case generated-sync-not(has-make-generated-script(workspace-root))
+    back
+      make generated-sync-outcome
+        bind workspace-root, workspace-root
+        bind attempted, false
+        bind succeeded, true
+        bind detail, ''
+
+  firm missing, missing-generated-paths(workspace-root)
+
+  case is-equal(missing.length, 0)
+    state.status.set(workspace-root, 'ready')
+    state.errors.remove(workspace-root)
+
+    back
+      make generated-sync-outcome
+        bind workspace-root, workspace-root
+        bind attempted, false
+        bind succeeded, true
+        bind detail, ''
+
+  firm opt-out, generated-sync-environment('TERM_LSP_NO_AUTO_GENERATE')
+
+  case
+    and
+      generated-sync-not(force-retry)
+      or(is-equal(opt-out, '1'), is-equal(opt-out, 'true'))
+
+    back
+      make generated-sync-outcome
+        bind workspace-root, workspace-root
+        bind attempted, false
+        bind succeeded, false
+        bind detail, 'disabled by TERM_LSP_NO_AUTO_GENERATE'
+
+  case state.status.has(workspace-root)
+    firm existing-status, state.status.get(workspace-root)
+
+    case is-equal(existing-status, 'running')
+      back
+        make generated-sync-outcome
+          bind workspace-root, workspace-root
+          bind attempted, false
+          bind succeeded, false
+          bind detail, 'already running'
+
+    case generated-sync-not(force-retry)
+      firm prior-error, generated-sync-error-for(state, workspace-root)
+      firm prior-ok, is-equal(existing-status, 'ready')
+
+      back
+        make generated-sync-outcome
+          bind workspace-root, workspace-root
+          bind attempted, false
+          bind succeeded, prior-ok
+          bind detail, prior-error
+
+  state.status.set(workspace-root, 'running')
+
+  firm runner, resolve-generated-runner(workspace-root)
+
+  case is-absent(runner.command)
+    firm reason, 'term executable not found on PATH or in host/'
+    state.status.set(workspace-root, 'failed')
+    state.errors.set(workspace-root, reason)
+
+    back
+      make generated-sync-outcome
+        bind workspace-root, workspace-root
+        bind attempted, true
+        bind succeeded, false
+        bind detail, reason
+
+  flex exit-code, -1
+  flex failure-text, ''
+
+  fork
+    mark unsafe
+    firm process-result
+      call generated-sync-run-command
+        bind command, runner.command
+        bind argument-list, runner.argument-list
+        bind directory, workspace-root
+        bind limit, 120000
+        wait true
+
+    save exit-code, process-result.code
+
+    case is-unequal(exit-code, 0)
+      firm raw-error, generated-sync-trim(process-result.error)
+      firm raw-output, generated-sync-trim(process-result.output)
+
+      fork
+        case is-present(raw-error)
+          save failure-text, raw-error
+        case is-present(raw-output)
+          save failure-text, raw-output
+        miss
+          save failure-text, 'exit code {exit-code}'
+
+  halt take
+    take problem
+    save exit-code, -1
+    save failure-text, '{problem.note}'
+
+  firm remaining, missing-generated-paths(workspace-root)
+
+  case and(is-equal(exit-code, 0), is-equal(remaining.length, 0))
+    state.status.set(workspace-root, 'ready')
+    state.errors.remove(workspace-root)
+
+    back
+      make generated-sync-outcome
+        bind workspace-root, workspace-root
+        bind attempted, true
+        bind succeeded, true
+        bind detail, ''
+
+  case is-absent(failure-text)
+    save failure-text, '{remaining.length} generated modules still missing'
+
+  state.status.set(workspace-root, 'failed')
+  state.errors.set(workspace-root, failure-text)
+
+  back
+    make generated-sync-outcome
+      bind workspace-root, workspace-root
+      bind attempted, true
+      bind succeeded, false
+      bind detail, failure-text

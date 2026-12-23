@@ -793,18 +793,152 @@ task hmr-hub-read-id
 
   back hub.build-id
 
+# Verify that an HTTP Origin header points strictly to a local loopback
+# host (`localhost`, `127.0.0.1`, or `[::1]`) with an optional numeric
+# port so the dev HMR hub never exposes local assets via wildcard CORS.
+task is-loopback-origin
+  take origin, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(origin))
+  flex rest, ''
+
+  fork
+    case starts-with(lowered, 'http://')
+      save rest, substring(lowered, 7)
+    case starts-with(lowered, 'https://')
+      save rest, substring(lowered, 8)
+    miss
+      back false
+
+  case or(is-absent(rest), text-contains(rest, '/'), text-contains(rest, '@'), text-contains(rest, '\\'))
+    back false
+
+  case or(is-equal(rest, 'localhost'), is-equal(rest, '127.0.0.1'), is-equal(rest, '[::1]'))
+    back true
+
+  flex port-text, ''
+
+  fork
+    case starts-with(rest, 'localhost:')
+      save port-text, substring(rest, 10)
+    case starts-with(rest, '127.0.0.1:')
+      save port-text, substring(rest, 10)
+    case starts-with(rest, '[::1]:')
+      save port-text, substring(rest, 6)
+    miss
+      back false
+
+  case or(is-absent(port-text), is-above(rune-count(port-text), 5))
+    back false
+
+  walk split(port-text, '')
+    take digit
+
+    case not(text-contains('0123456789', digit))
+      back false
+
+  back true
+
+task hmr-allowed-origin, mark private
+  take asked, like http-request
+  like text
+
+  flex origin, ''
+
+  case asked.headers.has('origin')
+    save origin, asked.headers.get('origin')
+
+  case and(is-absent(origin), asked.headers.has('Origin'))
+    save origin, asked.headers.get('Origin')
+
+  case is-loopback-origin(origin)
+    back trim(origin)
+
+  back ''
+
+task safe-dev-asset-path, mark private
+  take build-directory, like text
+  take relative-path, like text
+  like text
+
+  case
+    or
+      is-absent(relative-path)
+      starts-with(relative-path, '/')
+      text-contains(relative-path, '\\')
+      text-contains(relative-path, '\0')
+
+    back ''
+
+  walk split(relative-path, '/')
+    take segment
+
+    case or(is-equal(segment, '.'), is-equal(segment, '..'))
+      back ''
+
+  firm candidate, path-join(build-directory, relative-path)
+
+  case not(path-exists(candidate))
+    back ''
+
+  fork
+    mark unsafe
+    firm real-build, resolve-real(build-directory)
+    firm real-candidate, resolve-real(candidate)
+    flex build-prefix, real-build
+
+    case not(ends-with(build-prefix, '/'))
+      save build-prefix, '{build-prefix}/'
+
+    case starts-with(real-candidate, build-prefix)
+      back real-candidate
+
+  halt take
+    take problem
+    firm ignored, problem
+
+  back ''
+
 task hmr-hub-answer
   take status, like number
   take content-type, like text
   take body, like text
+  take allowed-origin, like text
+    fall ''
   like http-response
   mark private
 
   flex resp, make-http-response(status, body)
-  save resp, with-header(resp, 'content-type', content-type)
-  save resp, with-header(resp, 'cache-control', 'no-store')
+  save resp
+    with-header
+      bind response, resp
+      bind name, 'content-type'
+      bind value, content-type
+  save resp
+    with-header
+      bind response, resp
+      bind name, 'cache-control'
+      bind value, 'no-store'
+  save resp
+    with-header
+      bind response, resp
+      bind name, 'x-content-type-options'
+      bind value, 'nosniff'
 
-  back with-header(resp, 'access-control-allow-origin', '*')
+  case is-present(allowed-origin)
+    save resp
+      with-header
+        bind response, resp
+        bind name, 'access-control-allow-origin'
+        bind value, allowed-origin
+    save resp
+      with-header
+        bind response, resp
+        bind name, 'vary'
+        bind value, 'Origin'
+
+  back resp
 
 task hmr-hub-handle
   take asked, like http-request
@@ -812,6 +946,7 @@ task hmr-hub-handle
   like http-response
   mark private
 
+  firm allowed-origin, hmr-allowed-origin(asked)
   flex empty-routes, like list, like dev-route-entry
     make list
 
@@ -840,14 +975,36 @@ task hmr-hub-handle
         flex dropped, problem
 
       flex resp, make-stream(stream)
-      back with-header(resp, 'access-control-allow-origin', '*')
+
+      case is-present(allowed-origin)
+        save resp
+          with-header
+            bind response, resp
+            bind name, 'access-control-allow-origin'
+            bind value, allowed-origin
+        save resp
+          with-header
+            bind response, resp
+            bind name, 'vary'
+            bind value, 'Origin'
+
+      back resp
 
     case target-hmr-client
       take stream-path
       back
-        hmr-hub-answer(200, 'text/javascript; charset=UTF-8', dev-client(stream-path))
+        hmr-hub-answer
+          bind status, 200
+          bind content-type, 'text/javascript; charset=UTF-8'
+          bind body, dev-client(stream-path)
+          bind allowed-origin, allowed-origin
     case target-build-id
-      back hmr-hub-answer(200, 'text/plain; charset=UTF-8', hmr-hub-read-id(hub))
+      back
+        hmr-hub-answer
+          bind status, 200
+          bind content-type, 'text/plain; charset=UTF-8'
+          bind body, hmr-hub-read-id(hub)
+          bind allowed-origin, allowed-origin
 
     case target-static-asset
       take relative-path
@@ -870,15 +1027,20 @@ task hmr-hub-handle
 
         firm manifest, parse-asset-manifest(manifest-text)
         firm resolved-relative, resolve-manifest-asset(manifest, relative-path)
-        flex asset-file, path-join(build-dir, resolved-relative)
+        flex asset-file, safe-dev-asset-path(build-dir, resolved-relative)
 
-        case not(path-exists(asset-file))
-          save asset-file, path-join(build-dir, relative-path)
+        case is-absent(asset-file)
+          save asset-file, safe-dev-asset-path(build-dir, relative-path)
 
-        case path-exists(asset-file)
+        case is-present(asset-file)
           fork
             mark unsafe
-            flex reply, hmr-hub-answer(200, content-type, read-whole(asset-file))
+            flex reply
+              hmr-hub-answer
+                bind status, 200
+                bind content-type, content-type
+                bind body, read-whole(asset-file)
+                bind allowed-origin, allowed-origin
             case is-hashed
               save reply
                 with-header reply
@@ -889,11 +1051,26 @@ task hmr-hub-handle
           halt take
             take problem
             back
-              hmr-hub-answer(500, 'text/plain; charset=UTF-8', 'asset read failed')
+              hmr-hub-answer
+                bind status, 500
+                bind content-type, 'text/plain; charset=UTF-8'
+                bind body, 'asset read failed'
+                bind allowed-origin, allowed-origin
 
-      back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+      back
+        hmr-hub-answer
+          bind status, 404
+          bind content-type, 'text/plain; charset=UTF-8'
+          bind body, '404 Not Found'
+          bind allowed-origin, allowed-origin
 
-    miss back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+    miss
+      back
+        hmr-hub-answer
+          bind status, 404
+          bind content-type, 'text/plain; charset=UTF-8'
+          bind body, '404 Not Found'
+          bind allowed-origin, allowed-origin
 
 # Push one named SSE event to every open client on `hub`,
 # dropping closed streams.
@@ -1021,10 +1198,20 @@ task start-boot-hmr-hub
 
             halt take
               take problem
-              back hmr-hub-answer(500, 'text/plain; charset=UTF-8', problem.note)
+              back
+                hmr-hub-answer
+                  bind status, 500
+                  bind content-type, 'text/plain; charset=UTF-8'
+                  bind body, problem.note
+                  bind allowed-origin, hmr-allowed-origin(asked)
 
           case none
-            back hmr-hub-answer(503, 'text/plain; charset=UTF-8', 'hmr hub starting')
+            back
+              hmr-hub-answer
+                bind status, 503
+                bind content-type, 'text/plain; charset=UTF-8'
+                bind body, 'hmr hub starting'
+                bind allowed-origin, hmr-allowed-origin(asked)
   flex hub
     make boot-hmr-hub
       bind server, srv
