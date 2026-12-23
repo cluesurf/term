@@ -1,1312 +1,243 @@
-# Pure-Term bidirectional YAML subset parser (`parse`) and
-# footgun-safe emitter (`format`) converting directly to and
-# from `@term/data`'s canonical `data` tree. Supports nested
-# mappings, block sequences, inline lists and maps, comments,
-# literal (`|`) and folded (`>`) multiline block scalars,
-# booleans, numbers, and nulls. When emitting YAML, strings that
-# YAML 1.1 or 1.2 could misread (`yes`, `no`, `on`, `off`,
-# `true`, `false`, `null`, `NO`, `0123`, `1.0`, etc.) are always
-# quoted.
-load @term/base/boolean
-  find not
+# Pure-Term bidirectional YAML parser (`parse`) and footgun-safe
+# declarative `lace` emitter (`format`) converting directly to and
+# from `@term/data`'s canonical `data` tree. Delegates parsing to the
+# declarative `@term/grammar/text/yaml` mill and streams output through
+# declarative `lace` templates. Strings that YAML 1.1 or 1.2 could
+# misread (`yes`, `no`, `on`, `off`, `true`, `false`, `null`, `NO`,
+# `0123`, `1.0`, etc.) are always quoted on emit.
+
+load @term/base/json
+  find format, name yaml-format-json
+  find from-number
 
 load @term/base/list
-  find push
-  find length
-  find get
-  find set
-  find join
+  find list
+
+load @term/base/rune
+  find rune-to-text
 
 load @term/base/text
-  find rune-at
-  find rune-code-at
-  find rune-count
-  find substring
-  find split
-  find trim
-  find trim-start
-  find trim-end
-  find starts-with
-  find ends-with
-  find to-lower-case
   find contains
-  find replace-all
-
-load @term/base/text/string
-  find concat
-  find repeat
+  find ends-with
+  find rune-at
+  find rune-count
+  find split
+  find to-lower-case
 
 load @term/base/text/number
   find parse-float
   find plain-decimal
 
-load @term/base/json
-  find format, name format-json
-  find from-number
+load @term/base/text/string
+  find repeat
 
-load @term/base/rune
-  find rune-to-text
+load @term/base/text/unicode
+  find to-runes
+
+load @term/grammar/text/yaml/form
+  find yaml-entry
+  find yaml-node
+
+load @term/grammar/text/yaml/read
+  find parse-yaml-document
 
 load ./base
   find data
-  find data-entry
   find data-defect
+  find data-entry
 
 load ./node
   find integer-text
   find parse-integer
 
-# mutable line cursor for indentation-based YAML parsing
-form yaml-cursor, mark shared
-  link lines, like list, like text
-  link at, like number
+# ---- declarative `lace` view forms and templates ----
 
-# ---------------------------------------------------------------- parsing
-# parse YAML text into canonical `data`
+form yaml-line-view, mark hide
+  link indent, like text
+  link content, like text
+
+lace yaml-quoted-text, mark private
+  take escaped, like text
+
+  '"{escaped}"'
+
+lace yaml-document-text, mark private
+  take lines, like list yaml-line-view
+
+  walk lines
+    take row
+
+    '{row.indent}{row.content}'
+    line
+
+# ---- parsing ----
+
+# Parse YAML text into canonical `data` via the declarative YAML mill.
 task parse
   take input, like text
   like data
 
-  firm normalized, replace-all(replace-all(input, '\r\n', '\n'), '\r', '\n')
-  firm raw-lines, split(normalized, '\n')
-  firm cursor
-    make yaml-cursor
-      bind lines, raw-lines
-      bind at, 0
+  firm document, parse-yaml-document(input)
 
-  yaml-skip-blank cursor
+  case not(document.ok)
+    flex message, 'malformed YAML document'
 
-  case is-minimum(cursor.at, length(cursor.lines))
-    back make blank
+    case is-above(document.problems.length, 0)
+      save message, document.problems.get(0).message
 
-  firm first-trimmed, trim(get(cursor.lines, cursor.at))
-
-  case is-equal(first-trimmed, '---')
-    save cursor.at, add(cursor.at, 1)
-
-    yaml-skip-blank cursor
-
-  case is-minimum(cursor.at, length(cursor.lines))
-    back make blank
-
-  firm indent, yaml-line-indent(get(cursor.lines, cursor.at))
-  back yaml-parse-block(cursor, indent)
-
-# advance past blank lines, comment-only lines, and document end
-# markers
-task yaml-skip-blank, mark private
-  take cursor, like yaml-cursor
-  like void
-
-  walk case, is-below(cursor.at, length(cursor.lines))
-    firm raw, get(cursor.lines, cursor.at)
-    firm trimmed, trim(raw)
-
-    fork
-      case
-        or
-          is-absent(trimmed)
-          starts-with(trimmed, '#')
-
-        save cursor.at, add(cursor.at, 1)
-      miss
-        back
-
-# count leading spaces on a line
-task yaml-line-indent, mark private
-  take line, like text
-  like number
-
-  flex i, 0
-  firm n, rune-count(line)
-
-  walk case
-    and
-      is-below(i, n)
-      is-equal(rune-at(line, i), ' ')
-
-    save i, add(i, 1)
-
-  back i
-
-# strip unquoted trailing `# comment` preceded by whitespace (or
-# at start)
-task yaml-strip-comment, mark private
-  take text-in, like text
-  like text
-
-  firm n, rune-count(text-in)
-
-  flex i, 0
-  flex in-single, false
-  flex in-double, false
-  flex escaped, false
-
-  walk case, is-below(i, n)
-    firm ch, rune-at(text-in, i)
-
-    fork
-      case in-double
-        fork
-          case escaped
-            save escaped, false
-          miss
-            fork
-              case is-equal(ch, '\\')
-                save escaped, true
-              miss
-                case is-equal(ch, '"')
-                  save in-double, false
-      miss
-        fork
-          case in-single
-            case is-equal(ch, '\'')
-              fork
-                case
-                  and
-                    is-below(add(i, 1), n)
-                    is-equal(rune-at(text-in, add(i, 1)), '\'')
-
-                  save i, add(i, 1)
-                miss
-                  save in-single, false
-          miss
-            fork
-              case is-equal(ch, '"')
-                save in-double, true
-              miss
-                fork
-                  case is-equal(ch, '\'')
-                    save in-single, true
-                  miss
-                    case is-equal(ch, '#')
-                      case
-                        or
-                          is-equal(i, 0)
-                          is-equal(rune-at(text-in, subtract(i, 1)), ' ')
-                          is-equal(rune-at(text-in, subtract(i, 1)), '\t')
-
-                        back trim-end(substring(text-in, 0, i))
-
-    save i, add(i, 1)
-
-  back trim-end(text-in)
-
-# find the index of the mapping colon separator (`:` followed by
-# space, tab, or end of line) outside quotes/flow
-task yaml-find-colon, mark private
-  take text-in, like text
-  like number
-
-  firm n, rune-count(text-in)
-
-  flex i, 0
-  flex in-single, false
-  flex in-double, false
-  flex escaped, false
-  flex depth, 0
-
-  walk case, is-below(i, n)
-    firm ch, rune-at(text-in, i)
-
-    fork
-      case in-double
-        fork
-          case escaped
-            save escaped, false
-          miss
-            fork
-              case is-equal(ch, '\\')
-                save escaped, true
-              miss
-                case is-equal(ch, '"')
-                  save in-double, false
-      miss
-        fork
-          case in-single
-            case is-equal(ch, '\'')
-              fork
-                case
-                  and
-                    is-below(add(i, 1), n)
-                    is-equal(rune-at(text-in, add(i, 1)), '\'')
-
-                  save i, add(i, 1)
-                miss
-                  save in-single, false
-          miss
-            fork
-              case is-equal(ch, '"')
-                save in-double, true
-              miss
-                fork
-                  case is-equal(ch, '\'')
-                    save in-single, true
-                  miss
-                    fork
-                      case or(is-equal(ch, '['), is-equal(ch, '\{'))
-                        save depth, add(depth, 1)
-                      miss
-                        fork
-                          case or(is-equal(ch, ']'), is-equal(ch, '\}'))
-                            case is-above(depth, 0)
-                              save depth, subtract(depth, 1)
-                          miss
-                            case and(is-equal(depth, 0), is-equal(ch, ':'))
-                              firm next-i, add(i, 1)
-
-                              case
-                                or
-                                  is-equal(next-i, n)
-                                  is-equal(rune-at(text-in, next-i), ' ')
-                                  is-equal(rune-at(text-in, next-i), '\t')
-
-                                back i
-
-    save i, add(i, 1)
-
-  back subtract(0, 1)
-
-# whether a trimmed line begins a sequence item (`-` alone or
-# `- `)
-task yaml-is-seq-line, mark private
-  take trimmed, like text
-  like boolean
-
-  back
-    or
-      is-equal(trimmed, '-')
-      starts-with(trimmed, '- ')
-      starts-with(trimmed, '-\t')
-
-# compute net flow bracket/brace balance outside quotes
-task yaml-flow-balance, mark private
-  take text-in, like text
-  like number
-
-  firm n, rune-count(text-in)
-  flex i, 0
-  flex depth, 0
-  flex in-single, false
-  flex in-double, false
-  flex escaped, false
-
-  walk case, is-below(i, n)
-    firm ch, rune-at(text-in, i)
-
-    fork
-      case in-double
-        fork
-          case escaped
-            save escaped, false
-          miss
-            fork
-              case is-equal(ch, '\\')
-                save escaped, true
-              miss
-                case is-equal(ch, '"')
-                  save in-double, false
-      miss
-        fork
-          case in-single
-            case is-equal(ch, '\'')
-              fork
-                case
-                  and
-                    is-below(add(i, 1), n)
-                    is-equal(rune-at(text-in, add(i, 1)), '\'')
-
-                  save i, add(i, 1)
-                miss
-                  save in-single, false
-          miss
-            fork
-              case is-equal(ch, '"')
-                save in-double, true
-              miss
-                fork
-                  case is-equal(ch, '\'')
-                    save in-single, true
-                  miss
-                    fork
-                      case or(is-equal(ch, '['), is-equal(ch, '\{'))
-                        save depth, add(depth, 1)
-                      miss
-                        case or(is-equal(ch, ']'), is-equal(ch, '\}'))
-                          save depth, subtract(depth, 1)
-
-    save i, add(i, 1)
-
-  back depth
-
-# collect a flow collection that may span multiple lines until balanced
-task yaml-collect-flow, mark private
-  take cursor, like yaml-cursor
-  take first-clean, like text
-  like text
-
-  flex combined, first-clean
-  flex balance, yaml-flow-balance(combined)
-
-  walk case
-    and
-      is-above(balance, 0)
-      is-below(cursor.at, length(cursor.lines))
-
-    firm next-raw, get(cursor.lines, cursor.at)
-    firm next-clean, yaml-strip-comment(trim(next-raw))
-    save cursor.at, add(cursor.at, 1)
-
-    case is-present(next-clean)
-      save combined, concat(combined, concat(' ', next-clean))
-      save balance, yaml-flow-balance(combined)
-
-  back combined
-
-# parse a block starting at `cursor/at` with expected
-# indentation `min-indent`
-task yaml-parse-block, mark private
-  take cursor, like yaml-cursor
-  take min-indent, like number
-  like data
-
-  yaml-skip-blank cursor
-
-  case is-minimum(cursor.at, length(cursor.lines))
-    back make blank
-
-  firm raw, get(cursor.lines, cursor.at)
-  firm trimmed, trim(raw)
-
-  case is-equal(trimmed, '...')
-    save cursor.at, add(cursor.at, 1)
-    back make blank
-
-  case yaml-is-seq-line(trimmed)
-    back yaml-parse-sequence(cursor, min-indent)
-
-  firm clean, yaml-strip-comment(trimmed)
-
-  case
-    or
-      starts-with(clean, '[')
-      starts-with(clean, '\{')
-
-    save cursor.at, add(cursor.at, 1)
-    firm flow-text, yaml-collect-flow(cursor, clean)
-    back yaml-parse-flow(flow-text, 0)
-
-  firm colon, yaml-find-colon(clean)
-
-  case is-minimum(colon, 0)
-    back yaml-parse-mapping(cursor, min-indent)
-
-  save cursor.at, add(cursor.at, 1)
-  back yaml-parse-scalar(clean)
-
-# parse a block sequence at `seq-indent`
-task yaml-parse-sequence, mark private
-  take cursor, like yaml-cursor
-  take seq-indent, like number
-  like data
-
-  flex items, like list, like data
-    make list
-
-  walk case, is-below(cursor.at, length(cursor.lines))
-    yaml-skip-blank cursor
-
-    case is-minimum(cursor.at, length(cursor.lines))
-      halt
-
-    firm raw, get(cursor.lines, cursor.at)
-    firm indent, yaml-line-indent(raw)
-
-    case is-below(indent, seq-indent)
-      halt
-    case is-above(indent, seq-indent)
-      halt
-
-    firm trimmed, trim(raw)
-
-    case not(yaml-is-seq-line(trimmed))
-      halt
-
-    flex rest, ''
-
-    case is-above(rune-count(trimmed), 1)
-      save rest, trim-start(substring(trimmed, 2))
-
-    save cursor.at, add(cursor.at, 1)
-    firm rest-clean, yaml-strip-comment(rest)
-
-    fork
-      case is-absent(rest-clean)
-        yaml-skip-blank cursor
-
-        fork
-          case is-below(cursor.at, length(cursor.lines))
-            firm next-indent, yaml-line-indent(get(cursor.lines, cursor.at))
-
-            fork
-              case is-above(next-indent, seq-indent)
-                items.push yaml-parse-block(cursor, next-indent)
-              miss
-                items.push make blank
-          miss
-            items.push make blank
-      miss
-        fork
-          case yaml-is-block-scalar-head(rest-clean)
-            items.push yaml-parse-block-scalar(cursor, seq-indent, rest-clean)
-          miss
-            fork
-              case yaml-is-seq-line(rest-clean)
-                # nested inline `- - item`
-                firm nested-indent, add(seq-indent, 2)
-                firm synth, concat(repeat(' ', nested-indent), rest)
-                flex synthetic-lines, like list, like text
-                  make list
-
-                synthetic-lines.push synth
-
-                firm inner-cursor
-                  make yaml-cursor
-                    bind lines, synthetic-lines
-                    bind at, 0
-
-                items.push yaml-parse-sequence(inner-cursor, nested-indent)
-              miss
-                firm colon, yaml-find-colon(rest-clean)
-
-                fork
-                  case
-                    and
-                      is-minimum(colon, 0)
-                      not
-                        or
-                          starts-with(rest-clean, '[')
-                          starts-with(rest-clean, '\{')
-
-                    # `- key: val` followed by optional
-                    # indented sibling keys
-                    firm item-indent, add(seq-indent, 2)
-                    flex entries, like list, like data-entry
-                      make list
-                    firm first-key
-                      yaml-unquote-key(trim(substring(rest-clean, 0, colon)))
-                    firm first-val-raw, trim(substring(rest-clean, add(colon, 1)))
-                    firm first-val
-                      yaml-parse-entry-value(cursor, item-indent, first-val-raw)
-
-                    entries.push
-                      make data-entry
-                        bind name, first-key
-                        bind base, first-val
-                    yaml-parse-mapping-into cursor, item-indent, entries
-                    items.push make hash, bind list, entries
-                  miss
-                    items.push yaml-parse-inline-value(rest-clean)
-
-  back make array, bind list, items
-
-# parse a block mapping at `map-indent`
-task yaml-parse-mapping, mark private
-  take cursor, like yaml-cursor
-  take map-indent, like number
-  like data
-
-  flex entries, like list, like data-entry
-    make list
-
-  yaml-parse-mapping-into cursor, map-indent, entries
-  back make hash, bind list, entries
-
-task yaml-parse-mapping-into, mark private
-  take cursor, like yaml-cursor
-  take map-indent, like number
-  take entries, like list, like data-entry
-  like void
-
-  walk case, is-below(cursor.at, length(cursor.lines))
-    yaml-skip-blank cursor
-
-    case is-minimum(cursor.at, length(cursor.lines))
-      halt
-
-    firm raw, get(cursor.lines, cursor.at)
-    firm indent, yaml-line-indent(raw)
-
-    case is-below(indent, map-indent)
-      halt
-    case is-above(indent, map-indent)
-      halt
-
-    firm trimmed, trim(raw)
-
-    case
-      or
-        is-equal(trimmed, '...')
-        is-equal(trimmed, '---')
-
-      halt
-    case yaml-is-seq-line(trimmed)
-      halt
-
-    firm clean, yaml-strip-comment(trimmed)
-    firm colon, yaml-find-colon(clean)
-
-    case is-below(colon, 0)
-      halt
-
-    firm key, yaml-unquote-key(trim(substring(clean, 0, colon)))
-    firm val-raw, trim(substring(clean, add(colon, 1)))
-    save cursor.at, add(cursor.at, 1)
-    flex val, yaml-parse-entry-value(cursor, map-indent, val-raw)
-
-    entries.push
-      make data-entry
-        bind name, key
-        bind base, val
-
-# parse the value portion after `key:` (inline scalar/flow,
-# block scalar, or nested block)
-task yaml-parse-entry-value, mark private
-  take cursor, like yaml-cursor
-  take parent-indent, like number
-  take val-raw, like text
-  like data
-
-  case is-absent(val-raw)
-    yaml-skip-blank cursor
-
-    case is-below(cursor.at, length(cursor.lines))
-      firm next-raw, get(cursor.lines, cursor.at)
-      firm next-indent, yaml-line-indent(next-raw)
-      firm next-trimmed, trim(next-raw)
-
-      fork
-        case is-above(next-indent, parent-indent)
-          back yaml-parse-block(cursor, next-indent)
-        miss
-          # YAML allows block sequences at the same indent
-          # as their parent mapping key
-          case
-            and
-              is-equal(next-indent, parent-indent)
-              yaml-is-seq-line(next-trimmed)
-
-            back yaml-parse-sequence(cursor, next-indent)
-
-    back make blank
-
-  case yaml-is-block-scalar-head(val-raw)
-    back yaml-parse-block-scalar(cursor, parent-indent, val-raw)
-
-  case
-    or
-      starts-with(val-raw, '[')
-      starts-with(val-raw, '\{')
-
-    firm flow-text, yaml-collect-flow(cursor, val-raw)
-    back yaml-parse-flow(flow-text, 0)
-
-  back yaml-parse-inline-value(val-raw)
-
-# check if a value header is `|`, `|-`, `|+`, `>`, `>-`, `>+`
-task yaml-is-block-scalar-head, mark private
-  take text-in, like text
-  like boolean
-
-  case
-    or
-      is-equal(text-in, '|')
-      is-equal(text-in, '|-')
-      is-equal(text-in, '|+')
-
-    back true
-  case
-    or
-      is-equal(text-in, '\>')
-      is-equal(text-in, '\>-')
-      is-equal(text-in, '\>+')
-
-    back true
-
-  back false
-
-# parse `|` / `>` multiline block scalar
-task yaml-parse-block-scalar, mark private
-  take cursor, like yaml-cursor
-  take parent-indent, like number
-  take header, like text
-  like data
-
-  firm is-folded, starts-with(header, '\>')
-  flex chomp, 'clip'
-
-  fork
-    case ends-with(header, '-')
-      save chomp, 'strip'
-    miss
-      case ends-with(header, '+')
-        save chomp, 'keep'
-
-  flex block-indent, subtract(0, 1)
-  flex collected, like list, like text
-    make list
-
-  walk case, is-below(cursor.at, length(cursor.lines))
-    firm raw, get(cursor.lines, cursor.at)
-    firm trimmed, trim(raw)
-
-    case is-absent(trimmed)
-      collected.push ''
-
-      save cursor.at, add(cursor.at, 1)
-      turn next
-
-    firm ind, yaml-line-indent(raw)
-
-    case is-below(block-indent, 0)
-      case is-maximum(ind, parent-indent)
-        halt
-
-      save block-indent, ind
-
-    case is-below(ind, block-indent)
-      halt
-
-    collected.push substring(raw, block-indent)
-
-    save cursor.at, add(cursor.at, 1)
-
-  # count trailing empty lines
-  flex trailing, 0
-  flex end-idx, length(collected)
-
-  walk case
-    and
-      is-above(end-idx, 0)
-      is-equal(get(collected, subtract(end-idx, 1)), '')
-
-    save end-idx, subtract(end-idx, 1)
-    save trailing, add(trailing, 1)
-
-  flex out, ''
-
-  fork
-    case is-folded
-      flex i, 0
-
-      walk case, is-below(i, end-idx)
-        firm line, get(collected, i)
-
-        fork
-          case is-equal(i, 0)
-            save out, line
-          miss
-            fork
-              case is-absent(line)
-                save out, concat(out, '\n')
-              miss
-                firm prev, get(collected, subtract(i, 1))
-
-                fork
-                  case is-absent(prev)
-                    save out, concat(out, line)
-                  miss
-                    save out, concat(concat(out, ' '), line)
-
-        save i, add(i, 1)
-    miss
-      flex body-lines, like list, like text
-        make list
-      flex i, 0
-
-      walk case, is-below(i, end-idx)
-        body-lines.push get(collected, i)
-
-        save i, add(i, 1)
-
-      save out, join(body-lines, '\n')
-
-  case is-equal(chomp, 'strip')
-    back make text, bind value, out
-
-  case is-equal(chomp, 'clip')
-    case is-above(end-idx, 0)
-      save out, concat(out, '\n')
-
-    back make text, bind value, out
-
-  # keep: append trailing newlines
-  case is-above(end-idx, 0)
-    save out, concat(out, '\n')
-
-  flex t, 0
-
-  walk case, is-below(t, trailing)
-    save out, concat(out, '\n')
-    save t, add(t, 1)
-
-  back make text, bind value, out
-
-# parse an inline value (flow list, flow map, or scalar)
-task yaml-parse-inline-value, mark private
-  take raw, like text
-  take depth, like number, fall 0
-  like data
-
-  firm trimmed, trim(raw)
-
-  case
-    or
-      starts-with(trimmed, '[')
-      starts-with(trimmed, '\{')
-
-    back yaml-parse-flow(trimmed, depth)
-
-  back yaml-parse-scalar(trimmed)
-
-# split comma-separated items inside flow `[...]` or `{...}`
-# respecting nesting and quotes
-task yaml-split-flow, mark private
-  take inner, like text
-  like list, like text
-
-  flex parts, like list, like text
-    make list
-  firm n, rune-count(inner)
-
-  flex start, 0
-  flex i, 0
-  flex depth, 0
-  flex in-single, false
-  flex in-double, false
-  flex escaped, false
-
-  walk case, is-below(i, n)
-    firm ch, rune-at(inner, i)
-
-    fork
-      case in-double
-        fork
-          case escaped
-            save escaped, false
-          miss
-            fork
-              case is-equal(ch, '\\')
-                save escaped, true
-              miss
-                case is-equal(ch, '"')
-                  save in-double, false
-      miss
-        fork
-          case in-single
-            case is-equal(ch, '\'')
-              fork
-                case
-                  and
-                    is-below(add(i, 1), n)
-                    is-equal(rune-at(inner, add(i, 1)), '\'')
-
-                  save i, add(i, 1)
-                miss
-                  save in-single, false
-          miss
-            fork
-              case is-equal(ch, '"')
-                save in-double, true
-              miss
-                fork
-                  case is-equal(ch, '\'')
-                    save in-single, true
-                  miss
-                    fork
-                      case or(is-equal(ch, '['), is-equal(ch, '\{'))
-                        save depth, add(depth, 1)
-                      miss
-                        fork
-                          case or(is-equal(ch, ']'), is-equal(ch, '\}'))
-                            case is-above(depth, 0)
-                              save depth, subtract(depth, 1)
-                          miss
-                            case and(is-equal(depth, 0), is-equal(ch, ','))
-                              firm chunk, trim(substring(inner, start, i))
-
-                              case is-present(chunk)
-                                parts.push chunk
-
-                              save start, add(i, 1)
-
-    save i, add(i, 1)
-
-  firm tail, trim(substring(inner, start))
-
-  case is-present(tail)
-    parts.push tail
-
-  back parts
-
-# parse flow sequence `[a, b]` or flow mapping `{a: 1, b: 2}`
-task yaml-parse-flow, mark private
-  take text-in, like text
-  take depth, like number, fall 0
-  like data
-
-  case is-above(depth, 256)
     halt data-defect
-      bind rule, 'YAML flow nesting depth exceeded 256'
+      bind rule, message
       bind line, 0
 
-  firm trimmed, trim(text-in)
-  firm n, rune-count(trimmed)
-
-  case
-    and
-      starts-with(trimmed, '[')
-      ends-with(trimmed, ']')
-
-    firm inner, trim(substring(trimmed, 1, subtract(n, 1)))
-    flex items, like list, like data
-      make list
-
-    case is-absent(inner)
-      back make array, bind list, items
-
-    firm parts, yaml-split-flow(inner)
-
-    walk parts
-      take part
-      items.push yaml-parse-inline-value(part, add(depth, 1))
-
-    back make array, bind list, items
-
-  case
-    and
-      starts-with(trimmed, '\{')
-      ends-with(trimmed, '\}')
-
-    firm inner, trim(substring(trimmed, 1, subtract(n, 1)))
-    flex entries, like list, like data-entry
-      make list
-
-    case is-absent(inner)
-      back make hash, bind list, entries
-
-    firm parts, yaml-split-flow(inner)
-
-    walk parts
-      take part
-      firm colon, yaml-find-colon(part)
-      case is-minimum(colon, 0)
-        firm key, yaml-unquote-key(trim(substring(part, 0, colon)))
-        firm val-text, trim(substring(part, add(colon, 1)))
-        flex val, make blank
-
-        case is-present(val-text)
-          save val, yaml-parse-inline-value(val-text, add(depth, 1))
-
-        entries.push
-          make data-entry
-            bind name, key
-            bind base, val
-
-    back make hash, bind list, entries
-
-  back yaml-parse-scalar(trimmed)
-
-# unquote a YAML mapping key
-task yaml-unquote-key, mark private
-  take raw, like text
-  like text
-
-  firm trimmed, trim(raw)
-  firm n, rune-count(trimmed)
-
-  case
-    and
-      is-minimum(n, 2)
-      starts-with(trimmed, '"')
-      ends-with(trimmed, '"')
-
-    back yaml-unescape-double(substring(trimmed, 1, subtract(n, 1)))
-  case
-    and
-      is-minimum(n, 2)
-      starts-with(trimmed, '\'')
-      ends-with(trimmed, '\'')
-
-    back replace-all(substring(trimmed, 1, subtract(n, 1)), '\'\'', '\'')
-
-  back trimmed
-
-task yaml-hex-value, mark private
-  take ch, like text
-  like number
-
-  firm c, rune-code-at(ch, 0)
-
-  case and(is-minimum(c, 48), is-maximum(c, 57))
-    back subtract(c, 48)
-  case and(is-minimum(c, 65), is-maximum(c, 70))
-    back subtract(c, 55)
-  case and(is-minimum(c, 97), is-maximum(c, 102))
-    back subtract(c, 87)
-
-  back subtract(0, 1)
-
-task yaml-parse-hex-code, mark private
-  take raw, like text
-  take start, like number
-  take width, like number
-  like number
-
-  flex code, 0
-  flex k, 0
-
-  walk case, is-below(k, width)
-    firm d, yaml-hex-value(rune-at(raw, add(start, k)))
-
-    case is-below(d, 0)
-      back subtract(0, 1)
-
-    save code, add(multiply(code, 16), d)
-    save k, add(k, 1)
-
-  back code
-
-# unescape double-quoted YAML string contents
-task yaml-unescape-double, mark private
-  take raw, like text
-  like text
-
-  firm n, rune-count(raw)
-
-  flex i, 0
-  flex out, ''
-
-  walk case, is-below(i, n)
-    firm ch, rune-at(raw, i)
-
-    fork
-      case and(is-equal(ch, '\\'), is-below(add(i, 1), n))
-        firm next-ch, rune-at(raw, add(i, 1))
-        save i, add(i, 2)
-
-        fork
-          case is-equal(next-ch, 'n')
-            save out, concat(out, '\n')
-          miss
-            fork
-              case is-equal(next-ch, 'r')
-                save out, concat(out, '\r')
-              miss
-                fork
-                  case is-equal(next-ch, 't')
-                    save out, concat(out, '\t')
-                  miss
-                    fork
-                      case is-equal(next-ch, 'b')
-                        save out, concat(out, rune-to-text(8))
-                      miss
-                        fork
-                          case is-equal(next-ch, 'f')
-                            save out, concat(out, rune-to-text(12))
-                          miss
-                            fork
-                              case is-equal(next-ch, '0')
-                                save out, concat(out, rune-to-text(0))
-                              miss
-                                fork
-                                  case is-equal(next-ch, '"')
-                                    save out, concat(out, '"')
-                                  miss
-                                    fork
-                                      case is-equal(next-ch, '\\')
-                                        save out, concat(out, '\\')
-                                      miss
-                                        fork
-                                          case is-equal(next-ch, '/')
-                                            save out, concat(out, '/')
-                                          miss
-                                            fork
-                                              case and(is-equal(next-ch, 'x'), is-maximum(add(i, 2), n))
-                                                firm x-code, yaml-parse-hex-code(raw, i, 2)
-                                                fork
-                                                  case is-minimum(x-code, 0)
-                                                    save out, concat(out, rune-to-text(x-code))
-                                                    save i, add(i, 2)
-                                                  miss
-                                                    save out, concat(out, next-ch)
-                                              miss
-                                                fork
-                                                  case and(is-equal(next-ch, 'u'), is-maximum(add(i, 4), n))
-                                                    firm u-code, yaml-parse-hex-code(raw, i, 4)
-                                                    fork
-                                                      case is-minimum(u-code, 0)
-                                                        save out, concat(out, rune-to-text(u-code))
-                                                        save i, add(i, 4)
-                                                      miss
-                                                        save out, concat(out, next-ch)
-                                                  miss
-                                                    save out, concat(out, next-ch)
-      miss
-        save out, concat(out, ch)
-        save i, add(i, 1)
-
-  back out
-
-# whether text is a strict base-10 integer (optional leading
-# `-`, digits only, no leading zero unless `0`)
-task yaml-is-integer, mark private
-  take text-in, like text
-  like boolean
-
-  firm n, rune-count(text-in)
-
-  case is-equal(n, 0)
-    back false
-
-  flex i, 0
-
-  case is-equal(rune-at(text-in, 0), '-')
-    save i, 1
-
-  case is-minimum(i, n)
-    back false
-
-  # leading zero like 0123 is NOT treated as decimal integer
-  # (avoid octal footgun)
-  case
-    and
-      is-above(subtract(n, i), 1)
-      is-equal(rune-at(text-in, i), '0')
-
-    back false
-
-  walk case, is-below(i, n)
-    firm code, rune-code-at(text-in, i)
-
-    case or(is-below(code, 48), is-above(code, 57))
-      back false
-
-    save i, add(i, 1)
-
-  back true
-
-# whether text is a decimal float (`1.0`, `-0.5`, `1e5`,
-# `2.5e-3`)
-task yaml-is-float, mark private
-  take text-in, like text
-  like boolean
-
-  firm n, rune-count(text-in)
-
-  case is-equal(n, 0)
-    back false
-
-  flex i, 0
-
-  case is-equal(rune-at(text-in, 0), '-')
-    save i, 1
-
-  flex digits-before, 0
-
-  walk case
-    and
-      is-below(i, n)
-      is-minimum(rune-code-at(text-in, i), 48)
-      is-maximum(rune-code-at(text-in, i), 57)
-
-    save digits-before, add(digits-before, 1)
-    save i, add(i, 1)
-
-  case is-equal(digits-before, 0)
-    back false
-
-  flex has-dot, false
-
-  case
-    and
-      is-below(i, n)
-      is-equal(rune-at(text-in, i), '.')
-
-    save has-dot, true
-    save i, add(i, 1)
-    flex digits-after, 0
-
-    walk case
-      and
-        is-below(i, n)
-        is-minimum(rune-code-at(text-in, i), 48)
-        is-maximum(rune-code-at(text-in, i), 57)
-
-      save digits-after, add(digits-after, 1)
-      save i, add(i, 1)
-
-    case is-equal(digits-after, 0)
-      back false
-
-  flex has-exp, false
-
-  case
-    and
-      is-below(i, n)
-      or(is-equal(rune-at(text-in, i), 'e'), is-equal(rune-at(text-in, i), 'E'))
-
-    save has-exp, true
-    save i, add(i, 1)
-
-    case
-      and
-        is-below(i, n)
-        or(is-equal(rune-at(text-in, i), '+'), is-equal(rune-at(text-in, i), '-'))
-
-      save i, add(i, 1)
-
-    flex exp-digits, 0
-
-    walk case
-      and
-        is-below(i, n)
-        is-minimum(rune-code-at(text-in, i), 48)
-        is-maximum(rune-code-at(text-in, i), 57)
-
-      save exp-digits, add(exp-digits, 1)
-      save i, add(i, 1)
-
-    case is-equal(exp-digits, 0)
-      back false
-
-  back and(is-equal(i, n), or(has-dot, has-exp))
-
-# parse a YAML scalar into `data`
-task yaml-parse-scalar, mark private
-  take raw, like text
+  sift document.root
+    case none
+      back make blank
+    case some
+      take root-node
+      back convert-yaml-node(root-node)
+
+task convert-yaml-node, mark private
+  take node, like yaml-node
   like data
 
-  firm trimmed, trim(raw)
-  firm n, rune-count(trimmed)
+  sift node
+    case yaml-map
+      take entries
+      firm converted
+        like list data-entry
+        make list
 
-  case is-equal(n, 0)
-    back make blank
-  case
-    and
-      is-minimum(n, 2)
-      starts-with(trimmed, '"')
-      ends-with(trimmed, '"')
+      walk entries
+        take entry
 
-    back
-      make text
-        bind value, yaml-unescape-double(substring(trimmed, 1, subtract(n, 1)))
-  case
-    and
-      is-minimum(n, 2)
-      starts-with(trimmed, '\'')
-      ends-with(trimmed, '\'')
+        converted.push
+          make data-entry
+            bind name, entry.key
+            bind base, convert-yaml-node(entry.value)
 
-    back
-      make text
-        bind value, replace-all(substring(trimmed, 1, subtract(n, 1)), '\'\'', '\'')
-  case
-    or
-      is-equal(trimmed, 'null')
-      is-equal(trimmed, 'Null')
-      is-equal(trimmed, 'NULL')
-      is-equal(trimmed, '~')
+      back make hash, bind list, converted
 
-    back make blank
-  case
-    or
-      is-equal(trimmed, 'true')
-      is-equal(trimmed, 'True')
-      is-equal(trimmed, 'TRUE')
+    case yaml-sequence
+      take items
+      firm converted
+        like list data
+        make list
 
-    back make flag, bind value, true
-  case
-    or
-      is-equal(trimmed, 'false')
-      is-equal(trimmed, 'False')
-      is-equal(trimmed, 'FALSE')
+      walk items
+        take item
 
-    back make flag, bind value, false
-  case yaml-is-integer(trimmed)
-    back make number, bind value, parse-integer(trimmed)
-  case yaml-is-float(trimmed)
-    back make decimal, bind value, parse-float(trimmed)
+        converted.push(convert-yaml-node(item))
 
-  back make text, bind value, trimmed
+      back make array, bind list, converted
 
-# ---------------------------------------------------------------- emitting
-# format canonical `data` as clean, footgun-safe YAML
+    case yaml-string
+      take value
+      back make text, bind value
+
+    case yaml-integer
+      take raw
+      back make number, bind value, parse-integer(raw)
+
+    case yaml-float
+      take raw
+      back make decimal, bind value, parse-float(raw)
+
+    case yaml-boolean
+      take value
+      back make flag, bind value
+
+    case yaml-null
+      back make blank
+
+# ---- emitting ----
+
+# Format canonical `data` as clean, footgun-safe YAML via declarative `lace`.
 task format
   take value, like data
   like text
 
-  flex lines, like list, like text
+  firm lines
+    like list yaml-line-view
     make list
 
-  yaml-emit-root value, 0, lines
-  back concat(join(lines, '\n'), '\n')
+  collect-yaml-root
+    bind value
+    bind indent, 0
+    bind lines
 
-task yaml-emit-root, mark private
+  back lace yaml-document-text(lines)
+
+task yaml-row, mark private
+  take indent, like text
+  take content, like text
+  like yaml-line-view
+
+  back
+    make yaml-line-view
+      bind indent
+      bind content
+
+task collect-yaml-root, mark private
   take value, like data
   take indent, like number
-  take lines, like list, like text
-  like void
+  take lines, like list yaml-line-view
 
-  firm pad, repeat(' ', indent)
+  firm padding, repeat(' ', indent)
+  firm input-value, value
 
   sift value
     case hash
       take entries
 
-      case is-equal(length(entries), 0)
-        lines.push concat(pad, '\{\}')
+      case is-same(entries.length, 0)
+        lines.push(yaml-row(padding, '\{\}'))
         back
 
       walk entries
         take entry
-        yaml-emit-entry entry, indent, lines
+
+        collect-yaml-entry
+          bind entry
+          bind indent
+          bind lines
 
     case array
       take items
 
-      case is-equal(length(items), 0)
-        lines.push concat(pad, '[]')
+      case is-same(items.length, 0)
+        lines.push(yaml-row(padding, '[]'))
         back
 
       walk items
         take item
-        yaml-emit-seq-item item, indent, lines
+
+        collect-yaml-sequence-item
+          bind item
+          bind indent
+          bind lines
 
     case text
-      take val
-      lines.push concat(pad, yaml-format-scalar(value))
+      lines.push(yaml-row(padding, yaml-format-scalar(input-value)))
     case number
-      take val
-      lines.push concat(pad, integer-text(val))
+      take whole
+      lines.push(yaml-row(padding, integer-text(whole)))
     case decimal
-      take val
-      lines.push concat(pad, plain-decimal(format-json(from-number(val))))
+      take decimal-value
+      lines.push(yaml-row(padding, plain-decimal(yaml-format-json(from-number(decimal-value)))))
     case flag
-      take val
-      lines.push concat(pad, yaml-format-scalar(value))
+      lines.push(yaml-row(padding, yaml-format-scalar(input-value)))
     case blank
-      lines.push concat(pad, 'null')
+      lines.push(yaml-row(padding, 'null'))
     case graft
       take name
-      lines.push concat(pad, yaml-quote-string(name))
+      lines.push(yaml-row(padding, yaml-quote-string(name)))
 
-task yaml-emit-entry, mark private
+task collect-yaml-entry, mark private
   take entry, like data-entry
   take indent, like number
-  take lines, like list, like text
-  like void
+  take lines, like list yaml-line-view
 
-  firm pad, repeat(' ', indent)
+  firm padding, repeat(' ', indent)
   firm key, yaml-format-key(entry.name)
 
   sift entry.base
@@ -1314,162 +245,172 @@ task yaml-emit-entry, mark private
       take entries
 
       fork
-        case is-equal(length(entries), 0)
-          lines.push '{pad}{key}: \{\}'
+        case is-same(entries.length, 0)
+          lines.push(yaml-row(padding, '{key}: \{\}'))
         miss
-          lines.push '{pad}{key}:'
+          lines.push(yaml-row(padding, '{key}:'))
 
           walk entries
             take child
-            yaml-emit-entry child, add(indent, 2), lines
+
+            collect-yaml-entry
+              bind entry, child
+              bind indent, add(indent, 2)
+              bind lines
 
     case array
       take items
 
       fork
-        case is-equal(length(items), 0)
-          lines.push '{pad}{key}: []'
+        case is-same(items.length, 0)
+          lines.push(yaml-row(padding, '{key}: []'))
         miss
-          lines.push '{pad}{key}:'
+          lines.push(yaml-row(padding, '{key}:'))
 
           walk items
             take item
-            yaml-emit-seq-item item, add(indent, 2), lines
+
+            collect-yaml-sequence-item
+              bind item
+              bind indent, add(indent, 2)
+              bind lines
 
     case text
-      take val
+      take content
 
       fork
-        case
-          and
-            contains(val, '\n')
-            not(contains(val, '\r'))
-
-          firm has-trailing, ends-with(val, '\n')
-          flex body, val
-          flex head, '|-'
+        case and(contains(content, '\n'), not(contains(content, '\r')))
+          firm has-trailing, ends-with(content, '\n')
+          flex body, content
+          flex header, '|-'
 
           case has-trailing
-            save head, '|'
-            save body, substring(val, 0, subtract(rune-count(val), 1))
+            save header, '|'
+            save body, content.substring(0, subtract(rune-count(content), 1))
 
-          lines.push '{pad}{key}: {head}'
+          lines.push(yaml-row(padding, '{key}: {header}'))
 
-          firm sub-pad, repeat(' ', add(indent, 2))
+          firm sub-padding, repeat(' ', add(indent, 2))
           firm body-lines, split(body, '\n')
 
           walk body-lines
-            take bline
+            take body-line
 
             fork
-              case is-absent(bline)
-                lines.push ''
+              case is-absent(body-line)
+                lines.push(yaml-row('', ''))
               miss
-                lines.push '{sub-pad}{bline}'
+                lines.push(yaml-row(sub-padding, body-line))
         miss
-          lines.push '{pad}{key}: {yaml-format-string(val)}'
+          lines.push(yaml-row(padding, '{key}: {yaml-format-string(content)}'))
 
     case number
-      take val
-      lines.push '{pad}{key}: {integer-text(val)}'
+      take whole
+      lines.push(yaml-row(padding, '{key}: {integer-text(whole)}'))
     case decimal
-      take val
-      lines.push '{pad}{key}: {plain-decimal(format-json(from-number(val)))}'
-
+      take decimal-value
+      lines.push(yaml-row(padding, '{key}: {plain-decimal(yaml-format-json(from-number(decimal-value)))}'))
     case flag
-      take val
+      take state
 
       fork
-        case val
-          lines.push '{pad}{key}: true'
+        case state
+          lines.push(yaml-row(padding, '{key}: true'))
         miss
-          lines.push '{pad}{key}: false'
-
+          lines.push(yaml-row(padding, '{key}: false'))
     case blank
-      lines.push '{pad}{key}: null'
+      lines.push(yaml-row(padding, '{key}: null'))
     case graft
       take name
-      lines.push '{pad}{key}: {yaml-quote-string(name)}'
+      lines.push(yaml-row(padding, '{key}: {yaml-quote-string(name)}'))
 
-task yaml-emit-seq-item, mark private
+task collect-yaml-sequence-item, mark private
   take item, like data
   take indent, like number
-  take lines, like list, like text
-  like void
+  take lines, like list yaml-line-view
 
-  firm pad, repeat(' ', indent)
+  firm padding, repeat(' ', indent)
 
   sift item
     case hash
       take list
 
-      case is-equal(length(list), 0)
-        lines.push '{pad}- \{\}'
+      case is-same(list.length, 0)
+        lines.push(yaml-row(padding, '- \{\}'))
         back
 
-      firm first, get(list, 0)
-      flex first-lines, like list, like text
+      firm first, list.get(0)
+      firm first-lines
+        like list yaml-line-view
         make list
 
-      yaml-emit-entry first, 0, first-lines
+      collect-yaml-entry
+        bind entry, first
+        bind indent, 0
+        bind lines, first-lines
 
-      flex i, 0
+      flex line-index, 0
 
       walk first-lines
-        take fl
+        take first-row
 
         fork
-          case is-equal(i, 0)
-            lines.push '{pad}- {fl}'
+          case is-same(line-index, 0)
+            lines.push(yaml-row(padding, '- {first-row.indent}{first-row.content}'))
           miss
-            lines.push '{pad}  {fl}'
+            lines.push(yaml-row(padding, '  {first-row.indent}{first-row.content}'))
 
-        save i, add(i, 1)
+        save line-index, add(line-index, 1)
 
-      flex idx, 1
+      flex entry-index, 1
 
-      walk case, is-below(idx, length(list))
-        yaml-emit-entry get(list, idx), add(indent, 2), lines
+      walk case, is-below(entry-index, list.length)
+        collect-yaml-entry
+          bind entry, list.get(entry-index)
+          bind indent, add(indent, 2)
+          bind lines
 
-        save idx, add(idx, 1)
+        save entry-index, add(entry-index, 1)
 
     case array
       take items
 
-      case is-equal(length(items), 0)
-        lines.push '{pad}- []'
+      case is-same(items.length, 0)
+        lines.push(yaml-row(padding, '- []'))
         back
 
-      lines.push '{pad}-'
+      lines.push(yaml-row(padding, '-'))
 
       walk items
-        take sub
-        yaml-emit-seq-item sub, add(indent, 2), lines
+        take child
+
+        collect-yaml-sequence-item
+          bind item, child
+          bind indent, add(indent, 2)
+          bind lines
 
     case text
-      take val
-      lines.push '{pad}- {yaml-format-string(val)}'
+      take content
+      lines.push(yaml-row(padding, '- {yaml-format-string(content)}'))
     case number
-      take val
-      lines.push '{pad}- {integer-text(val)}'
+      take whole
+      lines.push(yaml-row(padding, '- {integer-text(whole)}'))
     case decimal
-      take val
-      lines.push '{pad}- {plain-decimal(format-json(from-number(val)))}'
-
+      take decimal-value
+      lines.push(yaml-row(padding, '- {plain-decimal(yaml-format-json(from-number(decimal-value)))}'))
     case flag
-      take val
+      take state
 
       fork
-        case val
-          lines.push '{pad}- true'
+        case state
+          lines.push(yaml-row(padding, '- true'))
         miss
-          lines.push '{pad}- false'
-
+          lines.push(yaml-row(padding, '- false'))
     case blank
-      lines.push '{pad}- null'
+      lines.push(yaml-row(padding, '- null'))
     case graft
       take name
-      lines.push '{pad}- {yaml-quote-string(name)}'
+      lines.push(yaml-row(padding, '- {yaml-quote-string(name)}'))
 
 task yaml-format-scalar, mark private
   take value, like data
@@ -1477,19 +418,19 @@ task yaml-format-scalar, mark private
 
   sift value
     case text
-      take val
-      back yaml-format-string(val)
+      take content
+      back yaml-format-string(content)
     case number
-      take val
-      back integer-text(val)
+      take whole
+      back integer-text(whole)
     case decimal
-      take val
-      back plain-decimal(format-json(from-number(val)))
+      take decimal-value
+      back plain-decimal(yaml-format-json(from-number(decimal-value)))
     case flag
-      take val
+      take state
 
       fork
-        case val
+        case state
           back 'true'
         miss
           back 'false'
@@ -1503,7 +444,6 @@ task yaml-format-scalar, mark private
       take name
       back yaml-quote-string(name)
 
-# format a YAML mapping key safely
 task yaml-format-key, mark private
   take key, like text
   like text
@@ -1513,8 +453,6 @@ task yaml-format-key, mark private
 
   back key
 
-# format a YAML string scalar, quoting every YAML 1.1/1.2
-# footgun
 task yaml-format-string, mark private
   take value, like text
   like text
@@ -1524,78 +462,68 @@ task yaml-format-string, mark private
 
   back value
 
-# whether a string MUST be quoted in YAML to prevent
-# misinterpretation as boolean, null, number, or syntax
 task yaml-needs-quote, mark private
   take value, like text
   like boolean
 
-  firm n, rune-count(value)
+  firm count, rune-count(value)
 
-  case is-equal(n, 0)
+  case is-same(count, 0)
     back true
 
-  # leading or trailing whitespace
   firm first, rune-at(value, 0)
-  firm last, rune-at(value, subtract(n, 1))
+  firm last, rune-at(value, subtract(count, 1))
 
   case
     or
-      is-equal(first, ' ')
-      is-equal(first, '\t')
-      is-equal(last, ' ')
-      is-equal(last, '\t')
+      is-same(first, ' ')
+      is-same(first, '\t')
+      is-same(last, ' ')
+      is-same(last, '\t')
 
     back true
 
-  # reserved YAML 1.1 and 1.2 boolean/null/special words (Norway
-  # problem: NO, yes, no, on, off, y, n, true, false, null, ~)
   firm lower, to-lower-case(value)
 
   case yaml-is-reserved-word(lower)
     back true
-
-  # any number-like string (including leading zeros like 0123,
-  # floats like 1.0, hex 0x..., signs +1/-1, underscores)
   case yaml-looks-numeric(value)
     back true
-
-  # indicator starting characters
   case yaml-is-leading-indicator(first)
     back true
 
-  # unsafe characters anywhere inside
-  flex i, 0
+  firm codes, to-runes(value)
+  firm code-count, codes.length
+  flex index, 0
 
-  walk case, is-below(i, n)
-    firm ch, rune-at(value, i)
-    firm code, rune-code-at(value, i)
+  walk case, is-below(index, code-count)
+    firm code, codes.get(index)
 
-    case or(is-below(code, 32), is-equal(code, 127))
+    case or(is-below(code, 32), is-same(code, 127))
       back true
     case
       or
-        is-equal(ch, '#')
-        is-equal(ch, '"')
-        is-equal(ch, '\'')
-        is-equal(ch, '\\')
-        is-equal(ch, '[')
-        is-equal(ch, ']')
-        is-equal(ch, '\{')
-        is-equal(ch, '\}')
-        is-equal(ch, ',')
+        is-same(code, 35)
+        is-same(code, 34)
+        is-same(code, 39)
+        is-same(code, 92)
+        is-same(code, 91)
+        is-same(code, 93)
+        is-same(code, 123)
+        is-same(code, 125)
+        is-same(code, 44)
 
       back true
 
-    case is-equal(ch, ':')
+    case is-same(code, 58)
       case
         or
-          is-equal(add(i, 1), n)
-          is-equal(rune-at(value, add(i, 1)), ' ')
+          is-same(add(index, 1), code-count)
+          is-same(codes.get(add(index, 1)), 32)
 
         back true
 
-    save i, add(i, 1)
+    save index, add(index, 1)
 
   back false
 
@@ -1605,124 +533,98 @@ task yaml-is-reserved-word, mark private
 
   case
     or
-      is-equal(lower, 'yes')
-      is-equal(lower, 'no')
-      is-equal(lower, 'y')
-      is-equal(lower, 'n')
-
-    back true
-  case
-    or
-      is-equal(lower, 'on')
-      is-equal(lower, 'off')
-      is-equal(lower, 'true')
-      is-equal(lower, 'false')
-
-    back true
-  case
-    or
-      is-equal(lower, 'null')
-      is-equal(lower, '~')
-      is-equal(lower, '.nan')
-      is-equal(lower, '.inf')
-      is-equal(lower, '-.inf')
-      is-equal(lower, '+.inf')
+      is-same(lower, 'yes')
+      is-same(lower, 'no')
+      is-same(lower, 'y')
+      is-same(lower, 'n')
+      is-same(lower, 'on')
+      is-same(lower, 'off')
+      is-same(lower, 'true')
+      is-same(lower, 'false')
+      is-same(lower, 'null')
+      is-same(lower, '~')
+      is-same(lower, '.nan')
+      is-same(lower, '.inf')
+      is-same(lower, '-.inf')
+      is-same(lower, '+.inf')
 
     back true
 
   back false
 
 task yaml-is-leading-indicator, mark private
-  take ch, like text
+  take character, like text
   like boolean
 
   case
     or
-      is-equal(ch, '-')
-      is-equal(ch, '?')
-      is-equal(ch, ':')
-      is-equal(ch, '[')
-      is-equal(ch, ']')
-
-    back true
-  case
-    or
-      is-equal(ch, '\{')
-      is-equal(ch, '\}')
-      is-equal(ch, '&')
-      is-equal(ch, '*')
-      is-equal(ch, '!')
-
-    back true
-  case
-    or
-      is-equal(ch, '|')
-      is-equal(ch, '\>')
-      is-equal(ch, '%')
-      is-equal(ch, '@')
-      is-equal(ch, '`')
+      is-same(character, '-')
+      is-same(character, '?')
+      is-same(character, ':')
+      is-same(character, '[')
+      is-same(character, ']')
+      is-same(character, '\{')
+      is-same(character, '\}')
+      is-same(character, '&')
+      is-same(character, '*')
+      is-same(character, '!')
+      is-same(character, '|')
+      is-same(character, '\>')
+      is-same(character, '%')
+      is-same(character, '@')
+      is-same(character, '`')
 
     back true
 
   back false
 
-# conservative numeric check: anything starting with a digit,
-# `+`, `-`, or `.` followed by digits/hex/dot/underscore/e/colon
 task yaml-looks-numeric, mark private
   take value, like text
   like boolean
 
-  firm n, rune-count(value)
+  firm codes, to-runes(value)
 
-  case is-equal(n, 0)
+  case is-same(codes.length, 0)
     back false
 
-  firm first, rune-at(value, 0)
-  firm first-code, rune-code-at(value, 0)
-  firm starts-num
+  firm first-code, codes.get(0)
+  firm starts-numeric
     or
-      and is-minimum(first-code, 48), is-maximum(first-code, 57)
-      is-equal(first, '+')
-      is-equal(first, '-')
-      is-equal(first, '.')
+      and(is-minimum(first-code, 48), is-maximum(first-code, 57))
+      is-same(first-code, 43)
+      is-same(first-code, 45)
+      is-same(first-code, 46)
 
-  case not(starts-num)
+  case not(starts-numeric)
     back false
 
-  # check if all chars are numeric/hex/sexagesimal/date-ish
-  # characters (`0-9`, `.`, `_`, `+`, `-`, `e`, `E`, `x`, `X`,
-  # `o`, `b`, `a-f`, `A-F`, `:`)
   flex has-digit, false
-  flex i, 0
 
-  walk case, is-below(i, n)
-    firm c, rune-code-at(value, i)
-    firm ch, rune-at(value, i)
+  walk codes
+    take code
 
     fork
-      case and(is-minimum(c, 48), is-maximum(c, 57))
+      case and(is-minimum(code, 48), is-maximum(code, 57))
         save has-digit, true
       miss
-        firm ok-sym
+        firm is-numeric-symbol
           or
-            is-equal(ch, '.')
-            is-equal(ch, '_')
-            is-equal(ch, '+')
-            is-equal(ch, '-')
-            is-equal(ch, ':')
-        firm ok-hex
+            is-same(code, 46)
+            is-same(code, 95)
+            is-same(code, 43)
+            is-same(code, 45)
+            is-same(code, 58)
+        firm is-hex-letter
           or
-            and is-minimum(c, 97), is-maximum(c, 102)
-            and is-minimum(c, 65), is-maximum(c, 70)
-            is-equal(ch, 'x')
-            is-equal(ch, 'X')
-            is-equal(ch, 'o')
-            is-equal(ch, 'O')
+            and(is-minimum(code, 97), is-maximum(code, 102))
+            and(is-minimum(code, 65), is-maximum(code, 70))
+            is-same(code, 120)
+            is-same(code, 88)
+            is-same(code, 111)
+            is-same(code, 79)
 
-        case not(or(ok-sym, ok-hex))
+        case not(or(is-numeric-symbol, is-hex-letter))
           back false
-
-    save i, add(i, 1)
 
   back has-digit
 
@@ -1732,6 +634,7 @@ task yaml-hex-nibble, mark private
 
   firm digits, '0123456789abcdef'
   firm index, subtract(value, multiply(divide(value, 16), 16))
+
   back rune-at(digits, index)
 
 task yaml-escape-control, mark private
@@ -1740,57 +643,38 @@ task yaml-escape-control, mark private
 
   firm high, divide(code, 16)
   firm low, subtract(code, multiply(high, 16))
-  firm h, yaml-hex-nibble(high)
-  firm l, yaml-hex-nibble(low)
-  back '\\u00{h}{l}'
 
-# double-quote a YAML string with proper escapes (including control chars)
+  back '\\u00{yaml-hex-nibble(high)}{yaml-hex-nibble(low)}'
+
 task yaml-quote-string, mark private
   take value, like text
   like text
 
-  flex out, '"'
-  firm n, rune-count(value)
-  flex i, 0
+  firm pieces
+    like list text
+    make list
 
-  walk case, is-below(i, n)
-    firm ch, rune-at(value, i)
-    firm code, rune-code-at(value, i)
+  walk to-runes(value)
+    take code
 
     fork
-      case is-equal(ch, '\\')
-        save out, concat(out, '\\\\')
+      case is-same(code, 92)
+        pieces.push('\\\\')
+      case is-same(code, 34)
+        pieces.push('\\"')
+      case is-same(code, 8)
+        pieces.push('\\b')
+      case is-same(code, 12)
+        pieces.push('\\f')
+      case is-same(code, 10)
+        pieces.push('\\n')
+      case is-same(code, 13)
+        pieces.push('\\r')
+      case is-same(code, 9)
+        pieces.push('\\t')
+      case or(is-below(code, 32), is-same(code, 127))
+        pieces.push(yaml-escape-control(code))
       miss
-        fork
-          case is-equal(ch, '"')
-            save out, concat(out, '\\"')
-          miss
-            fork
-              case is-equal(code, 8)
-                save out, concat(out, '\\b')
-              miss
-                fork
-                  case is-equal(code, 12)
-                    save out, concat(out, '\\f')
-                  miss
-                    fork
-                      case is-equal(ch, '\n')
-                        save out, concat(out, '\\n')
-                      miss
-                        fork
-                          case is-equal(ch, '\r')
-                            save out, concat(out, '\\r')
-                          miss
-                            fork
-                              case is-equal(ch, '\t')
-                                save out, concat(out, '\\t')
-                              miss
-                                fork
-                                  case or(is-below(code, 32), is-equal(code, 127))
-                                    save out, concat(out, yaml-escape-control(code))
-                                  miss
-                                    save out, concat(out, ch)
+        pieces.push(rune-to-text(code))
 
-    save i, add(i, 1)
-
-  back concat(out, '"')
+  back lace yaml-quoted-text(pieces.join(''))

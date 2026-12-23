@@ -1,59 +1,267 @@
-# Data to JSON and back, through the stdlib json module. Keys
-# are kebab in the file and snake in JSON, converted here and
-# nowhere else; `keep true` leaves them alone.
-load @term/base/boolean
-  find not
+# Data to JSON and back, using the declarative `@term/grammar/text/json`
+# mill for parsing and a declarative streaming `lace` emitter for formatting,
+# alongside host `dynamic` interop (`to-dynamic` / `from-dynamic`).
+# Keys are preserved by default in `parse`/`format`; `to-json`/`from-json`
+# convert kebab-case <-> snake_case unless `keep` is true.
 
-load @term/base/list
-  find push
-  find length
-  find get
-
-load @term/base/text
-  find replace-all
-  find rune-at
-  find rune-code-at
+load @term/base/float
+  find to-decimal
+  find to-number
 
 load @term/base/json
-  find parse, name host-parse
-  find format, name host-format
-  find make-object
-  find set-field
-  find make-array
-  find push-item
-  find from-text
-  find from-number
-  find from-boolean
-  find make-null
-  find is-null
+  find array-item
+  find array-size
+  find as-boolean
   find as-number
   find as-text
-  find as-boolean
+  find format, name host-format
+  find from-boolean
+  find from-number
+  find from-text
   find get-field
   find is-array
+  find is-boolean
+  find is-null
   find is-object
   find is-text
-  find is-boolean
-  find array-size
-  find array-item
+  find make-array
+  find make-null
+  find make-object
   find object-keys
+  find push-item
+  find set-field
+
+load @term/base/list
+  find list
+
+load @term/base/rune
+  find make-rune
+  find rune-to-text
+
+load @term/base/text/casing
+  find kebab-case
+  find snake-case
+
+load @term/base/text/number
+  find parse-float
+
+load @term/base/text/unicode
+  find to-runes
+
+load @term/grammar/text/json/form
+  find json-member
+  find json-value
+
+load @term/grammar/text/json/read
+  find parse-json-document
 
 load ./base
   find data
+  find data-defect
   find data-entry
   find key-case
+
+load ./node
+  find integer-text
+  find parse-integer
 
 load ./write
   find is-key
 
+# ---- options ----
+
 form json-options
-  link convert-keys, like key-case, fall make preserve
+  link convert-keys, like key-case
+    fall make preserve
 
 task make-json-options
-  take convert-keys, like key-case, fall make preserve
+  take convert-keys, like key-case
+    fall make preserve
   like json-options
 
-  back make json-options, bind convert-keys, convert-keys
+  back make json-options, bind convert-keys
+
+# ---- declarative streaming `lace` JSON emitter ----
+
+form json-token, mark hide
+  case json-open-object
+  case json-close-object
+  case json-open-array
+  case json-close-array
+  case json-comma
+  case json-colon
+  case json-quoted
+    link escaped, like text
+  case json-raw
+    link content, like text
+
+lace json-stream, mark private
+  take tokens, like list json-token
+
+  walk tokens
+    take token
+
+    sift token
+      case json-open-object
+        bytes 123
+      case json-close-object
+        bytes 125
+      case json-open-array
+        '['
+      case json-close-array
+        ']'
+      case json-comma
+        ','
+      case json-colon
+        ':'
+      case json-quoted
+        take escaped
+        '"{escaped}"'
+      case json-raw
+        take content
+        '{content}'
+
+task json-hex-nibble, mark private
+  take value, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  firm index, subtract(value, multiply(divide(value, 16), 16))
+
+  back rune-at(digits, index)
+
+task json-escape-control, mark private
+  take code, like number
+  like text
+
+  firm high, divide(code, 16)
+  firm low, subtract(code, multiply(high, 16))
+
+  back '\\u00{json-hex-nibble(high)}{json-hex-nibble(low)}'
+
+task json-escape-string, mark private
+  take value, like text
+  like text
+
+  firm pieces
+    like list text
+    make list
+
+  walk to-runes(value)
+    take code
+
+    fork
+      case is-same(code, 92)
+        pieces.push('\\\\')
+      case is-same(code, 34)
+        pieces.push('\\"')
+      case is-same(code, 8)
+        pieces.push('\\b')
+      case is-same(code, 12)
+        pieces.push('\\f')
+      case is-same(code, 10)
+        pieces.push('\\n')
+      case is-same(code, 13)
+        pieces.push('\\r')
+      case is-same(code, 9)
+        pieces.push('\\t')
+      case is-below(code, 32)
+        pieces.push(json-escape-control(code))
+      miss
+        pieces.push(rune-to-text(code))
+
+  back pieces.join('')
+
+task collect-json-tokens, mark private
+  take item, like data
+  take mode, like key-case
+  take tokens, like list json-token
+
+  sift item
+    case hash
+      take entries
+
+      tokens.push(make json-open-object)
+      flex first, true
+
+      walk entries
+        take entry
+
+        case not(first)
+          tokens.push(make json-comma)
+
+        save first, false
+        firm key, transform-key(entry.name, mode)
+
+        tokens.push
+          make json-quoted
+            bind escaped, json-escape-string(key)
+        tokens.push(make json-colon)
+        collect-json-tokens
+          bind item, entry.base
+          bind mode
+          bind tokens
+
+      tokens.push(make json-close-object)
+
+    case array
+      take elements
+
+      tokens.push(make json-open-array)
+      flex first, true
+
+      walk elements
+        take element
+
+        case not(first)
+          tokens.push(make json-comma)
+
+        save first, false
+        collect-json-tokens
+          bind item, element
+          bind mode
+          bind tokens
+
+      tokens.push(make json-close-array)
+
+    case text
+      take content
+      tokens.push
+        make json-quoted
+          bind escaped, json-escape-string(content)
+
+    case number
+      take whole
+      tokens.push
+        make json-raw
+          bind content, integer-text(whole)
+
+    case decimal
+      take decimal-value
+      tokens.push
+        make json-raw
+          bind content, host-format(from-number(decimal-value))
+
+    case flag
+      take state
+
+      fork
+        case state
+          tokens.push
+            make json-raw
+              bind content, 'true'
+        miss
+          tokens.push
+            make json-raw
+              bind content, 'false'
+
+    case blank
+    case graft
+      tokens.push
+        make json-raw
+          bind content, 'null'
+
+# ---- key policy ----
 
 task transform-key, mark private
   take key, like text
@@ -68,19 +276,126 @@ task transform-key, mark private
     case kebab
       back kebab(key)
 
-task parse
-  take input, like text
-  take options, like json-options, fall make-json-options()
+# ---- declarative JSON parse & format ----
+
+task convert-json-ast, mark private
+  take node, like json-value
+  take mode, like key-case
   like data
 
-  back from-dynamic-with-case(host-parse(input), options.convert-keys)
+  sift node
+    case json-object
+      take members
+      firm entries
+        like list data-entry
+        make list
+
+      walk members
+        take member
+
+        entries.push
+          make data-entry
+            bind name, transform-key(member.key, mode)
+            bind base, convert-json-ast(member.value, mode)
+
+      back make hash, bind list, entries
+
+    case json-array
+      take items
+      firm elements
+        like list data
+        make list
+
+      walk items
+        take element
+
+        elements.push(convert-json-ast(element, mode))
+
+      back make array, bind list, elements
+
+    case json-string
+      take value
+      back make text, bind value
+
+    case json-number
+      take raw
+      take has-fraction
+      take has-exponent
+
+      case and(not(has-fraction), not(has-exponent))
+        back make number, bind value, parse-integer(raw)
+
+      firm parsed, parse-float(raw)
+
+      case is-whole(parsed)
+        back make number, bind value, to-number(parsed)
+
+      back make decimal, bind value, parsed
+
+    case json-boolean
+      take value
+      back make flag, bind value
+
+    case json-null
+      back make blank
+
+task parse-with-case, mark private
+  take input, like text
+  take mode, like key-case
+  like data
+
+  firm document, parse-json-document(input)
+
+  case not(document.ok)
+    flex message, 'malformed JSON document'
+
+    case is-above(document.problems.length, 0)
+      save message, document.problems.get(0).message
+
+    halt data-defect
+      bind rule, message
+      bind line, 0
+
+  sift document.value
+    case some
+      take root
+      back convert-json-ast(root, mode)
+    case none
+      halt data-defect
+        bind rule, 'empty JSON document'
+        bind line, 0
+
+task format-with-case, mark private
+  take value, like data
+  take mode, like key-case
+  like text
+
+  firm tokens
+    like list json-token
+    make list
+
+  collect-json-tokens
+    bind item, value
+    bind mode
+    bind tokens
+
+  back lace json-stream(tokens)
+
+task parse
+  take input, like text
+  take options, like json-options
+    fall make-json-options()
+  like data
+
+  back parse-with-case(input, options.convert-keys)
 
 task format
   take value, like data
-  take options, like json-options, fall make-json-options()
+  take options, like json-options
+    fall make-json-options()
   like text
 
-  back host-format(to-dynamic-with-case(value, options.convert-keys))
+  back format-with-case(value, options.convert-keys)
 
 task to-json
   take value, like data
@@ -88,7 +403,25 @@ task to-json
     fall false
   like text
 
-  back host-format to-dynamic value, keep
+  fork
+    case keep
+      back format-with-case(value, make preserve)
+    miss
+      back format-with-case(value, make snake)
+
+task from-json
+  take input, like text
+  take keep, like boolean
+    fall false
+  like data
+
+  fork
+    case keep
+      back parse-with-case(input, make preserve)
+    miss
+      back parse-with-case(input, make kebab)
+
+# ---- host dynamic interop ----
 
 task to-dynamic
   take item, like data
@@ -109,27 +442,32 @@ task to-dynamic-with-case, mark private
 
   sift item
     case hash
-      take list
-      flex out, make-object()
+      take entries
+      flex output, make-object()
 
-      walk
-        read list
-        take site, name entry
+      walk entries
+        take entry
+
         firm key, transform-key(entry.name, mode)
-        save out, set-field(out, key, to-dynamic-with-case(entry.base, mode))
 
-      back out
+        save output
+          set-field
+            bind value, output
+            bind key
+            bind field, to-dynamic-with-case(entry.base, mode)
+
+      back output
 
     case array
-      take list
-      flex out, make-array()
+      take elements
+      flex output, make-array()
 
-      walk
-        read list
-        take site, name elem
-        save out, push-item(out, to-dynamic-with-case(elem, mode))
+      walk elements
+        take element
 
-      back out
+        save output, push-item(output, to-dynamic-with-case(element, mode))
+
+      back output
 
     case text
       take value
@@ -144,25 +482,9 @@ task to-dynamic-with-case, mark private
       take value
       back from-boolean(value)
     case blank
-      back make-null()
     case graft
       back make-null()
 
-task from-json
-  take input, like text
-  take keep, like boolean
-    fall false
-  like data
-
-  fork
-    case keep
-      back from-dynamic-with-case(host-parse(input), make preserve)
-    miss
-      back from-dynamic-with-case(host-parse(input), make kebab)
-
-# a dynamic value to data. The host's json module says what a
-# value is; `keys` and `is-array` are its two shape questions,
-# answered natively.
 task from-dynamic
   take value, like dynamic
   take keep, like boolean
@@ -184,59 +506,59 @@ task from-dynamic-with-case, mark private
     back make blank
 
   case is-array(value)
-    flex out, make list
+    firm output
+      like list data
+      make list
     flex index, 0
     firm count, array-size(value)
 
     walk case, is-below(index, count)
-      out.push
-        from-dynamic-with-case(array-item(value, index), mode)
-
+      output.push(from-dynamic-with-case(array-item(value, index), mode))
       save index, add(index, 1)
 
-    back make array, bind list, out
+    back make array, bind list, output
 
   case is-object(value)
-    flex out, make list
+    firm output
+      like list data-entry
+      make list
 
     walk object-keys(value)
-      take site, name key
-      out.push
+      take key
+
+      output.push
         make data-entry
           bind name, transform-key(key, mode)
           bind base, from-dynamic-with-case(get-field(value, key), mode)
 
-    back make hash, bind list, out
+    back make hash, bind list, output
 
   case is-text(value)
     back make text, bind value, as-text(value)
   case is-boolean(value)
     back make flag, bind value, as-boolean(value)
 
-  firm number, as-number(value)
+  firm parsed, as-number(value)
 
-  case is-whole(number)
-    back make number, bind value, to-number(number)
+  case is-whole(parsed)
+    back make number, bind value, to-number(parsed)
 
-  back make decimal, bind value, number
+  back make decimal, bind value, parsed
 
 task is-whole, mark private
   take value, like float
   like boolean
 
-  back
-    is-equal
-      modulo value, 1.0
-      0.0
+  back is-same(modulo(value, 1.0), 0.0)
 
-# kebab in the file, snake in JSON. A key that is not a name is
+# Kebab in the file, snake in JSON. A key that is not a name is
 # left alone, both ways.
 task snake
   take key, like text
   like text
 
   case is-key(key)
-    back replace-all(key, '-', '_')
+    back snake-case(key)
 
   back key
 
@@ -245,7 +567,7 @@ task kebab
   like text
 
   case is-snake(key)
-    back replace-all(key, '_', '-')
+    back kebab-case(key)
 
   back key
 
@@ -253,26 +575,23 @@ task is-snake, mark private
   take key, like text
   like boolean
 
-  case is-equal(key.length, 0)
+  case is-absent(key)
     back false
 
   flex index, 0
 
   walk case, is-below(index, key.length)
     firm code, rune-code-at(key, index)
-    firm lower, and(is-minimum(read(code), 97), is-maximum(read(code), 122))
-    firm digit, and(is-minimum(read(code), 48), is-maximum(read(code), 57))
-    firm under, is-equal(read(code), 95)
+    firm symbol, make-rune(code)
+    firm lower, symbol.is-ascii-lower()
+    firm digit, symbol.is-ascii-digit()
+    firm under, is-same(code, 95)
 
-    case and(is-equal(index, 0), not(lower))
+    case and(is-same(index, 0), not(lower))
       back false
-    case not or lower, or digit, under
+    case not(or(lower, digit, under))
       back false
 
     save index, add(index, 1)
 
   back true
-
-load @term/base/float
-  find to-decimal
-  find to-number
