@@ -37,6 +37,13 @@ load @term/base/text/unicode
 load @term/base/maybe
   find maybe
 
+load @term/grammar/exception
+  find feed-stream-refusal
+  find feed-end-shortage
+  find feed-width-defect
+  find feed-encoding-defect
+  find feed-range-excess
+
 # a byte order for a multi-byte integer field
 form byte-order
   case big
@@ -243,13 +250,11 @@ task compact-feed-cursor, mark private
 
   firm pos, get-cursor-position(cursor)
 
-  fork test
-    hook test, is-above(pos, feed-cursor-compact-threshold)
-    hold
-      firm current, get-cursor-bytes(cursor)
+  case is-above(pos, feed-cursor-compact-threshold)
+    firm current, get-cursor-bytes(cursor)
 
-      set-cursor-bytes(cursor, slice(current, pos, current.length))
-      set-cursor-position(cursor, 0)
+    set-cursor-bytes(cursor, slice(current, pos, current.length))
+    set-cursor-position(cursor, 0)
 
 # pulls and appends chunks from the cursor's source until at
 # least `width` more bytes are buffered ahead of the current
@@ -266,25 +271,24 @@ task ensure-feed-cursor-width, mark private
     case some
       take value
 
-      walk test
-        hook test
-          and
-            is-below(subtract(length(get-cursor-bytes(cursor)), get-cursor-position(cursor)), width)
-            not(get(cursor.exhausted, 0))
-        hook hold
-          firm chunk, value()
+      walk case
+        and
+          is-below(subtract(length(get-cursor-bytes(cursor)), get-cursor-position(cursor)), width)
+          not(get(cursor.exhausted, 0))
 
-          sift chunk
-            case none
-              set(cursor.exhausted, 0, true)
-            case some
-              take chunk-bytes
-              fork test, is-equal(length(chunk-bytes), 0)
-                hold
-                  set(cursor.exhausted, 0, true)
-                miss
-                  set-cursor-bytes(cursor, concat(get-cursor-bytes(cursor), chunk-bytes))
-                  compact-feed-cursor(cursor)
+        firm chunk, value()
+
+        sift chunk
+          case none
+            set(cursor.exhausted, 0, true)
+          case some
+            take chunk-bytes
+            fork
+              case is-equal(length(chunk-bytes), 0)
+                set(cursor.exhausted, 0, true)
+              miss
+                set-cursor-bytes(cursor, concat(get-cursor-bytes(cursor), chunk-bytes))
+                compact-feed-cursor(cursor)
 
 # how many bytes are left in the WHOLE input. Refuses a
 # streaming cursor for the same reason `seek` does, and it is
@@ -303,7 +307,8 @@ task remaining
 
   sift cursor.pull
     case some
-      halt 'cannot measure what remains in a streaming cursor: this format needs the input\'s total length, which a stream does not know'
+      halt feed-stream-refusal
+        bind operation, 'remaining-length'
     case none
 
   back subtract(length(get-cursor-bytes(cursor)), get-cursor-position(cursor))
@@ -328,8 +333,10 @@ task peek-byte
   ensure-feed-cursor-width(cursor)
   firm current-bytes, get-cursor-bytes(cursor)
   firm current-pos, get-cursor-position(cursor)
-  fork test, or(is-below(current-pos, 0), is-minimum(current-pos, length(current-bytes)))
-    hold halt 'unexpected end of byte cursor'
+  case or(is-below(current-pos, 0), is-minimum(current-pos, length(current-bytes)))
+    halt feed-end-shortage
+      bind operation, 'read-byte'
+      bind needed, 1
   back get(current-bytes, current-pos)
 
 # what a reader found where it stopped, for the refusal it
@@ -339,9 +346,8 @@ task describe-byte-cursor-next
   take cursor, like feed-cursor
   like text
 
-  fork test
-    hook test, at-end(cursor)
-    hold back 'the end of the input'
+  case at-end(cursor)
+    back 'the end of the input'
 
   firm next, peek-byte(cursor)
   back 'byte {next}'
@@ -359,8 +365,10 @@ task skip
   take cursor, like feed-cursor
   take width, like number
 
-  fork test, is-below(width, 0)
-    hold halt 'cannot skip a negative byte width'
+  case is-below(width, 0)
+    halt feed-width-defect
+      bind kind, 'skip-bytes'
+      bind width, width
 
   set-cursor-position(cursor, add(get-cursor-position(cursor), width))
 
@@ -385,7 +393,8 @@ task seek
 
   sift cursor.pull
     case some
-      halt 'cannot seek a streaming cursor: this format needs random access, which cannot stream'
+      halt feed-stream-refusal
+        bind operation, 'seek'
     case none
 
   firm prior, get-cursor-position(cursor)
@@ -422,7 +431,9 @@ task read-bytes
   like list, like u8
 
   case is-below(width, 0)
-    halt 'cannot read a negative byte width'
+    halt feed-width-defect
+      bind kind, 'read-bytes'
+      bind width, width
 
   ensure-feed-cursor-width(cursor, width)
 
@@ -431,7 +442,9 @@ task read-bytes
   firm total, current-bytes.length
 
   case not(check-cursor-bounds(start, width, total))
-    halt 'unexpected end of byte cursor while reading {width} bytes'
+    halt feed-end-shortage
+      bind operation, 'read-bytes'
+      bind needed, width
 
   firm end, add(start, width)
 
@@ -451,7 +464,9 @@ task read-bits
   like number
 
   case or(is-below(bit-count, 0), is-above(bit-count, 53))
-    halt 'invalid bit width {bit-count}: expected 0..53'
+    halt feed-width-defect
+      bind kind, 'read-bits'
+      bind width, bit-count
 
   case is-equal(bit-count, 0)
     back 0
@@ -467,7 +482,9 @@ task read-bits
   firm total-bytes, current-bytes.length
 
   case not(check-cursor-bounds(start-position, bytes-needed, total-bytes))
-    halt 'unexpected end of byte cursor while reading {bit-count} bits'
+    halt feed-end-shortage
+      bind operation, 'read-bits'
+      bind needed, bytes-needed
 
   flex byte-index, start-position
   flex bit-index, initial-bit
@@ -531,7 +548,9 @@ task read-rune
   firm start, get-cursor-position(cursor)
 
   case not(check-cursor-bounds(start, 1, first-bytes.length))
-    halt 'unexpected end of byte cursor while reading UTF-8 character'
+    halt feed-end-shortage
+      bind operation, 'read-utf8'
+      bind needed, 1
 
   firm lead, first-bytes.get(start)
 
@@ -563,7 +582,9 @@ task read-rune
       case is-equal(lead, 244)
         save second-high, 143
     miss
-      halt 'invalid UTF-8 lead byte {lead}'
+      halt feed-encoding-defect
+        bind position, 'lead'
+        bind byte-value, lead
 
   ensure-feed-cursor-width(cursor, byte-width)
 
@@ -571,12 +592,16 @@ task read-rune
   firm current-start, get-cursor-position(cursor)
 
   case not(check-cursor-bounds(current-start, byte-width, current-bytes.length))
-    halt 'unexpected end of byte cursor while reading {byte-width}-byte UTF-8 character'
+    halt feed-end-shortage
+      bind operation, 'read-utf8'
+      bind needed, byte-width
 
   firm second, current-bytes.get(add(current-start, 1))
 
   case or(is-below(second, second-low), is-above(second, second-high))
-    halt 'invalid UTF-8 continuation byte {second} after lead byte {lead}'
+    halt feed-encoding-defect
+      bind position, 'continuation-second'
+      bind byte-value, second
 
   flex code-point, 0
 
@@ -590,7 +615,9 @@ task read-rune
       firm third, current-bytes.get(add(current-start, 2))
 
       case or(is-below(third, 128), is-above(third, 191))
-        halt 'invalid UTF-8 continuation byte {third} in 3-byte sequence'
+        halt feed-encoding-defect
+          bind position, 'continuation-third'
+          bind byte-value, third
 
       save code-point
         add
@@ -603,10 +630,14 @@ task read-rune
       firm fourth, current-bytes.get(add(current-start, 3))
 
       case or(is-below(third, 128), is-above(third, 191))
-        halt 'invalid UTF-8 continuation byte {third} in 4-byte sequence'
+        halt feed-encoding-defect
+          bind position, 'continuation-third'
+          bind byte-value, third
 
       case or(is-below(fourth, 128), is-above(fourth, 191))
-        halt 'invalid UTF-8 continuation byte {fourth} in 4-byte sequence'
+        halt feed-encoding-defect
+          bind position, 'continuation-fourth'
+          bind byte-value, fourth
 
       save code-point
         add
@@ -681,7 +712,9 @@ task read-float
   like float
 
   case and(is-unequal(width, 4), is-unequal(width, 8))
-    halt 'invalid IEEE-754 float byte width {width}: expected 4 or 8'
+    halt feed-width-defect
+      bind kind, 'read-float'
+      bind width, width
 
   ensure-feed-cursor-width(cursor, width)
 
@@ -689,7 +722,9 @@ task read-float
   firm start, get-cursor-position(cursor)
 
   case not(check-cursor-bounds(start, width, current-bytes.length))
-    halt 'unexpected end of byte cursor while reading {width}-byte float'
+    halt feed-end-shortage
+      bind operation, 'read-float'
+      bind needed, width
 
   set-cursor-position(cursor, add(start, width))
 
@@ -760,9 +795,8 @@ task sign-extend-byte, mark private
     case unsigned
       back raw
     case signed
-      fork test
-        hook test, and(is-top, is-minimum(raw, 128))
-        hold back subtract(raw, 256)
+      case and(is-top, is-minimum(raw, 128))
+        back subtract(raw, 256)
 
       back raw
 
@@ -773,58 +807,54 @@ task read-int
   take sign, like integer-sign
   like number
 
-  fork test, or(is-below(width, 1), is-above(width, 8))
-    hold halt 'invalid integer byte width {width}'
+  case or(is-below(width, 1), is-above(width, 8))
+    halt feed-width-defect
+      bind kind, 'read-integer'
+      bind width, width
 
   flex magnitude, 0
   flex index, 0
 
   sift order
     case big
-      walk test
-        hook test, is-below(index, width)
-        hook hold
-          firm raw-byte, read-byte(cursor)
-          fork test, and(is-equal(width, 8), is-equal(index, 0))
-            hold
-              sift sign
-                case unsigned
-                  fork test, is-minimum(raw-byte, 128)
-                    hold halt 'unsigned 8-byte integer exceeds signed 64-bit range'
-                case signed
-                  firm ok-signed, 0
-          firm byte-value, sign-extend-byte(raw-byte, is-equal(index, 0), sign)
-          save magnitude, add(multiply(magnitude, 256), byte-value)
-          save index, add(index, 1)
+      walk case, is-below(index, width)
+        firm raw-byte, read-byte(cursor)
+        case and(is-equal(width, 8), is-equal(index, 0))
+          sift sign
+            case unsigned
+              case is-minimum(raw-byte, 128)
+                halt feed-range-excess
+                  bind width, 8
+            case signed
+              firm ok-signed, 0
+        firm byte-value, sign-extend-byte(raw-byte, is-equal(index, 0), sign)
+        save magnitude, add(multiply(magnitude, 256), byte-value)
+        save index, add(index, 1)
 
     case little
       flex block, make list
 
-      walk test
-        hook test, is-below(index, width)
-        hook hold
-          push(block, read-byte(cursor))
+      walk case, is-below(index, width)
+        block.push(read-byte(cursor))
 
-          save index, add(index, 1)
+        save index, add(index, 1)
 
-      walk test
-        hook test, is-above(index, 0)
-        hook hold
-          save index, subtract(index, 1)
-          firm raw-byte, get(block, index)
-          fork test, and(is-equal(width, 8), is-equal(index, subtract(width, 1)))
-            hold
-              sift sign
-                case unsigned
-                  fork test, is-minimum(raw-byte, 128)
-                    hold halt 'unsigned 8-byte integer exceeds signed 64-bit range'
-                case signed
-                  firm ok-signed, 0
-          firm byte-value
-            sign-extend-byte raw-byte
-              is-equal(index, subtract(width, 1))
-              sign
-          save magnitude, add(multiply(magnitude, 256), byte-value)
+      walk case, is-above(index, 0)
+        save index, subtract(index, 1)
+        firm raw-byte, get(block, index)
+        case and(is-equal(width, 8), is-equal(index, subtract(width, 1)))
+          sift sign
+            case unsigned
+              case is-minimum(raw-byte, 128)
+                halt feed-range-excess
+                  bind width, 8
+            case signed
+              firm ok-signed, 0
+        firm byte-value
+          sign-extend-byte raw-byte
+            is-equal(index, subtract(width, 1))
+            sign
+        save magnitude, add(multiply(magnitude, 256), byte-value)
 
   back magnitude
 
@@ -920,12 +950,11 @@ task get-cursor-text
   firm cached, get(cursor.text, 0)
   firm runes, get(cursor.runes, 0)
 
-  fork test, and(is-equal(cached, ''), is-above(runes.length, 0))
-    hold
-      firm rebuilt, from-runes(runes)
+  case and(is-absent(cached), is-above(runes.length, 0))
+    firm rebuilt, from-runes(runes)
 
-      set(cursor.text, 0, rebuilt)
-      back rebuilt
+    set(cursor.text, 0, rebuilt)
+    back rebuilt
 
   back cached
 
@@ -964,20 +993,20 @@ task make-text-cursor
   firm decoded, to-runes(value)
 
   flex position, make list
-  push(position, 0)
+  position.push(0)
 
   flex text-cell, make list
-  push(text-cell, value)
+  text-cell.push(value)
 
   flex runes-cell, like list, like list, like number
     make list
-  push(runes-cell, decoded)
+  runes-cell.push(decoded)
 
   flex length, make list
-  push(length, decoded.length)
+  length.push(decoded.length)
 
   flex exhausted, make list
-  push(exhausted, true)
+  exhausted.push(true)
 
   back
     make text-cursor
@@ -1003,22 +1032,22 @@ task make-streaming-text-cursor
   like text-cursor
 
   flex position, make list
-  push(position, 0)
+  position.push(0)
 
   flex text-cell, make list
-  push(text-cell, '')
+  text-cell.push('')
 
   flex empty-runes, like list, like number
     make list
   flex runes-cell, like list, like list, like number
     make list
-  push(runes-cell, empty-runes)
+  runes-cell.push(empty-runes)
 
   flex length, make list
-  push(length, 0)
+  length.push(0)
 
   flex exhausted, make list
-  push(exhausted, false)
+  exhausted.push(false)
 
   back
     make text-cursor
@@ -1036,16 +1065,14 @@ task compact-text-cursor
 
   firm pos, get-text-cursor-position(cursor)
 
-  fork test
-    hook test, is-above(pos, text-cursor-compact-threshold)
-    hold
-      firm current-runes, get(cursor.runes, 0)
-      firm kept, slice(current-runes, pos, current-runes.length)
+  case is-above(pos, text-cursor-compact-threshold)
+    firm current-runes, get(cursor.runes, 0)
+    firm kept, slice(current-runes, pos, current-runes.length)
 
-      set(cursor.runes, 0, kept)
-      set(cursor.text, 0, '')
-      set-text-cursor-position(cursor, 0)
-      set(cursor.length, 0, kept.length)
+    set(cursor.runes, 0, kept)
+    set(cursor.text, 0, '')
+    set-text-cursor-position(cursor, 0)
+    set(cursor.length, 0, kept.length)
 
 task ensure-text-cursor-available
   take cursor, like text-cursor
@@ -1057,32 +1084,31 @@ task ensure-text-cursor-available
     case some
       take value
 
-      walk test
-        hook test
-          and
-            is-minimum(get-text-cursor-position(cursor), get(cursor.runes, 0).length)
-            not(get(cursor.exhausted, 0))
-        hook hold
-          firm chunk, value()
+      walk case
+        and
+          is-minimum(get-text-cursor-position(cursor), get(cursor.runes, 0).length)
+          not(get(cursor.exhausted, 0))
 
-          sift chunk
-            case none
-              set(cursor.exhausted, 0, true)
+        firm chunk, value()
 
-            case some
-              take chunk-text
-              firm chunk-runes, to-runes(chunk-text)
-              firm current-runes, get(cursor.runes, 0)
+        sift chunk
+          case none
+            set(cursor.exhausted, 0, true)
 
-              walk chunk-runes
-                take code
-                push(current-runes, code)
+          case some
+            take chunk-text
+            firm chunk-runes, to-runes(chunk-text)
+            firm current-runes, get(cursor.runes, 0)
 
-              set(cursor.text, 0, '')
-              set cursor.length
-                0
-                add(get-text-cursor-length(cursor), chunk-runes.length)
-              compact-text-cursor(cursor)
+            walk chunk-runes
+              take code
+              current-runes.push(code)
+
+            set(cursor.text, 0, '')
+            set cursor.length
+              0
+              add(get-text-cursor-length(cursor), chunk-runes.length)
+            compact-text-cursor(cursor)
 
 task is-text-cursor-at-end
   take cursor, like text-cursor
@@ -1100,8 +1126,8 @@ task peek-text-cursor
   firm pos, get-text-cursor-position(cursor)
   firm runes, get(cursor.runes, 0)
 
-  fork test, is-minimum(pos, runes.length)
-    hold back ''
+  case is-minimum(pos, runes.length)
+    back ''
 
   back rune-to-text(get(runes, pos))
 
@@ -1114,8 +1140,8 @@ task peek-text-cursor-code
   firm pos, get-text-cursor-position(cursor)
   firm runes, get(cursor.runes, 0)
 
-  fork test, is-minimum(pos, runes.length)
-    hold back -1
+  case is-minimum(pos, runes.length)
+    back -1
 
   back get(runes, pos)
 
@@ -1128,9 +1154,8 @@ task describe-text-cursor-next
   take cursor, like text-cursor
   like text
 
-  fork test
-    hook test, is-text-cursor-at-end(cursor)
-    hold back 'the end of the input'
+  case is-text-cursor-at-end(cursor)
+    back 'the end of the input'
 
   firm next, peek-text-cursor(cursor)
   back '"{next}"'
@@ -1158,7 +1183,7 @@ task write-byte
   take writer, like feed-writer
   take value, like u8
 
-  push(writer.bytes, value)
+  writer.bytes.push(value)
 
 task write-bytes
   take writer, like feed-writer
@@ -1199,22 +1224,19 @@ task int-bytes, mark private
   flex rest, value
   flex index, 0
 
-  walk test
-    hook test, is-below(index, width)
-    hook hold
-      firm current, read(rest)
-      firm quotient, divide(current, 256)
-      flex rem, subtract(current, multiply(quotient, 256))
-      flex next, quotient
-      fork test, is-below(rem, 0)
-        hold
-          save rem, add(rem, 256)
-          save next, subtract(next, 1)
+  walk case, is-below(index, width)
+    firm current, read(rest)
+    firm quotient, divide(current, 256)
+    flex rem, subtract(current, multiply(quotient, 256))
+    flex next, quotient
+    case is-below(rem, 0)
+      save rem, add(rem, 256)
+      save next, subtract(next, 1)
 
-      push(result, rem)
+    result.push(rem)
 
-      save rest, next
-      save index, add(index, 1)
+    save rest, next
+    save index, add(index, 1)
 
   back result
 
