@@ -46,6 +46,9 @@ load @term/base/float
   find to-decimal
   find to-number, name whole-number
 
+load @term/base/hash
+  find hash
+
 load @term/base/json
   find field-boolean, name json-field-boolean
   find field-number, name json-field-number
@@ -94,9 +97,14 @@ load @term/base/text
 load @term/base/time
   find now-instant
 
+load @term/compiler/compile/interface-cache
+  find compute-body-hash
+
 load @term/compiler/compile/node
   find expression
   find statement
+  find statement-span
+  find type
 
 load @term/compiler/compile/program/entry
   find compile-result
@@ -112,9 +120,21 @@ load @term/machine/driver/compile
 
 load @term/machine/driver/program
   find compile-program-units
+  find compute-program-unit-object-keys
   find make-statement-unit
   find program-compile-options
   find program-source-unit
+  find program-unit-object-key
+
+load @term/machine/emit/linker
+  find plan-system-linker-invocation
+  find system-linker-spec
+  find verify-unit-object
+
+load @term/machine/emit/object
+  find object-artifact
+  find object-format-for-target
+  find unit-object-manifest
 
 load @term/command/work/boot/entry-finding
   find find-project-root
@@ -205,6 +225,10 @@ form machine-emit-request
     fall 'build'
   link emit-assembly, like boolean
     fall true
+  link units, like list, like program-source-unit
+    fall make list
+  link use-object-cache, like boolean
+    fall true
 
 # Complete compilation and audit outcome for `--emit machine` /
 # `--emit asm`.
@@ -233,6 +257,16 @@ form machine-emit-outcome
     fall 0
   link cache-key, like text
     fall ''
+  link object-artifacts, like list, like object-artifact
+    fall make list
+  link object-manifest, like maybe, like unit-object-manifest
+    fall make none
+  link object-cache-hits, like number
+    fall 0
+  link object-cache-misses, like number
+    fall 0
+  link linker-spec, like maybe, like system-linker-spec
+    fall make none
 
 # CLI dispatch input forwarded from `call-emit`.
 form machine-cli-ask
@@ -562,6 +596,8 @@ task compile-frontend-entry
   take root, like text
   take file-path, like text
   take source-text, like text
+  take preserve-units, like boolean
+    fall false
   like compile-result
 
   firm finder, make-deck-finder()
@@ -569,7 +605,7 @@ task compile-frontend-entry
   firm install-root, find-project-root(path-join(find-install-root(), 'host'))
   firm reader, make-role-reader(resolver-root)
   firm host-cache, process-cache(root)
-  firm request
+  flex request
     build-request
       bind file, file-path
       bind text, source-text
@@ -580,6 +616,9 @@ task compile-frontend-entry
       bind cache, compile-cache-state(host-cache)
       bind clean, compile-cache-clean(host-cache)
       bind memo, make none
+
+  case preserve-units
+    save request.optimize, false
   firm had-emit-flag, has-variable('TERM_EMIT_BUILD')
   flex previous-emit-flag, ''
 
@@ -635,6 +674,27 @@ task machine-cache-directory
 
   back path-join(path-join(project-cache-dir(root), 'machine'), chosen-namespace)
 
+# Directory for content-addressed per-unit relocatable `.o`
+# artifacts under `.base/@term/code/obj/`.
+# roam-reason: delegates to `project-cache-dir` filesystem root lookup
+task machine-object-cache-directory
+  mark roam
+  take root, like text
+  like text
+
+  back path-join(directory(project-cache-dir(root)), 'obj')
+
+# Canonical `.base/@term/code/obj/<content-hash>.o` path for one
+# relocatable module object.
+# roam-reason: delegates to `machine-object-cache-directory`
+task machine-object-file-path
+  mark roam
+  take root, like text
+  take content-hash, like text
+  like text
+
+  back path-join(machine-object-cache-directory(root), '{content-hash}.o')
+
 # Whether a Term source file contains any top-level `load `
 # directive (when false, the file is self-contained and its
 # cache key can be computed before running the frontend).
@@ -682,37 +742,18 @@ task compute-machine-cache-key
 
   back substring(digest-sha256-text(join(parts, '\n')), 0, 32)
 
-# Deterministic statement signature for multi-module programs so
-# edits to imported modules always invalidate cached binaries.
-task compute-program-signature, mark private
+# Deterministic AST body signature for multi-module programs so
+# any edit to an imported module (including body-only value
+# changes) invalidates whole-binary caches while allowing
+# unchanged per-unit `.o` artifacts to be reused.
+# roam-reason: delegates to span-free AST body hasher
+task compute-program-signature
+  mark roam
+  mark private
   take program, like list, like statement
   like text
 
-  flex parts, like list, like text
-    make list
-
-  parts.push('stmts:{program.length}')
-
-  walk program
-    take node, like statement
-
-    sift node
-      case function
-        take name
-        take params
-        take body
-        take host-name
-        parts.push('fn:{name}:{params.length}:{body.length}:{host-name}')
-      case record-type
-        take name
-        parts.push('form:{name}')
-      case native
-        take module
-        parts.push('native:{module}')
-      miss
-        parts.push('stmt')
-
-  back digest-sha256-text(join(parts, '\n'))
+  back compute-body-hash(program)
 
 task machine-cache-binary-path, mark private
   take cache-folder, like text
@@ -854,6 +895,156 @@ task write-atomic-binary, mark async
 
     remove-path-quietly(temporary-path)
 
+task write-atomic-object-bytes
+  mark async
+  mark private
+  take destination, like text
+  take payload, like bytes
+
+  make-folder(directory(destination))
+
+  firm temporary-path, '{destination}.tmp.{read-process().id}'
+
+  write-bytes
+    bind path, temporary-path
+    bind data, payload
+    wait true
+
+  case not(rename-path(temporary-path, destination))
+    write-bytes
+      bind path, destination
+      bind data, payload
+      wait true
+    remove-path-quietly(temporary-path)
+
+# Persist newly compiled per-unit relocatable `.o` artifacts to
+# `.base/@term/code/obj/<content-hash>.o` via atomic writes.
+# roam-reason: performs async filesystem cache persistence per unit
+task persist-machine-object-cache
+  mark roam
+  mark async
+  take root, like text
+  take artifacts, like list, like object-artifact
+  like number
+
+  case or(is-equal(artifacts.length, 0), compile-memo-disabled())
+    back 0
+
+  firm object-folder, machine-object-cache-directory(root)
+
+  make-folder(object-folder)
+
+  flex written, 0
+
+  walk artifacts
+    take artifact
+
+    firm byte-count, bytes-length(artifact.object-bytes)
+    firm should-write
+      and
+        not(artifact.from-cache)
+        is-above(byte-count, 0)
+        is-unequal(artifact.content-hash, '')
+
+    case should-write
+      firm object-path, machine-object-file-path(root, artifact.content-hash)
+
+      write-atomic-object-bytes
+        bind destination, object-path
+        bind payload, artifact.object-bytes
+        wait true
+      save written, add(written, 1)
+
+  back written
+
+# Preload verified relocatable `.o` artifacts from
+# `.base/@term/code/obj/<content-hash>.o` for any unit whose
+# content hash already exists on disk.
+# roam-reason: reads cached `.o` files from disk and validates headers
+task preload-cached-unit-objects
+  mark roam
+  mark private
+  take root, like text
+  take target-name, like text
+  take unit-keys, like list, like program-unit-object-key
+  like hash
+    like text
+    like bytes
+
+  flex loaded
+    like hash
+      like text
+      like bytes
+    make hash
+
+  case or(is-equal(unit-keys.length, 0), compile-memo-disabled())
+    back loaded
+
+  firm format, object-format-for-target(target-name)
+
+  walk unit-keys
+    take key
+
+    firm object-path, machine-object-file-path(root, key.content-hash)
+
+    case path-exists(object-path)
+      fork
+        mark unsafe
+        firm raw-bytes, read-bytes(object-path)
+        firm byte-count, bytes-length(raw-bytes)
+
+        case and(is-above(byte-count, 0), verify-unit-object(format, raw-bytes))
+          loaded.set(key.content-hash, raw-bytes)
+
+      halt take
+        take problem
+        void
+
+  back loaded
+
+# Build a deterministic system linker invocation specification
+# (`ld` / `ld.lld` / `lld-link`) over the content-addressed `.o`
+# files produced for one multi-unit build.
+# roam-reason: resolves cache paths under `machine-object-cache-directory`
+task build-unit-linker-spec
+  mark roam
+  mark private
+  take root, like text
+  take target-name, like text
+  take entry-symbol, like text
+  take output-path, like text
+  take artifacts, like list, like object-artifact
+  like maybe, like system-linker-spec
+
+  case is-equal(artifacts.length, 0)
+    back make none
+
+  flex object-paths, like list, like text
+    make list
+
+  walk artifacts
+    take artifact
+
+    object-paths.push(machine-object-file-path(root, artifact.content-hash))
+
+  flex empty-libraries, like list, like text
+    make list
+
+  flex chosen-output, output-path
+
+  case is-equal(chosen-output, '')
+    save chosen-output, path-join(machine-object-cache-directory(root), 'linked-output')
+
+  firm spec
+    plan-system-linker-invocation
+      bind target-name, target-name
+      bind entry-symbol, entry-symbol
+      bind object-paths, object-paths
+      bind output-path, chosen-output
+      bind dynamic-libraries, empty-libraries
+
+  back make some, bind value, spec
+
 task persist-machine-cache, mark async
   mark private
   mark roam
@@ -861,10 +1052,19 @@ task persist-machine-cache, mark async
   take outcome, like machine-emit-outcome
   like void
 
+  case not(outcome.ok)
+    back
+
+  case and(request.use-object-cache, not(compile-memo-disabled()))
+    persist-machine-object-cache
+      bind root, request.root
+      bind artifacts, outcome.object-artifacts
+      wait true
+
   case or(not(request.use-cache), compile-memo-disabled())
     back
 
-  case or(not(outcome.ok), outcome.cached)
+  case outcome.cached
     back
 
   case is-absent(outcome.cache-key)
@@ -1063,10 +1263,667 @@ task filter-machine-program-statements
 
   back kept
 
+# Deduplicating accumulator for identifiers referenced in a unit.
+form reference-collector, mark hide
+  link seen
+    like hash
+      like text
+      like boolean
+  link ordered, like list, like text
+
+# Record one referenced identifier in both the deduplication set
+# and the deterministic insertion-order list.
+task record-referenced-name, mark private
+  take name, like text
+  take collector, like reference-collector
+
+  case and(is-unequal(name, ''), not(collector.seen.has(name)))
+    collector.seen.set(name, true)
+    collector.ordered.push(name)
+
+# Collect named type identifiers referenced inside a `type` node.
+# roam-reason: structural recursion over finite compiler type AST
+task collect-referenced-names-in-type
+  mark roam
+  mark private
+  take node, like type
+  take collector, like reference-collector
+
+  sift node
+    case named
+      take name
+      take args
+
+      record-referenced-name(name, collector)
+
+      walk args
+        take arg-type
+
+        collect-referenced-names-in-type(arg-type, collector)
+    case array
+      take element
+
+      collect-referenced-names-in-type(element, collector)
+    case map
+      take key
+      take value
+
+      collect-referenced-names-in-type(key, collector)
+      collect-referenced-names-in-type(value, collector)
+    case function
+      take params
+      take result
+
+      walk params
+        take param-type
+
+        collect-referenced-names-in-type(param-type, collector)
+
+      collect-referenced-names-in-type(result, collector)
+    miss
+      void
+
+# Collect identifiers referenced inside an `expression` node.
+# roam-reason: structural recursion over finite compiler expression AST
+task collect-referenced-names-in-expression
+  mark roam
+  mark private
+  take node, like expression
+  take collector, like reference-collector
+
+  sift node
+    case variable
+      take name
+
+      record-referenced-name(name, collector)
+    case binary
+      take left
+      take right
+
+      collect-referenced-names-in-expression(left, collector)
+      collect-referenced-names-in-expression(right, collector)
+    case unary
+      take operand
+
+      collect-referenced-names-in-expression(operand, collector)
+    case call
+      take callee
+      take args
+
+      collect-referenced-names-in-expression(callee, collector)
+
+      walk args
+        take argument-expr
+
+        collect-referenced-names-in-expression(argument-expr, collector)
+    case array
+      take items
+
+      walk items
+        take item-expr
+
+        collect-referenced-names-in-expression(item-expr, collector)
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        collect-referenced-names-in-expression(entry.key, collector)
+        collect-referenced-names-in-expression(entry.value, collector)
+    case record
+      take name
+      take owner
+      take fields
+      take positional
+
+      record-referenced-name(name, collector)
+      record-referenced-name(owner, collector)
+
+      walk fields
+        take field-item
+
+        collect-referenced-names-in-expression(field-item.value, collector)
+
+      walk positional
+        take pos-expr
+
+        collect-referenced-names-in-expression(pos-expr, collector)
+    case member
+      take target
+      take index
+
+      collect-referenced-names-in-expression(target, collector)
+
+      sift index
+        case some
+          take index-expr
+
+          collect-referenced-names-in-expression(index-expr, collector)
+        case none
+          void
+    case await
+      take expr
+
+      collect-referenced-names-in-expression(expr, collector)
+    case closure
+      take body
+
+      collect-referenced-names-in-statements(body, collector)
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        collect-referenced-names-in-expression(branch.cond, collector)
+        collect-referenced-names-in-expression(branch.value, collector)
+
+      sift otherwise
+        case some
+          take fallback-expr
+
+          collect-referenced-names-in-expression(fallback-expr, collector)
+        case none
+          void
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take value, name part-expr
+
+            collect-referenced-names-in-expression(part-expr, collector)
+          miss
+            void
+    miss
+      void
+
+# Collect identifiers referenced inside a list of statements.
+# roam-reason: structural recursion over finite compiler statement AST
+task collect-referenced-names-in-statements
+  mark roam
+  mark private
+  take statements, like list, like statement
+  take collector, like reference-collector
+
+  walk statements
+    take node
+
+    sift node
+      case let
+        take init
+        take type, name let-type
+
+        collect-referenced-names-in-expression(init, collector)
+
+        sift let-type
+          case some
+            take type-node
+
+            collect-referenced-names-in-type(type-node, collector)
+          case none
+            void
+      case assign
+        take target
+        take value
+
+        collect-referenced-names-in-expression(target, collector)
+        collect-referenced-names-in-expression(value, collector)
+      case expression
+        take expr
+
+        collect-referenced-names-in-expression(expr, collector)
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          collect-referenced-names-in-expression(branch.cond, collector)
+          collect-referenced-names-in-statements(branch.body, collector)
+
+        sift otherwise
+          case some
+            take else-body
+
+            collect-referenced-names-in-statements(else-body, collector)
+          case none
+            void
+      case while
+        take cond
+        take body
+
+        collect-referenced-names-in-expression(cond, collector)
+        collect-referenced-names-in-statements(body, collector)
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        collect-referenced-names-in-expression(subject, collector)
+
+        walk cases
+          take match-arm
+
+          sift match-arm.guard
+            case some
+              take guard-expr
+
+              collect-referenced-names-in-expression(guard-expr, collector)
+            case none
+              void
+
+          collect-referenced-names-in-statements(match-arm.body, collector)
+
+        sift otherwise
+          case some
+            take fallback-body
+
+            collect-referenced-names-in-statements(fallback-body, collector)
+          case none
+            void
+      case for-each
+        take iterable
+        take body
+
+        collect-referenced-names-in-expression(iterable, collector)
+        collect-referenced-names-in-statements(body, collector)
+      case return
+        take value
+
+        sift value
+          case some
+            take return-expr
+
+            collect-referenced-names-in-expression(return-expr, collector)
+          case none
+            void
+      case guard
+        take body
+        take catch, name catch-opt
+
+        collect-referenced-names-in-statements(body, collector)
+
+        sift catch-opt
+          case some
+            take handler
+
+            collect-referenced-names-in-statements(handler.body, collector)
+          case none
+            void
+      case throw
+        take value
+
+        collect-referenced-names-in-expression(value, collector)
+      case function
+        take params
+        take body
+        take result
+
+        walk params
+          take param
+
+          sift param.type
+            case some
+              take param-type
+
+              collect-referenced-names-in-type(param-type, collector)
+            case none
+              void
+
+          sift param.fallback
+            case some
+              take fallback-expr
+
+              collect-referenced-names-in-expression(fallback-expr, collector)
+            case none
+              void
+
+        sift result
+          case some
+            take result-type
+
+            collect-referenced-names-in-type(result-type, collector)
+          case none
+            void
+
+        collect-referenced-names-in-statements(body, collector)
+      case record-type
+        take fields
+        take variants
+
+        walk fields
+          take field-item
+
+          collect-referenced-names-in-type(field-item.type, collector)
+
+        walk variants
+          take variant-item
+
+          walk variant-item.fields
+            take variant-field
+
+            collect-referenced-names-in-type(variant-field.type, collector)
+      miss
+        void
+
+# Partition a compiled multi-file Term program into per-file
+# `program-source-unit`s with acyclic semantic dependency edges
+# derived from cross-file calls, record constructors, and named
+# type references. Single-file programs return a single unit to
+# preserve the direct fast path.
+# roam-reason: walks statement and expression ASTs to derive module edges
+task split-program-into-source-units
+  mark roam
+  take program, like list, like statement
+  take entry-file-path, like text
+  like list, like program-source-unit
+
+  flex file-to-index
+    like hash
+      like text
+      like number
+    make hash
+
+  flex ordered-files, like list, like text
+    make list
+
+  flex grouped-statements, like list, like list, like statement
+    make list
+
+  walk program
+    take stmt
+
+    firm span-node, statement-span(stmt)
+    flex origin-file, statement-file-path(span-node.file)
+
+    case is-equal(origin-file, '')
+      save origin-file, entry-file-path
+
+    fork
+      case file-to-index.has(origin-file)
+        firm existing-index, file-to-index.get(origin-file)
+        firm bucket, grouped-statements.get(existing-index)
+
+        bucket.push(stmt)
+      miss
+        firm next-index, ordered-files.length
+
+        file-to-index.set(origin-file, next-index)
+        ordered-files.push(origin-file)
+
+        flex fresh-bucket, like list, like statement
+          make list
+
+        fresh-bucket.push(stmt)
+        grouped-statements.push(fresh-bucket)
+
+  flex result-units, like list, like program-source-unit
+    make list
+
+  case is-maximum(ordered-files.length, 1)
+    flex no-dependencies, like list, like text
+      make list
+
+    result-units.push
+      make-statement-unit
+        bind module-name, file-stem-of(entry-file-path)
+        bind file-path, entry-file-path
+        bind dependencies, no-dependencies
+        bind statements, program
+
+    back result-units
+
+  # Assign deterministic unique module names per file and index
+  # every defined function, record, and variant by owning unit.
+  flex used-module-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex module-names, like list, like text
+    make list
+
+  flex symbol-owner-index
+    like hash
+      like text
+      like number
+    make hash
+
+  flex unit-index, 0
+  firm total-files, ordered-files.length
+
+  walk case, is-below(unit-index, total-files)
+    fall subtract(total-files, unit-index)
+
+    firm current-file, ordered-files.get(unit-index)
+    firm base-stem, file-stem-of(current-file)
+    flex module-name, base-stem
+
+    case or(is-equal(module-name, ''), used-module-names.has(module-name))
+      firm short-digest
+        substring
+          bind value, digest-sha256-text(current-file)
+          bind start-index, 0
+          bind end-index, 8
+
+      save module-name, '{base-stem}-{short-digest}'
+
+    used-module-names.set(module-name, true)
+    module-names.push(module-name)
+
+    walk grouped-statements.get(unit-index)
+      take stmt
+
+      sift stmt
+        case function
+          take name
+
+          case not(symbol-owner-index.has(name))
+            symbol-owner-index.set(name, unit-index)
+        case record-type
+          take name
+          take variants
+
+          case not(symbol-owner-index.has(name))
+            symbol-owner-index.set(name, unit-index)
+
+          walk variants
+            take variant-item
+
+            case not(symbol-owner-index.has(variant-item.name))
+              symbol-owner-index.set(variant-item.name, unit-index)
+        miss
+          void
+
+    save unit-index, add(unit-index, 1)
+
+  # Derive exact acyclic dependency edges (`owner-index < i`) for
+  # every unit so incremental `.o` hashing tracks upstream
+  # interface changes precisely.
+  flex build-index, 0
+
+  walk case, is-below(build-index, total-files)
+    fall subtract(total-files, build-index)
+
+    firm current-file, ordered-files.get(build-index)
+    firm current-module, module-names.get(build-index)
+    firm current-statements, grouped-statements.get(build-index)
+
+    flex seen-refs
+      like hash
+        like text
+        like boolean
+      make hash
+
+    flex ordered-refs, like list, like text
+      make list
+
+    firm collector
+      make reference-collector
+        bind seen, seen-refs
+        bind ordered, ordered-refs
+
+    collect-referenced-names-in-statements(current-statements, collector)
+
+    flex seen-deps
+      like hash
+        like text
+        like boolean
+      make hash
+
+    flex unit-dependencies, like list, like text
+      make list
+
+    walk ordered-refs
+      take ref-name
+
+      case symbol-owner-index.has(ref-name)
+        firm owner-idx, symbol-owner-index.get(ref-name)
+
+        case is-below(owner-idx, build-index)
+          firm dep-module, module-names.get(owner-idx)
+
+          case not(seen-deps.has(dep-module))
+            seen-deps.set(dep-module, true)
+            unit-dependencies.push(dep-module)
+
+    result-units.push
+      make-statement-unit
+        bind module-name, current-module
+        bind file-path, current-file
+        bind dependencies, unit-dependencies
+        bind statements, current-statements
+
+    save build-index, add(build-index, 1)
+
+  back result-units
+
+# Lower one or more `program-source-unit`s through `@term/machine`,
+# preloading verified `.base/@term/code/obj/<hash>.o` cache entries
+# for multi-unit builds and planning the matching linker spec.
+# roam-reason: drives `@term/machine` lowering, object cache preload, and linking
+task compile-units-to-machine-outcome
+  mark roam
+  mark private
+  take request, like machine-emit-request
+  take resolved-target, like text
+  take entry-name, like text
+  take output-path, like text
+  take emit-asm-requested, like boolean
+  take units, like list, like program-source-unit
+  take warnings, like list, like problem-entry
+  take cache-key, like text
+  take frontend-ms, like number
+  take total-started, like number
+  like machine-emit-outcome
+
+  firm enable-heavy-opts, is-above(request.tier, 0)
+  firm emit-binary-flag, is-unequal(request.mode, 'asm')
+  firm object-cache-active
+    and
+      is-above(units.length, 1)
+      request.use-object-cache
+      not(compile-memo-disabled())
+
+  flex preloaded-objects
+    like hash
+      like text
+      like bytes
+    make hash
+
+  case object-cache-active
+    firm unit-keys
+      compute-program-unit-object-keys
+        bind units, units
+        bind target-name, resolved-target
+        bind tier, request.tier
+
+    save preloaded-objects
+      preload-cached-unit-objects
+        bind root, request.root
+        bind target-name, resolved-target
+        bind unit-keys, unit-keys
+
+  firm program-options
+    make program-compile-options
+      bind target-name, resolved-target
+      bind entry-name, entry-name
+      bind tier, request.tier
+      bind unroll-factor, 2
+      bind enable-loop-opt, enable-heavy-opts
+      bind enable-vectorize, enable-heavy-opts
+      bind enable-scheduler, enable-heavy-opts
+      bind enable-syscalls, true
+      bind tiny-elf, request.tiny-elf
+      bind hot-patch-slots, false
+      bind emit-assembly, emit-asm-requested
+      bind emit-binary, emit-binary-flag
+      bind enable-object-cache, request.use-object-cache
+      bind cached-objects, preloaded-objects
+
+  firm backend-started, now-instant().to-epoch-milliseconds()
+  firm program-result, compile-program-units(units, program-options)
+  firm backend-finished, now-instant().to-epoch-milliseconds()
+  firm link-ms, subtract(backend-finished, backend-started)
+  firm total-ms, subtract(backend-finished, total-started)
+
+  case not(program-result.ok)
+    back
+      make-failed-outcome
+        bind mode, request.mode
+        bind target-name, resolved-target
+        bind errors, program-result.diagnostics
+        bind problems, empty-problems()
+        bind warnings, warnings
+
+  firm linker-spec
+    build-unit-linker-spec
+      bind root, request.root
+      bind target-name, resolved-target
+      bind entry-symbol, program-result.entry-symbol
+      bind output-path, output-path
+      bind artifacts, program-result.object-artifacts
+
+  back
+    make machine-emit-outcome
+      bind ok, true
+      bind mode, request.mode
+      bind target-name, resolved-target
+      bind entry-symbol, program-result.entry-symbol
+      bind output-path, output-path
+      bind binary, program-result.binary
+      bind assembly, program-result.assembly
+      bind code-size, program-result.metrics.code-bytes
+      bind binary-size, program-result.metrics.binary-bytes
+      bind proof-elided-checks, program-result.metrics.proof-elided-checks
+      bind audit-passed, program-result.audit-passed
+      bind errors, empty-errors()
+      bind problems, empty-problems()
+      bind warnings, warnings
+      bind cached, false
+      bind compile-milliseconds, frontend-ms
+      bind link-milliseconds, link-ms
+      bind total-milliseconds, total-ms
+      bind cache-key, cache-key
+      bind object-artifacts, program-result.object-artifacts
+      bind object-manifest, program-result.object-manifest
+      bind object-cache-hits, program-result.metrics.object-cache-hits
+      bind object-cache-misses, program-result.metrics.object-cache-misses
+      bind linker-spec, linker-spec
+
 # ---- core compilation and file writing ----
 
-# Compile a `.term` source file through the Term frontend and
-# `@term/machine` backend without writing any files to disk.
+# Compile a `.term` source file (or explicit per-file
+# `request.units`) through the Term frontend and `@term/machine`
+# backend without writing any files to disk.
 task compile-term-file-to-machine, mark roam
   take request, like machine-emit-request
   like machine-emit-outcome
@@ -1083,6 +1940,45 @@ task compile-term-file-to-machine, mark roam
         bind target-name, resolved-target
         bind message
           'unsupported machine target "{resolved-target}" (supported: {supported})'
+<<<<<<< HEAD
+=======
+
+  firm emit-asm-requested, or(is-equal(request.mode, 'asm'), request.emit-assembly)
+
+  # Direct multi-unit compilation path when caller supplies
+  # pre-split `program-source-unit`s.
+  case is-above(request.units.length, 0)
+    flex chosen-entry, request.entry-name
+
+    case is-equal(chosen-entry, '')
+      save chosen-entry, 'main'
+
+    flex explicit-output, ''
+
+    fork
+      case is-unequal(request.output-path, '')
+        save explicit-output, resolve-path(request.root, request.output-path)
+      case is-unequal(request.file, '')
+        firm resolved-file, resolve-path(request.root, request.file)
+        save explicit-output
+          resolve-output-path
+            bind request, request
+            bind file-path, resolved-file
+            bind target-name, resolved-target
+
+    back
+      compile-units-to-machine-outcome
+        bind request, request
+        bind resolved-target, resolved-target
+        bind entry-name, chosen-entry
+        bind output-path, explicit-output
+        bind emit-asm-requested, emit-asm-requested
+        bind units, request.units
+        bind warnings, empty-problems()
+        bind cache-key, ''
+        bind frontend-ms, 0
+        bind total-started, total-started
+>>>>>>> make
 
   firm file-path, resolve-path(request.root, request.file)
 
@@ -1101,7 +1997,6 @@ task compile-term-file-to-machine, mark roam
       bind target-name, resolved-target
 
   firm has-loads, source-has-load-directive(source-text)
-  firm emit-asm-requested, or(is-equal(request.mode, 'asm'), request.emit-assembly)
 
   # Fast pre-frontend cache hit for self-contained source files
   case not(has-loads)
@@ -1130,6 +2025,7 @@ task compile-term-file-to-machine, mark roam
       bind root, request.root
       bind file-path, file-path
       bind source-text, source-text
+      bind preserve-units, and(request.use-object-cache, has-loads)
 
   case not(compiled.ok)
     firm finder, make-deck-finder()
@@ -1247,6 +2143,7 @@ task compile-term-file-to-machine, mark roam
           bind errors, result.diagnostics
           bind problems, empty-problems()
           bind warnings, warnings
+<<<<<<< HEAD
 
     back
       make machine-emit-outcome
@@ -1313,28 +2210,45 @@ task compile-term-file-to-machine, mark roam
         bind errors, program-result.diagnostics
         bind problems, empty-problems()
         bind warnings, warnings
+=======
+>>>>>>> make
+
+    back
+      make machine-emit-outcome
+        bind ok, true
+        bind mode, request.mode
+        bind target-name, resolved-target
+        bind entry-symbol, result.entry-symbol
+        bind output-path, output-path
+        bind binary, result.binary
+        bind assembly, result.assembly
+        bind code-size, result.code-size
+        bind binary-size, result.binary-size
+        bind proof-elided-checks, result.proof-elided-checks
+        bind audit-passed, result.audit-passed
+        bind errors, empty-errors()
+        bind problems, empty-problems()
+        bind warnings, warnings
+        bind cached, false
+        bind compile-milliseconds, frontend-ms
+        bind link-milliseconds, link-ms
+        bind total-milliseconds, total-ms
+        bind cache-key, cache-key
+
+  firm units, split-program-into-source-units(program, file-path)
 
   back
-    make machine-emit-outcome
-      bind ok, true
-      bind mode, request.mode
-      bind target-name, resolved-target
-      bind entry-symbol, program-result.entry-symbol
+    compile-units-to-machine-outcome
+      bind request, request
+      bind resolved-target, resolved-target
+      bind entry-name, entry-name
       bind output-path, output-path
-      bind binary, program-result.binary
-      bind assembly, program-result.assembly
-      bind code-size, program-result.metrics.code-bytes
-      bind binary-size, program-result.metrics.binary-bytes
-      bind proof-elided-checks, program-result.metrics.proof-elided-checks
-      bind audit-passed, program-result.audit-passed
-      bind errors, empty-errors()
-      bind problems, empty-problems()
+      bind emit-asm-requested, emit-asm-requested
+      bind units, units
       bind warnings, warnings
-      bind cached, false
-      bind compile-milliseconds, frontend-ms
-      bind link-milliseconds, link-ms
-      bind total-milliseconds, total-ms
       bind cache-key, cache-key
+      bind frontend-ms, frontend-ms
+      bind total-started, total-started
 
 task remove-path-quietly, mark private
   take target-path, like text

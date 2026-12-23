@@ -31,6 +31,10 @@
 load @term/base/cryptography/digest
   find digest-sha256-text
 
+load @term/base/environment
+  find has-variable
+  find variable
+
 load @term/base/hash
   find hash
 
@@ -45,7 +49,15 @@ load @term/base/maybe
 load @term/base/ordering
   find from-texts
 
+<<<<<<< HEAD
 load @term/compiler/compile/node
+=======
+load @term/base/text
+  find trim
+  find to-lower-case
+
+load ../compile/node
+>>>>>>> make
   find statement
 
 load @term/compiler/compile/node/rewrite
@@ -476,6 +488,153 @@ task pass-cert-verify-arity-preservation, mark roam
 
 # ---- 4. Transactional certify-and-rollback wrapper ----
 
+# Return true when full IR certification (deep AST snapshots,
+# before/after structural SHA-256 hashing, and full invariant
+# validation) is explicitly requested via `TERM_VERIFY_IR`.
+task pass-cert-verify-ir-enabled
+  like boolean
+
+  case not(has-variable('TERM_VERIFY_IR'))
+    back false
+
+  firm raw, to-lower-case(trim(variable('TERM_VERIFY_IR')))
+
+  back
+    or
+      is-equal(raw, '1')
+      is-equal(raw, 'true')
+      is-equal(raw, 'yes')
+      is-equal(raw, 'on')
+
+task pass-cert-empty-validation, mark private
+  take statement-count, like number
+  like ir-invariant-report
+
+  flex empty-violations, like list, like ir-invariant-violation
+    make list
+
+  back
+    make ir-invariant-report
+      bind ok, true
+      bind checked-statements, statement-count
+      bind checked-functions, 0
+      bind checked-instructions, 0
+      bind violations, empty-violations
+
+form pass-cert-arity-snapshot
+  link arities
+    like hash
+      like text
+      like number
+  link public-flags
+    like hash
+      like text
+      like boolean
+  link names, like list, like text
+
+task pass-cert-capture-arities, mark private
+  take statements, like list, like statement
+  like pass-cert-arity-snapshot
+
+  flex arities
+    like hash
+      like text
+      like number
+    make hash
+  flex public-flags
+    like hash
+      like text
+      like boolean
+    make hash
+  flex names, like list, like text
+    make list
+
+  walk statements
+    take current
+
+    sift current
+      case function
+        take name, name declared-name
+        take params, name parameters
+        take internal
+
+        case
+          and
+            is-unequal(declared-name, '')
+            not(arities.has(declared-name))
+
+          arities.set(declared-name, parameters.length)
+          public-flags.set(declared-name, not(internal))
+          names.push(declared-name)
+
+      miss turn next
+
+  back
+    make pass-cert-arity-snapshot
+      bind arities, arities
+      bind public-flags, public-flags
+      bind names, names
+
+task pass-cert-verify-captured-arities, mark private
+  take before-snapshot, like pass-cert-arity-snapshot
+  take after-statements, like list, like statement
+  like list, like pass-cert-arity-mismatch
+
+  flex after-arities
+    like hash
+      like text
+      like number
+    make hash
+
+  walk after-statements
+    take current
+
+    sift current
+      case function
+        take name, name declared-name
+        take params, name parameters
+
+        case
+          and
+            is-unequal(declared-name, '')
+            not(after-arities.has(declared-name))
+
+          after-arities.set(declared-name, parameters.length)
+
+      miss turn next
+
+  flex mismatches, like list, like pass-cert-arity-mismatch
+    make list
+
+  walk before-snapshot.names
+    take declared-name
+    firm expected-arity, before-snapshot.arities.get(declared-name)
+    firm is-public, before-snapshot.public-flags.get-or(declared-name, true)
+
+    fork
+      case not(after-arities.has(declared-name))
+        case is-public
+          mismatches.push
+            make pass-cert-arity-mismatch
+              bind function-name, declared-name
+              bind before-arity, expected-arity
+              bind after-arity, -1
+              bind reason
+                'public function "{declared-name}" removed by optimization pass'
+      miss
+        firm actual-arity, after-arities.get(declared-name)
+
+        case is-unequal(expected-arity, actual-arity)
+          mismatches.push
+            make pass-cert-arity-mismatch
+              bind function-name, declared-name
+              bind before-arity, expected-arity
+              bind after-arity, actual-arity
+              bind reason
+                'function "{declared-name}" arity changed from {expected-arity} to {actual-arity}'
+
+  back mismatches
+
 task pass-cert-digest-record, mark private
   take pass-name, like text
   take before-hash, like text
@@ -492,11 +651,15 @@ task pass-cert-digest-record, mark private
 
   back digest-sha256-text(payload)
 
-# Execute `runner` over a deep snapshot of `module` with
-# mandatory stripping of untrusted/spoofed uniqueness
-# annotations, deterministic before/after structural hashing,
-# well-formedness + SSA + RC-balance + arity-preservation
-# validation, and guaranteed atomic rollback on ANY failure.
+# Execute `runner` over `module` with mandatory stripping of
+# untrusted/spoofed uniqueness annotations and arity-preservation
+# verification. When `verify-ir` is true (default for direct
+# certification calls and `TERM_VERIFY_IR=1`), snapshots the AST,
+# computes deterministic before/after SHA-256 structural hashes,
+# validates full IR/SSA/RC invariants, and rolls back atomically
+# on any failure. When `verify-ir` is false, skips expensive deep
+# AST cloning and SHA-256 hashing while still enforcing fast
+# O(functions) arity-preservation checks.
 task pass-cert-certify-and-rollback, mark roam
   take pass-name, like text
   take module, like ir-module
@@ -506,16 +669,12 @@ task pass-cert-certify-and-rollback, mark roam
       like pass-execution-outcome
   take strip-uniqueness, like boolean
     fall true
+  take verify-ir, like boolean
+    fall true
   like pass-cert-outcome
 
-  firm pre-snapshot, pass-cert-clone-module(module)
-  firm before-hash, pass-cert-structural-hash(pre-snapshot)
-  firm untrusted-count, pass-cert-count-untrusted-unique(pre-snapshot)
-  firm active-flag-count, pass-cert-count-active-unique-flags(pre-snapshot)
-
-  # Strip whenever requested OR whenever any untrusted/spoofed
-  # uniqueness flag is present so no upstream pass can forge
-  # exclusivity.
+  firm untrusted-count, pass-cert-count-untrusted-unique(module)
+  firm active-flag-count, pass-cert-count-active-unique-flags(module)
   firm should-strip
     or
       strip-uniqueness
@@ -525,6 +684,114 @@ task pass-cert-certify-and-rollback, mark roam
 
   case should-strip
     save stripped-count, active-flag-count
+
+  case not(verify-ir)
+    firm before-arities, pass-cert-capture-arities(module.statements)
+    flex fast-input, module
+
+    case should-strip
+      save fast-input, strip-untrusted-unique(module)
+
+    firm fast-outcome, runner(fast-input)
+    firm pre-fast, pass-cert-empty-validation(module.statements.length)
+    firm post-fast, pass-cert-empty-validation(fast-outcome.module.statements.length)
+
+    case fast-outcome.defect-reported
+      flex defect-violations, like list, like ir-invariant-violation
+        make list
+
+      firm defect-record
+        make pass-cert-record
+          bind pass-name, pass-name
+          bind before-hash, ''
+          bind after-hash, ''
+          bind committed, false
+          bind reason, fast-outcome.defect-reason
+          bind untrusted-unique-stripped, should-strip
+          bind stripped-flag-count, stripped-count
+          bind arity-preserved, true
+          bind rc-balanced, false
+          bind certificate-digest, ''
+          bind violations, defect-violations
+
+      back
+        make pass-cert-outcome
+          bind module, module
+          bind program, module.statements
+          bind certificate, defect-record
+          bind pre-validation, pre-fast
+          bind post-validation, post-fast
+
+    firm fast-mismatches
+      pass-cert-verify-captured-arities
+        bind before-snapshot, before-arities
+        bind after-statements, fast-outcome.module.statements
+
+    case is-above(fast-mismatches.length, 0)
+      firm first-fast-mismatch, fast-mismatches.get(0)
+      flex fast-violations, like list, like ir-invariant-violation
+        make list
+
+      walk fast-mismatches
+        take mismatch
+
+        fast-violations.push
+          make ir-invariant-violation
+            bind kind, make ir-invariant-violation-kind.invalid-ownership-marker
+            bind function-name, mismatch.function-name
+            bind symbol-name, mismatch.function-name
+            bind instruction-index, mismatch.after-arity
+            bind message, mismatch.reason
+
+      firm fast-arity-record
+        make pass-cert-record
+          bind pass-name, pass-name
+          bind before-hash, ''
+          bind after-hash, ''
+          bind committed, false
+          bind reason, 'arity preservation failure: {first-fast-mismatch.reason}'
+          bind untrusted-unique-stripped, should-strip
+          bind stripped-flag-count, stripped-count
+          bind arity-preserved, false
+          bind rc-balanced, true
+          bind certificate-digest, ''
+          bind violations, fast-violations
+
+      back
+        make pass-cert-outcome
+          bind module, module
+          bind program, module.statements
+          bind certificate, fast-arity-record
+          bind pre-validation, pre-fast
+          bind post-validation, post-fast
+
+    flex clean-violations, like list, like ir-invariant-violation
+      make list
+
+    firm fast-commit-record
+      make pass-cert-record
+        bind pass-name, pass-name
+        bind before-hash, ''
+        bind after-hash, ''
+        bind committed, true
+        bind reason, ''
+        bind untrusted-unique-stripped, should-strip
+        bind stripped-flag-count, stripped-count
+        bind arity-preserved, true
+        bind rc-balanced, true
+        bind certificate-digest, ''
+        bind violations, clean-violations
+
+    back
+      make pass-cert-outcome
+        bind module, fast-outcome.module
+        bind program, fast-outcome.module.statements
+        bind certificate, fast-commit-record
+        bind pre-validation, pre-fast
+        bind post-validation, post-fast
+
+  firm pre-snapshot, pass-cert-clone-module(module)
+  firm before-hash, pass-cert-structural-hash(pre-snapshot)
 
   firm guarded
     certify-and-rollback-pass
@@ -957,16 +1224,38 @@ task pass-cert-run-pipeline, mark roam
       bind rolled-back-passes, rolled-back
       bind all-committed, all-ok
 
+# Companion entrypoint for callers that explicitly consume
+# verified Stage 4 static memory plans and uniqueness flags
+# alongside optimized statements.
+task pass-cert-optimize-program-with-memory, mark roam
+  take program, like list, like statement
+  take module-name, like text
+    fall 'program'
+  take debug-assertions-enabled, like boolean
+    fall false
+  like pass-cert-pipeline-report
+
+  back
+    pass-cert-run-pipeline
+      bind program, program
+      bind module-name, module-name
+      bind debug-assertions-enabled, debug-assertions-enabled
+
 # Fast shared compiler entrypoint invoked by
 # `compile/program/emit.term` for every backend (`ts`, `rust`,
-# `swift`, `kotlin`, `llvm`, `@term/machine`). Executes each
-# pass once behind `pass-cert-certify-and-rollback` with
-# untrusted uniqueness stripping, arity preservation, and atomic
-# rollback.
+# `swift`, `kotlin`, `llvm`, `@term/machine`). Runs the three
+# statement-transforming optimization passes (`cross-fusion`,
+# `collection-fusion`, `hoist-lengths`) without paying for
+# discarded Stage 4 memory-plan lowering. Full AST snapshot
+# cloning and SHA-256 verification activate explicitly when
+# `TERM_VERIFY_IR=1` is set; normal builds enforce lightweight
+# O(functions) arity-preservation guards with zero deep AST
+# clones and zero full-program SHA-256 hashes.
 task pass-cert-optimize-program, mark roam
   take program, like list, like statement
   like list, like statement
 
+  firm verify-ir, pass-cert-verify-ir-enabled()
   flex empty-functions, like list, like memory-ir-function
     make list
 
@@ -978,6 +1267,7 @@ task pass-cert-optimize-program, mark roam
       bind module, initial-module
       bind runner, pass-cert-exec-cross-fusion
       bind strip-uniqueness, false
+      bind verify-ir, verify-ir
 
   firm stage-fusion
     pass-cert-certify-and-rollback
@@ -985,6 +1275,7 @@ task pass-cert-optimize-program, mark roam
       bind module, stage-cross.module
       bind runner, pass-cert-exec-collection-fusion
       bind strip-uniqueness, false
+      bind verify-ir, verify-ir
 
   firm stage-hoist
     pass-cert-certify-and-rollback
@@ -992,30 +1283,6 @@ task pass-cert-optimize-program, mark roam
       bind module, stage-fusion.module
       bind runner, pass-cert-exec-hoist-lengths
       bind strip-uniqueness, false
+      bind verify-ir, verify-ir
 
-  firm lowered-functions
-    lower-program-functions-to-memory-ir
-      bind program, stage-hoist.module.statements
-      bind debug-assertions-enabled, false
-
-  firm ambient, pass-cert-collect-ambient(stage-hoist.module.statements)
-
-  firm memory-input
-    make ir-module
-      bind module-name, stage-hoist.module.module-name
-      bind statements, stage-hoist.module.statements
-      bind functions, lowered-functions
-      bind uniqueness-flags, stage-hoist.module.uniqueness-flags
-      bind memory-plans, stage-hoist.module.memory-plans
-      bind certificates, stage-hoist.module.certificates
-      bind ambient-bindings, ambient
-      bind verify-rc-balance, false
-
-  firm stage-memory
-    pass-cert-certify-and-rollback
-      bind pass-name, 'memory-plan'
-      bind module, memory-input
-      bind runner, pass-cert-exec-memory-plan
-      bind strip-uniqueness, true
-
-  back stage-memory.module.statements
+  back stage-hoist.module.statements

@@ -1,0 +1,340 @@
+# Declarative `term/roll` v1 binary grammar over `@term/grammar/blob`
+# primitives with `mark stream`, `mark emit`, `mark seek`, and
+# compile-time `tree` / `fuse` templates.
+#
+# Models:
+# - 64-byte `ROLL` fixed stream header
+# - 48-byte `RFRM` frame header
+# - Optional uncompressed `[minimum-key, maximum-key]` + Split-Block Bloom summary
+# - Byte-packed `20 + key-bytes + payload-length` records (`1=put`, `2=remove`,
+#   `3=patch-beam`, `4=event-beam`, `5=checkpoint`)
+# - 16-byte backward-seekable `MRFR` frame trailer
+# - Optional closed-segment immutable `SIDX` footer index
+
+# ---- Reusable Compile-Time Binary Field Templates ----
+
+tree unsigned-little-16
+  take slot
+  hook fuse
+    mine int
+      bind width, 2
+      bind order, term little
+      bind sign, term unsigned
+      send {slot}
+
+tree unsigned-little-32
+  take slot
+  hook fuse
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {slot}
+
+tree unsigned-little-64-pair
+  take low-slot
+  take high-slot
+  hook fuse
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {low-slot}
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {high-slot}
+
+# ---- Top-Level Streaming & Backward-Seekable `.roll` Segment ----
+
+mine roll-segment
+  mark stream
+  mine roll-stream-header
+    mark emit
+    send header
+  mine list
+    bind while, roll-peek-frame-magic(cursor)
+    mine roll-frame
+      mark emit
+      bind key-bytes, header.key-bytes
+    send frames
+  mine maybe
+    test header.flags.has-segment-index
+    mine roll-segment-index-footer
+      mark seek
+    send segment-index
+
+# ---- Fixed 64-Byte `ROLL` Stream Header ----
+
+mine roll-stream-header
+  mine mark, name header-start
+  mine byte, 0x52
+  mine byte, 0x4f
+  mine byte, 0x4c
+  mine byte, 0x4c
+  fuse unsigned-little-16, format-version
+  mine check
+    test is-equal(format-version, 1)
+    bind code, 'roll-unsupported-version'
+    bind message, 'roll stream format version must be 1'
+  mine bits
+    bind width, 2
+    bit hash-chained, 0
+    bit has-lineage-root, 1
+    bit canonical, 2
+    bit has-segment-index, 3
+    bits flags-reserved, 4, 12
+    send flags
+  mine check
+    test is-equal(flags-reserved, 0)
+    bind code, 'roll-nonzero-stream-flag-reserved'
+    bind message, 'roll stream header reserved flag bits must be zero'
+  mine byte
+    send key-kind
+  mine byte
+    send key-bytes
+  mine check
+    test roll-valid-key-kind-pairing(key-kind, key-bytes)
+    bind code, 'roll-invalid-key-kind-pairing'
+    bind message, 'roll stream key-kind and key-bytes pairing is invalid'
+  fuse unsigned-little-16, reserved-zero
+  mine check
+    test is-equal(reserved-zero, 0)
+    bind code, 'roll-nonzero-header-reserved'
+    bind message, 'roll stream header reserved-0 must be zero'
+  fuse unsigned-little-32, segment-index
+  fuse unsigned-little-64-pair, lineage-root-low, lineage-root-high
+  fuse unsigned-little-64-pair, start-sequence-low, start-sequence-high
+  fuse unsigned-little-64-pair, schema-hash-low, schema-hash-high
+  fuse unsigned-little-64-pair, created-epoch-low, created-epoch-high
+  fuse unsigned-little-64-pair, previous-segment-tail-low, previous-segment-tail-high
+  fuse unsigned-little-64-pair, header-xxh64-low, header-xxh64-high
+  mine check
+    test is-equal(subtract(blob-cursor-position(cursor), header-start), 64)
+    bind code, 'roll-stream-header-size-mismatch'
+    bind message, 'roll stream header must occupy exactly 64 bytes'
+
+# ---- Fixed 48-Byte `RFRM` Frame Header ----
+
+mine roll-frame-header
+  mine mark, name frame-header-start
+  mine byte, 0x52
+  mine byte, 0x46
+  mine byte, 0x52
+  mine byte, 0x4d
+  fuse unsigned-little-32, record-count
+  mine check
+    test is-minimum(record-count, 1)
+    bind code, 'roll-empty-frame-forbidden'
+    bind message, 'roll frame record-count must be at least 1'
+  fuse unsigned-little-64-pair, sequence-number-low, sequence-number-high
+  fuse unsigned-little-64-pair, previous-frame-xxh64-low, previous-frame-xxh64-high
+  mine byte
+    send outer-codec
+  mine check
+    test is-maximum(outer-codec, 1)
+    bind code, 'roll-unsupported-outer-codec'
+    bind message, 'roll frame outer-codec must be 0 (none) or 1 (zstd)'
+  mine bits
+    bind width, 1
+    bit has-key-range, 0
+    bit has-bloom, 1
+    bit is-checkpoint, 2
+    bits frame-flags-reserved, 3, 5
+    send frame-flags
+  mine check
+    test is-equal(frame-flags-reserved, 0)
+    bind code, 'roll-nonzero-frame-flag-reserved'
+    bind message, 'roll frame reserved flag bits must be zero'
+  fuse unsigned-little-16, summary-length
+  fuse unsigned-little-32, body-compressed-length
+  fuse unsigned-little-32, body-uncompressed-length
+  fuse unsigned-little-32, frame-reserved
+  mine check
+    test is-equal(frame-reserved, 0)
+    bind code, 'roll-nonzero-frame-reserved'
+    bind message, 'roll frame header reserved field must be zero'
+  fuse unsigned-little-64-pair, frame-header-xxh64-low, frame-header-xxh64-high
+  mine check
+    test is-equal(subtract(blob-cursor-position(cursor), frame-header-start), 48)
+    bind code, 'roll-frame-header-size-mismatch'
+    bind message, 'roll frame header must occupy exactly 48 bytes'
+
+# ---- Optional Uncompressed Key-Range & Split-Block Bloom Summary ----
+
+mine roll-frame-summary
+  mark seek
+  take key-bytes, like number
+  take has-key-range, like boolean
+  take has-bloom, like boolean
+  mine maybe
+    test has-key-range
+    mine bytes
+      bind width, key-bytes
+      send minimum-key
+  mine maybe
+    test has-key-range
+    mine bytes
+      bind width, key-bytes
+      send maximum-key
+  mine maybe
+    test has-bloom
+    mine byte
+      send bloom-hash-count
+  mine maybe
+    test has-bloom
+    mine byte
+      send bloom-reserved
+  mine maybe
+    test has-bloom
+    fuse unsigned-little-16, bloom-byte-length
+  mine maybe
+    test has-bloom
+    mine bytes
+      bind width, bloom-byte-length
+      send bloom-bytes
+
+# ---- Byte-Packed Record (`20 + key-bytes + payload-length`) ----
+
+mine roll-record
+  mark emit
+  take key-bytes, like number
+  mine byte
+    send operation-kind
+  mine check
+    test and(is-minimum(operation-kind, 1), is-maximum(operation-kind, 5))
+    bind code, 'roll-invalid-operation-kind'
+    bind message, 'roll record operation-kind must be in 1..=5'
+  mine byte
+    send level
+  mine byte
+    send payload-kind
+  mine check
+    test is-maximum(payload-kind, 3)
+    bind code, 'roll-invalid-payload-kind'
+    bind message, 'roll record payload-kind must be in 0..=3'
+  mine byte
+    send record-flags
+  mine bytes
+    bind width, key-bytes
+    send key
+  fuse unsigned-little-64-pair, secondary-key-low, secondary-key-high
+  fuse unsigned-little-32, error-or-metadata
+  fuse unsigned-little-32, payload-length
+  mine case, operation-kind
+    case 1
+      mine bytes
+        bind width, payload-length
+        send payload
+    case 2
+      mine check
+        test is-equal(payload-length, 0)
+        bind code, 'roll-remove-nonzero-payload'
+        bind message, 'roll remove record must have zero payload length'
+      mine bytes
+        bind width, 0
+        send payload
+    case 3
+      mine check
+        test is-equal(payload-kind, 2)
+        bind code, 'roll-patch-requires-beam'
+        bind message, 'roll patch-beam record requires payload-kind 2'
+      mine bytes
+        bind width, payload-length
+        send payload
+    case 4
+      mine check
+        test is-equal(payload-kind, 2)
+        bind code, 'roll-event-requires-beam'
+        bind message, 'roll event-beam record requires payload-kind 2'
+      mine bytes
+        bind width, payload-length
+        send payload
+    case 5
+      mine check
+        test is-equal(payload-kind, 2)
+        bind code, 'roll-checkpoint-requires-beam'
+        bind message, 'roll checkpoint record requires payload-kind 2'
+      mine bytes
+        bind width, payload-length
+        send payload
+
+# ---- Fixed 16-Byte Backward-Seekable `MRFR` Frame Trailer ----
+
+mine roll-frame-trailer
+  mark seek
+  mine mark, name trailer-start
+  fuse unsigned-little-32, frame-total-length
+  fuse unsigned-little-64-pair, frame-xxh64-low, frame-xxh64-high
+  mine byte, 0x4d
+  mine byte, 0x52
+  mine byte, 0x46
+  mine byte, 0x52
+  mine check
+    test is-equal(subtract(blob-cursor-position(cursor), trailer-start), 16)
+    bind code, 'roll-trailer-size-mismatch'
+    bind message, 'roll frame trailer must occupy exactly 16 bytes'
+
+# ---- Complete Roll Frame (`RFRM` + Summary + Body + `MRFR`) ----
+
+mine roll-frame
+  mark emit
+  take key-bytes, like number
+  mine mark, name frame-offset
+  mine roll-frame-header
+    send header
+  mine roll-frame-summary
+    bind key-bytes, key-bytes
+    bind has-key-range, header.frame-flags.has-key-range
+    bind has-bloom, header.frame-flags.has-bloom
+    send summary
+  mine bytes
+    bind width, header.body-compressed-length
+    send body-bytes
+  mine roll-frame-trailer
+    send trailer
+  mine let, name expected-total-length
+    add(add(64, header.summary-length), header.body-compressed-length)
+  mine check
+    test is-equal(trailer.frame-total-length, expected-total-length)
+    bind code, 'roll-frame-total-length-mismatch'
+    bind message, 'roll trailer frame-total-length must equal 64 + summary-length + body-compressed-length'
+
+# ---- Optional Closed-Segment Immutable `SIDX` Footer Index ----
+
+mine roll-segment-index-entry
+  fuse unsigned-little-64-pair, sequence-number-low, sequence-number-high
+  fuse unsigned-little-64-pair, frame-offset-low, frame-offset-high
+  fuse unsigned-little-32, frame-total-length
+  fuse unsigned-little-32, entry-reserved
+  mine check
+    test is-equal(entry-reserved, 0)
+    bind code, 'roll-segment-index-entry-nonzero-reserved'
+    bind message, 'roll SIDX entry reserved field must be zero'
+
+mine roll-segment-index-footer
+  mark seek
+  mine mark, name frames-end
+  fuse unsigned-little-32, frame-count
+  mine check
+    test is-minimum(frame-count, 1)
+    bind code, 'roll-segment-index-empty-forbidden'
+    bind message, 'roll SIDX frame-count must be at least 1'
+  mine list
+    bind count, frame-count
+    mine roll-segment-index-entry
+    send entries
+  fuse unsigned-little-32, index-total-length
+  fuse unsigned-little-64-pair, index-xxh64-low, index-xxh64-high
+  mine byte, 0x53
+  mine byte, 0x49
+  mine byte, 0x44
+  mine byte, 0x58
+  mine at, subtract(blob-cursor-length(cursor), 4)
+    mine skip
+      bind width, 4
+  mine check
+    test is-equal(index-total-length, add(20, multiply(24, frame-count)))
+    bind code, 'roll-segment-index-length-mismatch'
+    bind message, 'roll SIDX index-total-length must equal 20 + 24 * frame-count'

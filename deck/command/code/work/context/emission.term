@@ -79,6 +79,7 @@ load @term/base/hash
 
 load @term/base/text
   find split
+  find starts-with
   find ends-with
   find contains
   find substring
@@ -255,6 +256,16 @@ load @term/compiler/compile/program/entry
 load @term/compiler/compile/program/emit
   find typescript-options
   find emit-typescript-with-map
+  find emit-modules
+
+load @term/compiler/compile/view/lower
+  find runtime-bound
+
+load @term/compiler/compile/typescript-modules
+  find typescript-esm-module
+  find typescript-module-output-path
+  find relative-esm-specifier
+  find plan-typescript-esm-from-units
 
 load @term/compiler/compile/query-engine
   find query-database
@@ -419,6 +430,8 @@ form emit-call-ask
     fall false
   link wit, like boolean
     fall false
+  link monolith, like boolean
+    fall false
 
 # what `emit-program` is asked (work/native/project.tree asks it
 # for each program of a project)
@@ -432,6 +445,10 @@ form program-emit
   link skip-format, like boolean, fall false
   link stage-filter, like text, fall ''
   link one-shot, like boolean
+    fall false
+  link monolith, like boolean
+    fall false
+  link auto-units, like boolean
     fall false
 
 # an option's text, the empty text when the line did not name it
@@ -877,6 +894,8 @@ task compile-entry-with-graph
     fall false
   take one-shot, like boolean
     fall false
+  take preserve-units, like boolean
+    fall false
   like compiled-entry-bundle
 
   firm finder, make-deck-finder()
@@ -891,7 +910,7 @@ task compile-entry-with-graph
     firm bounded-memo, fresh-one-shot-parse-memo(64)
     save one-shot-memo, make some, bounded-memo
 
-  firm request
+  flex request
     build-request
       bind file, file
       bind text, text
@@ -902,6 +921,9 @@ task compile-entry-with-graph
       bind cache, compile-cache-state(host-cache)
       bind clean, compile-cache-clean(host-cache)
       bind memo, one-shot-memo
+
+  case preserve-units
+    save request.optimize, false
 
   flex walked-closure
     like hash
@@ -1140,21 +1162,40 @@ task compare-emission-module-edge
     miss
       back from-order
 
+task unit-stem-from-rust-name, mark private
+  take file-path, like text
+  like text
+
+  firm rust-name, rust-unit-file-name(file-path)
+
+  case and(starts-with(rust-name, 'u_'), ends-with(rust-name, '.rs'))
+    back rust-name.substring(2, subtract(rust-name.length, 3))
+
+  back rust-name
+
 task map-unit-edge-endpoint
   mark private
   take file-path, like text
-  take map-to-rust-unit, like boolean
+  take target, like text
   like text
 
-  case map-to-rust-unit
+  case is-equal(target, 'rust')
     back rust-unit-file-name(file-path)
+
+  case is-equal(target, 'swift')
+    back 'U_{unit-stem-from-rust-name(file-path)}.swift'
+
+  case is-equal(target, 'kotlin')
+    back 'U_{unit-stem-from-rust-name(file-path)}.kt'
 
   back file-path
 
 # Extract real semantic inter-unit dependency edges from the
-# resolved module import graph (`walked-closure`) and checked IR
-# (`program`), mapped to emitted unit file names for `target`.
-# Never performs lexical scanning over emitted Rust text.
+# resolved module import graph (`walked-closure`), falling back
+# to `module-edges-from-program` strictly for modules absent from
+# `walked-closure`. Keeping exact resolved `load` edges as the
+# primary DAG prevents unqualified symbol collisions from forming
+# artificial cycles.
 task extract-semantic-unit-edges
   take walked-closure
     like hash
@@ -1168,7 +1209,6 @@ task extract-semantic-unit-edges
       like boolean
   like list, like module-edge
 
-  firm map-to-rust-unit, is-equal(target, 'rust')
   firm filter-known, is-above(known-unit-files.length(), 0)
   flex collected, like list, like module-edge
     make list
@@ -1177,19 +1217,27 @@ task extract-semantic-unit-edges
       like text
       like boolean
     make hash
+  flex walked-units
+    like hash
+      like text
+      like boolean
+    make hash
 
   walk sort(walked-closure.keys(), from-texts)
     take from-file
     firm walked-entry, walked-closure.get(from-file)
-    firm from-unit, map-unit-edge-endpoint(from-file, map-to-rust-unit)
+    firm from-unit, map-unit-edge-endpoint(from-file, target)
+    walked-units.set(from-unit, true)
 
     walk walked-entry.edges
       take to-file
-      firm to-unit, map-unit-edge-endpoint(to-file, map-to-rust-unit)
+      firm to-unit, map-unit-edge-endpoint(to-file, target)
       firm endpoints-allowed
         and
           is-unequal(from-unit, to-unit)
-          or(not(filter-known), and(known-unit-files.has(from-unit), known-unit-files.has(to-unit)))
+          or
+            not(filter-known)
+            and(known-unit-files.has(from-unit), known-unit-files.has(to-unit))
 
       case endpoints-allowed
         firm edge-key, '{from-unit}->{to-unit}'
@@ -1204,32 +1252,59 @@ task extract-semantic-unit-edges
 
           collected.push(edge)
 
-  walk module-edges-from-program(program)
-    take ir-edge
-    firm from-unit, map-unit-edge-endpoint(ir-edge.from, map-to-rust-unit)
-    firm to-unit, map-unit-edge-endpoint(ir-edge.to, map-to-rust-unit)
-    firm endpoints-allowed
-      and
-        is-unequal(from-unit, to-unit)
-        or(not(filter-known), and(known-unit-files.has(from-unit), known-unit-files.has(to-unit)))
+  # Only consult IR fallback edges for units not already covered
+  # by exact `walked-closure` load edges.
+  flex needs-ir-fallback, is-equal(walked-units.length(), 0)
 
-    case endpoints-allowed
-      firm edge-key, '{from-unit}->{to-unit}'
+  case not(needs-ir-fallback)
+    walk program
+      take item, like statement
 
-      case not(seen.has(edge-key))
-        seen.set(edge-key, true)
+      sift statement-span(item).file
+        case some
+          take owner-path
+          firm owner-unit, map-unit-edge-endpoint(owner-path, target)
 
-        firm edge
-          make module-edge
-            bind from, from-unit
-            bind to, to-unit
+          case not(walked-units.has(owner-unit))
+            save needs-ir-fallback, true
+        case none
+          void
 
-        collected.push(edge)
+  case needs-ir-fallback
+    walk module-edges-from-program(program)
+      take ir-edge
+      firm from-unit, map-unit-edge-endpoint(ir-edge.from, target)
+
+      case walked-units.has(from-unit)
+        turn next
+
+      firm to-unit, map-unit-edge-endpoint(ir-edge.to, target)
+      firm endpoints-allowed
+        and
+          is-unequal(from-unit, to-unit)
+          or
+            not(filter-known)
+            and(known-unit-files.has(from-unit), known-unit-files.has(to-unit))
+
+      case endpoints-allowed
+        firm edge-key, '{from-unit}->{to-unit}'
+
+        case not(seen.has(edge-key))
+          seen.set(edge-key, true)
+
+          firm edge
+            make module-edge
+              bind from, from-unit
+              bind to, to-unit
+
+          collected.push(edge)
 
   back sort(collected, compare-emission-module-edge)
 
 task filter-unit-edges-for-emitted
   mark private
+  # roam-reason: finite module-graph BFS bounded by visited node set (each node pushed once)
+  mark roam
   take units, like units-emitted
   take raw-edges, like list, like module-edge
   like units-emitted
@@ -1249,6 +1324,27 @@ task filter-unit-edges-for-emitted
       case is-unequal(file-name, units.main)
         known-files.set(file-name, true)
 
+  flex outgoing
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk raw-edges
+    take edge
+
+    case is-equal(edge.from, edge.to)
+      turn next
+
+    flex targets, like list, like text
+      make list
+
+    case outgoing.has(edge.from)
+      save targets, outgoing.get(edge.from)
+
+    targets.push(edge.to)
+    outgoing.set(edge.from, targets)
+
   flex kept, like list, like module-edge
     make list
   flex seen
@@ -1257,26 +1353,136 @@ task filter-unit-edges-for-emitted
       like boolean
     make hash
 
-  walk raw-edges
-    take edge
-    firm valid-edge
-      and
-        is-unequal(edge.from, edge.to)
-        known-files.has(edge.from)
-        known-files.has(edge.to)
+  # Preserve direct dependencies and transitively contract any
+  # empty `bear`-only barrel modules that emitted no Rust unit.
+  walk sort(known-files.keys(), from-texts)
+    take source-unit
 
-    case valid-edge
-      firm edge-key, '{edge.from}->{edge.to}'
+    case not(outgoing.has(source-unit))
+      turn next
 
-      case not(seen.has(edge-key))
-        seen.set(edge-key, true)
-        kept.push(edge)
+    flex visited
+      like hash
+        like text
+        like boolean
+      make hash
+    flex pending, like list, like text
+      make list
+
+    walk outgoing.get(source-unit)
+      take neighbor
+      case not(visited.has(neighbor))
+        visited.set(neighbor, true)
+        pending.push(neighbor)
+
+    walk case, is-above(pending.length, 0)
+      firm current, pending.pop()
+
+      fork
+        case known-files.has(current)
+          case is-unequal(current, source-unit)
+            firm edge-key, '{source-unit}->{current}'
+
+            case not(seen.has(edge-key))
+              seen.set(edge-key, true)
+              kept.push
+                make module-edge
+                  bind from, source-unit
+                  bind to, current
+        miss
+          case outgoing.has(current)
+            walk outgoing.get(current)
+              take next-hop
+              case not(visited.has(next-hop))
+                visited.set(next-hop, true)
+                pending.push(next-hop)
 
   back
     make units-emitted
       bind main, units.main
       bind files, units.files
       bind edges, sort(kept, compare-emission-module-edge)
+
+task rust-monolith-requested, mark private
+  take explicit-monolith, like boolean
+  like boolean
+
+  case explicit-monolith
+    back true
+
+  case not(has-variable('TERM_RUST_SINGLE_CRATE'))
+    back false
+
+  firm raw, to-lower-case(trim(variable('TERM_RUST_SINGLE_CRATE')))
+
+  back
+    or
+      is-equal(raw, '1')
+      is-equal(raw, 'true')
+      is-equal(raw, 'yes')
+      is-equal(raw, 'on')
+
+task is-stdlib-module-path, mark private
+  take module-path, like text
+  take stdlib-base, like text
+  like boolean
+
+  case is-equal(module-path, '')
+    back true
+
+  case and(is-unequal(stdlib-base, ''), module-path.starts-with(stdlib-base))
+    back true
+
+  back
+    or
+      contains(module-path, '/deck/base/code/')
+      module-path.starts-with('deck/base/code/')
+
+task has-multiple-user-modules, mark private
+  take entry-file, like text
+  take program, like list, like statement
+  like boolean
+
+  flex stdlib-base, ''
+
+  sift running-stdlib-base()
+    case some
+      take found-stdlib
+      save stdlib-base, found-stdlib
+    case none
+      save stdlib-base, ''
+
+  firm entry-in-stdlib, is-stdlib-module-path(entry-file, stdlib-base)
+  flex distinct-modules
+    like hash
+      like text
+      like boolean
+    make hash
+  flex module-count, 0
+
+  walk program
+    take item, like statement
+
+    sift statement-span(item).file
+      case some
+        take owner-path
+        firm skip-stdlib, and(not(entry-in-stdlib), is-stdlib-module-path(owner-path, stdlib-base))
+
+        case
+          and
+            is-unequal(owner-path, '')
+            not(skip-stdlib)
+            not(distinct-modules.has(owner-path))
+
+          distinct-modules.set(owner-path, true)
+          save module-count, add(module-count, 1)
+
+          case is-minimum(module-count, 2)
+            back true
+      case none
+        void
+
+  back false
 
 firm unit-disk-stores
   like hash
@@ -1440,6 +1646,323 @@ task decode-units-emitted, mark private
 
   back make some, rebuilt
 
+task rewrite-esm-import-line, mark private
+  take raw-line, like text
+  take marker, like text
+  take from-output-path, like text
+  take output-path-by-file
+    like hash
+      like text
+      like text
+  like text
+
+  firm marker-index, raw-line.index-of(marker)
+
+  case is-below(marker-index, 0)
+    back raw-line
+
+  firm path-start, add(marker-index, marker.length)
+  firm closing-quote, raw-line.index-of('"', path-start)
+
+  case not(is-above(closing-quote, path-start))
+    back raw-line
+
+  firm target-file, raw-line.substring(path-start, closing-quote)
+
+  case not(output-path-by-file.has(target-file))
+    back raw-line
+
+  firm to-output-path, output-path-by-file.get(target-file)
+  firm relative-specifier, relative-esm-specifier(from-output-path, to-output-path)
+  firm head, raw-line.substring(0, marker-index)
+  firm tail, raw-line.substring(add(closing-quote, 1), raw-line.length)
+
+  back '{head}from \'{relative-specifier}\'{tail}'
+
+# Rewrite placeholder cross-module import specifiers emitted by
+# `emit-modules` into exact POSIX relative ESM paths under
+# `dist/<deck>/<path>.mjs`, and drop single- or multi-line stale
+# `./deck/term/runtime` imports so `plan-typescript-esm-from-units`
+# emits one canonical `dist/_runtime/index.mjs` import per module.
+task rewrite-esm-sentinel-imports, mark private
+  take source-code, like text
+  take from-output-path, like text
+  take output-path-by-file
+    like hash
+      like text
+      like text
+  take sentinel-prefix, like text
+  like text
+
+  firm runtime-marker, './deck/term/runtime'
+
+  case and(not(contains(source-code, sentinel-prefix)), not(contains(source-code, runtime-marker)))
+    back source-code
+
+  firm marker, 'from "{sentinel-prefix}'
+  flex rewritten-lines, like list, like text
+    make list
+  flex pending-import, like list, like text
+    make list
+  flex collecting-import, false
+
+  walk split(source-code, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+
+    case collecting-import
+      pending-import.push(raw-line)
+
+      firm ends-stale-runtime
+        or
+          ends-with(trimmed, 'from "{runtime-marker}"')
+          ends-with(trimmed, 'from "{runtime-marker}";')
+          ends-with(trimmed, 'from \'{runtime-marker}\'')
+          ends-with(trimmed, 'from \'{runtime-marker}\';')
+
+      fork
+        case ends-stale-runtime
+          save pending-import, make list
+          save collecting-import, false
+        case or(contains(trimmed, ' from "'), contains(trimmed, ' from \''))
+          walk pending-import
+            take buffered-line
+            rewritten-lines.push
+              rewrite-esm-import-line
+                bind raw-line, buffered-line
+                bind marker, marker
+                bind from-output-path, from-output-path
+                bind output-path-by-file, output-path-by-file
+
+          save pending-import, make list
+          save collecting-import, false
+        miss
+          void
+
+      turn next
+
+    firm is-single-stale-runtime
+      and
+        starts-with(trimmed, 'import ')
+        or
+          contains(trimmed, 'from "{runtime-marker}"')
+          contains(trimmed, 'from \'{runtime-marker}\'')
+
+    case is-single-stale-runtime
+      turn next
+
+    case and(starts-with(trimmed, 'import \{'), not(contains(trimmed, ' from ')))
+      save collecting-import, true
+      pending-import.push(raw-line)
+      turn next
+
+    rewritten-lines.push
+      rewrite-esm-import-line
+        bind raw-line, raw-line
+        bind marker, marker
+        bind from-output-path, from-output-path
+        bind output-path-by-file, output-path-by-file
+
+  walk pending-import
+    take trailing-line
+    rewritten-lines.push
+      rewrite-esm-import-line
+        bind raw-line, trailing-line
+        bind marker, marker
+        bind from-output-path, from-output-path
+        bind output-path-by-file, output-path-by-file
+
+  back rewritten-lines.join('\n')
+
+# Plan and render a multi-module TypeScript ESM output tree
+# (`dist/<deck>/<path>.mjs`, `.d.ts`, once-emitted
+# `dist/_runtime/index.mjs`, and `dist/package.json`) from a
+# compiled TypeScript program.
+task emit-node-esm-units, mark private
+  take ts-program, like list, like statement
+  take entry-file, like text
+  take semantic-edges, like list, like module-edge
+  like units-emitted
+
+  firm sentinel-prefix, './__term_esm_ref__/'
+  firm sentinel-url-for
+    task
+      take target-file, like text
+      like text
+
+      back '{sentinel-prefix}{target-file}'
+  flex no-only, like maybe, like list, like text
+    make none
+  flex no-runtime-bounds, like list, like runtime-bound
+    make list
+  flex no-exceptions, like list, like text
+    make list
+  firm emitted-map
+    emit-modules
+      bind program, ts-program
+      bind url-for, sentinel-url-for
+      bind only, no-only
+      bind runtime, no-runtime-bounds
+      bind environment, 'node'
+      bind exceptions, no-exceptions
+      bind wake, no-wake()
+      bind trace-frames, false
+
+  firm remap-entry-placeholder, not(emitted-map.has(entry-file))
+  flex raw-key-by-logical
+    like hash
+      like text
+      like text
+    make hash
+  flex logical-files, like list, like text
+    make list
+
+  walk emitted-map.keys()
+    take raw-key
+    flex logical-file, raw-key
+
+    case and(remap-entry-placeholder, is-equal(raw-key, '\<entry>'))
+      save logical-file, entry-file
+
+    raw-key-by-logical.set(logical-file, raw-key)
+    logical-files.push(logical-file)
+
+  firm ordered-logical, sort(logical-files, from-texts)
+  flex output-path-by-file
+    like hash
+      like text
+      like text
+    make hash
+  flex used-output-paths
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk ordered-logical
+    take logical-file
+    firm base-path, typescript-module-output-path(logical-file, 'dist')
+    flex chosen-path, base-path
+    flex suffix-index, 2
+
+    walk case, used-output-paths.has(chosen-path)
+      firm stem, base-path.substring(0, subtract(base-path.length, 4))
+      save chosen-path, '{stem}-{suffix-index}.mjs'
+      save suffix-index, add(suffix-index, 1)
+
+    used-output-paths.set(chosen-path, true)
+    output-path-by-file.set(logical-file, chosen-path)
+
+    firm raw-key, raw-key-by-logical.get(logical-file)
+
+    case is-unequal(raw-key, logical-file)
+      output-path-by-file.set(raw-key, chosen-path)
+
+  flex raw-unit-files, like list, like file-text
+    make list
+  flex collected-edges, like list, like module-edge
+    make list
+  flex seen-edges
+    like hash
+      like text
+      like boolean
+    make hash
+  flex node-prelude-loaded, false
+  flex node-prelude-text, ''
+
+  walk ordered-logical
+    take logical-file
+    firm raw-key, raw-key-by-logical.get(logical-file)
+    firm module-entry, emitted-map.get(raw-key)
+    firm from-output-path, output-path-by-file.get(logical-file)
+    flex module-code
+      rewrite-esm-sentinel-imports
+        bind source-code, module-entry.code
+        bind from-output-path, from-output-path
+        bind output-path-by-file, output-path-by-file
+        bind sentinel-prefix, sentinel-prefix
+
+    case contains(module-code, 'declare const ')
+      case not(node-prelude-loaded)
+        save node-prelude-text
+          prelude-for-target
+            bind program, ts-program
+            bind target, make node
+            bind emitted, ''
+        save node-prelude-loaded, true
+
+      case is-unequal(trim(node-prelude-text), '')
+        save module-code, join-type-script-prelude(node-prelude-text, module-code)
+
+    raw-unit-files.push
+      make file-text
+        bind name, logical-file
+        bind text, module-code
+
+    walk module-entry.imports
+      take imported-raw
+      flex imported-logical, imported-raw
+
+      case and(remap-entry-placeholder, is-equal(imported-raw, '\<entry>'))
+        save imported-logical, entry-file
+
+      case is-unequal(logical-file, imported-logical)
+        firm edge-key, '{logical-file}->{imported-logical}'
+
+        case not(seen-edges.has(edge-key))
+          seen-edges.set(edge-key, true)
+          collected-edges.push
+            make module-edge
+              bind from, logical-file
+              bind to, imported-logical
+
+  flex resolved-edges, collected-edges
+
+  case is-equal(resolved-edges.length, 0)
+    save resolved-edges, semantic-edges
+
+  firm packed-units
+    make unit-files
+      bind main, entry-file
+      bind files, raw-unit-files
+  firm planned-tree
+    plan-typescript-esm-from-units
+      bind units, packed-units
+      bind edges, resolved-edges
+      bind output-root, 'dist'
+      bind package-name, stem-of(entry-file)
+
+  flex main-output-path, ''
+
+  walk planned-tree.modules
+    take planned-module, like typescript-esm-module
+
+    case is-equal(planned-module.source-file, entry-file)
+      save main-output-path, planned-module.module-path
+
+  case and(is-equal(main-output-path, ''), is-above(planned-tree.modules.length, 0))
+    save main-output-path, planned-tree.modules.get(0).module-path
+
+  case is-equal(main-output-path, '')
+    save main-output-path, 'dist/package.json'
+
+  flex emitted-pairs, like list, like list, like text
+    make list
+
+  walk planned-tree.files
+    take planned-file, like file-text
+    flex pair, like list, like text
+      make list
+    pair.push(planned-file.name)
+    pair.push(planned-file.text)
+    emitted-pairs.push(pair)
+
+  back
+    make units-emitted
+      bind main, main-output-path
+      bind files, emitted-pairs
+      bind edges, planned-tree.edges
+
 # the source text, or every diagnostic rendered. `problems`
 # carries the same diagnostics whole, with the text their spans
 # point into, for the command to draw as Problem items
@@ -1454,14 +1977,29 @@ task emit-program
 
   firm text, read-whole(file)
   firm env, input.target
+  firm monolith-mode, rust-monolith-requested(input.monolith)
+  firm wants-node-units
+    and
+      is-equal(env, 'node')
+      input.units
+      not(monolith-mode)
+  firm wants-target-units
+    and
+      input.units
+      not(monolith-mode)
+      or
+        is-equal(env, 'node')
+        is-equal(env, 'swift')
+        is-equal(env, 'kotlin')
   firm bundle
     compile-entry-with-graph
       bind root, input.root
       bind file, file
       bind text, text
       bind env, env
-      bind keep-pending, input.source-map
+      bind keep-pending, or(input.source-map, wants-node-units)
       bind one-shot, input.one-shot
+      bind preserve-units, wants-target-units
   firm result, bundle.result
   firm walked-closure, bundle.walked
 
@@ -1491,7 +2029,56 @@ task emit-program
   # frames (item term-self-host-001-1572)
   firm warnings, entry-warnings(result.warnings, file, text)
 
-  case and(input.units, is-unequal(env, 'node'))
+  case wants-node-units
+    flex ts-program, program
+
+    sift result.pending
+      case some
+        take pending-output
+        save ts-program, pending-output.ts-program
+      case none
+        void
+
+    flex node-known
+      like hash
+        like text
+        like boolean
+      make hash
+    firm node-edges
+      extract-semantic-unit-edges
+        bind walked-closure, walked-closure
+        bind program, ts-program
+        bind target, 'node'
+        bind known-unit-files, node-known
+
+    walked-closure.clear()
+
+    firm node-units
+      emit-node-esm-units
+        bind ts-program, ts-program
+        bind entry-file, file
+        bind semantic-edges, node-edges
+
+    back
+      make emitted
+        bind ok, true
+        bind source, main-source(node-units)
+        bind files, make some, node-units
+        bind errors, make list
+        bind warnings, warnings
+
+  firm use-units
+    and
+      not(monolith-mode)
+      is-unequal(env, 'node')
+      or
+        input.units
+        and
+          input.auto-units
+          is-equal(env, 'rust')
+          has-multiple-user-modules(file, program)
+
+  case use-units
     flex format-tag, 'formatted'
 
     case input.skip-format
@@ -2731,8 +3318,16 @@ task write-units, mark private
   walk pairs
     take one, like list, like text
     flex at, path-join(folder, get(one, 0))
+<<<<<<< HEAD
     case write-text-if-changed(at, get(one, 1))
       save changed, add(changed, 1)
+=======
+    make-folder(directory(at))
+
+    fork test, write-text-if-changed(at, get(one, 1))
+      hold
+        save changed, add(changed, 1)
+>>>>>>> make
 
   flex counts, make list
 
@@ -2800,6 +3395,7 @@ task call-native
   # target (with --out when emitting only; --compile/--run
   # defaults to host/<target>/)
   firm wants-build, or(input.build, input.run)
+<<<<<<< HEAD
 
   case
     and
@@ -2808,11 +3404,29 @@ task call-native
 
     fail-usage '--units writes a native program to a folder, and needs rust, swift or kotlin and --out <folder> (or --compile / --run)'
       'term make --emit rust <file.term> --out <folder> --units'
+=======
+  firm monolith-mode, rust-monolith-requested(input.monolith)
+  firm effective-units, and(input.units, not(monolith-mode))
+  firm auto-rust-units
+    and
+      wants-build
+      is-equal(target, 'rust')
+      not(monolith-mode)
+      not(effective-units)
+
+  case
+    and
+      effective-units
+      not(wants-build)
+      not(is-given(input.out))
+    fail-usage '--units writes a program to a folder, and needs --out <folder> (or --compile / --run)'
+      'term make --emit node <file.term> --out <folder> --units'
+>>>>>>> make
 
   firm started, now-instant().to-epoch-milliseconds()
   firm run-parallel-units
     and
-      input.units
+      or(effective-units, auto-rust-units)
       is-equal(target, 'rust')
       parallel-units-enabled()
 
@@ -2854,11 +3468,13 @@ task call-native
         bind root, input.root
         bind file, given(input.file)
         bind target, target
-        bind units, input.units
+        bind units, effective-units
         bind source-map, input.source-map
         bind output-file, given(input.out)
         bind skip-format, wants-build
         bind one-shot, true
+        bind monolith, monolith-mode
+        bind auto-units, auto-rust-units
 
   # a check error refuses: every problem drawn, nothing written,
   # exit 1
@@ -2915,6 +3531,7 @@ task build-native-units, mark private
       bind unit-files, units.files
       bind unit-main, units.main
       bind unit-edges, units.edges
+      bind monolith, rust-monolith-requested(input.monolith)
   flex built, build-native-typed(asked)
 
   case not(built.ok)
@@ -2941,6 +3558,7 @@ task build-native, mark private
       bind name, name
       bind entry, given(input.main)
       bind profile, input.profile
+      bind monolith, rust-monolith-requested(input.monolith)
   flex built, build-native-typed(asked)
 
   case not(built.ok)

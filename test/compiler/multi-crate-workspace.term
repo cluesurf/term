@@ -12,13 +12,18 @@
 # 3. `prepare-rust-multi-crate-plan` produces multiple parallel
 #    Cargo workspace crates (> 2 members) from explicit semantic
 #    `unit-edges` over a multi-layer module graph
-# 4. `rust-crate-target` defaults to 24
+# 4. `rust-crate-target` defaults to 40
 # 5. `split-shared-body-shims` and `can-plan-multi-crate` preserve
 #    brace balance across Rust raw strings (`r"\\?\UNC\"`), char
 #    and byte literals (`'"'`, `'{'`, `'}'`, `'\\'`, `'\''`),
 #    multi-line double-quoted strings, and nested `mod` `use
 #    super::` imports while still rejecting top-level `use super::`
 #    dependencies on user types
+# 6. Clean package-scoped crate names (zero `u_g` hash gibberish),
+#    real nested `crates/<crate>/src/<module>.rs` files wired via
+#    `lib.rs`, cycle-free `module-edges-from-program`, shared
+#    `elision-facts`, direct AST `statement-texts`, and fast
+#    `pass-cert-optimize-program`
 
 load @term/base/list
   find list
@@ -26,12 +31,43 @@ load @term/base/list
 load @term/base/text
   find contains
   find replace-all
+  find starts-with
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/compile/node
+  find expression
+  find form-variant
+  find function-param
+  find proof
+  find statement
+  find type
+
+load @term/compiler/compile/unit/split
+  find mark-unit
 
 load @term/compiler/compile/target-source
   find file-text
   find unit-files
   find module-edge
+  find module-edges-from-program
   find promote-rust-visibility
+  find rust-multi-crate-workspace
+
+load @term/compiler/compile/proof-elide
+  find elision-facts
+  find empty-elision-facts
+  find is-arith-elided
+  find span-key-of
+
+load @term/compiler/check/elaborating/report
+  find statement-texts
+
+load @term/compiler/ir/pass-cert
+  find pass-cert-optimize-program
+  find pass-cert-optimize-program-with-memory
 
 load @term/compiler/compile/rust/assemble
   find rust-runtime-crate-source
@@ -225,8 +261,11 @@ test 'prepare-rust-multi-crate-plan builds parallel workspace crates from semant
 
   walk plan.crates
     take component
-    case contains(component.source, 'pub fn base_a()')
-      save promoted-base-a, true
+
+    walk component.files
+      take module-file
+      case contains(module-file.text, 'pub fn base_a()')
+        save promoted-base-a, true
 
   want promoted-base-a
 
@@ -271,8 +310,11 @@ test 'prepare-rust-multi-crate-plan augments semantic edges for compiler-synthes
 
   walk plan.crates
     take component
-    case and(contains(component.source, 'pub fn __fill_item('), is-above(component.dependencies.length, 0))
-      save form-depends-on-data, true
+
+    walk component.files
+      take module-file
+      case and(contains(module-file.text, 'pub fn __fill_item('), is-above(component.dependencies.length, 0))
+        save form-depends-on-data, true
 
   want form-depends-on-data
 
@@ -597,3 +639,441 @@ test 'sift arm boxed-variant destructuring shadowing a borrowed str parameter em
   want contains(rust-code, 'name: &str')
   want contains(rust-code, 'check_label(&name)')
   want contains(rust-code, 'check_label(name)')
+
+task workspace-test-span, mark private
+  take file-name, like text
+  take line-number, like number
+  like span
+
+  firm at-pos
+    make position
+      bind line, line-number
+      bind column, 1
+
+  back
+    make span
+      bind start, at-pos
+      bind end, at-pos
+      bind file, make some, file-name
+
+task workspace-find-file, mark private
+  take files, like list, like file-text
+  take target-name, like text
+  like text
+
+  walk files
+    take entry
+    case is-equal(entry.name, target-name)
+      back entry.text
+
+  back ''
+
+task workspace-list-contains, mark private
+  take items, like list, like text
+  take target, like text
+  like boolean
+
+  walk items
+    take item
+    case is-equal(item, target)
+      back true
+
+  back false
+
+test 'rust-multi-crate-workspace emits clean package-scoped crate names and real nested src module files'
+  flex sections, like list, like text
+    make list
+
+  sections.push('// __TERM_RUNTIME_START__\npub struct TermMap;\n// __TERM_RUNTIME_END__')
+  sections.push(mark-unit('deck/base/code/json.term', 'fn parse_json_value() -> i64 \{ 1 \}'))
+  sections.push(mark-unit('deck/base/code/text/unicode.term', 'fn unicode_width() -> i64 \{ format_helper() + 1 \}'))
+  sections.push(mark-unit('deck/base/code/text/format.term', 'fn format_helper() -> i64 \{ unicode_width() - 1 \}'))
+  sections.push(mark-unit('deck/compiler/code/parser/token.term', 'fn scan_token() -> i64 \{ parse_json_value() \}'))
+  sections.push(mark-unit('deck/compiler/code/compile/rust/emit.term', 'fn emit_rust_unit() -> i64 \{ scan_token() + unicode_width() \}'))
+
+  flex edges, like list, like module-edge
+    make list
+  edges.push(make-edge('deck/base/code/text/unicode.term', 'deck/base/code/text/format.term'))
+  edges.push(make-edge('deck/base/code/text/format.term', 'deck/base/code/text/unicode.term'))
+  edges.push(make-edge('deck/compiler/code/parser/token.term', 'deck/base/code/json.term'))
+  edges.push(make-edge('deck/compiler/code/compile/rust/emit.term', 'deck/compiler/code/parser/token.term'))
+  edges.push(make-edge('deck/compiler/code/compile/rust/emit.term', 'deck/base/code/text/unicode.term'))
+
+  flex empty-program, like list, like statement
+    make list
+  firm layout
+    rust-multi-crate-workspace
+      bind marked-source, sections.join('\n\n')
+      bind edges, edges
+      bind package-name, 'term_cli'
+      bind main-suffix, 'fn main() \{ let _ = emit_rust_unit(); \}'
+      bind program, empty-program
+      bind target-crate-count, 40
+
+  want is-equal(layout.crates.length, 4)
+
+  flex saw-base-json, false
+  flex saw-base-text, false
+  flex saw-compiler-parser, false
+  flex saw-compiler-rust, false
+
+  walk layout.crates
+    take crate
+
+    want not(starts-with(crate.name, 'u_g'))
+    want not(starts-with(crate.name, 'u_'))
+    want is-above(crate.files.length, 0)
+
+    case is-equal(crate.name, 'term_base_json')
+      save saw-base-json, true
+      want contains(crate.source, '#[path = "json.rs"]')
+      want contains(crate.source, 'mod __unit_json;')
+      want contains(crate.source, 'pub use __unit_json::*;')
+      firm json-file, workspace-find-file(layout.files, 'crates/term_base_json/src/json.rs')
+      want contains(json-file, 'use crate::*;')
+      want contains(json-file, 'pub fn parse_json_value()')
+
+    case is-equal(crate.name, 'term_base_text')
+      save saw-base-text, true
+      want is-equal(crate.files.length, 2)
+      want contains(crate.source, '#[path = "text/format.rs"]')
+      want contains(crate.source, '#[path = "text/unicode.rs"]')
+      firm unicode-file, workspace-find-file(layout.files, 'crates/term_base_text/src/text/unicode.rs')
+      firm format-file, workspace-find-file(layout.files, 'crates/term_base_text/src/text/format.rs')
+      want contains(unicode-file, 'use crate::*;')
+      want contains(unicode-file, 'pub fn unicode_width()')
+      want contains(format-file, 'use crate::*;')
+      want contains(format-file, 'pub fn format_helper()')
+
+    case is-equal(crate.name, 'term_compiler_parser_token')
+      save saw-compiler-parser, true
+      firm token-file, workspace-find-file(layout.files, 'crates/term_compiler_parser_token/src/parser/token.rs')
+      want contains(token-file, 'pub fn scan_token()')
+
+    case is-equal(crate.name, 'term_compiler_rust_emit')
+      save saw-compiler-rust, true
+      firm emit-file, workspace-find-file(layout.files, 'crates/term_compiler_rust_emit/src/compile/rust/emit.rs')
+      want contains(emit-file, 'pub fn emit_rust_unit()')
+
+  want saw-base-json
+  want saw-base-text
+  want saw-compiler-parser
+  want saw-compiler-rust
+
+test 'module-edges-from-program skips private helpers, multi-owner names, and shared variants to prevent false cycles'
+  firm alpha-span, workspace-test-span('deck/compiler/code/parser/alpha.term', 1)
+  firm beta-span, workspace-test-span('deck/compiler/code/check/beta.term', 1)
+  firm gamma-span, workspace-test-span('deck/compiler/code/ir/gamma.term', 1)
+
+  firm call-private-in-alpha
+    make expression.call
+      bind callee
+        make expression.variable
+          bind name, 'local-helper'
+          bind span, alpha-span
+      bind args, make list
+      bind span, alpha-span
+  firm call-shared-in-alpha
+    make expression.call
+      bind callee
+        make expression.variable
+          bind name, 'shared-op'
+          bind span, alpha-span
+      bind args, make list
+      bind span, alpha-span
+
+  flex alpha-body, like list, like statement
+    make list
+  alpha-body.push
+    make statement.expression
+      bind expr, call-private-in-alpha
+      bind span, alpha-span
+  alpha-body.push
+    make statement.expression
+      bind expr, call-shared-in-alpha
+      bind span, alpha-span
+
+  firm alpha-private-fn
+    make statement.function
+      bind name, 'local-helper'
+      bind params, make list
+      bind body, make list
+      bind generics, make list
+      bind private, true
+      bind span, alpha-span
+  firm alpha-shared-fn
+    make statement.function
+      bind name, 'shared-op'
+      bind params, make list
+      bind body, alpha-body
+      bind generics, make list
+      bind span, alpha-span
+  firm alpha-unique-fn
+    make statement.function
+      bind name, 'alpha-only'
+      bind params, make list
+      bind body, make list
+      bind generics, make list
+      bind span, alpha-span
+
+  flex alpha-variants, like list, like form-variant
+    make list
+  alpha-variants.push
+    make form-variant
+      bind name, 'node'
+      bind fields, make list
+
+  firm alpha-form
+    make statement.record-type
+      bind name, 'alpha-tree'
+      bind params, make list
+      bind fields, make list
+      bind variants, alpha-variants
+      bind span, alpha-span
+
+  firm call-private-in-beta
+    make expression.call
+      bind callee
+        make expression.variable
+          bind name, 'local-helper'
+          bind span, beta-span
+      bind args, make list
+      bind span, beta-span
+  firm call-shared-in-beta
+    make expression.call
+      bind callee
+        make expression.variable
+          bind name, 'shared-op'
+          bind span, beta-span
+      bind args, make list
+      bind span, beta-span
+  firm make-ambiguous-node
+    make expression.record
+      bind name, 'node'
+      bind fields, make list
+      bind span, beta-span
+
+  flex beta-body, like list, like statement
+    make list
+  beta-body.push
+    make statement.expression
+      bind expr, call-private-in-beta
+      bind span, beta-span
+  beta-body.push
+    make statement.expression
+      bind expr, call-shared-in-beta
+      bind span, beta-span
+  beta-body.push
+    make statement.expression
+      bind expr, make-ambiguous-node
+      bind span, beta-span
+
+  firm beta-private-fn
+    make statement.function
+      bind name, 'local-helper'
+      bind params, make list
+      bind body, make list
+      bind generics, make list
+      bind private, true
+      bind span, beta-span
+  firm beta-shared-fn
+    make statement.function
+      bind name, 'shared-op'
+      bind params, make list
+      bind body, beta-body
+      bind generics, make list
+      bind span, beta-span
+
+  flex beta-variants, like list, like form-variant
+    make list
+  beta-variants.push
+    make form-variant
+      bind name, 'node'
+      bind fields, make list
+
+  firm beta-form
+    make statement.record-type
+      bind name, 'beta-tree'
+      bind params, make list
+      bind fields, make list
+      bind variants, beta-variants
+      bind span, beta-span
+
+  firm call-alpha-only
+    make expression.call
+      bind callee
+        make expression.variable
+          bind name, 'alpha-only'
+          bind span, gamma-span
+      bind args, make list
+      bind span, gamma-span
+
+  flex gamma-body, like list, like statement
+    make list
+  gamma-body.push
+    make statement.expression
+      bind expr, call-alpha-only
+      bind span, gamma-span
+
+  firm gamma-fn
+    make statement.function
+      bind name, 'run-gamma'
+      bind params, make list
+      bind body, gamma-body
+      bind generics, make list
+      bind span, gamma-span
+
+  flex program, like list, like statement
+    make list
+  program.push(alpha-private-fn)
+  program.push(alpha-shared-fn)
+  program.push(alpha-unique-fn)
+  program.push(alpha-form)
+  program.push(beta-private-fn)
+  program.push(beta-shared-fn)
+  program.push(beta-form)
+  program.push(gamma-fn)
+
+  firm edges, module-edges-from-program(program)
+
+  want is-equal(edges.length, 1)
+  want is-equal(edges.get(0).from, 'deck/compiler/code/ir/gamma.term')
+  want is-equal(edges.get(0).to, 'deck/compiler/code/parser/alpha.term')
+
+test 'split-shared-body-shims keeps raise codec in main-body and emits raise-codec shim bridge'
+  firm codec-shared
+    text
+      #[allow(unused_imports)]
+      pub use term_runtime::*;
+
+      fn term_melt_raise(raised: &TermException) -> Data \{
+          let _ = __term_raise_parts(raised);
+          Data::Blank
+      \}
+
+      fn __term_raise_parts(raised: &TermException) -> (Option<Data>, Option<Data>) \{
+          let _ = raised;
+          (None, None)
+      \}
+
+      fn term_fill_raise(value: Data) -> Result<TermException, TermException> \{
+          __term_fill_raise_at(value, String::new())
+      \}
+
+      fn __term_fill_raise_at(value: Data, path: String) -> Result<TermException, TermException> \{
+          __term_raise_build(String::new(), String::new(), String::new(), String::new(), 0, 0, value, None, path)
+      \}
+
+      fn __term_raise_build(host: String, form: String, note: String, code: String, time: i64, mark: i64, link: Data, cause: Option<TermException>, at: String) -> Result<TermException, TermException> \{
+          let _ = (host, form, note, code, time, mark, link, cause, at);
+          Err(term_fail("none"))
+      \}
+
+  firm split, split-shared-body-shims(codec-shared)
+
+  want not(split.has-blocking-code)
+  want split.has-raise-codec
+  want split.has-shims
+  want contains(split.main-body, 'fn __term_raise_parts(')
+  want contains(split.main-body, 'fn __term_raise_build(')
+  want not(contains(split.shims-source, '__term_raise_parts'))
+  want contains(split.shims-source, 'pub fn __term_register_raise_codec(')
+
+test 'elision-facts uses shared handle semantics and statement-texts walks AST directly without span leaks'
+  firm facts, empty-elision-facts()
+  firm alias-facts, facts
+  firm at-span, workspace-test-span('deck/compiler/code/sample.term', 42)
+  firm key, span-key-of(at-span)
+
+  alias-facts.safe-arith-keys.set(key, true)
+  save alias-facts.elided-arith-count, 1
+
+  want is-arith-elided(facts, at-span)
+  want is-equal(facts.elided-arith-count, 1)
+
+  firm call-expr
+    make expression.call
+      bind callee
+        make expression.variable
+          bind name, 'callee-target'
+          bind span, at-span
+      bind args, make list
+      bind span, at-span
+
+  flex proof-steps, like list, like proof
+    make list
+  proof-steps.push
+    make proof
+      bind head, 'rewrite'
+      bind arg, 'lemma-identity'
+      bind target, 'goal-target'
+      bind children, make list
+      bind span, at-span
+
+  firm hold-stmt
+    make statement.hold
+      bind expr, call-expr
+      bind name, 'check-claim'
+      bind proof, proof-steps
+      bind span, at-span
+
+  flex fn-body, like list, like statement
+    make list
+  fn-body.push(hold-stmt)
+
+  firm result-type
+    make type.named
+      bind name, 'result-record'
+      bind args, make list
+
+  firm fn-stmt
+    make statement.function
+      bind name, 'verify-entry'
+      bind params, make list
+      bind body, fn-body
+      bind result, make some, result-type
+      bind generics, make list
+      bind span, at-span
+
+  firm extracted, statement-texts(fn-stmt)
+
+  want workspace-list-contains(extracted, 'verify-entry')
+  want workspace-list-contains(extracted, 'callee-target')
+  want workspace-list-contains(extracted, 'result-record')
+  want workspace-list-contains(extracted, 'lemma-identity')
+  want workspace-list-contains(extracted, 'goal-target')
+  want not(workspace-list-contains(extracted, 'deck/compiler/code/sample.term'))
+
+test 'pass-cert-optimize-program skips discarded memory stage while pass-cert-optimize-program-with-memory returns full report'
+  firm sample-source
+    role term
+      task double-plus
+        take x, like number
+        like number
+        back add(multiply(x, 2), 1)
+
+      task main
+        like number
+        back double-plus(5)
+
+  firm compiled
+    compile-text sample-source
+      make compile-choice
+        bind file, 'pass-cert-fast-path.term'
+        bind stdlib, 'rust'
+        bind env, 'rust'
+
+  want compiled.ok
+
+  firm fast-optimized, pass-cert-optimize-program(compiled.program)
+  want is-minimum(fast-optimized.length, 2)
+
+  firm full-report
+    pass-cert-optimize-program-with-memory
+      bind program, compiled.program
+      bind module-name, 'pass-cert-fast-path'
+      bind debug-assertions-enabled, false
+
+  want full-report.all-committed
+  want is-equal(full-report.certificates.length, 4)
+  want is-minimum(full-report.memory-plans.length, 1)

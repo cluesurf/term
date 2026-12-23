@@ -1,0 +1,538 @@
+# Read record declarations from `compile/node/base.term` and
+# `parser/diagnostic.term` through the compiler's real parser and mill.
+#
+# Pure Term port of task/term/node-tree-read.ts.
+
+load @term/base/exception
+  find exception
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/text
+  find rune-count
+  find split
+  find substring
+  find to-upper-case
+
+load @term/compiler/compile/minting
+  find mill
+
+load @term/compiler/compile/node
+  find form-field
+  find form-variant
+  find statement
+  find type, name ast-type
+  find variant-field
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+
+load @/task/lib/root
+  find term-root
+
+form node-tree-parse-failure
+  like exception
+    bind note, 'Could not parse compiler node declaration file'
+    link file, like text
+
+form node-tree-mill-failure
+  like exception
+    bind note, 'Could not mill compiler node declaration file'
+    link file, like text
+
+form unsupported-node-type
+  like exception
+    bind note, 'Encountered a type kind outside the node declaration subset'
+    link kind, like text
+
+form missing-node-record
+  like exception
+    bind note, 'Requested record form is absent from the known records table'
+    link name, like text
+
+form node-type
+  mark tag, name kind
+  case text
+  case number
+  case float
+  case flag
+  case form
+    link name, like text
+  case list
+    link element, like node-type
+  case maybe
+    link element, like node-type
+
+form node-field
+  link name, like text
+  link field-type, like node-type
+  link optional, like boolean
+
+form node-variant
+  link name, like text
+  link fields, like list, like node-field
+  link text, like maybe, like text
+
+form node-record
+  link name, like text
+  link tag, like text
+  link text, like boolean
+  link fields, like list, like node-field
+  link variants, like list, like node-variant
+  link alias, like boolean
+  link file, like text
+
+# Compiler source directory relative to the Term repository root.
+task compiler-source-root
+  like text
+
+  back 'deck/compiler/code'
+
+# Canonical root forms covered by node-json and node-normalize.
+task normalize-roots
+  like list, like text
+
+  back
+    make list
+      'expression'
+      'statement'
+      'view-node'
+      'type'
+      'twin'
+
+task convert-ast-type
+  mark private
+  take raw, like ast-type
+  like node-type
+
+  sift raw
+    case string
+      back make node-type.text
+    case number
+      back make node-type.number
+    case float
+      back make node-type.float
+    case boolean
+      back make node-type.flag
+    case array
+      take element
+
+      back make node-type.list, bind element, convert-ast-type(element)
+    case named
+      take name
+      take args
+
+      firm is-maybe-type
+        and
+          is-equal(name, 'maybe')
+          is-above(args.length, 0)
+
+      case is-maybe-type
+        back make node-type.maybe, bind element, convert-ast-type(args.get(0))
+
+      back make node-type.form, bind name, name
+    miss
+      halt unsupported-node-type
+        bind kind, 'other'
+
+task convert-form-field
+  mark private
+  take raw, like form-field
+  like node-field
+
+  back
+    make node-field
+      bind name, raw.name
+      bind field-type, convert-ast-type(raw.type)
+      bind optional, raw.optional
+
+task convert-variant-field
+  mark private
+  take raw, like variant-field
+  like node-field
+
+  back
+    make node-field
+      bind name, raw.name
+      bind field-type, convert-ast-type(raw.type)
+      bind optional, raw.optional
+
+task convert-variant
+  mark private
+  take raw, like form-variant
+  like node-variant
+
+  flex converted-fields, like list, like node-field
+    make list
+
+  walk raw.fields
+    take field
+
+    converted-fields.push(convert-variant-field(field))
+
+  back
+    make node-variant
+      bind name, raw.name
+      bind fields, converted-fields
+      bind text, raw.text
+
+# Parse and mill one compiler source file and extract its `record-type`
+# declarations by name.
+task read-records
+  take relative-file, like text
+  like hash
+    like text
+    like node-record
+
+  firm base-directory, path-join(term-root(), compiler-source-root())
+  firm full-path, path-join(base-directory, relative-file)
+  firm content, read-file(full-path)
+
+  firm parsed
+    parse
+      make token-source
+        bind file, full-path
+        bind text, content
+
+  case not(parsed.ok)
+    halt node-tree-parse-failure
+      bind file, full-path
+
+  firm no-role, like maybe, like text
+    make none
+
+  firm milled
+    mill
+      bind tree, parsed.tree
+      bind file, full-path
+      bind role, no-role
+      bind lean, false
+
+  case not(milled.ok)
+    halt node-tree-mill-failure
+      bind file, full-path
+
+  flex records
+    like hash
+      like text
+      like node-record
+    make hash
+
+  walk milled.program
+    take entry
+
+    sift entry
+      case record-type
+        take name
+        take tag
+        take text
+        take fields
+        take variants
+        take alias
+
+        flex resolved-tag, tag
+
+        case is-absent(resolved-tag)
+          save resolved-tag, 'form'
+
+        flex converted-fields, like list, like node-field
+          make list
+
+        walk fields
+          take field
+
+          converted-fields.push(convert-form-field(field))
+
+        flex converted-variants, like list, like node-variant
+          make list
+
+        walk variants
+          take variant
+
+          converted-variants.push(convert-variant(variant))
+
+        flex has-alias, false
+
+        sift alias
+          case some
+            save has-alias, true
+          case none
+            save has-alias, false
+
+        firm built-record
+          make node-record
+            bind name, name
+            bind tag, resolved-tag
+            bind text, text
+            bind fields, converted-fields
+            bind variants, converted-variants
+            bind alias, has-alias
+            bind file, relative-file
+
+        records.set(name, built-record)
+
+      miss
+        firm ignored, 0
+
+  back records
+
+# Every record declared in `compile/node/base.term` and
+# `parser/diagnostic.term`, indexed by name.
+task known-records
+  like hash
+    like text
+    like node-record
+
+  firm base-directory, path-join(term-root(), compiler-source-root())
+  flex node-file, 'compile/node/base.term'
+
+  case not(path-exists(path-join(base-directory, node-file)))
+    save node-file, 'compile/node.term'
+
+  firm primary, read-records(node-file)
+  firm diagnostic-records, read-records('parser/diagnostic.term')
+
+  flex merged
+    like hash
+      like text
+      like node-record
+    make hash
+
+  walk primary.keys()
+    take key
+
+    case primary.has(key)
+      merged.set(key, primary.get(key))
+
+  walk diagnostic-records.keys()
+    take key
+
+    case diagnostic-records.has(key)
+      merged.set(key, diagnostic-records.get(key))
+
+  back merged
+
+# Convert a kebab-case Term field name into camelCase (`value-args` ->
+# `valueArgs`).
+task to-camel-field
+  take name, like text
+  like text
+
+  firm parts, split(name, '-')
+
+  case is-equal(parts.length, 0)
+    back ''
+
+  flex output-parts, like list, like text
+    make list
+
+  output-parts.push(parts.get(0))
+
+  flex index, 1
+
+  walk case, is-below(index, parts.length)
+    firm segment, parts.get(index)
+
+    case is-above(rune-count(segment), 0)
+      firm first-letter
+        substring
+          bind value, segment
+          bind start-index, 0
+          bind end-index, 1
+      firm head, to-upper-case(first-letter)
+      firm tail
+        substring
+          bind value, segment
+          bind start-index, 1
+          bind end-index, rune-count(segment)
+
+      output-parts.push('{head}{tail}')
+
+    save index, add(index, 1)
+
+  back output-parts.join('')
+
+task collect-reached-type
+  mark private
+  take known
+    like hash
+      like text
+      like node-record
+  take current-type, like node-type
+  take visited
+    like hash
+      like text
+      like boolean
+  take reached, like list, like text
+
+  sift current-type
+    case form
+      take name
+
+      collect-reached-name
+        bind known, known
+        bind name, name
+        bind visited, visited
+        bind reached, reached
+    case list
+      take element
+
+      collect-reached-type
+        bind known, known
+        bind current-type, element
+        bind visited, visited
+        bind reached, reached
+    case maybe
+      take element
+
+      collect-reached-type
+        bind known, known
+        bind current-type, element
+        bind visited, visited
+        bind reached, reached
+    miss
+      back
+
+task collect-reached-name
+  mark private
+  take known
+    like hash
+      like text
+      like node-record
+  take name, like text
+  take visited
+    like hash
+      like text
+      like boolean
+  take reached, like list, like text
+
+  case visited.has(name)
+    back
+
+  case not(known.has(name))
+    halt missing-node-record
+      bind name, name
+
+  firm record, known.get(name)
+
+  visited.set(name, true)
+  reached.push(name)
+
+  walk record.fields
+    take field
+
+    collect-reached-type
+      bind known, known
+      bind current-type, field.field-type
+      bind visited, visited
+      bind reached, reached
+
+  walk record.variants
+    take variant
+
+    walk variant.fields
+      take field
+
+      collect-reached-type
+        bind known, known
+        bind current-type, field.field-type
+        bind visited, visited
+        bind reached, reached
+
+# Return every record name reachable from `roots`, in first-seen order.
+task reach-from
+  take known
+    like hash
+      like text
+      like node-record
+  take roots, like list, like text
+  like list, like text
+
+  flex visited
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex reached, like list, like text
+    make list
+
+  walk roots
+    take name
+
+    collect-reached-name
+      bind known, known
+      bind name, name
+      bind visited, visited
+      bind reached, reached
+
+  back reached
+
+# Ordered TypeScript property names for each declared record or variant.
+task record-field-order
+  take known
+    like hash
+      like text
+      like node-record
+  take name, like text
+  like hash
+    like text
+    like list, like text
+
+  case not(known.has(name))
+    halt missing-node-record
+      bind name, name
+
+  firm record, known.get(name)
+
+  flex order
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  case is-equal(record.variants.length, 0)
+    flex field-names, like list, like text
+      make list
+
+    walk record.fields
+      take field
+
+      field-names.push(to-camel-field(field.name))
+
+    order.set(record.name, field-names)
+    back order
+
+  walk record.variants
+    take variant
+
+    flex field-names, like list, like text
+      make list
+
+    field-names.push(record.tag)
+
+    walk variant.fields
+      take field
+
+      field-names.push(to-camel-field(field.name))
+
+    order.set(variant.name, field-names)
+
+  back order

@@ -1,0 +1,4610 @@
+# Complete pure-Term `term/beam` v1 codec and RFC 9113-grade O(1)
+# multiplexed connection state machine implementing `beam.md`:
+#   - 16-byte `BEAM` preamble and 16-byte frame envelope
+#   - All 8 frame kinds (`0=hello`, `1=headers`, `2=data`, `3=blob`,
+#     `4=trailers`, `5=error`, `6=credit`, `7=ping`)
+#   - Full `0x00..0xE2` self-describing value codec (fixints, u/i8..64,
+#     exact IEEE-754 f16/f32/f64, strict UTF-8 text, raw bytes, lists,
+#     maps, directional shape tables `0xD8`/`0xE1`/`0x90..0xBF`/`0xD9`,
+#     string interning `0xDA`/`0xDB`, aligned `typed_vec`, `slab_inline`,
+#     `variant_id`, `variant_named`, `ext` including bijective `decimal`,
+#     and O(1) `skip_envelope` with strict table-mutation ban)
+#   - Canonical Profile (`frame_flags.canonical == 1`)
+#   - Two-watermark O(1) stream lifecycle, `reset_sent` tombstones with
+#     `ping`/`pong` barrier retirement, credit flow control, CRIME/BREACH
+#     Zstd guard, and fail-closed resource caps.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/bytes
+  find allocate
+  find bytes
+  find decode-utf8
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/float
+  find is-not-a-number
+
+load @term/base/float/bits
+  find float-from-words
+  find float-high-word
+  find float-low-word
+
+load @term/base/float-deterministic
+  find canonical-nan
+  find canonicalize-float
+
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u32-le
+  find write-u8
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find none
+  find some
+
+load @term/base/format/common
+  find align-up-safe
+  find are-bytes-zero
+  find compare-bytes-lex
+  find compress-zstd-canonical
+  find compute-xxh64
+  find decompress-zstd-exact
+  find has-magic-4
+  find make-word-64
+  find mask-u32
+  find power-of-two-small
+  find read-u16-le
+  find read-u32-le
+  find read-u64-le
+  find read-u8
+  find word-64
+  find word-64-add
+  find word-64-compare
+  find word-64-equal
+  find word-64-from-number
+  find word-64-subtract
+  find word-64-to-safe-number
+  find write-u64-le
+  find write-zero-bytes
+
+load ./form
+  find beam-blob-header
+  find beam-blob-tracker
+  find beam-boolean
+  find beam-bytes
+  find beam-codec-options
+  find beam-connection-state
+  find beam-credit-payload
+  find beam-decimal
+  find beam-duration
+  find beam-encode-result
+  find beam-float
+  find beam-frame
+  find beam-frame-blob
+  find beam-frame-credit
+  find beam-frame-data
+  find beam-frame-decode-result
+  find beam-frame-error
+  find beam-frame-header
+  find beam-frame-headers
+  find beam-frame-hello
+  find beam-frame-payload
+  find beam-frame-ping
+  find beam-frame-raw
+  find beam-frame-trailers
+  find beam-h3-cell
+  find beam-hello-payload
+  find beam-list
+  find beam-map
+  find beam-map-entry
+  find beam-null
+  find beam-ping-payload
+  find beam-preamble
+  find beam-record
+  find beam-reset-tombstone
+  find beam-shape-definition
+  find beam-signed
+  find beam-skip-envelope
+  find beam-slab-inline
+  find beam-stream-decode-result
+  find beam-stream-entry
+  find beam-table-state
+  find beam-text
+  find beam-timestamp
+  find beam-typed-vector
+  find beam-unsigned
+  find beam-uuid16
+  find beam-value
+  find beam-value-decode-result
+  find beam-variant-identifier
+  find beam-variant-named
+
+load ./lace
+  find encode-beam-blob-payload
+  find encode-beam-credit-payload
+  find encode-beam-frame-wire-bytes
+  find encode-beam-hello-payload
+  find encode-beam-ping-payload
+  find serialize-beam-decimal
+  find serialize-beam-extension-64
+  find serialize-beam-skip-envelope
+  find serialize-beam-slab-inline-header
+  find serialize-beam-typed-vector-header
+  find serialize-beam-uuid16
+  find serialize-beam-variant-identifier-header
+  find write-beam-preamble-into
+
+# ---- Internal Decode State & Helper Forms ----
+
+form beam-decode-budget, mark shared
+  link payload-origin, like number
+  link value-count, like number
+  link materialized-bytes, like number
+  link connection-state-bytes, like number
+  link maximum-connection-state-bytes, like number
+  link maximum-nesting-depth, like number
+  link maximum-total-values, like number
+  link maximum-materialized-bytes, like number
+
+form beam-text-token-result, mark hide
+  link valid, like boolean
+  link text-value, like text
+  link next-offset, like number
+  link error-code, like number
+  link message, like text
+
+form beam-preamble-decode-result
+  link valid, like boolean
+  link preamble, like beam-preamble
+  link next-offset, like number
+  link error-code, like number
+  link message, like text
+
+# ---- Ergonomic Value & Payload Constructors ----
+
+task beam-unsigned-from-number
+  take value, like number
+  like beam-value
+
+  back
+    make beam-unsigned
+      bind value, word-64-from-number(value)
+
+task beam-unsigned-value
+  take value, like word-64
+  like beam-value
+
+  back
+    make beam-unsigned
+      bind value, value
+
+task beam-signed-value
+  take value, like number
+  like beam-value
+
+  back
+    make beam-signed
+      bind value, value
+
+task beam-boolean-value
+  take value, like boolean
+  like beam-value
+
+  back
+    make beam-boolean
+      bind value, value
+
+task beam-float-value
+  take value, like float
+  like beam-value
+
+  back
+    make beam-float
+      bind value, value
+
+task beam-text-value
+  take value, like text
+  like beam-value
+
+  back
+    make beam-text
+      bind value, value
+
+task beam-bytes-value
+  take value, like bytes
+  like beam-value
+
+  back
+    make beam-bytes
+      bind value, value
+
+task beam-list-value
+  take items, like list, like beam-value
+  like beam-value
+
+  back
+    make beam-list
+      bind items, items
+
+task beam-map-value
+  take entries, like list, like beam-map-entry
+  like beam-value
+
+  back
+    make beam-map
+      bind entries, entries
+
+task beam-skip-envelope-value
+  take payload, like beam-value
+  like beam-value
+
+  back
+    make beam-skip-envelope
+      bind payload, payload
+
+task make-beam-raw-frame-payload, mark private
+  take raw-payload, like bytes
+  like beam-frame-payload
+
+  back
+    make beam-frame-raw
+      bind raw-payload, raw-payload
+
+# Construct default non-canonical `beam-codec-options`.
+task default-beam-codec-options
+  like beam-codec-options
+
+  back
+    make beam-codec-options
+      bind canonical, false
+      bind use-shapes, false
+      bind use-interning, false
+      bind allowed-capabilities, 31
+      bind maximum-nesting-depth, 64
+      bind maximum-total-values, 1048576
+      bind maximum-materialized-bytes, 67108864
+
+# Construct strict Canonical Profile `beam-codec-options`.
+task canonical-beam-codec-options
+  like beam-codec-options
+
+  back
+    make beam-codec-options
+      bind canonical, true
+      bind use-shapes, false
+      bind use-interning, false
+      bind allowed-capabilities, 31
+      bind maximum-nesting-depth, 64
+      bind maximum-total-values, 1048576
+      bind maximum-materialized-bytes, 67108864
+
+# Create an empty per-`(stream_id, direction)` shape and string-intern table.
+task make-beam-table-state
+  like beam-table-state
+
+  flex empty-shapes, like list, like beam-shape-definition
+    make list
+  flex empty-strings, like list, like text
+    make list
+
+  back
+    make beam-table-state
+      bind shapes, empty-shapes
+      bind shape-key-bytes, 0
+      bind interned-strings, empty-strings
+      bind interned-string-bytes, 0
+
+# Construct a 16-byte `beam-preamble`.
+task make-beam-preamble
+  take canonical-stream, like boolean
+  take has-schema-hash, like boolean
+  take single-shot-http, like boolean
+  take aligned-wire, like boolean
+  take schema-hash, like word-64
+  like beam-preamble
+
+  flex effective-hash, make-word-64(0, 0)
+
+  case has-schema-hash
+    save effective-hash, schema-hash
+
+  back
+    make beam-preamble
+      bind format-version, 1
+      bind canonical-stream, canonical-stream
+      bind has-schema-hash, has-schema-hash
+      bind single-shot-http, single-shot-http
+      bind aligned-wire, aligned-wire
+      bind schema-hash, effective-hash
+
+# Construct a default 28-byte `beam-hello-payload`.
+task default-beam-hello-payload
+  like beam-hello-payload
+
+  back
+    make beam-hello-payload
+      bind capabilities, make-word-64(0, 31)
+      bind maximum-frame-bytes, 16777216
+      bind initial-credit-bytes, 1048576
+      bind initial-credit-items, 1024
+      bind maximum-concurrent-streams, 128
+      bind zstd-dictionary-identifier, 0
+
+# Construct a fresh RFC 9113-grade `beam-connection-state`.
+task make-beam-connection-state
+  take is-server, like boolean
+  take single-shot-http, like boolean
+  like beam-connection-state
+
+  flex active, like list, like beam-stream-entry
+    make list
+  flex tombstones, like list, like beam-reset-tombstone
+    make list
+  flex nonces, like list, like word-64
+    make list
+
+  back
+    make beam-connection-state
+      bind is-server, is-server
+      bind single-shot-http, single-shot-http
+      bind canonical-stream, false
+      bind aligned-wire, false
+      bind has-schema-hash, false
+      bind schema-hash, make-word-64(0, 0)
+      bind hello-received, false
+      bind hello-sent, false
+      bind connection-closed, false
+      bind remote-capabilities, make-word-64(0, 31)
+      bind local-capabilities, make-word-64(0, 31)
+      bind maximum-frame-bytes, 16777216
+      bind maximum-concurrent-streams, 128
+      bind initial-credit-bytes, 1048576
+      bind initial-credit-items, 1024
+      bind remote-zstd-dictionary-identifier, 0
+      bind accepted-zstd-dictionary-identifier, 0
+      bind connection-inbound-credit-bytes, 1048576
+      bind connection-inbound-credit-items, 1024
+      bind connection-outbound-credit-bytes, 1048576
+      bind connection-outbound-credit-items, 1024
+      bind last-client-stream-identifier, 0
+      bind last-server-stream-identifier, 0
+      bind single-shot-ended, false
+      bind active-streams, active
+      bind reset-sent-tombstones, tombstones
+      bind pending-ping-nonces, nonces
+      bind connection-state-bytes, 0
+      bind maximum-connection-state-bytes, 16777216
+      bind maximum-nesting-depth, 64
+      bind maximum-total-values, 1048576
+      bind maximum-materialized-bytes, 67108864
+
+# Construct a normative `.beam` `error` map value with all 4 required fields.
+task make-beam-error-value
+  take code, like number
+  take retryable, like boolean
+  take kind, like text
+  take message, like text
+  like beam-value
+
+  flex entries, like list, like beam-map-entry
+    make list
+
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('code')
+      bind value, beam-unsigned-from-number(code)
+
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('kind')
+      bind value, beam-text-value(kind)
+
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('message')
+      bind value, beam-text-value(message)
+
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('retryable')
+      bind value, beam-boolean-value(retryable)
+
+  back beam-map-value(entries)
+
+# ---- Low-Level Failure Builders ----
+
+task fail-encode, mark private
+  take error-code, like number
+  take message, like text
+  like beam-encode-result
+
+  back
+    make beam-encode-result
+      bind valid, false
+      bind encoded, allocate(0)
+      bind error-code, error-code
+      bind message, message
+
+task fail-value-decode, mark private
+  take offset, like number
+  take error-code, like number
+  take message, like text
+  like beam-value-decode-result
+
+  back
+    make beam-value-decode-result
+      bind valid, false
+      bind value, make beam-null
+      bind next-offset, offset
+      bind error-code, error-code
+      bind message, message
+
+task fail-text-token, mark private
+  take offset, like number
+  take error-code, like number
+  take message, like text
+  like beam-text-token-result
+
+  back
+    make beam-text-token-result
+      bind valid, false
+      bind text-value, ''
+      bind next-offset, offset
+      bind error-code, error-code
+      bind message, message
+
+task make-empty-beam-frame, mark private
+  like beam-frame
+
+  firm header
+    make beam-frame-header
+      bind frame-kind, 0
+      bind end-stream, false
+      bind zstd-compressed, false
+      bind has-checksum, false
+      bind canonical, false
+      bind resets-tables, false
+      bind stream-identifier, 0
+      bind payload-length, 0
+      bind uncompressed-length, 0
+
+  back
+    make beam-frame
+      bind header, header
+      bind payload, make-beam-raw-frame-payload(allocate(0))
+      bind checksum, make-word-64(0, 0)
+
+task fail-frame-decode, mark private
+  take offset, like number
+  take error-code, like number
+  take message, like text
+  like beam-frame-decode-result
+
+  back
+    make beam-frame-decode-result
+      bind valid, false
+      bind ignored, false
+      bind frame, make-empty-beam-frame()
+      bind next-offset, offset
+      bind error-code, error-code
+      bind message, message
+
+# ---- Exact Signed Integer & Bijective Decimal Helpers ----
+
+task signed-number-to-word-64
+  take value, like number
+  like word-64
+
+  case is-minimum(value, 0)
+    back word-64-from-number(value)
+
+  firm magnitude, subtract(0, value)
+  firm positive-word, word-64-from-number(magnitude)
+
+  back word-64-subtract(make-word-64(0, 0), positive-word)
+
+task word-64-to-signed-number
+  take word, like word-64
+  like number
+
+  case is-below(word.high, 2147483648)
+    back word-64-to-safe-number(word)
+
+  firm magnitude-word, word-64-subtract(make-word-64(0, 0), word)
+  firm magnitude, word-64-to-safe-number(magnitude-word)
+
+  case is-below(magnitude, 0)
+    back 0
+
+  back subtract(0, magnitude)
+
+task read-i8, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm raw, read-u8(data, offset)
+
+  case is-minimum(raw, 128)
+    back subtract(raw, 256)
+
+  back raw
+
+task read-i16-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm raw, read-u16-le(data, offset)
+
+  case is-minimum(raw, 32768)
+    back subtract(raw, 65536)
+
+  back raw
+
+task read-i32-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm raw, read-u32-le(data, offset)
+
+  case is-minimum(raw, 2147483648)
+    back subtract(raw, 4294967296)
+
+  back raw
+
+task positive-modulo, mark private
+  take dividend, like number
+  take divisor, like number
+  like number
+
+  firm quotient, divide(dividend, divisor)
+
+  back subtract(dividend, multiply(quotient, divisor))
+
+# Check whether `(mantissa, scale)` satisfies `beam.md` Section 5.7 bijective canonical decimal.
+task beam-decimal-is-canonical
+  take mantissa, like number
+  take scale, like number
+  like boolean
+
+  case or(is-below(scale, -18), is-above(scale, 38))
+    back false
+
+  case is-equal(mantissa, 0)
+    back is-equal(scale, 0)
+
+  case is-maximum(scale, -18)
+    back true
+
+  flex magnitude, mantissa
+
+  case is-below(magnitude, 0)
+    save magnitude, subtract(0, magnitude)
+
+  back is-unequal(positive-modulo(magnitude, 10), 0)
+
+# Normalize `(mantissa, scale)` to its unique bijective canonical decimal form.
+task canonicalize-beam-decimal
+  take mantissa, like number
+  take scale, like number
+  like beam-value
+
+  case is-equal(mantissa, 0)
+    back
+      make beam-decimal
+        bind mantissa, 0
+        bind scale, 0
+
+  flex negative, false
+  flex magnitude, mantissa
+
+  case is-below(magnitude, 0)
+    save negative, true
+    save magnitude, subtract(0, magnitude)
+
+  flex current-scale, scale
+
+  walk case, and(is-above(current-scale, -18), is-equal(positive-modulo(magnitude, 10), 0))
+    save magnitude, divide(magnitude, 10)
+    save current-scale, subtract(current-scale, 1)
+
+  flex final-mantissa, magnitude
+
+  case negative
+    save final-mantissa, subtract(0, magnitude)
+
+  back
+    make beam-decimal
+      bind mantissa, final-mantissa
+      bind scale, current-scale
+
+# ---- Exact IEEE-754 f16 / f32 / f64 Bit Conversion ----
+
+# Decode IEEE-754 binary16 bits (`0..=65535`) to exact `float` (`f64`).
+task beam-f16-to-f64
+  take bits-16, like number
+  like float
+
+  firm sign-bit, bitwise-and(unsigned-shift-right(bits-16, 15), 1)
+  firm exponent, bitwise-and(unsigned-shift-right(bits-16, 10), 31)
+  firm mantissa, bitwise-and(bits-16, 1023)
+  firm sign-high, shift-left(sign-bit, 31)
+
+  fork
+    case is-equal(exponent, 0)
+      case is-equal(mantissa, 0)
+        back float-from-words(mask-u32(sign-high), 0)
+
+      flex shifted-mantissa, mantissa
+      flex biased-exponent, 1009
+
+      walk case, is-equal(bitwise-and(shifted-mantissa, 1024), 0)
+        save shifted-mantissa, shift-left(shifted-mantissa, 1)
+        save biased-exponent, subtract(biased-exponent, 1)
+
+      firm fractional, bitwise-and(shifted-mantissa, 1023)
+      firm high-word, mask-u32(bitwise-or(bitwise-or(sign-high, shift-left(biased-exponent, 20)), shift-left(fractional, 10)))
+
+      back float-from-words(high-word, 0)
+
+    case is-equal(exponent, 31)
+      case is-equal(mantissa, 0)
+        back float-from-words(mask-u32(bitwise-or(sign-high, 2146435072)), 0)
+
+      back canonical-nan()
+
+    miss
+      firm biased-exponent, add(exponent, 1008)
+      firm high-word, mask-u32(bitwise-or(bitwise-or(sign-high, shift-left(biased-exponent, 20)), shift-left(mantissa, 10)))
+
+      back float-from-words(high-word, 0)
+
+# Decode IEEE-754 binary32 bits (`0..=4294967295`) to exact `float` (`f64`).
+task beam-f32-to-f64
+  take bits-32, like number
+  like float
+
+  firm sign-bit, bitwise-and(unsigned-shift-right(bits-32, 31), 1)
+  firm exponent, bitwise-and(unsigned-shift-right(bits-32, 23), 255)
+  firm mantissa, bitwise-and(bits-32, 8388607)
+  firm sign-high, shift-left(sign-bit, 31)
+
+  fork
+    case is-equal(exponent, 0)
+      case is-equal(mantissa, 0)
+        back float-from-words(mask-u32(sign-high), 0)
+
+      flex shifted-mantissa, mantissa
+      flex biased-exponent, 897
+
+      walk case, is-equal(bitwise-and(shifted-mantissa, 8388608), 0)
+        save shifted-mantissa, shift-left(shifted-mantissa, 1)
+        save biased-exponent, subtract(biased-exponent, 1)
+
+      firm fractional, bitwise-and(shifted-mantissa, 8388607)
+      firm high-part, unsigned-shift-right(fractional, 3)
+      firm low-part, mask-u32(shift-left(bitwise-and(fractional, 7), 29))
+      firm high-word, mask-u32(bitwise-or(bitwise-or(sign-high, shift-left(biased-exponent, 20)), high-part))
+
+      back float-from-words(high-word, low-part)
+
+    case is-equal(exponent, 255)
+      case is-equal(mantissa, 0)
+        back float-from-words(mask-u32(bitwise-or(sign-high, 2146435072)), 0)
+
+      back canonical-nan()
+
+    miss
+      firm biased-exponent, add(exponent, 896)
+      firm high-part, unsigned-shift-right(mantissa, 3)
+      firm low-part, mask-u32(shift-left(bitwise-and(mantissa, 7), 29))
+      firm high-word, mask-u32(bitwise-or(bitwise-or(sign-high, shift-left(biased-exponent, 20)), high-part))
+
+      back float-from-words(high-word, low-part)
+
+# Return lossless IEEE-754 binary16 encoding (`0..=65535`) of `f64` words, or `-1` if lossy.
+task beam-f64-words-to-f16-exact
+  take high-word, like number
+  take low-word, like number
+  like number
+
+  firm sign-bit, bitwise-and(unsigned-shift-right(high-word, 31), 1)
+  firm exponent, bitwise-and(unsigned-shift-right(high-word, 20), 2047)
+  firm mantissa-high, bitwise-and(high-word, 1048575)
+  firm sign-16, shift-left(sign-bit, 15)
+
+  fork
+    case and(is-equal(exponent, 0), and(is-equal(mantissa-high, 0), is-equal(low-word, 0)))
+      back sign-16
+
+    case is-equal(exponent, 2047)
+      case and(is-equal(mantissa-high, 0), is-equal(low-word, 0))
+        back bitwise-or(sign-16, 31744)
+
+      back 32256
+
+    miss
+      case is-unequal(low-word, 0)
+        back -1
+
+      firm unbiased, subtract(exponent, 1023)
+
+      fork
+        case and(is-minimum(unbiased, -14), is-maximum(unbiased, 15))
+          case is-unequal(bitwise-and(mantissa-high, 1023), 0)
+            back -1
+
+          firm f16-exponent, add(unbiased, 15)
+          firm f16-mantissa, unsigned-shift-right(mantissa-high, 10)
+
+          back bitwise-or(bitwise-or(sign-16, shift-left(f16-exponent, 10)), f16-mantissa)
+
+        case and(is-minimum(unbiased, -24), is-maximum(unbiased, -15))
+          firm shift-amount, subtract(-14, unbiased)
+          firm full-mantissa, bitwise-or(1048576, mantissa-high)
+          firm drop-bits, add(10, shift-amount)
+          firm low-mask, subtract(power-of-two-small(drop-bits), 1)
+
+          case is-unequal(bitwise-and(full-mantissa, low-mask), 0)
+            back -1
+
+          firm f16-mantissa, unsigned-shift-right(full-mantissa, drop-bits)
+
+          back bitwise-or(sign-16, f16-mantissa)
+
+        miss
+          back -1
+
+# Return lossless IEEE-754 binary32 encoding (`0..=4294967295`) of `f64` words, or `-1` if lossy.
+task beam-f64-words-to-f32-exact
+  take high-word, like number
+  take low-word, like number
+  like number
+
+  firm sign-bit, bitwise-and(unsigned-shift-right(high-word, 31), 1)
+  firm exponent, bitwise-and(unsigned-shift-right(high-word, 20), 2047)
+  firm mantissa-high, bitwise-and(high-word, 1048575)
+  firm sign-32, mask-u32(shift-left(sign-bit, 31))
+
+  fork
+    case and(is-equal(exponent, 0), and(is-equal(mantissa-high, 0), is-equal(low-word, 0)))
+      back sign-32
+
+    case is-equal(exponent, 2047)
+      case and(is-equal(mantissa-high, 0), is-equal(low-word, 0))
+        back mask-u32(bitwise-or(sign-32, 2139095040))
+
+      back 2143289344
+
+    miss
+      firm unbiased, subtract(exponent, 1023)
+
+      fork
+        case and(is-minimum(unbiased, -126), is-maximum(unbiased, 127))
+          case is-unequal(bitwise-and(low-word, 536870911), 0)
+            back -1
+
+          firm f32-exponent, add(unbiased, 127)
+          firm f32-mantissa, bitwise-or(shift-left(mantissa-high, 3), unsigned-shift-right(low-word, 29))
+
+          back mask-u32(bitwise-or(bitwise-or(sign-32, shift-left(f32-exponent, 23)), f32-mantissa))
+
+        case and(is-minimum(unbiased, -149), is-maximum(unbiased, -127))
+          firm shift-amount, subtract(-126, unbiased)
+          firm drop-bits, add(29, shift-amount)
+          firm significand-high, bitwise-or(1048576, mantissa-high)
+
+          fork
+            case is-below(drop-bits, 32)
+              firm low-mask, subtract(power-of-two-small(drop-bits), 1)
+
+              case is-unequal(bitwise-and(low-word, low-mask), 0)
+                back -1
+
+              firm f32-mantissa, bitwise-or(shift-left(significand-high, subtract(32, drop-bits)), unsigned-shift-right(low-word, drop-bits))
+
+              back mask-u32(bitwise-or(sign-32, f32-mantissa))
+
+            miss
+              case is-unequal(low-word, 0)
+                back -1
+
+              firm high-drop, subtract(drop-bits, 32)
+              firm high-mask, subtract(power-of-two-small(high-drop), 1)
+
+              case is-unequal(bitwise-and(significand-high, high-mask), 0)
+                back -1
+
+              firm f32-mantissa, unsigned-shift-right(significand-high, high-drop)
+
+              back mask-u32(bitwise-or(sign-32, f32-mantissa))
+
+        miss
+          back -1
+
+# Element byte size for `typed_vec` `elem_type` in `0..=10` (0 on invalid).
+task beam-typed-vector-element-size
+  take element-type, like number
+  like number
+
+  fork
+    case or(is-equal(element-type, 0), is-equal(element-type, 1))
+      back 1
+    case or(is-equal(element-type, 2), or(is-equal(element-type, 3), is-equal(element-type, 8)))
+      back 2
+    case or(is-equal(element-type, 4), or(is-equal(element-type, 5), is-equal(element-type, 9)))
+      back 4
+    case or(is-equal(element-type, 6), or(is-equal(element-type, 7), is-equal(element-type, 10)))
+      back 8
+    miss
+      back 0
+
+# Natural alignment shift `ctz(element_size)` for Canonical Profile `typed_vec`.
+task beam-natural-alignment-shift
+  take element-size, like number
+  like number
+
+  fork
+    case is-equal(element-size, 1)
+      back 0
+    case is-equal(element-size, 2)
+      back 1
+    case is-equal(element-size, 4)
+      back 2
+    case is-equal(element-size, 8)
+      back 3
+    miss
+      back 0
+
+# Normalize `-0.0 -> +0.0` and all NaNs to canonical quiet NaN inside `typed_vec<f16|f32|f64>`.
+task normalize-typed-vector-floats, mark private
+  take element-type, like number
+  take raw-elements, like bytes
+  like bytes
+
+  case is-below(element-type, 8)
+    back raw-elements
+
+  firm total-bytes, bytes-length(raw-elements)
+  firm sink, make-byte-sink()
+  flex offset, 0
+
+  fork
+    case is-equal(element-type, 8)
+      walk case, is-maximum(add(offset, 2), total-bytes)
+        firm bits, read-u16-le(raw-elements, offset)
+        firm exponent, bitwise-and(unsigned-shift-right(bits, 10), 31)
+        firm mantissa, bitwise-and(bits, 1023)
+        flex normalized, bits
+
+        case is-equal(bits, 32768)
+          save normalized, 0
+
+        case and(is-equal(exponent, 31), is-unequal(mantissa, 0))
+          save normalized, 32256
+
+        write-u16-le(sink, normalized)
+        save offset, add(offset, 2)
+
+      back finish-bytes(sink)
+
+    case is-equal(element-type, 9)
+      walk case, is-maximum(add(offset, 4), total-bytes)
+        firm bits, read-u32-le(raw-elements, offset)
+        firm exponent, bitwise-and(unsigned-shift-right(bits, 23), 255)
+        firm mantissa, bitwise-and(bits, 8388607)
+        flex normalized, bits
+
+        case is-equal(bits, 2147483648)
+          save normalized, 0
+
+        case and(is-equal(exponent, 255), is-unequal(mantissa, 0))
+          save normalized, 2143289344
+
+        write-u32-le(sink, normalized)
+        save offset, add(offset, 4)
+
+      back finish-bytes(sink)
+
+    miss
+      walk case, is-maximum(add(offset, 8), total-bytes)
+        firm word, read-u64-le(raw-elements, offset)
+        firm exponent, bitwise-and(unsigned-shift-right(word.high, 20), 2047)
+        firm mantissa-high, bitwise-and(word.high, 1048575)
+        flex normalized, word
+
+        case and(is-equal(word.high, 2147483648), is-equal(word.low, 0))
+          save normalized, make-word-64(0, 0)
+
+        case and(is-equal(exponent, 2047), or(is-unequal(mantissa-high, 0), is-unequal(word.low, 0)))
+          save normalized, make-word-64(2146959360, 0)
+
+        write-u64-le(sink, normalized)
+        save offset, add(offset, 8)
+
+      back finish-bytes(sink)
+
+# Validate canonical floats inside `typed_vec<f16|f32|f64>` (zero `-0.0`, canonical qNaN only).
+task validate-typed-vector-canonical-floats, mark private
+  take element-type, like number
+  take raw-elements, like bytes
+  like boolean
+
+  case is-below(element-type, 8)
+    back true
+
+  firm total-bytes, bytes-length(raw-elements)
+  flex offset, 0
+
+  fork
+    case is-equal(element-type, 8)
+      walk case, is-maximum(add(offset, 2), total-bytes)
+        firm bits, read-u16-le(raw-elements, offset)
+
+        case is-equal(bits, 32768)
+          back false
+
+        firm exponent, bitwise-and(unsigned-shift-right(bits, 10), 31)
+        firm mantissa, bitwise-and(bits, 1023)
+
+        case and(is-equal(exponent, 31), and(is-unequal(mantissa, 0), is-unequal(bits, 32256)))
+          back false
+
+        save offset, add(offset, 2)
+
+      back true
+
+    case is-equal(element-type, 9)
+      walk case, is-maximum(add(offset, 4), total-bytes)
+        firm bits, read-u32-le(raw-elements, offset)
+
+        case is-equal(bits, 2147483648)
+          back false
+
+        firm exponent, bitwise-and(unsigned-shift-right(bits, 23), 255)
+        firm mantissa, bitwise-and(bits, 8388607)
+
+        case and(is-equal(exponent, 255), and(is-unequal(mantissa, 0), is-unequal(bits, 2143289344)))
+          back false
+
+        save offset, add(offset, 4)
+
+      back true
+
+    miss
+      walk case, is-maximum(add(offset, 8), total-bytes)
+        firm word, read-u64-le(raw-elements, offset)
+
+        case and(is-equal(word.high, 2147483648), is-equal(word.low, 0))
+          back false
+
+        firm exponent, bitwise-and(unsigned-shift-right(word.high, 20), 2047)
+        firm mantissa-high, bitwise-and(word.high, 1048575)
+        firm is-nan-word, and(is-equal(exponent, 2047), or(is-unequal(mantissa-high, 0), is-unequal(word.low, 0)))
+
+        case and(is-nan-word, not(and(is-equal(word.high, 2146959360), is-equal(word.low, 0))))
+          back false
+
+        save offset, add(offset, 8)
+
+      back true
+
+# ---- Table Lookup & Registration Helpers ----
+
+task find-interned-string-index, mark private
+  take tables, like beam-table-state
+  take target, like text
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, tables.interned-strings.length)
+    case is-equal(tables.interned-strings.get(index), target)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task text-lists-equal, mark private
+  take left, like list, like text
+  take right, like list, like text
+  like boolean
+
+  case is-unequal(left.length, right.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    case is-unequal(left.get(index), right.get(index))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task find-shape-index, mark private
+  take tables, like beam-table-state
+  take field-names, like list, like text
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, tables.shapes.length)
+    firm shape, tables.shapes.get(index)
+
+    case text-lists-equal(shape.field-names, field-names)
+      back shape.shape-identifier
+
+    save index, add(index, 1)
+
+  back -1
+
+task has-duplicate-text, mark private
+  take items, like list, like text
+  like boolean
+
+  flex outer, 0
+
+  walk case, is-below(outer, items.length)
+    firm candidate, items.get(outer)
+    flex inner, add(outer, 1)
+
+    walk case, is-below(inner, items.length)
+      case is-equal(candidate, items.get(inner))
+        back true
+
+      save inner, add(inner, 1)
+
+    save outer, add(outer, 1)
+
+  back false
+
+# ---- Value Encoding Helpers (0x00..0xE2) ----
+
+task write-beam-unsigned-word, mark private
+  take sink, like byte-sink
+  take value, like word-64
+
+  fork
+    case and(is-equal(value.high, 0), is-maximum(value.low, 63))
+      write-u8(sink, value.low)
+    case and(is-equal(value.high, 0), is-maximum(value.low, 255))
+      write-u8(sink, 195)
+      write-u8(sink, value.low)
+    case and(is-equal(value.high, 0), is-maximum(value.low, 65535))
+      write-u8(sink, 196)
+      write-u16-le(sink, value.low)
+    case is-equal(value.high, 0)
+      write-u8(sink, 197)
+      write-u32-le(sink, value.low)
+    miss
+      write-u8(sink, 198)
+      write-u64-le(sink, value)
+
+task write-beam-signed-number, mark private
+  take sink, like byte-sink
+  take value, like number
+
+  case is-minimum(value, 0)
+    write-beam-unsigned-word(sink, word-64-from-number(value))
+    back
+
+  fork
+    case is-minimum(value, -16)
+      write-u8(sink, add(64, subtract(subtract(0, value), 1)))
+    case is-minimum(value, -128)
+      write-u8(sink, 199)
+      write-u8(sink, add(value, 256))
+    case is-minimum(value, -32768)
+      write-u8(sink, 200)
+      write-u16-le(sink, add(value, 65536))
+    case is-minimum(value, -2147483648)
+      write-u8(sink, 201)
+      write-u32-le(sink, add(value, 4294967296))
+    miss
+      write-u8(sink, 202)
+      write-u64-le(sink, signed-number-to-word-64(value))
+
+task write-beam-float-value, mark private
+  take sink, like byte-sink
+  take value, like float
+  take canonical, like boolean
+
+  flex working, value
+
+  case canonical
+    save working, canonicalize-float(value)
+
+  case is-not-a-number(working)
+    fork
+      case canonical
+        write-u8(sink, 203)
+        write-u16-le(sink, 32256)
+      miss
+        write-u8(sink, 205)
+        write-u64-le(sink, make-word-64(2146959360, 0))
+    back
+
+  firm high-word, float-high-word(working)
+  firm low-word, float-low-word(working)
+  firm f16-bits, beam-f64-words-to-f16-exact(high-word, low-word)
+
+  case is-minimum(f16-bits, 0)
+    write-u8(sink, 203)
+    write-u16-le(sink, f16-bits)
+    back
+
+  firm f32-bits, beam-f64-words-to-f32-exact(high-word, low-word)
+
+  case is-minimum(f32-bits, 0)
+    write-u8(sink, 204)
+    write-u32-le(sink, f32-bits)
+    back
+
+  write-u8(sink, 205)
+  write-u64-le(sink, make-word-64(high-word, low-word))
+
+task write-beam-raw-text, mark private
+  take sink, like byte-sink
+  take value, like text
+  take forbid-u32-length, like boolean
+  like text
+
+  firm encoded, from-text(value)
+  firm encoded-length, bytes-length(encoded)
+
+  fork
+    case is-maximum(encoded-length, 31)
+      write-u8(sink, add(80, encoded-length))
+    case is-maximum(encoded-length, 255)
+      write-u8(sink, 206)
+      write-u8(sink, encoded-length)
+    case is-maximum(encoded-length, 65535)
+      write-u8(sink, 207)
+      write-u16-le(sink, encoded-length)
+    miss
+      case forbid-u32-length
+        back 'Key or variant name token exceeds u16 length limit'
+
+      write-u8(sink, 208)
+      write-u32-le(sink, encoded-length)
+
+  write-bytes(sink, encoded)
+  back ''
+
+task write-beam-text-token, mark private
+  take sink, like byte-sink
+  take value, like text
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  take inside-skip-envelope, like boolean
+  take forbid-u32-length, like boolean
+  like text
+
+  firm allow-intern, and(and(options.use-interning, not(options.canonical)), is-unequal(bitwise-and(options.allowed-capabilities, 2), 0))
+
+  case allow-intern
+    firm existing-index, find-interned-string-index(tables, value)
+
+    case is-minimum(existing-index, 0)
+      write-u8(sink, 219)
+      write-u16-le(sink, existing-index)
+      back ''
+
+    firm encoded, from-text(value)
+    firm encoded-length, bytes-length(encoded)
+    firm can-register
+      and
+        not(inside-skip-envelope)
+        and
+          is-maximum(encoded-length, 65535)
+          and
+            is-below(tables.interned-strings.length, 16384)
+            is-maximum(add(tables.interned-string-bytes, encoded-length), 1048576)
+
+    case can-register
+      tables.interned-strings.push(value)
+      save tables.interned-string-bytes, add(tables.interned-string-bytes, encoded-length)
+      write-u8(sink, 218)
+      write-u16-le(sink, encoded-length)
+      write-bytes(sink, encoded)
+      back ''
+
+  back write-beam-raw-text(sink, value, forbid-u32-length)
+
+task write-beam-raw-bytes, mark private
+  take sink, like byte-sink
+  take value, like bytes
+
+  firm total, bytes-length(value)
+
+  fork
+    case is-maximum(total, 255)
+      write-u8(sink, 209)
+      write-u8(sink, total)
+    case is-maximum(total, 65535)
+      write-u8(sink, 210)
+      write-u16-le(sink, total)
+    miss
+      write-u8(sink, 211)
+      write-u32-le(sink, total)
+
+  write-bytes(sink, value)
+
+# Sort map entries strictly ascending by unsigned UTF-8 byte order.
+task sort-canonical-map-entries, mark private
+  take entries, like list, like beam-map-entry
+  like list, like beam-map-entry
+
+  flex ordered, like list, like beam-map-entry
+    make list
+
+  walk entries
+    take entry
+
+    flex inserted, false
+    flex next-ordered, like list, like beam-map-entry
+      make list
+    flex entry-key-text, ''
+
+    sift entry.key
+      case beam-text
+        take value
+        save entry-key-text, value
+      miss
+        save entry-key-text, ''
+
+    firm entry-key-bytes, from-text(entry-key-text)
+
+    walk ordered
+      take existing
+
+      flex existing-key-text, ''
+
+      sift existing.key
+        case beam-text
+          take value
+          save existing-key-text, value
+        miss
+          save existing-key-text, ''
+
+      firm existing-key-bytes, from-text(existing-key-text)
+
+      case and(not(inserted), is-below(compare-bytes-lex(entry-key-bytes, existing-key-bytes), 0))
+        next-ordered.push(entry)
+        save inserted, true
+
+      next-ordered.push(existing)
+
+    case not(inserted)
+      next-ordered.push(entry)
+
+    save ordered, next-ordered
+
+  back ordered
+
+task encode-beam-value-into, mark private
+  take sink, like byte-sink
+  take value, like beam-value
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  take depth, like number
+  take inside-skip-envelope, like boolean
+  like text
+
+  case is-above(depth, options.maximum-nesting-depth)
+    back 'Maximum nesting depth exceeded during encode'
+
+  sift value
+    case beam-null
+      write-u8(sink, 192)
+      back ''
+
+    case beam-boolean
+      take value, name flag
+
+      fork
+        case flag
+          write-u8(sink, 194)
+        miss
+          write-u8(sink, 193)
+
+      back ''
+
+    case beam-unsigned
+      take value, name word
+
+      write-beam-unsigned-word(sink, word)
+      back ''
+
+    case beam-signed
+      take value, name signed-number
+
+      write-beam-signed-number(sink, signed-number)
+      back ''
+
+    case beam-float
+      take value, name float-number
+
+      write-beam-float-value(sink, float-number, options.canonical)
+      back ''
+
+    case beam-text
+      take value, name text-value
+
+      back write-beam-text-token(sink, text-value, tables, options, inside-skip-envelope, false)
+
+    case beam-bytes
+      take value, name raw-value
+
+      write-beam-raw-bytes(sink, raw-value)
+      back ''
+
+    case beam-list
+      take items
+
+      firm count, items.length
+
+      fork
+        case is-maximum(count, 15)
+          write-u8(sink, add(112, count))
+        case is-maximum(count, 65535)
+          write-u8(sink, 212)
+          write-u16-le(sink, count)
+        miss
+          write-u8(sink, 213)
+          write-u32-le(sink, count)
+
+      walk items
+        take item
+
+        firm failure, encode-beam-value-into(sink, item, tables, options, add(depth, 1), inside-skip-envelope)
+
+        case is-unequal(failure, '')
+          back failure
+
+      back ''
+
+    case beam-map
+      take entries
+
+      flex active-entries, entries
+
+      case options.canonical
+        flex key-texts, like list, like text
+          make list
+
+        walk entries
+          take entry
+
+          sift entry.key
+            case beam-text
+              take value, name key-text
+              key-texts.push(key-text)
+            miss
+              back 'Canonical map requires UTF-8 text keys'
+
+        case has-duplicate-text(key-texts)
+          back 'Canonical map forbids duplicate keys'
+
+        save active-entries, sort-canonical-map-entries(entries)
+
+      firm count, active-entries.length
+
+      fork
+        case is-maximum(count, 15)
+          write-u8(sink, add(128, count))
+        case is-maximum(count, 65535)
+          write-u8(sink, 214)
+          write-u16-le(sink, count)
+        miss
+          write-u8(sink, 215)
+          write-u32-le(sink, count)
+
+      walk active-entries
+        take entry
+
+        firm key-failure, encode-beam-value-into(sink, entry.key, tables, options, add(depth, 1), inside-skip-envelope)
+
+        case is-unequal(key-failure, '')
+          back key-failure
+
+        firm value-failure, encode-beam-value-into(sink, entry.value, tables, options, add(depth, 1), inside-skip-envelope)
+
+        case is-unequal(value-failure, '')
+          back value-failure
+
+      back ''
+
+    case beam-record
+      take shape-identifier
+      take field-names
+      take field-values
+
+      case is-unequal(field-names.length, field-values.length)
+        back 'Record field names and field values length mismatch'
+
+      case options.canonical
+        flex map-entries, like list, like beam-map-entry
+          make list
+        flex index, 0
+
+        walk case, is-below(index, field-names.length)
+          map-entries.push
+            make beam-map-entry
+              bind key, beam-text-value(field-names.get(index))
+              bind value, field-values.get(index)
+          save index, add(index, 1)
+
+        firm canonical-map, beam-map-value(map-entries)
+        back encode-beam-value-into(sink, canonical-map, tables, options, depth, inside-skip-envelope)
+
+      case is-equal(bitwise-and(options.allowed-capabilities, 1), 0)
+        back 'Shapes capability disabled by peer'
+
+      case is-above(field-names.length, 256)
+        back 'Shape field count exceeds 256'
+
+      case has-duplicate-text(field-names)
+        back 'Shape forbids duplicate field names'
+
+      firm existing-shape-identifier, find-shape-index(tables, field-names)
+
+      fork
+        case is-minimum(existing-shape-identifier, 0)
+          fork
+            case is-maximum(existing-shape-identifier, 47)
+              write-u8(sink, add(144, existing-shape-identifier))
+            miss
+              write-u8(sink, 217)
+              write-u16-le(sink, existing-shape-identifier)
+
+        miss
+          case inside-skip-envelope
+            back 'Table mutation (shape_def) forbidden inside skip_envelope'
+
+          case is-minimum(tables.shapes.length, 4096)
+            back 'Shape table limit (4096) exceeded'
+
+          flex added-key-bytes, 0
+
+          walk field-names
+            take field-name
+            save added-key-bytes, add(added-key-bytes, bytes-length(from-text(field-name)))
+
+          case is-above(add(tables.shape-key-bytes, added-key-bytes), 1048576)
+            back 'Shape key byte limit (1 MiB) exceeded'
+
+          firm next-shape-identifier, tables.shapes.length
+
+          tables.shapes.push
+            make beam-shape-definition
+              bind shape-identifier, next-shape-identifier
+              bind field-names, field-names
+
+          save tables.shape-key-bytes, add(tables.shape-key-bytes, added-key-bytes)
+          write-u8(sink, 216)
+          write-u16-le(sink, field-names.length)
+
+          walk field-names
+            take field-name
+
+            firm token-failure, write-beam-text-token(sink, field-name, tables, options, inside-skip-envelope, true)
+
+            case is-unequal(token-failure, '')
+              back token-failure
+
+      walk field-values
+        take field-value
+
+        firm value-failure, encode-beam-value-into(sink, field-value, tables, options, add(depth, 1), inside-skip-envelope)
+
+        case is-unequal(value-failure, '')
+          back value-failure
+
+      back ''
+
+    case beam-typed-vector
+      take element-type
+      take alignment-shift
+      take element-count
+      take raw-elements
+
+      case is-equal(bitwise-and(options.allowed-capabilities, 8), 0)
+        back 'Aligned typed_vec capability disabled by peer'
+
+      firm element-size, beam-typed-vector-element-size(element-type)
+
+      case is-equal(element-size, 0)
+        back 'Invalid typed_vec element_type (must be 0..=10)'
+
+      flex effective-shift, alignment-shift
+
+      case options.canonical
+        save effective-shift, beam-natural-alignment-shift(element-size)
+
+      case or(is-below(effective-shift, 0), is-above(effective-shift, 6))
+        back 'Invalid typed_vec align_shift (must be 0..=6)'
+
+      firm alignment, power-of-two-small(effective-shift)
+
+      case is-below(alignment, element-size)
+        back 'typed_vec alignment smaller than element size'
+
+      case is-unequal(bytes-length(raw-elements), multiply(element-count, element-size))
+        back 'typed_vec raw-elements length does not match element_count * element_size'
+
+      flex effective-elements, raw-elements
+
+      case options.canonical
+        save effective-elements, normalize-typed-vector-floats(element-type, raw-elements)
+
+      write-bytes(sink, serialize-beam-typed-vector-header(element-type, effective-shift, element-count))
+      firm aligned-offset, align-up-safe(sink.offset, alignment)
+      write-zero-bytes(sink, subtract(aligned-offset, sink.offset))
+      write-bytes(sink, effective-elements)
+      back ''
+
+    case beam-slab-inline
+      take alignment-shift
+      take slab-bytes
+
+      case is-equal(bitwise-and(options.allowed-capabilities, 4), 0)
+        back 'slab_inline capability disabled by peer'
+
+      case has-magic-4(slab-bytes, 0, 66, 69, 65, 77)
+        back 'Embedded slab_inline must not contain BEAM frames'
+
+      flex effective-shift, alignment-shift
+
+      case options.canonical
+        save effective-shift, 6
+
+      case or(is-below(effective-shift, 3), is-above(effective-shift, 6))
+        back 'Invalid slab_inline align_shift (must be 3..=6)'
+
+      firm alignment, power-of-two-small(effective-shift)
+
+      write-bytes(sink, serialize-beam-slab-inline-header(effective-shift, bytes-length(slab-bytes)))
+      firm aligned-offset, align-up-safe(sink.offset, alignment)
+      write-zero-bytes(sink, subtract(aligned-offset, sink.offset))
+      write-bytes(sink, slab-bytes)
+      back ''
+
+    case beam-variant-identifier
+      take tag-identifier
+      take payload
+
+      case or(is-below(tag-identifier, 0), is-above(tag-identifier, 65535))
+        back 'variant_id tag_identifier out of u16 range'
+
+      write-bytes(sink, serialize-beam-variant-identifier-header(tag-identifier))
+      back encode-beam-value-into(sink, payload, tables, options, add(depth, 1), inside-skip-envelope)
+
+    case beam-variant-named
+      take variant-name
+      take payload
+
+      write-u8(sink, 224)
+      firm name-failure, write-beam-text-token(sink, variant-name, tables, options, inside-skip-envelope, true)
+
+      case is-unequal(name-failure, '')
+        back name-failure
+
+      back encode-beam-value-into(sink, payload, tables, options, add(depth, 1), inside-skip-envelope)
+
+    case beam-uuid16
+      take raw-bytes
+
+      case is-unequal(bytes-length(raw-bytes), 16)
+        back 'uuid16 extension requires exactly 16 bytes'
+
+      write-bytes(sink, serialize-beam-uuid16(raw-bytes))
+      back ''
+
+    case beam-timestamp
+      take nanoseconds
+
+      firm word, signed-number-to-word-64(nanoseconds)
+
+      write-bytes(sink, serialize-beam-extension-64(1, word.low, word.high))
+      back ''
+
+    case beam-duration
+      take nanoseconds
+
+      firm word, signed-number-to-word-64(nanoseconds)
+
+      write-bytes(sink, serialize-beam-extension-64(2, word.low, word.high))
+      back ''
+
+    case beam-h3-cell
+      take cell
+
+      write-bytes(sink, serialize-beam-extension-64(3, cell.low, cell.high))
+      back ''
+
+    case beam-decimal
+      take mantissa
+      take scale
+
+      case or(is-below(scale, -18), is-above(scale, 38))
+        back 'decimal scale outside normative range -18..=38'
+
+      flex effective-mantissa, mantissa
+      flex effective-scale, scale
+
+      case options.canonical
+        firm normalized, canonicalize-beam-decimal(mantissa, scale)
+
+        sift normalized
+          case beam-decimal
+            take mantissa, name normalized-mantissa
+            take scale, name normalized-scale
+            save effective-mantissa, normalized-mantissa
+            save effective-scale, normalized-scale
+          miss
+            save effective-mantissa, mantissa
+
+      firm word, signed-number-to-word-64(effective-mantissa)
+      flex scale-byte, effective-scale
+
+      case is-below(scale-byte, 0)
+        save scale-byte, add(scale-byte, 256)
+
+      write-bytes(sink, serialize-beam-decimal(word.low, word.high, scale-byte))
+      back ''
+
+    case beam-skip-envelope
+      take payload
+
+      case options.canonical
+        back 'skip_envelope (0xE2) is forbidden in canonical mode'
+
+      case is-equal(bitwise-and(options.allowed-capabilities, 16), 0)
+        back 'skip_envelope capability disabled by peer'
+
+      firm inner-sink, make-byte-sink()
+      firm inner-failure, encode-beam-value-into(inner-sink, payload, tables, options, add(depth, 1), true)
+
+      case is-unequal(inner-failure, '')
+        back inner-failure
+
+      write-bytes(sink, serialize-beam-skip-envelope(finish-bytes(inner-sink)))
+      back ''
+
+# Encode a `beam-value` using `tables` and `options`.
+task encode-beam-value
+  take value, like beam-value
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  like beam-encode-result
+
+  firm sink, make-byte-sink()
+  firm failure, encode-beam-value-into(sink, value, tables, options, 0, false)
+
+  case is-unequal(failure, '')
+    back fail-encode(1, failure)
+
+  back
+    make beam-encode-result
+      bind valid, true
+      bind encoded, finish-bytes(sink)
+      bind error-code, 0
+      bind message, ''
+
+# Encode a `beam-value` under the strict Canonical Profile (`beam.md` Section 5).
+task encode-beam-canonical
+  take value, like beam-value
+  like beam-encode-result
+
+  back encode-beam-value(value, make-beam-table-state(), canonical-beam-codec-options())
+
+# Emit a `0xE1 shape_def_wrap` declaring a shape before encoding `wrapped-value`.
+task encode-beam-shape-wrapper
+  take field-names, like list, like text
+  take wrapped-value, like beam-value
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  like beam-encode-result
+
+  case options.canonical
+    back fail-encode(1, 'shape_def_wrap (0xE1) is forbidden in canonical mode')
+
+  case is-equal(bitwise-and(options.allowed-capabilities, 1), 0)
+    back fail-encode(1, 'Shapes capability disabled by peer')
+
+  case is-above(field-names.length, 256)
+    back fail-encode(4, 'Shape field count exceeds 256')
+
+  case has-duplicate-text(field-names)
+    back fail-encode(1, 'Shape forbids duplicate field names')
+
+  case is-minimum(tables.shapes.length, 4096)
+    back fail-encode(4, 'Shape table limit (4096) exceeded')
+
+  flex added-key-bytes, 0
+
+  walk field-names
+    take field-name
+    save added-key-bytes, add(added-key-bytes, bytes-length(from-text(field-name)))
+
+  case is-above(add(tables.shape-key-bytes, added-key-bytes), 1048576)
+    back fail-encode(4, 'Shape key byte limit (1 MiB) exceeded')
+
+  firm sink, make-byte-sink()
+  firm next-shape-identifier, tables.shapes.length
+
+  tables.shapes.push
+    make beam-shape-definition
+      bind shape-identifier, next-shape-identifier
+      bind field-names, field-names
+
+  save tables.shape-key-bytes, add(tables.shape-key-bytes, added-key-bytes)
+  write-u8(sink, 225)
+  write-u16-le(sink, field-names.length)
+
+  walk field-names
+    take field-name
+
+    firm token-failure, write-beam-text-token(sink, field-name, tables, options, false, true)
+
+    case is-unequal(token-failure, '')
+      back fail-encode(1, token-failure)
+
+  firm body-failure, encode-beam-value-into(sink, wrapped-value, tables, options, 1, false)
+
+  case is-unequal(body-failure, '')
+    back fail-encode(1, body-failure)
+
+  back
+    make beam-encode-result
+      bind valid, true
+      bind encoded, finish-bytes(sink)
+      bind error-code, 0
+      bind message, ''
+
+# ---- Value Decoding Helpers (Fail-Closed, 0x00..0xE2) ----
+
+task charge-value-budget, mark private
+  take budget, like beam-decode-budget
+  like boolean
+
+  save budget.value-count, add(budget.value-count, 1)
+  back is-maximum(budget.value-count, budget.maximum-total-values)
+
+task charge-materialized-bytes, mark private
+  take budget, like beam-decode-budget
+  take additional, like number
+  like boolean
+
+  save budget.materialized-bytes, add(budget.materialized-bytes, additional)
+  back is-maximum(budget.materialized-bytes, budget.maximum-materialized-bytes)
+
+task decode-strict-utf8-slice, mark private
+  take data, like bytes
+  take start, like number
+  take byte-length, like number
+  take limit, like number
+  take budget, like beam-decode-budget
+  like beam-text-token-result
+
+  case is-above(add(start, byte-length), limit)
+    back fail-text-token(start, 1, 'Truncated UTF-8 text payload')
+
+  case not(charge-materialized-bytes(budget, byte-length))
+    back fail-text-token(start, 4, 'Maximum materialized bytes per frame exceeded')
+
+  firm slice-bytes, bytes-slice(data, start, add(start, byte-length))
+  firm maybe-text, decode-utf8(slice-bytes)
+
+  sift maybe-text
+    case some
+      take value, name decoded-text
+      back
+        make beam-text-token-result
+          bind valid, true
+          bind text-value, decoded-text
+          bind next-offset, add(start, byte-length)
+          bind error-code, 0
+          bind message, ''
+    case none
+      back fail-text-token(start, 1, 'Invalid RFC 3629 UTF-8 byte sequence')
+
+# Decode a normative `key_token` / `name_token` (`0x50..0x6F`, `0xCE`, `0xCF`, `0xDA`, `0xDB`).
+# Explicitly forbids `0xD0` u32 keys and enforces the `skip_envelope` table-mutation ban on `0xDA`.
+task decode-beam-key-token, mark private
+  take data, like bytes
+  take offset, like number
+  take limit, like number
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  take budget, like beam-decode-budget
+  take inside-skip-envelope, like boolean
+  like beam-text-token-result
+
+  case is-minimum(offset, limit)
+    back fail-text-token(offset, 1, 'Truncated key token')
+
+  firm tag, read-u8(data, offset)
+  firm cursor, add(offset, 1)
+
+  fork
+    case and(is-minimum(tag, 80), is-maximum(tag, 111))
+      firm text-length, subtract(tag, 80)
+      back decode-strict-utf8-slice(data, cursor, text-length, limit, budget)
+
+    case is-equal(tag, 206)
+      case is-above(add(cursor, 1), limit)
+        back fail-text-token(cursor, 1, 'Truncated u8 key token length')
+
+      firm text-length, read-u8(data, cursor)
+
+      case and(options.canonical, is-maximum(text-length, 31))
+        back fail-text-token(offset, 1, 'Non-canonical text length tag')
+
+      back decode-strict-utf8-slice(data, add(cursor, 1), text-length, limit, budget)
+
+    case is-equal(tag, 207)
+      case is-above(add(cursor, 2), limit)
+        back fail-text-token(cursor, 1, 'Truncated u16 key token length')
+
+      firm text-length, read-u16-le(data, cursor)
+
+      case and(options.canonical, is-maximum(text-length, 255))
+        back fail-text-token(offset, 1, 'Non-canonical text length tag')
+
+      back decode-strict-utf8-slice(data, add(cursor, 2), text-length, limit, budget)
+
+    case is-equal(tag, 218)
+      case options.canonical
+        back fail-text-token(offset, 1, 'str_def (0xDA) is forbidden in canonical mode')
+
+      case inside-skip-envelope
+        back fail-text-token(offset, 1, 'Table mutation (str_def) forbidden inside skip_envelope')
+
+      case is-equal(bitwise-and(options.allowed-capabilities, 2), 0)
+        back fail-text-token(offset, 1, 'String interning capability disabled')
+
+      case is-above(add(cursor, 2), limit)
+        back fail-text-token(cursor, 1, 'Truncated str_def length')
+
+      firm text-length, read-u16-le(data, cursor)
+      firm text-result, decode-strict-utf8-slice(data, add(cursor, 2), text-length, limit, budget)
+
+      case not(text-result.valid)
+        back text-result
+
+      case is-minimum(tables.interned-strings.length, 16384)
+        back fail-text-token(offset, 4, 'String intern table entry limit exceeded')
+
+      case is-above(add(tables.interned-string-bytes, text-length), 1048576)
+        back fail-text-token(offset, 4, 'String intern table byte limit exceeded')
+
+      case is-above(add(budget.connection-state-bytes, text-length), budget.maximum-connection-state-bytes)
+        back fail-text-token(offset, 4, 'Connection state byte limit exceeded')
+
+      tables.interned-strings.push(text-result.text-value)
+      save tables.interned-string-bytes, add(tables.interned-string-bytes, text-length)
+      save budget.connection-state-bytes, add(budget.connection-state-bytes, text-length)
+      back text-result
+
+    case is-equal(tag, 219)
+      case options.canonical
+        back fail-text-token(offset, 1, 'str_ref (0xDB) is forbidden in canonical mode')
+
+      case is-equal(bitwise-and(options.allowed-capabilities, 2), 0)
+        back fail-text-token(offset, 1, 'String interning capability disabled')
+
+      case is-above(add(cursor, 2), limit)
+        back fail-text-token(cursor, 1, 'Truncated str_ref index')
+
+      firm intern-index, read-u16-le(data, cursor)
+
+      case is-minimum(intern-index, tables.interned-strings.length)
+        back fail-text-token(offset, 1, 'Unknown string intern identifier')
+
+      firm resolved, tables.interned-strings.get(intern-index)
+      firm resolved-bytes, bytes-length(from-text(resolved))
+
+      case not(charge-materialized-bytes(budget, resolved-bytes))
+        back fail-text-token(offset, 4, 'Maximum materialized bytes per frame exceeded')
+
+      back
+        make beam-text-token-result
+          bind valid, true
+          bind text-value, resolved
+          bind next-offset, add(cursor, 2)
+          bind error-code, 0
+          bind message, ''
+
+    miss
+      back fail-text-token(offset, 1, 'Forbidden key_token or name_token tag (only 0x50..0x6F, 0xCE, 0xCF, 0xDA, 0xDB allowed)')
+
+# O(1) cursor jump over a `0xE2 skip_envelope` without decoding its inner subtree.
+task skip-beam-envelope-fast
+  take data, like bytes
+  take offset, like number
+  take limit, like number
+  like beam-value-decode-result
+
+  case is-above(add(offset, 5), limit)
+    back fail-value-decode(offset, 1, 'Truncated skip_envelope header')
+
+  case is-unequal(read-u8(data, offset), 226)
+    back fail-value-decode(offset, 1, 'Expected 0xE2 skip_envelope tag')
+
+  firm inner-length, read-u32-le(data, add(offset, 1))
+  firm inner-start, add(offset, 5)
+  firm remaining, subtract(limit, inner-start)
+
+  case is-above(inner-length, remaining)
+    back fail-value-decode(offset, 1, 'skip_envelope byte_length exceeds remaining payload')
+
+  back
+    make beam-value-decode-result
+      bind valid, true
+      bind value, make beam-null
+      bind next-offset, add(inner-start, inner-length)
+      bind error-code, 0
+      bind message, ''
+
+# Register a shape definition from wire (`0xD8` / `0xE1`) and return next offset or error.
+task decode-and-register-shape, mark private
+  take data, like bytes
+  take cursor, like number
+  take limit, like number
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  take budget, like beam-decode-budget
+  take inside-skip-envelope, like boolean
+  like beam-text-token-result
+
+  case options.canonical
+    back fail-text-token(cursor, 1, 'Shape definition is forbidden in canonical mode')
+
+  case inside-skip-envelope
+    back fail-text-token(cursor, 1, 'Table mutation (shape_def) forbidden inside skip_envelope')
+
+  case is-equal(bitwise-and(options.allowed-capabilities, 1), 0)
+    back fail-text-token(cursor, 1, 'Shapes capability disabled')
+
+  case is-above(add(cursor, 2), limit)
+    back fail-text-token(cursor, 1, 'Truncated shape field_count')
+
+  firm field-count, read-u16-le(data, cursor)
+
+  case is-above(field-count, 256)
+    back fail-text-token(cursor, 4, 'Shape field_count exceeds 256')
+
+  case is-minimum(tables.shapes.length, 4096)
+    back fail-text-token(cursor, 4, 'Shape table entry limit (4096) exceeded')
+
+  flex position, add(cursor, 2)
+  flex field-names, like list, like text
+    make list
+  flex key-byte-total, 0
+  flex index, 0
+
+  walk case, is-below(index, field-count)
+    firm key-result, decode-beam-key-token(data, position, limit, tables, options, budget, inside-skip-envelope)
+
+    case not(key-result.valid)
+      back key-result
+
+    field-names.push(key-result.text-value)
+    save key-byte-total, add(key-byte-total, bytes-length(from-text(key-result.text-value)))
+    save position, key-result.next-offset
+    save index, add(index, 1)
+
+  case has-duplicate-text(field-names)
+    back fail-text-token(cursor, 1, 'Duplicate key in shape definition')
+
+  case is-above(add(tables.shape-key-bytes, key-byte-total), 1048576)
+    back fail-text-token(cursor, 4, 'Shape key byte limit (1 MiB) exceeded')
+
+  case is-above(add(budget.connection-state-bytes, key-byte-total), budget.maximum-connection-state-bytes)
+    back fail-text-token(cursor, 4, 'Connection state byte limit exceeded')
+
+  firm shape-identifier, tables.shapes.length
+
+  tables.shapes.push
+    make beam-shape-definition
+      bind shape-identifier, shape-identifier
+      bind field-names, field-names
+
+  save tables.shape-key-bytes, add(tables.shape-key-bytes, key-byte-total)
+  save budget.connection-state-bytes, add(budget.connection-state-bytes, key-byte-total)
+
+  back
+    make beam-text-token-result
+      bind valid, true
+      bind text-value, ''
+      bind next-offset, position
+      bind error-code, 0
+      bind message, ''
+
+task decode-beam-value-at, mark private
+  take data, like bytes
+  take offset, like number
+  take limit, like number
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  take budget, like beam-decode-budget
+  take depth, like number
+  take inside-skip-envelope, like boolean
+  like beam-value-decode-result
+
+  case is-above(depth, budget.maximum-nesting-depth)
+    back fail-value-decode(offset, 4, 'Maximum nesting depth (64) exceeded')
+
+  case not(charge-value-budget(budget))
+    back fail-value-decode(offset, 4, 'Maximum total values per frame exceeded')
+
+  case is-minimum(offset, limit)
+    back fail-value-decode(offset, 1, 'Unexpected end of beam value payload')
+
+  firm tag, read-u8(data, offset)
+  firm cursor, add(offset, 1)
+
+  # 0x00..0x3F: inline unsigned int 0..63
+  case is-maximum(tag, 63)
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-unsigned-from-number(tag)
+        bind next-offset, cursor
+        bind error-code, 0
+        bind message, ''
+
+  # 0x40..0x4F: inline negative int -1..-16
+  case is-maximum(tag, 79)
+    firm negative-value, subtract(0, add(subtract(tag, 64), 1))
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-signed-value(negative-value)
+        bind next-offset, cursor
+        bind error-code, 0
+        bind message, ''
+
+  # 0x50..0x6F: inline short UTF-8 text (0..31 bytes)
+  case is-maximum(tag, 111)
+    firm text-length, subtract(tag, 80)
+    firm text-result, decode-strict-utf8-slice(data, cursor, text-length, limit, budget)
+
+    case not(text-result.valid)
+      back fail-value-decode(offset, text-result.error-code, text-result.message)
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-text-value(text-result.text-value)
+        bind next-offset, text-result.next-offset
+        bind error-code, 0
+        bind message, ''
+
+  # 0x70..0x7F: inline short list (0..15 items)
+  case is-maximum(tag, 127)
+    firm item-count, subtract(tag, 112)
+    back decode-beam-list-items(data, cursor, limit, item-count, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  # 0x80..0x8F: inline short map (0..15 pairs)
+  case is-maximum(tag, 143)
+    firm pair-count, subtract(tag, 128)
+    back decode-beam-map-entries(data, cursor, limit, pair-count, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  # 0x90..0xBF: inline shape instance (0..47)
+  case is-maximum(tag, 191)
+    case options.canonical
+      back fail-value-decode(offset, 1, 'Inline shape reference is forbidden in canonical mode')
+
+    case is-equal(bitwise-and(options.allowed-capabilities, 1), 0)
+      back fail-value-decode(offset, 1, 'Shapes capability disabled')
+
+    firm shape-identifier, subtract(tag, 144)
+    back decode-beam-shape-instance(data, cursor, limit, shape-identifier, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  # 0xC0: null
+  case is-equal(tag, 192)
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, make beam-null
+        bind next-offset, cursor
+        bind error-code, 0
+        bind message, ''
+
+  # 0xC1 / 0xC2: false / true
+  case is-equal(tag, 193)
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-boolean-value(false)
+        bind next-offset, cursor
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 194)
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-boolean-value(true)
+        bind next-offset, cursor
+        bind error-code, 0
+        bind message, ''
+
+  # 0xC3..0xC6: unsigned u8 / u16 / u32 / u64
+  case is-equal(tag, 195)
+    case is-above(add(cursor, 1), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u8 value')
+
+    firm number-value, read-u8(data, cursor)
+
+    case and(options.canonical, is-maximum(number-value, 63))
+      back fail-value-decode(offset, 1, 'Non-canonical u8 (fits in inline fixint 0x00..0x3F)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-unsigned-from-number(number-value)
+        bind next-offset, add(cursor, 1)
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 196)
+    case is-above(add(cursor, 2), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u16 value')
+
+    firm number-value, read-u16-le(data, cursor)
+
+    case and(options.canonical, is-maximum(number-value, 255))
+      back fail-value-decode(offset, 1, 'Non-canonical u16 (fits in shorter width)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-unsigned-from-number(number-value)
+        bind next-offset, add(cursor, 2)
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 197)
+    case is-above(add(cursor, 4), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u32 value')
+
+    firm number-value, read-u32-le(data, cursor)
+
+    case and(options.canonical, is-maximum(number-value, 65535))
+      back fail-value-decode(offset, 1, 'Non-canonical u32 (fits in shorter width)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-unsigned-from-number(number-value)
+        bind next-offset, add(cursor, 4)
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 198)
+    case is-above(add(cursor, 8), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u64 value')
+
+    firm word-value, read-u64-le(data, cursor)
+
+    case and(options.canonical, is-equal(word-value.high, 0))
+      back fail-value-decode(offset, 1, 'Non-canonical u64 (fits in shorter width)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-unsigned-value(word-value)
+        bind next-offset, add(cursor, 8)
+        bind error-code, 0
+        bind message, ''
+
+  # 0xC7..0xCA: signed i8 / i16 / i32 / i64
+  case is-equal(tag, 199)
+    case is-above(add(cursor, 1), limit)
+      back fail-value-decode(cursor, 1, 'Truncated i8 value')
+
+    firm signed-number, read-i8(data, cursor)
+
+    case and(options.canonical, is-minimum(signed-number, -16))
+      back fail-value-decode(offset, 1, 'Non-canonical i8 (non-negative or fits in inline negative fixint)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-signed-value(signed-number)
+        bind next-offset, add(cursor, 1)
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 200)
+    case is-above(add(cursor, 2), limit)
+      back fail-value-decode(cursor, 1, 'Truncated i16 value')
+
+    firm signed-number, read-i16-le(data, cursor)
+
+    case and(options.canonical, is-minimum(signed-number, -128))
+      back fail-value-decode(offset, 1, 'Non-canonical i16 (non-negative or fits in shorter width)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-signed-value(signed-number)
+        bind next-offset, add(cursor, 2)
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 201)
+    case is-above(add(cursor, 4), limit)
+      back fail-value-decode(cursor, 1, 'Truncated i32 value')
+
+    firm signed-number, read-i32-le(data, cursor)
+
+    case and(options.canonical, is-minimum(signed-number, -32768))
+      back fail-value-decode(offset, 1, 'Non-canonical i32 (non-negative or fits in shorter width)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-signed-value(signed-number)
+        bind next-offset, add(cursor, 4)
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 202)
+    case is-above(add(cursor, 8), limit)
+      back fail-value-decode(cursor, 1, 'Truncated i64 value')
+
+    firm word-value, read-u64-le(data, cursor)
+    firm signed-number, word-64-to-signed-number(word-value)
+
+    case and(options.canonical, is-minimum(signed-number, -2147483648))
+      back fail-value-decode(offset, 1, 'Non-canonical i64 (non-negative or fits in shorter width)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-signed-value(signed-number)
+        bind next-offset, add(cursor, 8)
+        bind error-code, 0
+        bind message, ''
+
+  # 0xCB..0xCD: float f16 / f32 / f64
+  case is-equal(tag, 203)
+    case is-above(add(cursor, 2), limit)
+      back fail-value-decode(cursor, 1, 'Truncated f16 value')
+
+    firm bits-16, read-u16-le(data, cursor)
+
+    case options.canonical
+      case is-equal(bits-16, 32768)
+        back fail-value-decode(offset, 1, 'Canonical f16 forbids -0.0')
+
+      firm exponent-16, bitwise-and(unsigned-shift-right(bits-16, 10), 31)
+      firm mantissa-16, bitwise-and(bits-16, 1023)
+
+      case and(is-equal(exponent-16, 31), and(is-unequal(mantissa-16, 0), is-unequal(bits-16, 32256)))
+        back fail-value-decode(offset, 1, 'Canonical f16 requires quiet NaN 0x7E00')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-float-value(beam-f16-to-f64(bits-16))
+        bind next-offset, add(cursor, 2)
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 204)
+    case is-above(add(cursor, 4), limit)
+      back fail-value-decode(cursor, 1, 'Truncated f32 value')
+
+    firm bits-32, read-u32-le(data, cursor)
+    firm decoded-float, beam-f32-to-f64(bits-32)
+
+    case options.canonical
+      case is-equal(bits-32, 2147483648)
+        back fail-value-decode(offset, 1, 'Canonical f32 forbids -0.0')
+
+      case is-not-a-number(decoded-float)
+        back fail-value-decode(offset, 1, 'Canonical NaN must use f16 tag 0xCB 0x00 0x7E')
+
+      firm check-f16, beam-f64-words-to-f16-exact(float-high-word(decoded-float), float-low-word(decoded-float))
+
+      case is-minimum(check-f16, 0)
+        back fail-value-decode(offset, 1, 'Non-canonical f32 (fits losslessly in f16)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-float-value(decoded-float)
+        bind next-offset, add(cursor, 4)
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 205)
+    case is-above(add(cursor, 8), limit)
+      back fail-value-decode(cursor, 1, 'Truncated f64 value')
+
+    firm word, read-u64-le(data, cursor)
+    firm decoded-float, float-from-words(word.high, word.low)
+
+    case options.canonical
+      case and(is-equal(word.high, 2147483648), is-equal(word.low, 0))
+        back fail-value-decode(offset, 1, 'Canonical f64 forbids -0.0')
+
+      case is-not-a-number(decoded-float)
+        back fail-value-decode(offset, 1, 'Canonical NaN must use f16 tag 0xCB 0x00 0x7E')
+
+      firm check-f16, beam-f64-words-to-f16-exact(word.high, word.low)
+
+      case is-minimum(check-f16, 0)
+        back fail-value-decode(offset, 1, 'Non-canonical f64 (fits losslessly in f16)')
+
+      firm check-f32, beam-f64-words-to-f32-exact(word.high, word.low)
+
+      case is-minimum(check-f32, 0)
+        back fail-value-decode(offset, 1, 'Non-canonical f64 (fits losslessly in f32)')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-float-value(decoded-float)
+        bind next-offset, add(cursor, 8)
+        bind error-code, 0
+        bind message, ''
+
+  # 0xCE..0xD0: UTF-8 text (u8 / u16 / u32 len)
+  case is-equal(tag, 206)
+    case is-above(add(cursor, 1), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u8 text length')
+
+    firm text-length, read-u8(data, cursor)
+
+    case and(options.canonical, is-maximum(text-length, 31))
+      back fail-value-decode(offset, 1, 'Non-canonical u8 text length')
+
+    firm text-result, decode-strict-utf8-slice(data, add(cursor, 1), text-length, limit, budget)
+
+    case not(text-result.valid)
+      back fail-value-decode(offset, text-result.error-code, text-result.message)
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-text-value(text-result.text-value)
+        bind next-offset, text-result.next-offset
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 207)
+    case is-above(add(cursor, 2), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u16 text length')
+
+    firm text-length, read-u16-le(data, cursor)
+
+    case and(options.canonical, is-maximum(text-length, 255))
+      back fail-value-decode(offset, 1, 'Non-canonical u16 text length')
+
+    firm text-result, decode-strict-utf8-slice(data, add(cursor, 2), text-length, limit, budget)
+
+    case not(text-result.valid)
+      back fail-value-decode(offset, text-result.error-code, text-result.message)
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-text-value(text-result.text-value)
+        bind next-offset, text-result.next-offset
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(tag, 208)
+    case is-above(add(cursor, 4), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u32 text length')
+
+    firm text-length, read-u32-le(data, cursor)
+
+    case and(options.canonical, is-maximum(text-length, 65535))
+      back fail-value-decode(offset, 1, 'Non-canonical u32 text length')
+
+    firm text-result, decode-strict-utf8-slice(data, add(cursor, 4), text-length, limit, budget)
+
+    case not(text-result.valid)
+      back fail-value-decode(offset, text-result.error-code, text-result.message)
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-text-value(text-result.text-value)
+        bind next-offset, text-result.next-offset
+        bind error-code, 0
+        bind message, ''
+
+  # 0xD1..0xD3: raw bytes (u8 / u16 / u32 len)
+  case or(is-equal(tag, 209), or(is-equal(tag, 210), is-equal(tag, 211)))
+    flex byte-length, 0
+    flex body-start, cursor
+
+    fork
+      case is-equal(tag, 209)
+        case is-above(add(cursor, 1), limit)
+          back fail-value-decode(cursor, 1, 'Truncated u8 bytes length')
+
+        save byte-length, read-u8(data, cursor)
+        save body-start, add(cursor, 1)
+
+      case is-equal(tag, 210)
+        case is-above(add(cursor, 2), limit)
+          back fail-value-decode(cursor, 1, 'Truncated u16 bytes length')
+
+        save byte-length, read-u16-le(data, cursor)
+        save body-start, add(cursor, 2)
+
+        case and(options.canonical, is-maximum(byte-length, 255))
+          back fail-value-decode(offset, 1, 'Non-canonical u16 bytes length')
+
+      miss
+        case is-above(add(cursor, 4), limit)
+          back fail-value-decode(cursor, 1, 'Truncated u32 bytes length')
+
+        save byte-length, read-u32-le(data, cursor)
+        save body-start, add(cursor, 4)
+
+        case and(options.canonical, is-maximum(byte-length, 65535))
+          back fail-value-decode(offset, 1, 'Non-canonical u32 bytes length')
+
+    case is-above(add(body-start, byte-length), limit)
+      back fail-value-decode(body-start, 1, 'Truncated raw bytes payload')
+
+    case not(charge-materialized-bytes(budget, byte-length))
+      back fail-value-decode(offset, 4, 'Maximum materialized bytes per frame exceeded')
+
+    firm raw-slice, bytes-slice(data, body-start, add(body-start, byte-length))
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-bytes-value(raw-slice)
+        bind next-offset, add(body-start, byte-length)
+        bind error-code, 0
+        bind message, ''
+
+  # 0xD4..0xD5: list (u16 / u32 count)
+  case is-equal(tag, 212)
+    case is-above(add(cursor, 2), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u16 list count')
+
+    firm count, read-u16-le(data, cursor)
+
+    case and(options.canonical, is-maximum(count, 15))
+      back fail-value-decode(offset, 1, 'Non-canonical u16 list count')
+
+    back decode-beam-list-items(data, add(cursor, 2), limit, count, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  case is-equal(tag, 213)
+    case is-above(add(cursor, 4), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u32 list count')
+
+    firm count, read-u32-le(data, cursor)
+
+    case and(options.canonical, is-maximum(count, 65535))
+      back fail-value-decode(offset, 1, 'Non-canonical u32 list count')
+
+    back decode-beam-list-items(data, add(cursor, 4), limit, count, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  # 0xD6..0xD7: map (u16 / u32 count)
+  case is-equal(tag, 214)
+    case is-above(add(cursor, 2), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u16 map count')
+
+    firm count, read-u16-le(data, cursor)
+
+    case and(options.canonical, is-maximum(count, 15))
+      back fail-value-decode(offset, 1, 'Non-canonical u16 map count')
+
+    back decode-beam-map-entries(data, add(cursor, 2), limit, count, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  case is-equal(tag, 215)
+    case is-above(add(cursor, 4), limit)
+      back fail-value-decode(cursor, 1, 'Truncated u32 map count')
+
+    firm count, read-u32-le(data, cursor)
+
+    case and(options.canonical, is-maximum(count, 65535))
+      back fail-value-decode(offset, 1, 'Non-canonical u32 map count')
+
+    back decode-beam-map-entries(data, add(cursor, 4), limit, count, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  # 0xD8: shape_def (define shape + first instance)
+  case is-equal(tag, 216)
+    firm registered-identifier, tables.shapes.length
+    firm register-result, decode-and-register-shape(data, cursor, limit, tables, options, budget, inside-skip-envelope)
+
+    case not(register-result.valid)
+      back fail-value-decode(offset, register-result.error-code, register-result.message)
+
+    back decode-beam-shape-instance(data, register-result.next-offset, limit, registered-identifier, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  # 0xD9: shape_ref_u16
+  case is-equal(tag, 217)
+    case options.canonical
+      back fail-value-decode(offset, 1, 'shape_ref_u16 (0xD9) is forbidden in canonical mode')
+
+    case is-equal(bitwise-and(options.allowed-capabilities, 1), 0)
+      back fail-value-decode(offset, 1, 'Shapes capability disabled')
+
+    case is-above(add(cursor, 2), limit)
+      back fail-value-decode(cursor, 1, 'Truncated shape_ref_u16 identifier')
+
+    firm shape-identifier, read-u16-le(data, cursor)
+    back decode-beam-shape-instance(data, add(cursor, 2), limit, shape-identifier, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  # 0xDA: str_def / 0xDB: str_ref
+  case or(is-equal(tag, 218), is-equal(tag, 219))
+    firm token-result, decode-beam-key-token(data, offset, limit, tables, options, budget, inside-skip-envelope)
+
+    case not(token-result.valid)
+      back fail-value-decode(offset, token-result.error-code, token-result.message)
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-text-value(token-result.text-value)
+        bind next-offset, token-result.next-offset
+        bind error-code, 0
+        bind message, ''
+
+  # 0xDC: aligned typed_vec
+  case is-equal(tag, 220)
+    case is-equal(bitwise-and(options.allowed-capabilities, 8), 0)
+      back fail-value-decode(offset, 1, 'Aligned typed_vec capability disabled')
+
+    case is-above(add(cursor, 6), limit)
+      back fail-value-decode(cursor, 1, 'Truncated typed_vec header')
+
+    firm element-type, read-u8(data, cursor)
+    firm alignment-shift, read-u8(data, add(cursor, 1))
+    firm element-count, read-u32-le(data, add(cursor, 2))
+    firm element-size, beam-typed-vector-element-size(element-type)
+
+    case is-equal(element-size, 0)
+      back fail-value-decode(offset, 1, 'Invalid typed_vec element_type (must be 0..=10)')
+
+    case is-above(alignment-shift, 6)
+      back fail-value-decode(offset, 1, 'Invalid typed_vec align_shift (must be 0..=6)')
+
+    firm alignment, power-of-two-small(alignment-shift)
+
+    case is-below(alignment, element-size)
+      back fail-value-decode(offset, 1, 'typed_vec alignment smaller than element size')
+
+    case and(options.canonical, is-unequal(alignment-shift, beam-natural-alignment-shift(element-size)))
+      back fail-value-decode(offset, 1, 'Canonical typed_vec requires natural alignment')
+
+    firm header-end, add(cursor, 6)
+    firm relative-offset, subtract(header-end, budget.payload-origin)
+    firm aligned-relative, align-up-safe(relative-offset, alignment)
+    firm pad-length, subtract(aligned-relative, relative-offset)
+    firm elements-start, add(header-end, pad-length)
+
+    case is-above(elements-start, limit)
+      back fail-value-decode(header-end, 1, 'Truncated typed_vec alignment padding')
+
+    case not(are-bytes-zero(data, header-end, pad-length))
+      back fail-value-decode(header-end, 1, 'Non-zero alignment padding in typed_vec')
+
+    firm remaining, subtract(limit, elements-start)
+
+    # Checked division guard prevents element_count * element_size overflow.
+    case is-above(element-count, divide(remaining, element-size))
+      back fail-value-decode(elements-start, 1, 'typed_vec byte length exceeds remaining payload')
+
+    firm total-element-bytes, multiply(element-count, element-size)
+
+    case not(charge-materialized-bytes(budget, total-element-bytes))
+      back fail-value-decode(offset, 4, 'Maximum materialized bytes per frame exceeded')
+
+    firm raw-elements, bytes-slice(data, elements-start, add(elements-start, total-element-bytes))
+
+    case and(options.canonical, not(validate-typed-vector-canonical-floats(element-type, raw-elements)))
+      back fail-value-decode(elements-start, 1, 'Non-canonical float inside canonical typed_vec')
+
+    firm vector-value
+      make beam-typed-vector
+        bind element-type, element-type
+        bind alignment-shift, alignment-shift
+        bind element-count, element-count
+        bind raw-elements, raw-elements
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, vector-value
+        bind next-offset, add(elements-start, total-element-bytes)
+        bind error-code, 0
+        bind message, ''
+
+  # 0xDD: embedded slab_inline
+  case is-equal(tag, 221)
+    case is-equal(bitwise-and(options.allowed-capabilities, 4), 0)
+      back fail-value-decode(offset, 1, 'slab_inline capability disabled')
+
+    case is-above(add(cursor, 5), limit)
+      back fail-value-decode(cursor, 1, 'Truncated slab_inline header')
+
+    firm alignment-shift, read-u8(data, cursor)
+    firm slab-length, read-u32-le(data, add(cursor, 1))
+
+    case or(is-below(alignment-shift, 3), is-above(alignment-shift, 6))
+      back fail-value-decode(offset, 1, 'Invalid slab_inline align_shift (must be 3..=6)')
+
+    case and(options.canonical, is-unequal(alignment-shift, 6))
+      back fail-value-decode(offset, 1, 'Canonical slab_inline requires align_shift == 6 (64 B)')
+
+    firm alignment, power-of-two-small(alignment-shift)
+    firm header-end, add(cursor, 5)
+    firm relative-offset, subtract(header-end, budget.payload-origin)
+    firm aligned-relative, align-up-safe(relative-offset, alignment)
+    firm pad-length, subtract(aligned-relative, relative-offset)
+    firm slab-start, add(header-end, pad-length)
+
+    case is-above(slab-start, limit)
+      back fail-value-decode(header-end, 1, 'Truncated slab_inline alignment padding')
+
+    case not(are-bytes-zero(data, header-end, pad-length))
+      back fail-value-decode(header-end, 1, 'Non-zero alignment padding in slab_inline')
+
+    case is-above(slab-length, subtract(limit, slab-start))
+      back fail-value-decode(slab-start, 1, 'slab_inline exceeds remaining payload')
+
+    case not(charge-materialized-bytes(budget, slab-length))
+      back fail-value-decode(offset, 4, 'Maximum materialized bytes per frame exceeded')
+
+    firm slab-bytes, bytes-slice(data, slab-start, add(slab-start, slab-length))
+
+    case has-magic-4(slab-bytes, 0, 66, 69, 65, 77)
+      back fail-value-decode(slab-start, 1, 'Embedded slab_inline must not contain BEAM frames')
+
+    # If canonical and slab carries SLAB header (>= 8 B), enforce slab.flags.canonical == 1.
+    case and(options.canonical, and(is-minimum(slab-length, 8), has-magic-4(slab-bytes, 0, 83, 76, 65, 66)))
+      firm slab-flags, read-u16-le(slab-bytes, 6)
+
+      case is-equal(bitwise-and(slab-flags, 1), 0)
+        back fail-value-decode(slab-start, 1, 'Canonical slab_inline requires slab.flags.canonical == 1')
+
+    firm slab-value
+      make beam-slab-inline
+        bind alignment-shift, alignment-shift
+        bind slab-bytes, slab-bytes
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, slab-value
+        bind next-offset, add(slab-start, slab-length)
+        bind error-code, 0
+        bind message, ''
+
+  # 0xDE: numeric variant_id
+  case is-equal(tag, 222)
+    case is-above(add(cursor, 2), limit)
+      back fail-value-decode(cursor, 1, 'Truncated variant_id tag')
+
+    firm tag-identifier, read-u16-le(data, cursor)
+    firm payload-result, decode-beam-value-at(data, add(cursor, 2), limit, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+    case not(payload-result.valid)
+      back payload-result
+
+    firm variant-value
+      make beam-variant-identifier
+        bind tag-identifier, tag-identifier
+        bind payload, payload-result.value
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, variant-value
+        bind next-offset, payload-result.next-offset
+        bind error-code, 0
+        bind message, ''
+
+  # 0xDF: typed extension (`0=uuid16`, `1=timestamp_ns`, `2=duration_ns`, `3=h3_cell`, `4=decimal`)
+  case is-equal(tag, 223)
+    case is-minimum(cursor, limit)
+      back fail-value-decode(cursor, 1, 'Truncated extension kind')
+
+    firm extension-kind, read-u8(data, cursor)
+    firm body-start, add(cursor, 1)
+
+    fork
+      case is-equal(extension-kind, 0)
+        case is-above(add(body-start, 16), limit)
+          back fail-value-decode(body-start, 1, 'Truncated uuid16 extension')
+
+        firm uuid-value
+          make beam-uuid16
+            bind raw-bytes, bytes-slice(data, body-start, add(body-start, 16))
+
+        back
+          make beam-value-decode-result
+            bind valid, true
+            bind value, uuid-value
+            bind next-offset, add(body-start, 16)
+            bind error-code, 0
+            bind message, ''
+
+      case is-equal(extension-kind, 1)
+        case is-above(add(body-start, 8), limit)
+          back fail-value-decode(body-start, 1, 'Truncated timestamp_ns extension')
+
+        firm nanoseconds, word-64-to-signed-number(read-u64-le(data, body-start))
+        firm timestamp-value
+          make beam-timestamp
+            bind nanoseconds, nanoseconds
+
+        back
+          make beam-value-decode-result
+            bind valid, true
+            bind value, timestamp-value
+            bind next-offset, add(body-start, 8)
+            bind error-code, 0
+            bind message, ''
+
+      case is-equal(extension-kind, 2)
+        case is-above(add(body-start, 8), limit)
+          back fail-value-decode(body-start, 1, 'Truncated duration_ns extension')
+
+        firm nanoseconds, word-64-to-signed-number(read-u64-le(data, body-start))
+        firm duration-value
+          make beam-duration
+            bind nanoseconds, nanoseconds
+
+        back
+          make beam-value-decode-result
+            bind valid, true
+            bind value, duration-value
+            bind next-offset, add(body-start, 8)
+            bind error-code, 0
+            bind message, ''
+
+      case is-equal(extension-kind, 3)
+        case is-above(add(body-start, 8), limit)
+          back fail-value-decode(body-start, 1, 'Truncated h3_cell extension')
+
+        firm cell, read-u64-le(data, body-start)
+        firm cell-value
+          make beam-h3-cell
+            bind cell, cell
+
+        back
+          make beam-value-decode-result
+            bind valid, true
+            bind value, cell-value
+            bind next-offset, add(body-start, 8)
+            bind error-code, 0
+            bind message, ''
+
+      case is-equal(extension-kind, 4)
+        case is-above(add(body-start, 9), limit)
+          back fail-value-decode(body-start, 1, 'Truncated decimal extension')
+
+        firm mantissa, word-64-to-signed-number(read-u64-le(data, body-start))
+        firm scale, read-i8(data, add(body-start, 8))
+
+        case or(is-below(scale, -18), is-above(scale, 38))
+          back fail-value-decode(offset, 1, 'decimal scale outside normative range -18..=38')
+
+        case and(options.canonical, not(beam-decimal-is-canonical(mantissa, scale)))
+          back fail-value-decode(offset, 1, 'Non-canonical decimal representation (trailing zero or nonzero zero-scale)')
+
+        firm decimal-value
+          make beam-decimal
+            bind mantissa, mantissa
+            bind scale, scale
+
+        back
+          make beam-value-decode-result
+            bind valid, true
+            bind value, decimal-value
+            bind next-offset, add(body-start, 9)
+            bind error-code, 0
+            bind message, ''
+
+      miss
+        back fail-value-decode(offset, 1, 'Unknown beam extension kind (must be 0..=4)')
+
+  # 0xE0: named variant (`variant_named`)
+  case is-equal(tag, 224)
+    firm name-result, decode-beam-key-token(data, cursor, limit, tables, options, budget, inside-skip-envelope)
+
+    case not(name-result.valid)
+      back fail-value-decode(offset, name-result.error-code, name-result.message)
+
+    firm payload-result, decode-beam-value-at(data, name-result.next-offset, limit, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+    case not(payload-result.valid)
+      back payload-result
+
+    firm named-value
+      make beam-variant-named
+        bind variant-name, name-result.text-value
+        bind payload, payload-result.value
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, named-value
+        bind next-offset, payload-result.next-offset
+        bind error-code, 0
+        bind message, ''
+
+  # 0xE1: shape declare wrapper (`shape_def_wrap`)
+  case is-equal(tag, 225)
+    firm register-result, decode-and-register-shape(data, cursor, limit, tables, options, budget, inside-skip-envelope)
+
+    case not(register-result.valid)
+      back fail-value-decode(offset, register-result.error-code, register-result.message)
+
+    back decode-beam-value-at(data, register-result.next-offset, limit, tables, options, budget, add(depth, 1), inside-skip-envelope)
+
+  # 0xE2: O(1) skip_envelope with strict table-mutation ban
+  case is-equal(tag, 226)
+    case options.canonical
+      back fail-value-decode(offset, 1, 'skip_envelope (0xE2) is forbidden in canonical mode')
+
+    case is-equal(bitwise-and(options.allowed-capabilities, 16), 0)
+      back fail-value-decode(offset, 1, 'skip_envelope capability disabled')
+
+    case is-above(add(cursor, 4), limit)
+      back fail-value-decode(cursor, 1, 'Truncated skip_envelope byte_length')
+
+    firm inner-length, read-u32-le(data, cursor)
+    firm inner-start, add(cursor, 4)
+    firm remaining, subtract(limit, inner-start)
+
+    case is-above(inner-length, remaining)
+      back fail-value-decode(offset, 1, 'skip_envelope byte_length exceeds remaining payload')
+
+    firm inner-limit, add(inner-start, inner-length)
+    firm inner-result, decode-beam-value-at(data, inner-start, inner-limit, tables, options, budget, add(depth, 1), true)
+
+    case not(inner-result.valid)
+      back inner-result
+
+    case is-unequal(inner-result.next-offset, inner-limit)
+      back fail-value-decode(inner-result.next-offset, 1, 'skip_envelope inner value did not consume exact byte_length')
+
+    back
+      make beam-value-decode-result
+        bind valid, true
+        bind value, beam-skip-envelope-value(inner-result.value)
+        bind next-offset, inner-limit
+        bind error-code, 0
+        bind message, ''
+
+  # 0xE3..0xFF: reserved for v2 (fail closed)
+  back fail-value-decode(offset, 1, 'Reserved beam value tag (0xE3..0xFF) rejected')
+
+task decode-beam-list-items, mark private
+  take data, like bytes
+  take start, like number
+  take limit, like number
+  take count, like number
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  take budget, like beam-decode-budget
+  take depth, like number
+  take inside-skip-envelope, like boolean
+  like beam-value-decode-result
+
+  case is-above(count, subtract(limit, start))
+    back fail-value-decode(start, 1, 'Declared list count exceeds remaining payload bytes')
+
+  flex items, like list, like beam-value
+    make list
+  flex position, start
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm item-result, decode-beam-value-at(data, position, limit, tables, options, budget, depth, inside-skip-envelope)
+
+    case not(item-result.valid)
+      back item-result
+
+    items.push(item-result.value)
+    save position, item-result.next-offset
+    save index, add(index, 1)
+
+  back
+    make beam-value-decode-result
+      bind valid, true
+      bind value, beam-list-value(items)
+      bind next-offset, position
+      bind error-code, 0
+      bind message, ''
+
+task decode-beam-map-entries, mark private
+  take data, like bytes
+  take start, like number
+  take limit, like number
+  take count, like number
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  take budget, like beam-decode-budget
+  take depth, like number
+  take inside-skip-envelope, like boolean
+  like beam-value-decode-result
+
+  case is-above(count, divide(subtract(limit, start), 2))
+    back fail-value-decode(start, 1, 'Declared map count exceeds remaining payload bytes')
+
+  flex entries, like list, like beam-map-entry
+    make list
+  flex position, start
+  flex previous-key-bytes, allocate(0)
+  flex has-previous-key, false
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm key-result, decode-beam-value-at(data, position, limit, tables, options, budget, depth, inside-skip-envelope)
+
+    case not(key-result.valid)
+      back key-result
+
+    case options.canonical
+      flex key-text, ''
+      flex is-text-key, false
+
+      sift key-result.value
+        case beam-text
+          take value
+          save key-text, value
+          save is-text-key, true
+        miss
+          save is-text-key, false
+
+      case not(is-text-key)
+        back fail-value-decode(position, 1, 'Canonical map key must be UTF-8 text')
+
+      firm current-key-bytes, from-text(key-text)
+
+      case has-previous-key
+        case is-maximum(compare-bytes-lex(current-key-bytes, previous-key-bytes), 0)
+          back fail-value-decode(position, 1, 'Canonical map keys must be unique and strictly ascending by UTF-8 bytes')
+
+      save previous-key-bytes, current-key-bytes
+      save has-previous-key, true
+
+    firm value-result, decode-beam-value-at(data, key-result.next-offset, limit, tables, options, budget, depth, inside-skip-envelope)
+
+    case not(value-result.valid)
+      back value-result
+
+    entries.push
+      make beam-map-entry
+        bind key, key-result.value
+        bind value, value-result.value
+
+    save position, value-result.next-offset
+    save index, add(index, 1)
+
+  back
+    make beam-value-decode-result
+      bind valid, true
+      bind value, beam-map-value(entries)
+      bind next-offset, position
+      bind error-code, 0
+      bind message, ''
+
+task decode-beam-shape-instance, mark private
+  take data, like bytes
+  take start, like number
+  take limit, like number
+  take shape-identifier, like number
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  take budget, like beam-decode-budget
+  take depth, like number
+  take inside-skip-envelope, like boolean
+  like beam-value-decode-result
+
+  case is-minimum(shape-identifier, tables.shapes.length)
+    back fail-value-decode(start, 1, 'Unknown shape_id reference')
+
+  firm shape, tables.shapes.get(shape-identifier)
+  firm field-count, shape.field-names.length
+
+  # Charge materialized bytes for copied shape keys per beam.md Section 1.5.
+  flex copied-key-bytes, 0
+
+  walk shape.field-names
+    take field-name
+    save copied-key-bytes, add(copied-key-bytes, bytes-length(from-text(field-name)))
+
+  case not(charge-materialized-bytes(budget, copied-key-bytes))
+    back fail-value-decode(start, 4, 'Maximum materialized bytes per frame exceeded')
+
+  flex field-values, like list, like beam-value
+    make list
+  flex position, start
+  flex index, 0
+
+  walk case, is-below(index, field-count)
+    firm value-result, decode-beam-value-at(data, position, limit, tables, options, budget, depth, inside-skip-envelope)
+
+    case not(value-result.valid)
+      back value-result
+
+    field-values.push(value-result.value)
+    save position, value-result.next-offset
+    save index, add(index, 1)
+
+  firm record-value
+    make beam-record
+      bind shape-identifier, shape-identifier
+      bind field-names, shape.field-names
+      bind field-values, field-values
+
+  back
+    make beam-value-decode-result
+      bind valid, true
+      bind value, record-value
+      bind next-offset, position
+      bind error-code, 0
+      bind message, ''
+
+# Decode a single `beam-value` from `data[start..limit)` with full fail-closed validation.
+task decode-beam-value
+  take data, like bytes
+  take start, like number
+  take limit, like number
+  take tables, like beam-table-state
+  take options, like beam-codec-options
+  like beam-value-decode-result
+
+  firm budget
+    make beam-decode-budget
+      bind payload-origin, start
+      bind value-count, 0
+      bind materialized-bytes, 0
+      bind connection-state-bytes, add(tables.shape-key-bytes, tables.interned-string-bytes)
+      bind maximum-connection-state-bytes, 16777216
+      bind maximum-nesting-depth, options.maximum-nesting-depth
+      bind maximum-total-values, options.maximum-total-values
+      bind maximum-materialized-bytes, options.maximum-materialized-bytes
+
+  back decode-beam-value-at(data, start, limit, tables, options, budget, 0, false)
+
+# ---- Root Map / Error Frame Schema Validation ----
+
+# Verify `value` is a map or shape record with unique UTF-8 string keys (`headers`/`trailers`/`error`).
+task validate-unique-string-map-root, mark private
+  take value, like beam-value
+  like text
+
+  sift value
+    case beam-map
+      take entries
+
+      flex keys, like list, like text
+        make list
+
+      walk entries
+        take entry
+
+        sift entry.key
+          case beam-text
+            take value, name key-text
+            keys.push(key-text)
+          miss
+            back 'Frame root map requires UTF-8 string keys'
+
+      case has-duplicate-text(keys)
+        back 'Duplicate map key forbidden in headers, trailers, or error frame'
+
+      back ''
+
+    case beam-record
+      take field-names
+
+      case has-duplicate-text(field-names)
+        back 'Duplicate key forbidden in headers, trailers, or error frame'
+
+      back ''
+
+    miss
+      back 'Frame root value must be a map or shape record'
+
+task lookup-root-field, mark private
+  take root, like beam-value
+  take target-key, like text
+  like beam-value-decode-result
+
+  sift root
+    case beam-map
+      take entries
+
+      walk entries
+        take entry
+
+        sift entry.key
+          case beam-text
+            take value, name key-text
+
+            case is-equal(key-text, target-key)
+              back
+                make beam-value-decode-result
+                  bind valid, true
+                  bind value, entry.value
+                  bind next-offset, 0
+                  bind error-code, 0
+                  bind message, ''
+          miss
+            save target-key, target-key
+
+      back fail-value-decode(0, 1, 'Field not found')
+
+    case beam-record
+      take field-names
+      take field-values
+
+      flex index, 0
+
+      walk case, is-below(index, field-names.length)
+        case is-equal(field-names.get(index), target-key)
+          back
+            make beam-value-decode-result
+              bind valid, true
+              bind value, field-values.get(index)
+              bind next-offset, 0
+              bind error-code, 0
+              bind message, ''
+
+        save index, add(index, 1)
+
+      back fail-value-decode(0, 1, 'Field not found')
+
+    miss
+      back fail-value-decode(0, 1, 'Not a map or record')
+
+# Validate required `error` frame fields (`code`, `retryable`, `kind`, `message`, optional `field_path`).
+task validate-beam-error-schema, mark private
+  take root, like beam-value
+  like text
+
+  firm root-failure, validate-unique-string-map-root(root)
+
+  case is-unequal(root-failure, '')
+    back root-failure
+
+  firm code-field, lookup-root-field(root, 'code')
+
+  case not(code-field.valid)
+    back 'Error frame missing required field: code'
+
+  flex code-valid, false
+
+  sift code-field.value
+    case beam-unsigned
+      take value, name word
+
+      case is-equal(word.high, 0)
+        save code-valid, true
+    case beam-signed
+      take value, name signed-number
+
+      case and(is-minimum(signed-number, 0), is-maximum(signed-number, 4294967295))
+        save code-valid, true
+    miss
+      save code-valid, false
+
+  case not(code-valid)
+    back 'Error frame code must be an integer in 0..=2^32-1'
+
+  firm retryable-field, lookup-root-field(root, 'retryable')
+
+  case not(retryable-field.valid)
+    back 'Error frame missing required field: retryable'
+
+  flex retryable-valid, false
+
+  sift retryable-field.value
+    case beam-boolean
+      save retryable-valid, true
+    miss
+      save retryable-valid, false
+
+  case not(retryable-valid)
+    back 'Error frame retryable field must be boolean'
+
+  firm kind-field, lookup-root-field(root, 'kind')
+
+  case not(kind-field.valid)
+    back 'Error frame missing required field: kind'
+
+  flex kind-valid, false
+
+  sift kind-field.value
+    case beam-text
+      save kind-valid, true
+    miss
+      save kind-valid, false
+
+  case not(kind-valid)
+    back 'Error frame kind field must be text'
+
+  firm message-field, lookup-root-field(root, 'message')
+
+  case not(message-field.valid)
+    back 'Error frame missing required field: message'
+
+  flex message-valid, false
+
+  sift message-field.value
+    case beam-text
+      save message-valid, true
+    miss
+      save message-valid, false
+
+  case not(message-valid)
+    back 'Error frame message field must be text'
+
+  firm path-field, lookup-root-field(root, 'field_path')
+
+  case path-field.valid
+    flex path-valid, false
+
+    sift path-field.value
+      case beam-list
+        take items
+        save path-valid, true
+
+        walk items
+          take segment
+
+          sift segment
+            case beam-text
+              save path-valid, path-valid
+            miss
+              save path-valid, false
+      miss
+        save path-valid, false
+
+    case not(path-valid)
+      back 'Error frame optional field_path must be list<text>'
+
+  back ''
+
+# ---- Preamble Decode & Connection Application ----
+
+# Decode and validate the mandatory 16-byte `BEAM` stream preamble.
+task decode-beam-preamble
+  take data, like bytes
+  take offset, like number
+  like beam-preamble-decode-result
+
+  firm empty-preamble, make-beam-preamble(false, false, false, false, make-word-64(0, 0))
+
+  case is-below(bytes-length(data), add(offset, 16))
+    back
+      make beam-preamble-decode-result
+        bind valid, false
+        bind preamble, empty-preamble
+        bind next-offset, offset
+        bind error-code, 1
+        bind message, 'Truncated beam stream preamble (requires 16 bytes)'
+
+  # Magic ASCII 'BEAM' = [66, 69, 65, 77]
+  case not(has-magic-4(data, offset, 66, 69, 65, 77))
+    back
+      make beam-preamble-decode-result
+        bind valid, false
+        bind preamble, empty-preamble
+        bind next-offset, offset
+        bind error-code, 1
+        bind message, 'Invalid beam magic (expected BEAM)'
+
+  firm format-version, read-u16-le(data, add(offset, 4))
+
+  case is-unequal(format-version, 1)
+    back
+      make beam-preamble-decode-result
+        bind valid, false
+        bind preamble, empty-preamble
+        bind next-offset, offset
+        bind error-code, 1
+        bind message, 'Unsupported beam format_version (must be 1)'
+
+  firm stream-flags, read-u16-le(data, add(offset, 6))
+
+  case is-minimum(stream-flags, 16)
+    back
+      make beam-preamble-decode-result
+        bind valid, false
+        bind preamble, empty-preamble
+        bind next-offset, offset
+        bind error-code, 1
+        bind message, 'Reserved stream_flags bits 4..15 must be zero'
+
+  firm canonical-stream, is-unequal(bitwise-and(stream-flags, 1), 0)
+  firm has-schema-hash, is-unequal(bitwise-and(stream-flags, 2), 0)
+  firm single-shot-http, is-unequal(bitwise-and(stream-flags, 4), 0)
+  firm aligned-wire, is-unequal(bitwise-and(stream-flags, 8), 0)
+  firm schema-hash, read-u64-le(data, add(offset, 8))
+
+  case and(not(has-schema-hash), not(word-64-equal(schema-hash, make-word-64(0, 0))))
+    back
+      make beam-preamble-decode-result
+        bind valid, false
+        bind preamble, empty-preamble
+        bind next-offset, offset
+        bind error-code, 1
+        bind message, 'schema_hash must be 0 when has_schema_hash flag is 0'
+
+  back
+    make beam-preamble-decode-result
+      bind valid, true
+      bind preamble, make-beam-preamble(canonical-stream, has-schema-hash, single-shot-http, aligned-wire, schema-hash)
+      bind next-offset, add(offset, 16)
+      bind error-code, 0
+      bind message, ''
+
+# Apply a decoded `beam-preamble` to `connection`.
+task beam-connection-apply-preamble
+  take connection, like beam-connection-state
+  take preamble, like beam-preamble
+
+  save connection.canonical-stream, preamble.canonical-stream
+  save connection.has-schema-hash, preamble.has-schema-hash
+  save connection.single-shot-http, preamble.single-shot-http
+  save connection.aligned-wire, preamble.aligned-wire
+  save connection.schema-hash, preamble.schema-hash
+
+# ---- RFC 9113-Grade O(1) Stream Lifecycle & Tombstone Helpers ----
+
+task find-active-stream-index, mark private
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, connection.active-streams.length)
+    case is-equal(connection.active-streams.get(index).stream-identifier, stream-identifier)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task find-reset-tombstone-index, mark private
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, connection.reset-sent-tombstones.length)
+    case is-equal(connection.reset-sent-tombstones.get(index).stream-identifier, stream-identifier)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task table-tracked-bytes, mark private
+  take tables, like beam-table-state
+  like number
+
+  back add(tables.shape-key-bytes, tables.interned-string-bytes)
+
+task clear-table-state, mark private
+  take connection, like beam-connection-state
+  take tables, like beam-table-state
+
+  firm freed, table-tracked-bytes(tables)
+
+  case is-minimum(connection.connection-state-bytes, freed)
+    save connection.connection-state-bytes, subtract(connection.connection-state-bytes, freed)
+
+  flex empty-shapes, like list, like beam-shape-definition
+    make list
+  flex empty-strings, like list, like text
+    make list
+
+  save tables.shapes, empty-shapes
+  save tables.shape-key-bytes, 0
+  save tables.interned-strings, empty-strings
+  save tables.interned-string-bytes, 0
+
+task remove-active-stream, mark private
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+
+  flex retained, like list, like beam-stream-entry
+    make list
+
+  walk connection.active-streams
+    take entry
+
+    fork
+      case is-equal(entry.stream-identifier, stream-identifier)
+        clear-table-state(connection, entry.inbound-tables)
+        clear-table-state(connection, entry.outbound-tables)
+      miss
+        retained.push(entry)
+
+  save connection.active-streams, retained
+
+task remove-reset-tombstone, mark private
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+
+  flex retained, like list, like beam-reset-tombstone
+    make list
+
+  walk connection.reset-sent-tombstones
+    take item
+
+    case is-unequal(item.stream-identifier, stream-identifier)
+      retained.push(item)
+
+  save connection.reset-sent-tombstones, retained
+
+task maximum-reset-tombstone-cap, mark private
+  take connection, like beam-connection-state
+  like number
+
+  firm doubled, multiply(connection.maximum-concurrent-streams, 2)
+
+  case is-above(doubled, 64)
+    back doubled
+
+  back 64
+
+# Locally send `error(stream_id > 0)`: free all stream tables immediately and install a
+# bounded `reset_sent` tombstone if the remote half was still open (`beam.md` Section 3.1).
+# Returns `true` on success, or `false` if `max_reset_tombstones` was exceeded (`FLOW_CONTROL_ERROR`).
+task beam-connection-send-local-error
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+  like boolean
+
+  firm active-index, find-active-stream-index(connection, stream-identifier)
+
+  case is-below(active-index, 0)
+    back true
+
+  firm entry, connection.active-streams.get(active-index)
+  firm remote-still-open, not(entry.remote-closed)
+
+  remove-active-stream(connection, stream-identifier)
+
+  case not(remote-still-open)
+    back true
+
+  case is-minimum(find-reset-tombstone-index(connection, stream-identifier), 0)
+    back true
+
+  case is-minimum(connection.reset-sent-tombstones.length, maximum-reset-tombstone-cap(connection))
+    save connection.connection-closed, true
+    back false
+
+  connection.reset-sent-tombstones.push
+    make beam-reset-tombstone
+      bind stream-identifier, stream-identifier
+      bind barrier-nonce, make-word-64(0, 0)
+      bind has-barrier, false
+
+  back true
+
+# Record an outbound `ping` nonce sent AFTER prior local `error` frames.
+# Tags any untagged `reset_sent` tombstones with this barrier nonce so ONLY this `ping`'s
+# matching `pong` (never an earlier in-flight `ping`'s `pong`) retires those tombstones.
+task beam-connection-record-ping-sent
+  take connection, like beam-connection-state
+  take nonce, like word-64
+
+  connection.pending-ping-nonces.push(nonce)
+
+  walk connection.reset-sent-tombstones
+    take tombstone
+
+    case not(tombstone.has-barrier)
+      save tombstone.barrier-nonce, nonce
+      save tombstone.has-barrier, true
+
+task retire-tombstones-for-pong, mark private
+  take connection, like beam-connection-state
+  take pong-nonce, like word-64
+
+  flex retained, like list, like beam-reset-tombstone
+    make list
+
+  walk connection.reset-sent-tombstones
+    take tombstone
+
+    case not(and(tombstone.has-barrier, word-64-equal(tombstone.barrier-nonce, pong-nonce)))
+      retained.push(tombstone)
+
+  save connection.reset-sent-tombstones, retained
+
+task get-parity-watermark, mark private
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+  like number
+
+  case is-equal(bitwise-and(stream-identifier, 1), 1)
+    back connection.last-client-stream-identifier
+
+  back connection.last-server-stream-identifier
+
+task advance-parity-watermark, mark private
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+
+  fork
+    case is-equal(bitwise-and(stream-identifier, 1), 1)
+      save connection.last-client-stream-identifier, stream-identifier
+    miss
+      save connection.last-server-stream-identifier, stream-identifier
+
+task has-valid-remote-initiator-parity, mark private
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+  like boolean
+
+  firm is-odd, is-equal(bitwise-and(stream-identifier, 1), 1)
+
+  fork
+    case connection.is-server
+      back is-odd
+    miss
+      back not(is-odd)
+
+task open-active-stream, mark private
+  take connection, like beam-connection-state
+  take stream-identifier, like number
+  like beam-stream-entry
+
+  flex empty-blobs, like list, like beam-blob-tracker
+    make list
+
+  firm entry
+    make beam-stream-entry
+      bind stream-identifier, stream-identifier
+      bind local-closed, false
+      bind remote-closed, false
+      bind inbound-tables, make-beam-table-state()
+      bind outbound-tables, make-beam-table-state()
+      bind inbound-credit-bytes, connection.initial-credit-bytes
+      bind inbound-credit-items, connection.initial-credit-items
+      bind outbound-credit-bytes, connection.initial-credit-bytes
+      bind outbound-credit-items, connection.initial-credit-items
+      bind blobs, empty-blobs
+
+  connection.active-streams.push(entry)
+  back entry
+
+task ensure-single-shot-stream, mark private
+  take connection, like beam-connection-state
+  like beam-stream-entry
+
+  firm existing-index, find-active-stream-index(connection, 0)
+
+  case is-minimum(existing-index, 0)
+    back connection.active-streams.get(existing-index)
+
+  back open-active-stream(connection, 0)
+
+# ---- Blob Contiguous Offset & Cap Enforcement ----
+
+task track-blob-chunk, mark private
+  take stream-entry, like beam-stream-entry
+  take blob-header, like beam-blob-header
+  take raw-length, like number
+  like text
+
+  # max_blob_bytes = 256 MiB (268435456)
+  firm maximum-blob-word, word-64-from-number(268435456)
+  firm chunk-length-word, word-64-from-number(raw-length)
+  firm next-offset-word, word-64-add(blob-header.chunk-offset, chunk-length-word)
+
+  case is-below(word-64-compare(next-offset-word, blob-header.chunk-offset), 0)
+    back 'Blob chunk_offset addition overflow'
+
+  case is-above(word-64-compare(next-offset-word, maximum-blob-word), 0)
+    back 'Blob exceeds maximum 256 MiB per blob_id'
+
+  flex index, 0
+
+  walk case, is-below(index, stream-entry.blobs.length)
+    firm tracker, stream-entry.blobs.get(index)
+
+    case is-equal(tracker.blob-identifier, blob-header.blob-identifier)
+      case not(word-64-equal(tracker.expected-offset, blob-header.chunk-offset))
+        back 'Non-contiguous blob chunk_offset'
+
+      save tracker.expected-offset, next-offset-word
+      back ''
+
+    save index, add(index, 1)
+
+  case not(word-64-equal(blob-header.chunk-offset, make-word-64(0, 0)))
+    back 'Initial blob chunk must start at chunk_offset 0'
+
+  case is-minimum(stream-entry.blobs.length, 64)
+    back 'Maximum active blobs per stream (64) exceeded'
+
+  stream-entry.blobs.push
+    make beam-blob-tracker
+      bind blob-identifier, blob-header.blob-identifier
+      bind expected-offset, next-offset-word
+
+  back ''
+
+# ---- Frame Encoder ----
+
+# Encode one `beam-frame` into wire bytes using declarative `lace`, optional Zstd,
+# optional XXH64 checksum, and optional 16-byte `aligned_wire` zero padding.
+task encode-beam-frame
+  take frame, like beam-frame
+  take connection, like beam-connection-state
+  take use-shapes, like boolean
+  take use-interning, like boolean
+  like beam-encode-result
+
+  firm header, frame.header
+  firm kind, header.frame-kind
+
+  case or(is-below(kind, 0), is-above(kind, 7))
+    back fail-encode(1, 'Invalid beam frame_kind (must be 0..=7)')
+
+  case or(is-below(header.stream-identifier, 0), is-minimum(header.stream-identifier, 2147483648))
+    back fail-encode(1, 'Invalid beam stream_id (must fit in 31 bits)')
+
+  # CRIME / BREACH guard on outbound headers & trailers.
+  case and(header.zstd-compressed, or(is-equal(kind, 1), is-equal(kind, 4)))
+    back fail-encode(1, 'zstd_compressed is forbidden on headers and trailers frames')
+
+  # Control frames forbid compression, end_stream, canonical, resets_tables.
+  case or(is-equal(kind, 0), or(is-equal(kind, 6), is-equal(kind, 7)))
+    case or(header.end-stream, or(header.zstd-compressed, or(header.canonical, header.resets-tables)))
+      back fail-encode(1, 'Control frame forbids end_stream, zstd_compressed, canonical, and resets_tables flags')
+
+  flex outbound-tables, make-beam-table-state()
+  firm active-index, find-active-stream-index(connection, header.stream-identifier)
+
+  fork
+    case is-minimum(active-index, 0)
+      save outbound-tables, connection.active-streams.get(active-index).outbound-tables
+    miss
+      case or(is-equal(kind, 1), or(is-equal(kind, 2), is-equal(kind, 3)))
+        firm opened, open-active-stream(connection, header.stream-identifier)
+        save outbound-tables, opened.outbound-tables
+
+  case header.resets-tables
+    clear-table-state(connection, outbound-tables)
+
+  firm effective-canonical, or(header.canonical, connection.canonical-stream)
+  firm value-options
+    make beam-codec-options
+      bind canonical, effective-canonical
+      bind use-shapes, use-shapes
+      bind use-interning, use-interning
+      bind allowed-capabilities, connection.remote-capabilities.low
+      bind maximum-nesting-depth, connection.maximum-nesting-depth
+      bind maximum-total-values, connection.maximum-total-values
+      bind maximum-materialized-bytes, connection.maximum-materialized-bytes
+
+  flex raw-payload, allocate(0)
+
+  sift frame.payload
+    case beam-frame-hello
+      take hello
+      save raw-payload, encode-beam-hello-payload(hello)
+      save connection.hello-sent, true
+
+    case beam-frame-headers
+      take value
+
+      firm root-failure, validate-unique-string-map-root(value)
+
+      case is-unequal(root-failure, '')
+        back fail-encode(1, root-failure)
+
+      firm encoded-value, encode-beam-value(value, outbound-tables, value-options)
+
+      case not(encoded-value.valid)
+        back encoded-value
+
+      save raw-payload, encoded-value.encoded
+
+    case beam-frame-data
+      take value
+
+      firm encoded-value, encode-beam-value(value, outbound-tables, value-options)
+
+      case not(encoded-value.valid)
+        back encoded-value
+
+      save raw-payload, encoded-value.encoded
+
+    case beam-frame-blob
+      take blob-header
+      take chunk-data
+
+      save raw-payload, encode-beam-blob-payload(blob-header, chunk-data)
+
+    case beam-frame-trailers
+      take value
+
+      case not(header.end-stream)
+        back fail-encode(1, 'Trailers frame requires end_stream == 1')
+
+      firm root-failure, validate-unique-string-map-root(value)
+
+      case is-unequal(root-failure, '')
+        back fail-encode(1, root-failure)
+
+      firm encoded-value, encode-beam-value(value, outbound-tables, value-options)
+
+      case not(encoded-value.valid)
+        back encoded-value
+
+      save raw-payload, encoded-value.encoded
+
+    case beam-frame-error
+      take value
+
+      firm schema-failure, validate-beam-error-schema(value)
+
+      case is-unequal(schema-failure, '')
+        back fail-encode(1, schema-failure)
+
+      firm encoded-value, encode-beam-value(value, outbound-tables, value-options)
+
+      case not(encoded-value.valid)
+        back encoded-value
+
+      save raw-payload, encoded-value.encoded
+
+    case beam-frame-credit
+      take credit
+
+      case and(is-equal(credit.additional-bytes, 0), is-equal(credit.additional-items, 0))
+        back fail-encode(5, 'Credit frame must specify positive bytes or items')
+
+      save raw-payload, encode-beam-credit-payload(credit)
+
+    case beam-frame-ping
+      take ping
+
+      save raw-payload, encode-beam-ping-payload(ping)
+
+    case beam-frame-raw
+      take raw-payload, name verbatim
+      save raw-payload, verbatim
+
+  flex stored-payload, raw-payload
+  flex uncompressed-length, 0
+
+  case header.zstd-compressed
+    save uncompressed-length, bytes-length(raw-payload)
+    save stored-payload, compress-zstd-canonical(raw-payload)
+
+  firm effective-header
+    make beam-frame-header
+      bind frame-kind, header.frame-kind
+      bind end-stream, header.end-stream
+      bind zstd-compressed, header.zstd-compressed
+      bind has-checksum, header.has-checksum
+      bind canonical, effective-canonical
+      bind resets-tables, header.resets-tables
+      bind stream-identifier, header.stream-identifier
+      bind payload-length, bytes-length(stored-payload)
+      bind uncompressed-length, uncompressed-length
+
+  firm wire-bytes, encode-beam-frame-wire-bytes(effective-header, stored-payload, connection.aligned-wire)
+
+  back
+    make beam-encode-result
+      bind valid, true
+      bind encoded, wire-bytes
+      bind error-code, 0
+      bind message, ''
+
+# ---- Frame Decoder & Full RFC 9113-Grade Connection State Machine ----
+
+# Decode one wire frame from `data[offset..limit)` and apply all `beam.md` Section 3 invariants.
+task decode-beam-frame
+  take data, like bytes
+  take offset, like number
+  take limit, like number
+  take connection, like beam-connection-state
+  like beam-frame-decode-result
+
+  case connection.connection-closed
+    back fail-frame-decode(offset, 1, 'Connection is already closed')
+
+  case is-above(add(offset, 16), limit)
+    back fail-frame-decode(offset, 1, 'Truncated 16-byte beam frame header')
+
+  firm frame-kind, read-u8(data, offset)
+  firm frame-flags, read-u8(data, add(offset, 1))
+  firm header-reserved, read-u16-le(data, add(offset, 2))
+  firm raw-stream-identifier, read-u32-le(data, add(offset, 4))
+  firm payload-length, read-u32-le(data, add(offset, 8))
+  firm uncompressed-length, read-u32-le(data, add(offset, 12))
+
+  # 1. Fixed frame header invariants (checked even on closed/reset_sent streams).
+  case is-minimum(frame-kind, 8)
+    back fail-frame-decode(offset, 1, 'Unknown beam frame_kind (>= 8)')
+
+  case is-minimum(frame-flags, 32)
+    back fail-frame-decode(offset, 1, 'Reserved frame_flags bits 5..7 must be zero')
+
+  case is-unequal(header-reserved, 0)
+    back fail-frame-decode(offset, 1, 'Frame header reserved field must be zero')
+
+  case is-minimum(raw-stream-identifier, 2147483648)
+    back fail-frame-decode(offset, 1, 'Frame header stream_id bit 31 must be zero')
+
+  firm end-stream, is-unequal(bitwise-and(frame-flags, 1), 0)
+  firm zstd-compressed, is-unequal(bitwise-and(frame-flags, 2), 0)
+  firm has-checksum, is-unequal(bitwise-and(frame-flags, 4), 0)
+  firm canonical-flag, is-unequal(bitwise-and(frame-flags, 8), 0)
+  firm resets-tables, is-unequal(bitwise-and(frame-flags, 16), 0)
+
+  # Pre-allocation payload_length & uncompressed_length cap checks.
+  case is-above(payload-length, connection.maximum-frame-bytes)
+    back fail-frame-decode(offset, 4, 'Frame payload_length exceeds max_frame_bytes')
+
+  fork
+    case zstd-compressed
+      case or(is-equal(payload-length, 0), is-equal(uncompressed-length, 0))
+        back fail-frame-decode(offset, 1, 'Compressed frame requires payload_length > 0 and uncompressed_length > 0')
+
+      case is-above(uncompressed-length, connection.maximum-frame-bytes)
+        back fail-frame-decode(offset, 4, 'Frame uncompressed_length exceeds max_frame_bytes')
+    miss
+      case is-unequal(uncompressed-length, 0)
+        back fail-frame-decode(offset, 1, 'Uncompressed frame must set uncompressed_length == 0')
+
+  # Exact framing bounds, optional XXH64 checksum, and optional 16-byte aligned_wire zero pad.
+  firm payload-start, add(offset, 16)
+  firm payload-end, add(payload-start, payload-length)
+
+  case is-above(payload-end, limit)
+    back fail-frame-decode(payload-start, 1, 'Truncated beam frame payload')
+
+  flex frame-end, payload-end
+  flex trailer-checksum, make-word-64(0, 0)
+
+  case has-checksum
+    case is-above(add(payload-end, 8), limit)
+      back fail-frame-decode(payload-end, 1, 'Truncated 8-byte XXH64 frame checksum')
+
+    save trailer-checksum, read-u64-le(data, payload-end)
+    firm computed-checksum, compute-xxh64(bytes-slice(data, offset, payload-end))
+
+    case not(word-64-equal(computed-checksum, trailer-checksum))
+      back fail-frame-decode(payload-end, 1, 'Frame XXH64 checksum mismatch')
+
+    save frame-end, add(payload-end, 8)
+
+  flex next-offset, frame-end
+
+  case connection.aligned-wire
+    firm frame-bytes-before-pad, subtract(frame-end, offset)
+    firm padded-frame-bytes, align-up-safe(frame-bytes-before-pad, 16)
+    firm pad-length, subtract(padded-frame-bytes, frame-bytes-before-pad)
+
+    case is-above(add(frame-end, pad-length), limit)
+      back fail-frame-decode(frame-end, 1, 'Truncated aligned_wire zero padding')
+
+    case not(are-bytes-zero(data, frame-end, pad-length))
+      back fail-frame-decode(frame-end, 1, 'Non-zero aligned_wire padding bytes')
+
+    save next-offset, add(frame-end, pad-length)
+
+  firm header
+    make beam-frame-header
+      bind frame-kind, frame-kind
+      bind end-stream, end-stream
+      bind zstd-compressed, zstd-compressed
+      bind has-checksum, has-checksum
+      bind canonical, canonical-flag
+      bind resets-tables, resets-tables
+      bind stream-identifier, raw-stream-identifier
+      bind payload-length, payload-length
+      bind uncompressed-length, uncompressed-length
+
+  firm stored-payload, bytes-slice(data, payload-start, payload-end)
+
+  flex decoded-length, payload-length
+
+  case zstd-compressed
+    save decoded-length, uncompressed-length
+
+  # 2. CRIME / BREACH guard: reject zstd_compressed on headers (1) and trailers (4).
+  case and(zstd-compressed, or(is-equal(frame-kind, 1), is-equal(frame-kind, 4)))
+    back fail-frame-decode(offset, 1, 'CRIME/BREACH guard: zstd_compressed forbidden on headers and trailers')
+
+  # 3. canonical_stream enforcement on headers(1), data(2), trailers(4), error(5).
+  case and(connection.canonical-stream, or(is-equal(frame-kind, 1), or(is-equal(frame-kind, 2), or(is-equal(frame-kind, 4), is-equal(frame-kind, 5)))))
+    case not(canonical-flag)
+      back fail-frame-decode(offset, 1, 'canonical_stream requires frame_flags.canonical == 1')
+
+  # 4. single_shot_http vs persistent multiplexed mode rules.
+  fork
+    case connection.single-shot-http
+      case connection.single-shot-ended
+        back fail-frame-decode(offset, 1, 'single_shot_http forbids any frame after end_stream == 1')
+
+      case is-unequal(raw-stream-identifier, 0)
+        back fail-frame-decode(offset, 1, 'single_shot_http requires stream_id == 0 on all frames')
+
+      case or(is-equal(frame-kind, 0), or(is-equal(frame-kind, 6), is-equal(frame-kind, 7)))
+        back fail-frame-decode(offset, 1, 'single_shot_http forbids hello, credit, and ping frames')
+
+    miss
+      case not(connection.hello-received)
+        case is-unequal(frame-kind, 0)
+          back fail-frame-decode(offset, 1, 'Frame 0 must be hello on persistent stream (single_shot_http == 0)')
+
+      case and(is-equal(raw-stream-identifier, 0), or(is-equal(frame-kind, 1), or(is-equal(frame-kind, 2), or(is-equal(frame-kind, 3), is-equal(frame-kind, 4)))))
+        back fail-frame-decode(offset, 1, 'Persistent stream forbids headers, data, blob, and trailers on stream_id == 0')
+
+  # 5. Control frames: hello (0) and ping (7).
+  case is-equal(frame-kind, 0)
+    case connection.hello-received
+      back fail-frame-decode(offset, 1, 'Duplicate hello frame rejected')
+
+    case is-unequal(raw-stream-identifier, 0)
+      back fail-frame-decode(offset, 1, 'hello frame must use stream_id == 0')
+
+    case or(end-stream, or(zstd-compressed, or(canonical-flag, resets-tables)))
+      back fail-frame-decode(offset, 1, 'hello frame forbids end_stream, zstd_compressed, canonical, and resets_tables')
+
+    case is-unequal(payload-length, 28)
+      back fail-frame-decode(offset, 1, 'hello frame payload must be exactly 28 bytes')
+
+    firm capabilities, read-u64-le(stored-payload, 0)
+    firm maximum-frame-bytes, read-u32-le(stored-payload, 8)
+    firm initial-credit-bytes, read-u32-le(stored-payload, 12)
+    firm initial-credit-items, read-u32-le(stored-payload, 16)
+    firm maximum-concurrent-streams, read-u32-le(stored-payload, 20)
+    firm zstd-dictionary-identifier, read-u32-le(stored-payload, 24)
+
+    case or(is-unequal(capabilities.high, 0), is-minimum(capabilities.low, 32))
+      back fail-frame-decode(offset, 1, 'hello capabilities reserved bits 5..63 must be zero')
+
+    case or(is-below(maximum-frame-bytes, 1024), is-above(maximum-frame-bytes, 16777216))
+      back fail-frame-decode(offset, 1, 'hello max_frame_bytes outside 1024..=16777216')
+
+    case or(is-above(initial-credit-bytes, 2147483647), is-above(initial-credit-items, 2147483647))
+      back fail-frame-decode(offset, 5, 'hello initial credit exceeds 2^31 - 1')
+
+    case or(is-below(maximum-concurrent-streams, 1), is-above(maximum-concurrent-streams, 128))
+      back fail-frame-decode(offset, 1, 'hello max_concurrent_streams outside 1..=128')
+
+    case is-unequal(zstd-dictionary-identifier, connection.accepted-zstd-dictionary-identifier)
+      back fail-frame-decode(offset, 3, 'Unknown hello zstd_dict_id (UNKNOWN_DICT)')
+
+    save connection.hello-received, true
+    save connection.remote-capabilities, capabilities
+    save connection.remote-zstd-dictionary-identifier, zstd-dictionary-identifier
+
+    case is-below(maximum-frame-bytes, connection.maximum-frame-bytes)
+      save connection.maximum-frame-bytes, maximum-frame-bytes
+
+    case is-below(maximum-concurrent-streams, connection.maximum-concurrent-streams)
+      save connection.maximum-concurrent-streams, maximum-concurrent-streams
+
+    save connection.initial-credit-bytes, initial-credit-bytes
+    save connection.initial-credit-items, initial-credit-items
+    save connection.connection-inbound-credit-bytes, initial-credit-bytes
+    save connection.connection-inbound-credit-items, initial-credit-items
+
+    firm hello-payload
+      make beam-hello-payload
+        bind capabilities, capabilities
+        bind maximum-frame-bytes, maximum-frame-bytes
+        bind initial-credit-bytes, initial-credit-bytes
+        bind initial-credit-items, initial-credit-items
+        bind maximum-concurrent-streams, maximum-concurrent-streams
+        bind zstd-dictionary-identifier, zstd-dictionary-identifier
+
+    firm hello-frame-payload
+      make beam-frame-hello
+        bind hello, hello-payload
+
+    firm decoded-frame
+      make beam-frame
+        bind header, header
+        bind payload, hello-frame-payload
+        bind checksum, trailer-checksum
+
+    back
+      make beam-frame-decode-result
+        bind valid, true
+        bind ignored, false
+        bind frame, decoded-frame
+        bind next-offset, next-offset
+        bind error-code, 0
+        bind message, ''
+
+  case is-equal(frame-kind, 7)
+    case is-unequal(raw-stream-identifier, 0)
+      back fail-frame-decode(offset, 1, 'ping frame must use stream_id == 0')
+
+    case or(end-stream, or(zstd-compressed, or(canonical-flag, resets-tables)))
+      back fail-frame-decode(offset, 1, 'ping frame forbids end_stream, zstd_compressed, canonical, and resets_tables')
+
+    case is-unequal(payload-length, 9)
+      back fail-frame-decode(offset, 1, 'ping frame payload must be exactly 9 bytes')
+
+    firm nonce, read-u64-le(stored-payload, 0)
+    firm pong-flag-byte, read-u8(stored-payload, 8)
+
+    case is-above(pong-flag-byte, 1)
+      back fail-frame-decode(offset, 1, 'ping is_pong byte must be 0 or 1')
+
+    firm is-pong, is-equal(pong-flag-byte, 1)
+
+    case is-pong
+      retire-tombstones-for-pong(connection, nonce)
+
+    firm ping-payload
+      make beam-ping-payload
+        bind nonce, nonce
+        bind is-pong, is-pong
+
+    firm ping-frame-payload
+      make beam-frame-ping
+        bind ping, ping-payload
+
+    firm decoded-frame
+      make beam-frame
+        bind header, header
+        bind payload, ping-frame-payload
+        bind checksum, trailer-checksum
+
+    back
+      make beam-frame-decode-result
+        bind valid, true
+        bind ignored, false
+        bind frame, decoded-frame
+        bind next-offset, next-offset
+        bind error-code, 0
+        bind message, ''
+
+  # 6. Two-watermark O(1) lifecycle classification for non-single-shot stream_id > 0.
+  case and(not(connection.single-shot-http), is-above(raw-stream-identifier, 0))
+    firm active-index, find-active-stream-index(connection, raw-stream-identifier)
+    firm reset-index, find-reset-tombstone-index(connection, raw-stream-identifier)
+    firm watermark, get-parity-watermark(connection, raw-stream-identifier)
+
+    # Case A: Active `reset_sent` cancellation tombstone.
+    case is-minimum(reset-index, 0)
+      case is-equal(frame-kind, 6)
+        case or(end-stream, or(zstd-compressed, or(canonical-flag, resets-tables)))
+          back fail-frame-decode(offset, 1, 'credit frame forbids control flags')
+
+        case is-unequal(payload-length, 8)
+          back fail-frame-decode(offset, 1, 'credit frame payload must be 8 bytes')
+
+        firm ignored-frame
+          make beam-frame
+            bind header, header
+            bind payload, make-beam-raw-frame-payload(stored-payload)
+            bind checksum, trailer-checksum
+
+        back
+          make beam-frame-decode-result
+            bind valid, true
+            bind ignored, true
+            bind frame, ignored-frame
+            bind next-offset, next-offset
+            bind error-code, 0
+            bind message, ''
+
+      # Late error: clear reset_sent and discard WITHOUT decoding payload!
+      case is-equal(frame-kind, 5)
+        remove-reset-tombstone(connection, raw-stream-identifier)
+
+        firm ignored-frame
+          make beam-frame
+            bind header, header
+            bind payload, make-beam-raw-frame-payload(stored-payload)
+            bind checksum, trailer-checksum
+
+        back
+          make beam-frame-decode-result
+            bind valid, true
+            bind ignored, true
+            bind frame, ignored-frame
+            bind next-offset, next-offset
+            bind error-code, 0
+            bind message, ''
+
+      # Late headers/data/blob/trailers: discard without decoding payload, debit connection window on data/blob!
+      case or(is-equal(frame-kind, 2), is-equal(frame-kind, 3))
+        case or(is-below(connection.connection-inbound-credit-items, 1), is-below(connection.connection-inbound-credit-bytes, decoded-length))
+          save connection.connection-closed, true
+          back fail-frame-decode(offset, 5, 'Connection credit window exhausted on late reset_sent frame (FLOW_CONTROL_ERROR)')
+
+        save connection.connection-inbound-credit-items, subtract(connection.connection-inbound-credit-items, 1)
+        save connection.connection-inbound-credit-bytes, subtract(connection.connection-inbound-credit-bytes, decoded-length)
+
+      case end-stream
+        remove-reset-tombstone(connection, raw-stream-identifier)
+
+      firm ignored-frame
+        make beam-frame
+          bind header, header
+          bind payload, make-beam-raw-frame-payload(stored-payload)
+          bind checksum, trailer-checksum
+
+      back
+        make beam-frame-decode-result
+          bind valid, true
+          bind ignored, true
+          bind frame, ignored-frame
+          bind next-offset, next-offset
+          bind error-code, 0
+          bind message, ''
+
+    # Case B: Not active and not in reset_sent -> either `idle` (> W) or `closed` (<= W).
+    case is-below(active-index, 0)
+      fork
+        case is-above(raw-stream-identifier, watermark)
+          case or(is-equal(frame-kind, 4), or(is-equal(frame-kind, 5), is-equal(frame-kind, 6)))
+            back fail-frame-decode(offset, 1, 'trailers, error, or credit received on idle stream')
+
+          case not(has-valid-remote-initiator-parity(connection, raw-stream-identifier))
+            back fail-frame-decode(offset, 1, 'Invalid remote stream_id initiator parity')
+
+          case is-minimum(connection.active-streams.length, connection.maximum-concurrent-streams)
+            back fail-frame-decode(offset, 4, 'Maximum concurrent streams exceeded')
+
+          advance-parity-watermark(connection, raw-stream-identifier)
+          open-active-stream(connection, raw-stream-identifier)
+
+        miss
+          # Stream is `closed` (<= W and not active): late credit/error ignored without decode; others fail closed.
+          case is-equal(frame-kind, 6)
+            case or(end-stream, or(zstd-compressed, or(canonical-flag, resets-tables)))
+              back fail-frame-decode(offset, 1, 'credit frame forbids control flags')
+
+            case is-unequal(payload-length, 8)
+              back fail-frame-decode(offset, 1, 'credit frame payload must be 8 bytes')
+
+            firm ignored-frame
+              make beam-frame
+                bind header, header
+                bind payload, make-beam-raw-frame-payload(stored-payload)
+                bind checksum, trailer-checksum
+
+            back
+              make beam-frame-decode-result
+                bind valid, true
+                bind ignored, true
+                bind frame, ignored-frame
+                bind next-offset, next-offset
+                bind error-code, 0
+                bind message, ''
+
+          case is-equal(frame-kind, 5)
+            firm ignored-frame
+              make beam-frame
+                bind header, header
+                bind payload, make-beam-raw-frame-payload(stored-payload)
+                bind checksum, trailer-checksum
+
+            back
+              make beam-frame-decode-result
+                bind valid, true
+                bind ignored, true
+                bind frame, ignored-frame
+                bind next-offset, next-offset
+                bind error-code, 0
+                bind message, ''
+
+          back fail-frame-decode(offset, 1, 'Data or headers frame received on closed stream')
+
+  # 7. Credit frame (6) on connection (stream_id == 0) or active stream (> 0).
+  case is-equal(frame-kind, 6)
+    case or(end-stream, or(zstd-compressed, or(canonical-flag, resets-tables)))
+      back fail-frame-decode(offset, 1, 'credit frame forbids end_stream, zstd_compressed, canonical, and resets_tables')
+
+    case is-unequal(payload-length, 8)
+      back fail-frame-decode(offset, 1, 'credit frame payload must be exactly 8 bytes')
+
+    firm additional-bytes, read-u32-le(stored-payload, 0)
+    firm additional-items, read-u32-le(stored-payload, 4)
+
+    case and(is-equal(additional-bytes, 0), is-equal(additional-items, 0))
+      save connection.connection-closed, true
+      back fail-frame-decode(offset, 5, 'credit frame must grant additional_bytes > 0 or additional_items > 0 (FLOW_CONTROL_ERROR)')
+
+    fork
+      case is-equal(raw-stream-identifier, 0)
+        firm next-bytes, add(connection.connection-inbound-credit-bytes, additional-bytes)
+        firm next-items, add(connection.connection-inbound-credit-items, additional-items)
+
+        case or(is-above(next-bytes, 2147483647), is-above(next-items, 2147483647))
+          save connection.connection-closed, true
+          back fail-frame-decode(offset, 5, 'Connection credit window overflow > 2^31 - 1 (FLOW_CONTROL_ERROR)')
+
+        save connection.connection-inbound-credit-bytes, next-bytes
+        save connection.connection-inbound-credit-items, next-items
+
+      miss
+        firm stream-entry, connection.active-streams.get(find-active-stream-index(connection, raw-stream-identifier))
+        firm next-bytes, add(stream-entry.inbound-credit-bytes, additional-bytes)
+        firm next-items, add(stream-entry.inbound-credit-items, additional-items)
+
+        case or(is-above(next-bytes, 2147483647), is-above(next-items, 2147483647))
+          save connection.connection-closed, true
+          back fail-frame-decode(offset, 5, 'Stream credit window overflow > 2^31 - 1 (FLOW_CONTROL_ERROR)')
+
+        save stream-entry.inbound-credit-bytes, next-bytes
+        save stream-entry.inbound-credit-items, next-items
+
+    firm credit-payload
+      make beam-credit-payload
+        bind additional-bytes, additional-bytes
+        bind additional-items, additional-items
+
+    firm credit-frame-payload
+      make beam-frame-credit
+        bind credit, credit-payload
+
+    firm decoded-frame
+      make beam-frame
+        bind header, header
+        bind payload, credit-frame-payload
+        bind checksum, trailer-checksum
+
+    back
+      make beam-frame-decode-result
+        bind valid, true
+        bind ignored, false
+        bind frame, decoded-frame
+        bind next-offset, next-offset
+        bind error-code, 0
+        bind message, ''
+
+  # 8. Optional Zstd single-frame bounded decompression for data(2), blob(3), error(5).
+  flex decoded-payload, stored-payload
+
+  case zstd-compressed
+    firm zstd-result, decompress-zstd-exact(stored-payload, uncompressed-length, connection.maximum-frame-bytes)
+
+    case not(zstd-result.valid)
+      back fail-frame-decode(offset, 1, zstd-result.message)
+
+    save decoded-payload, zstd-result.payload
+
+  # 9. Resolve active inbound tables & stream state (without polluting active-streams for persistent stream 0 error).
+  flex inbound-tables, make-beam-table-state()
+  flex has-target-stream, false
+  flex target-stream-index, -1
+
+  fork
+    case connection.single-shot-http
+      firm single-entry, ensure-single-shot-stream(connection)
+      save inbound-tables, single-entry.inbound-tables
+      save target-stream-index, find-active-stream-index(connection, 0)
+      save has-target-stream, true
+
+    case is-above(raw-stream-identifier, 0)
+      firm active-stream-index, find-active-stream-index(connection, raw-stream-identifier)
+      firm active-entry, connection.active-streams.get(active-stream-index)
+
+      case and(active-entry.remote-closed, is-unequal(frame-kind, 5))
+        back fail-frame-decode(offset, 1, 'Frame received after remote end_stream on stream')
+
+      save inbound-tables, active-entry.inbound-tables
+      save target-stream-index, active-stream-index
+      save has-target-stream, true
+
+    miss
+      save inbound-tables, make-beam-table-state()
+      save has-target-stream, false
+
+  # Reset directional inbound tables BEFORE decoding payload when `resets_tables == 1`.
+  case resets-tables
+    clear-table-state(connection, inbound-tables)
+
+  # Flow-control credit debit for data (2) and blob (3) when single_shot_http == 0.
+  case and(not(connection.single-shot-http), or(is-equal(frame-kind, 2), is-equal(frame-kind, 3)))
+    firm active-entry, connection.active-streams.get(target-stream-index)
+
+    case or(is-below(connection.connection-inbound-credit-items, 1), is-below(connection.connection-inbound-credit-bytes, decoded-length))
+      save connection.connection-closed, true
+      back fail-frame-decode(offset, 5, 'Connection credit window exceeded (FLOW_CONTROL_ERROR)')
+
+    case or(is-below(active-entry.inbound-credit-items, 1), is-below(active-entry.inbound-credit-bytes, decoded-length))
+      save connection.connection-closed, true
+      back fail-frame-decode(offset, 5, 'Stream credit window exceeded (FLOW_CONTROL_ERROR)')
+
+    save connection.connection-inbound-credit-items, subtract(connection.connection-inbound-credit-items, 1)
+    save connection.connection-inbound-credit-bytes, subtract(connection.connection-inbound-credit-bytes, decoded-length)
+    save active-entry.inbound-credit-items, subtract(active-entry.inbound-credit-items, 1)
+    save active-entry.inbound-credit-bytes, subtract(active-entry.inbound-credit-bytes, decoded-length)
+
+  # 10. Decode payload according to frame_kind (`1=headers`, `2=data`, `3=blob`, `4=trailers`, `5=error`).
+  firm decode-options
+    make beam-codec-options
+      bind canonical, canonical-flag
+      bind use-shapes, false
+      bind use-interning, false
+      bind allowed-capabilities, connection.local-capabilities.low
+      bind maximum-nesting-depth, connection.maximum-nesting-depth
+      bind maximum-total-values, connection.maximum-total-values
+      bind maximum-materialized-bytes, connection.maximum-materialized-bytes
+
+  firm budget
+    make beam-decode-budget
+      bind payload-origin, 0
+      bind value-count, 0
+      bind materialized-bytes, 0
+      bind connection-state-bytes, connection.connection-state-bytes
+      bind maximum-connection-state-bytes, connection.maximum-connection-state-bytes
+      bind maximum-nesting-depth, connection.maximum-nesting-depth
+      bind maximum-total-values, connection.maximum-total-values
+      bind maximum-materialized-bytes, connection.maximum-materialized-bytes
+
+  flex result-payload, make-beam-raw-frame-payload(allocate(0))
+
+  fork
+    case is-equal(frame-kind, 3)
+      case is-below(bytes-length(decoded-payload), 12)
+        back fail-frame-decode(offset, 1, 'Blob frame payload must be at least 12 bytes')
+
+      firm blob-identifier, read-u32-le(decoded-payload, 0)
+      firm chunk-offset, read-u64-le(decoded-payload, 4)
+      firm chunk-data, bytes-slice(decoded-payload, 12, bytes-length(decoded-payload))
+      firm blob-header
+        make beam-blob-header
+          bind blob-identifier, blob-identifier
+          bind chunk-offset, chunk-offset
+
+      firm active-entry, connection.active-streams.get(target-stream-index)
+      firm blob-failure, track-blob-chunk(active-entry, blob-header, bytes-length(chunk-data))
+
+      case is-unequal(blob-failure, '')
+        back fail-frame-decode(offset, 4, blob-failure)
+
+      save result-payload
+        make beam-frame-blob
+          bind blob-header, blob-header
+          bind chunk-data, chunk-data
+
+    miss
+      case and(is-equal(frame-kind, 4), not(end-stream))
+        back fail-frame-decode(offset, 1, 'Trailers frame requires end_stream == 1')
+
+      firm value-result, decode-beam-value-at(decoded-payload, 0, bytes-length(decoded-payload), inbound-tables, decode-options, budget, 0, false)
+      save connection.connection-state-bytes, budget.connection-state-bytes
+
+      case not(value-result.valid)
+        case is-equal(frame-kind, 5)
+          save connection.connection-closed, true
+
+        back fail-frame-decode(offset, value-result.error-code, value-result.message)
+
+      # Exact consumption check: reject trailing unread bytes.
+      case is-unequal(value-result.next-offset, bytes-length(decoded-payload))
+        case is-equal(frame-kind, 5)
+          save connection.connection-closed, true
+
+        back fail-frame-decode(offset, 1, 'Trailing unread bytes in beam frame payload')
+
+      fork
+        case is-equal(frame-kind, 1)
+          firm root-failure, validate-unique-string-map-root(value-result.value)
+
+          case is-unequal(root-failure, '')
+            back fail-frame-decode(offset, 1, root-failure)
+
+          save result-payload
+            make beam-frame-headers
+              bind value, value-result.value
+
+        case is-equal(frame-kind, 2)
+          save result-payload
+            make beam-frame-data
+              bind value, value-result.value
+
+        case is-equal(frame-kind, 4)
+          firm root-failure, validate-unique-string-map-root(value-result.value)
+
+          case is-unequal(root-failure, '')
+            back fail-frame-decode(offset, 1, root-failure)
+
+          save result-payload
+            make beam-frame-trailers
+              bind value, value-result.value
+
+        miss
+          # Error frame (5): validate schema; if malformed, close connection immediately.
+          firm schema-failure, validate-beam-error-schema(value-result.value)
+
+          case is-unequal(schema-failure, '')
+            save connection.connection-closed, true
+            back fail-frame-decode(offset, 1, schema-failure)
+
+          save result-payload
+            make beam-frame-error
+              bind value, value-result.value
+
+          fork
+            case is-equal(raw-stream-identifier, 0)
+              save connection.connection-closed, true
+            miss
+              remove-active-stream(connection, raw-stream-identifier)
+
+  # 11. Half-closed / single-shot stream close bookkeeping.
+  case end-stream
+    fork
+      case connection.single-shot-http
+        save connection.single-shot-ended, true
+      miss
+        case and(has-target-stream, is-above(raw-stream-identifier, 0))
+          firm latest-index, find-active-stream-index(connection, raw-stream-identifier)
+
+          case is-minimum(latest-index, 0)
+            firm latest-entry, connection.active-streams.get(latest-index)
+            save latest-entry.remote-closed, true
+
+            case latest-entry.local-closed
+              remove-active-stream(connection, raw-stream-identifier)
+
+  firm decoded-frame
+    make beam-frame
+      bind header, header
+      bind payload, result-payload
+      bind checksum, trailer-checksum
+
+  back
+    make beam-frame-decode-result
+      bind valid, true
+      bind ignored, false
+      bind frame, decoded-frame
+      bind next-offset, next-offset
+      bind error-code, 0
+      bind message, ''
+
+# ---- Full Stream Encoder & Decoder ----
+
+# Encode a complete `term/beam` stream (16-byte preamble + 1..N frames).
+task encode-beam-stream
+  take preamble, like beam-preamble
+  take frames, like list, like beam-frame
+  take is-server, like boolean
+  take use-shapes, like boolean
+  take use-interning, like boolean
+  like beam-encode-result
+
+  firm connection, make-beam-connection-state(is-server, preamble.single-shot-http)
+
+  beam-connection-apply-preamble(connection, preamble)
+
+  firm sink, make-byte-sink()
+
+  write-beam-preamble-into(sink, preamble)
+
+  walk frames
+    take frame
+
+    firm frame-result, encode-beam-frame(frame, connection, use-shapes, use-interning)
+
+    case not(frame-result.valid)
+      back frame-result
+
+    write-bytes(sink, frame-result.encoded)
+
+  back
+    make beam-encode-result
+      bind valid, true
+      bind encoded, finish-bytes(sink)
+      bind error-code, 0
+      bind message, ''
+
+# Decode a complete `term/beam` stream from wire bytes with full state-machine enforcement.
+task decode-beam-stream
+  take data, like bytes
+  take is-server, like boolean
+  like beam-stream-decode-result
+
+  flex empty-frames, like list, like beam-frame
+    make list
+  firm empty-preamble, make-beam-preamble(false, false, false, false, make-word-64(0, 0))
+  firm preamble-result, decode-beam-preamble(data, 0)
+
+  case not(preamble-result.valid)
+    back
+      make beam-stream-decode-result
+        bind valid, false
+        bind preamble, empty-preamble
+        bind frames, empty-frames
+        bind error-code, preamble-result.error-code
+        bind message, preamble-result.message
+
+  firm connection, make-beam-connection-state(is-server, preamble-result.preamble.single-shot-http)
+
+  beam-connection-apply-preamble(connection, preamble-result.preamble)
+
+  firm total-length, bytes-length(data)
+  flex cursor, preamble-result.next-offset
+  flex decoded-frames, like list, like beam-frame
+    make list
+
+  walk case, is-below(cursor, total-length)
+    firm frame-result, decode-beam-frame(data, cursor, total-length, connection)
+
+    case not(frame-result.valid)
+      back
+        make beam-stream-decode-result
+          bind valid, false
+          bind preamble, preamble-result.preamble
+          bind frames, decoded-frames
+          bind error-code, frame-result.error-code
+          bind message, frame-result.message
+
+    case not(frame-result.ignored)
+      decoded-frames.push(frame-result.frame)
+
+    save cursor, frame-result.next-offset
+
+  case preamble-result.preamble.single-shot-http
+    case or(is-equal(decoded-frames.length, 0), not(connection.single-shot-ended))
+      back
+        make beam-stream-decode-result
+          bind valid, false
+          bind preamble, preamble-result.preamble
+          bind frames, decoded-frames
+          bind error-code, 1
+          bind message, 'single_shot_http stream requires at least one frame ending with end_stream == 1'
+
+  back
+    make beam-stream-decode-result
+      bind valid, true
+      bind preamble, preamble-result.preamble
+      bind frames, decoded-frames
+      bind error-code, 0
+      bind message, ''

@@ -1,0 +1,1195 @@
+# Multi-target SwiftPM workspace planner and declarative `lace`
+# emitter. Condenses Term modules into acyclic library targets
+# using `tarjan-condense-modules` and `coalesce-scc-components`
+# from `@term/compiler/compile/target-source`, lifts shared
+# runtime helpers into `TermRuntime`, promotes cross-target
+# declarations to `public`, injects upstream `import <Target>`
+# headers, and renders `Package.swift` + `Sources/<Target>/<Path>.swift`.
+
+load @term/base/list
+  find list
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find trim
+  find starts-with
+  find ends-with
+  find split
+  find substring
+  find contains
+  find index-of
+  find to-lower-case
+  find to-upper-case
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/compiler/compile/target-source
+  find file-text
+  find unit-files
+  find module-edge
+  find tarjan-condense-modules
+  find coalesce-scc-components
+
+load @term/compiler/compile/unit/split
+  find split-units
+
+# One SwiftPM target inside a multi-target package workspace.
+form swift-package-target
+  link name, like text
+  link kind, like text
+  link is-executable, like boolean
+  link path, like text
+  link dependencies, like list, like text
+  link modules, like list, like text
+  link files, like list, like file-text
+  link build-wave, like number
+    fall 0
+
+# Complete multi-target SwiftPM workspace payload ready to write
+# to disk and compile with `swift build`.
+form swift-package-workspace
+  link package-name, like text
+  link executable-name, like text
+  link swift-tools-version, like text
+  link uses-runtime-target, like boolean
+  link package-manifest, like text
+  link targets, like list, like swift-package-target
+  link files, like list, like file-text
+  link parallel-waves, like list, like list, like text
+  link critical-path-length, like number
+  link edges, like list, like module-edge
+
+# Internal `lace` input records.
+form swift-package-manifest-spec
+  link package-name, like text
+  link executable-name, like text
+  link swift-tools-version, like text
+  link targets, like list, like swift-package-target
+
+form swift-source-file-spec
+  link imports, like list, like text
+  link body, like text
+
+# Internal brace/string/comment lexical state for O(N) Swift
+# visibility promotion.
+form swift-lex-state
+  link block-comment-depth, like number
+  link in-multiline-string, like boolean
+  link brace-depth, like number
+  link container-kind, like text
+
+# ---- Declarative `lace` emitters ----
+
+lace render-swift-target-entry, mark private
+  take target, like swift-package-target
+  fork
+    case target.is-executable
+      '        .executableTarget('
+    miss
+      '        .target('
+  line
+  '            name: "{target.name}",'
+  line
+  case is-above(target.dependencies.length, 0)
+    '            dependencies: ['
+    walk target.dependencies
+      take dependency
+      join ', '
+      '"{dependency}"'
+    '],'
+    line
+  '            path: "{target.path}"'
+  line
+  '        )'
+
+lace render-swift-package-manifest
+  take spec, like swift-package-manifest-spec
+  '// swift-tools-version: {spec.swift-tools-version}'
+  line
+  'import PackageDescription'
+  line
+  line
+  'let package = Package('
+  line
+  '    name: "{spec.package-name}",'
+  line
+  '    products: ['
+  line
+  '        .executable(name: "{spec.executable-name}", targets: ["{spec.executable-name}"]),'
+  line
+  '    ],'
+  line
+  '    targets: ['
+  line
+  walk spec.targets
+    take target
+    join ',\n'
+    lace render-swift-target-entry(target)
+  line
+  '    ]'
+  line
+  ')'
+  line
+
+lace render-swift-source-file
+  take spec, like swift-source-file-spec
+  walk spec.imports
+    take import-line
+    '{import-line}'
+    line
+  case is-above(spec.imports.length, 0)
+    line
+  '{spec.body}'
+  line
+
+# ---- Naming and path layout helpers ----
+
+task normalize-swift-slashes, mark private
+  take raw-path, like text
+  like text
+
+  firm parts, split(raw-path, '\\')
+
+  back parts.join('/')
+
+task strip-swift-term-extension, mark private
+  take raw-path, like text
+  like text
+
+  case ends-with(raw-path, '.term')
+    back substring(raw-path, 0, subtract(raw-path.length, 5))
+
+  case ends-with(raw-path, '.tree')
+    back substring(raw-path, 0, subtract(raw-path.length, 5))
+
+  case ends-with(raw-path, '.swift')
+    back substring(raw-path, 0, subtract(raw-path.length, 6))
+
+  back raw-path
+
+task to-swift-pascal-segment, mark private
+  take raw-segment, like text
+  like text
+
+  firm lowered, to-lower-case(trim(raw-segment))
+  flex words, like list, like text
+    make list
+  flex current-letters, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, lowered.length)
+    firm character, substring(lowered, index, add(index, 1))
+    firm is-alphanumeric, is-unequal(index-of('abcdefghijklmnopqrstuvwxyz0123456789', character), -1)
+
+    fork
+      case is-alphanumeric
+        current-letters.push(character)
+      miss
+        case is-above(current-letters.length, 0)
+          words.push(current-letters.join(''))
+          save current-letters, make list
+
+    save index, add(index, 1)
+
+  case is-above(current-letters.length, 0)
+    words.push(current-letters.join(''))
+
+  case is-equal(words.length, 0)
+    back 'Module'
+
+  flex pieces, like list, like text
+    make list
+
+  walk words
+    take word
+
+    firm first-letter
+      substring
+        bind value, word
+        bind start-index, 0
+        bind end-index, 1
+
+    firm head, to-upper-case(first-letter)
+    firm tail
+      substring
+        bind value, word
+        bind start-index, 1
+        bind end-index, word.length
+
+    pieces.push('{head}{tail}')
+
+  firm joined, pieces.join('')
+  firm first-character
+    substring
+      bind value, joined
+      bind start-index, 0
+      bind end-index, 1
+
+  case is-unequal(index-of('0123456789', first-character), -1)
+    back 'M{joined}'
+
+  back joined
+
+task extract-swift-deck-and-segments, mark private
+  take module-file, like text
+  like list, like text
+
+  firm stripped, strip-swift-term-extension(normalize-swift-slashes(trim(module-file)))
+  firm raw-parts, split(stripped, '/')
+  flex clean-parts, like list, like text
+    make list
+
+  walk raw-parts
+    take part
+    firm keep-part
+      and
+        is-unequal(part, '')
+        is-unequal(part, '.')
+        is-unequal(part, '..')
+
+    case keep-part
+      clean-parts.push(part)
+
+  flex result, like list, like text
+    make list
+
+  case is-equal(clean-parts.length, 0)
+    result.push('App')
+    result.push('Module')
+    back result
+
+  flex deck-marker, -1
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, clean-parts.length)
+    case is-equal(clean-parts.get(scan-index), 'deck')
+      save deck-marker, scan-index
+
+    save scan-index, add(scan-index, 1)
+
+  firm has-deck-slot
+    and
+      is-minimum(deck-marker, 0)
+      is-below(add(deck-marker, 1), clean-parts.length)
+
+  case has-deck-slot
+    result.push(to-swift-pascal-segment(clean-parts.get(add(deck-marker, 1))))
+    flex tail-index, add(deck-marker, 2)
+
+    case and(is-below(tail-index, clean-parts.length), is-equal(clean-parts.get(tail-index), 'code'))
+      save tail-index, add(tail-index, 1)
+
+    flex added-tail, false
+
+    walk case, is-below(tail-index, clean-parts.length)
+      result.push(to-swift-pascal-segment(clean-parts.get(tail-index)))
+      save added-tail, true
+      save tail-index, add(tail-index, 1)
+
+    case not(added-tail)
+      result.push('Index')
+
+    back result
+
+  flex code-marker, -1
+  flex code-scan, 0
+
+  walk case, is-below(code-scan, clean-parts.length)
+    case is-equal(clean-parts.get(code-scan), 'code')
+      save code-marker, code-scan
+
+    save code-scan, add(code-scan, 1)
+
+  firm has-code-slot
+    and
+      is-minimum(code-marker, 0)
+      is-below(add(code-marker, 1), clean-parts.length)
+
+  case has-code-slot
+    fork
+      case is-above(code-marker, 0)
+        result.push(to-swift-pascal-segment(clean-parts.get(subtract(code-marker, 1))))
+      miss
+        result.push('App')
+
+    flex tail-index, add(code-marker, 1)
+
+    walk case, is-below(tail-index, clean-parts.length)
+      result.push(to-swift-pascal-segment(clean-parts.get(tail-index)))
+      save tail-index, add(tail-index, 1)
+
+    back result
+
+  case is-equal(clean-parts.length, 1)
+    result.push('App')
+    result.push(to-swift-pascal-segment(clean-parts.get(0)))
+    back result
+
+  walk clean-parts
+    take segment
+    result.push(to-swift-pascal-segment(segment))
+
+  back result
+
+# Map a Term source file path to a clean PascalCase relative path
+# inside a SwiftPM target (`Check/Traits.swift`, `List.swift`).
+task swift-module-relative-path
+  take module-file, like text
+  like text
+
+  firm parts, extract-swift-deck-and-segments(module-file)
+  flex tail-parts, like list, like text
+    make list
+  flex index, 1
+
+  walk case, is-below(index, parts.length)
+    tail-parts.push(parts.get(index))
+    save index, add(index, 1)
+
+  case is-equal(tail-parts.length, 0)
+    back 'Module.swift'
+
+  back '{tail-parts.join('/')}.swift'
+
+# Derive a clean, collision-free PascalCase SwiftPM target name
+# (`TermBase`, `TermGrammar`, `TermCompiler`, or `TermBasePart2`)
+# from a coalesced component's modules.
+task swift-target-name-for-component
+  take modules, like list, like text
+  take used-names
+    like hash
+      like text
+      like boolean
+  like text
+
+  flex deck-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex ordered-decks, like list, like text
+    make list
+
+  walk modules
+    take module-file
+    firm deck-name, extract-swift-deck-and-segments(module-file).get(0)
+
+    fork
+      case deck-counts.has(deck-name)
+        deck-counts.set(deck-name, add(deck-counts.get(deck-name), 1))
+      miss
+        deck-counts.set(deck-name, 1)
+        ordered-decks.push(deck-name)
+
+  flex chosen-deck, 'Core'
+  flex highest-count, 0
+
+  walk sort(ordered-decks, from-texts)
+    take deck-name
+    firm count, deck-counts.get(deck-name)
+
+    case is-above(count, highest-count)
+      save highest-count, count
+      save chosen-deck, deck-name
+
+  firm base-name, 'Term{chosen-deck}'
+  flex candidate, base-name
+  flex part-number, 2
+
+  walk case, used-names.has(candidate)
+    save candidate, '{base-name}Part{part-number}'
+    save part-number, add(part-number, 1)
+
+  used-names.set(candidate, true)
+  back candidate
+
+# ---- Swift visibility promotion across SwiftPM targets ----
+
+task has-swift-access-modifier, mark private
+  take trimmed, like text
+  like boolean
+
+  back
+    or
+      starts-with(trimmed, 'public ')
+      starts-with(trimmed, 'open ')
+      starts-with(trimmed, 'private ')
+      starts-with(trimmed, 'fileprivate ')
+      starts-with(trimmed, 'internal ')
+
+task detect-swift-container-kind, mark private
+  take trimmed, like text
+  like text
+
+  firm is-struct
+    or
+      starts-with(trimmed, 'struct ')
+      starts-with(trimmed, 'public struct ')
+      starts-with(trimmed, 'final class ')
+      starts-with(trimmed, 'public final class ')
+      starts-with(trimmed, 'class ')
+      starts-with(trimmed, 'public class ')
+      starts-with(trimmed, 'actor ')
+      starts-with(trimmed, 'public actor ')
+
+  case is-struct
+    back 'type'
+
+  firm is-enum
+    or
+      starts-with(trimmed, 'enum ')
+      starts-with(trimmed, 'public enum ')
+      starts-with(trimmed, 'indirect enum ')
+      starts-with(trimmed, 'public indirect enum ')
+
+  case is-enum
+    back 'enum'
+
+  firm is-protocol
+    or
+      starts-with(trimmed, 'protocol ')
+      starts-with(trimmed, 'public protocol ')
+
+  case is-protocol
+    back 'protocol'
+
+  firm is-extension
+    or
+      starts-with(trimmed, 'extension ')
+      starts-with(trimmed, 'public extension ')
+
+  case is-extension
+    back 'extension'
+
+  back 'other'
+
+task should-promote-swift-top-level, mark private
+  take trimmed, like text
+  like boolean
+
+  case has-swift-access-modifier(trimmed)
+    back false
+
+  back
+    or
+      starts-with(trimmed, 'struct ')
+      starts-with(trimmed, 'enum ')
+      starts-with(trimmed, 'indirect enum ')
+      starts-with(trimmed, 'final class ')
+      starts-with(trimmed, 'class ')
+      starts-with(trimmed, 'actor ')
+      starts-with(trimmed, 'protocol ')
+      starts-with(trimmed, 'func ')
+      starts-with(trimmed, 'typealias ')
+      starts-with(trimmed, 'let ')
+      starts-with(trimmed, 'var ')
+      starts-with(trimmed, 'static func ')
+      starts-with(trimmed, 'static let ')
+      starts-with(trimmed, 'static var ')
+      starts-with(trimmed, '@inline(__always) ')
+      starts-with(trimmed, '@discardableResult ')
+      starts-with(trimmed, '@inlinable ')
+      starts-with(trimmed, '@Sendable ')
+
+task should-promote-swift-member, mark private
+  take trimmed, like text
+  take container-kind, like text
+  like boolean
+
+  case has-swift-access-modifier(trimmed)
+    back false
+
+  case or(is-equal(container-kind, 'protocol'), is-equal(container-kind, 'other'))
+    back false
+
+  # Swift enum cases inherit the enum's access level; never prefix
+  # `public case`.
+  case starts-with(trimmed, 'case ')
+    back false
+
+  back
+    or
+      starts-with(trimmed, 'var ')
+      starts-with(trimmed, 'let ')
+      starts-with(trimmed, 'func ')
+      starts-with(trimmed, 'static func ')
+      starts-with(trimmed, 'static var ')
+      starts-with(trimmed, 'static let ')
+      starts-with(trimmed, 'mutating func ')
+      starts-with(trimmed, 'override func ')
+      starts-with(trimmed, 'init(')
+      starts-with(trimmed, 'init?(')
+      starts-with(trimmed, 'init<')
+      starts-with(trimmed, 'convenience init(')
+      starts-with(trimmed, 'required init(')
+
+task insert-public-after-leading-spaces, mark private
+  take raw-line, like text
+  like text
+
+  flex indent-length, 0
+
+  walk case, is-below(indent-length, raw-line.length)
+    firm character, substring(raw-line, indent-length, add(indent-length, 1))
+
+    case and(is-unequal(character, ' '), is-unequal(character, '\t'))
+      halt
+
+    save indent-length, add(indent-length, 1)
+
+  firm prefix
+    substring
+      bind value, raw-line
+      bind start-index, 0
+      bind end-index, indent-length
+
+  firm remainder
+    substring
+      bind value, raw-line
+      bind start-index, indent-length
+      bind end-index, raw-line.length
+
+  back '{prefix}public {remainder}'
+
+task advance-swift-lex-line, mark private
+  take line, like text
+  take state, like swift-lex-state
+  like number
+
+  flex index, 0
+  flex delta, 0
+  flex in-string, false
+  flex escaped, false
+  firm length, line.length
+
+  walk case, is-below(index, length)
+    firm current, substring(line, index, add(index, 1))
+    firm next-two
+      fork
+        case is-maximum(add(index, 2), length)
+          substring(line, index, add(index, 2))
+        miss
+          ''
+    firm next-three
+      fork
+        case is-maximum(add(index, 3), length)
+          substring(line, index, add(index, 3))
+        miss
+          ''
+
+    fork
+      case is-above(state.block-comment-depth, 0)
+        fork
+          case is-equal(next-two, '/*')
+            save state.block-comment-depth, add(state.block-comment-depth, 1)
+            save index, add(index, 2)
+          case is-equal(next-two, '*/')
+            save state.block-comment-depth, subtract(state.block-comment-depth, 1)
+            save index, add(index, 2)
+          miss
+            save index, add(index, 1)
+      case state.in-multiline-string
+        fork
+          case is-equal(next-three, '"""')
+            save state.in-multiline-string, false
+            save index, add(index, 3)
+          miss
+            save index, add(index, 1)
+      case in-string
+        fork
+          case escaped
+            save escaped, false
+            save index, add(index, 1)
+          case is-equal(current, '\\')
+            save escaped, true
+            save index, add(index, 1)
+          case is-equal(current, '"')
+            save in-string, false
+            save index, add(index, 1)
+          miss
+            save index, add(index, 1)
+      miss
+        fork
+          case is-equal(next-two, '//')
+            halt
+          case is-equal(next-two, '/*')
+            save state.block-comment-depth, add(state.block-comment-depth, 1)
+            save index, add(index, 2)
+          case is-equal(next-three, '"""')
+            save state.in-multiline-string, true
+            save index, add(index, 3)
+          case is-equal(current, '"')
+            save in-string, true
+            save index, add(index, 1)
+          case is-equal(current, '\{')
+            save delta, add(delta, 1)
+            save index, add(index, 1)
+          case is-equal(current, '\}')
+            save delta, subtract(delta, 1)
+            save index, add(index, 1)
+          miss
+            save index, add(index, 1)
+
+  back delta
+
+firm swift-unit-open-marker, rune-to-text(57344)
+
+firm swift-unit-close-marker, rune-to-text(57345)
+
+firm swift-unit-end-marker, rune-to-text(57346)
+
+task promote-swift-visibility-plain, mark private
+  take source, like text
+  like text
+
+  case is-equal(source, '')
+    back ''
+
+  flex state
+    make swift-lex-state
+      bind block-comment-depth, 0
+      bind in-multiline-string, false
+      bind brace-depth, 0
+      bind container-kind, 'other'
+  flex out-lines, like list, like text
+    make list
+
+  walk split(source, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+    firm plain-line
+      and
+        is-equal(state.block-comment-depth, 0)
+        not(state.in-multiline-string)
+        is-unequal(trimmed, '')
+        not(starts-with(trimmed, '//'))
+    flex emitted-line, raw-line
+
+    case plain-line
+      fork
+        case is-equal(state.brace-depth, 0)
+          save state.container-kind, detect-swift-container-kind(trimmed)
+
+          case should-promote-swift-top-level(trimmed)
+            save emitted-line, insert-public-after-leading-spaces(raw-line)
+        case is-equal(state.brace-depth, 1)
+          case should-promote-swift-member(trimmed, state.container-kind)
+            save emitted-line, insert-public-after-leading-spaces(raw-line)
+
+    out-lines.push(emitted-line)
+    firm previous-depth, state.brace-depth
+    firm delta, advance-swift-lex-line(raw-line, state)
+    save state.brace-depth, add(state.brace-depth, delta)
+
+    case is-below(state.brace-depth, 0)
+      save state.brace-depth, 0
+
+    firm closed-container
+      or
+        and(is-above(previous-depth, 0), is-equal(state.brace-depth, 0))
+        and(and(is-equal(previous-depth, 0), is-equal(delta, 0)), contains(trimmed, '\}'))
+
+    case closed-container
+      save state.container-kind, 'other'
+
+  back out-lines.join('\n')
+
+# Promote internal Swift declarations and type members to `public`
+# so split SwiftPM targets can import each other cleanly without
+# breaking `private`/`fileprivate` helpers, enum cases, or
+# protocol requirements. Handles both plain and unit-marked Swift.
+task promote-swift-visibility
+  take source, like text
+  like text
+
+  case not(contains(source, swift-unit-open-marker))
+    back promote-swift-visibility-plain(source)
+
+  firm open-chunks, split(source, swift-unit-open-marker)
+  flex rebuilt, like list, like text
+    make list
+
+  rebuilt.push(promote-swift-visibility-plain(open-chunks.get(0)))
+
+  flex chunk-index, 1
+
+  walk case, is-below(chunk-index, open-chunks.length)
+    firm chunk, open-chunks.get(chunk-index)
+    firm close-parts, split(chunk, swift-unit-close-marker)
+
+    fork
+      case is-minimum(close-parts.length, 2)
+        firm file-header, close-parts.get(0)
+        firm after-close, close-parts.get(1)
+        firm end-parts, split(after-close, swift-unit-end-marker)
+
+        fork
+          case is-minimum(end-parts.length, 2)
+            firm promoted-body, promote-swift-visibility-plain(end-parts.get(0))
+            firm promoted-tail, promote-swift-visibility-plain(end-parts.get(1))
+            rebuilt.push('{swift-unit-open-marker}{file-header}{swift-unit-close-marker}{promoted-body}{swift-unit-end-marker}{promoted-tail}')
+          miss
+            firm promoted-body, promote-swift-visibility-plain(after-close)
+            rebuilt.push('{swift-unit-open-marker}{file-header}{swift-unit-close-marker}{promoted-body}')
+      miss
+        rebuilt.push('{swift-unit-open-marker}{promote-swift-visibility-plain(chunk)}')
+
+    save chunk-index, add(chunk-index, 1)
+
+  back rebuilt.join('')
+
+# ---- Import extraction and target wave computation ----
+
+task split-swift-imports-and-body, mark private
+  take source, like text
+  like list, like text
+
+  flex import-lines, like list, like text
+    make list
+  flex body-lines, like list, like text
+    make list
+
+  walk split(source, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+
+    fork
+      case starts-with(trimmed, 'import ')
+        import-lines.push(trimmed)
+      miss
+        body-lines.push(raw-line)
+
+  flex pair, like list, like text
+    make list
+  pair.push(import-lines.join('\n'))
+  pair.push(trim(body-lines.join('\n')))
+  back pair
+
+task merge-unique-sorted-imports, mark private
+  take raw-imports-text, like text
+  take extra-targets, like list, like text
+  like list, like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex system-imports, like list, like text
+    make list
+  flex target-imports, like list, like text
+    make list
+
+  walk split(raw-imports-text, '\n')
+    take line
+    firm trimmed, trim(line)
+
+    case and(is-unequal(trimmed, ''), not(seen.has(trimmed)))
+      seen.set(trimmed, true)
+      system-imports.push(trimmed)
+
+  walk sort(extra-targets, from-texts)
+    take target-name
+    firm import-line, 'import {target-name}'
+
+    case not(seen.has(import-line))
+      seen.set(import-line, true)
+      target-imports.push(import-line)
+
+  flex ordered, like list, like text
+    make list
+
+  walk sort(system-imports, from-texts)
+    take line
+    ordered.push(line)
+
+  walk target-imports
+    take line
+    ordered.push(line)
+
+  back ordered
+
+task is-runtime-unit-file, mark private
+  take file-name, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(file-name))
+
+  back
+    or
+      is-equal(lowered, 'term.swift')
+      is-equal(lowered, 'runtime.swift')
+      ends-with(lowered, '/term.swift')
+
+# ---- Main entrypoints ----
+
+# Plan and render a complete multi-target SwiftPM package
+# workspace (`Package.swift` + `Sources/<Target>/<Path>.swift`).
+task plan-swift-package-workspace
+  take units, like unit-files
+  take edges, like list, like module-edge
+  take package-name, like text
+    fall 'TermProgram'
+  take main-source, like text
+    fall ''
+  take target-limit, like number
+    fall 16
+  take swift-tools-version, like text
+    fall '5.9'
+  like swift-package-workspace
+
+  firm clean-package, to-swift-pascal-segment(package-name)
+  flex runtime-chunks, like list, like text
+    make list
+  flex unit-sources
+    like hash
+      like text
+      like text
+    make hash
+  flex module-nodes, like list, like text
+    make list
+
+  walk units.files
+    take unit-entry
+
+    fork
+      case is-runtime-unit-file(unit-entry.name)
+        case is-unequal(trim(unit-entry.text), '')
+          runtime-chunks.push(unit-entry.text)
+      miss
+        unit-sources.set(unit-entry.name, unit-entry.text)
+        module-nodes.push(unit-entry.name)
+
+  firm raw-components, tarjan-condense-modules(module-nodes, edges)
+  firm coalesced-components
+    coalesce-scc-components
+      bind components, raw-components
+      bind edges, edges
+      bind unit-sources, unit-sources
+      bind target-crate-count, target-limit
+
+  flex targets, like list, like swift-package-target
+    make list
+  flex all-files, like list, like file-text
+    make list
+  flex used-target-names
+    like hash
+      like text
+      like boolean
+    make hash
+  used-target-names.set(clean-package, true)
+
+  firm uses-runtime-target, is-above(runtime-chunks.length, 0)
+
+  case uses-runtime-target
+    used-target-names.set('TermRuntime', true)
+    firm joined-runtime, runtime-chunks.join('\n\n')
+    firm runtime-split, split-swift-imports-and-body(joined-runtime)
+    firm runtime-empty-deps, like list, like text
+      make list
+    firm runtime-imports, merge-unique-sorted-imports(runtime-split.get(0), runtime-empty-deps)
+    firm promoted-runtime, promote-swift-visibility(runtime-split.get(1))
+    firm runtime-spec
+      make swift-source-file-spec
+        bind imports, runtime-imports
+        bind body, promoted-runtime
+    firm runtime-rendered, lace render-swift-source-file(runtime-spec)
+    firm runtime-file
+      make file-text
+        bind name, 'Sources/TermRuntime/TermRuntime.swift'
+        bind text, runtime-rendered
+    flex runtime-files, like list, like file-text
+      make list
+    runtime-files.push(runtime-file)
+    all-files.push(runtime-file)
+
+    targets.push
+      make swift-package-target
+        bind name, 'TermRuntime'
+        bind kind, 'library'
+        bind is-executable, false
+        bind path, 'Sources/TermRuntime'
+        bind dependencies, make list
+        bind modules, make list
+        bind files, runtime-files
+        bind build-wave, 0
+
+  # Assign target names and build module -> target index table.
+  flex target-names, like list, like text
+    make list
+  flex module-to-target-index
+    like hash
+      like text
+      like number
+    make hash
+  flex component-index, 0
+
+  walk coalesced-components
+    take component
+    firm chosen-name, swift-target-name-for-component(component, used-target-names)
+    target-names.push(chosen-name)
+
+    walk component
+      take module-file
+      module-to-target-index.set(module-file, component-index)
+
+    save component-index, add(component-index, 1)
+
+  # Compute acyclic inter-target dependencies and build waves.
+  flex wave-by-target
+    like hash
+      like text
+      like number
+    make hash
+  flex max-wave, 0
+  flex current-index, 0
+  flex library-target-names, like list, like text
+    make list
+
+  walk coalesced-components
+    take component
+    firm current-name, target-names.get(current-index)
+    library-target-names.push(current-name)
+    flex dependency-set
+      like hash
+        like text
+        like boolean
+      make hash
+    flex dependency-list, like list, like text
+      make list
+
+    case uses-runtime-target
+      dependency-set.set('TermRuntime', true)
+      dependency-list.push('TermRuntime')
+
+    flex deepest-upstream, 0
+
+    case not(uses-runtime-target)
+      save deepest-upstream, -1
+
+    walk edges
+      take edge
+
+      case and(module-to-target-index.has(edge.from), module-to-target-index.has(edge.to))
+        firm from-target, module-to-target-index.get(edge.from)
+        firm to-target, module-to-target-index.get(edge.to)
+
+        case and(is-equal(from-target, current-index), is-unequal(to-target, current-index))
+          firm upstream-name, target-names.get(to-target)
+
+          case not(dependency-set.has(upstream-name))
+            dependency-set.set(upstream-name, true)
+            dependency-list.push(upstream-name)
+
+          case wave-by-target.has(upstream-name)
+            firm upstream-wave, wave-by-target.get(upstream-name)
+
+            case is-above(upstream-wave, deepest-upstream)
+              save deepest-upstream, upstream-wave
+
+    firm assigned-wave, add(deepest-upstream, 1)
+    wave-by-target.set(current-name, assigned-wave)
+
+    case is-above(assigned-wave, max-wave)
+      save max-wave, assigned-wave
+
+    firm sorted-dependencies, sort(dependency-list, from-texts)
+    flex target-files, like list, like file-text
+      make list
+    flex used-relative-paths
+      like hash
+        like text
+        like boolean
+      make hash
+
+    walk component
+      take module-file
+      firm base-relative, swift-module-relative-path(module-file)
+      flex chosen-relative, base-relative
+      flex collision-index, 2
+
+      walk case, used-relative-paths.has(chosen-relative)
+        firm stem, substring(base-relative, 0, subtract(base-relative.length, 6))
+        save chosen-relative, '{stem}{collision-index}.swift'
+        save collision-index, add(collision-index, 1)
+
+      used-relative-paths.set(chosen-relative, true)
+      firm raw-source, unit-sources.get(module-file)
+      firm split-parts, split-swift-imports-and-body(raw-source)
+      firm file-imports, merge-unique-sorted-imports(split-parts.get(0), sorted-dependencies)
+      firm promoted-body, promote-swift-visibility(split-parts.get(1))
+      firm file-spec
+        make swift-source-file-spec
+          bind imports, file-imports
+          bind body, promoted-body
+      firm rendered-swift, lace render-swift-source-file(file-spec)
+      firm emitted-file
+        make file-text
+          bind name, 'Sources/{current-name}/{chosen-relative}'
+          bind text, rendered-swift
+
+      target-files.push(emitted-file)
+      all-files.push(emitted-file)
+
+    targets.push
+      make swift-package-target
+        bind name, current-name
+        bind kind, 'library'
+        bind is-executable, false
+        bind path, 'Sources/{current-name}'
+        bind dependencies, sorted-dependencies
+        bind modules, component
+        bind files, target-files
+        bind build-wave, assigned-wave
+
+    save current-index, add(current-index, 1)
+
+  # Thin executable target depending on all library targets (and
+  # `TermRuntime` if present).
+  flex executable-dependencies, like list, like text
+    make list
+
+  case uses-runtime-target
+    executable-dependencies.push('TermRuntime')
+
+  walk sort(library-target-names, from-texts)
+    take library-name
+    executable-dependencies.push(library-name)
+
+  firm executable-wave, add(max-wave, 1)
+  firm entry-body
+    fork
+      case is-unequal(trim(main-source), '')
+        trim(main-source)
+      miss
+        '// Entry point for {clean-package}.'
+  firm entry-split, split-swift-imports-and-body(entry-body)
+  firm entry-imports, merge-unique-sorted-imports(entry-split.get(0), executable-dependencies)
+  firm entry-spec
+    make swift-source-file-spec
+      bind imports, entry-imports
+      bind body, entry-split.get(1)
+  firm entry-rendered, lace render-swift-source-file(entry-spec)
+  firm entry-file
+    make file-text
+      bind name, 'Sources/{clean-package}/main.swift'
+      bind text, entry-rendered
+  flex entry-files, like list, like file-text
+    make list
+  entry-files.push(entry-file)
+  all-files.push(entry-file)
+
+  targets.push
+    make swift-package-target
+      bind name, clean-package
+      bind kind, 'executable'
+      bind is-executable, true
+      bind path, 'Sources/{clean-package}'
+      bind dependencies, executable-dependencies
+      bind modules, make list
+      bind files, entry-files
+      bind build-wave, executable-wave
+
+  # Build parallel wave groups across all targets.
+  flex parallel-waves, like list, like list, like text
+    make list
+  flex wave-cursor, 0
+
+  walk case, is-maximum(wave-cursor, executable-wave)
+    flex wave-targets, like list, like text
+      make list
+
+    walk targets
+      take target
+
+      case is-equal(target.build-wave, wave-cursor)
+        wave-targets.push(target.name)
+
+    case is-above(wave-targets.length, 0)
+      parallel-waves.push(sort(wave-targets, from-texts))
+
+    save wave-cursor, add(wave-cursor, 1)
+
+  firm manifest-spec
+    make swift-package-manifest-spec
+      bind package-name, clean-package
+      bind executable-name, clean-package
+      bind swift-tools-version, swift-tools-version
+      bind targets, targets
+  firm package-manifest, lace render-swift-package-manifest(manifest-spec)
+
+  flex final-files, like list, like file-text
+    make list
+  final-files.push
+    make file-text
+      bind name, 'Package.swift'
+      bind text, package-manifest
+
+  walk all-files
+    take file-entry
+    final-files.push(file-entry)
+
+  back
+    make swift-package-workspace
+      bind package-name, clean-package
+      bind executable-name, clean-package
+      bind swift-tools-version, swift-tools-version
+      bind uses-runtime-target, uses-runtime-target
+      bind package-manifest, package-manifest
+      bind targets, targets
+      bind files, final-files
+      bind parallel-waves, parallel-waves
+      bind critical-path-length, parallel-waves.length
+      bind edges, edges
+
+# Convenience adapter from unit-marked Swift source (produced by
+# `emit-swift(..., true)`) directly into a multi-target SwiftPM
+# workspace.
+task plan-swift-package-from-marked-source
+  take marked-source, like text
+  take edges, like list, like module-edge
+  take package-name, like text
+    fall 'TermProgram'
+  take main-source, like text
+    fall ''
+  take target-limit, like number
+    fall 16
+  like swift-package-workspace
+
+  firm cut, split-units(marked-source)
+  flex files, like list, like file-text
+    make list
+
+  case is-unequal(trim(cut.shared), '')
+    files.push
+      make file-text
+        bind name, 'Term.swift'
+        bind text, cut.shared
+
+  walk cut.units
+    take unit
+    files.push
+      make file-text
+        bind name, unit.file
+        bind text, unit.text
+
+  firm packed
+    make unit-files
+      bind main, 'Term.swift'
+      bind files, files
+
+  back
+    plan-swift-package-workspace
+      bind units, packed
+      bind edges, edges
+      bind package-name, package-name
+      bind main-source, main-source
+      bind target-limit, target-limit

@@ -1,0 +1,976 @@
+# Relocatable Object Emission, Content-Addressed `.o` Caching,
+# Early-Cutoff Recompilation, and Multi-Unit Native Linking Suite.
+#
+# Verifies:
+# - Mach-O 64-bit `MH_OBJECT` header, sections, `nlist_64` symtab,
+#   and ARM64/x86-64 relocations (including signed addends)
+# - ELF64 `ET_REL` header, sections, `.symtab`/`.strtab`, and
+#   `.rela.text` (including signed negative addends)
+# - Windows COFF `.obj` header, sections, short & long string-table
+#   symbol names, and `IMAGE_RELOCATION` entries
+# - Deterministic POSIX `!<arch>\n` static archives, link-graph
+#   completeness checks, and `ld` / `ld.lld` / `lld-link` specs
+# - Multi-unit `compile-program-units` content-hash cache hits
+#   skipping codegen on unchanged modules and early-cutoff reuse on
+#   body-only upstream edits across Mach-O, ELF64, Tiny PIE, PE32+
+# - On-disk `.base/@term/code/obj/<hash>.o` persistence and reuse
+#   through `emit-machine`.
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name test-bytes-length
+  find to-text, name test-bytes-to-text
+
+load @term/base/file/blocking
+  find exists, name test-path-exists
+  find write-path
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-u32-le
+  find write-u8
+
+load @term/base/list
+  find list
+
+load @term/base/path
+  find join, name test-path-join
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains
+
+load @term/command/work/build/emit-machine
+  find emit-machine
+  find machine-emit-request
+  find machine-object-file-path
+
+load @term/compiler/compile/node
+  find binary-op
+  find expression
+  find function-param
+  find number-type
+  find statement
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/machine/driver/program
+  find bytes-sha256-hex
+  find compile-program-units
+  find default-program-compile-options
+  find make-statement-unit
+  find program-compile-options
+  find program-source-unit
+
+load @term/machine/emit/elf
+  find elf-machine
+  find elf-object-input
+  find elf-relocation
+  find elf-relocation-kind
+  find elf-section-kind
+  find elf-symbol
+  find emit-elf-object
+  find read-elf-object
+  find verify-elf-object
+
+load @term/machine/emit/linker
+  find build-static-archive-bytes
+  find emit-unit-object
+  find plan-system-linker-invocation
+  find unit-object-emit-input
+  find verify-link-graph-completeness
+  find verify-static-archive
+  find verify-unit-object
+
+load @term/machine/emit/macho
+  find emit-macho-object
+  find macho-architecture
+  find macho-object-input
+  find macho-relocation
+  find macho-relocation-kind
+  find macho-section-kind
+  find macho-symbol
+  find read-macho-object
+  find verify-macho-object
+
+load @term/machine/emit/object
+  find object-artifact
+  find object-format
+  find object-relocation
+  find object-relocation-kind
+  find object-section-kind
+  find object-symbol
+  find unit-object-cache-relative-path
+
+load @term/machine/emit/pe
+  find coff-object-input
+  find coff-relocation
+  find coff-relocation-kind
+  find coff-section-kind
+  find coff-symbol
+  find emit-coff-object
+  find pe-architecture
+  find read-coff-object
+  find verify-coff-object
+
+task make-four-byte-nop, mark private
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-u32-le(sink, 3573751839)
+  write-u32-le(sink, 3596551104)
+  back finish-bytes(sink)
+
+task make-corrupted-bytes, mark private
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-u8(sink, 1)
+  write-u8(sink, 2)
+  write-u8(sink, 3)
+  write-u8(sink, 4)
+  back finish-bytes(sink)
+
+task poc-span, mark private
+  take file-name, like text
+  like span
+
+  firm pos
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, file-name
+      bind start, pos
+      bind end, pos
+
+task poc-int, mark private
+  take value, like number
+  take span-node, like span
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, span-node
+
+task poc-var, mark private
+  take name, like text
+  take span-node, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, span-node
+
+task poc-binary, mark private
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  take span-node, like span
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, span-node
+
+task poc-call, mark private
+  take callee-name, like text
+  take arguments, like list, like expression
+  take span-node, like span
+  like expression
+
+  back
+    make expression.call
+      bind callee, poc-var(callee-name, span-node)
+      bind args, arguments
+      bind span, span-node
+
+task poc-param, mark private
+  take name, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, number-type()
+
+task poc-return, mark private
+  take value, like expression
+  take span-node, like span
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, span-node
+
+task poc-function, mark private
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  take span-node, like span
+  like statement
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind result, make some, number-type()
+      bind result-width, ''
+      bind generics, make list
+      bind private, false
+      bind span, span-node
+
+task make-two-unit-program, mark private
+  take multiplier, like number
+  like list, like program-source-unit
+
+  firm math-span, poc-span('/virtual/math.term')
+  firm app-span, poc-span('/virtual/app.term')
+
+  flex math-deps, like list, like text
+    make list
+
+  flex app-deps, like list, like text
+    make list
+
+  app-deps.push('math')
+
+  flex scale-params, like list, like function-param
+    make list
+
+  scale-params.push(poc-param('first'))
+  scale-params.push(poc-param('second'))
+
+  firm mul-expr
+    poc-binary
+      bind operator, make binary-op.times
+      bind left, poc-var('first', math-span)
+      bind right, poc-int(multiplier, math-span)
+      bind span-node, math-span
+
+  firm add-expr
+    poc-binary
+      bind operator, make binary-op.plus
+      bind left, mul-expr
+      bind right, poc-var('second', math-span)
+      bind span-node, math-span
+
+  flex scale-body, like list, like statement
+    make list
+
+  scale-body.push(poc-return(add-expr, math-span))
+
+  flex math-stmts, like list, like statement
+    make list
+
+  math-stmts.push
+    poc-function
+      bind name, 'scale-sum'
+      bind params, scale-params
+      bind body, scale-body
+      bind span-node, math-span
+
+  flex main-params, like list, like function-param
+    make list
+
+  flex call-args, like list, like expression
+    make list
+
+  call-args.push(poc-int(10, app-span))
+  call-args.push(poc-int(2, app-span))
+
+  firm call-expr
+    poc-call
+      bind callee-name, 'scale-sum'
+      bind arguments, call-args
+      bind span-node, app-span
+
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push(poc-return(call-expr, app-span))
+
+  flex app-stmts, like list, like statement
+    make list
+
+  app-stmts.push
+    poc-function
+      bind name, 'main'
+      bind params, main-params
+      bind body, main-body
+      bind span-node, app-span
+
+  flex units, like list, like program-source-unit
+    make list
+
+  units.push
+    make-statement-unit
+      bind module-name, 'math'
+      bind file-path, '/virtual/math.term'
+      bind dependencies, math-deps
+      bind statements, math-stmts
+
+  units.push
+    make-statement-unit
+      bind module-name, 'app'
+      bind file-path, '/virtual/app.term'
+      bind dependencies, app-deps
+      bind statements, app-stmts
+
+  back units
+
+task build-object-cache-map, mark private
+  take artifacts, like list, like object-artifact
+  like hash
+    like text
+    like bytes
+
+  flex cache-map
+    like hash
+      like text
+      like bytes
+    make hash
+
+  walk artifacts
+    take artifact
+
+    cache-map.set(artifact.content-hash, artifact.object-bytes)
+
+  back cache-map
+
+test 'macho MH_OBJECT emit, verify, and lossless round-trip'
+  firm text-bytes, make-four-byte-nop()
+  firm const-bytes, from-text('hello-macho')
+  firm data-bytes, from-text('data-slot')
+
+  flex symbols, like list, like macho-symbol
+    make list
+
+  symbols.push
+    make macho-symbol
+      bind name, '__term_rodata_0'
+      bind section, make macho-section-kind.const-data
+      bind offset, 0
+      bind is-external, false
+
+  symbols.push
+    make macho-symbol
+      bind name, '__term_fn_alpha'
+      bind section, make macho-section-kind.text
+      bind offset, 0
+      bind is-external, true
+
+  flex relocations, like list, like macho-relocation
+    make list
+
+  relocations.push
+    make macho-relocation
+      bind kind, make macho-relocation-kind.aarch64-call-26
+      bind at-offset, 0
+      bind target-symbol, '__term_fn_beta'
+      bind addend, 0
+
+  relocations.push
+    make macho-relocation
+      bind kind, make macho-relocation-kind.aarch64-adr-21
+      bind at-offset, 4
+      bind target-symbol, '__term_rodata_0'
+      bind addend, subtract(0, 12)
+
+  flex undefs, like list, like text
+    make list
+
+  undefs.push('__term_fn_beta')
+
+  firm emitted
+    emit-macho-object
+      make macho-object-input
+        bind architecture, make macho-architecture.aarch64
+        bind text-bytes, text-bytes
+        bind const-bytes, const-bytes
+        bind data-bytes, data-bytes
+        bind bss-size, 24
+        bind symbols, symbols
+        bind relocations, relocations
+        bind undefined-symbols, undefs
+
+  want emitted.ok
+  want is-equal(byte-at-or(emitted.binary, 0, 0), 207)
+  want is-equal(byte-at-or(emitted.binary, 1, 0), 250)
+  want is-equal(byte-at-or(emitted.binary, 2, 0), 237)
+  want is-equal(byte-at-or(emitted.binary, 3, 0), 254)
+  want is-equal(byte-at-or(emitted.binary, 12, 0), 1)
+  want verify-macho-object(emitted.binary)
+  want not(verify-macho-object(make-corrupted-bytes()))
+
+  firm parsed, read-macho-object(emitted.binary)
+
+  want parsed.ok
+  want is-equal(test-bytes-length(parsed.text-bytes), test-bytes-length(text-bytes))
+  want is-equal(test-bytes-to-text(parsed.const-bytes), 'hello-macho')
+  want is-equal(test-bytes-to-text(parsed.data-bytes), 'data-slot')
+  want is-equal(parsed.bss-size, 24)
+  want is-equal(parsed.symbols.length, 2)
+  want is-equal(parsed.undefined-symbols.length, 1)
+  want is-equal(parsed.undefined-symbols.get(0), '__term_fn_beta')
+  want is-equal(parsed.relocations.length, 2)
+  want is-equal(parsed.relocations.get(0).target-symbol, '__term_fn_beta')
+  want is-equal(parsed.relocations.get(1).target-symbol, '__term_rodata_0')
+  want is-equal(parsed.relocations.get(1).addend, subtract(0, 12))
+
+test 'elf64 ET_REL emit, verify, and lossless round-trip'
+  firm text-bytes, make-four-byte-nop()
+  firm rodata-bytes, from-text('hello-elf')
+  firm data-bytes, from-text('elf-rw')
+
+  flex symbols, like list, like elf-symbol
+    make list
+
+  symbols.push
+    make elf-symbol
+      bind name, '__term_rodata_0'
+      bind section, make elf-section-kind.rodata
+      bind offset, 0
+      bind size, test-bytes-length(rodata-bytes)
+      bind is-global, false
+
+  symbols.push
+    make elf-symbol
+      bind name, '__term_fn_gamma'
+      bind section, make elf-section-kind.text
+      bind offset, 0
+      bind size, test-bytes-length(text-bytes)
+      bind is-global, true
+
+  flex relocations, like list, like elf-relocation
+    make list
+
+  relocations.push
+    make elf-relocation
+      bind kind, make elf-relocation-kind.x86-64-relative-32
+      bind at-offset, 1
+      bind target-symbol, '__term_fn_delta'
+      bind addend, subtract(0, 4)
+
+  relocations.push
+    make elf-relocation
+      bind kind, make elf-relocation-kind.x86-64-absolute-64
+      bind at-offset, 4
+      bind target-symbol, '__term_rodata_0'
+      bind addend, 16
+
+  flex undefs, like list, like text
+    make list
+
+  undefs.push('__term_fn_delta')
+
+  firm emitted
+    emit-elf-object
+      make elf-object-input
+        bind machine, make elf-machine.x86-64
+        bind text-bytes, text-bytes
+        bind rodata-bytes, rodata-bytes
+        bind data-bytes, data-bytes
+        bind bss-size, 32
+        bind symbols, symbols
+        bind relocations, relocations
+        bind undefined-symbols, undefs
+
+  want emitted.ok
+  want is-equal(byte-at-or(emitted.binary, 0, 0), 127)
+  want is-equal(byte-at-or(emitted.binary, 1, 0), 69)
+  want is-equal(byte-at-or(emitted.binary, 2, 0), 76)
+  want is-equal(byte-at-or(emitted.binary, 3, 0), 70)
+  want is-equal(byte-at-or(emitted.binary, 4, 0), 2)
+  want is-equal(byte-at-or(emitted.binary, 16, 0), 1)
+  want is-equal(byte-at-or(emitted.binary, 56, 0), 0)
+  want verify-elf-object(emitted.binary)
+  want not(verify-elf-object(make-corrupted-bytes()))
+
+  firm parsed, read-elf-object(emitted.binary)
+
+  want parsed.ok
+  want is-equal(test-bytes-length(parsed.text-bytes), test-bytes-length(text-bytes))
+  want is-equal(test-bytes-to-text(parsed.rodata-bytes), 'hello-elf')
+  want is-equal(test-bytes-to-text(parsed.data-bytes), 'elf-rw')
+  want is-equal(parsed.bss-size, 32)
+  want is-equal(parsed.symbols.length, 2)
+  want is-equal(parsed.undefined-symbols.length, 1)
+  want is-equal(parsed.undefined-symbols.get(0), '__term_fn_delta')
+  want is-equal(parsed.relocations.length, 2)
+  want is-equal(parsed.relocations.get(0).target-symbol, '__term_fn_delta')
+  want is-equal(parsed.relocations.get(0).addend, subtract(0, 4))
+  want is-equal(parsed.relocations.get(1).target-symbol, '__term_rodata_0')
+  want is-equal(parsed.relocations.get(1).addend, 16)
+
+test 'coff .obj emit, verify, and long-symbol string-table round-trip'
+  firm text-bytes, make-four-byte-nop()
+  firm rdata-bytes, from-text('hello-coff')
+  firm data-bytes, from-text('coff-rw')
+
+  flex symbols, like list, like coff-symbol
+    make list
+
+  symbols.push
+    make coff-symbol
+      bind name, 'main'
+      bind section, make coff-section-kind.text
+      bind offset, 0
+      bind is-external, true
+      bind is-defined, true
+
+  symbols.push
+    make coff-symbol
+      bind name, '__term_fn_long_module_helper_symbol'
+      bind section, make coff-section-kind.rdata
+      bind offset, 0
+      bind is-external, false
+      bind is-defined, true
+
+  flex relocations, like list, like coff-relocation
+    make list
+
+  relocations.push
+    make coff-relocation
+      bind kind, make coff-relocation-kind.x86-64-relative-32
+      bind at-offset, 1
+      bind target-symbol, '__term_fn_external_callee'
+      bind addend, 0
+
+  relocations.push
+    make coff-relocation
+      bind kind, make coff-relocation-kind.x86-64-absolute-64
+      bind at-offset, 4
+      bind target-symbol, '__term_fn_long_module_helper_symbol'
+      bind addend, 0
+
+  flex undefs, like list, like text
+    make list
+
+  undefs.push('__term_fn_external_callee')
+
+  firm emitted
+    emit-coff-object
+      make coff-object-input
+        bind architecture, make pe-architecture.x86-64
+        bind text-bytes, text-bytes
+        bind rdata-bytes, rdata-bytes
+        bind data-bytes, data-bytes
+        bind bss-size, 16
+        bind symbols, symbols
+        bind relocations, relocations
+        bind undefined-symbols, undefs
+
+  want emitted.ok
+  want is-equal(byte-at-or(emitted.binary, 0, 0), 100)
+  want is-equal(byte-at-or(emitted.binary, 1, 0), 134)
+  want is-equal(byte-at-or(emitted.binary, 16, 0), 0)
+  want is-equal(byte-at-or(emitted.binary, 17, 0), 0)
+  want verify-coff-object(emitted.binary)
+  want not(verify-coff-object(make-corrupted-bytes()))
+
+  firm parsed, read-coff-object(emitted.binary)
+
+  want parsed.ok
+  want is-equal(test-bytes-length(parsed.text-bytes), test-bytes-length(text-bytes))
+  want is-equal(test-bytes-to-text(parsed.rdata-bytes), 'hello-coff')
+  want is-equal(test-bytes-to-text(parsed.data-bytes), 'coff-rw')
+  want is-equal(parsed.bss-size, 16)
+  want is-equal(parsed.symbols.length, 2)
+  want is-equal(parsed.undefined-symbols.length, 1)
+  want is-equal(parsed.undefined-symbols.get(0), '__term_fn_external_callee')
+  want is-equal(parsed.relocations.length, 2)
+  want is-equal(parsed.relocations.get(0).target-symbol, '__term_fn_external_callee')
+  want is-equal(parsed.relocations.get(1).target-symbol, '__term_fn_long_module_helper_symbol')
+
+test 'static archive, link graph checks, and system ld/lld specs'
+  firm nop-bytes, make-four-byte-nop()
+  firm empty-bytes, from-text('')
+
+  flex helper-syms, like list, like object-symbol
+    make list
+
+  helper-syms.push
+    make object-symbol
+      bind name, '__term_fn_helper'
+      bind section, make object-section-kind.text
+      bind offset, 0
+      bind size, test-bytes-length(nop-bytes)
+      bind is-external, true
+      bind is-defined, true
+
+  flex no-relocs, like list, like object-relocation
+    make list
+
+  firm helper-obj
+    emit-unit-object
+      make unit-object-emit-input
+        bind module-name, 'helper'
+        bind target-name, 'aarch64-darwin'
+        bind content-hash, 'aaaa1111bbbb2222cccc3333dddd4444'
+        bind interface-hash, 'iface-helper-1'
+        bind text-bytes, nop-bytes
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind symbols, helper-syms
+        bind relocations, no-relocs
+
+  flex entry-syms, like list, like object-symbol
+    make list
+
+  entry-syms.push
+    make object-symbol
+      bind name, '_main'
+      bind section, make object-section-kind.text
+      bind offset, 0
+      bind size, test-bytes-length(nop-bytes)
+      bind is-external, true
+      bind is-defined, true
+
+  flex entry-relocs, like list, like object-relocation
+    make list
+
+  entry-relocs.push
+    make object-relocation
+      bind kind, make object-relocation-kind.aarch64-call-26
+      bind section, make object-section-kind.text
+      bind at-offset, 0
+      bind target-symbol, '__term_fn_helper'
+      bind addend, 0
+
+  firm entry-obj
+    emit-unit-object
+      make unit-object-emit-input
+        bind module-name, 'entry'
+        bind target-name, 'aarch64-darwin'
+        bind content-hash, 'eeee5555ffff6666aaaa7777bbbb8888'
+        bind interface-hash, 'iface-entry-1'
+        bind text-bytes, nop-bytes
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind symbols, entry-syms
+        bind relocations, entry-relocs
+        bind entry-symbol, '_main'
+        bind entry-offset, 0
+
+  flex complete-list, like list, like object-artifact
+    make list
+
+  complete-list.push(helper-obj)
+  complete-list.push(entry-obj)
+
+  flex empty-dyn, like list, like text
+    make list
+
+  firm complete-check, verify-link-graph-completeness(complete-list, empty-dyn)
+
+  want complete-check.ok
+  want is-equal(complete-check.defined-external-count, 2)
+  want is-equal(complete-check.resolved-relocation-count, 1)
+  want is-equal(complete-check.unresolved-symbols.length, 0)
+  want is-equal(complete-check.duplicate-symbols.length, 0)
+
+  # Negative control: missing helper triggers unresolved symbol diagnostic.
+  flex incomplete-list, like list, like object-artifact
+    make list
+
+  incomplete-list.push(entry-obj)
+
+  firm incomplete-check, verify-link-graph-completeness(incomplete-list, empty-dyn)
+
+  want not(incomplete-check.ok)
+  want is-equal(incomplete-check.unresolved-symbols.length, 1)
+  want is-equal(incomplete-check.unresolved-symbols.get(0), '__term_fn_helper')
+
+  # Negative control: duplicate helper triggers duplicate symbol diagnostic.
+  flex dup-list, like list, like object-artifact
+    make list
+
+  dup-list.push(helper-obj)
+  dup-list.push(helper-obj)
+
+  firm dup-check, verify-link-graph-completeness(dup-list, empty-dyn)
+
+  want not(dup-check.ok)
+  want is-equal(dup-check.duplicate-symbols.length, 1)
+
+  # Deterministic POSIX `!<arch>\n` static archive verification.
+  firm archive-bytes, build-static-archive-bytes(complete-list)
+
+  want verify-static-archive(archive-bytes, 2)
+  want not(verify-static-archive(archive-bytes, 3))
+  want not(verify-static-archive(make-corrupted-bytes(), 1))
+
+  # System linker specs for macOS `ld`, Linux `ld.lld`, Windows `lld-link`.
+  flex obj-paths, like list, like text
+    make list
+
+  obj-paths.push(unit-object-cache-relative-path(helper-obj.content-hash))
+  obj-paths.push(unit-object-cache-relative-path(entry-obj.content-hash))
+
+  firm mac-spec
+    plan-system-linker-invocation
+      bind target-name, 'aarch64-darwin'
+      bind entry-symbol, '_main'
+      bind object-paths, obj-paths
+      bind output-path, 'host/machine/app'
+      bind dynamic-libraries, empty-dyn
+
+  firm linux-spec
+    plan-system-linker-invocation
+      bind target-name, 'x86-64-linux'
+      bind entry-symbol, '_start'
+      bind object-paths, obj-paths
+      bind output-path, 'host/machine/app'
+      bind dynamic-libraries, empty-dyn
+
+  firm win-spec
+    plan-system-linker-invocation
+      bind target-name, 'x86-64-windows'
+      bind entry-symbol, 'main'
+      bind object-paths, obj-paths
+      bind output-path, 'host/machine/app.exe'
+      bind dynamic-libraries, empty-dyn
+
+  want is-equal(mac-spec.executable, 'ld')
+  want is-equal(linux-spec.executable, 'ld.lld')
+  want is-equal(win-spec.executable, 'lld-link')
+  want is-equal(mac-spec.object-paths.length, 2)
+  want contains(mac-spec.object-paths.get(0), '.base/@term/code/obj/')
+
+test 'multi-unit object cache hit and early cutoff across Mach-O, ELF64, PE32+'
+  firm units-v1, make-two-unit-program(2)
+  firm units-v2, make-two-unit-program(3)
+
+  # 1. Apple Silicon Mach-O (aarch64-darwin): cold -> warm hit -> early cutoff.
+  firm mac-cold-opts, default-program-compile-options('aarch64-darwin')
+  firm mac-cold, compile-program-units(units-v1, mac-cold-opts)
+
+  want mac-cold.ok
+  want mac-cold.audit-passed
+  want mac-cold.signature-verified
+  want is-equal(mac-cold.object-artifacts.length, 2)
+  want is-equal(mac-cold.metrics.object-cache-hits, 0)
+  want is-equal(mac-cold.metrics.object-cache-misses, 2)
+  firm macho-fmt, make object-format.macho-object
+
+  want verify-unit-object(macho-fmt, mac-cold.object-artifacts.get(0).object-bytes)
+  want verify-unit-object(macho-fmt, mac-cold.object-artifacts.get(1).object-bytes)
+
+  firm mac-cache, build-object-cache-map(mac-cold.object-artifacts)
+  firm mac-warm-opts
+    make program-compile-options
+      bind target-name, 'aarch64-darwin'
+      bind entry-name, 'main'
+      bind tier, 1
+      bind enable-object-cache, true
+      bind cached-objects, mac-cache
+
+  firm mac-warm, compile-program-units(units-v1, mac-warm-opts)
+
+  want mac-warm.ok
+  want mac-warm.audit-passed
+  want mac-warm.signature-verified
+  want is-equal(mac-warm.metrics.object-cache-hits, 2)
+  want is-equal(mac-warm.metrics.object-cache-misses, 0)
+  want mac-warm.object-artifacts.get(0).from-cache
+  want mac-warm.object-artifacts.get(1).from-cache
+  want is-equal(mac-warm.binary-sha256, mac-cold.binary-sha256)
+
+  # Body-only edit to `math` keeps its interface hash unchanged,
+  # so `app` skips codegen via early cutoff (1 hit, 1 miss).
+  firm mac-edit, compile-program-units(units-v2, mac-warm-opts)
+
+  want mac-edit.ok
+  want mac-edit.audit-passed
+  want mac-edit.signature-verified
+  want is-equal(mac-edit.metrics.object-cache-hits, 1)
+  want is-equal(mac-edit.metrics.object-cache-misses, 1)
+  want not(mac-edit.object-artifacts.get(0).from-cache)
+  want mac-edit.object-artifacts.get(1).from-cache
+  want is-unequal(mac-edit.binary-sha256, mac-cold.binary-sha256)
+
+  # 2. Linux ELF64 (x86-64-linux): W^X + Tiny PIE cold -> warm hit.
+  firm elf-cold-opts, default-program-compile-options('x86-64-linux')
+  firm elf-cold, compile-program-units(units-v1, elf-cold-opts)
+
+  want elf-cold.ok
+  want elf-cold.audit-passed
+  want elf-cold.wx-verified
+  want is-equal(elf-cold.object-artifacts.length, 2)
+  want is-equal(elf-cold.metrics.object-cache-misses, 2)
+  firm elf-fmt, make object-format.elf-relocatable
+
+  want verify-unit-object(elf-fmt, elf-cold.object-artifacts.get(0).object-bytes)
+  want verify-unit-object(elf-fmt, elf-cold.object-artifacts.get(1).object-bytes)
+
+  firm elf-cache, build-object-cache-map(elf-cold.object-artifacts)
+  firm elf-warm-opts
+    make program-compile-options
+      bind target-name, 'x86-64-linux'
+      bind entry-name, 'main'
+      bind tier, 1
+      bind enable-object-cache, true
+      bind cached-objects, elf-cache
+
+  firm elf-warm, compile-program-units(units-v1, elf-warm-opts)
+
+  want elf-warm.ok
+  want elf-warm.wx-verified
+  want is-equal(elf-warm.metrics.object-cache-hits, 2)
+  want is-equal(elf-warm.metrics.object-cache-misses, 0)
+  want is-equal(elf-warm.binary-sha256, elf-cold.binary-sha256)
+
+  firm tiny-opts
+    make program-compile-options
+      bind target-name, 'x86-64-linux'
+      bind entry-name, 'main'
+      bind tier, 1
+      bind tiny-elf, true
+      bind enable-object-cache, true
+
+  firm tiny-res, compile-program-units(units-v1, tiny-opts)
+
+  want tiny-res.ok
+  want tiny-res.wx-verified
+  want is-below(test-bytes-length(tiny-res.binary), test-bytes-length(elf-cold.binary))
+
+  # 3. Windows PE32+ (x86-64-windows): COFF `.obj` cold -> warm hit.
+  firm pe-cold-opts, default-program-compile-options('x86-64-windows')
+  firm pe-cold, compile-program-units(units-v1, pe-cold-opts)
+
+  want pe-cold.ok
+  want pe-cold.audit-passed
+  want is-equal(pe-cold.object-artifacts.length, 2)
+  want is-equal(pe-cold.metrics.object-cache-misses, 2)
+  firm coff-fmt, make object-format.coff-object
+
+  want verify-unit-object(coff-fmt, pe-cold.object-artifacts.get(0).object-bytes)
+  want verify-unit-object(coff-fmt, pe-cold.object-artifacts.get(1).object-bytes)
+
+  firm pe-cache, build-object-cache-map(pe-cold.object-artifacts)
+  firm pe-warm-opts
+    make program-compile-options
+      bind target-name, 'x86-64-windows'
+      bind entry-name, 'main'
+      bind tier, 1
+      bind enable-object-cache, true
+      bind cached-objects, pe-cache
+
+  firm pe-warm, compile-program-units(units-v1, pe-warm-opts)
+
+  want pe-warm.ok
+  want pe-warm.audit-passed
+  want is-equal(pe-warm.metrics.object-cache-hits, 2)
+  want is-equal(pe-warm.metrics.object-cache-misses, 0)
+  want is-equal(pe-warm.binary-sha256, pe-cold.binary-sha256)
+
+test 'emit-machine persists and reuses .base/@term/code/obj/*.o on disk'
+  mark async
+  firm folder, temp-folder('parallel-object-cache-disk')
+  firm helper-file, test-path-join(folder, 'helper.term')
+  firm entry-file, test-path-join(folder, 'entry.term')
+  firm out-file, test-path-join(folder, 'app.bin')
+
+  firm helper-v1
+    text
+      task scale-value
+        take input, like number
+        like number
+
+        back multiply(input, 2)
+
+  firm helper-v2
+    text
+      task scale-value
+        take input, like number
+        like number
+
+        back multiply(input, 4)
+
+  firm entry-source
+    text
+      load ./helper
+        find scale-value
+
+      task main
+        like number
+
+        back scale-value(21)
+
+  write-path(helper-file, helper-v1)
+  write-path(entry-file, entry-source)
+
+  firm cold-req
+    make machine-emit-request
+      bind root, folder
+      bind file, entry-file
+      bind mode, 'machine'
+      bind target-name, 'x86-64-linux'
+      bind output-path, out-file
+      bind tier, 0
+      bind use-cache, false
+      bind use-object-cache, true
+      bind emit-assembly, false
+
+  firm cold-out, emit-machine(cold-req, wait true)
+
+  want cold-out.ok
+  want is-equal(cold-out.object-artifacts.length, 2)
+  want is-equal(cold-out.object-cache-hits, 0)
+  want is-equal(cold-out.object-cache-misses, 2)
+
+  firm obj-path-0, machine-object-file-path(folder, cold-out.object-artifacts.get(0).content-hash)
+  firm obj-path-1, machine-object-file-path(folder, cold-out.object-artifacts.get(1).content-hash)
+
+  want test-path-exists(obj-path-0)
+  want test-path-exists(obj-path-1)
+
+  sift cold-out.linker-spec
+    case some
+      take spec
+      want is-equal(spec.executable, 'ld.lld')
+      want is-equal(spec.object-paths.length, 2)
+    case none
+      want false
+
+  # Second build with unchanged sources reuses BOTH `.o` files from disk.
+  firm warm-out, emit-machine(cold-req, wait true)
+
+  want warm-out.ok
+  want is-equal(warm-out.object-cache-hits, 2)
+  want is-equal(warm-out.object-cache-misses, 0)
+  want is-equal(bytes-sha256-hex(warm-out.binary), bytes-sha256-hex(cold-out.binary))
+
+  # Body-only edit to `helper.term` recompiles only `helper` and reuses `entry.o`.
+  write-path(helper-file, helper-v2)
+
+  firm edit-out, emit-machine(cold-req, wait true)
+
+  want edit-out.ok
+  want is-equal(edit-out.object-cache-hits, 1)
+  want is-equal(edit-out.object-cache-misses, 1)
+  want is-unequal(bytes-sha256-hex(edit-out.binary), bytes-sha256-hex(cold-out.binary))
