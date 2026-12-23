@@ -1,0 +1,865 @@
+# Compile-time typed JSON serializer lowering (`@term/base/json` `encode`).
+#
+# Rewrites `encode(value)` / `encode(value, policy)` calls on typed `form`s
+# (and lists of typed `form`s) into zero-reflection monomorphized pure-Term
+# encoders using `@term/base/json` primitives (`json-make-object`,
+# `json-set-field`, `json-make-array`, `json-push-item`, `json-from-text`,
+# `json-from-number`, `json-from-boolean`, `json-make-null`, `json-stringify`).
+#
+# Key-naming policy (default `'snake'`):
+#   - Any `link` carrying an explicit `name '...'` (`field.nick`) uses that exact key.
+#   - `'snake'` converts kebab-case to snake_case (`schema-version` -> `schema_version`).
+#   - `'camel'` converts kebab-case to camelCase (`schema-version` -> `schemaVersion`).
+#   - `'pascal'` converts kebab-case to PascalCase (`schema-version` -> `SchemaVersion`).
+#   - `'kebab'` keeps kebab-case verbatim (`schema-version` -> `schema-version`).
+#
+# Pure AST-to-AST pass running before backend codegen so Node, Cloudflare,
+# Browser, Rust, Swift, Kotlin, and Machine targets stay 100% identical.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find ends-with
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find to-upper-case
+
+load @term/compiler/parser/diagnostic
+  find span
+
+load @term/compiler/compile/node
+  find expression
+  find form-field
+  find function-param
+  find generic-param
+  find match-case
+  find statement
+  find statement-branch
+  find type
+
+form json-lower-state, mark private
+  link record-forms, like hash text statement
+  link generated-names, like hash text boolean
+  link generated-functions, like list statement
+
+task make-json-lower-state, mark private
+  take record-forms, like hash text statement
+  like json-lower-state
+
+  flex generated-names, like hash text boolean
+    make hash
+  flex generated-functions, like list statement
+    make list
+
+  back
+    make json-lower-state
+      bind record-forms
+      bind generated-names
+      bind generated-functions
+
+task capitalize-word, mark private
+  take word, like text
+  like text
+
+  case is-absent(word)
+    back ''
+
+  firm head
+    substring
+      bind value, word
+      bind start-index, 0
+      bind end-index, 1
+  firm tail
+    substring
+      bind value, word
+      bind start-index, 1
+  back '{to-upper-case(head)}{tail}'
+
+# Convert a kebab-case Term field name into the target JSON wire key policy.
+task convert-json-key-case
+  take field-name, like text
+  take policy, like text
+  like text
+
+  fork
+    case is-equal(policy, 'kebab')
+      back field-name
+    case is-equal(policy, 'camel')
+      firm parts, split(field-name, '-')
+      flex pieces, like list text
+        make list
+      flex index, 0
+
+      walk parts
+        take part
+
+        fork
+          case is-equal(index, 0)
+            pieces.push(part)
+          miss
+            pieces.push(capitalize-word(part))
+
+        save index, add(index, 1)
+
+      back join(pieces, '')
+    case is-equal(policy, 'pascal')
+      firm parts, split(field-name, '-')
+      flex pieces, like list text
+        make list
+
+      walk parts
+        take part
+
+        pieces.push(capitalize-word(part))
+
+      back join(pieces, '')
+    miss
+      back
+        replace-all
+          bind value, field-name
+          bind pattern, '-'
+          bind replacement, '_'
+
+task wire-key-for-field, mark private
+  take field, like form-field
+  take policy, like text
+  like text
+
+  case is-present(field.nick)
+    back field.nick
+
+  back convert-json-key-case(field.name, policy)
+
+task encoder-function-name, mark private
+  take form-name, like text
+  take policy, like text
+  like text
+
+  back '__term-json-encode-{policy}-{form-name}'
+
+task make-var-expr, mark private
+  take name, like text
+  take at, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name
+      bind span, at
+
+task make-string-expr, mark private
+  take value, like text
+  take at, like span
+  like expression
+
+  back
+    make expression.string
+      bind value
+      bind span, at
+
+task make-member-expr, mark private
+  take target, like expression
+  take name, like text
+  take at, like span
+  like expression
+
+  back
+    make expression.member
+      bind target
+      bind name
+      bind span, at
+
+task make-call-expr, mark private
+  take callee-name, like text
+  take args, like list expression
+  take at, like span
+  like expression
+
+  back
+    make expression.call
+      bind callee, make-var-expr(callee-name, at)
+      bind args
+      bind span, at
+
+task make-single-arg, mark private
+  take first, like expression
+  like list expression
+
+  flex args, like list expression
+    make list
+
+  args.push(first)
+  back args
+
+task make-two-args, mark private
+  take first, like expression
+  take second, like expression
+  like list expression
+
+  flex args, like list expression
+    make list
+
+  args.push
+    first
+    second
+  back args
+
+task make-three-args, mark private
+  take first, like expression
+  take second, like expression
+  take third, like expression
+  like list expression
+
+  flex args, like list expression
+    make list
+
+  args.push
+    first
+    second
+    third
+  back args
+
+task make-empty-args, mark private
+  like list expression
+
+  flex args, like list expression
+    make list
+
+  back args
+
+task make-let-statement, mark private
+  take name, like text
+  take init, like expression
+  take at, like span
+  like statement
+
+  back
+    make statement.let
+      bind name
+      bind init
+      bind mutable, false
+      bind span, at
+
+task make-expr-statement, mark private
+  take expr, like expression
+  take at, like span
+  like statement
+
+  back
+    make statement.expression
+      bind expr
+      bind span, at
+
+task is-json-encode-callee, mark private
+  take callee, like expression
+  like boolean
+
+  sift callee
+    case variable
+      take name
+      back
+        or
+          is-equal(name, 'encode')
+          is-equal(name, 'encode-json')
+          ends-with(name, '__encode')
+    miss
+      back false
+
+task extract-policy, mark private
+  take args, like list expression
+  like text
+
+  case is-below(args.length, 2)
+    back 'snake'
+
+  firm second, get(args, 1)
+
+  sift second
+    case string
+      take value
+      back value
+    miss
+      back 'snake'
+
+task resolve-argument-type, mark private
+  take arg, like expression
+  like maybe type
+
+  sift arg
+    case record
+      take name
+      firm named
+        make type.named
+          bind name
+      back make some, named
+    case variable
+      take type, name inferred
+      back inferred
+    case call
+      take type, name inferred
+      back inferred
+    case member
+      take type, name inferred
+      back inferred
+    case array
+      take type, name inferred
+      back inferred
+    miss
+      back make none
+
+task clone-seen-map, mark private
+  take seen, like hash text boolean
+  take extra, like text
+  like hash text boolean
+
+  flex copy, like hash text boolean
+    make hash
+
+  walk seen.keys()
+    take key
+
+    copy.set(key, true)
+
+  copy.set(extra, true)
+  back copy
+
+# Emit statements that encode `value-expr` of type `value-type` into a JSON dynamic
+# expression, generating helper encoder functions on demand for any nested record forms.
+task build-encode-expression, mark private
+  mark roam
+  take state, like json-lower-state
+  take value-expr, like expression
+  take value-type, like type
+  take policy, like text
+  take seen, like hash text boolean
+  take at, like span
+  take out-statements, like list statement
+  take slot-index, like number
+  like expression
+
+  sift value-type
+    case string
+      back
+        make-call-expr
+          bind callee-name, 'json-from-text'
+          bind args, make-single-arg(value-expr)
+          bind at
+    case number
+      back
+        make-call-expr
+          bind callee-name, 'json-from-number'
+          bind args, make-single-arg(value-expr)
+          bind at
+    case float
+      back
+        make-call-expr
+          bind callee-name, 'json-from-number'
+          bind args, make-single-arg(value-expr)
+          bind at
+    case boolean
+      back
+        make-call-expr
+          bind callee-name, 'json-from-boolean'
+          bind args, make-single-arg(value-expr)
+          bind at
+    case array
+      take element
+      firm array-var, '__json_arr_{slot-index}'
+      firm item-var, '__json_item_{slot-index}'
+
+      out-statements.push
+        make-let-statement
+          bind name, array-var
+          bind init
+            make-call-expr
+              bind callee-name, 'json-make-array'
+              bind args, make-empty-args()
+              bind at
+          bind at
+
+      flex loop-body, like list statement
+        make list
+      firm encoded-item
+        build-encode-expression
+          bind state
+          bind value-expr, make-var-expr(item-var, at)
+          bind value-type, element
+          bind policy
+          bind seen
+          bind at
+          bind out-statements, loop-body
+          bind slot-index, add(slot-index, 1)
+
+      loop-body.push
+        make-expr-statement
+          bind expr
+            make-call-expr
+              bind callee-name, 'json-push-item'
+              bind args, make-two-args(make-var-expr(array-var, at), encoded-item)
+              bind at
+          bind at
+
+      out-statements.push
+        make statement.for-each
+          bind item, item-var
+          bind iterable, value-expr
+          bind body, loop-body
+          bind span, at
+
+      back make-var-expr(array-var, at)
+    case named
+      take name
+      take args, name type-args
+
+      case and(is-equal(name, 'list'), is-above(type-args.length, 0))
+        firm elem-type, get(type-args, 0)
+        firm array-var, '__json_list_{slot-index}'
+        firm item-var, '__json_item_{slot-index}'
+
+        out-statements.push
+          make-let-statement
+            bind name, array-var
+            bind init
+              make-call-expr
+                bind callee-name, 'json-make-array'
+                bind args, make-empty-args()
+                bind at
+            bind at
+
+        flex loop-body, like list statement
+          make list
+        firm encoded-item
+          build-encode-expression
+            bind state
+            bind value-expr, make-var-expr(item-var, at)
+            bind value-type, elem-type
+            bind policy
+            bind seen
+            bind at
+            bind out-statements, loop-body
+            bind slot-index, add(slot-index, 1)
+
+        loop-body.push
+          make-expr-statement
+            bind expr
+              make-call-expr
+                bind callee-name, 'json-push-item'
+                bind args, make-two-args(make-var-expr(array-var, at), encoded-item)
+                bind at
+            bind at
+
+        out-statements.push
+          make statement.for-each
+            bind item, item-var
+            bind iterable, value-expr
+            bind body, loop-body
+            bind span, at
+
+        back make-var-expr(array-var, at)
+
+      case state.record-forms.has(name)
+        firm helper-name
+          ensure-record-encoder
+            bind state
+            bind form-name, name
+            bind policy
+            bind seen
+            bind at
+
+        back
+          make-call-expr
+            bind callee-name, helper-name
+            bind args, make-single-arg(value-expr)
+            bind at
+
+      back value-expr
+    miss
+      back value-expr
+
+# Synthesize (once) a pure-Term encoder function `__term-json-encode-<policy>-<form>`
+# for a declared `statement.record-type`, returning its helper function name.
+task ensure-record-encoder, mark private
+  mark roam
+  take state, like json-lower-state
+  take form-name, like text
+  take policy, like text
+  take seen, like hash text boolean
+  take at, like span
+  like text
+
+  firm fn-name, encoder-function-name(form-name, policy)
+
+  case or(state.generated-names.has(fn-name), seen.has(fn-name))
+    back fn-name
+
+  state.generated-names.set(fn-name, true)
+  firm next-seen, clone-seen-map(seen, fn-name)
+  firm record-stmt, state.record-forms.get(form-name)
+
+  sift record-stmt
+    case record-type
+      take fields
+      flex body, like list statement
+        make list
+
+      body.push
+        make-let-statement
+          bind name, '__json_obj'
+          bind init
+            make-call-expr
+              bind callee-name, 'json-make-object'
+              bind args, make-empty-args()
+              bind at
+          bind at
+
+      flex field-index, 0
+
+      walk fields
+        take field
+
+        firm wire-key, wire-key-for-field(field, policy)
+        firm field-access
+          make-member-expr
+            bind target, make-var-expr('__json_val', at)
+            bind name, field.name
+            bind at
+        firm encoded-value
+          build-encode-expression
+            bind state
+            bind value-expr, field-access
+            bind value-type, field.type
+            bind policy
+            bind seen, next-seen
+            bind at
+            bind out-statements, body
+            bind slot-index, field-index
+
+        body.push
+          make-expr-statement
+            bind expr
+              make-call-expr
+                bind callee-name, 'json-set-field'
+                bind args
+                  make-three-args
+                    bind first, make-var-expr('__json_obj', at)
+                    bind second, make-string-expr(wire-key, at)
+                    bind third, encoded-value
+                bind at
+            bind at
+
+        save field-index, add(field-index, 1)
+
+      body.push
+        make statement.return
+          bind value, make some, make-var-expr('__json_obj', at)
+          bind span, at
+
+      flex params, like list function-param
+        make list
+      firm input-type
+        make type.named
+          bind name, form-name
+
+      params.push
+        make function-param
+          bind name, '__json_val'
+          bind type, input-type
+          bind span, at
+
+      flex no-generics, like list generic-param
+        make list
+
+      state.generated-functions.push
+        make statement.function
+          bind name, fn-name
+          bind params
+          bind body
+          bind result, make some, make type.dynamic
+          bind generics, no-generics
+          bind private, true
+          bind span, at
+    miss
+      firm skipped, 0
+
+  back fn-name
+
+task lower-expression, mark private
+  mark roam
+  take state, like json-lower-state
+  take expr, like expression
+  like expression
+
+  sift expr
+    case call
+      take callee
+      take args
+      take span, name at
+
+      case and(is-json-encode-callee(callee), is-above(args.length, 0))
+        firm target-arg, get(args, 0)
+        firm policy, extract-policy(args)
+        firm target-type, resolve-argument-type(target-arg)
+
+        sift target-type
+          case some
+            take resolved
+
+            sift resolved
+              case named
+                take form-name
+
+                case state.record-forms.has(form-name)
+                  flex empty-seen, like hash text boolean
+                    make hash
+                  firm helper-name
+                    ensure-record-encoder
+                      bind state
+                      bind form-name
+                      bind policy
+                      bind seen, empty-seen
+                      bind at
+                  firm encoded-call
+                    make-call-expr
+                      bind callee-name, helper-name
+                      bind args, make-single-arg(target-arg)
+                      bind at
+
+                  back
+                    make-call-expr
+                      bind callee-name, 'json-stringify'
+                      bind args, make-single-arg(encoded-call)
+                      bind at
+              miss
+                firm pass-through, 0
+          case none
+            firm pass-through, 0
+
+      flex rewritten-args, like list expression
+        make list
+
+      walk args
+        take arg
+
+        rewritten-args.push(lower-expression(state, arg))
+
+      back
+        make expression.call
+          bind callee, lower-expression(state, callee)
+          bind args, rewritten-args
+          bind span, at
+    miss
+      back expr
+
+task lower-statement, mark private
+  mark roam
+  take state, like json-lower-state
+  take stmt, like statement
+  like statement
+
+  sift stmt
+    case let
+      take name
+      take init
+      take mutable
+      take span, name at
+      take type, name let-type
+
+      back
+        make statement.let
+          bind name
+          bind init, lower-expression(state, init)
+          bind mutable
+          bind span, at
+          bind type, let-type
+    case return
+      take value
+      take span, name at
+
+      sift value
+        case some
+          take expr
+
+          back
+            make statement.return
+              bind value, make some, lower-expression(state, expr)
+              bind span, at
+        case none
+          back stmt
+    case expression
+      take expr
+      take span, name at
+
+      back
+        make statement.expression
+          bind expr, lower-expression(state, expr)
+          bind span, at
+    case if
+      take branches
+      take otherwise
+      take span, name at
+      flex next-branches, like list statement-branch
+        make list
+
+      walk branches
+        take branch
+
+        next-branches.push
+          make statement-branch
+            bind cond, lower-expression(state, branch.cond)
+            bind body, lower-statement-list(state, branch.body)
+
+      flex next-otherwise, like maybe list statement
+        make none
+
+      sift otherwise
+        case some
+          take else-body
+          save next-otherwise, make some, lower-statement-list(state, else-body)
+        case none
+          firm no-else, 0
+
+      back
+        make statement.if
+          bind branches, next-branches
+          bind otherwise, next-otherwise
+          bind span, at
+    case match
+      take subject
+      take cases
+      take otherwise
+      take span, name at
+      flex next-cases, like list match-case
+        make list
+
+      walk cases
+        take arm
+
+        next-cases.push
+          make match-case
+            bind tag, arm.tag
+            bind bindings, arm.bindings
+            bind body, lower-statement-list(state, arm.body)
+            bind span, arm.span
+
+      flex next-otherwise, like maybe list statement
+        make none
+
+      sift otherwise
+        case some
+          take else-body
+          save next-otherwise, make some, lower-statement-list(state, else-body)
+        case none
+          firm no-else, 0
+
+      back
+        make statement.match
+          bind subject, lower-expression(state, subject)
+          bind cases, next-cases
+          bind otherwise, next-otherwise
+          bind span, at
+    case for-each
+      take item
+      take iterable
+      take body
+      take span, name at
+
+      back
+        make statement.for-each
+          bind item
+          bind iterable, lower-expression(state, iterable)
+          bind body, lower-statement-list(state, body)
+          bind span, at
+    case function
+      take name
+      take params
+      take body
+      take result
+      take generics
+      take async
+      take private
+      take roam
+      take span, name at
+
+      back
+        make statement.function
+          bind name
+          bind params
+          bind body, lower-statement-list(state, body)
+          bind result
+          bind generics
+          bind async
+          bind private
+          bind roam
+          bind span, at
+    miss
+      back stmt
+
+task lower-statement-list, mark private
+  mark roam
+  take state, like json-lower-state
+  take statements, like list statement
+  like list statement
+
+  flex out, like list statement
+    make list
+
+  walk statements
+    take stmt
+
+    out.push(lower-statement(state, stmt))
+
+  back out
+
+# Lower typed `@term/base/json` `encode(form)` calls across `program`.
+# Returns `program` unchanged when no typed `encode` call is rewritten.
+task lower-json-encode
+  take program, like list statement
+  like list statement
+
+  flex record-forms, like hash text statement
+    make hash
+
+  walk program
+    take stmt
+
+    sift stmt
+      case record-type
+        take name
+        record-forms.set(name, stmt)
+      miss
+        firm skipped, 0
+
+  case is-equal(record-forms.size(), 0)
+    back program
+
+  firm state, make-json-lower-state(record-forms)
+  firm rewritten, lower-statement-list(state, program)
+
+  case is-equal(state.generated-functions.length, 0)
+    back program
+
+  flex final-program, like list statement
+    make list
+
+  walk rewritten
+    take stmt
+
+    final-program.push(stmt)
+
+  walk state.generated-functions
+    take helper
+
+    final-program.push(helper)
+
+  back final-program
