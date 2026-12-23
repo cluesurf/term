@@ -954,6 +954,8 @@ task branch-of
   take task-handler-fns, like hash text text
   take layout-chain, like list, like text
     fall make list
+  take split-routes, like boolean
+    fall false
   like statement-branch
   mark private
 
@@ -1098,6 +1100,18 @@ task branch-of
       0
 
   flex component, component-of(route)
+
+  case and(browser-env, split-routes)
+    firm route-chunk, route-chunk-url(route.path)
+    firm load-chunk-call
+      awaited
+        call-of
+          bind name, '__route-load-chunk'
+          bind args, one-value(text-value(route-chunk, at))
+          bind at
+        at
+
+    body.push(expression-statement(load-chunk-call, at))
 
   # `seed load, read <task>`:
   #
@@ -2130,6 +2144,139 @@ task browser-load-helpers
 
   back out
 
+task is-route-slug-character, mark private
+  take character, like text
+  like boolean
+
+  back contains('abcdefghijklmnopqrstuvwxyz0123456789-', character)
+
+# Map a route path (`/`, `/books/:id`, `/vibe/mesh`, `/~login`)
+# to its canonical lazy route-group chunk slug (`index`, `books`,
+# `vibe`, `login`).
+task route-group-slug
+  take route-path, like text
+  like text
+
+  flex first-segment, ''
+
+  walk split(route-path, '/')
+    take segment
+
+    case is-absent(segment)
+      turn next
+
+    case or(starts-with(segment, ':'), is-equal(segment, '**'))
+      halt
+
+    save first-segment, segment
+    halt
+
+  case is-absent(first-segment)
+    back 'index'
+
+  flex cleaned, to-lower-case(first-segment)
+
+  case starts-with(cleaned, '~')
+    save cleaned, substring(cleaned, 1)
+
+  case ends-with(cleaned, '!')
+    save cleaned, substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+
+  flex letters, like list text
+    make list
+  flex previous-hyphen, false
+
+  walk split(cleaned, '')
+    take character
+
+    fork
+      case is-route-slug-character(character)
+        fork
+          case is-equal(character, '-')
+            case and(not(previous-hyphen), is-above(letters.length, 0))
+              letters.push('-')
+              save previous-hyphen, true
+          miss
+            letters.push(character)
+            save previous-hyphen, false
+      miss
+        case and(not(previous-hyphen), is-above(letters.length, 0))
+          letters.push('-')
+          save previous-hyphen, true
+
+  walk case
+    and
+      is-above(letters.length, 0)
+      is-equal(get(letters, subtract(letters.length, 1)), '-')
+
+    letters.pop()
+
+  firm slug, join(letters, '')
+
+  case is-absent(slug)
+    back 'index'
+
+  back slug
+
+# Canonical browser chunk URL for a route path (`/base/routes/<slug>.js`).
+task route-chunk-url
+  take route-path, like text
+  like text
+
+  back '/base/routes/{route-group-slug(route-path)}.js'
+
+# Compile-time browser lazy route chunk loader helper
+# (`__route-load-chunk(chunk-url)`) that dynamically fetches
+# `/base/routes/<slug>.js` via ESM `import(...)` (or a registered
+# `globalThis.__termLoadRouteChunk` shim) with in-flight
+# deduplication before mounting the route view.
+task route-load-chunk-bind, mark private
+  take at, like span
+  like statement
+
+  flex chunk-lines, like list text
+    make list
+
+  chunk-lines.push
+    '(async (chunkUrl: string) => \{'
+    '  if (!chunkUrl) return null;'
+    '  const g = globalThis as Record<string, any>;'
+    '  if (typeof g.__termLoadRouteChunk === \'function\') \{'
+    '    return await g.__termLoadRouteChunk(chunkUrl);'
+    '  \}'
+    '  let cache = g.__termRouteChunks as Map<string, Promise<any>> | undefined;'
+    '  if (!cache) \{'
+    '    cache = new Map();'
+    '    g.__termRouteChunks = cache;'
+    '  \}'
+    '  let pending = cache.get(chunkUrl);'
+    '  if (!pending) \{'
+    '    pending = import(/* @vite-ignore */ chunkUrl).catch((error: any) => \{'
+    '      cache!.delete(chunkUrl);'
+    '      throw error;'
+    '    \});'
+    '    cache.set(chunkUrl, pending);'
+    '  \}'
+    '  return await pending;'
+    '\})(\{chunk-url\})'
+
+  flex chunk-params, like list bind-param
+    make list
+
+  chunk-params.push(make-bind-param('chunk-url', make type.string))
+
+  back
+    make-route-bind
+      bind name, '__route-load-chunk'
+      bind params, chunk-params
+      bind result, make type.dynamic
+      bind is-async, true
+      bind js-expr, join(chunk-lines, '\n')
+      bind rust-expr, 'panic!("route helper __route-load-chunk is only supported on browser targets")'
+      bind swift-expr, 'fatalError("route helper __route-load-chunk is only supported on browser targets")'
+      bind kotlin-expr, 'throw UnsupportedOperationException("route helper __route-load-chunk is only supported on browser targets")'
+      bind at
+
 # Fail-closed browser RPC transport for generated
 # `action-<method>-<path>` stubs. Verifies expected
 # `application/json` (or `+json`) content type (handling
@@ -3141,6 +3288,8 @@ task lower-routes
   take env, like text, fall 'node'
   take context, like list, like statement
     fall make list
+  take split-routes, like boolean
+    fall false
   like list, like statement
 
   flex server-env, is-server-env(env)
@@ -3194,6 +3343,7 @@ task lower-routes
   flex needs-method, false
   flex has-nested-layouts, false
   flex needs-async, false
+  flex has-split-route-chunks, false
   flex has-wildcard, false
   flex has-rpc-param, false
   flex stripped-fns
@@ -3402,6 +3552,14 @@ task lower-routes
 
       save has-nested-layouts, true
 
+    case
+      and
+        browser-env
+        and split-routes, route-has-component(route)
+
+      save has-split-route-chunks, true
+      save needs-async, true
+
     firm built-branch
       branch-of
         bind route
@@ -3410,6 +3568,7 @@ task lower-routes
         bind async-fns
         bind task-handler-fns
         bind layout-chain
+        bind split-routes
 
     branches.push(built-branch)
     compiled-entries.push
@@ -3658,6 +3817,9 @@ task lower-routes
     walk browser-load-helpers(at)
       take helper
       out.push(helper)
+
+  case has-split-route-chunks
+    out.push(route-load-chunk-bind(at))
 
   case is-above(rpc-stubs.length, 0)
     walk browser-rpc-binds(has-rpc-param, at)

@@ -28,8 +28,14 @@ load @term/base/maybe
 load @term/base/hash
   find hash
 
+load @term/base/float
+  find to-number
+
 load @term/base/text
   find split
+  find starts-with
+  find ends-with
+  find trim
 
 load @term/base/text/unicode
   find to-runes
@@ -37,6 +43,18 @@ load @term/base/text/unicode
 
 load @term/base/text/base64
   find encode-base64
+
+load @term/base/json
+  find parse, name sm-json-parse
+  find get-field, name sm-json-field
+  find is-object, name sm-json-is-object
+  find is-array, name sm-json-is-array
+  find is-text, name sm-json-is-text
+  find is-null, name sm-json-is-null
+  find as-number, name sm-json-as-number
+  find as-text, name sm-json-as-text
+  find array-size, name sm-json-array-size
+  find array-item, name sm-json-array-item
 
 load @term/compiler/term/quote
   find json-quote
@@ -810,3 +828,509 @@ task emit-with-source-map
       bind map, built-map
       bind map-json, map-json
       bind map-comment, comment
+
+# ---- ECMA-426 JSON parser, chaining, and esbuild inline helper ----
+# Decode all 4-field and 5-field VLQ mapping segments from a
+# `source-map-v3` record in a single O(N) pass.
+task decode-source-mappings
+  take map, like source-map-v3
+  like list source-mapping
+
+  flex decoded, like list source-mapping
+    make list
+
+  case is-absent(map.mappings)
+    back decoded
+
+  firm line-groups, split(map.mappings, ';')
+  flex source-index, 0
+  flex original-line, 0
+  flex original-column, 0
+  flex name-index, 0
+  flex line-number, 0
+
+  walk line-groups
+    take line-text
+
+    flex generated-column, 0
+
+    case is-present(line-text)
+      firm segments, split(line-text, ',')
+
+      walk segments
+        take segment
+
+        case is-absent(segment)
+          turn next
+
+        firm deltas, decode-vlq-segment(segment)
+
+        case is-equal(deltas.length, 0)
+          turn next
+
+        save generated-column, add(generated-column, deltas.get(0))
+
+        case is-minimum(deltas.length, 4)
+          save source-index, add(source-index, deltas.get(1))
+          save original-line, add(original-line, deltas.get(2))
+          save original-column, add(original-column, deltas.get(3))
+
+          flex resolved-name, like maybe text
+            make none
+
+          case is-minimum(deltas.length, 5)
+            save name-index, add(name-index, deltas.get(4))
+
+            firm name-in-bounds
+              and
+                is-minimum(name-index, 0)
+                is-below(name-index, map.names.length)
+
+            case name-in-bounds
+              firm symbol-name, map.names.get(name-index)
+              save resolved-name, make some, symbol-name
+
+          firm source-in-bounds
+            and
+              is-minimum(source-index, 0)
+              is-below(source-index, map.sources.length)
+
+          case source-in-bounds
+            firm source-path, map.sources.get(source-index)
+
+            decoded.push
+              make source-mapping
+                bind generated-line, line-number
+                bind generated-column
+                bind source-file, source-path
+                bind source-line, original-line
+                bind source-column, original-column
+                bind name, resolved-name
+
+    save line-number, add(line-number, 1)
+
+  back decoded
+
+task index-source-map-lines, mark private
+  take map, like source-map-v3
+  like hash
+    like number
+    like list source-mapping
+
+  flex table
+    like hash
+      like number
+      like list source-mapping
+    make hash
+  firm entries, decode-source-mappings(map)
+
+  walk entries
+    take entry
+
+    firm line-key, entry.generated-line
+
+    fork
+      case table.has(line-key)
+        firm bucket, table.get(line-key)
+        bucket.push(entry)
+      miss
+        flex bucket, like list source-mapping
+          make list
+
+        bucket.push(entry)
+        table.set(line-key, bucket)
+
+  back table
+
+# Resolve `(target-line, target-column)` against a pre-indexed
+# line table in O(log K) using rightmost greatest-preceding
+# column lookup, matching `resolve-position` exactly.
+task resolve-indexed-position, mark private
+  take line-table
+    like hash
+      like number
+      like list source-mapping
+  take target-line, like number
+  take target-column, like number
+  like maybe source-position
+
+  firm invalid-target
+    or
+      is-below(target-line, 0)
+      is-below(target-column, 0)
+
+  case invalid-target
+    back make none
+
+  case not(line-table.has(target-line))
+    back make none
+
+  firm line-entries, line-table.get(target-line)
+
+  case is-equal(line-entries.length, 0)
+    back make none
+
+  flex low, 0
+  flex high, subtract(line-entries.length, 1)
+  flex matched-index, -1
+
+  walk case, is-maximum(low, high)
+    firm span-width, subtract(high, low)
+    firm half, divide(subtract(span-width, modulo(span-width, 2)), 2)
+    firm middle, add(low, half)
+    firm candidate, line-entries.get(middle)
+
+    fork
+      case is-maximum(candidate.generated-column, target-column)
+        save matched-index, middle
+        save low, add(middle, 1)
+      miss
+        save high, subtract(middle, 1)
+
+  case is-below(matched-index, 0)
+    back make none
+
+  firm winner, line-entries.get(matched-index)
+
+  back
+    make some
+      make source-position
+        bind source-file, winner.source-file
+        bind original-line, winner.source-line
+        bind original-column, winner.source-column
+        bind name, winner.name
+
+task prefer-inner-name, mark private
+  take inner-name, like maybe text
+  take outer-name, like maybe text
+  like maybe text
+
+  sift inner-name
+    case some
+      take symbol-name
+
+      case is-present(symbol-name)
+        back make some, symbol-name
+
+      back outer-name
+    case none
+      back outer-name
+
+# Compose an outer Source Map v3 (e.g. bundled `.js` -> `.ts`)
+# with an inner Source Map v3 (`.ts` -> original `.term`) into a
+# direct bundled `.js` -> `.term` Source Map v3 in O(N + M log K)
+# time, preserving `sourcesContent` and `names`.
+task chain-source-maps
+  take outer-map, like source-map-v3
+  take inner-map, like source-map-v3
+  like source-map-v3
+
+  firm inner-lines, index-source-map-lines(inner-map)
+  flex inner-contents
+    like hash
+      like text
+      like text
+    make hash
+
+  flex source-cursor, 0
+
+  walk inner-map.sources
+    take source-path
+
+    case is-below(source-cursor, inner-map.sources-content.length)
+      sift inner-map.sources-content.get(source-cursor)
+        case some
+          take body
+          inner-contents.set(source-path, body)
+        case none
+          firm skipped, 0
+
+    save source-cursor, add(source-cursor, 1)
+
+  firm builder, make-source-map-builder(outer-map.file, inner-map.source-root)
+  firm outer-entries, decode-source-mappings(outer-map)
+
+  walk outer-entries
+    take entry
+
+    firm resolved
+      resolve-indexed-position
+        bind line-table, inner-lines
+        bind target-line, entry.source-line
+        bind target-column, entry.source-column
+
+    sift resolved
+      case some
+        take original
+
+        firm chosen-name, prefer-inner-name(original.name, entry.name)
+
+        add-mapping
+          bind builder
+          bind generated-line, entry.generated-line
+          bind generated-column, entry.generated-column
+          bind source-file, original.source-file
+          bind source-line, original.original-line
+          bind source-column, original.original-column
+          bind name, chosen-name
+
+        firm should-attach-content
+          and
+            inner-contents.has(original.source-file)
+            not(builder.sources-content.has(original.source-file))
+
+        case should-attach-content
+          add-source-content
+            bind builder
+            bind source-file, original.source-file
+            bind content, inner-contents.get(original.source-file)
+
+      case none
+        firm unmapped, 0
+
+  back build-source-map(builder)
+
+# Parse an ECMA-426 Source Map v3 JSON document using
+# `@term/base/json` with zero regexes, failing closed to `none`
+# on malformed JSON or schema violations.
+task parse-source-map-json
+  take raw-json, like text
+  like maybe source-map-v3
+
+  case is-absent(raw-json)
+    back make none
+
+  risk
+    firm parsed, sm-json-parse(raw-json)
+
+    case not(sm-json-is-object(parsed))
+      back make none
+
+    firm version-node, sm-json-field(parsed, 'version')
+
+    case sm-json-is-null(version-node)
+      back make none
+
+    firm version-number, to-number(sm-json-as-number(version-node))
+
+    case is-unequal(version-number, 3)
+      back make none
+
+    flex file-text, ''
+    firm file-node, sm-json-field(parsed, 'file')
+
+    case not(sm-json-is-null(file-node))
+      case not(sm-json-is-text(file-node))
+        back make none
+
+      save file-text, sm-json-as-text(file-node)
+
+    flex source-root-text, ''
+    firm root-node, sm-json-field(parsed, 'sourceRoot')
+
+    case not(sm-json-is-null(root-node))
+      case not(sm-json-is-text(root-node))
+        back make none
+
+      save source-root-text, sm-json-as-text(root-node)
+
+    firm mappings-node, sm-json-field(parsed, 'mappings')
+
+    case not(sm-json-is-text(mappings-node))
+      back make none
+
+    firm mappings-text, sm-json-as-text(mappings-node)
+    firm sources-node, sm-json-field(parsed, 'sources')
+
+    case not(sm-json-is-array(sources-node))
+      back make none
+
+    flex sources, like list text
+      make list
+    firm source-count, sm-json-array-size(sources-node)
+    flex source-cursor, 0
+
+    walk case, is-below(source-cursor, source-count)
+      firm item, sm-json-array-item(sources-node, source-cursor)
+
+      fork
+        case sm-json-is-null(item)
+          sources.push('')
+        case sm-json-is-text(item)
+          firm source-entry, sm-json-as-text(item)
+          sources.push(source-entry)
+        miss
+          back make none
+
+      save source-cursor, add(source-cursor, 1)
+
+    flex sources-content, like list, like maybe text
+      make list
+    firm contents-node, sm-json-field(parsed, 'sourcesContent')
+
+    case not(sm-json-is-null(contents-node))
+      case not(sm-json-is-array(contents-node))
+        back make none
+
+      firm content-count, sm-json-array-size(contents-node)
+      flex content-cursor, 0
+
+      walk case, is-below(content-cursor, content-count)
+        firm item, sm-json-array-item(contents-node, content-cursor)
+
+        fork
+          case sm-json-is-null(item)
+            firm empty-content, like maybe text
+              make none
+
+            sources-content.push(empty-content)
+          case sm-json-is-text(item)
+            firm body, sm-json-as-text(item)
+            sources-content.push(make some, body)
+          miss
+            back make none
+
+        save content-cursor, add(content-cursor, 1)
+
+    flex names, like list text
+      make list
+    firm names-node, sm-json-field(parsed, 'names')
+
+    case not(sm-json-is-null(names-node))
+      case not(sm-json-is-array(names-node))
+        back make none
+
+      firm name-count, sm-json-array-size(names-node)
+      flex name-cursor, 0
+
+      walk case, is-below(name-cursor, name-count)
+        firm item, sm-json-array-item(names-node, name-cursor)
+
+        case not(sm-json-is-text(item))
+          back make none
+
+        firm name-entry, sm-json-as-text(item)
+        names.push(name-entry)
+
+        save name-cursor, add(name-cursor, 1)
+
+    firm built
+      make source-map-v3
+        bind version, 3
+        bind file, file-text
+        bind source-root, source-root-text
+        bind sources
+        bind sources-content
+        bind names
+        bind mappings, mappings-text
+
+    back make some, built
+
+    hook halt
+      take error
+      back make none
+
+# Attach or replace embedded `sourcesContent` for `source-file`
+# on an existing `source-map-v3` without re-encoding mappings.
+task attach-source-content
+  take map, like source-map-v3
+  take source-file, like text
+  take content, like text
+  like source-map-v3
+
+  flex next-sources, like list text
+    make list
+  flex found-index, -1
+  flex cursor, 0
+
+  walk map.sources
+    take existing
+
+    case is-equal(existing, source-file)
+      save found-index, cursor
+
+    next-sources.push(existing)
+    save cursor, add(cursor, 1)
+
+  case is-below(found-index, 0)
+    save found-index, next-sources.length
+    next-sources.push(source-file)
+
+  flex next-contents, like list, like maybe text
+    make list
+  flex content-cursor, 0
+
+  walk case, is-below(content-cursor, next-sources.length)
+    fork
+      case is-equal(content-cursor, found-index)
+        next-contents.push(make some, content)
+      case is-below(content-cursor, map.sources-content.length)
+        next-contents.push(map.sources-content.get(content-cursor))
+      miss
+        firm empty-content, like maybe text
+          make none
+
+        next-contents.push(empty-content)
+
+    save content-cursor, add(content-cursor, 1)
+
+  back
+    make source-map-v3
+      bind version, map.version
+      bind file, map.file
+      bind source-root, map.source-root
+      bind sources, next-sources
+      bind sources-content, next-contents
+      bind names, map.names
+      bind mappings, map.mappings
+
+# Compact Base64 data-URI source map comment consumed natively
+# by esbuild (`//# sourceMappingURL=data:application/json;base64,...`).
+task inline-source-map-data-uri
+  take map-json, like text
+  like text
+
+  firm encoded, encode-base64(map-json)
+  back '//# sourceMappingURL=data:application/json;base64,{encoded}'
+
+task strip-trailing-source-map-comment, mark private
+  take code, like text
+  like text
+
+  case is-absent(code)
+    back ''
+
+  flex lines, split(code, '\n')
+
+  walk case, is-above(lines.length, 0)
+    firm last-line, trim(lines.get(subtract(lines.length, 1)))
+    firm drop-line
+      or
+        is-absent(last-line)
+        starts-with(last-line, '//# sourceMappingURL=')
+
+    fork
+      case drop-line
+        lines.pop()
+      miss
+        halt
+
+  back join(lines, '\n')
+
+# Attach an inline `//# sourceMappingURL=data:application/json;base64,...`
+# comment for `map` onto emitted TypeScript `code` so esbuild
+# automatically consumes `.term` -> `.ts` input source maps
+# during bundling and emits chained `.js.map` files natively.
+task build-inline-ts-with-map
+  take code, like text
+  take map, like source-map-v3
+  like text
+
+  firm map-json, serialize-source-map-json(map)
+  firm comment, inline-source-map-data-uri(map-json)
+  firm clean-code, strip-trailing-source-map-comment(code)
+
+  case is-absent(clean-code)
+    back '{comment}\n'
+
+  back '{clean-code}\n{comment}\n'

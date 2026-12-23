@@ -89,6 +89,7 @@ load @term/compiler/parser/diagnostic
 load @term/compiler/compile/node
   find statement
   find twin
+  find dock-route
 
 load @term/compiler/compile/program/entry
   find compile-request
@@ -96,6 +97,13 @@ load @term/compiler/compile/program/entry
   find caller-hands
   find compile-text
   find emit-typescript
+  find emit-typescript-with-source-map
+
+load @term/compiler/compile/typescript/source-map
+  find source-map-v3
+  find make-source-map-builder
+  find build-source-map
+  find build-inline-ts-with-map
 
 load @term/compiler/compile/runtime-prelude
   find native-prelude
@@ -119,6 +127,19 @@ load @term/compiler/compile/rolling
 load @term/compiler/compile/route-lower
   find split-client-entry
   find split-client-result
+  find route-group-slug
+  find route-chunk-url
+
+load @term/compiler/compile/view/lower
+  find classify-view-islands
+  find island-chunk-path
+  find island-trigger-value
+
+load @term/compiler/compile/typescript/names
+  find to-camel
+
+load @term/base/hash
+  find hash
 
 load @term/compiler/compile/loading
   find source, name module-source
@@ -129,7 +150,10 @@ load @term/compiler/parser/token
   find token-source
 
 load @term/compiler/parser/tree
+  find node
+  find parse
   find parse-result
+  find render-head
 
 load @term/compiler/ir/selection
   find task-choice
@@ -155,6 +179,8 @@ load @term/base/file/blocking
   find read, name read-whole
   find exists, name path-exists
   find write-path
+  find list, name list-folder
+  find stat, name stat-path
 
 load @term/base/file/directory
   find make, name make-folder
@@ -167,8 +193,11 @@ load @term/base/time
 
 load @term/base/json
   find make-object, name json-object
+  find make-array, name json-array
+  find push-item, name json-push
   find set-field, name json-set
   find from-text, name json-text
+  find from-number, name json-number
   find from-boolean, name json-boolean
   find format, name json-stringify
   find parse, name json-parse
@@ -189,6 +218,7 @@ load @term/base/text
   find rune-count
   find starts-with
   find ends-with
+  find index-of
   find contains, name text-contains
 
 load @term/base/text/unicode
@@ -211,6 +241,10 @@ load @term/command/work/bundle/bundling
 
 load @term/command/work/bundle/bundling/pin
   find pinned-version, name bundler-version
+
+load @term/command/work/bundle/budget
+  find write-and-check-bundle-budgets
+  find format-bundle-report-summary
 
 load @term/command/exception
   find command-build-failure
@@ -235,10 +269,14 @@ load @term/command/exception
 # strips server-only loads/actions and wires initial-data
 # hydration + RPC stubs 15: external browser source maps
 # (`boot.js.map`) emitted by default via esbuild `--sourcemap`
+# 16: multi-entry ESM route and island code splitting under
+# `host/client/` (`boot.js`, `routes/<slug>.js`,
+# `islands/<name>.js`, `chunks/shared-[hash].js`, and
+# `chunk-manifest.json`)
 task boot-cache-epoch
   like text
 
-  back '15'
+  back '16'
 
 # what `build-client-bundle` is handed, as the original's one
 # input record
@@ -313,6 +351,686 @@ task client-bundle-options-for
       save asked.sourcemap, ''
 
   back asked
+
+# One lazy route-group chunk emitted under `host/client/routes/<slug>.js`.
+form route-chunk-entry
+  link slug, like text
+  link paths, like list text
+  link components, like list text
+  link chunk-url, like text
+
+# One lazy interactive island chunk emitted under `host/client/islands/<name>.js`.
+form island-chunk-entry
+  link name, like text
+  link export-name, like text
+  link strategy, like text
+  link media-query, like text
+  link chunk-url, like text
+
+# Multi-entry ESM code-splitting plan for one browser client build.
+form client-split-plan
+  link split, like boolean
+  link routes, like list route-chunk-entry
+  link islands, like list island-chunk-entry
+
+# Build the multi-entry ESM code-splitting `bundle-ask` options
+# for `host/client/`: tiny `boot.js` shell, lazy route chunks,
+# lazy island chunks, shared vendor/runtime chunks under
+# `chunks/shared-[hash].js`, external source maps, and metafile.
+task client-split-bundle-options-for
+  take entries, like list text
+  take outdir, like text
+  take production, like boolean
+  take source-map, like boolean
+    fall true
+  take public-path, like text
+    fall '/base/'
+  like bundle-ask
+
+  firm asked, bundle-asked(entries)
+
+  save asked.splitting, true
+  save asked.outdir, outdir
+  save asked.bundle, true
+  save asked.format, 'esm'
+  save asked.platform, 'browser'
+  save asked.minify, production
+  save asked.metafile, true
+  save asked.chunk-names, 'chunks/shared-[hash]'
+  save asked.entry-names, '[dir]/[name]'
+  save asked.public-path, public-path
+  save asked.externals, boot-bare-externals()
+
+  fork
+    case source-map
+      save asked.sourcemap, 'external'
+    miss
+      save asked.sourcemap, ''
+
+  back asked
+
+task normalize-public-prefix, mark private
+  take public-path, like text
+  like text
+
+  case is-absent(public-path)
+    back '/base/'
+
+  case ends-with(public-path, '/')
+    back public-path
+
+  back '{public-path}/'
+
+task join-client-route-path, mark private
+  take parent-path, like text
+  take child-path, like text
+  like text
+
+  case is-absent(parent-path)
+    back child-path
+
+  case is-equal(parent-path, '/')
+    case starts-with(child-path, '/')
+      back child-path
+
+    back '/{child-path}'
+
+  flex trimmed-parent, parent-path
+
+  case ends-with(trimmed-parent, '/')
+    save trimmed-parent, substring(trimmed-parent, 0, subtract(rune-count(trimmed-parent), 1))
+
+  case starts-with(child-path, '/')
+    back '{trimmed-parent}{child-path}'
+
+  back '{trimmed-parent}/{child-path}'
+
+task register-route-group, mark private
+  take groups, like list route-chunk-entry
+  take index-by-slug, like hash text number
+  take route-path, like text
+  take component-name, like text
+
+  firm slug, route-group-slug(route-path)
+  firm chunk-url, route-chunk-url(route-path)
+
+  fork
+    case index-by-slug.has(slug)
+      firm position, index-by-slug.get(slug)
+      firm existing, list-get(groups, position)
+
+      case not(list-contains(existing.paths, route-path))
+        existing.paths.push(route-path)
+
+      case
+        and
+          is-present(component-name)
+          not(list-contains(existing.components, component-name))
+
+        existing.components.push(component-name)
+    miss
+      flex paths, like list text
+        make list
+
+      paths.push(route-path)
+
+      flex components, like list text
+        make list
+
+      case is-present(component-name)
+        components.push(component-name)
+
+      index-by-slug.set(slug, groups.length)
+      groups.push
+        make route-chunk-entry
+          bind slug
+          bind paths
+          bind components
+          bind chunk-url
+
+task collect-dock-route-groups, mark private
+  take route, like dock-route
+  take parent-path, like text
+  take groups, like list route-chunk-entry
+  take index-by-slug, like hash text number
+  # roam-reason: bounded recursive descent over finite AST route children
+  mark roam
+
+  firm full-path, join-client-route-path(parent-path, route.path)
+
+  sift route.component
+    case some
+      take component
+
+      register-route-group
+        bind groups
+        bind index-by-slug
+        bind route-path, full-path
+        bind component-name, component.name
+    case none
+      firm container-only, 0
+
+  walk route.children
+    take child
+
+    collect-dock-route-groups
+      bind route, child
+      bind parent-path, full-path
+      bind groups
+      bind index-by-slug
+
+task cst-word-of, mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      case is-equal(nodes.length, 0)
+        back ''
+
+      firm first, list-get(nodes, 0)
+
+      sift first
+        case name
+          back render-head(first)
+        miss
+          back ''
+    case name
+      back render-head(item)
+    miss
+      back ''
+
+task cst-second-word-of, mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      case is-below(nodes.length, 2)
+        back ''
+
+      back cst-word-of(list-get(nodes, 1))
+    miss
+      back ''
+
+task collect-cst-route-groups, mark private
+  take items, like list node
+  take parent-path, like text
+  take groups, like list route-chunk-entry
+  take index-by-slug, like hash text number
+  # roam-reason: bounded recursive descent over finite CST route blocks
+  mark roam
+
+  walk items
+    take item
+
+    firm head, cst-word-of(item)
+
+    case or(is-equal(head, 'hook'), is-equal(head, 'dock'))
+      firm declared-path, cst-second-word-of(item)
+
+      case starts-with(declared-path, '/')
+        firm full-path, join-client-route-path(parent-path, declared-path)
+        flex is-api, false
+        flex component-name, ''
+        flex child-nodes, like list node
+          make list
+
+        sift item
+          case group
+            flex child-index, 0
+
+            walk nodes
+              take child
+
+              case is-minimum(child-index, 2)
+                firm child-head, cst-word-of(child)
+
+                fork
+                  case or(is-equal(child-head, 'zone'), is-equal(child-head, 'work'))
+                    firm target-name, cst-second-word-of(child)
+
+                    case is-present(target-name)
+                      save component-name, target-name
+                  case or(is-equal(child-head, 'seed'), is-equal(child-head, 'bind'))
+                    case is-equal(cst-second-word-of(child), 'api')
+                      save is-api, true
+                  case or(is-equal(child-head, 'hook'), is-equal(child-head, 'dock'))
+                    child-nodes.push(child)
+                  miss
+                    firm skip-child, 0
+
+              save child-index, add(child-index, 1)
+          miss
+            firm skip-non-group, 0
+
+        case and(not(is-api), is-present(component-name))
+          register-route-group
+            bind groups
+            bind index-by-slug
+            bind route-path, full-path
+            bind component-name
+
+        case is-above(child-nodes.length, 0)
+          collect-cst-route-groups
+            bind items, child-nodes
+            bind parent-path, full-path
+            bind groups
+            bind index-by-slug
+
+# Discover deduplicated browser route groups from unlowered AST
+# `statement.dock` nodes and/or Term route source (`hook /...` /
+# `dock /...`), mapping each group to `/base/routes/<slug>.js`.
+task discover-route-groups
+  take source, like text
+  take file, like text
+    fall 'entry.term'
+  take program, like list statement
+    fall make list
+  like list route-chunk-entry
+
+  flex groups, like list route-chunk-entry
+    make list
+  flex index-by-slug, like hash text number
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case dock
+        collect-dock-route-groups
+          bind route
+          bind parent-path, ''
+          bind groups
+          bind index-by-slug
+      miss
+        firm non-route, 0
+
+  case and(is-equal(groups.length, 0), is-present(source))
+    firm parsed
+      parse
+        make token-source
+          bind file
+          bind text, source
+
+    case parsed.ok
+      sift parsed.tree
+        case root
+          take nodes
+
+          collect-cst-route-groups
+            bind items, nodes
+            bind parent-path, ''
+            bind groups
+            bind index-by-slug
+
+  back groups
+
+task scan-lowered-island-attributes, mark private
+  take body, like list statement
+  take islands, like list island-chunk-entry
+  take seen, like hash text boolean
+
+  flex found-name, ''
+  flex found-trigger, ''
+
+  walk body
+    take line
+
+    sift line
+      case expression
+        sift expr
+          case call
+            case is-minimum(args.length, 3)
+              sift list-get(args, 1)
+                case string
+                  take value, name attribute-key
+
+                  case is-equal(attribute-key, 'data-term-island')
+                    sift list-get(args, 2)
+                      case string
+                        take value, name island-name
+
+                        save found-name, island-name
+                      miss
+                        firm non-string-island, 0
+
+                  case is-equal(attribute-key, 'data-term-trigger')
+                    sift list-get(args, 2)
+                      case string
+                        take value, name trigger-value
+
+                        save found-trigger, trigger-value
+                      miss
+                        firm non-string-trigger, 0
+                miss
+                  firm non-string-key, 0
+          miss
+            firm non-call, 0
+      miss
+        firm non-expression, 0
+
+  case and(is-present(found-name), not(seen.has(found-name)))
+    seen.set(found-name, true)
+    flex strategy, found-trigger
+    flex media-query, ''
+
+    case starts-with(found-trigger, 'media:')
+      save strategy, 'media'
+      save media-query, substring(found-trigger, 6)
+
+    case is-absent(strategy)
+      save strategy, 'immediate'
+
+    islands.push
+      make island-chunk-entry
+        bind name, found-name
+        bind export-name, found-name
+        bind strategy
+        bind media-query
+        bind chunk-url, island-chunk-path(found-name)
+
+# Discover interactive islands matching `view/lower.term`'s
+# `island-manifest` (from `statement.view` nodes or post-lowering
+# `data-term-island` functions), mapping each island to
+# `/base/islands/<name>.js`.
+task discover-island-chunks
+  take program, like list statement
+  like list island-chunk-entry
+
+  flex islands, like list island-chunk-entry
+    make list
+  flex seen, like hash text boolean
+    make hash
+  firm manifest, classify-view-islands(program)
+
+  walk manifest.chunks
+    take chunk
+
+    case not(seen.has(chunk.view-name))
+      seen.set(chunk.view-name, true)
+      islands.push
+        make island-chunk-entry
+          bind name, chunk.view-name
+          bind export-name, chunk.export-name
+          bind strategy, chunk.strategy
+          bind media-query, chunk.media-query
+          bind chunk-url, chunk.chunk-path
+
+  case is-equal(islands.length, 0)
+    walk program
+      take one
+
+      sift one
+        case function
+          scan-lowered-island-attributes
+            bind body
+            bind islands
+            bind seen
+        miss
+          firm non-function, 0
+
+  back islands
+
+# Synthesize the full route and island code-splitting plan.
+# Single-entry apps with zero routes and zero islands keep
+# `split: false` for backward compatibility.
+task build-client-split-plan
+  take program, like list statement
+  take source, like text
+    fall ''
+  take file, like text
+    fall 'entry.term'
+  like client-split-plan
+
+  firm routes
+    discover-route-groups
+      bind source
+      bind file
+      bind program
+  firm islands, discover-island-chunks(program)
+  firm should-split, or(is-above(routes.length, 0), is-above(islands.length, 0))
+
+  back
+    make client-split-plan
+      bind split, should-split
+      bind routes
+      bind islands
+
+task has-exported-ts-symbol, mark private
+  take emitted-source, like text
+  take symbol-name, like text
+  like boolean
+
+  case is-absent(emitted-source)
+    back false
+
+  back
+    or
+      text-contains(emitted-source, 'export function {symbol-name}(')
+      text-contains(emitted-source, 'export async function {symbol-name}(')
+
+# Emit the synthetic TypeScript entry wrapper for one route group
+# (`entries/routes/<slug>.ts`) so esbuild splits route-specific
+# code into `host/client/routes/<slug>.js` and hoists shared code
+# into `host/client/chunks/shared-[hash].js`.
+task route-chunk-entry-text
+  take group, like route-chunk-entry
+  take emitted-source, like text
+    fall ''
+  like text
+
+  flex lines, like list text
+    make list
+  flex re-exports, like list text
+    make list
+  flex seen-exports, like hash text boolean
+    make hash
+
+  walk group.components
+    take component-name
+
+    firm ts-name, to-camel(component-name)
+
+    case
+      and
+        has-exported-ts-symbol(emitted-source, ts-name)
+        not(seen-exports.has(ts-name))
+
+      seen-exports.set(ts-name, true)
+      re-exports.push(ts-name)
+
+  fork
+    case is-above(re-exports.length, 0)
+      lines.push('export \{ {list-join(re-exports, ', ')} \} from "../../boot"')
+    miss
+      lines.push('import "../../boot"')
+
+  firm paths-array, json-array()
+
+  walk group.paths
+    take route-path
+
+    json-push(paths-array, json-text(route-path))
+
+  lines.push
+    'export const routeGroup = {json-stringify(json-text(group.slug))}'
+    'export const routePaths = {json-stringify(paths-array)}'
+    ''
+
+  back boot-joined-lines(lines)
+
+# Emit the synthetic TypeScript entry wrapper for one interactive
+# island (`entries/islands/<name>.ts`) so esbuild emits a lazy
+# chunk at `host/client/islands/<name>.js`.
+task island-chunk-entry-text
+  take island, like island-chunk-entry
+  take emitted-source, like text
+    fall ''
+  like text
+
+  flex lines, like list text
+    make list
+  firm ts-name, to-camel(island.export-name)
+  firm trigger-text, island-trigger-value(island.strategy, island.media-query)
+
+  fork
+    case has-exported-ts-symbol(emitted-source, ts-name)
+      lines.push('export \{ {ts-name} \} from "../../boot"')
+    miss
+      lines.push('import "../../boot"')
+
+  lines.push
+    'export const islandName = {json-stringify(json-text(island.name))}'
+    'export const islandTrigger = {json-stringify(json-text(trigger-text))}'
+    'export const islandChunk = {json-stringify(json-text(island.chunk-url))}'
+    ''
+
+  back boot-joined-lines(lines)
+
+task client-shell-entry-text, mark private
+  take runs, like boolean
+  take module-path, like text
+  like text
+
+  case runs
+    back 'import \'{module-path}\'\n'
+
+  back 'import \{ boot \} from \'{module-path}\'\n\nboot(\'\', 0)\n'
+
+task normalize-metafile-chunk-url, mark private
+  take output-key, like text
+  take public-prefix, like text
+  like text
+
+  firm slash-path, output-key.replace-all('\\', '/')
+  firm chunk-at, index-of(slash-path, 'chunks/')
+
+  case is-minimum(chunk-at, 0)
+    back '{public-prefix}{substring(slash-path, chunk-at)}'
+
+  back ''
+
+# Serialize `host/client/chunk-manifest.json` mapping route slugs,
+# interactive island names, and shared vendor/runtime chunks to
+# their exact emitted `/base/...` URLs.
+task chunk-manifest-json
+  take plan, like client-split-plan
+  take metafile-text, like text
+    fall ''
+  take public-path, like text
+    fall '/base/'
+  like text
+
+  firm public-prefix, normalize-public-prefix(public-path)
+  firm routes-object, json-object()
+
+  walk plan.routes
+    take group
+
+    json-set
+      bind value, routes-object
+      bind key, group.slug
+      bind field, json-text(group.chunk-url)
+
+  firm islands-object, json-object()
+
+  walk plan.islands
+    take island
+
+    firm island-record, json-object()
+    firm trigger-text, island-trigger-value(island.strategy, island.media-query)
+
+    json-set
+      bind value, island-record
+      bind key, 'chunk'
+      bind field, json-text(island.chunk-url)
+    json-set
+      bind value, island-record
+      bind key, 'trigger'
+      bind field, json-text(trigger-text)
+    json-set
+      bind value, islands-object
+      bind key, island.name
+      bind field, island-record
+
+  firm chunks-array, json-array()
+  flex seen-chunks, like hash text boolean
+    make hash
+
+  case is-present(metafile-text)
+    firm parsed-meta, json-parse(metafile-text)
+    firm outputs, json-field(parsed-meta, 'outputs')
+
+    case not(json-is-null(outputs))
+      walk json-keys(outputs)
+        take output-key, like text
+
+        case ends-with(output-key, '.js')
+          firm chunk-url, normalize-metafile-chunk-url(output-key, public-prefix)
+
+          case
+            and
+              is-present(chunk-url)
+              not(seen-chunks.has(chunk-url))
+
+            seen-chunks.set(chunk-url, true)
+            json-push(chunks-array, json-text(chunk-url))
+
+  firm document, json-object()
+
+  json-set
+    bind value, document
+    bind key, 'version'
+    bind field, json-number(1.0)
+  json-set
+    bind value, document
+    bind key, 'entry'
+    bind field, json-text('{public-prefix}boot.js')
+  json-set
+    bind value, document
+    bind key, 'routes'
+    bind field, routes-object
+  json-set
+    bind value, document
+    bind key, 'islands'
+    bind field, islands-object
+  json-set
+    bind value, document
+    bind key, 'chunks'
+    bind field, chunks-array
+
+  back stringify-indented(document, 2)
+
+task copy-client-tree, mark private
+  take source-folder, like text
+  take target-folder, like text
+  # roam-reason: bounded recursive directory copy over finite build output tree
+  mark roam
+
+  make-folder(target-folder)
+
+  walk list-folder(source-folder)
+    take entry
+
+    firm from-path, path-join(source-folder, entry.name)
+    firm to-path, path-join(target-folder, entry.name)
+
+    sift entry.kind
+      case directory
+        copy-client-tree(from-path, to-path)
+      case file
+        copy-file(from-path, to-path)
+      case link
+        case path-exists(from-path)
+          sift stat-path(from-path).kind
+            case directory
+              copy-client-tree(from-path, to-path)
+            miss
+              copy-file(from-path, to-path)
+      miss
+        firm skip-entry, 0
 
 # a text written whole, or a raise naming the file, where
 # writeFileSync threw
@@ -1056,7 +1774,11 @@ task bundle-client
 
   fork
     case result.ok
-      bundle-compiled(opts, result, started)
+      bundle-compiled
+        bind opts
+        bind result
+        bind split-source, split.source
+        bind started
     miss
       report-problems(problem-entries(result.diagnostics), opts.project-root)
 
@@ -1078,15 +1800,79 @@ task bundle-client
 
       report-typed(refused)
 
+# Shift every ECMA-426 v3 VLQ mapping line down by `line-offset`
+# by prepending `line-offset` empty-line `;` delimiters in O(N),
+# keeping `.term` spans aligned after prepending the native
+# browser prelude ahead of emitted TypeScript in `boot.ts`.
+task shift-source-map-lines
+  take map, like source-map-v3
+  take line-offset, like number
+  like source-map-v3
+
+  case is-below(line-offset, 1)
+    back map
+
+  flex semicolons, like list text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, line-offset)
+    semicolons.push(';')
+    save index, add(index, 1)
+
+  firm prefix, list-join(semicolons, '')
+
+  back
+    make source-map-v3
+      bind version, map.version
+      bind file, map.file
+      bind source-root, map.source-root
+      bind sources, map.sources
+      bind sources-content, map.sources-content
+      bind names, map.names
+      bind mappings, '{prefix}{map.mappings}'
+
+task resolve-client-deck-path, mark private
+  take app-directory, like text
+  take project-root, like text
+  like text
+
+  firm app-deck, path-join(app-directory, 'deck.term')
+
+  case path-exists(app-deck)
+    back app-deck
+
+  firm root-deck, path-join(project-root, 'deck.term')
+
+  case path-exists(root-deck)
+    back root-deck
+
+  back ''
+
 task bundle-compiled
   mark async
   mark private
   take opts, like client-ask
   take result, like compile-result
+  take split-source, like text
   take started, like number
-  like void
 
-  firm emitted, emit-typescript(result)
+  flex emitted, ''
+  flex emitted-map, build-source-map(make-source-map-builder('boot.ts'))
+
+  fork
+    case opts.source-map
+      firm mapped
+        emit-typescript-with-source-map
+          bind result
+          bind generated-file, 'boot.ts'
+          bind source-content, split-source
+          bind inline, false
+
+      save emitted, mapped.code
+      save emitted-map, mapped.map
+    miss
+      save emitted, emit-typescript(result)
 
   # only the shims actually referenced, so an unused dock (e.g.
   # floating-ui `position`) stays out of the bundle
@@ -1094,10 +1880,24 @@ task bundle-compiled
     boot-native-prelude result.program, 'browser', make some, emitted
   flex lines, make list
 
-  lines.push(prelude)
-  lines.push(emitted)
+  lines.push
+    prelude
+    emitted
 
   firm source, boot-joined-lines(lines)
+  firm prelude-line-offset, split(prelude, '\n').length
+  firm routed-source, boot-docks-routed(source)
+  flex boot-ts-source, routed-source
+
+  case opts.source-map
+    firm shifted-map, shift-source-map-lines(emitted-map, prelude-line-offset)
+
+    save boot-ts-source, build-inline-ts-with-map(routed-source, shifted-map)
+  firm split-plan
+    build-client-split-plan
+      bind program, result.program
+      bind source, split-source
+      bind file, opts.entry
 
   # a hook table's lowering ends the program with `boot("", 0)`,
   # or the `host(route, 0)` the simplifier makes of it, so it
@@ -1116,15 +1916,22 @@ task bundle-compiled
   case runs
     save calls, 'entry: import'
 
+  firm plan-manifest-key
+    chunk-manifest-json
+      bind plan, split-plan
+      bind metafile-text, ''
+      bind public-path, '/base/'
   flex parts, make list
 
-  parts.push(boot-cache-epoch())
-  parts.push(compiler-version())
-  parts.push('browser-client')
-  parts.push('esbuild@{bundler-version()}')
-  parts.push(client-config-json(config))
-  parts.push(calls)
-  parts.push(source)
+  parts.push
+    boot-cache-epoch()
+    compiler-version()
+    'browser-client'
+    'esbuild@{bundler-version()}'
+    client-config-json(config)
+    calls
+    plan-manifest-key
+    source
 
   # a stored key (the stamp beside host/client/boot.js), so hash-key
   # (decision 080)
@@ -1136,17 +1943,20 @@ task bundle-compiled
   firm out-file, path-join(build-dir, 'boot.js')
   firm out-sourcemap, path-join(build-dir, 'boot.js.map')
   firm map-file, path-join(build-dir, 'import-map.json')
+  firm chunk-manifest-file, path-join(build-dir, 'chunk-manifest.json')
+  firm metafile-out, path-join(build-dir, 'metafile.json')
   firm stamp-file, path-join(build-dir, '.boot.js.key')
 
   # the stamp is the content hash of the last-built bundle: if
   # it matches, host/client/boot.js (and host/client/boot.js.map when
-  # enabled) is already current
+  # enabled, plus chunk-manifest.json) is already current
   flex current, false
 
   case
     and
       path-exists(out-file)
       path-exists(stamp-file)
+      path-exists(chunk-manifest-file)
 
     firm sourcemap-ready
       or
@@ -1172,57 +1982,143 @@ task bundle-compiled
       # content), then copy into the app's build output
       flex client-parts, make list
 
-      client-parts.push('client')
-      client-parts.push(key)
+      client-parts.push
+        'client'
+        key
 
       firm cache-out, project-home(opts.project-root, client-parts)
-      firm cache-file, path-join(cache-out, 'boot.js')
-      firm cache-sourcemap, path-join(cache-out, 'boot.js.map')
+      firm cache-dist, path-join(cache-out, 'dist')
+      firm cache-file, path-join(cache-dist, 'boot.js')
+      firm cache-sourcemap, path-join(cache-dist, 'boot.js.map')
       firm cache-map, path-join(cache-out, 'import-map.json')
+      firm cache-chunk-manifest, path-join(cache-out, 'chunk-manifest.json')
+      firm cache-metafile, path-join(cache-out, 'metafile.json')
       firm cache-ready
         and
           path-exists(cache-file)
+          path-exists(cache-chunk-manifest)
           or(not(opts.source-map), path-exists(cache-sourcemap))
 
       case not(cache-ready)
         make-folder(cache-out)
-        write-bundle-file path-join(cache-out, 'boot.ts'), boot-docks-routed(source)
+        make-folder(cache-dist)
+        write-bundle-file(path-join(cache-out, 'boot.ts'), boot-ts-source)
         write-boot-docks(cache-out, source)
 
-        # the entry IMPORTS the program rather than being it,
-        # so the program keeps its own top-level run and
-        # esbuild drops every task nothing reaches (guides:
-        # applications/web, 2026-10-04)
-        firm entry-file, path-join(cache-out, 'entry.ts')
+        fork
+          case split-plan.split
+            firm entries-root, path-join(cache-out, 'entries')
+            firm routes-root, path-join(entries-root, 'routes')
+            firm islands-root, path-join(entries-root, 'islands')
+            firm shell-entry, path-join(entries-root, 'boot.ts')
 
-        write-bundle-file(entry-file, client-entry-text(runs))
+            make-folder(entries-root)
+            write-bundle-file(shell-entry, client-shell-entry-text(runs, '../boot'))
 
-        firm asked
-          client-bundle-options-for entry-file, cache-file, opts.prod, opts.source-map
-        firm built, build-bundle(asked)
+            flex entry-files, like list text
+              make list
 
-        # a failed build raises its notes, as the JS API's
-        # build raised, and build-client-bundle warns with
-        # them
-        case not(built.ok)
-          halt command-build-failure
-            bind target, 'bundle'
-            bind reason, notes-said(built.notes)
+            entry-files.push(shell-entry)
 
-        write-bundle-file cache-map
-          boot-import-map(boot-kept-externals(json-parse(built.meta)))
+            case is-above(split-plan.routes.length, 0)
+              make-folder(routes-root)
 
-      copy-file(cache-file, out-file)
+              walk split-plan.routes
+                take group
 
-      case
-        and
-          opts.source-map
-          path-exists(cache-sourcemap)
+                firm route-entry-file, path-join(routes-root, '{group.slug}.ts')
 
-        copy-file(cache-sourcemap, out-sourcemap)
+                write-bundle-file(route-entry-file, route-chunk-entry-text(group, emitted))
+                entry-files.push(route-entry-file)
+
+            case is-above(split-plan.islands.length, 0)
+              make-folder(islands-root)
+
+              walk split-plan.islands
+                take island
+
+                firm island-entry-file, path-join(islands-root, '{island.name}.ts')
+
+                write-bundle-file(island-entry-file, island-chunk-entry-text(island, emitted))
+                entry-files.push(island-entry-file)
+
+            firm split-asked
+              client-split-bundle-options-for
+                bind entries, entry-files
+                bind outdir, cache-dist
+                bind production, opts.prod
+                bind source-map, opts.source-map
+                bind public-path, '/base/'
+            firm built, build-bundle(split-asked)
+
+            case not(built.ok)
+              halt command-build-failure
+                bind target, 'bundle'
+                bind reason, notes-said(built.notes)
+
+            write-bundle-file(cache-metafile, built.meta)
+            write-bundle-file
+              cache-map
+              boot-import-map(boot-kept-externals(json-parse(built.meta)))
+            write-bundle-file
+              cache-chunk-manifest
+              chunk-manifest-json
+                bind plan, split-plan
+                bind metafile-text, built.meta
+                bind public-path, '/base/'
+          miss
+            # single-entry backward compatibility for apps with zero routes and zero islands
+            firm entry-file, path-join(cache-out, 'entry.ts')
+
+            write-bundle-file(entry-file, client-entry-text(runs))
+
+            firm asked
+              client-bundle-options-for
+                bind entry-file
+                bind output-file, cache-file
+                bind production, opts.prod
+                bind source-map, opts.source-map
+            firm built, build-bundle(asked)
+
+            case not(built.ok)
+              halt command-build-failure
+                bind target, 'bundle'
+                bind reason, notes-said(built.notes)
+
+            write-bundle-file(cache-metafile, built.meta)
+            write-bundle-file
+              cache-map
+              boot-import-map(boot-kept-externals(json-parse(built.meta)))
+            write-bundle-file
+              cache-chunk-manifest
+              chunk-manifest-json
+                bind plan, split-plan
+                bind metafile-text, built.meta
+                bind public-path, '/base/'
+
+      copy-client-tree(cache-dist, build-dir)
 
       case path-exists(cache-map)
         copy-file(cache-map, map-file)
+
+      case path-exists(cache-chunk-manifest)
+        copy-file(cache-chunk-manifest, chunk-manifest-file)
+
+      case path-exists(cache-metafile)
+        copy-file(cache-metafile, metafile-out)
+
+      case path-exists(metafile-out)
+        firm deck-path, resolve-client-deck-path(opts.app-dir, opts.project-root)
+        firm budget-report
+          write-and-check-bundle-budgets
+            bind metafile-json, read-whole(metafile-out)
+            bind output-directory, build-dir
+            bind deck-path
+
+        case not(budget-report.passed)
+          halt command-build-failure
+            bind target, 'bundle-budget'
+            bind reason, format-bundle-report-summary(budget-report)
 
       write-bundle-file(stamp-file, key)
 

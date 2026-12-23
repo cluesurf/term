@@ -1,0 +1,484 @@
+# End-to-end ECMA-426 Source Map v3 chaining tests covering:
+# - `.term` AST spans -> emitted `.ts` + `.ts.map` round-trip
+#   via `resolve-position` (top-level and nested body statements)
+# - `parse-source-map-json` round-trip and fail-closed rejection
+# - `chain-source-maps(js-to-ts, ts-to-term)` resolving bundled
+#   `.js` coordinates directly to original `.term` positions
+# - Inline `//# sourceMappingURL=data:application/json;base64,...`
+#   attachment for native esbuild source-map chaining
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find starts-with
+  find ends-with
+  find split
+  find substring
+  find rune-count
+
+load @term/base/text/base64
+  find decode-base64
+
+load @term/compiler/compile/typescript/source-map
+  find source-map-v3
+  find make-source-map-builder
+  find add-source-content
+  find add-mapping
+  find build-source-map
+  find serialize-source-map-json
+  find parse-source-map-json
+  find chain-source-maps
+  find resolve-position
+  find build-inline-ts-with-map
+  find inline-source-map-data-uri
+
+load @term/compiler/compile/typescript/emit
+  find emit-typescript-with-source-map, name emit-ast-with-source-map
+  find emit-typescript-with-inline-source-map
+
+load @term/compiler/compile/typescript/program
+  find emit-program-with-source-map
+
+load @term/compiler/compile/program/emit
+  find typescript-options
+  find emit-typescript-with-source-map
+
+load @term/compiler/compile/program/entry
+  find text-request
+  find compile-text
+
+task sample-term-module
+  like text
+
+  firm source
+    role term
+      form ledger-entry
+        link amount, like number
+        link bonus, like number
+
+      task compute-total
+        take left, like number
+        take right, like number
+        like number
+
+        firm doubled, multiply(left, 2)
+        firm total, add(doubled, right)
+        back total
+
+      task score-entry
+        take item, like ledger-entry
+        like number
+
+        back compute-total(item.amount, item.bonus)
+
+  back '{source}\n'
+
+task find-line-containing, mark private
+  take code, like text
+  take needle, like text
+  like number
+
+  firm lines, split(code, '\n')
+  flex cursor, 0
+
+  walk lines
+    take line-text
+
+    case contains(line-text, needle)
+      back cursor
+
+    save cursor, add(cursor, 1)
+
+  back -1
+
+task first-non-space-column, mark private
+  take line-text, like text
+  like number
+
+  firm trimmed-size, rune-count(line-text)
+  flex spaces, 0
+
+  walk split(line-text, '')
+    take piece
+
+    fork
+      case is-equal(piece, ' ')
+        save spaces, add(spaces, 1)
+      miss
+        halt
+
+  case is-above(spaces, trimmed-size)
+    back 0
+
+  back spaces
+
+task expect-resolved, mark private
+  take map, like source-map-v3
+  take generated-line, like number
+  take generated-column, like number
+  take expected-file, like text
+  take expected-line, like number
+  take expected-name, like text
+  like boolean
+
+  sift resolve-position
+    bind map
+    bind target-line, generated-line
+    bind target-column, generated-column
+
+    case none
+      halt 'expected mapping at ({generated-line}, {generated-column})'
+    case some
+      take found
+
+      case is-unequal(found.source-file, expected-file)
+        halt 'expected file `{expected-file}`, got `{found.source-file}`'
+
+      case is-unequal(found.original-line, expected-line)
+        halt 'expected line {expected-line}, got {found.original-line}'
+
+      case is-present(expected-name)
+        sift found.name
+          case some
+            take actual-name
+
+            case is-unequal(actual-name, expected-name)
+              halt 'expected name `{expected-name}`, got `{actual-name}`'
+          case none
+            halt 'expected name `{expected-name}` at ({generated-line}, {generated-column})'
+
+      back true
+
+test 'parse-source-map-json round-trips valid ECMA-426 v3 JSON and fails closed on invalid input'
+  firm builder, make-source-map-builder('dist/bundle.js', 'src/')
+  firm no-name, like maybe text
+    make none
+
+  add-source-content
+    bind builder
+    bind source-file, 'math.term'
+    bind content, 'task add-one\n  back add(x, 1)\n'
+  add-mapping
+    bind builder
+    bind generated-line, 0
+    bind generated-column, 0
+    bind source-file, 'math.term'
+    bind source-line, 0
+    bind source-column, 0
+    bind name, make some, 'add-one'
+  add-mapping
+    bind builder
+    bind generated-line, 1
+    bind generated-column, 2
+    bind source-file, 'math.term'
+    bind source-line, 1
+    bind source-column, 2
+    bind name, no-name
+  add-mapping
+    bind builder
+    bind generated-line, 2
+    bind generated-column, 4
+    bind source-file, 'extra.term'
+    bind source-line, 5
+    bind source-column, 2
+    bind name, make some, 'extra-step'
+
+  firm original-map, build-source-map(builder)
+  firm raw-json, serialize-source-map-json(original-map)
+
+  sift parse-source-map-json(raw-json)
+    case none
+      halt 'expected parse-source-map-json to accept valid ECMA-426 JSON'
+    case some
+      take parsed
+
+      want is-equal(parsed.version, 3)
+      want is-equal(parsed.file, 'dist/bundle.js')
+      want is-equal(parsed.source-root, 'src/')
+      want is-equal(parsed.sources.length, 2)
+      want is-equal(parsed.sources.get(0), 'math.term')
+      want is-equal(parsed.sources.get(1), 'extra.term')
+      want is-equal(parsed.sources-content.length, 2)
+      want is-equal(parsed.names.length, 2)
+      want is-equal(parsed.names.get(0), 'add-one')
+      want is-equal(parsed.mappings, original-map.mappings)
+
+      sift parsed.sources-content.get(0)
+        case some
+          take body
+          want contains(body, 'task add-one')
+        case none
+          halt 'expected preserved sourcesContent at index 0'
+
+      sift parsed.sources-content.get(1)
+        case some
+          halt 'expected null sourcesContent at index 1 to remain none'
+        case none
+          want true
+
+      want expect-resolved
+        bind map, parsed
+        bind generated-line, 0
+        bind generated-column, 0
+        bind expected-file, 'math.term'
+        bind expected-line, 0
+        bind expected-name, 'add-one'
+      want expect-resolved
+        bind map, parsed
+        bind generated-line, 2
+        bind generated-column, 4
+        bind expected-file, 'extra.term'
+        bind expected-line, 5
+        bind expected-name, 'extra-step'
+
+  # Negative controls: invalid JSON and invalid v3 schema fail closed.
+  sift parse-source-map-json('')
+    case some
+      halt 'empty string must not parse'
+    case none
+      want true
+
+  sift parse-source-map-json('\{not-json')
+    case some
+      halt 'malformed json must not parse'
+    case none
+      want true
+
+  sift parse-source-map-json('\{"version":2,"sources":[],"mappings":""\}')
+    case some
+      halt 'version 2 source map must be rejected'
+    case none
+      want true
+
+  sift parse-source-map-json('\{"version":3,"sources":"bad","mappings":""\}')
+    case some
+      halt 'non-array sources must be rejected'
+    case none
+      want true
+
+test 'AST emit-typescript-with-source-map maps top-level and nested body statements accurately'
+  firm source-text, sample-term-module()
+  firm compiled, compile-text(text-request('code/ledger.term', source-text))
+
+  want compiled.ok
+
+  firm emitted
+    emit-ast-with-source-map
+      bind program, compiled.program
+      bind generated-file, 'host/ledger.ts'
+      bind source-file, 'code/ledger.term'
+      bind source-content, source-text
+      bind inline, false
+      bind map-url, 'ledger.ts.map'
+
+  want contains(emitted.code, '//# sourceMappingURL=ledger.ts.map')
+  want is-equal(emitted.map.version, 3)
+  want is-equal(emitted.map.file, 'host/ledger.ts')
+  want is-equal(emitted.map.sources-content.length, 1)
+
+  firm compute-line, find-line-containing(emitted.code, 'function computeTotal')
+  firm score-line, find-line-containing(emitted.code, 'function scoreEntry')
+  firm return-line, find-line-containing(emitted.code, 'return computeTotal')
+
+  want is-minimum(compute-line, 0)
+  want is-above(score-line, compute-line)
+  want is-above(return-line, score-line)
+
+  firm code-lines, split(emitted.code, '\n')
+  firm compute-column, first-non-space-column(code-lines.get(compute-line))
+  firm score-column, first-non-space-column(code-lines.get(score-line))
+  firm return-column, first-non-space-column(code-lines.get(return-line))
+
+  want expect-resolved
+    bind map, emitted.map
+    bind generated-line, compute-line
+    bind generated-column, compute-column
+    bind expected-file, 'code/ledger.term'
+    bind expected-line, 4
+    bind expected-name, 'compute-total'
+  want expect-resolved
+    bind map, emitted.map
+    bind generated-line, score-line
+    bind generated-column, score-column
+    bind expected-file, 'code/ledger.term'
+    bind expected-line, 13
+    bind expected-name, 'score-entry'
+  want expect-resolved
+    bind map, emitted.map
+    bind generated-line, return-line
+    bind generated-column, return-column
+    bind expected-file, 'code/ledger.term'
+    bind expected-line, 17
+    bind expected-name, ''
+
+test 'chain-source-maps composes bundled js-to-ts and ts-to-term maps directly to .term coordinates'
+  firm source-text, sample-term-module()
+  firm compiled, compile-text(text-request('code/ledger.term', source-text))
+
+  want compiled.ok
+
+  firm ts-emitted
+    emit-program-with-source-map
+      bind given, compiled.program
+      bind generated-file, 'ledger.ts'
+      bind source-file, 'code/ledger.term'
+      bind source-content, source-text
+      bind inline, false
+      bind map-url, 'ledger.ts.map'
+
+  firm ts-compute-line, find-line-containing(ts-emitted.code, 'function computeTotal')
+  firm ts-score-line, find-line-containing(ts-emitted.code, 'function scoreEntry')
+  firm ts-return-line, find-line-containing(ts-emitted.code, 'return computeTotal')
+  firm ts-lines, split(ts-emitted.code, '\n')
+  firm ts-return-column, first-non-space-column(ts-lines.get(ts-return-line))
+
+  want is-minimum(ts-compute-line, 0)
+  want is-above(ts-score-line, ts-compute-line)
+  want is-above(ts-return-line, ts-score-line)
+
+  # Build a simulated esbuild bundled `.js.map` mapping minified
+  # bundled `.js` coordinates -> intermediate `ledger.ts`.
+  firm outer-builder, make-source-map-builder('dist/app.bundle.js')
+  firm no-name, like maybe text
+    make none
+
+  add-mapping
+    bind builder, outer-builder
+    bind generated-line, 10
+    bind generated-column, 0
+    bind source-file, 'ledger.ts'
+    bind source-line, ts-compute-line
+    bind source-column, 0
+    bind name, make some, 'computeTotal'
+  add-mapping
+    bind builder, outer-builder
+    bind generated-line, 14
+    bind generated-column, 0
+    bind source-file, 'ledger.ts'
+    bind source-line, ts-score-line
+    bind source-column, 0
+    bind name, make some, 'scoreEntry'
+  add-mapping
+    bind builder, outer-builder
+    bind generated-line, 15
+    bind generated-column, 2
+    bind source-file, 'ledger.ts'
+    bind source-line, ts-return-line
+    bind source-column, ts-return-column
+    bind name, no-name
+
+  firm outer-json, serialize-source-map-json(build-source-map(outer-builder))
+
+  sift parse-source-map-json(outer-json)
+    case none
+      halt 'expected outer js-to-ts map JSON to parse'
+    case some
+      take parsed-outer
+
+      firm chained, chain-source-maps(parsed-outer, ts-emitted.map)
+
+      want is-equal(chained.version, 3)
+      want is-equal(chained.file, 'dist/app.bundle.js')
+      want is-equal(chained.sources.length, 1)
+      want is-equal(chained.sources.get(0), 'code/ledger.term')
+      want is-equal(chained.sources-content.length, 1)
+
+      sift chained.sources-content.get(0)
+        case some
+          take preserved-source
+          want contains(preserved-source, 'task compute-total')
+        case none
+          halt 'expected chained map to preserve original .term sourcesContent'
+
+      # Bundled JS lines resolve directly to original `.term`
+      # lines and original kebab-case Term symbol names.
+      want expect-resolved
+        bind map, chained
+        bind generated-line, 10
+        bind generated-column, 0
+        bind expected-file, 'code/ledger.term'
+        bind expected-line, 4
+        bind expected-name, 'compute-total'
+      want expect-resolved
+        bind map, chained
+        bind generated-line, 14
+        bind generated-column, 0
+        bind expected-file, 'code/ledger.term'
+        bind expected-line, 13
+        bind expected-name, 'score-entry'
+      want expect-resolved
+        bind map, chained
+        bind generated-line, 15
+        bind generated-column, 2
+        bind expected-file, 'code/ledger.term'
+        bind expected-line, 17
+        bind expected-name, ''
+
+test 'build-inline-ts-with-map and program emit facade attach esbuild base64 data-URI source maps'
+  firm source-text, sample-term-module()
+  firm compiled, compile-text(text-request('code/ledger.term', source-text))
+
+  want compiled.ok
+
+  firm inline-ast
+    emit-typescript-with-inline-source-map
+      bind program, compiled.program
+      bind generated-file, 'ledger.ts'
+      bind source-file, 'code/ledger.term'
+      bind source-content, source-text
+  firm data-prefix, '//# sourceMappingURL=data:application/json;base64,'
+
+  want starts-with(inline-ast.map-comment, data-prefix)
+  want contains(inline-ast.code, data-prefix)
+
+  # Replacing an existing external sourceMappingURL comment must
+  # not leave duplicate comments behind.
+  firm with-external, '{inline-ast.code}//# sourceMappingURL=stale.ts.map\n'
+  firm rebuilt, build-inline-ts-with-map(with-external, inline-ast.map)
+
+  want not(contains(rebuilt, 'stale.ts.map'))
+  want ends-with(rebuilt, '{inline-source-map-data-uri(inline-ast.map-json)}\n')
+
+  # Decode the inline Base64 payload and verify it parses back
+  # into an identical ECMA-426 v3 source map.
+  firm payload
+    substring
+      bind value, inline-ast.map-comment
+      bind start-index, rune-count(data-prefix)
+      bind end-index, rune-count(inline-ast.map-comment)
+  firm decoded-json, decode-base64(payload)
+
+  sift parse-source-map-json(decoded-json)
+    case none
+      halt 'expected decoded inline base64 map to parse cleanly'
+    case some
+      take reparsed
+
+      want is-equal(reparsed.version, 3)
+      want is-equal(reparsed.file, 'ledger.ts')
+      want is-equal(reparsed.sources.get(0), 'code/ledger.term')
+
+  # Verify the program/emit facade exports emit-typescript-with-source-map.
+  sift compiled.pending
+    case none
+      halt 'expected compiled.pending to be present'
+    case some
+      take pending
+
+      firm options
+        make typescript-options
+          bind env, make some, 'browser'
+          bind source-map, make some, true
+          bind inline-source-map, make some, true
+          bind source-content, make some, source-text
+      firm facade-out, emit-typescript-with-source-map(pending, options)
+
+      want starts-with(facade-out.map-comment, data-prefix)
+      want contains(facade-out.code, data-prefix)
+      want is-equal(facade-out.map.version, 3)
+      want is-equal(facade-out.map.sources-content.length, 1)
