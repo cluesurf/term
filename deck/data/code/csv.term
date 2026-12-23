@@ -1,313 +1,173 @@
-# Pure-Term RFC 4180 CSV parser (`parse`) and emitter (`format`)
-# over `@term/data`'s canonical `data` tree. Handles quoted
-# fields, doubled `""` quotes, embedded commas, CR/LF line
-# endings, embedded newlines inside quoted fields, custom
-# delimiters, and header-row object mapping.
-
-load @term/base/boolean
-  find and
-  find or
-  find not
-
-load @term/base/hash
-  find hash
+# Pure-Term RFC 4180 CSV parser (`parse`) and declarative `lace`
+# emitter (`format`) over `@term/data`'s canonical `data` tree.
+# Delegates parsing to the declarative `@term/grammar/text/csv` mill
+# and streams formatted output through declarative `lace` templates.
 
 load @term/base/list
-  find push
-  find get
-  find length
-  find join
+  find list
 
 load @term/base/text
-  find rune-code-at
-  find rune-count
-  find ends-with
   find contains
-  find replace-all
 
 load @term/base/text/number
   find plain-decimal
 
-load @term/grammar/engine
-  find grammar-rule
-  find grammar-match
-  find grammar-engine
-  find make-grammar-engine
-  find run-grammar-engine
+load @term/grammar/text/csv/read
+  find parse-csv-rows
 
 load ./base
   find data
   find data-entry
 
-load ./grammar
-  find pattern-literal
-  find pattern-reference
-  find pattern-optional
-  find pattern-zero-or-more
-  find pattern-choice-two
-  find pattern-sequence-two
-  find pattern-sequence-three
-  find pattern-except-code
-  find pattern-except-codes
-  find make-rule
-
 load ./node
   find integer-text
 
 form csv-options
-  link delimiter, like text, fall ','
-  link has-header, like boolean, fall true
+  link delimiter, like text
+    fall ','
+  link has-header, like boolean
+    fall true
+
+form csv-cell-view, mark hide
+  link content, like text
+  link quoted, like boolean
+
+form csv-row-view, mark hide
+  link cells, like list csv-cell-view
+
+lace csv-cell-text, mark private
+  take cell, like csv-cell-view
+
+  fork
+    case cell.quoted
+      '"{cell.content}"'
+    miss
+      '{cell.content}'
+
+lace csv-table-text, mark private
+  take rows, like list csv-row-view
+  take delimiter, like text
+
+  walk rows
+    take row
+    join '\n'
+
+    flex first-cell, true
+
+    walk row.cells
+      take cell
+
+      case not(first-cell)
+        '{delimiter}'
+
+      lace csv-cell-text(cell)
+      save first-cell, false
 
 task make-csv-options
-  take delimiter, like text, fall ','
-  take has-header, like boolean, fall true
+  take delimiter, like text
+    fall ','
+  take has-header, like boolean
+    fall true
   like csv-options
 
   back
     make csv-options
-      bind delimiter, delimiter
-      bind has-header, has-header
-
-task csv-grammar-engine, mark private
-  take delimiter, like text
-  like grammar-engine
-
-  flex delimiter-code, 44
-
-  case is-above(rune-count(delimiter), 0)
-    save delimiter-code, rune-code-at(delimiter, 0)
-
-  flex unquoted-excluded, like list, like number
-    make list
-
-  unquoted-excluded.push(delimiter-code)
-  unquoted-excluded.push(10)
-
-  firm quoted-item
-    pattern-choice-two pattern-reference('escaped-quote')
-      pattern-reference('quoted-character')
-  firm quoted-field-pattern
-    pattern-sequence-three
-      bind first, pattern-literal('"')
-      bind second, pattern-reference('quoted-body')
-      bind third, pattern-optional(pattern-literal('"'))
-  firm field-pattern
-    pattern-choice-two pattern-reference('quoted-field')
-      pattern-reference('unquoted-field')
-  firm delimiter-field-pattern
-    pattern-sequence-two(pattern-literal(delimiter), pattern-reference('field'))
-  firm row-pattern
-    pattern-sequence-two pattern-reference('field')
-      pattern-zero-or-more(pattern-reference('delimiter-field'))
-  firm next-row-pattern
-    pattern-sequence-two(pattern-literal('\n'), pattern-reference('row'))
-  firm document-pattern
-    pattern-sequence-two pattern-reference('row')
-      pattern-zero-or-more(pattern-reference('next-row'))
-  flex rules, like list, like grammar-rule
-    make list
-
-  rules.push(make-rule('escaped-quote', pattern-literal('""')))
-  rules.push(make-rule('quoted-character', pattern-except-code(34)))
-  rules.push(make-rule('quoted-body', pattern-zero-or-more(quoted-item)))
-  rules.push(make-rule('quoted-field', quoted-field-pattern))
-  rules.push
-    make-rule('unquoted-field', pattern-zero-or-more(pattern-except-codes(unquoted-excluded)))
-  rules.push(make-rule('field', field-pattern))
-  rules.push(make-rule('delimiter-field', delimiter-field-pattern))
-  rules.push(make-rule('row', row-pattern))
-  rules.push(make-rule('next-row', next-row-pattern))
-  rules.push(make-rule('document', document-pattern))
-
-  back make-grammar-engine('document', rules)
-
-task extract-csv-field, mark private
-  take field-node, like grammar-match
-  like text
-
-  case is-minimum(length(field-node.children), 2)
-    firm body-node, get(field-node.children, 1)
-
-    case is-equal(body-node.rule-name, 'quoted-body')
-      flex pieces, like list, like text
-        make list
-
-      walk body-node.children
-        take piece
-
-        fork
-          case is-equal(piece.rule-name, 'escaped-quote')
-            pieces.push('"')
-          miss
-            pieces.push(piece.matched-text)
-
-      back join(pieces, '')
-
-  back field-node.matched-text
-
-task extract-csv-row, mark private
-  take row-node, like grammar-match
-  like list, like text
-
-  flex cells, like list, like text
-    make list
-
-  case is-below(length(row-node.children), 2)
-    back cells
-
-  cells.push(extract-csv-field(get(row-node.children, 0)))
-
-  firm rest-node, get(row-node.children, 1)
-
-  walk rest-node.children
-    take pair-node
-
-    case is-minimum(length(pair-node.children), 2)
-      cells.push(extract-csv-field(get(pair-node.children, 1)))
-
-  back cells
-
-firm csv-engine-cache
-  like hash
-    like text
-    like grammar-engine
-  make hash
-
-task cached-csv-engine, mark private
-  take delimiter, like text
-  like grammar-engine
-
-  case csv-engine-cache.has(delimiter)
-    back csv-engine-cache.get(delimiter)
-
-  firm built, csv-grammar-engine(delimiter)
-  csv-engine-cache.set(delimiter, built)
-  back built
+      bind delimiter
+      bind has-header
 
 task parse-rows
   take input, like text
-  take delimiter, like text, fall ','
-  like list, like list, like text
+  take delimiter, like text
+    fall ','
+  like list, like list text
 
-  firm normalized, replace-all(replace-all(input, '\r\n', '\n'), '\r', '\n')
-  flex rows, like list, like list, like text
-    make list
-
-  case is-equal(rune-count(normalized), 0)
-    back rows
-
-  firm outcome, run-grammar-engine(cached-csv-engine(delimiter), normalized)
-
-  sift outcome.value
-    case none
-      back rows
-
-    case some
-      take value, name root-match
-
-      case is-below(length(root-match.children), 2)
-        back rows
-
-      rows.push(extract-csv-row(get(root-match.children, 0)))
-
-      firm trailing-rows, get(root-match.children, 1)
-      firm trailing-count, length(trailing-rows.children)
-      firm has-trailing-newline, ends-with(normalized, '\n')
-      flex index, 0
-
-      walk trailing-rows.children
-        take next-row-node
-        firm is-last, is-equal(add(index, 1), trailing-count)
-        firm row-match, get(next-row-node.children, 1)
-
-        case
-          and
-            is-last
-            has-trailing-newline
-            is-absent(row-match.matched-text)
-
-          save index, add(index, 1)
-          turn next
-
-        rows.push(extract-csv-row(row-match))
-
-        save index, add(index, 1)
-
-      back rows
+  back parse-csv-rows(input, delimiter)
 
 task parse
   take input, like text
-  take options, like csv-options, fall make-csv-options()
+  take options, like csv-options
+    fall make-csv-options()
   like data
 
   firm rows, parse-rows(input, options.delimiter)
-  firm row-count, length(rows)
+  firm row-count, rows.length
 
-  case is-equal(row-count, 0)
-    flex empty, like list, like data
+  case is-same(row-count, 0)
+    firm empty
+      like list data
       make list
 
     back make array, bind list, empty
 
   case options.has-header
-    firm headers, get(rows, 0)
-    firm header-count, length(headers)
-    flex records, like list, like data
+    firm headers, rows.get(0)
+    firm header-count, headers.length
+    firm records
+      like list data
       make list
     flex row-index, 1
 
     walk case, is-below(row-index, row-count)
-      firm row, get(rows, row-index)
-      firm col-count, length(row)
-      flex entries, like list, like data-entry
+      firm row, rows.get(row-index)
+      firm column-count, row.length
+      firm entries
+        like list data-entry
         make list
-      flex col-index, 0
+      flex column-index, 0
 
-      walk case, is-below(col-index, header-count)
-        firm key, get(headers, col-index)
+      walk case, is-below(column-index, header-count)
+        firm key, headers.get(column-index)
         flex cell-text, ''
 
-        case is-below(col-index, col-count)
-          save cell-text, get(row, col-index)
+        case is-below(column-index, column-count)
+          save cell-text, row.get(column-index)
 
-        firm cell-value, make text, bind value, cell-text
+        firm cell-value
+          make text
+            bind value, cell-text
 
         entries.push
           make data-entry
             bind name, key
             bind base, cell-value
 
-        save col-index, add(col-index, 1)
+        save column-index, add(column-index, 1)
 
       records.push
-        make hash, bind list, entries
-
+        make hash
+          bind list, entries
       save row-index, add(row-index, 1)
 
     back make array, bind list, records
 
-  flex out-rows, like list, like data
+  firm output-rows
+    like list data
     make list
 
   walk rows
     take row
-    flex cells, like list, like data
+
+    firm cells
+      like list data
       make list
 
     walk row
       take cell
+
       cells.push
-        make text, bind value, cell
+        make text
+          bind value, cell
 
-    out-rows.push
-      make array, bind list, cells
+    output-rows.push
+      make array
+        bind list, cells
 
-  back make array, bind list, out-rows
+  back make array, bind list, output-rows
 
-task csv-escape-field, mark private
+task build-csv-cell-view, mark private
   take value, like text
   take delimiter, like text
-  like text
+  like csv-cell-view
 
   firm needs-quotes
     or
@@ -317,12 +177,17 @@ task csv-escape-field, mark private
       contains(value, '\r')
 
   case not(needs-quotes)
-    back value
+    back
+      make csv-cell-view
+        bind content, value
+        bind quoted, false
 
-  firm doubled, replace-all(value, '"', '""')
-  back '"{doubled}"'
+  back
+    make csv-cell-view
+      bind content, value.replace-all('"', '""')
+      bind quoted, true
 
-task csv-cell-text, mark private
+task csv-value-text, mark private
   take value, like data
   like text
 
@@ -334,8 +199,8 @@ task csv-cell-text, mark private
       take value, name whole
       back integer-text(whole)
     case decimal
-      take value, name dec
-      back plain-decimal('{dec}')
+      take value, name decimal-value
+      back plain-decimal('{decimal-value}')
     case flag
       take value, name state
 
@@ -349,56 +214,66 @@ task csv-cell-text, mark private
       take name
       back name
     case array
-      back ''
     case hash
       back ''
 
 task format-rows
-  take rows, like list, like list, like text
-  take delimiter, like text, fall ','
+  take rows, like list, like list text
+  take delimiter, like text
+    fall ','
   like text
 
-  flex lines, like list, like text
+  firm view-rows
+    like list csv-row-view
     make list
 
   walk rows
     take row
-    flex escaped, like list, like text
+
+    firm cells
+      like list csv-cell-view
       make list
 
     walk row
       take cell
-      escaped.push(csv-escape-field(cell, delimiter))
 
-    lines.push(join(escaped, delimiter))
+      cells.push(build-csv-cell-view(cell, delimiter))
 
-  back join(lines, '\n')
+    view-rows.push
+      make csv-row-view
+        bind cells
+
+  back lace csv-table-text(view-rows, delimiter)
 
 task format
   take value, like data
-  take options, like csv-options, fall make-csv-options()
+  take options, like csv-options
+    fall make-csv-options()
   like text
 
   sift value
     case array
       take list, name records
 
-      case is-equal(length(records), 0)
+      case is-same(records.length, 0)
         back ''
 
-      firm first, get(records, 0)
+      firm first, records.get(0)
 
       sift first
         case hash
           take list, name first-entries
-          flex headers, like list, like text
+          firm headers
+            like list text
             make list
 
           walk first-entries
             take entry
+
             headers.push(entry.name)
 
-          flex rows, like list, like list, like text
+          firm rows
+            like list, like list text
             make list
 
           case options.has-header
@@ -410,34 +285,38 @@ task format
             sift record
               case hash
                 take list, name entries
-                flex row, like list, like text
+                firm row
+                  like list text
                   make list
 
                 walk headers
                   take column-name
+
                   flex found, ''
 
                   walk entries
                     take entry
 
-                    case is-equal(entry.name, column-name)
-                      save found, csv-cell-text(entry.base)
+                    case is-same(entry.name, column-name)
+                      save found, csv-value-text(entry.base)
 
                   row.push(found)
 
                 rows.push(row)
 
               miss
-                flex fallback-row, like list, like text
+                firm fallback-row
+                  like list text
                   make list
 
-                fallback-row.push(csv-cell-text(record))
+                fallback-row.push(csv-value-text(record))
                 rows.push(fallback-row)
 
           back format-rows(rows, options.delimiter)
 
         case array
-          flex rows, like list, like list, like text
+          firm rows
+            like list, like list text
             make list
 
           walk records
@@ -446,36 +325,43 @@ task format
             sift record
               case array
                 take list, name cells
-                flex row, like list, like text
+                firm row
+                  like list text
                   make list
 
                 walk cells
                   take cell
-                  row.push(csv-cell-text(cell))
+
+                  row.push(csv-value-text(cell))
 
                 rows.push(row)
 
               miss
-                flex single, like list, like text
+                firm single
+                  like list text
                   make list
 
-                single.push(csv-cell-text(record))
+                single.push(csv-value-text(record))
                 rows.push(single)
 
           back format-rows(rows, options.delimiter)
 
         miss
-          flex single-row, like list, like text
+          firm single-row
+            like list text
             make list
 
           walk records
             take record
-            single-row.push(csv-cell-text(record))
 
-          flex rows, like list, like list, like text
+            single-row.push(csv-value-text(record))
+
+          firm rows
+            like list, like list text
             make list
 
           rows.push(single-row)
           back format-rows(rows, options.delimiter)
 
-    miss back csv-escape-field(csv-cell-text(value), options.delimiter)
+    miss
+      back lace csv-cell-text(build-csv-cell-view(csv-value-text(value), options.delimiter))

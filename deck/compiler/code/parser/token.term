@@ -130,6 +130,21 @@ form token-result
   link tokens, like token-list
   link diagnostics, like list, like diagnostic
 
+# Mill-declared interpolation configuration for one scope name:
+# either a brace depth (`min-braces = 2` for `{{expr}}`), explicit
+# custom delimiters (`open = '${'`, `close = '}'`), or verbatim
+# (`raw = true`).
+form scope-interpolation
+  link name, like text
+  link min-braces, like number
+    need false
+  link open, like text
+    need false
+  link close, like text
+    need false
+  link raw, like boolean
+    need false
+
 form token-source
   link file, like text
   link text, like text
@@ -138,6 +153,9 @@ form token-source
   # formatter re-reading what it printed, which must lex the way
   # the whole file does (grammar-names-of)
   link grammars, like maybe, like list, like text
+    need false
+  # optional mill-declared interpolation rules per scope name
+  link interpolations, like maybe, like list, like scope-interpolation
     need false
 
 # A GRAMMAR SCOPE, handed over: the tokens that stand for it
@@ -385,6 +403,26 @@ task tokenize
     case none
       flex nothing, 0
 
+  # mill-declared interpolation overrides per scope name
+  flex interpolations, like list, like scope-interpolation
+    make list
+
+  sift source.interpolations
+    case some
+      take specs
+
+      walk specs
+        take spec
+        interpolations.push(spec)
+    case none
+      flex no-specs, 0
+
+  # active `lace` declaration indentation and `mark braces, N` depth so
+  # single-quoted templates inside `lace` blocks with `mark braces, 2`
+  # treat single `{`/`}` as literal text and interpolate only `{{expr}}`
+  flex lace-indent, -1
+  flex lace-min-braces, 1
+
   # the first line past a block a grammar scope took, which the
   # walk then skips: those lines are the scope's text
   flex skip-to, 0
@@ -447,6 +485,27 @@ task tokenize
       save column, 0
 
       turn next
+
+    # Track active `lace` block indentation and `mark braces, N` depth
+    firm trimmed-line, trim(raw-line)
+
+    case is-present(trimmed-line)
+      firm current-indent, indent-width(raw-line)
+
+      case and(is-minimum(lace-indent, 0), is-maximum(current-indent, lace-indent))
+        save lace-indent, -1
+        save lace-min-braces, 1
+
+      fork
+        case starts-with(trimmed-line, 'lace ')
+          save lace-indent, current-indent
+          save lace-min-braces, lace-header-brace-depth(trimmed-line)
+        case and(is-minimum(lace-indent, 0), is-above(current-indent, lace-indent))
+          firm directive-depth, lace-directive-brace-depth(trimmed-line)
+
+          case is-minimum(directive-depth, 0)
+            save lace-min-braces, directive-depth
+        miss void
 
     # a cursor over the line's code points, advanced in place
     flex pos, 0
@@ -555,7 +614,11 @@ task tokenize
 
           turn next
 
-        flex qbrace, open-brace-size(runes, pos, true)
+        flex qbrace
+          open-brace-size-quoted
+            bind runes, runes
+            bind at, pos
+            bind min-braces, lace-min-braces
 
         case is-above(qbrace, 0)
           flex btext, from-runes(runes.slice(pos, add(pos, qbrace)))
@@ -571,7 +634,11 @@ task tokenize
 
           turn next
 
-        flex qsize, quote-chunk-size(runes, pos)
+        flex qsize
+          quote-chunk-size-min
+            bind runes, runes
+            bind at, pos
+            bind min-braces, lace-min-braces
 
         case is-above(qsize, 0)
           flex qwidth, width-of(runes, pos, add(pos, qsize))
@@ -805,6 +872,7 @@ task tokenize
               source.file
               orders
               is-hole(mode)
+              interpolations
 
           case step.taken
             walk step.tokens
@@ -1267,7 +1335,7 @@ task is-catalog-scope
 
   back
     one-of-words name
-      'text glob pattern math schedule query sql xml latex path color rune binary octal hex hexadecimal decimal bits bytes base64 unit money date time datetime instant span period zone interval link email domain address network hardware identity version versions typescript javascript rust swift kotlin term code json html css shell'
+      'text glob pattern math schedule query sql xml latex path color rune binary octal hex hexadecimal decimal bits bytes base64 unit money date time datetime instant span period zone interval link email domain address network hardware identity version versions typescript javascript rust swift kotlin term code json ndjson html css shell lean yaml toml markdown glsl wgsl'
 
 # minimum brace count that opens an interpolation inside a
 # built-in scope: 1 for `text`, `math`, `pattern`, `query`,
@@ -1545,6 +1613,47 @@ task is-line-head
       is-equal(at, add(line-start, 1))
       is-equal(kind-text(get(list, line-start).kind), 'space')
 
+task lookup-scope-interpolation, mark private
+  take specs, like list, like scope-interpolation
+  take target-name, like text
+  like maybe, like scope-interpolation
+
+  walk specs
+    take spec
+
+    case is-equal(spec.name, target-name)
+      back make some, spec
+
+  back make none
+
+# Check whether `runes` from `at` holds only a brace-depth opener
+# (`{{`, `{{{`, ...) followed by optional spaces/tabs up to `end`.
+# Returns the brace count (>= 2) or 0 if not a brace-depth opener.
+task brace-depth-opener-size, mark private
+  take runes, like list, like number
+  take at, like number
+  take end, like number
+  like number
+
+  flex count
+    run-of
+      bind runes, runes
+      bind at, at
+      bind code, 123
+
+  case is-below(count, 2)
+    back 0
+
+  flex cursor, add(at, count)
+
+  walk case, and(is-below(cursor, end), is-space-code(get(runes, cursor)))
+    save cursor, add(cursor, 1)
+
+  case is-minimum(cursor, end)
+    back count
+
+  back 0
+
 # The scope the word just read opens, if any. `at` is just past
 # the word, at `column`, on physical line `line`
 task scope-at
@@ -1559,6 +1668,7 @@ task scope-at
   take file, like text
   take orders, like mode-orders
   take in-hole, like boolean
+  take interpolations, like list, like scope-interpolation
   like scope-step
   mark private
 
@@ -1618,6 +1728,8 @@ task scope-at
   flex min-braces, 0
   flex raw-chunks, false
   flex brace-mode, 'plain'
+  flex open-delim, ''
+  flex close-delim, ''
 
   case builtin
     save min-braces, scope-min-braces(name)
@@ -1635,6 +1747,29 @@ task scope-at
     case is-equal(name, 'schedule')
       save brace-mode, 'schedule'
 
+  # Apply mill-declared interpolation rules when provided for this scope.
+  sift lookup-scope-interpolation(interpolations, name)
+    case some
+      take spec
+
+      fork
+        case spec.raw
+          save min-braces, 0
+          save raw-chunks, false
+          save open-delim, ''
+          save close-delim, ''
+        case and(is-present(spec.open), is-present(spec.close))
+          save open-delim, spec.open
+          save close-delim, spec.close
+          save min-braces, 0
+          save raw-chunks, true
+        case is-above(spec.min-braces, 0)
+          save min-braces, spec.min-braces
+          save raw-chunks, is-minimum(spec.min-braces, 2)
+        miss void
+    case none
+      void
+
   flex end, subtract(runes.length, 1)
 
   case is-equal(next, 40)
@@ -1651,6 +1786,8 @@ task scope-at
         min-braces
         raw-chunks
         brace-mode
+        open-delim
+        close-delim
 
   # `role note, x + y`: a comma, the spaces after it, and the
   # rest of the line
@@ -1680,6 +1817,8 @@ task scope-at
         min-braces
         raw-chunks
         brace-mode
+        open-delim
+        close-delim
 
   case is-equal(next, 32)
     flex content-at, add(at, run-of(runes, at, 32))
@@ -1697,6 +1836,33 @@ task scope-at
           min-braces
           raw-chunks
           brace-mode
+          open-delim
+          close-delim
+
+    # Brace-depth block opener: `role json {{`, `role rust {{`,
+    # `role term {{`, `text {{`, `text {{{`
+    firm explicit-braces
+      brace-depth-opener-size
+        bind runes, runes
+        bind at, content-at
+        bind end, end
+
+    case is-minimum(explicit-braces, 2)
+      back
+        block-scope runes
+          at
+          column
+          line
+          lines
+          or(role, head)
+          file
+          orders
+          explicit-braces
+          true
+          'plain'
+          ''
+          ''
+
     case is-equal(get(runes, content-at), 39)
       back no-scope(at, column)
 
@@ -1727,6 +1893,8 @@ task scope-at
         min-braces
         raw-chunks
         brace-mode
+        open-delim
+        close-delim
 
   case is-equal(next, 10)
     back
@@ -1741,6 +1909,8 @@ task scope-at
         min-braces
         raw-chunks
         brace-mode
+        open-delim
+        close-delim
 
   back no-scope(at, column)
 
@@ -1846,6 +2016,8 @@ task line-scope
   take min-braces, like number
   take raw-chunks, like boolean
   take brace-mode, like text
+  take open-delim, like text
+  take close-delim, like text
   like scope-step
   mark private
 
@@ -1861,6 +2033,35 @@ task line-scope
   flex tokens, make list
 
   tokens.push(separator)
+
+  case and(is-present(open-delim), is-present(close-delim))
+    flex lexed
+      lex-delimited content-text
+        line
+        content-column
+        0
+        file
+        open-delim
+        close-delim
+
+    case lexed.interpolated
+      tokens.push
+        token-of(make(open-angle), line, content-column, content-column, 'double-line')
+
+      walk lexed.tokens
+        take tok
+        tokens.push(tok)
+
+      tokens.push
+        token-of(make(close-angle), line, stop-column, stop-column, '')
+
+      back
+        scope-step-with-found
+          bind tokens, tokens
+          bind pos, stop
+          bind column, stop-column
+          bind skip-to, 0
+          bind found, lexed.found
 
   case is-equal(min-braces, 1)
     flex lexed
@@ -1885,9 +2086,15 @@ task line-scope
       tokens.push
         token-of(make(close-angle), line, stop-column, stop-column, '')
 
-      back scope-step-with-found(tokens, stop, stop-column, 0, lexed.found)
+      back
+        scope-step-with-found
+          bind tokens, tokens
+          bind pos, stop
+          bind column, stop-column
+          bind skip-to, 0
+          bind found, lexed.found
 
-  case is-equal(min-braces, 2)
+  case is-minimum(min-braces, 2)
     flex lexed
       lex-interpolated content-text
         line
@@ -1895,7 +2102,7 @@ task line-scope
         0
         file
         orders
-        2
+        min-braces
         true
         'plain'
 
@@ -1910,7 +2117,13 @@ task line-scope
       tokens.push
         token-of(make(close-angle), line, stop-column, stop-column, '')
 
-      back scope-step-with-found(tokens, stop, stop-column, 0, lexed.found)
+      back
+        scope-step-with-found
+          bind tokens, tokens
+          bind pos, stop
+          bind column, stop-column
+          bind skip-to, 0
+          bind found, lexed.found
 
   tokens.push
     token-of(make(open-angle), line, content-column, content-column, 'line')
@@ -2062,6 +2275,8 @@ task paren-scope
   take min-braces, like number
   take raw-chunks, like boolean
   take brace-mode, like text
+  take open-delim, like text
+  take close-delim, like text
   like scope-step
   mark private
 
@@ -2132,6 +2347,32 @@ task paren-scope
   tokens.push
     token-of(make(open-paren), line, column, inner, '(')
 
+  case and(is-present(open-delim), is-present(close-delim))
+    flex lexed
+      lex-delimited content-text
+        line
+        inner
+        0
+        file
+        open-delim
+        close-delim
+
+    case lexed.interpolated
+      tokens.push
+        token-of(make(open-angle), line, inner, inner, 'double-paren')
+
+      walk lexed.tokens
+        take tok
+        tokens.push(tok)
+
+      tokens.push
+        token-of(make(close-angle), line, shut, shut, '')
+      tokens.push
+        token-of(make(close-paren), line, shut, add(shut, 1), ')')
+
+      back
+        scope-step-with-found(tokens, add(close, 1), add(shut, 1), 0, lexed.found)
+
   case is-equal(min-braces, 1)
     flex lexed
       lex-interpolated content-text
@@ -2160,9 +2401,18 @@ task paren-scope
       back
         scope-step-with-found(tokens, add(close, 1), add(shut, 1), 0, lexed.found)
 
-  case is-equal(min-braces, 2)
+  case is-minimum(min-braces, 2)
     flex lexed
-      lex-interpolated(content-text, line, inner, 0, file, orders, 2, true, 'plain')
+      lex-interpolated
+        bind content, content-text
+        bind start-line, line
+        bind start-col, inner
+        bind line-indent, 0
+        bind file, file
+        bind orders, orders
+        bind min-braces, min-braces
+        bind raw-chunks, true
+        bind brace-mode, 'plain'
 
     case lexed.interpolated
       tokens.push
@@ -2178,7 +2428,12 @@ task paren-scope
         token-of(make(close-paren), line, shut, add(shut, 1), ')')
 
       back
-        scope-step-with-found(tokens, add(close, 1), add(shut, 1), 0, lexed.found)
+        scope-step-with-found
+          bind tokens, tokens
+          bind pos, add(close, 1)
+          bind column, add(shut, 1)
+          bind skip-to, 0
+          bind found, lexed.found
 
   tokens.push
     token-of(make(open-angle), line, inner, inner, 'paren')
@@ -2209,6 +2464,8 @@ task block-scope
   take min-braces, like number
   take raw-chunks, like boolean
   take brace-mode, like text
+  take open-delim, like text
+  take close-delim, like text
   like scope-step
   mark private
 
@@ -2266,6 +2523,32 @@ task block-scope
   tokens.push
     token-of(make(space), line, column, tail, ' ')
 
+  case and(is-present(open-delim), is-present(close-delim))
+    flex lexed
+      lex-delimited joined
+        add(line, 1)
+        least
+        least
+        file
+        open-delim
+        close-delim
+
+    case lexed.interpolated
+      tokens.push
+        token-of(make(open-angle), line, tail, tail, 'double-block')
+
+      walk lexed.tokens
+        take tok
+        tokens.push(tok)
+
+      tokens.push
+        token-of(make(close-angle), last, last-width, last-width, '')
+      tokens.push
+        token-of(make(newline), last, last-width, add(last-width, 1), '\n')
+
+      back
+        scope-step-with-found(tokens, runes.length, tail, add(last, 1), lexed.found)
+
   case is-equal(min-braces, 1)
     flex lexed
       lex-interpolated joined
@@ -2294,7 +2577,7 @@ task block-scope
       back
         scope-step-with-found(tokens, runes.length, tail, add(last, 1), lexed.found)
 
-  case is-equal(min-braces, 2)
+  case is-minimum(min-braces, 2)
     flex lexed
       lex-interpolated joined
         add(line, 1)
@@ -2302,7 +2585,7 @@ task block-scope
         least
         file
         orders
-        2
+        min-braces
         true
         'plain'
 
@@ -3095,6 +3378,393 @@ task open-brace-size-from
     back run
 
   back 0
+
+# Parse `mark braces, N` or `mark raw` on a `lace` header line.
+task lace-header-brace-depth, mark private
+  take trimmed-line, like text
+  like number
+
+  firm parts, split(trimmed-line, ',')
+  flex index, 1
+
+  walk case, is-below(index, parts.length)
+    firm piece, trim(get(parts, index))
+
+    case is-equal(piece, 'mark raw')
+      back 0
+
+    case and(is-equal(piece, 'mark braces'), is-below(add(index, 1), parts.length))
+      firm depth-text, trim(get(parts, add(index, 1)))
+      firm parsed, parse-small-depth(depth-text)
+
+      case is-minimum(parsed, 0)
+        back parsed
+
+    save index, add(index, 1)
+
+  back 1
+
+task lace-directive-brace-depth, mark private
+  take trimmed-line, like text
+  like number
+
+  case is-equal(trimmed-line, 'mark raw')
+    back 0
+
+  case starts-with(trimmed-line, 'mark braces,')
+    firm rest, trim(substring(trimmed-line, 12, to-runes(trimmed-line).length))
+    back parse-small-depth(rest)
+
+  back -1
+
+task parse-small-depth, mark private
+  take raw, like text
+  like number
+
+  sift raw
+    case '0'
+      back 0
+    case '1'
+      back 1
+    case '2'
+      back 2
+    case '3'
+      back 3
+    case '4'
+      back 4
+    miss back -1
+
+task open-brace-size-quoted, mark private
+  take runes, like list, like number
+  take at, like number
+  take min-braces, like number
+  like number
+
+  case is-maximum(min-braces, 0)
+    back 0
+
+  case is-equal(min-braces, 1)
+    back
+      open-brace-size
+        bind runes, runes
+        bind at, at
+        bind literal, true
+
+  flex run
+    run-of
+      bind runes, runes
+      bind at, at
+      bind code, 123
+
+  case is-below(run, min-braces)
+    back 0
+
+  case is-braced-number(runes, add(at, run))
+    back run
+
+  flex after, skip-horizontal-spaces(runes, add(at, run))
+
+  case
+    and
+      is-below(after, runes.length)
+      or(is-letter-code(get(runes, after)), is-equal(get(runes, after), 95))
+
+    back run
+
+  back 0
+
+task quote-chunk-size-min, mark private
+  take runes, like list, like number
+  take at, like number
+  take min-braces, like number
+  like number
+
+  case is-equal(min-braces, 1)
+    back quote-chunk-size(runes, at)
+
+  flex end, at
+
+  walk case, is-below(end, runes.length)
+    flex one, get(runes, end)
+
+    case or(is-equal(one, 39), is-equal(one, 10))
+      halt
+
+    case is-equal(one, 92)
+      flex next, rune-at(runes, add(end, 1))
+      flex uesc, unicode-escape-size(runes, end)
+
+      case is-above(uesc, 0)
+        save end, add(end, uesc)
+        turn next
+
+      case and(is-unequal(next, 10), is-chunk-escape(next))
+        save end, add(end, 2)
+        turn next
+
+      save end, add(end, 1)
+      turn next
+
+    case is-equal(one, 123)
+      firm quoted-open
+        open-brace-size-quoted
+          bind runes, runes
+          bind at, end
+          bind min-braces, min-braces
+
+      case is-above(quoted-open, 0)
+        halt
+
+      firm brace-run
+        run-of
+          bind runes, runes
+          bind at, end
+          bind code, 123
+      save end, add(end, brace-run)
+      turn next
+
+    save end, add(end, 1)
+
+  back subtract(end, at)
+
+task runes-match-at, mark private
+  take haystack, like list, like number
+  take at, like number
+  take needle, like list, like number
+  like boolean
+
+  case is-above(add(at, needle.length), haystack.length)
+    back false
+
+  flex offset, 0
+
+  walk case, is-below(offset, needle.length)
+    case is-unequal(get(haystack, add(at, offset)), get(needle, offset))
+      back false
+
+    save offset, add(offset, 1)
+
+  back true
+
+# Lex a scope body using mill-declared custom delimiters such as
+# `('${', '}')` or `('<%', '%>')` into standard `open-brace` /
+# Term expression tokens / `close-brace` and literal `text-chunk`s.
+task lex-delimited, mark private
+  take content, like text
+  take start-line, like number
+  take start-col, like number
+  take line-indent, like number
+  take file, like text
+  take open-delim, like text
+  take close-delim, like text
+  like interpolated-lex
+
+  firm runes, to-runes(content)
+  firm open-runes, to-runes(open-delim)
+  firm close-runes, to-runes(close-delim)
+  flex list, make list
+  flex found, make list
+  flex interpolated, false
+  flex literal-runes, like list, like number
+    make list
+  flex chunk-line, start-line
+  flex chunk-col, start-col
+  flex cur-line, start-line
+  flex cur-col, start-col
+  flex pos, 0
+
+  walk case, is-below(pos, runes.length)
+    firm one, get(runes, pos)
+
+    # Backslash-escaped opener (`\${...}`) emits literal opener text.
+    firm escaped-open
+      and
+        is-equal(one, 92)
+        runes-match-at
+          bind haystack, runes
+          bind at, add(pos, 1)
+          bind needle, open-runes
+
+    case escaped-open
+      walk open-runes
+        take code-point
+        literal-runes.push(code-point)
+
+      firm step-len, add(1, open-runes.length)
+      firm step-width
+        width-of
+          bind runes, runes
+          bind from, pos
+          bind to, add(pos, step-len)
+      save cur-col, add(cur-col, step-width)
+      save pos, add(pos, step-len)
+      turn next
+
+    firm opens-here
+      runes-match-at
+        bind haystack, runes
+        bind at, pos
+        bind needle, open-runes
+
+    case opens-here
+      firm expr-start, add(pos, open-runes.length)
+      flex scan, expr-start
+      flex paren-depth, 0
+      flex in-single, false
+      flex escaped, false
+      flex close-at, -1
+
+      walk case, is-below(scan, runes.length)
+        firm code-point, get(runes, scan)
+
+        case escaped
+          save escaped, false
+          save scan, add(scan, 1)
+          turn next
+
+        case and(in-single, is-equal(code-point, 92))
+          save escaped, true
+          save scan, add(scan, 1)
+          turn next
+
+        case is-equal(code-point, 39)
+          save in-single, not(in-single)
+          save scan, add(scan, 1)
+          turn next
+
+        case not(in-single)
+          firm closes-here
+            and
+              is-equal(paren-depth, 0)
+              runes-match-at
+                bind haystack, runes
+                bind at, scan
+                bind needle, close-runes
+
+          case closes-here
+            save close-at, scan
+            halt
+
+          case is-equal(code-point, 40)
+            save paren-depth, add(paren-depth, 1)
+
+          case is-equal(code-point, 41)
+            case is-above(paren-depth, 0)
+              save paren-depth, subtract(paren-depth, 1)
+
+        save scan, add(scan, 1)
+
+      case is-minimum(close-at, expr-start)
+        case is-above(literal-runes.length, 0)
+          firm flushed, raw-chunk(from-runes(literal-runes))
+
+          list.push
+            make token
+              bind kind, make text-chunk
+              bind span
+                span-across
+                  bind from-line, chunk-line
+                  bind from-column, chunk-col
+                  bind to-line, cur-line
+                  bind to-column, cur-col
+              bind text, flushed
+
+          save literal-runes, make list
+
+        firm open-width
+          width-of
+            bind runes, runes
+            bind from, pos
+            bind to, expr-start
+        firm expr-col, add(cur-col, open-width)
+        firm expr-width
+          width-of
+            bind runes, runes
+            bind from, expr-start
+            bind to, close-at
+        firm close-end, add(close-at, close-runes.length)
+        firm close-width
+          width-of
+            bind runes, runes
+            bind from, close-at
+            bind to, close-end
+        firm inner-source, trim(from-runes(runes.slice(expr-start, close-at)))
+
+        list.push
+          token-of(make(open-brace), cur-line, cur-col, expr-col, '{{')
+
+        firm inner-lexed
+          tokenize
+            make token-source
+              bind file, file
+              bind text, inner-source
+
+        walk inner-lexed.tokens.list
+          take inner-tok
+
+          case is-unequal(kind-text(inner-tok.kind), 'newline')
+            list.push
+              token-of
+                inner-tok.kind
+                cur-line
+                add(expr-col, inner-tok.span.start.column)
+                add(expr-col, inner-tok.span.end.column)
+                inner-tok.text
+
+        walk inner-lexed.diagnostics
+          take diag
+          found.push(diag)
+
+        firm close-col, add(expr-col, expr-width)
+
+        list.push
+          token-of(make(close-brace), cur-line, close-col, add(close-col, close-width), '}}')
+
+        save interpolated, true
+        save pos, close-end
+        save cur-col, add(close-col, close-width)
+        save chunk-line, cur-line
+        save chunk-col, cur-col
+        turn next
+
+    case is-equal(literal-runes.length, 0)
+      save chunk-line, cur-line
+      save chunk-col, cur-col
+
+    literal-runes.push(one)
+
+    fork
+      case is-equal(one, 10)
+        save cur-line, add(cur-line, 1)
+        save cur-col, line-indent
+      miss
+        fork
+          case is-above(one, 65535)
+            save cur-col, add(cur-col, 2)
+          miss
+            save cur-col, add(cur-col, 1)
+
+    save pos, add(pos, 1)
+
+  case is-above(literal-runes.length, 0)
+    firm flushed, raw-chunk(from-runes(literal-runes))
+
+    list.push
+      make token
+        bind kind, make text-chunk
+        bind span
+          span-across
+            bind from-line, chunk-line
+            bind from-column, chunk-col
+            bind to-line, cur-line
+            bind to-column, cur-col
+        bind text, flushed
+
+  back
+    make interpolated-lex
+      bind tokens, list
+      bind found, found
+      bind interpolated, interpolated
 
 # chunk inside a single-quoted literal `'...'`: stops at
 # unescaped `'`, `\n`, or an interpolation-opening `{`
