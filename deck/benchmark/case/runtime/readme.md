@@ -19,7 +19,7 @@ Every task prints a data-dependent deterministic verification checksum computed 
 ## Methodology
 
 - **Fair compilation profiles:** Both Term Node and native TypeScript are bundled through the exact same `esbuild` invocation (`--bundle --platform=node --format=esm --target=node20 --minify`). Both Term Rust and native Rust are compiled with the exact same `rustc --edition 2021` flags (`-C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=unwind -C strip=symbols` in full mode; `-O -C panic=unwind` in `--quick` mode).
-- **Process-boundary timing:** Wall-clock time is measured per invocation with `process.hrtime.bigint()`, reporting **median**, **p95**, and **IQR** (interquartile range) across measured runs after warmup.
+- **Process-boundary timing:** Wall-clock time is measured per invocation with `@term/base/clock` `read-nanoseconds`, reporting **median**, **p95**, and **IQR** (interquartile range) across measured runs after warmup.
 - **Deterministic cross-backend arithmetic:** Every benchmark keeps intermediate arithmetic strictly inside IEEE-754 exact safe integers (`< 2^53`) and uses order-independent aggregation for unordered hash iteration so Node (`number`) and Rust (`i64`) match bit-for-bit on checksums.
 
 ## Running
@@ -27,19 +27,19 @@ Every task prints a data-dependent deterministic verification checksum computed 
 Fast smoke verification (small sizes, 1 warmup, 3 measured runs, `-O` Rust build, no report files written):
 
 ```sh
-node --import node_modules/tsx/dist/loader.mjs deck/benchmark/case/runtime/run.ts --quick --no-write
+term run deck/benchmark/case/runtime/run.term -- runtime-benchmark --quick --no-write
 ```
 
 Full release-profile benchmark run (recommended on a dedicated build host, writes `latest.json` and `latest.md` under `deck/benchmark/case/runtime/results/`):
 
 ```sh
-node --import node_modules/tsx/dist/loader.mjs deck/benchmark/case/runtime/run.ts
+term run deck/benchmark/case/runtime/run.term -- runtime-benchmark
 ```
 
 Optional flags:
 
 - `--only <slug1,slug2>` to run a subset of benchmarks
 - `--warmup <n>` and `--runs <n>` to override warmup and measured run counts
-- `--out <directory>` to write JSON and Markdown reports to a custom path
-- `--build-dir <directory>` to place compiled intermediate artifacts in a custom directory
+- `--output-directory <directory>` to write JSON and Markdown reports to a custom path
+- `--build-directory <directory>` to place compiled intermediate artifacts in a custom directory
 - `--no-write` to print the summary table without writing report files
