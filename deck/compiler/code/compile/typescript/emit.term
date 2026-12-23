@@ -58,6 +58,7 @@ load @term/base/text
   find ends-with
   find split
   find replace-all
+  find trim
 
 load @term/compiler/parser/diagnostic
   find span
@@ -229,6 +230,18 @@ load @term/compiler/base/collection-helpers
 load @term/compiler/compile/node/query
   find arm-binds
   find arm-bind-fields
+
+load ./source-map
+  find source-map-builder
+  find emitted-with-map
+  find make-source-map-builder
+  find add-source-content
+  find add-mapping
+  find build-source-map
+  find serialize-source-map-json
+  find source-map-comment
+  find inline-source-map-data-uri
+  find build-inline-ts-with-map
 
 # ---- what the face hands in ----
 # one bound a loop's guard checks (ir/facts/bounds.ts
@@ -484,6 +497,16 @@ form tailing
   link types, like list, like text
   link held, like boolean
 
+# One tracked statement span captured during TypeScript emission
+# for nested source-map alignment.
+form statement-span-record
+  link first-line, like text
+  link statement-kind, like text
+  link source-file, like text
+  link source-line, like number
+  link source-column, like number
+  link name, like maybe text
+
 form emit-state, mark shared
   # the prelude flags: each set when the emitted text calls the
   # helper it names
@@ -613,6 +636,16 @@ form emit-state, mark shared
     like hash
       like text
       like boolean
+  # Optional incremental source-map builder and nested statement
+  # span buffer populated when span tracking is enabled.
+  link source-map, like maybe source-map-builder
+    need false
+  link track-spans, like boolean
+    need false
+  link span-records, like list statement-span-record
+    need false
+  link span-default-source, like text
+    need false
 
 task new-emit-state
   take fieldless
@@ -675,6 +708,10 @@ task new-emit-state
       bind lazy-this, false
       bind shadowed-bit-and-tasks, make hash
       bind assigned-set, make hash
+      bind source-map, make none
+      bind track-spans, false
+      bind span-records, make list
+      bind span-default-source, ''
 
 # Return the incrementally populated runtime helper bitset from
 # `st`.
@@ -5312,10 +5349,40 @@ task statement-lines
   mark private
 
   flex lines, make list
+
   walk body
     take one
-    lines.push
-      '{pad(add(depth, 1))}{guard-start(emit-statement(one, add(depth, 1), st, facts))}'
+
+    firm should-track, st.track-spans
+    flex record-slot, -1
+
+    case should-track
+      save record-slot, st.span-records.length
+      st.span-records.push
+        make-statement-span-record
+          bind node, one
+          bind first-line, ''
+          bind default-source, st.span-default-source
+
+    firm raw-emitted
+      emit-statement
+        bind node, one
+        bind depth, add(depth, 1)
+        bind st
+        bind facts
+    firm emitted, guard-start(raw-emitted)
+
+    case and(should-track, is-minimum(record-slot, 0))
+      firm records, st.span-records
+      firm completed
+        make-statement-span-record
+          bind node, one
+          bind first-line, first-trimmed-line(emitted)
+          bind default-source, st.span-default-source
+
+      save records.{record-slot}, completed
+
+    lines.push('{pad(add(depth, 1))}{emitted}')
 
   back lines
 
@@ -9418,6 +9485,8 @@ form source-map-v3
 form emitted-chunk
   link node, like statement
   link text, like text
+  link nested-spans, like list statement-span-record
+    need false
 
 # Linear-time signed Base64-VLQ encoding of one integer delta
 # (ECMA-426 section 4.2.1)
@@ -9636,8 +9705,300 @@ task leading-spaces-of
 
   back at
 
+task statement-kind-label, mark private
+  take node, like statement
+  like text
+
+  sift node
+    case let
+      back 'let'
+    case assign
+      back 'assign'
+    case expression
+      back 'expression'
+    case if
+      back 'if'
+    case while
+      back 'while'
+    case for-each
+      back 'for-each'
+    case match
+      back 'match'
+    case guard
+      back 'guard'
+    case return
+      back 'return'
+    case throw
+      back 'throw'
+    case break
+      back 'break'
+    case continue
+      back 'continue'
+    case debug
+      back 'debug'
+    case exit
+      back 'exit'
+    case function
+      back 'function'
+    case record-type
+      back 'record-type'
+    case view
+      back 'view'
+    case mask
+      back 'mask'
+    case dock
+      back 'dock'
+    miss
+      back 'other'
+
+task first-trimmed-line, mark private
+  take rendered, like text
+  like text
+
+  case is-absent(rendered)
+    back ''
+
+  firm break-index, index-of(rendered, '\n')
+
+  case is-minimum(break-index, 0)
+    firm prefix
+      substring
+        bind value, rendered
+        bind start-index, 0
+        bind end-index, break-index
+
+    back trim(prefix)
+
+  back trim(rendered)
+
+task clamp-zero-based, mark private
+  take coordinate, like number
+  like number
+
+  case is-below(coordinate, 0)
+    back 0
+
+  back coordinate
+
+task make-statement-span-record, mark private
+  take node, like statement
+  take first-line, like text
+  take default-source, like text
+  like statement-span-record
+
+  firm node-span, statement-span(node)
+  firm source-file, statement-source-file(node, default-source)
+
+  back
+    make statement-span-record
+      bind first-line
+      bind statement-kind, statement-kind-label(node)
+      bind source-file
+      bind source-line, clamp-zero-based(node-span.start.line)
+      bind source-column, clamp-zero-based(node-span.start.column)
+      bind name, statement-source-name(node)
+
+task collect-block-span-records, mark private
+  take statements, like list statement
+  take default-source, like text
+  take collected, like list statement-span-record
+
+  walk statements
+    take child
+
+    sift child
+      case hold
+        turn next
+      miss
+        collected.push
+          make-statement-span-record
+            bind node, child
+            bind first-line, ''
+            bind default-source
+        collect-child-span-records
+          bind node, child
+          bind default-source
+          bind collected
+
+task collect-child-span-records, mark private
+  take node, like statement
+  take default-source, like text
+  take collected, like list statement-span-record
+
+  sift node
+    case function
+      take body, name function-body
+      collect-block-span-records
+        bind statements, function-body
+        bind default-source
+        bind collected
+    case if
+      take branches, name if-branches
+      take otherwise, name if-otherwise
+
+      walk if-branches
+        take branch
+        collect-block-span-records
+          bind statements, branch.body
+          bind default-source
+          bind collected
+
+      sift if-otherwise
+        case some
+          take else-body
+          collect-block-span-records
+            bind statements, else-body
+            bind default-source
+            bind collected
+        case none
+          firm skipped, 0
+    case while
+      take body, name while-body
+      collect-block-span-records
+        bind statements, while-body
+        bind default-source
+        bind collected
+    case for-each
+      take body, name loop-body
+      collect-block-span-records
+        bind statements, loop-body
+        bind default-source
+        bind collected
+    case match
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+
+      walk match-cases
+        take arm
+        collect-block-span-records
+          bind statements, arm.body
+          bind default-source
+          bind collected
+
+      sift match-otherwise
+        case some
+          take default-body
+          collect-block-span-records
+            bind statements, default-body
+            bind default-source
+            bind collected
+        case none
+          firm skipped, 0
+    case guard
+      take body, name guard-body
+      take catches, name guard-catches
+      take finally, name guard-finally
+
+      collect-block-span-records
+        bind statements, guard-body
+        bind default-source
+        bind collected
+
+      walk guard-catches
+        take catch-item
+        collect-block-span-records
+          bind statements, catch-item.body
+          bind default-source
+          bind collected
+
+      sift guard-finally
+        case some
+          take end-body
+          collect-block-span-records
+            bind statements, end-body
+            bind default-source
+            bind collected
+        case none
+          firm skipped, 0
+    miss
+      firm leaf, 0
+
+task is-structural-closing-line, mark private
+  take trimmed-line, like text
+  like boolean
+
+  back
+    or
+      is-absent(trimmed-line)
+      is-equal(trimmed-line, '\}')
+      is-equal(trimmed-line, '\};')
+      is-equal(trimmed-line, '\})')
+      is-equal(trimmed-line, ');')
+      is-equal(trimmed-line, ')')
+      starts-with(trimmed-line, '\} else')
+      starts-with(trimmed-line, '\} catch')
+      starts-with(trimmed-line, '\} finally')
+
+task line-matches-span-record, mark private
+  take trimmed-line, like text
+  take candidate, like statement-span-record
+  like boolean
+
+  case is-present(candidate.first-line)
+    back
+      or
+        is-equal(trimmed-line, candidate.first-line)
+        starts-with(candidate.first-line, trimmed-line)
+        starts-with(trimmed-line, candidate.first-line)
+
+  sift candidate.statement-kind
+    case 'let'
+      back or(starts-with(trimmed-line, 'const '), starts-with(trimmed-line, 'let '))
+    case 'return'
+      back starts-with(trimmed-line, 'return')
+    case 'if'
+      back starts-with(trimmed-line, 'if (')
+    case 'while'
+      back starts-with(trimmed-line, 'while (')
+    case 'for-each'
+      back or(starts-with(trimmed-line, 'for ('), starts-with(trimmed-line, ';\{'))
+    case 'throw'
+      back starts-with(trimmed-line, 'throw ')
+    case 'guard'
+      back starts-with(trimmed-line, 'try \{')
+    case 'break'
+      back starts-with(trimmed-line, 'break')
+    case 'continue'
+      back starts-with(trimmed-line, 'continue')
+    case 'debug'
+      back starts-with(trimmed-line, 'debugger')
+    case 'match'
+      back
+        or
+          starts-with(trimmed-line, 'switch (')
+          starts-with(trimmed-line, 'if (')
+          starts-with(trimmed-line, 'const ')
+    miss
+      back true
+
+task match-next-nested-span, mark private
+  take trimmed-line, like text
+  take nested, like list statement-span-record
+  take cursor, like number
+  like number
+
+  case is-structural-closing-line(trimmed-line)
+    back -1
+
+  flex probe, cursor
+  flex limit, add(cursor, 4)
+
+  case is-above(limit, nested.length)
+    save limit, nested.length
+
+  walk case, is-below(probe, limit)
+    firm candidate, nested.get(probe)
+
+    case line-matches-span-record(trimmed-line, candidate)
+      back probe
+
+    save probe, add(probe, 1)
+
+  back -1
+
 # Emit one statement and pair its emitted text with the AST node
-# for Source Map v3 assembly.
+# and captured nested body statement spans for Source Map v3
+# assembly.
 task emit-statement-mapped
   take node, like statement
   take depth, like number
@@ -9645,15 +10006,34 @@ task emit-statement-mapped
   take facts, like emit-facts
   like emitted-chunk
 
+  firm previous-track, st.track-spans
+  firm previous-records, st.span-records
+
+  save st.track-spans, true
+  save st.span-records, make list
+
+  firm written
+    emit-statement
+      bind node
+      bind depth
+      bind st
+      bind facts
+  firm captured, st.span-records
+
+  save st.track-spans, previous-track
+  save st.span-records, previous-records
+
   back
     make emitted-chunk
-      bind node, node
-      bind text, emit-statement(node, depth, st, facts)
+      bind node
+      bind text, written
+      bind nested-spans, captured
 
 # Build a Source Map v3 for a list of emitted top-level
 # statement chunks joined with `between-lines` blank lines
 # (default 2 newlines, matching `ts-assemble.tree`'s `\n\n`
-# separator) starting at `line-offset`.
+# separator) starting at `line-offset`, mapping both top-level
+# declarations and nested body statements.
 task build-source-map-for-statements
   take generated-file, like text
   take default-source, like text
@@ -9676,39 +10056,63 @@ task build-source-map-for-statements
       save gen-line, add(gen-line, between-lines)
 
     save first, false
-    flex sp, statement-span(chunk.node)
-    flex src-file, default-source
+    firm sp, statement-span(chunk.node)
+    firm src-file, statement-source-file(chunk.node, default-source)
+    firm chunk-lines, split(chunk.text, '\n')
+    firm orig-name, statement-source-name(chunk.node)
+    flex nested, chunk.nested-spans
 
-    sift sp.file
-      case some
-        take written-file
+    case is-equal(nested.length, 0)
+      flex collected, like list statement-span-record
+        make list
 
-        case is-present(written-file)
-          save src-file, written-file
-      case none
-        flex nothing, 0
+      collect-child-span-records
+        bind node, chunk.node
+        bind default-source, src-file
+        bind collected
 
-    flex chunk-lines, split(chunk.text, '\n')
-    flex orig-name, statement-source-name(chunk.node)
+      save nested, collected
+
+    flex nested-cursor, 0
     flex line-idx, 0
 
     walk chunk-lines
       take line-text
 
       case is-present(line-text)
-        flex col, leading-spaces-of(line-text)
-        flex mapping-name, make none
+        firm col, leading-spaces-of(line-text)
+        flex mapped-file, src-file
+        flex mapped-line, clamp-zero-based(sp.start.line)
+        flex mapped-column, clamp-zero-based(sp.start.column)
+        flex mapping-name, like maybe text
+          make none
 
-        case is-equal(line-idx, 0)
-          save mapping-name, orig-name
+        fork
+          case is-equal(line-idx, 0)
+            save mapping-name, orig-name
+          miss
+            firm trimmed-line, trim(line-text)
+            firm matched-index
+              match-next-nested-span
+                bind trimmed-line
+                bind nested
+                bind cursor, nested-cursor
+
+            case is-minimum(matched-index, 0)
+              firm matched, nested.get(matched-index)
+              save mapped-file, matched.source-file
+              save mapped-line, matched.source-line
+              save mapped-column, matched.source-column
+              save mapping-name, matched.name
+              save nested-cursor, add(matched-index, 1)
 
         entries.push
           make source-mapping
             bind generated-line, add(gen-line, line-idx)
             bind generated-column, col
-            bind source-file, src-file
-            bind source-line, sp.start.line
-            bind source-column, sp.start.column
+            bind source-file, mapped-file
+            bind source-line, mapped-line
+            bind source-column, mapped-column
             bind name, mapping-name
 
       save line-idx, add(line-idx, 1)
@@ -9716,6 +10120,535 @@ task build-source-map-for-statements
     save gen-line, add(gen-line, subtract(chunk-lines.length, 1))
 
   back encode-source-map-v3(generated-file, entries)
+
+# Build lightweight default `emit-facts` directly from a Term AST
+# `program` for standalone `emit-typescript-with-source-map`
+# calls.
+task make-standalone-emit-facts, mark private
+  take program, like list statement
+  like emit-facts
+
+  flex variants
+    like hash
+      like text
+      like boolean
+    make hash
+  flex variant-fields
+    like hash
+      like text
+      like list ts-field
+    make hash
+  flex variant-fields-by-owner
+    like hash
+      like text
+      like hash
+        like text
+        like list ts-field
+    make hash
+  flex record-fields
+    like hash
+      like text
+      like list ts-field
+    make hash
+  flex inspect-forms
+    like hash
+      like text
+      like statement
+    make hash
+  flex shared-forms
+    like hash
+      like text
+      like boolean
+    make hash
+  flex text-by-owner
+    like hash
+      like text
+      like hash
+        like text
+        like text
+    make hash
+  flex text-by-variant
+    like hash
+      like text
+      like text
+    make hash
+  flex tag-by-owner
+    like hash
+      like text
+      like text
+    make hash
+  flex tag-by-variant
+    like hash
+      like text
+      like text
+    make hash
+  flex function-params
+    like hash
+      like text
+      like list function-param
+    make hash
+  flex exceptions
+    like hash
+      like text
+      like boolean
+    make hash
+  flex dock-names
+    like hash
+      like text
+      like boolean
+    make hash
+  flex binds
+    like hash
+      like text
+      like statement
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        take name, name form-name
+        take fields, name form-fields
+        take variants, name form-variants
+        take shared, name form-shared
+        take tag, name form-tag
+        take text, name form-text
+        take chain, name form-chain
+
+        inspect-forms.set(form-name, one)
+
+        case is-equal(form-shared, true)
+          shared-forms.set(form-name, true)
+
+        walk form-chain
+          take link-name
+
+          case is-equal(link-name, 'exception')
+            exceptions.set(form-name, true)
+
+        case is-equal(form-variants.length, 0)
+          flex converted-fields, like list ts-field
+            make list
+
+          walk form-fields
+            take field
+            converted-fields.push
+              make ts-field
+                bind name, field.name
+                bind type, field.type
+                bind optional, field.optional
+                bind nick, field.nick
+
+          record-fields.set(form-name, converted-fields)
+
+        case is-above(form-variants.length, 0)
+          flex owner-variants
+            like hash
+              like text
+              like list ts-field
+            make hash
+
+          walk form-variants
+            take variant
+
+            variants.set(variant.name, true)
+
+            flex converted-variant-fields, like list ts-field
+              make list
+
+            walk variant.fields
+              take variant-field
+              converted-variant-fields.push
+                make ts-field
+                  bind name, variant-field.name
+                  bind type, variant-field.type
+                  bind optional, variant-field.optional
+
+            variant-fields.set(variant.name, converted-variant-fields)
+            owner-variants.set(variant.name, converted-variant-fields)
+
+          variant-fields-by-owner.set(form-name, owner-variants)
+
+        case is-equal(form-text, true)
+          flex owner-texts
+            like hash
+              like text
+              like text
+            make hash
+
+          walk form-variants
+            take variant
+
+            flex spelled, variant.name
+
+            sift variant.text
+              case some
+                take written
+                save spelled, written
+              case none
+                firm kept, 0
+
+            owner-texts.set(variant.name, spelled)
+            text-by-variant.set(variant.name, spelled)
+
+          text-by-owner.set(form-name, owner-texts)
+
+        case is-present(form-tag)
+          tag-by-owner.set(form-name, form-tag)
+
+          walk form-variants
+            take variant
+            tag-by-variant.set(variant.name, form-tag)
+
+      case function
+        take name, name function-name
+        take params, name parameters
+        function-params.set(function-name, parameters)
+      case native
+        take alias, name dock-alias
+        dock-names.set(dock-alias, true)
+      case
+        bind
+        take name, name bind-name
+        binds.set(bind-name, one)
+      miss
+        firm ignored, 0
+
+  firm false-expression
+    task
+      take node, like expression
+      like boolean
+
+      back false
+  firm false-statement
+    task
+      take node, like statement
+      like boolean
+
+      back false
+  firm false-named
+    task
+      take name, like text
+      like boolean
+
+      back false
+  firm false-expression-pair
+    task
+      take left, like expression
+      take right, like expression
+      like boolean
+
+      back false
+  firm false-fast
+    task
+      take node, like expression
+      take loop, like statement
+      like boolean
+
+      back false
+  firm false-task-expression
+    task
+      take task-name, like text
+      take node, like expression
+      like boolean
+
+      back false
+  firm false-task-statement
+    task
+      take task-name, like text
+      take node, like statement
+      like boolean
+
+      back false
+  firm false-fn-statement
+    task
+      take fn, like statement
+      take node, like statement
+      like boolean
+
+      back false
+  firm none-loop-guard
+    task
+      take node, like statement
+      like maybe loop-guard
+
+      back make none
+  firm none-place
+    task
+      take node, like statement
+      like maybe place-write
+
+      back make none
+  firm none-copy
+    task
+      take node, like statement
+      like maybe boolean
+
+      back make none
+  firm none-text
+    task
+      take node, like statement
+      like maybe text
+
+      back make none
+  firm none-reuse
+    task
+      take name, like text
+      like maybe reuse-task
+
+      back make none
+  firm empty-cursors
+    task
+      take fn, like statement
+      like list text
+
+      back make list
+  firm none-cursor
+    task
+      take fn, like statement
+      take node, like expression
+      like maybe text
+
+      back make none
+  firm none-parallel
+    task
+      take node, like statement
+      like maybe parallel-walk-fact
+
+      back make none
+
+  back
+    make emit-facts
+      bind variants
+      bind variant-fields
+      bind variant-fields-by-owner
+      bind record-fields
+      bind inspect-forms
+      bind shared-forms
+      bind identity, make hash
+      bind text-by-owner
+      bind text-by-variant
+      bind tag-by-owner
+      bind tag-by-variant
+      bind function-params
+      bind exceptions
+      bind raising, make hash
+      bind dock-names
+      bind opaque, make hash
+      bind binds
+      bind fills, make hash
+      bind copy-params, make hash
+      bind plain-records, make hash
+      bind plain-unions, make hash
+      bind self-roots, make hash
+      bind env, 'node'
+      bind hmr, false
+      bind trace-frames, false
+      bind runtime, make list
+      bind is-proven, false-expression
+      bind loop-guard-of, none-loop-guard
+      bind is-fast-in, false-fast
+      bind place-of, none-place
+      bind copy-of-let, none-copy
+      bind is-ascii, false-expression
+      bind is-reuse-site, false-expression
+      bind is-self-store, false-statement
+      bind is-store-copy, false-expression
+      bind reuse-kept-of, none-text
+      bind is-write-back, false-statement
+      bind reuse-task-of, none-reuse
+      bind is-build, false-task-expression
+      bind is-carrier, false-task-expression
+      bind has-tails, false-named
+      bind is-tail-return, false-task-statement
+      bind is-redeclared, false-fn-statement
+      bind cursor-names, empty-cursors
+      bind cursor-of, none-cursor
+      bind same-node, false-expression-pair
+      bind parallel-of, none-parallel
+
+# Emit a Term AST `program` to TypeScript paired with a full
+# ECMA-426 Source Map v3 (`emitted-with-map`), recording 0-based
+# `(generated-line, generated-column) -> (span.file,
+# span.start.line, span.start.column, name)` mappings for every
+# top-level statement (functions, forms, hosts, views, tests)
+# and nested body statement.
+task emit-typescript-with-source-map
+  take program, like list statement
+  take generated-file, like text
+  take source-file, like text
+  take source-content, like text
+    fall ''
+  take inline, like boolean
+    fall false
+  take map-url, like text
+    fall ''
+  like emitted-with-map
+
+  firm facts, make-standalone-emit-facts(program)
+  firm builder, make-source-map-builder(generated-file)
+
+  case is-present(source-content)
+    add-source-content
+      bind builder
+      bind source-file
+      bind content, source-content
+
+  flex fieldless
+    like hash
+      like text
+      like text
+    make hash
+  flex guards-table
+    like hash
+      like text
+      like text
+    make hash
+  firm state, new-emit-state(fieldless, guards-table)
+
+  save state.source-map, make some, builder
+  save state.track-spans, true
+  save state.span-default-source, source-file
+
+  flex rendered-chunks, like list text
+    make list
+  flex current-line, 0
+  flex is-first, true
+
+  walk program
+    take node
+
+    sift node
+      case native
+        turn next
+      case hold
+        turn next
+      miss
+        firm emitted-chunk-item
+          emit-statement-mapped
+            bind node
+            bind depth, 0
+            bind st, state
+            bind facts
+
+        case is-absent(emitted-chunk-item.text)
+          turn next
+
+        case not(is-first)
+          save current-line, add(current-line, 2)
+
+        save is-first, false
+        rendered-chunks.push(emitted-chunk-item.text)
+
+        firm node-span, statement-span(node)
+        firm node-source, statement-source-file(node, source-file)
+        firm node-name, statement-source-name(node)
+        firm chunk-lines, split(emitted-chunk-item.text, '\n')
+        flex nested-spans, emitted-chunk-item.nested-spans
+
+        case is-equal(nested-spans.length, 0)
+          flex collected, like list statement-span-record
+            make list
+
+          collect-child-span-records
+            bind node
+            bind default-source, node-source
+            bind collected
+
+          save nested-spans, collected
+
+        flex nested-cursor, 0
+        flex line-index, 0
+
+        walk chunk-lines
+          take line-text
+
+          case is-present(line-text)
+            firm column, leading-spaces-of(line-text)
+            flex mapped-file, node-source
+            flex mapped-line, clamp-zero-based(node-span.start.line)
+            flex mapped-column, clamp-zero-based(node-span.start.column)
+            flex mapping-name, like maybe text
+              make none
+
+            fork
+              case is-equal(line-index, 0)
+                save mapping-name, node-name
+              miss
+                firm trimmed-line, trim(line-text)
+                firm matched-index
+                  match-next-nested-span
+                    bind trimmed-line
+                    bind nested, nested-spans
+                    bind cursor, nested-cursor
+
+                case is-minimum(matched-index, 0)
+                  firm matched, nested-spans.get(matched-index)
+                  save mapped-file, matched.source-file
+                  save mapped-line, matched.source-line
+                  save mapped-column, matched.source-column
+                  save mapping-name, matched.name
+                  save nested-cursor, add(matched-index, 1)
+
+            add-mapping
+              bind builder
+              bind generated-line, add(current-line, line-index)
+              bind generated-column, column
+              bind source-file, mapped-file
+              bind source-line, mapped-line
+              bind source-column, mapped-column
+              bind name, mapping-name
+
+          save line-index, add(line-index, 1)
+
+        save current-line, add(current-line, subtract(chunk-lines.length, 1))
+
+  firm built-map, build-source-map(builder)
+  firm map-json, serialize-source-map-json(built-map)
+  flex raw-code, ''
+
+  case is-above(rendered-chunks.length, 0)
+    save raw-code, '{join-texts(rendered-chunks, '\n\n')}\n'
+
+  flex comment, ''
+  flex output-code, raw-code
+
+  fork
+    case inline
+      save comment, inline-source-map-data-uri(map-json)
+      save output-code, build-inline-ts-with-map(raw-code, built-map)
+    miss
+      case is-present(map-url)
+        save comment, source-map-comment(map-url)
+        save output-code, '{raw-code}{comment}\n'
+
+  back
+    make emitted-with-map
+      bind code, output-code
+      bind map, built-map
+      bind map-json
+      bind map-comment, comment
+
+# Convenience variant attaching an inline Base64 data-URI
+# `//# sourceMappingURL=data:application/json;base64,...` comment
+# directly onto the emitted TypeScript for esbuild chaining.
+task emit-typescript-with-inline-source-map
+  take program, like list statement
+  take generated-file, like text
+  take source-file, like text
+  take source-content, like text
+    fall ''
+  like emitted-with-map
+
+  back
+    emit-typescript-with-source-map
+      bind program
+      bind generated-file
+      bind source-file
+      bind source-content
+      bind inline, true
+      bind map-url, ''
 
 # ---- Structured TypeScript emission over `emission-document` / `emission-plan` / `emission-file` ----
 
