@@ -1,0 +1,232 @@
+# Declarative `term/beam` v1 streaming binary wire grammar over
+# `@term/grammar/blob` primitives. Covers the 16-byte `BEAM`
+# stream preamble, 16-byte multiplexed frame header, all 8
+# normative frame kinds (`0=hello`, `1=headers`, `2=data`,
+# `3=blob`, `4=trailers`, `5=error`, `6=credit`, `7=ping`),
+# optional 8-byte XXH64 frame trailer, and compile-time
+# `tree` / `fuse` field templates.
+
+# ---- Compile-Time Binary Field Templates ----
+
+tree unsigned-little-16
+  take slot
+  hook fuse
+    mine int
+      bind width, 2
+      bind order, term little
+      bind sign, term unsigned
+      send {slot}
+
+tree unsigned-little-32
+  take slot
+  hook fuse
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {slot}
+
+tree unsigned-little-64-pair
+  take low-slot
+  take high-slot
+  hook fuse
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {low-slot}
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {high-slot}
+
+# ---- 16-Byte Mandatory Stream Preamble (beam.md Section 2) ----
+
+mine beam-preamble
+  mine bytes
+    bind value, 'BEAM'
+  fuse unsigned-little-16, format-version
+  mine check
+    test is-equal(format-version, 1)
+    bind code, 'beam-unsupported-format-version'
+    bind message, 'beam stream preamble format_version must equal 1'
+  fuse unsigned-little-16, stream-flags
+  mine check
+    test is-below(stream-flags, 16)
+    bind code, 'beam-reserved-stream-flags'
+    bind message, 'beam stream_flags reserved bits 4..15 must be zero'
+  fuse unsigned-little-64-pair, schema-hash-low, schema-hash-high
+
+# ---- 16-Byte Multiplexed Frame Header (beam.md Section 3) ----
+
+mine beam-frame-header
+  mine byte
+    send frame-kind
+  mine check
+    test is-below(frame-kind, 8)
+    bind code, 'beam-unknown-frame-kind'
+    bind message, 'beam frame_kind must be in 0..=7'
+  mine bits
+    bind width, 1
+    bits reserved-flags, 0, 3
+    bit resets-tables, 3
+    bit canonical, 4
+    bit has-checksum, 5
+    bit zstd-compressed, 6
+    bit end-stream, 7
+  mine check
+    test is-equal(reserved-flags, 0)
+    bind code, 'beam-reserved-frame-flags'
+    bind message, 'beam frame_flags reserved bits 5..7 must be zero'
+  fuse unsigned-little-16, reserved
+  mine check
+    test is-equal(reserved, 0)
+    bind code, 'beam-nonzero-header-reserved'
+    bind message, 'beam frame header reserved field must be zero'
+  fuse unsigned-little-32, stream-identifier
+  mine check
+    test is-below(stream-identifier, 2147483648)
+    bind code, 'beam-invalid-stream-identifier-bit'
+    bind message, 'beam stream_id bit 31 must be zero'
+  fuse unsigned-little-32, payload-length
+  fuse unsigned-little-32, uncompressed-length
+
+# ---- Fixed Control & Blob Sub-Structures ----
+
+mine beam-hello-payload
+  fuse unsigned-little-64-pair, capabilities-low, capabilities-high
+  mine check
+    test and(is-equal(capabilities-high, 0), is-below(capabilities-low, 32))
+    bind code, 'beam-reserved-hello-capabilities'
+    bind message, 'beam hello capabilities reserved bits 5..63 must be zero'
+  fuse unsigned-little-32, maximum-frame-bytes
+  fuse unsigned-little-32, initial-credit-bytes
+  fuse unsigned-little-32, initial-credit-items
+  fuse unsigned-little-32, maximum-concurrent-streams
+  fuse unsigned-little-32, zstd-dictionary-identifier
+
+mine beam-blob-header
+  fuse unsigned-little-32, blob-identifier
+  fuse unsigned-little-64-pair, chunk-offset-low, chunk-offset-high
+
+mine beam-credit-payload
+  fuse unsigned-little-32, additional-bytes
+  fuse unsigned-little-32, additional-items
+  mine check
+    test or(is-above(additional-bytes, 0), is-above(additional-items, 0))
+    bind code, 'beam-zero-credit-frame'
+    bind message, 'beam credit frame must grant positive bytes or items'
+
+mine beam-ping-payload
+  fuse unsigned-little-64-pair, nonce-low, nonce-high
+  mine byte
+    send is-pong
+  mine check
+    test is-maximum(is-pong, 1)
+    bind code, 'beam-invalid-ping-pong-flag'
+    bind message, 'beam ping is_pong byte must be 0 or 1'
+
+# ---- Multiplexed Frame Dispatch Across All 8 Frame Kinds ----
+
+mine beam-frame
+  mark emit
+  mark seek
+  mine beam-frame-header
+    send header
+  mine case, header.frame-kind
+    case 0x00
+      mine check
+        test is-equal(header.stream-identifier, 0)
+        bind code, 'beam-hello-nonzero-stream'
+        bind message, 'beam hello frame must use stream_id 0'
+      mine check
+        test is-equal(header.payload-length, 28)
+        bind code, 'beam-hello-invalid-length'
+        bind message, 'beam hello payload must be exactly 28 bytes'
+      mine check
+        test is-equal(header.zstd-compressed, 0)
+        bind code, 'beam-hello-compressed'
+        bind message, 'beam hello frame must not be compressed'
+      mine beam-hello-payload
+        send hello
+    case 0x01
+      mine check
+        test is-equal(header.zstd-compressed, 0)
+        bind code, 'beam-headers-compressed'
+        bind message, 'beam headers frame must not set zstd_compressed'
+      mine bytes
+        bind width, header.payload-length
+        send encoded-headers
+    case 0x02
+      mine bytes
+        bind width, header.payload-length
+        send encoded-data
+    case 0x03
+      mine bytes
+        bind width, header.payload-length
+        send encoded-blob
+    case 0x04
+      mine check
+        test is-equal(header.end-stream, 1)
+        bind code, 'beam-trailers-missing-end-stream'
+        bind message, 'beam trailers frame must set end_stream flag'
+      mine check
+        test is-equal(header.zstd-compressed, 0)
+        bind code, 'beam-trailers-compressed'
+        bind message, 'beam trailers frame must not set zstd_compressed'
+      mine bytes
+        bind width, header.payload-length
+        send encoded-trailers
+    case 0x05
+      mine bytes
+        bind width, header.payload-length
+        send encoded-error
+    case 0x06
+      mine check
+        test is-equal(header.payload-length, 8)
+        bind code, 'beam-credit-invalid-length'
+        bind message, 'beam credit payload must be exactly 8 bytes'
+      mine check
+        test is-equal(header.zstd-compressed, 0)
+        bind code, 'beam-credit-compressed'
+        bind message, 'beam credit frame must not be compressed'
+      mine beam-credit-payload
+        send credit
+    case 0x07
+      mine check
+        test is-equal(header.stream-identifier, 0)
+        bind code, 'beam-ping-nonzero-stream'
+        bind message, 'beam ping frame must use stream_id 0'
+      mine check
+        test is-equal(header.payload-length, 9)
+        bind code, 'beam-ping-invalid-length'
+        bind message, 'beam ping payload must be exactly 9 bytes'
+      mine check
+        test is-equal(header.zstd-compressed, 0)
+        bind code, 'beam-ping-compressed'
+        bind message, 'beam ping frame must not be compressed'
+      mine beam-ping-payload
+        send ping
+    miss
+      mine check
+        test false
+        bind code, 'beam-invalid-frame-kind'
+        bind message, 'beam frame_kind outside 0..=7 rejected'
+  mine case, header.has-checksum
+    case 1
+      fuse unsigned-little-64-pair, checksum-low, checksum-high
+    miss
+      mine skip
+        bind width, 0
+
+# ---- Top-Level Streaming `term/beam` Wire Session ----
+
+mine beam-stream
+  mark stream
+  mine beam-preamble
+    send preamble
+  mine list, until-end
+    mine beam-frame
+      mark emit
+  send frames

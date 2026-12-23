@@ -1,0 +1,4111 @@
+# Pure-Term `term/rack` v1 immutable sorted-key B+tree archive codec:
+#   - Single-pass bottom-up Canonical Profile encoder (`encode-rack-canonical`)
+#   - Configurable 1..3-level AoS / Columnar SoA encoder (`encode-rack`)
+#     with ZigZag64 delta payload offsets, key runs, tombstones, and
+#     Per-Leaf Split-Block XXH64 Bloom filters
+#   - Fail-closed full decoder and structural validator (`decode-rack`)
+#   - Point lookup (`rack-get`), key-run multi-LOD scan (`rack-scan-key`),
+#     and clamped ordered range scan (`rack-scan`)
+#   - Bounded coalesced HTTP Range batch planner (`plan-rack-http-ranges`)
+#   - RFC 9110 strong ETag & `200`/`206` cold-open / Range response guards
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find allocate
+  find bytes
+  find equals, name bytes-equals
+  find from-byte-list
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find ends-with
+  find index-of
+  find rune-count
+  find starts-with
+  find substring
+
+load @term/base/format/common
+  find align-up-safe
+  find are-bytes-zero
+  find build-split-block-bloom
+  find compare-bytes-lex
+  find compress-zstd-canonical
+  find compute-xxh64
+  find decompress-zstd-exact
+  find empty-xxh64
+  find has-magic-4
+  find is-valid-key-kind-pairing
+  find make-word-64
+  find power-of-two-small
+  find read-u16-le
+  find read-u32-le
+  find read-u64-le
+  find read-u8
+  find split-block-bloom
+  find split-block-bloom-contains
+  find word-64
+  find word-64-add
+  find word-64-compare
+  find word-64-equal
+  find word-64-from-number
+  find word-64-subtract
+  find word-64-to-safe-number
+  find write-zero-bytes
+  find zigzag-decode-64
+
+load ./form
+  find rack-bloom-descriptor
+  find rack-bloom-section
+  find rack-build-options
+  find rack-cold-open-response
+  find rack-cold-open-validation
+  find rack-decode-result
+  find rack-document
+  find rack-encode-result
+  find rack-entry-input
+  find rack-header
+  find rack-header-flags
+  find rack-http-range
+  find rack-leaf-entry
+  find rack-leaf-node
+  find rack-lookup-result
+  find rack-pointer-entry
+  find rack-scan-match
+  find rack-scan-result
+
+load ./lace
+  find pack-rack-header-flags
+  find pack-rack-slot-flags
+  find serialize-rack-aos-leaf-node
+  find serialize-rack-bloom-section
+  find serialize-rack-header
+  find serialize-rack-internal-node
+  find serialize-rack-soa-leaf-node
+  find serialize-rack-zstd-raw-payload
+
+# ---- Internal Helper Forms ----
+
+form rack-key-add-result, mark hide
+  link valid, like boolean
+  link key, like bytes
+
+form rack-index-slice, mark hide
+  link start, like number
+  link count, like number
+
+form rack-header-parse-result, mark hide
+  link valid, like boolean
+  link header, like rack-header
+  link message, like text
+
+form rack-pointer-node-result, mark hide
+  link valid, like boolean
+  link pointers, like list, like rack-pointer-entry
+  link message, like text
+
+form rack-leaf-node-result, mark hide
+  link valid, like boolean
+  link leaf, like rack-leaf-node
+  link message, like text
+
+form rack-bloom-parse-result, mark hide
+  link valid, like boolean
+  link section, like rack-bloom-section
+  link message, like text
+
+form rack-payload-read-result, mark hide
+  link valid, like boolean
+  link payload, like bytes
+  link message, like text
+
+form rack-span, mark hide
+  link start, like number
+  link end-exclusive, like number
+
+form rack-content-range-parsed, mark hide
+  link valid, like boolean
+  link start, like number
+  link end-inclusive, like number
+  link total-length, like number
+
+form rack-tree-audit-result, mark hide
+  link valid, like boolean
+  link total-slots, like number
+  link leaf-minimum-keys, like list, like bytes
+  link leaf-has-key-run, like list, like boolean
+  link message, like text
+
+form rack-body-build-result, mark hide
+  link root-bytes, like bytes
+  link body-bytes, like bytes
+  link root-compressed-length, like number
+  link root-uncompressed-length, like number
+  link root-directory-zstd, like boolean
+  link leaf-bloom-offset, like number
+  link leaf-bloom-length, like number
+  link file-byte-length, like number
+
+# ---- Normative Specification Constants (`rack.md` Section 1.7) ----
+
+task rack-header-byte-length
+  like number
+
+  back 128
+
+task rack-cold-open-window-bytes
+  like number
+
+  back 16384
+
+task rack-maximum-root-directory-bytes
+  like number
+
+  back 4194304
+
+task rack-maximum-node-bytes
+  like number
+
+  back 4194304
+
+task rack-maximum-leaf-bloom-bytes
+  like number
+
+  back 65536
+
+task rack-maximum-leaf-bloom-section-bytes
+  like number
+
+  back 4194304
+
+task rack-maximum-payload-uncompressed-bytes
+  like number
+
+  back 67108864
+
+task rack-maximum-payload-compressed-bytes
+  like number
+
+  back 67174400
+
+task rack-default-coalesce-gap-bytes
+  like number
+
+  back 8192
+
+task rack-default-maximum-coalesced-range-bytes
+  like number
+
+  back 2097152
+
+# ---- Empty / Default Constructors ----
+
+task make-empty-header-flags, mark private
+  like rack-header-flags
+
+  back
+    make rack-header-flags
+      bind canonical, false
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, false
+      bind leaf-columnar-soa, false
+      bind has-leaf-blooms, false
+
+task make-empty-rack-header, mark private
+  like rack-header
+
+  firm zero-word, make-word-64(0, 0)
+
+  back
+    make rack-header
+      bind format-version, 1
+      bind flags-raw, 0
+      bind flags, make-empty-header-flags()
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind directory-levels, 1
+      bind alignment-shift, 6
+      bind generator-version, 0
+      bind world-seed, zero-word
+      bind schema-hash, zero-word
+      bind slot-count, zero-word
+      bind root-directory-compressed-length, 0
+      bind root-directory-uncompressed-length, 0
+      bind compacted-through-sequence, zero-word
+      bind file-byte-length, zero-word
+      bind zstd-dictionary-identifier, zero-word
+      bind domain-metadata, allocate(16)
+      bind lineage-root-xxh64, zero-word
+      bind leaf-bloom-offset, zero-word
+      bind leaf-bloom-length, zero-word
+      bind root-directory-xxh64, empty-xxh64()
+      bind header-xxh64, zero-word
+
+task make-empty-leaf-entry, mark private
+  like rack-leaf-entry
+
+  firm zero-word, make-word-64(0, 0)
+
+  back
+    make rack-leaf-entry
+      bind key, allocate(0)
+      bind secondary-key, zero-word
+      bind level, 0
+      bind payload-kind, 0
+      bind flags-raw, 0
+      bind tombstone, false
+      bind has-checksum, false
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload-offset, zero-word
+      bind payload-length, zero-word
+      bind payload-xxh64, zero-word
+
+task make-empty-leaf-node, mark private
+  like rack-leaf-node
+
+  flex empty-entries, like list, like rack-leaf-entry
+    make list
+
+  back
+    make rack-leaf-node
+      bind columnar-soa, false
+      bind present-columns-mask, 0
+      bind zigzag-delta-offsets, false
+      bind entries, empty-entries
+
+task make-empty-bloom-section, mark private
+  like rack-bloom-section
+
+  flex empty-descriptors, like list, like rack-bloom-descriptor
+    make list
+
+  back
+    make rack-bloom-section
+      bind descriptors, empty-descriptors
+      bind section-xxh64, make-word-64(0, 0)
+
+task make-empty-rack-document, mark private
+  like rack-document
+
+  flex empty-pointers, like list, like rack-pointer-entry
+    make list
+
+  back
+    make rack-document
+      bind header, make-empty-rack-header()
+      bind raw-bytes, allocate(0)
+      bind root-pointers, empty-pointers
+      bind root-leaf, make-empty-leaf-node()
+      bind has-bloom-section, false
+      bind bloom-section, make-empty-bloom-section()
+
+# Create default non-canonical `rack-build-options` for `(key-kind, key-bytes)`.
+task make-default-rack-build-options
+  take key-kind, like number
+  take key-bytes, like number
+  like rack-build-options
+
+  firm zero-word, make-word-64(0, 0)
+
+  back
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, key-kind
+      bind key-bytes, key-bytes
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, false
+      bind zigzag-delta-offsets, false
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 4
+      bind bloom-hash-count, 6
+      bind target-leaf-entries, 0
+      bind target-internal-entries, 0
+      bind generator-version, 0
+      bind world-seed, zero-word
+      bind schema-hash, zero-word
+      bind compacted-through-sequence, zero-word
+      bind zstd-dictionary-identifier, zero-word
+      bind domain-metadata, allocate(16)
+      bind lineage-root-xxh64, zero-word
+
+# Create default Canonical Profile `rack-build-options` (`rack.md` Section 6.5).
+task make-canonical-rack-build-options
+  take key-kind, like number
+  take key-bytes, like number
+  like rack-build-options
+
+  firm zero-word, make-word-64(0, 0)
+
+  back
+    make rack-build-options
+      bind canonical, true
+      bind key-kind, key-kind
+      bind key-bytes, key-bytes
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, false
+      bind zigzag-delta-offsets, false
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 0
+      bind target-internal-entries, 0
+      bind generator-version, 0
+      bind world-seed, zero-word
+      bind schema-hash, zero-word
+      bind compacted-through-sequence, zero-word
+      bind zstd-dictionary-identifier, zero-word
+      bind domain-metadata, allocate(16)
+      bind lineage-root-xxh64, zero-word
+
+# Construct a standard non-tombstone `rack-entry-input` with slot checksum enabled.
+task make-rack-entry-input
+  take key, like bytes
+  take level, like number
+  take payload-kind, like number
+  take payload, like bytes
+  like rack-entry-input
+
+  back
+    make rack-entry-input
+      bind key, key
+      bind secondary-key, make-word-64(0, 0)
+      bind level, level
+      bind payload-kind, payload-kind
+      bind tombstone, false
+      bind has-checksum, true
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload, payload
+
+# Construct a normative tombstone `rack-entry-input` (`rack.md` Section 1.7).
+task make-rack-tombstone-input
+  take key, like bytes
+  take level, like number
+  like rack-entry-input
+
+  back
+    make rack-entry-input
+      bind key, key
+      bind secondary-key, make-word-64(0, 0)
+      bind level, level
+      bind payload-kind, 0
+      bind tombstone, true
+      bind has-checksum, false
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload, allocate(0)
+
+# Construct a PMTiles-style contiguous key-run `rack-entry-input` (`is-key-run = true`).
+task make-rack-key-run-input
+  take key, like bytes
+  take level, like number
+  take run-length, like number
+  take payload-kind, like number
+  take payload, like bytes
+  like rack-entry-input
+
+  back
+    make rack-entry-input
+      bind key, key
+      bind secondary-key, make-word-64(0, 0)
+      bind level, level
+      bind payload-kind, payload-kind
+      bind tombstone, false
+      bind has-checksum, true
+      bind is-key-run, true
+      bind user-flags, 0
+      bind error-or-metadata, run-length
+      bind payload, payload
+
+# Compress `plain-payload` as a `zstd-raw` (`payload-kind = 3`) entry with u64 LE length prefix.
+task make-rack-zstd-raw-entry-input
+  take key, like bytes
+  take level, like number
+  take plain-payload, like bytes
+  like rack-entry-input
+
+  firm compressed, compress-zstd-canonical(plain-payload)
+  firm uncompressed-word, word-64-from-number(bytes-length(plain-payload))
+  firm wire-payload, serialize-rack-zstd-raw-payload(uncompressed-word, compressed)
+
+  back make-rack-entry-input(key, level, 3, wire-payload)
+
+# ---- Big-Endian Key Arithmetic & Key-Level Ordering ----
+
+# Exact unsigned addition of a non-negative u32 `delta` to a big-endian K-byte key.
+# Fails closed (`valid = false`) on unsigned K-byte overflow.
+task add-be-key-delta
+  take key, like bytes
+  take delta, like number
+  like rack-key-add-result
+
+  firm width, bytes-length(key)
+  flex octets, to-byte-list(key)
+  flex carry, delta
+  flex index, subtract(width, 1)
+
+  walk case, and(is-minimum(index, 0), is-above(carry, 0))
+    firm total, add(octets.get(index), carry)
+    firm next-carry, divide(total, 256)
+    firm low-byte, subtract(total, multiply(next-carry, 256))
+
+    octets.set(index, low-byte)
+    save carry, next-carry
+    save index, subtract(index, 1)
+
+  case is-above(carry, 0)
+    back
+      make rack-key-add-result
+        bind valid, false
+        bind key, allocate(0)
+
+  back
+    make rack-key-add-result
+      bind valid, true
+      bind key, from-byte-list(octets)
+
+# Compute the inclusive end key of a slot (`key` normally, or `key + run-length - 1` for `is-key-run`).
+task compute-slot-end-key, mark private
+  take key, like bytes
+  take is-key-run, like boolean
+  take error-or-metadata, like number
+  like rack-key-add-result
+
+  case not(is-key-run)
+    back
+      make rack-key-add-result
+        bind valid, true
+        bind key, key
+
+  case is-below(error-or-metadata, 2)
+    back
+      make rack-key-add-result
+        bind valid, false
+        bind key, allocate(0)
+
+  back add-be-key-delta(key, subtract(error-or-metadata, 1))
+
+# Compare two composite `(key, level)` tuples strictly ascending (-1, 0, +1).
+task compare-key-level
+  take left-key, like bytes
+  take left-level, like number
+  take right-key, like bytes
+  take right-level, like number
+  like number
+
+  firm key-order, compare-bytes-lex(left-key, right-key)
+
+  case is-unequal(key-order, 0)
+    back key-order
+
+  fork
+    case is-below(left-level, right-level)
+      back -1
+    case is-above(left-level, right-level)
+      back 1
+    miss
+      back 0
+
+task is-spatial-key-kind, mark private
+  take key-kind, like number
+  like boolean
+
+  back or(is-equal(key-kind, 1), or(is-equal(key-kind, 2), is-equal(key-kind, 3)))
+
+task is-valid-domain-metadata, mark private
+  take key-kind, like number
+  take domain-metadata, like bytes
+  like boolean
+
+  case is-unequal(bytes-length(domain-metadata), 16)
+    back false
+
+  fork
+    case is-spatial-key-kind(key-kind)
+      # Spatial key kinds require bytes 84..88 (offset 12..16 of domain-metadata) == 0.
+      back are-bytes-zero(domain-metadata, 12, 4)
+    miss
+      # Non-spatial key kinds require all 16 bytes 72..88 == 0.
+      back are-bytes-zero(domain-metadata, 0, 16)
+
+task is-aligned-safe, mark private
+  take offset, like number
+  take alignment, like number
+  like boolean
+
+  firm quotient, divide(offset, alignment)
+  firm remainder, subtract(offset, multiply(quotient, alignment))
+
+  back is-equal(remainder, 0)
+
+task minimum-payload-length-for-kind, mark private
+  take payload-kind, like number
+  like number
+
+  fork
+    case is-equal(payload-kind, 1)
+      back 144
+    case is-equal(payload-kind, 2)
+      back 128
+    case is-equal(payload-kind, 3)
+      back 8
+    case is-equal(payload-kind, 4)
+      back 16
+    miss
+      back 0
+
+# ---- Flag Unpackers ----
+
+task unpack-header-flags, mark private
+  take flags-raw, like number
+  like rack-header-flags
+
+  back
+    make rack-header-flags
+      bind canonical, is-unequal(bitwise-and(flags-raw, 1), 0)
+      bind root-directory-zstd, is-unequal(bitwise-and(flags-raw, 2), 0)
+      bind has-secondary-key, is-unequal(bitwise-and(flags-raw, 4), 0)
+      bind has-slot-checksums, is-unequal(bitwise-and(flags-raw, 8), 0)
+      bind leaf-columnar-soa, is-unequal(bitwise-and(flags-raw, 16), 0)
+      bind has-leaf-blooms, is-unequal(bitwise-and(flags-raw, 32), 0)
+
+# ---- Entry Validation & Partitioning Helpers ----
+
+task validate-input-entries, mark private
+  take entries, like list, like rack-entry-input
+  take options, like rack-build-options
+  like text
+
+  flex index, 0
+  flex has-previous, false
+  flex previous-key, allocate(0)
+  flex previous-level, 0
+  flex previous-was-key-run, false
+  flex previous-run-end, allocate(0)
+
+  walk case, is-below(index, entries.length)
+    firm item, entries.get(index)
+
+    case is-unequal(bytes-length(item.key), options.key-bytes)
+      back 'Slot key byte length does not match key-bytes'
+
+    case or(is-below(item.level, 0), is-above(item.level, 255))
+      back 'Slot level must be in 0..=255'
+
+    case or(is-below(item.payload-kind, 0), is-above(item.payload-kind, 4))
+      back 'Slot payload-kind must be in 0..=4'
+
+    case or(is-below(item.user-flags, 0), is-above(item.user-flags, 255))
+      back 'Slot user-flags must be in 0..=255'
+
+    case and(not(options.has-secondary-key), or(is-unequal(item.secondary-key.high, 0), is-unequal(item.secondary-key.low, 0)))
+      back 'Non-zero secondary-key when has-secondary-key is false'
+
+    case and(not(options.has-slot-checksums), item.has-checksum)
+      back 'Slot has-checksum enabled when header has-slot-checksums is false'
+
+    case and(options.canonical, is-unequal(item.has-checksum, options.has-slot-checksums))
+      back 'Canonical mode requires slot has-checksum to match header has-slot-checksums'
+
+    case item.tombstone
+      case options.canonical
+        back 'Canonical mode forbids tombstone slots'
+
+      case is-unequal(bytes-length(item.payload), 0)
+        back 'Tombstone slot must have zero-length payload'
+
+      case is-unequal(item.payload-kind, 0)
+        back 'Tombstone slot must have payload-kind 0'
+
+      case is-unequal(item.error-or-metadata, 0)
+        back 'Tombstone slot must have error-or-metadata 0'
+
+      case or(is-unequal(item.secondary-key.high, 0), is-unequal(item.secondary-key.low, 0))
+        back 'Tombstone slot must have secondary-key 0'
+
+      case or(item.has-checksum, item.is-key-run)
+        back 'Tombstone slot must have has-checksum false and is-key-run false'
+
+    case item.is-key-run
+      case options.canonical
+        back 'Canonical mode forbids is-key-run slots'
+
+      case is-equal(options.key-kind, 6)
+        back 'lex-prefix-128 key-kind forbids is-key-run slots'
+
+      case is-below(item.error-or-metadata, 2)
+        back 'is-key-run requires run-length (error-or-metadata) >= 2'
+
+    case not(item.tombstone)
+      firm payload-length, bytes-length(item.payload)
+      firm minimum-length, minimum-payload-length-for-kind(item.payload-kind)
+
+      case is-below(payload-length, minimum-length)
+        back 'Non-tombstone payload shorter than minimum length for payload-kind'
+
+      case and(is-equal(item.payload-kind, 3), is-above(payload-length, rack-maximum-payload-compressed-bytes()))
+        back 'zstd-raw payload exceeds maximum compressed payload cap'
+
+    firm end-key-result, compute-slot-end-key(item.key, item.is-key-run, item.error-or-metadata)
+
+    case not(end-key-result.valid)
+      back 'is-key-run interval overflows key width'
+
+    case has-previous
+      fork
+        case previous-was-key-run
+          case is-minimum(compare-bytes-lex(previous-run-end, item.key), 0)
+            back 'Slot key overlaps or precedes previous is-key-run interval'
+        miss
+          case is-minimum(compare-key-level(previous-key, previous-level, item.key, item.level), 0)
+            back 'Entries must be strictly ascending by unique (key, level)'
+
+    save has-previous, true
+    save previous-key, item.key
+    save previous-level, item.level
+    save previous-was-key-run, item.is-key-run
+    save previous-run-end, end-key-result.key
+    save index, add(index, 1)
+
+  back ''
+
+# Group consecutive entries sharing the exact same big-endian `key` so writers NEVER
+# split entries sharing a key across sibling leaves (`rack.md` Section 2 & 6.5).
+task group-entries-by-key, mark private
+  take entries, like list, like rack-entry-input
+  like list, like rack-index-slice
+
+  flex groups, like list, like rack-index-slice
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, entries.length)
+    firm start, index
+    firm group-key, entries.get(start).key
+    flex end-index, add(start, 1)
+
+    walk case, and(is-below(end-index, entries.length), bytes-equals(entries.get(end-index).key, group-key))
+      save end-index, add(end-index, 1)
+
+    groups.push
+      make rack-index-slice
+        bind start, start
+        bind count, subtract(end-index, start)
+
+    save index, end-index
+
+  back groups
+
+# Left-greedy leaf packing flushing BEFORE adding a same-key group that would push
+# entries > target-leaf (unless current leaf is empty).
+task pack-groups-into-leaves, mark private
+  take groups, like list, like rack-index-slice
+  take target-leaf, like number
+  like list, like rack-index-slice
+
+  flex leaves, like list, like rack-index-slice
+    make list
+
+  flex current-start, 0
+  flex current-count, 0
+  flex index, 0
+
+  walk case, is-below(index, groups.length)
+    firm group, groups.get(index)
+
+    case and(is-above(current-count, 0), is-above(add(current-count, group.count), target-leaf))
+      leaves.push
+        make rack-index-slice
+          bind start, current-start
+          bind count, current-count
+      save current-start, group.start
+      save current-count, 0
+
+    case is-equal(current-count, 0)
+      save current-start, group.start
+
+    save current-count, add(current-count, group.count)
+    save index, add(index, 1)
+
+  case is-above(current-count, 0)
+    leaves.push
+      make rack-index-slice
+        bind start, current-start
+        bind count, current-count
+
+  back leaves
+
+# Left-greedy chunking of leaves into Level-2 internal pointer nodes.
+task pack-leaves-into-internal-nodes, mark private
+  take leaf-count, like number
+  take target-internal, like number
+  like list, like rack-index-slice
+
+  flex chunks, like list, like rack-index-slice
+    make list
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, leaf-count)
+    flex take-count, target-internal
+
+    case is-above(add(cursor, take-count), leaf-count)
+      save take-count, subtract(leaf-count, cursor)
+
+    chunks.push
+      make rack-index-slice
+        bind start, cursor
+        bind count, take-count
+
+    save cursor, add(cursor, take-count)
+
+  back chunks
+
+# Compress a directory node with deterministic Zstd if uncompressed >= 256 and strictly smaller.
+task maybe-compress-directory-node, mark private
+  take raw-bytes, like bytes
+  like bytes
+
+  firm raw-length, bytes-length(raw-bytes)
+
+  case is-below(raw-length, 256)
+    back raw-bytes
+
+  firm compressed, compress-zstd-canonical(raw-bytes)
+
+  case is-below(bytes-length(compressed), raw-length)
+    back compressed
+
+  back raw-bytes
+
+# Single-pass bottom-up body + Root builder given `assumed-root-length`.
+# Layout: `[Payloads] -> [Leaves (if L>=2)] -> [L2 Internal (if L==3)] -> [Blooms (optional)]`.
+task build-body-and-root-once, mark private
+  take entries, like list, like rack-entry-input
+  take leaf-slices, like list, like rack-index-slice
+  take l2-slices, like list, like rack-index-slice
+  take directory-levels, like number
+  take leaf-columnar-soa, like boolean
+  take zigzag-delta-offsets, like boolean
+  take has-leaf-blooms, like boolean
+  take allow-root-zstd, like boolean
+  take options, like rack-build-options
+  take assumed-root-length, like number
+  like rack-body-build-result
+
+  firm alignment, power-of-two-small(options.alignment-shift)
+  firm body-start, add(128, assumed-root-length)
+  flex cursor, body-start
+  firm body-sink, make-byte-sink()
+
+  # Step 1: Place all non-empty payloads in sorted slot order with minimal zero alignment padding.
+  flex built-slots, like list, like rack-leaf-entry
+    make list
+
+  flex entry-index, 0
+
+  walk case, is-below(entry-index, entries.length)
+    firm item, entries.get(entry-index)
+    firm payload-length, bytes-length(item.payload)
+    flex payload-offset, 0
+
+    case and(not(item.tombstone), is-above(payload-length, 0))
+      fork
+        case is-equal(item.payload-kind, 3)
+          save payload-offset, cursor
+        miss
+          firm aligned, align-up-safe(cursor, alignment)
+          firm pad-count, subtract(aligned, cursor)
+          write-zero-bytes(body-sink, pad-count)
+          save payload-offset, aligned
+          save cursor, aligned
+
+      write-bytes(body-sink, item.payload)
+      save cursor, add(cursor, payload-length)
+
+    flex checksum, make-word-64(0, 0)
+
+    case item.has-checksum
+      save checksum, compute-xxh64(item.payload)
+
+    firm slot-flags-word
+      pack-rack-slot-flags
+        bind tombstone, item.tombstone
+        bind has-checksum, item.has-checksum
+        bind is-key-run, item.is-key-run
+        bind user-flags, item.user-flags
+
+    built-slots.push
+      make rack-leaf-entry
+        bind key, item.key
+        bind secondary-key, item.secondary-key
+        bind level, item.level
+        bind payload-kind, item.payload-kind
+        bind flags-raw, slot-flags-word
+        bind tombstone, item.tombstone
+        bind has-checksum, item.has-checksum
+        bind is-key-run, item.is-key-run
+        bind user-flags, item.user-flags
+        bind error-or-metadata, item.error-or-metadata
+        bind payload-offset, word-64-from-number(payload-offset)
+        bind payload-length, word-64-from-number(payload-length)
+        bind payload-xxh64, checksum
+
+    save entry-index, add(entry-index, 1)
+
+  # Step 2: Emit Level-1 Root directly, OR emit Leaves -> L2 Internal -> Blooms -> Root pointers.
+  flex root-raw, allocate(0)
+  flex bloom-offset, 0
+  flex bloom-length, 0
+
+  fork
+    case is-equal(directory-levels, 1)
+      fork
+        case leaf-columnar-soa
+          save root-raw, serialize-rack-soa-leaf-node(built-slots, options.has-secondary-key, options.has-slot-checksums, zigzag-delta-offsets)
+        miss
+          save root-raw, serialize-rack-aos-leaf-node(built-slots)
+    miss
+      # Emit Leaves tightly packed (0-byte padding) ascending by minimum-key.
+      flex leaf-pointers, like list, like rack-pointer-entry
+        make list
+
+      flex bloom-descriptors, like list, like rack-bloom-descriptor
+        make list
+
+      flex leaf-index, 0
+
+      walk case, is-below(leaf-index, leaf-slices.length)
+        firm slice-info, leaf-slices.get(leaf-index)
+        flex leaf-entries, like list, like rack-leaf-entry
+          make list
+        flex leaf-keys, like list, like bytes
+          make list
+        flex leaf-contains-key-run, false
+        flex inner-index, 0
+
+        walk case, is-below(inner-index, slice-info.count)
+          firm slot-entry, built-slots.get(add(slice-info.start, inner-index))
+          leaf-entries.push(slot-entry)
+          # Normative §5.4: insert EVERY slot key (including tombstones!) into leaf Bloom.
+          leaf-keys.push(slot-entry.key)
+
+          case slot-entry.is-key-run
+            save leaf-contains-key-run, true
+
+          save inner-index, add(inner-index, 1)
+
+        flex leaf-uncompressed, allocate(0)
+
+        fork
+          case leaf-columnar-soa
+            save leaf-uncompressed, serialize-rack-soa-leaf-node(leaf-entries, options.has-secondary-key, options.has-slot-checksums, zigzag-delta-offsets)
+          miss
+            save leaf-uncompressed, serialize-rack-aos-leaf-node(leaf-entries)
+
+        firm leaf-stored, maybe-compress-directory-node(leaf-uncompressed)
+        firm leaf-is-zstd, is-below(bytes-length(leaf-stored), bytes-length(leaf-uncompressed))
+        firm leaf-offset, cursor
+        firm leaf-checksum, compute-xxh64(leaf-stored)
+        firm leaf-minimum-key, leaf-entries.get(0).key
+
+        write-bytes(body-sink, leaf-stored)
+        save cursor, add(cursor, bytes-length(leaf-stored))
+
+        flex child-flags-word, 0
+
+        case leaf-is-zstd
+          save child-flags-word, 1
+
+        leaf-pointers.push
+          make rack-pointer-entry
+            bind minimum-key, leaf-minimum-key
+            bind child-offset, word-64-from-number(leaf-offset)
+            bind child-compressed-length, bytes-length(leaf-stored)
+            bind child-uncompressed-length, bytes-length(leaf-uncompressed)
+            bind child-entry-count, slice-info.count
+            bind child-flags, child-flags-word
+            bind child-zstd, leaf-is-zstd
+            bind child-xxh64, leaf-checksum
+
+        case has-leaf-blooms
+          fork
+            case leaf-contains-key-run
+              # Disabled-Leaf Sentinel REQUIRED whenever leaf contains any is-key-run slot (§5.4).
+              bloom-descriptors.push
+                make rack-bloom-descriptor
+                  bind minimum-key, leaf-minimum-key
+                  bind filter-relative-offset, 0
+                  bind bloom-byte-length, 0
+                  bind hash-count, 0
+                  bind disabled, true
+                  bind filter-bytes, allocate(0)
+            miss
+              flex blocks-per-leaf, options.bloom-blocks-per-leaf
+
+              case is-below(blocks-per-leaf, 1)
+                save blocks-per-leaf, 4
+
+              flex hash-count, options.bloom-hash-count
+
+              case is-below(hash-count, 1)
+                save hash-count, 6
+
+              firm built-bloom, build-split-block-bloom(leaf-keys, blocks-per-leaf, hash-count)
+
+              bloom-descriptors.push
+                make rack-bloom-descriptor
+                  bind minimum-key, leaf-minimum-key
+                  bind filter-relative-offset, 0
+                  bind bloom-byte-length, bytes-length(built-bloom.blocks)
+                  bind hash-count, built-bloom.hash-count
+                  bind disabled, false
+                  bind filter-bytes, built-bloom.blocks
+
+        save leaf-index, add(leaf-index, 1)
+
+      # Emit Level-2 Internal Pointer Nodes if directory-levels == 3.
+      fork
+        case is-equal(directory-levels, 2)
+          save root-raw, serialize-rack-internal-node(leaf-pointers)
+        miss
+          flex root-pointers, like list, like rack-pointer-entry
+            make list
+
+          flex l2-index, 0
+
+          walk case, is-below(l2-index, l2-slices.length)
+            firm l2-slice, l2-slices.get(l2-index)
+            flex chunk-pointers, like list, like rack-pointer-entry
+              make list
+            flex child-index, 0
+
+            walk case, is-below(child-index, l2-slice.count)
+              chunk-pointers.push(leaf-pointers.get(add(l2-slice.start, child-index)))
+              save child-index, add(child-index, 1)
+
+            firm l2-uncompressed, serialize-rack-internal-node(chunk-pointers)
+            firm l2-stored, maybe-compress-directory-node(l2-uncompressed)
+            firm l2-is-zstd, is-below(bytes-length(l2-stored), bytes-length(l2-uncompressed))
+            firm l2-offset, cursor
+            firm l2-checksum, compute-xxh64(l2-stored)
+
+            write-bytes(body-sink, l2-stored)
+            save cursor, add(cursor, bytes-length(l2-stored))
+
+            flex l2-flags-word, 0
+
+            case l2-is-zstd
+              save l2-flags-word, 1
+
+            root-pointers.push
+              make rack-pointer-entry
+                bind minimum-key, chunk-pointers.get(0).minimum-key
+                bind child-offset, word-64-from-number(l2-offset)
+                bind child-compressed-length, bytes-length(l2-stored)
+                bind child-uncompressed-length, bytes-length(l2-uncompressed)
+                bind child-entry-count, l2-slice.count
+                bind child-flags, l2-flags-word
+                bind child-zstd, l2-is-zstd
+                bind child-xxh64, l2-checksum
+
+            save l2-index, add(l2-index, 1)
+
+          save root-raw, serialize-rack-internal-node(root-pointers)
+
+      # Emit optional Per-Leaf Bloom Filter Section after directory nodes.
+      case has-leaf-blooms
+        firm bloom-bytes, serialize-rack-bloom-section(bloom-descriptors, options.key-bytes)
+        save bloom-offset, cursor
+        save bloom-length, bytes-length(bloom-bytes)
+        write-bytes(body-sink, bloom-bytes)
+        save cursor, add(cursor, bloom-length)
+
+  flex root-stored, root-raw
+  flex root-is-zstd, false
+
+  case and(allow-root-zstd, is-above(bytes-length(root-raw), 0))
+    firm compressed-root, compress-zstd-canonical(root-raw)
+
+    case is-below(bytes-length(compressed-root), bytes-length(root-raw))
+      save root-stored, compressed-root
+      save root-is-zstd, true
+
+  back
+    make rack-body-build-result
+      bind root-bytes, root-stored
+      bind body-bytes, finish-bytes(body-sink)
+      bind root-compressed-length, bytes-length(root-stored)
+      bind root-uncompressed-length, bytes-length(root-raw)
+      bind root-directory-zstd, root-is-zstd
+      bind leaf-bloom-offset, bloom-offset
+      bind leaf-bloom-length, bloom-length
+      bind file-byte-length, cursor
+
+# Encode a `term/rack` v1 archive with full options (supports 0 entries, 1..3 levels,
+# AoS and SoA columnar leaves with ZigZag64 delta offsets, tombstones, key runs, and
+# Per-Leaf Split-Block Bloom filters).
+task encode-rack
+  take entries, like list, like rack-entry-input
+  take options, like rack-build-options
+  like rack-encode-result
+
+  case not(is-valid-key-kind-pairing(options.key-kind, options.key-bytes))
+    back
+      make rack-encode-result
+        bind valid, false
+        bind data, allocate(0)
+        bind header, make-empty-rack-header()
+        bind message, 'Invalid (key-kind, key-bytes) pairing'
+
+  case or(is-below(options.alignment-shift, 3), is-above(options.alignment-shift, 12))
+    back
+      make rack-encode-result
+        bind valid, false
+        bind data, allocate(0)
+        bind header, make-empty-rack-header()
+        bind message, 'alignment-shift must be in 3..=12'
+
+  flex domain-metadata, options.domain-metadata
+
+  case is-equal(bytes-length(domain-metadata), 0)
+    save domain-metadata, allocate(16)
+
+  case not(is-valid-domain-metadata(options.key-kind, domain-metadata))
+    back
+      make rack-encode-result
+        bind valid, false
+        bind data, allocate(0)
+        bind header, make-empty-rack-header()
+        bind message, 'Invalid domain-metadata reserved bytes for key-kind'
+
+  case options.canonical
+    case options.root-directory-zstd
+      back
+        make rack-encode-result
+          bind valid, false
+          bind data, allocate(0)
+          bind header, make-empty-rack-header()
+          bind message, 'Canonical mode requires uncompressed Root Directory'
+
+    case options.has-leaf-blooms
+      back
+        make rack-encode-result
+          bind valid, false
+          bind data, allocate(0)
+          bind header, make-empty-rack-header()
+          bind message, 'Canonical mode requires has-leaf-blooms == false'
+
+    case or(is-unequal(options.zstd-dictionary-identifier.high, 0), is-unequal(options.zstd-dictionary-identifier.low, 0))
+      back
+        make rack-encode-result
+          bind valid, false
+          bind data, allocate(0)
+          bind header, make-empty-rack-header()
+          bind message, 'Canonical mode requires zstd-dictionary-identifier == 0'
+
+  firm validation-error, validate-input-entries(entries, options)
+
+  case is-unequal(validation-error, '')
+    back
+      make rack-encode-result
+        bind valid, false
+        bind data, allocate(0)
+        bind header, make-empty-rack-header()
+        bind message, validation-error
+
+  # Empty container (`slot-count == 0`): exact 128-byte header with canonical empty invariants.
+  case is-equal(entries.length, 0)
+    firm empty-flags
+      make rack-header-flags
+        bind canonical, options.canonical
+        bind root-directory-zstd, false
+        bind has-secondary-key, options.has-secondary-key
+        bind has-slot-checksums, options.has-slot-checksums
+        bind leaf-columnar-soa, false
+        bind has-leaf-blooms, false
+
+    firm empty-flags-raw, pack-rack-header-flags(empty-flags)
+    firm empty-header
+      make rack-header
+        bind format-version, 1
+        bind flags-raw, empty-flags-raw
+        bind flags, empty-flags
+        bind key-kind, options.key-kind
+        bind key-bytes, options.key-bytes
+        bind directory-levels, 1
+        bind alignment-shift, options.alignment-shift
+        bind generator-version, options.generator-version
+        bind world-seed, options.world-seed
+        bind schema-hash, options.schema-hash
+        bind slot-count, make-word-64(0, 0)
+        bind root-directory-compressed-length, 0
+        bind root-directory-uncompressed-length, 0
+        bind compacted-through-sequence, options.compacted-through-sequence
+        bind file-byte-length, word-64-from-number(128)
+        bind zstd-dictionary-identifier, options.zstd-dictionary-identifier
+        bind domain-metadata, domain-metadata
+        bind lineage-root-xxh64, options.lineage-root-xxh64
+        bind leaf-bloom-offset, make-word-64(0, 0)
+        bind leaf-bloom-length, make-word-64(0, 0)
+        bind root-directory-xxh64, empty-xxh64()
+        bind header-xxh64, make-word-64(0, 0)
+
+    firm header-bytes, serialize-rack-header(empty-header)
+    firm final-checksum, read-u64-le(header-bytes, 120)
+    firm stamped-header
+      make rack-header
+        bind format-version, empty-header.format-version
+        bind flags-raw, empty-header.flags-raw
+        bind flags, empty-header.flags
+        bind key-kind, empty-header.key-kind
+        bind key-bytes, empty-header.key-bytes
+        bind directory-levels, empty-header.directory-levels
+        bind alignment-shift, empty-header.alignment-shift
+        bind generator-version, empty-header.generator-version
+        bind world-seed, empty-header.world-seed
+        bind schema-hash, empty-header.schema-hash
+        bind slot-count, empty-header.slot-count
+        bind root-directory-compressed-length, 0
+        bind root-directory-uncompressed-length, 0
+        bind compacted-through-sequence, empty-header.compacted-through-sequence
+        bind file-byte-length, empty-header.file-byte-length
+        bind zstd-dictionary-identifier, empty-header.zstd-dictionary-identifier
+        bind domain-metadata, empty-header.domain-metadata
+        bind lineage-root-xxh64, empty-header.lineage-root-xxh64
+        bind leaf-bloom-offset, empty-header.leaf-bloom-offset
+        bind leaf-bloom-length, empty-header.leaf-bloom-length
+        bind root-directory-xxh64, empty-header.root-directory-xxh64
+        bind header-xxh64, final-checksum
+
+    back
+      make rack-encode-result
+        bind valid, true
+        bind data, header-bytes
+        bind header, stamped-header
+        bind message, ''
+
+  # Determine deterministic B+tree fanout and level count (`1`, `2`, or `3`).
+  firm groups, group-entries-by-key(entries)
+  flex target-internal, 338
+
+  case is-equal(options.key-bytes, 8)
+    save target-internal, 406
+
+  case and(not(options.canonical), is-above(options.target-internal-entries, 0))
+    save target-internal, options.target-internal-entries
+
+  flex target-leaf, 1024
+  flex effective-soa, options.leaf-columnar-soa
+  flex effective-zigzag, options.zigzag-delta-offsets
+  flex directory-levels, 1
+
+  flex leaf-slices, like list, like rack-index-slice
+    make list
+
+  flex l2-slices, like list, like rack-index-slice
+    make list
+
+  fork
+    case options.canonical
+      fork
+        case is-maximum(entries.length, 256)
+          save directory-levels, 1
+          save effective-soa, false
+          save effective-zigzag, false
+        miss
+          save effective-soa, true
+          save effective-zigzag, true
+          save target-leaf, 1024
+          save leaf-slices, pack-groups-into-leaves(groups, target-leaf)
+
+          firm maximum-leaves, multiply(target-internal, target-internal)
+
+          walk case, is-above(leaf-slices.length, maximum-leaves)
+            save target-leaf, multiply(target-leaf, 2)
+            save leaf-slices, pack-groups-into-leaves(groups, target-leaf)
+
+          fork
+            case is-maximum(leaf-slices.length, target-internal)
+              save directory-levels, 2
+            miss
+              save directory-levels, 3
+              save l2-slices, pack-leaves-into-internal-nodes(leaf-slices.length, target-internal)
+    miss
+      case is-above(options.target-leaf-entries, 0)
+        save target-leaf, options.target-leaf-entries
+
+      save leaf-slices, pack-groups-into-leaves(groups, target-leaf)
+
+      firm maximum-leaves, multiply(target-internal, target-internal)
+
+      walk case, is-above(leaf-slices.length, maximum-leaves)
+        save target-leaf, multiply(target-leaf, 2)
+        save leaf-slices, pack-groups-into-leaves(groups, target-leaf)
+
+      fork
+        case and(is-equal(leaf-slices.length, 1), not(options.has-leaf-blooms))
+          save directory-levels, 1
+        case is-maximum(leaf-slices.length, target-internal)
+          save directory-levels, 2
+        miss
+          save directory-levels, 3
+          save l2-slices, pack-leaves-into-internal-nodes(leaf-slices.length, target-internal)
+
+  # Compute exact uncompressed Root Directory byte length upfront (zero offset circularity!).
+  firm pointer-stride, add(options.key-bytes, 32)
+  firm aos-slot-stride, add(options.key-bytes, 40)
+  flex soa-column-bytes, add(options.key-bytes, 24)
+
+  case options.has-secondary-key
+    save soa-column-bytes, add(soa-column-bytes, 8)
+
+  case options.has-slot-checksums
+    save soa-column-bytes, add(soa-column-bytes, 8)
+
+  flex uncompressed-root-length, 0
+
+  fork
+    case is-equal(directory-levels, 1)
+      fork
+        case effective-soa
+          save uncompressed-root-length, add(8, multiply(entries.length, soa-column-bytes))
+        miss
+          save uncompressed-root-length, multiply(entries.length, aos-slot-stride)
+    case is-equal(directory-levels, 2)
+      save uncompressed-root-length, multiply(leaf-slices.length, pointer-stride)
+    miss
+      save uncompressed-root-length, multiply(l2-slices.length, pointer-stride)
+
+  case is-above(uncompressed-root-length, rack-maximum-root-directory-bytes())
+    back
+      make rack-encode-result
+        bind valid, false
+        bind data, allocate(0)
+        bind header, make-empty-rack-header()
+        bind message, 'Root directory uncompressed length exceeds 4 MiB cap'
+
+  # Single-pass bottom-up build when Root is uncompressed (Canonical & default non-canonical).
+  # If non-canonical requests `root-directory-zstd`, converge assumed root length in <= 4 passes.
+  flex assumed-root-length, uncompressed-root-length
+  flex built
+    build-body-and-root-once
+      bind entries, entries
+      bind leaf-slices, leaf-slices
+      bind l2-slices, l2-slices
+      bind directory-levels, directory-levels
+      bind leaf-columnar-soa, effective-soa
+      bind zigzag-delta-offsets, effective-zigzag
+      bind has-leaf-blooms, options.has-leaf-blooms
+      bind allow-root-zstd, options.root-directory-zstd
+      bind options, options
+      bind assumed-root-length, assumed-root-length
+
+  case options.root-directory-zstd
+    flex attempt, 0
+
+    walk case, and(is-below(attempt, 4), is-unequal(built.root-compressed-length, assumed-root-length))
+      save assumed-root-length, built.root-compressed-length
+      firm retry-built
+        build-body-and-root-once
+          bind entries, entries
+          bind leaf-slices, leaf-slices
+          bind l2-slices, l2-slices
+          bind directory-levels, directory-levels
+          bind leaf-columnar-soa, effective-soa
+          bind zigzag-delta-offsets, effective-zigzag
+          bind has-leaf-blooms, options.has-leaf-blooms
+          bind allow-root-zstd, true
+          bind options, options
+          bind assumed-root-length, assumed-root-length
+      save built, retry-built
+      save attempt, add(attempt, 1)
+
+    case is-unequal(built.root-compressed-length, assumed-root-length)
+      firm fallback-built
+        build-body-and-root-once
+          bind entries, entries
+          bind leaf-slices, leaf-slices
+          bind l2-slices, l2-slices
+          bind directory-levels, directory-levels
+          bind leaf-columnar-soa, effective-soa
+          bind zigzag-delta-offsets, effective-zigzag
+          bind has-leaf-blooms, options.has-leaf-blooms
+          bind allow-root-zstd, false
+          bind options, options
+          bind assumed-root-length, uncompressed-root-length
+      save built, fallback-built
+
+  case and(options.has-leaf-blooms, is-above(built.leaf-bloom-length, rack-maximum-leaf-bloom-section-bytes()))
+    back
+      make rack-encode-result
+        bind valid, false
+        bind data, allocate(0)
+        bind header, make-empty-rack-header()
+        bind message, 'Per-leaf bloom section exceeds 4 MiB cap'
+
+  firm final-flags
+    make rack-header-flags
+      bind canonical, options.canonical
+      bind root-directory-zstd, built.root-directory-zstd
+      bind has-secondary-key, options.has-secondary-key
+      bind has-slot-checksums, options.has-slot-checksums
+      bind leaf-columnar-soa, effective-soa
+      bind has-leaf-blooms, options.has-leaf-blooms
+
+  firm final-flags-raw, pack-rack-header-flags(final-flags)
+  firm root-checksum, compute-xxh64(built.root-bytes)
+
+  firm header-draft
+    make rack-header
+      bind format-version, 1
+      bind flags-raw, final-flags-raw
+      bind flags, final-flags
+      bind key-kind, options.key-kind
+      bind key-bytes, options.key-bytes
+      bind directory-levels, directory-levels
+      bind alignment-shift, options.alignment-shift
+      bind generator-version, options.generator-version
+      bind world-seed, options.world-seed
+      bind schema-hash, options.schema-hash
+      bind slot-count, word-64-from-number(entries.length)
+      bind root-directory-compressed-length, built.root-compressed-length
+      bind root-directory-uncompressed-length, built.root-uncompressed-length
+      bind compacted-through-sequence, options.compacted-through-sequence
+      bind file-byte-length, word-64-from-number(built.file-byte-length)
+      bind zstd-dictionary-identifier, options.zstd-dictionary-identifier
+      bind domain-metadata, domain-metadata
+      bind lineage-root-xxh64, options.lineage-root-xxh64
+      bind leaf-bloom-offset, word-64-from-number(built.leaf-bloom-offset)
+      bind leaf-bloom-length, word-64-from-number(built.leaf-bloom-length)
+      bind root-directory-xxh64, root-checksum
+      bind header-xxh64, make-word-64(0, 0)
+
+  firm header-bytes, serialize-rack-header(header-draft)
+  firm header-checksum, read-u64-le(header-bytes, 120)
+
+  firm final-header
+    make rack-header
+      bind format-version, header-draft.format-version
+      bind flags-raw, header-draft.flags-raw
+      bind flags, header-draft.flags
+      bind key-kind, header-draft.key-kind
+      bind key-bytes, header-draft.key-bytes
+      bind directory-levels, header-draft.directory-levels
+      bind alignment-shift, header-draft.alignment-shift
+      bind generator-version, header-draft.generator-version
+      bind world-seed, header-draft.world-seed
+      bind schema-hash, header-draft.schema-hash
+      bind slot-count, header-draft.slot-count
+      bind root-directory-compressed-length, header-draft.root-directory-compressed-length
+      bind root-directory-uncompressed-length, header-draft.root-directory-uncompressed-length
+      bind compacted-through-sequence, header-draft.compacted-through-sequence
+      bind file-byte-length, header-draft.file-byte-length
+      bind zstd-dictionary-identifier, header-draft.zstd-dictionary-identifier
+      bind domain-metadata, header-draft.domain-metadata
+      bind lineage-root-xxh64, header-draft.lineage-root-xxh64
+      bind leaf-bloom-offset, header-draft.leaf-bloom-offset
+      bind leaf-bloom-length, header-draft.leaf-bloom-length
+      bind root-directory-xxh64, header-draft.root-directory-xxh64
+      bind header-xxh64, header-checksum
+
+  firm full-sink, make-byte-sink()
+  write-bytes(full-sink, header-bytes)
+  write-bytes(full-sink, built.root-bytes)
+  write-bytes(full-sink, built.body-bytes)
+
+  back
+    make rack-encode-result
+      bind valid, true
+      bind data, finish-bytes(full-sink)
+      bind header, final-header
+      bind message, ''
+
+# Single-pass bottom-up Canonical Profile encoder (`rack.md` Section 6.5).
+# Guarantees bit-identical canonical bytes with uncompressed Root <= 16 KiB.
+task encode-rack-canonical
+  take entries, like list, like rack-entry-input
+  take key-kind, like number
+  take key-bytes, like number
+  take alignment-shift, like number
+  take has-slot-checksums, like boolean
+  like rack-encode-result
+
+  firm base-options, make-canonical-rack-build-options(key-kind, key-bytes)
+  firm canonical-options
+    make rack-build-options
+      bind canonical, true
+      bind key-kind, key-kind
+      bind key-bytes, key-bytes
+      bind alignment-shift, alignment-shift
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, has-slot-checksums
+      bind leaf-columnar-soa, false
+      bind zigzag-delta-offsets, false
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 0
+      bind target-internal-entries, 0
+      bind generator-version, base-options.generator-version
+      bind world-seed, base-options.world-seed
+      bind schema-hash, base-options.schema-hash
+      bind compacted-through-sequence, base-options.compacted-through-sequence
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+      bind domain-metadata, base-options.domain-metadata
+      bind lineage-root-xxh64, base-options.lineage-root-xxh64
+
+  back encode-rack(entries, canonical-options)
+
+# ---- Fail-Closed Header, Node & Bloom Decoders ----
+
+# Parse and validate the fixed 128-byte `.rack` header (`rack.md` Section 4 & 1.7).
+task decode-rack-header
+  take data, like bytes
+  like rack-header-parse-result
+
+  case is-below(bytes-length(data), 128)
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Truncated RACK header (< 128 bytes)'
+
+  # ASCII "RACK" = [82, 65, 67, 75].
+  case not(has-magic-4(data, 0, 82, 65, 67, 75))
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Invalid RACK magic bytes'
+
+  firm format-version, read-u16-le(data, 4)
+
+  case is-unequal(format-version, 1)
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Unsupported RACK format version'
+
+  firm flags-raw, read-u16-le(data, 6)
+
+  # Reserved bits 6..15 (0xFFC0 = 65472) MUST be 0.
+  case is-unequal(bitwise-and(flags-raw, 65472), 0)
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Non-zero reserved bits in RACK header flags'
+
+  # Verify header-xxh64 over bytes 0..120 BEFORE trusting any remaining header field.
+  firm stored-header-checksum, read-u64-le(data, 120)
+  firm computed-header-checksum, compute-xxh64(bytes-slice(data, 0, 120))
+
+  case not(word-64-equal(stored-header-checksum, computed-header-checksum))
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'RACK header-xxh64 mismatch'
+
+  firm flags, unpack-header-flags(flags-raw)
+  firm key-kind, read-u8(data, 8)
+  firm key-bytes, read-u8(data, 9)
+
+  case not(is-valid-key-kind-pairing(key-kind, key-bytes))
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Invalid RACK (key-kind, key-bytes) pairing'
+
+  firm directory-levels, read-u8(data, 10)
+
+  case or(is-below(directory-levels, 1), is-above(directory-levels, 3))
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Invalid RACK directory-levels (must be 1..=3)'
+
+  firm alignment-shift, read-u8(data, 11)
+
+  case or(is-below(alignment-shift, 3), is-above(alignment-shift, 12))
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Invalid RACK alignment-shift (must be 3..=12)'
+
+  firm generator-version, read-u32-le(data, 12)
+  firm world-seed, read-u64-le(data, 16)
+  firm schema-hash, read-u64-le(data, 24)
+  firm slot-count, read-u64-le(data, 32)
+  firm root-compressed-length, read-u32-le(data, 40)
+  firm root-uncompressed-length, read-u32-le(data, 44)
+  firm compacted-through-sequence, read-u64-le(data, 48)
+  firm file-byte-length, read-u64-le(data, 56)
+  firm zstd-dictionary-identifier, read-u64-le(data, 64)
+  firm domain-metadata, bytes-slice(data, 72, 88)
+  firm lineage-root-xxh64, read-u64-le(data, 88)
+  firm leaf-bloom-offset, read-u64-le(data, 96)
+  firm leaf-bloom-length, read-u64-le(data, 104)
+  firm root-directory-xxh64, read-u64-le(data, 112)
+
+  case is-below(word-64-to-safe-number(file-byte-length), 0)
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'RACK file-byte-length exceeds 2^53 - 1 safe range'
+
+  case is-below(word-64-to-safe-number(slot-count), 0)
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'RACK slot-count exceeds 2^53 - 1 safe range'
+
+  case or(is-unequal(zstd-dictionary-identifier.high, 0), is-unequal(zstd-dictionary-identifier.low, 0))
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'External Zstd dictionary required but not loaded'
+
+  case not(is-valid-domain-metadata(key-kind, domain-metadata))
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Non-zero reserved bytes in RACK domain-metadata'
+
+  case is-above(root-compressed-length, rack-maximum-root-directory-bytes())
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'RACK root-directory-compressed-length exceeds 4 MiB cap'
+
+  case is-above(root-uncompressed-length, rack-maximum-root-directory-bytes())
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'RACK root-directory-uncompressed-length exceeds 4 MiB cap'
+
+  case and(not(flags.root-directory-zstd), is-unequal(root-compressed-length, root-uncompressed-length))
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'Uncompressed root directory compressed/uncompressed lengths differ'
+
+  firm safe-slots, word-64-to-safe-number(slot-count)
+  firm safe-file-length, word-64-to-safe-number(file-byte-length)
+  firm safe-bloom-offset, word-64-to-safe-number(leaf-bloom-offset)
+  firm safe-bloom-length, word-64-to-safe-number(leaf-bloom-length)
+  firm body-start, add(128, root-compressed-length)
+
+  case is-above(body-start, safe-file-length)
+    back
+      make rack-header-parse-result
+        bind valid, false
+        bind header, make-empty-rack-header()
+        bind message, 'RACK root directory overflows file-byte-length'
+
+  # Cross-field consistency Rule 1: empty container iff exact canonical empty header invariants.
+  fork
+    case is-equal(safe-slots, 0)
+      case or(is-unequal(directory-levels, 1), or(is-unequal(root-compressed-length, 0), is-unequal(root-uncompressed-length, 0)))
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'Empty RACK must have directory-levels 1 and zero-length root directory'
+
+      case or(flags.root-directory-zstd, or(flags.leaf-columnar-soa, flags.has-leaf-blooms))
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'Empty RACK forbids root-zstd, leaf-soa, and leaf-blooms flags'
+
+      case not(word-64-equal(root-directory-xxh64, empty-xxh64()))
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'Empty RACK root-directory-xxh64 must equal XXH64(empty)'
+    miss
+      case is-equal(root-uncompressed-length, 0)
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'Non-empty RACK cannot have zero-length root directory'
+
+  # Cross-field consistency Rule 2: Bloom section rules.
+  fork
+    case flags.has-leaf-blooms
+      case is-equal(directory-levels, 1)
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'has-leaf-blooms is forbidden when directory-levels == 1'
+
+      case or(is-below(safe-bloom-offset, body-start), is-below(safe-bloom-length, 16))
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'RACK leaf-bloom-offset/length out of valid bounds'
+
+      case is-above(safe-bloom-length, rack-maximum-leaf-bloom-section-bytes())
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'RACK leaf-bloom-length exceeds 4 MiB cap'
+
+      case is-above(add(safe-bloom-offset, safe-bloom-length), safe-file-length)
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'RACK bloom section overflows file-byte-length'
+    miss
+      case or(is-unequal(safe-bloom-offset, 0), is-unequal(safe-bloom-length, 0))
+        back
+          make rack-header-parse-result
+            bind valid, false
+            bind header, make-empty-rack-header()
+            bind message, 'leaf-bloom-offset and leaf-bloom-length must be 0 when has-leaf-blooms == 0'
+
+  # Canonical Profile header checks (§6.5).
+  case flags.canonical
+    case or(flags.root-directory-zstd, flags.has-leaf-blooms)
+      back
+        make rack-header-parse-result
+          bind valid, false
+          bind header, make-empty-rack-header()
+          bind message, 'Canonical RACK forbids compressed root or leaf bloom section'
+
+    case is-above(add(128, root-uncompressed-length), rack-cold-open-window-bytes())
+      back
+        make rack-header-parse-result
+          bind valid, false
+          bind header, make-empty-rack-header()
+          bind message, 'Canonical RACK header + root exceeds 16 KiB cold-open window'
+
+  back
+    make rack-header-parse-result
+      bind valid, true
+      bind header
+        make rack-header
+          bind format-version, format-version
+          bind flags-raw, flags-raw
+          bind flags, flags
+          bind key-kind, key-kind
+          bind key-bytes, key-bytes
+          bind directory-levels, directory-levels
+          bind alignment-shift, alignment-shift
+          bind generator-version, generator-version
+          bind world-seed, world-seed
+          bind schema-hash, schema-hash
+          bind slot-count, slot-count
+          bind root-directory-compressed-length, root-compressed-length
+          bind root-directory-uncompressed-length, root-uncompressed-length
+          bind compacted-through-sequence, compacted-through-sequence
+          bind file-byte-length, file-byte-length
+          bind zstd-dictionary-identifier, zstd-dictionary-identifier
+          bind domain-metadata, domain-metadata
+          bind lineage-root-xxh64, lineage-root-xxh64
+          bind leaf-bloom-offset, leaf-bloom-offset
+          bind leaf-bloom-length, leaf-bloom-length
+          bind root-directory-xxh64, root-directory-xxh64
+          bind header-xxh64, stored-header-checksum
+      bind message, ''
+
+# Decode and validate an Internal or Root B+tree pointer node (§5.1).
+task decode-pointer-node, mark private
+  take node-bytes, like bytes
+  take header, like rack-header
+  take expected-count, like number
+  like rack-pointer-node-result
+
+  flex empty-pointers, like list, like rack-pointer-entry
+    make list
+
+  firm key-bytes, header.key-bytes
+  firm stride, add(key-bytes, 32)
+  firm total-bytes, bytes-length(node-bytes)
+
+  case or(is-equal(total-bytes, 0), not(is-aligned-safe(total-bytes, stride)))
+    back
+      make rack-pointer-node-result
+        bind valid, false
+        bind pointers, empty-pointers
+        bind message, 'Pointer node length is not a positive multiple of pointer stride'
+
+  firm count, divide(total-bytes, stride)
+
+  case and(is-above(expected-count, 0), is-unequal(count, expected-count))
+    back
+      make rack-pointer-node-result
+        bind valid, false
+        bind pointers, empty-pointers
+        bind message, 'Pointer node entry count mismatch'
+
+  firm body-start, add(128, header.root-directory-compressed-length)
+  firm file-length, word-64-to-safe-number(header.file-byte-length)
+
+  flex pointers, like list, like rack-pointer-entry
+    make list
+
+  flex index, 0
+  flex has-previous, false
+  flex previous-key, allocate(0)
+
+  walk case, is-below(index, count)
+    firm base, multiply(index, stride)
+    firm minimum-key, bytes-slice(node-bytes, base, add(base, key-bytes))
+    firm child-offset, read-u64-le(node-bytes, add(base, key-bytes))
+    firm child-compressed-length, read-u32-le(node-bytes, add(base, add(key-bytes, 8)))
+    firm child-uncompressed-length, read-u32-le(node-bytes, add(base, add(key-bytes, 12)))
+    firm child-entry-count, read-u32-le(node-bytes, add(base, add(key-bytes, 16)))
+    firm child-flags, read-u32-le(node-bytes, add(base, add(key-bytes, 20)))
+    firm child-xxh64, read-u64-le(node-bytes, add(base, add(key-bytes, 24)))
+
+    # Reserved bits 1..31 of child-flags MUST be 0.
+    case is-unequal(unsigned-shift-right(child-flags, 1), 0)
+      back
+        make rack-pointer-node-result
+          bind valid, false
+          bind pointers, empty-pointers
+          bind message, 'Non-zero reserved bits in pointer child-flags'
+
+    firm child-zstd, is-unequal(bitwise-and(child-flags, 1), 0)
+
+    case is-below(child-entry-count, 1)
+      back
+        make rack-pointer-node-result
+          bind valid, false
+          bind pointers, empty-pointers
+          bind message, 'Pointer child-entry-count must be >= 1'
+
+    case or(is-above(child-compressed-length, rack-maximum-node-bytes()), is-above(child-uncompressed-length, rack-maximum-node-bytes()))
+      back
+        make rack-pointer-node-result
+          bind valid, false
+          bind pointers, empty-pointers
+          bind message, 'Child node exceeds 4 MiB node cap'
+
+    case and(not(child-zstd), is-unequal(child-compressed-length, child-uncompressed-length))
+      back
+        make rack-pointer-node-result
+          bind valid, false
+          bind pointers, empty-pointers
+          bind message, 'Uncompressed child node compressed/uncompressed lengths differ'
+
+    firm safe-child-offset, word-64-to-safe-number(child-offset)
+
+    case or(is-below(safe-child-offset, body-start), is-above(add(safe-child-offset, child-compressed-length), file-length))
+      back
+        make rack-pointer-node-result
+          bind valid, false
+          bind pointers, empty-pointers
+          bind message, 'Child node pointer escapes file body containment bounds'
+
+    case has-previous
+      case is-minimum(compare-bytes-lex(previous-key, minimum-key), 0)
+        back
+          make rack-pointer-node-result
+            bind valid, false
+            bind pointers, empty-pointers
+            bind message, 'Pointer minimum-keys are not strictly ascending'
+
+    pointers.push
+      make rack-pointer-entry
+        bind minimum-key, minimum-key
+        bind child-offset, child-offset
+        bind child-compressed-length, child-compressed-length
+        bind child-uncompressed-length, child-uncompressed-length
+        bind child-entry-count, child-entry-count
+        bind child-flags, child-flags
+        bind child-zstd, child-zstd
+        bind child-xxh64, child-xxh64
+
+    save has-previous, true
+    save previous-key, minimum-key
+    save index, add(index, 1)
+
+  back
+    make rack-pointer-node-result
+      bind valid, true
+      bind pointers, pointers
+      bind message, ''
+
+# Validate a decoded list of leaf entries against header, containment, alignment,
+# key ordering, key-run non-overlap, and inherited cross-subtree upper bound (`rack.md` §1.7 & §2).
+task validate-leaf-entries, mark private
+  take entries, like list, like rack-leaf-entry
+  take header, like rack-header
+  take raw-file, like bytes
+  take has-expected-minimum, like boolean
+  take expected-minimum-key, like bytes
+  take has-upper-bound, like boolean
+  take upper-bound-key, like bytes
+  like text
+
+  case is-equal(entries.length, 0)
+    back 'Leaf node cannot be empty'
+
+  case and(has-expected-minimum, not(bytes-equals(entries.get(0).key, expected-minimum-key)))
+    back 'Leaf first key does not match parent pointer minimum-key'
+
+  firm body-start, add(128, header.root-directory-compressed-length)
+  firm file-length, word-64-to-safe-number(header.file-byte-length)
+  firm alignment, power-of-two-small(header.alignment-shift)
+
+  flex index, 0
+  flex has-previous, false
+  flex previous-key, allocate(0)
+  flex previous-level, 0
+  flex previous-was-key-run, false
+  flex previous-run-end, allocate(0)
+
+  walk case, is-below(index, entries.length)
+    firm slot, entries.get(index)
+
+    case is-above(slot.payload-kind, 4)
+      back 'Invalid slot payload-kind (> 4)'
+
+    case is-unequal(unsigned-shift-right(slot.flags-raw, 11), 0)
+      back 'Non-zero reserved bits 11..15 in slot flags'
+
+    case and(not(header.flags.has-secondary-key), or(is-unequal(slot.secondary-key.high, 0), is-unequal(slot.secondary-key.low, 0)))
+      back 'Non-zero slot secondary-key when header has-secondary-key == 0'
+
+    case and(not(header.flags.has-slot-checksums), slot.has-checksum)
+      back 'Slot has-checksum == 1 when header has-slot-checksums == 0'
+
+    case and(header.flags.canonical, is-unequal(slot.has-checksum, header.flags.has-slot-checksums))
+      back 'Canonical mode requires slot has-checksum == header has-slot-checksums'
+
+    case and(not(slot.has-checksum), or(is-unequal(slot.payload-xxh64.high, 0), is-unequal(slot.payload-xxh64.low, 0)))
+      back 'Non-zero payload-xxh64 when slot has-checksum == 0'
+
+    firm safe-offset, word-64-to-safe-number(slot.payload-offset)
+    firm safe-length, word-64-to-safe-number(slot.payload-length)
+
+    case or(is-below(safe-offset, 0), is-below(safe-length, 0))
+      back 'Slot payload offset or length exceeds 2^53 - 1 safe range'
+
+    fork
+      case slot.tombstone
+        case header.flags.canonical
+          back 'Canonical mode forbids tombstone slots'
+
+        case or(is-unequal(safe-offset, 0), is-unequal(safe-length, 0))
+          back 'Tombstone slot must have zero payload offset and length'
+
+        case or(is-unequal(slot.payload-xxh64.high, 0), is-unequal(slot.payload-xxh64.low, 0))
+          back 'Tombstone slot must have zero payload-xxh64'
+
+        case or(is-unequal(slot.payload-kind, 0), is-unequal(slot.error-or-metadata, 0))
+          back 'Tombstone slot must have payload-kind 0 and error-or-metadata 0'
+
+        case or(is-unequal(slot.secondary-key.high, 0), is-unequal(slot.secondary-key.low, 0))
+          back 'Tombstone slot must have secondary-key 0'
+
+        case or(slot.has-checksum, slot.is-key-run)
+          back 'Tombstone slot forbids has-checksum and is-key-run'
+      miss
+        firm minimum-length, minimum-payload-length-for-kind(slot.payload-kind)
+
+        case is-below(safe-length, minimum-length)
+          back 'Non-tombstone slot payload shorter than minimum length for payload-kind'
+
+        fork
+          case is-equal(safe-length, 0)
+            case and(header.flags.canonical, is-unequal(safe-offset, 0))
+              back 'Canonical zero-length raw slot must have payload-offset == 0'
+
+            case and(is-unequal(safe-offset, 0), or(is-below(safe-offset, body-start), is-above(safe-offset, file-length)))
+              back 'Zero-length raw slot payload-offset out of bounds'
+
+            case and(slot.has-checksum, not(word-64-equal(slot.payload-xxh64, empty-xxh64())))
+              back 'Zero-length slot checksum must equal XXH64(empty)'
+          miss
+            case or(is-below(safe-offset, body-start), is-above(add(safe-offset, safe-length), file-length))
+              back 'Slot payload escapes file body containment bounds'
+
+            case and(is-unequal(slot.payload-kind, 3), not(is-aligned-safe(safe-offset, alignment)))
+              back 'Slot payload offset violates alignment-shift'
+
+            case is-equal(slot.payload-kind, 3)
+              case is-above(safe-length, rack-maximum-payload-compressed-bytes())
+                back 'zstd-raw payload exceeds compressed cap'
+
+              firm declared-uncompressed, word-64-to-safe-number(read-u64-le(raw-file, safe-offset))
+
+              case or(is-below(declared-uncompressed, 0), is-above(declared-uncompressed, rack-maximum-payload-uncompressed-bytes()))
+                back 'zstd-raw declared uncompressed length exceeds 64 MiB cap'
+
+              case or(is-below(safe-length, 12), not(has-magic-4(raw-file, add(safe-offset, 8), 40, 181, 47, 253)))
+                back 'zstd-raw payload has invalid or skippable Zstd frame magic'
+
+    case slot.is-key-run
+      case header.flags.canonical
+        back 'Canonical mode forbids is-key-run slots'
+
+      case is-equal(header.key-kind, 6)
+        back 'lex-prefix-128 forbids is-key-run slots'
+
+      case is-below(slot.error-or-metadata, 2)
+        back 'is-key-run slot requires run-length >= 2'
+
+    firm end-key-result, compute-slot-end-key(slot.key, slot.is-key-run, slot.error-or-metadata)
+
+    case not(end-key-result.valid)
+      back 'is-key-run slot overflows key width'
+
+    case has-previous
+      fork
+        case previous-was-key-run
+          case is-minimum(compare-bytes-lex(previous-run-end, slot.key), 0)
+            back 'Leaf slot overlaps or precedes previous is-key-run interval'
+        miss
+          case is-minimum(compare-key-level(previous-key, previous-level, slot.key, slot.level), 0)
+            back 'Leaf slots are not strictly ascending by unique (key, level)'
+
+    case and(has-upper-bound, is-minimum(compare-bytes-lex(end-key-result.key, upper-bound-key), 0))
+      back 'Leaf slot key exceeds inherited cross-subtree upper-bound'
+
+    save has-previous, true
+    save previous-key, slot.key
+    save previous-level, slot.level
+    save previous-was-key-run, slot.is-key-run
+    save previous-run-end, end-key-result.key
+    save index, add(index, 1)
+
+  back ''
+
+# Decode an AoS fixed-stride Leaf Directory node (§5.2).
+task decode-aos-leaf-node, mark private
+  take node-bytes, like bytes
+  take header, like rack-header
+  take expected-count, like number
+  like rack-leaf-node-result
+
+  firm key-bytes, header.key-bytes
+  firm stride, add(key-bytes, 40)
+  firm total-bytes, bytes-length(node-bytes)
+
+  case or(is-equal(total-bytes, 0), not(is-aligned-safe(total-bytes, stride)))
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'AoS leaf byte length is not a positive multiple of slot stride'
+
+  firm count, divide(total-bytes, stride)
+
+  case is-unequal(count, expected-count)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'AoS leaf entry count does not match expected count'
+
+  flex entries, like list, like rack-leaf-entry
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm base, multiply(index, stride)
+    firm key, bytes-slice(node-bytes, base, add(base, key-bytes))
+    firm secondary-key, read-u64-le(node-bytes, add(base, key-bytes))
+    firm level, read-u8(node-bytes, add(base, add(key-bytes, 8)))
+    firm payload-kind, read-u8(node-bytes, add(base, add(key-bytes, 9)))
+    firm flags-raw, read-u16-le(node-bytes, add(base, add(key-bytes, 10)))
+    firm error-or-metadata, read-u32-le(node-bytes, add(base, add(key-bytes, 12)))
+    firm payload-offset, read-u64-le(node-bytes, add(base, add(key-bytes, 16)))
+    firm payload-length, read-u64-le(node-bytes, add(base, add(key-bytes, 24)))
+    firm payload-xxh64, read-u64-le(node-bytes, add(base, add(key-bytes, 32)))
+
+    entries.push
+      make rack-leaf-entry
+        bind key, key
+        bind secondary-key, secondary-key
+        bind level, level
+        bind payload-kind, payload-kind
+        bind flags-raw, flags-raw
+        bind tombstone, is-unequal(bitwise-and(flags-raw, 1), 0)
+        bind has-checksum, is-unequal(bitwise-and(flags-raw, 2), 0)
+        bind is-key-run, is-unequal(bitwise-and(flags-raw, 4), 0)
+        bind user-flags, bitwise-and(unsigned-shift-right(flags-raw, 3), 255)
+        bind error-or-metadata, error-or-metadata
+        bind payload-offset, payload-offset
+        bind payload-length, payload-length
+        bind payload-xxh64, payload-xxh64
+
+    save index, add(index, 1)
+
+  back
+    make rack-leaf-node-result
+      bind valid, true
+      bind leaf
+        make rack-leaf-node
+          bind columnar-soa, false
+          bind present-columns-mask, 0
+          bind zigzag-delta-offsets, false
+          bind entries, entries
+      bind message, ''
+
+# Decode a Columnar SoA Leaf Directory node (§5.3) with checked ZigZag64 delta offset reconstruction.
+task decode-soa-leaf-node, mark private
+  take node-bytes, like bytes
+  take header, like rack-header
+  take expected-count, like number
+  like rack-leaf-node-result
+
+  firm total-bytes, bytes-length(node-bytes)
+
+  case is-below(total-bytes, 8)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'Truncated SoA leaf header (< 8 bytes)'
+
+  firm entry-count, read-u32-le(node-bytes, 0)
+  firm present-mask, read-u32-le(node-bytes, 4)
+
+  case is-below(entry-count, 1)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'SoA leaf entry-count must be >= 1'
+
+  case is-unequal(entry-count, expected-count)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'SoA leaf entry-count does not match expected count'
+
+  # Reserved bits 3..31 of present-columns-mask MUST be 0.
+  case is-unequal(unsigned-shift-right(present-mask, 3), 0)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'Non-zero reserved bits in SoA present-columns-mask'
+
+  firm has-secondary-key, is-unequal(bitwise-and(present-mask, 1), 0)
+  firm has-slot-checksums, is-unequal(bitwise-and(present-mask, 2), 0)
+  firm zigzag-delta-offsets, is-unequal(bitwise-and(present-mask, 4), 0)
+
+  case is-unequal(has-secondary-key, header.flags.has-secondary-key)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'SoA has-secondary-key bit does not match header'
+
+  case is-unequal(has-slot-checksums, header.flags.has-slot-checksums)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'SoA has-slot-checksums bit does not match header'
+
+  firm key-bytes, header.key-bytes
+  flex per-entry-bytes, add(key-bytes, 24)
+
+  case has-secondary-key
+    save per-entry-bytes, add(per-entry-bytes, 8)
+
+  case has-slot-checksums
+    save per-entry-bytes, add(per-entry-bytes, 8)
+
+  firm expected-bytes, add(8, multiply(entry-count, per-entry-bytes))
+
+  case is-unequal(total-bytes, expected-bytes)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, 'SoA leaf byte length does not match exact column layout'
+
+  firm keys-start, 8
+  firm levels-start, add(keys-start, multiply(entry-count, key-bytes))
+  firm kinds-start, add(levels-start, entry-count)
+  firm flags-start, add(kinds-start, entry-count)
+  firm meta-start, add(flags-start, multiply(entry-count, 2))
+  firm offsets-start, add(meta-start, multiply(entry-count, 4))
+  firm lengths-start, add(offsets-start, multiply(entry-count, 8))
+  flex next-column-start, add(lengths-start, multiply(entry-count, 8))
+  flex secondary-start, next-column-start
+
+  case has-secondary-key
+    save next-column-start, add(next-column-start, multiply(entry-count, 8))
+
+  firm checksums-start, next-column-start
+  firm file-length, word-64-to-safe-number(header.file-byte-length)
+
+  flex entries, like list, like rack-leaf-entry
+    make list
+
+  flex seen-non-tombstone, false
+  flex previous-offset, make-word-64(0, 0)
+  flex index, 0
+
+  walk case, is-below(index, entry-count)
+    firm key-start, add(keys-start, multiply(index, key-bytes))
+    firm key, bytes-slice(node-bytes, key-start, add(key-start, key-bytes))
+    firm level, read-u8(node-bytes, add(levels-start, index))
+    firm payload-kind, read-u8(node-bytes, add(kinds-start, index))
+    firm flags-raw, read-u16-le(node-bytes, add(flags-start, multiply(index, 2)))
+    firm error-or-metadata, read-u32-le(node-bytes, add(meta-start, multiply(index, 4)))
+    firm wire-offset, read-u64-le(node-bytes, add(offsets-start, multiply(index, 8)))
+    firm payload-length, read-u64-le(node-bytes, add(lengths-start, multiply(index, 8)))
+
+    firm tombstone, is-unequal(bitwise-and(flags-raw, 1), 0)
+    firm has-checksum, is-unequal(bitwise-and(flags-raw, 2), 0)
+    firm is-key-run, is-unequal(bitwise-and(flags-raw, 4), 0)
+    firm user-flags, bitwise-and(unsigned-shift-right(flags-raw, 3), 255)
+
+    flex resolved-offset, wire-offset
+
+    case zigzag-delta-offsets
+      fork
+        case tombstone
+          # Tombstone MUST store wire value 0 when zigzag-delta-offsets == 1.
+          case or(is-unequal(wire-offset.high, 0), is-unequal(wire-offset.low, 0))
+            back
+              make rack-leaf-node-result
+                bind valid, false
+                bind leaf, make-empty-leaf-node()
+                bind message, 'SoA tombstone wire offset must be 0 under zigzag-delta-offsets'
+          save resolved-offset, make-word-64(0, 0)
+        case not(seen-non-tombstone)
+          firm first-safe, word-64-to-safe-number(wire-offset)
+
+          case or(is-below(first-safe, 0), is-above(first-safe, file-length))
+            back
+              make rack-leaf-node-result
+                bind valid, false
+                bind leaf, make-empty-leaf-node()
+                bind message, 'SoA first non-tombstone offset out of file bounds'
+
+          save resolved-offset, wire-offset
+          save previous-offset, wire-offset
+          save seen-non-tombstone, true
+        miss
+          firm decoded-delta, zigzag-decode-64(wire-offset)
+          firm is-negative, is-equal(unsigned-shift-right(decoded-delta.high, 31), 1)
+          flex candidate, make-word-64(0, 0)
+
+          fork
+            case is-negative
+              firm magnitude, word-64-subtract(make-word-64(0, 0), decoded-delta)
+
+              case is-above(word-64-compare(magnitude, previous-offset), 0)
+                back
+                  make rack-leaf-node-result
+                    bind valid, false
+                    bind leaf, make-empty-leaf-node()
+                    bind message, 'SoA ZigZag64 delta underflows below 0'
+
+              save candidate, word-64-subtract(previous-offset, magnitude)
+            miss
+              firm summed, word-64-add(previous-offset, decoded-delta)
+
+              case is-below(word-64-compare(summed, previous-offset), 0)
+                back
+                  make rack-leaf-node-result
+                    bind valid, false
+                    bind leaf, make-empty-leaf-node()
+                    bind message, 'SoA ZigZag64 delta overflows u64'
+
+              save candidate, summed
+
+          firm candidate-safe, word-64-to-safe-number(candidate)
+
+          case or(is-below(candidate-safe, 0), is-above(candidate-safe, file-length))
+            back
+              make rack-leaf-node-result
+                bind valid, false
+                bind leaf, make-empty-leaf-node()
+                bind message, 'SoA ZigZag64 reconstructed offset exceeds file-byte-length'
+
+          save resolved-offset, candidate
+          save previous-offset, candidate
+
+    flex secondary-key, make-word-64(0, 0)
+
+    case has-secondary-key
+      save secondary-key, read-u64-le(node-bytes, add(secondary-start, multiply(index, 8)))
+
+    flex payload-xxh64, make-word-64(0, 0)
+
+    case has-slot-checksums
+      save payload-xxh64, read-u64-le(node-bytes, add(checksums-start, multiply(index, 8)))
+
+    entries.push
+      make rack-leaf-entry
+        bind key, key
+        bind secondary-key, secondary-key
+        bind level, level
+        bind payload-kind, payload-kind
+        bind flags-raw, flags-raw
+        bind tombstone, tombstone
+        bind has-checksum, has-checksum
+        bind is-key-run, is-key-run
+        bind user-flags, user-flags
+        bind error-or-metadata, error-or-metadata
+        bind payload-offset, resolved-offset
+        bind payload-length, payload-length
+        bind payload-xxh64, payload-xxh64
+
+    save index, add(index, 1)
+
+  back
+    make rack-leaf-node-result
+      bind valid, true
+      bind leaf
+        make rack-leaf-node
+          bind columnar-soa, true
+          bind present-columns-mask, present-mask
+          bind zigzag-delta-offsets, zigzag-delta-offsets
+          bind entries, entries
+      bind message, ''
+
+# O(N log N) bottom-up merge sort for `[start, end-exclusive)` byte spans.
+task sort-spans-ascending, mark private
+  take spans, like list, like rack-span
+  like list, like rack-span
+
+  firm total, spans.length
+
+  case is-maximum(total, 1)
+    back spans
+
+  flex source, like list, like rack-span
+    make list
+
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, total)
+    source.push(spans.get(copy-index))
+    save copy-index, add(copy-index, 1)
+
+  flex width, 1
+
+  walk case, is-below(width, total)
+    flex merged, like list, like rack-span
+      make list
+
+    flex left-start, 0
+
+    walk case, is-below(left-start, total)
+      flex mid, add(left-start, width)
+
+      case is-above(mid, total)
+        save mid, total
+
+      flex right-end, add(mid, width)
+
+      case is-above(right-end, total)
+        save right-end, total
+
+      flex left-cursor, left-start
+      flex right-cursor, mid
+
+      walk case, and(is-below(left-cursor, mid), is-below(right-cursor, right-end))
+        firm left-item, source.get(left-cursor)
+        firm right-item, source.get(right-cursor)
+        firm left-comes-first, or(is-below(left-item.start, right-item.start), and(is-equal(left-item.start, right-item.start), is-maximum(left-item.end-exclusive, right-item.end-exclusive)))
+
+        fork
+          case left-comes-first
+            merged.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            merged.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, mid)
+        merged.push(source.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        merged.push(source.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, add(left-start, multiply(width, 2))
+
+    save source, merged
+    save width, multiply(width, 2)
+
+  back source
+
+# Decode and verify the Per-Leaf Split-Block Bloom Filter Section (§5.4).
+task decode-bloom-section, mark private
+  take section-bytes, like bytes
+  take key-bytes, like number
+  like rack-bloom-parse-result
+
+  firm total-length, bytes-length(section-bytes)
+
+  case or(is-below(total-length, 16), is-above(total-length, rack-maximum-leaf-bloom-section-bytes()))
+    back
+      make rack-bloom-parse-result
+        bind valid, false
+        bind section, make-empty-bloom-section()
+        bind message, 'Bloom section length out of bounds'
+
+  firm entry-count, read-u32-le(section-bytes, 0)
+  firm reserved-header, read-u32-le(section-bytes, 4)
+
+  case is-below(entry-count, 1)
+    back
+      make rack-bloom-parse-result
+        bind valid, false
+        bind section, make-empty-bloom-section()
+        bind message, 'Bloom section entry-count must be >= 1'
+
+  case is-unequal(reserved-header, 0)
+    back
+      make rack-bloom-parse-result
+        bind valid, false
+        bind section, make-empty-bloom-section()
+        bind message, 'Bloom section reserved header u32 must be 0'
+
+  firm descriptor-stride, add(key-bytes, 12)
+  firm table-end, add(8, multiply(entry-count, descriptor-stride))
+  firm body-limit, subtract(total-length, 8)
+
+  case is-above(table-end, body-limit)
+    back
+      make rack-bloom-parse-result
+        bind valid, false
+        bind section, make-empty-bloom-section()
+        bind message, 'Bloom descriptor table overflows section length'
+
+  # Verify trailing section-xxh64 over bytes 0..(length - 8) BEFORE trusting any descriptor.
+  firm stored-checksum, read-u64-le(section-bytes, body-limit)
+  firm computed-checksum, compute-xxh64(bytes-slice(section-bytes, 0, body-limit))
+
+  case not(word-64-equal(stored-checksum, computed-checksum))
+    back
+      make rack-bloom-parse-result
+        bind valid, false
+        bind section, make-empty-bloom-section()
+        bind message, 'Bloom section trailing XXH64 mismatch'
+
+  flex descriptors, like list, like rack-bloom-descriptor
+    make list
+
+  flex active-spans, like list, like rack-span
+    make list
+
+  flex index, 0
+  flex has-previous, false
+  flex previous-key, allocate(0)
+
+  walk case, is-below(index, entry-count)
+    firm base, add(8, multiply(index, descriptor-stride))
+    firm minimum-key, bytes-slice(section-bytes, base, add(base, key-bytes))
+    firm filter-relative-offset, read-u32-le(section-bytes, add(base, key-bytes))
+    firm bloom-byte-length, read-u32-le(section-bytes, add(base, add(key-bytes, 4)))
+    firm hash-count, read-u8(section-bytes, add(base, add(key-bytes, 8)))
+
+    case not(are-bytes-zero(section-bytes, add(base, add(key-bytes, 9)), 3))
+      back
+        make rack-bloom-parse-result
+          bind valid, false
+          bind section, make-empty-bloom-section()
+          bind message, 'Non-zero reserved bytes in bloom descriptor'
+
+    case has-previous
+      case is-minimum(compare-bytes-lex(previous-key, minimum-key), 0)
+        back
+          make rack-bloom-parse-result
+            bind valid, false
+            bind section, make-empty-bloom-section()
+            bind message, 'Bloom descriptors are not strictly ascending by minimum-key'
+
+    firm is-disabled, and(is-equal(bloom-byte-length, 0), and(is-equal(hash-count, 0), is-equal(filter-relative-offset, 0)))
+
+    fork
+      case is-disabled
+        descriptors.push
+          make rack-bloom-descriptor
+            bind minimum-key, minimum-key
+            bind filter-relative-offset, 0
+            bind bloom-byte-length, 0
+            bind hash-count, 0
+            bind disabled, true
+            bind filter-bytes, allocate(0)
+      miss
+        case or(is-equal(bloom-byte-length, 0), or(not(is-aligned-safe(bloom-byte-length, 32)), is-above(bloom-byte-length, rack-maximum-leaf-bloom-bytes())))
+          back
+            make rack-bloom-parse-result
+              bind valid, false
+              bind section, make-empty-bloom-section()
+              bind message, 'Invalid bloom-byte-length (must be positive multiple of 32 <= 64 KiB)'
+
+        case or(is-below(hash-count, 1), is-above(hash-count, 8))
+          back
+            make rack-bloom-parse-result
+              bind valid, false
+              bind section, make-empty-bloom-section()
+              bind message, 'Invalid bloom hash-count (must be 1..=8)'
+
+        case or(is-below(filter-relative-offset, table-end), is-above(add(filter-relative-offset, bloom-byte-length), body-limit))
+          back
+            make rack-bloom-parse-result
+              bind valid, false
+              bind section, make-empty-bloom-section()
+              bind message, 'Bloom filter body escapes valid body region'
+
+        firm filter-bytes, bytes-slice(section-bytes, filter-relative-offset, add(filter-relative-offset, bloom-byte-length))
+
+        active-spans.push
+          make rack-span
+            bind start, filter-relative-offset
+            bind end-exclusive, add(filter-relative-offset, bloom-byte-length)
+
+        descriptors.push
+          make rack-bloom-descriptor
+            bind minimum-key, minimum-key
+            bind filter-relative-offset, filter-relative-offset
+            bind bloom-byte-length, bloom-byte-length
+            bind hash-count, hash-count
+            bind disabled, false
+            bind filter-bytes, filter-bytes
+
+    save has-previous, true
+    save previous-key, minimum-key
+    save index, add(index, 1)
+
+  # Verify all active Bloom filter body slices are strictly disjoint (`O(M log M)`).
+  firm sorted-spans, sort-spans-ascending(active-spans)
+  flex span-index, 1
+
+  walk case, is-below(span-index, sorted-spans.length)
+    firm previous-span, sorted-spans.get(subtract(span-index, 1))
+    firm current-span, sorted-spans.get(span-index)
+
+    case is-above(previous-span.end-exclusive, current-span.start)
+      back
+        make rack-bloom-parse-result
+          bind valid, false
+          bind section, make-empty-bloom-section()
+          bind message, 'Bloom filter body slices overlap'
+
+    save span-index, add(span-index, 1)
+
+  back
+    make rack-bloom-parse-result
+      bind valid, true
+      bind section
+        make rack-bloom-section
+          bind descriptors, descriptors
+          bind section-xxh64, stored-checksum
+      bind message, ''
+
+# Fetch, checksum-verify, and optionally Zstd-decompress a child node by pointer.
+task read-child-node-bytes, mark private
+  take raw-file, like bytes
+  take pointer-entry, like rack-pointer-entry
+  like rack-payload-read-result
+
+  firm child-offset, word-64-to-safe-number(pointer-entry.child-offset)
+  firm stored, bytes-slice(raw-file, child-offset, add(child-offset, pointer-entry.child-compressed-length))
+  firm computed, compute-xxh64(stored)
+
+  case not(word-64-equal(computed, pointer-entry.child-xxh64))
+    back
+      make rack-payload-read-result
+        bind valid, false
+        bind payload, allocate(0)
+        bind message, 'Child directory node XXH64 mismatch'
+
+  case not(pointer-entry.child-zstd)
+    back
+      make rack-payload-read-result
+        bind valid, true
+        bind payload, stored
+        bind message, ''
+
+  firm decoded, decompress-zstd-exact(stored, pointer-entry.child-uncompressed-length, rack-maximum-node-bytes())
+
+  case not(decoded.valid)
+    back
+      make rack-payload-read-result
+        bind valid, false
+        bind payload, allocate(0)
+        bind message, decoded.message
+
+  back
+    make rack-payload-read-result
+      bind valid, true
+      bind payload, decoded.payload
+      bind message, ''
+
+# Decode a leaf node from its pointer with full checksum, Zstd, and SoA/AoS checks.
+task decode-leaf-from-pointer, mark private
+  take raw-file, like bytes
+  take header, like rack-header
+  take pointer-entry, like rack-pointer-entry
+  like rack-leaf-node-result
+
+  firm node-read, read-child-node-bytes(raw-file, pointer-entry)
+
+  case not(node-read.valid)
+    back
+      make rack-leaf-node-result
+        bind valid, false
+        bind leaf, make-empty-leaf-node()
+        bind message, node-read.message
+
+  fork
+    case header.flags.leaf-columnar-soa
+      back decode-soa-leaf-node(node-read.payload, header, pointer-entry.child-entry-count)
+    miss
+      back decode-aos-leaf-node(node-read.payload, header, pointer-entry.child-entry-count)
+
+# Recursively validate all L2 internal nodes and Leaf nodes with inherited upper-bound checks.
+task audit-subtree, mark private
+  take raw-file, like bytes
+  take header, like rack-header
+  take pointers, like list, like rack-pointer-entry
+  take child-is-leaf, like boolean
+  take has-upper-bound, like boolean
+  take upper-bound-key, like bytes
+  like rack-tree-audit-result
+
+  flex leaf-minimum-keys, like list, like bytes
+    make list
+
+  flex leaf-has-key-run, like list, like boolean
+    make list
+
+  flex total-slots, 0
+  flex index, 0
+
+  walk case, is-below(index, pointers.length)
+    firm pointer-entry, pointers.get(index)
+    flex child-has-upper, has-upper-bound
+    flex child-upper-key, upper-bound-key
+
+    case is-below(add(index, 1), pointers.length)
+      save child-has-upper, true
+      save child-upper-key, pointers.get(add(index, 1)).minimum-key
+
+    fork
+      case child-is-leaf
+        firm leaf-decoded, decode-leaf-from-pointer(raw-file, header, pointer-entry)
+
+        case not(leaf-decoded.valid)
+          back
+            make rack-tree-audit-result
+              bind valid, false
+              bind total-slots, 0
+              bind leaf-minimum-keys, leaf-minimum-keys
+              bind leaf-has-key-run, leaf-has-key-run
+              bind message, leaf-decoded.message
+
+        firm leaf-error, validate-leaf-entries(leaf-decoded.leaf.entries, header, raw-file, true, pointer-entry.minimum-key, child-has-upper, child-upper-key)
+
+        case is-unequal(leaf-error, '')
+          back
+            make rack-tree-audit-result
+              bind valid, false
+              bind total-slots, 0
+              bind leaf-minimum-keys, leaf-minimum-keys
+              bind leaf-has-key-run, leaf-has-key-run
+              bind message, leaf-error
+
+        flex contains-run, false
+
+        walk leaf-decoded.leaf.entries
+          take slot-entry
+
+          case slot-entry.is-key-run
+            save contains-run, true
+
+        leaf-minimum-keys.push(pointer-entry.minimum-key)
+        leaf-has-key-run.push(contains-run)
+        save total-slots, add(total-slots, leaf-decoded.leaf.entries.length)
+      miss
+        firm l2-read, read-child-node-bytes(raw-file, pointer-entry)
+
+        case not(l2-read.valid)
+          back
+            make rack-tree-audit-result
+              bind valid, false
+              bind total-slots, 0
+              bind leaf-minimum-keys, leaf-minimum-keys
+              bind leaf-has-key-run, leaf-has-key-run
+              bind message, l2-read.message
+
+        firm l2-decoded, decode-pointer-node(l2-read.payload, header, pointer-entry.child-entry-count)
+
+        case not(l2-decoded.valid)
+          back
+            make rack-tree-audit-result
+              bind valid, false
+              bind total-slots, 0
+              bind leaf-minimum-keys, leaf-minimum-keys
+              bind leaf-has-key-run, leaf-has-key-run
+              bind message, l2-decoded.message
+
+        case not(bytes-equals(l2-decoded.pointers.get(0).minimum-key, pointer-entry.minimum-key))
+          back
+            make rack-tree-audit-result
+              bind valid, false
+              bind total-slots, 0
+              bind leaf-minimum-keys, leaf-minimum-keys
+              bind leaf-has-key-run, leaf-has-key-run
+              bind message, 'Level-2 internal node first minimum-key does not match root pointer'
+
+        firm sub-audit, audit-subtree(raw-file, header, l2-decoded.pointers, true, child-has-upper, child-upper-key)
+
+        case not(sub-audit.valid)
+          back sub-audit
+
+        save total-slots, add(total-slots, sub-audit.total-slots)
+
+        flex copy-index, 0
+
+        walk case, is-below(copy-index, sub-audit.leaf-minimum-keys.length)
+          leaf-minimum-keys.push(sub-audit.leaf-minimum-keys.get(copy-index))
+          leaf-has-key-run.push(sub-audit.leaf-has-key-run.get(copy-index))
+          save copy-index, add(copy-index, 1)
+
+    save index, add(index, 1)
+
+  back
+    make rack-tree-audit-result
+      bind valid, true
+      bind total-slots, total-slots
+      bind leaf-minimum-keys, leaf-minimum-keys
+      bind leaf-has-key-run, leaf-has-key-run
+      bind message, ''
+
+# Fail-closed decoder and structural validator for a full `.rack` v1 buffer.
+task decode-rack
+  take data, like bytes
+  like rack-decode-result
+
+  firm parsed-header, decode-rack-header(data)
+
+  case not(parsed-header.valid)
+    back
+      make rack-decode-result
+        bind valid, false
+        bind document, make-empty-rack-document()
+        bind message, parsed-header.message
+
+  firm header, parsed-header.header
+  firm declared-file-length, word-64-to-safe-number(header.file-byte-length)
+
+  case is-unequal(declared-file-length, bytes-length(data))
+    back
+      make rack-decode-result
+        bind valid, false
+        bind document, make-empty-rack-document()
+        bind message, 'RACK file-byte-length does not equal actual buffer byte length'
+
+  firm root-stored, bytes-slice(data, 128, add(128, header.root-directory-compressed-length))
+  firm computed-root-checksum, compute-xxh64(root-stored)
+
+  case not(word-64-equal(computed-root-checksum, header.root-directory-xxh64))
+    back
+      make rack-decode-result
+        bind valid, false
+        bind document, make-empty-rack-document()
+        bind message, 'RACK root-directory-xxh64 mismatch'
+
+  firm safe-slots, word-64-to-safe-number(header.slot-count)
+
+  flex root-pointers, like list, like rack-pointer-entry
+    make list
+
+  # Empty container (`slot-count == 0`): already validated by `decode-rack-header`.
+  case is-equal(safe-slots, 0)
+    back
+      make rack-decode-result
+        bind valid, true
+        bind document
+          make rack-document
+            bind header, header
+            bind raw-bytes, data
+            bind root-pointers, root-pointers
+            bind root-leaf, make-empty-leaf-node()
+            bind has-bloom-section, false
+            bind bloom-section, make-empty-bloom-section()
+        bind message, ''
+
+  flex root-bytes, root-stored
+
+  case header.flags.root-directory-zstd
+    firm decoded-root, decompress-zstd-exact(root-stored, header.root-directory-uncompressed-length, rack-maximum-root-directory-bytes())
+
+    case not(decoded-root.valid)
+      back
+        make rack-decode-result
+          bind valid, false
+          bind document, make-empty-rack-document()
+          bind message, decoded-root.message
+
+    save root-bytes, decoded-root.payload
+
+  flex root-leaf, make-empty-leaf-node()
+  flex bloom-section, make-empty-bloom-section()
+
+  fork
+    case is-equal(header.directory-levels, 1)
+      flex leaf-result
+        make rack-leaf-node-result
+          bind valid, false
+          bind leaf, make-empty-leaf-node()
+          bind message, ''
+
+      fork
+        case header.flags.leaf-columnar-soa
+          save leaf-result, decode-soa-leaf-node(root-bytes, header, safe-slots)
+        miss
+          save leaf-result, decode-aos-leaf-node(root-bytes, header, safe-slots)
+
+      case not(leaf-result.valid)
+        back
+          make rack-decode-result
+            bind valid, false
+            bind document, make-empty-rack-document()
+            bind message, leaf-result.message
+
+      firm root-leaf-error, validate-leaf-entries(leaf-result.leaf.entries, header, data, false, allocate(0), false, allocate(0))
+
+      case is-unequal(root-leaf-error, '')
+        back
+          make rack-decode-result
+            bind valid, false
+            bind document, make-empty-rack-document()
+            bind message, root-leaf-error
+
+      save root-leaf, leaf-result.leaf
+    miss
+      firm pointer-decoded, decode-pointer-node(root-bytes, header, 0)
+
+      case not(pointer-decoded.valid)
+        back
+          make rack-decode-result
+            bind valid, false
+            bind document, make-empty-rack-document()
+            bind message, pointer-decoded.message
+
+      save root-pointers, pointer-decoded.pointers
+
+      firm child-is-leaf, is-equal(header.directory-levels, 2)
+      firm tree-audit, audit-subtree(data, header, root-pointers, child-is-leaf, false, allocate(0))
+
+      case not(tree-audit.valid)
+        back
+          make rack-decode-result
+            bind valid, false
+            bind document, make-empty-rack-document()
+            bind message, tree-audit.message
+
+      case is-unequal(tree-audit.total-slots, safe-slots)
+        back
+          make rack-decode-result
+            bind valid, false
+            bind document, make-empty-rack-document()
+            bind message, 'Sum of leaf entries does not match header slot-count'
+
+      case header.flags.has-leaf-blooms
+        firm bloom-offset, word-64-to-safe-number(header.leaf-bloom-offset)
+        firm bloom-length, word-64-to-safe-number(header.leaf-bloom-length)
+        firm bloom-slice, bytes-slice(data, bloom-offset, add(bloom-offset, bloom-length))
+        firm parsed-bloom, decode-bloom-section(bloom-slice, header.key-bytes)
+
+        case not(parsed-bloom.valid)
+          back
+            make rack-decode-result
+              bind valid, false
+              bind document, make-empty-rack-document()
+              bind message, parsed-bloom.message
+
+        # Enforce 1-to-1 correspondence between Bloom descriptors and every Leaf minimum-key (§5.4).
+        case is-unequal(parsed-bloom.section.descriptors.length, tree-audit.leaf-minimum-keys.length)
+          back
+            make rack-decode-result
+              bind valid, false
+              bind document, make-empty-rack-document()
+              bind message, 'Bloom descriptor count does not match total leaf count'
+
+        flex bloom-index, 0
+
+        walk case, is-below(bloom-index, parsed-bloom.section.descriptors.length)
+          firm descriptor, parsed-bloom.section.descriptors.get(bloom-index)
+          firm expected-key, tree-audit.leaf-minimum-keys.get(bloom-index)
+          firm leaf-has-run, tree-audit.leaf-has-key-run.get(bloom-index)
+
+          case not(bytes-equals(descriptor.minimum-key, expected-key))
+            back
+              make rack-decode-result
+                bind valid, false
+                bind document, make-empty-rack-document()
+                bind message, 'Bloom descriptor minimum-key does not match leaf minimum-key'
+
+          case and(leaf-has-run, not(descriptor.disabled))
+            back
+              make rack-decode-result
+                bind valid, false
+                bind document, make-empty-rack-document()
+                bind message, 'Leaf with is-key-run must use disabled-leaf Bloom sentinel'
+
+          save bloom-index, add(bloom-index, 1)
+
+        save bloom-section, parsed-bloom.section
+
+  back
+    make rack-decode-result
+      bind valid, true
+      bind document
+        make rack-document
+          bind header, header
+          bind raw-bytes, data
+          bind root-pointers, root-pointers
+          bind root-leaf, root-leaf
+          bind has-bloom-section, header.flags.has-leaf-blooms
+          bind bloom-section, bloom-section
+      bind message, ''
+
+# ---- Binary Search & Payload Extraction Helpers ----
+
+# Return the largest index `i` with `pointers[i].minimum-key <= target-key`, or `-1` if `target-key < pointers[0].minimum-key`.
+task find-pointer-index, mark private
+  take pointers, like list, like rack-pointer-entry
+  take target-key, like bytes
+  like number
+
+  case is-equal(pointers.length, 0)
+    back -1
+
+  case is-below(compare-bytes-lex(target-key, pointers.get(0).minimum-key), 0)
+    back -1
+
+  flex low, 0
+  flex high, subtract(pointers.length, 1)
+  flex best, 0
+
+  walk case, is-maximum(low, high)
+    firm middle, add(low, divide(subtract(high, low), 2))
+    firm comparison, compare-bytes-lex(pointers.get(middle).minimum-key, target-key)
+
+    fork
+      case is-maximum(comparison, 0)
+        save best, middle
+        save low, add(middle, 1)
+      miss
+        save high, subtract(middle, 1)
+
+  back best
+
+# Binary search Per-Leaf Bloom descriptor table by `leaf-minimum-key`; returns index or `-1`.
+task find-bloom-descriptor-index, mark private
+  take descriptors, like list, like rack-bloom-descriptor
+  take leaf-minimum-key, like bytes
+  like number
+
+  flex low, 0
+  flex high, subtract(descriptors.length, 1)
+
+  walk case, is-maximum(low, high)
+    firm middle, add(low, divide(subtract(high, low), 2))
+    firm comparison, compare-bytes-lex(descriptors.get(middle).minimum-key, leaf-minimum-key)
+
+    fork
+      case is-equal(comparison, 0)
+        back middle
+      case is-below(comparison, 0)
+        save low, add(middle, 1)
+      miss
+        save high, subtract(middle, 1)
+
+  back -1
+
+# Binary search `lower_bound(entries, (target-key, 0))` inside a decoded leaf.
+task lower-bound-leaf-key, mark private
+  take entries, like list, like rack-leaf-entry
+  take target-key, like bytes
+  like number
+
+  flex low, 0
+  flex high, entries.length
+
+  walk case, is-below(low, high)
+    firm middle, add(low, divide(subtract(high, low), 2))
+    firm comparison, compare-bytes-lex(entries.get(middle).key, target-key)
+
+    fork
+      case is-below(comparison, 0)
+        save low, add(middle, 1)
+      miss
+        save high, middle
+
+  back low
+
+# Extract, checksum-verify, and (for `payload-kind == 3`) decompress a slot's payload.
+task read-verified-slot-payload, mark private
+  take raw-file, like bytes
+  take slot, like rack-leaf-entry
+  like rack-payload-read-result
+
+  case slot.tombstone
+    back
+      make rack-payload-read-result
+        bind valid, true
+        bind payload, allocate(0)
+        bind message, ''
+
+  firm offset, word-64-to-safe-number(slot.payload-offset)
+  firm length, word-64-to-safe-number(slot.payload-length)
+  flex stored, allocate(0)
+
+  case is-above(length, 0)
+    save stored, bytes-slice(raw-file, offset, add(offset, length))
+
+  case slot.has-checksum
+    firm computed, compute-xxh64(stored)
+
+    case not(word-64-equal(computed, slot.payload-xxh64))
+      back
+        make rack-payload-read-result
+          bind valid, false
+          bind payload, allocate(0)
+          bind message, 'Slot payload XXH64 mismatch'
+
+  case is-equal(slot.payload-kind, 3)
+    firm expected-uncompressed, word-64-to-safe-number(read-u64-le(stored, 0))
+    firm frame-bytes, bytes-slice(stored, 8, length)
+    firm decompressed, decompress-zstd-exact(frame-bytes, expected-uncompressed, rack-maximum-payload-uncompressed-bytes())
+
+    case not(decompressed.valid)
+      back
+        make rack-payload-read-result
+          bind valid, false
+          bind payload, allocate(0)
+          bind message, decompressed.message
+
+    back
+      make rack-payload-read-result
+        bind valid, true
+        bind payload, decompressed.payload
+        bind message, ''
+
+  back
+    make rack-payload-read-result
+      bind valid, true
+      bind payload, stored
+      bind message, ''
+
+# Check whether Per-Leaf Bloom definitively rejects `target-key` for `leaf-minimum-key`.
+task check-leaf-bloom-allows, mark private
+  take document, like rack-document
+  take leaf-minimum-key, like bytes
+  take target-key, like bytes
+  like boolean
+
+  case not(document.has-bloom-section)
+    back true
+
+  firm descriptor-index, find-bloom-descriptor-index(document.bloom-section.descriptors, leaf-minimum-key)
+
+  case is-below(descriptor-index, 0)
+    back true
+
+  firm descriptor, document.bloom-section.descriptors.get(descriptor-index)
+
+  case descriptor.disabled
+    back true
+
+  firm bloom-filter
+    make split-block-bloom
+      bind hash-count, descriptor.hash-count
+      bind blocks, descriptor.filter-bytes
+
+  back split-block-bloom-contains(bloom-filter, target-key)
+
+# Locate the leaf pointer covering `target-key` for 2-level and 3-level trees.
+task locate-leaf-pointer, mark private
+  take document, like rack-document
+  take target-key, like bytes
+  like rack-pointer-node-result
+
+  flex result-list, like list, like rack-pointer-entry
+    make list
+
+  firm root-index, find-pointer-index(document.root-pointers, target-key)
+
+  case is-below(root-index, 0)
+    back
+      make rack-pointer-node-result
+        bind valid, true
+        bind pointers, result-list
+        bind message, ''
+
+  firm root-pointer, document.root-pointers.get(root-index)
+
+  case is-equal(document.header.directory-levels, 2)
+    result-list.push(root-pointer)
+
+    back
+      make rack-pointer-node-result
+        bind valid, true
+        bind pointers, result-list
+        bind message, ''
+
+  firm l2-read, read-child-node-bytes(document.raw-bytes, root-pointer)
+
+  case not(l2-read.valid)
+    back
+      make rack-pointer-node-result
+        bind valid, false
+        bind pointers, result-list
+        bind message, l2-read.message
+
+  firm l2-decoded, decode-pointer-node(l2-read.payload, document.header, root-pointer.child-entry-count)
+
+  case not(l2-decoded.valid)
+    back
+      make rack-pointer-node-result
+        bind valid, false
+        bind pointers, result-list
+        bind message, l2-decoded.message
+
+  firm leaf-index, find-pointer-index(l2-decoded.pointers, target-key)
+
+  case is-below(leaf-index, 0)
+    back
+      make rack-pointer-node-result
+        bind valid, true
+        bind pointers, result-list
+        bind message, ''
+
+  result-list.push(l2-decoded.pointers.get(leaf-index))
+
+  back
+    make rack-pointer-node-result
+      bind valid, true
+      bind pointers, result-list
+      bind message, ''
+
+# ---- Point Lookup, Key-Run Scan & Ordered Range Scan (`rack.md` Section 6.1 & 6.2) ----
+
+# Exact `(key, level)` point lookup with Per-Leaf Bloom negative short-circuit,
+# `is-key-run` interval resolution, tombstone awareness, and payload XXH64 verification.
+task rack-get
+  take document, like rack-document
+  take target-key, like bytes
+  take target-level, like number
+  like rack-lookup-result
+
+  case is-unequal(bytes-length(target-key), document.header.key-bytes)
+    back
+      make rack-lookup-result
+        bind valid, false
+        bind found, false
+        bind bloom-rejected, false
+        bind entry, make-empty-leaf-entry()
+        bind payload, allocate(0)
+        bind message, 'Lookup key byte length does not match header key-bytes'
+
+  case is-equal(word-64-to-safe-number(document.header.slot-count), 0)
+    back
+      make rack-lookup-result
+        bind valid, true
+        bind found, false
+        bind bloom-rejected, false
+        bind entry, make-empty-leaf-entry()
+        bind payload, allocate(0)
+        bind message, ''
+
+  flex leaf-entries, document.root-leaf.entries
+
+  case is-above(document.header.directory-levels, 1)
+    firm located, locate-leaf-pointer(document, target-key)
+
+    case not(located.valid)
+      back
+        make rack-lookup-result
+          bind valid, false
+          bind found, false
+          bind bloom-rejected, false
+          bind entry, make-empty-leaf-entry()
+          bind payload, allocate(0)
+          bind message, located.message
+
+    case is-equal(located.pointers.length, 0)
+      back
+        make rack-lookup-result
+          bind valid, true
+          bind found, false
+          bind bloom-rejected, false
+          bind entry, make-empty-leaf-entry()
+          bind payload, allocate(0)
+          bind message, ''
+
+    firm leaf-pointer, located.pointers.get(0)
+
+    # Zero-leaf-fetch Per-Leaf Bloom negative short-circuit (§5.4).
+    case not(check-leaf-bloom-allows(document, leaf-pointer.minimum-key, target-key))
+      back
+        make rack-lookup-result
+          bind valid, true
+          bind found, false
+          bind bloom-rejected, true
+          bind entry, make-empty-leaf-entry()
+          bind payload, allocate(0)
+          bind message, ''
+
+    firm leaf-decoded, decode-leaf-from-pointer(document.raw-bytes, document.header, leaf-pointer)
+
+    case not(leaf-decoded.valid)
+      back
+        make rack-lookup-result
+          bind valid, false
+          bind found, false
+          bind bloom-rejected, false
+          bind entry, make-empty-leaf-entry()
+          bind payload, allocate(0)
+          bind message, leaf-decoded.message
+
+    save leaf-entries, leaf-decoded.leaf.entries
+
+  firm index, lower-bound-leaf-key(leaf-entries, target-key)
+
+  # Check preceding slot `index - 1` for a covering `is-key-run` interval (`rack.md` §6.1).
+  case is-above(index, 0)
+    firm previous-slot, leaf-entries.get(subtract(index, 1))
+
+    case and(previous-slot.is-key-run, is-equal(previous-slot.level, target-level))
+      firm run-end, compute-slot-end-key(previous-slot.key, true, previous-slot.error-or-metadata)
+
+      case and(run-end.valid, is-minimum(compare-bytes-lex(run-end.key, target-key), 0))
+        firm payload-read, read-verified-slot-payload(document.raw-bytes, previous-slot)
+
+        case not(payload-read.valid)
+          back
+            make rack-lookup-result
+              bind valid, false
+              bind found, false
+              bind bloom-rejected, false
+              bind entry, make-empty-leaf-entry()
+              bind payload, allocate(0)
+              bind message, payload-read.message
+
+        back
+          make rack-lookup-result
+            bind valid, true
+            bind found, true
+            bind bloom-rejected, false
+            bind entry, previous-slot
+            bind payload, payload-read.payload
+            bind message, ''
+
+  # Scan forward from `index` while `slot.key == target-key`.
+  flex cursor, index
+
+  walk case, and(is-below(cursor, leaf-entries.length), bytes-equals(leaf-entries.get(cursor).key, target-key))
+    firm slot, leaf-entries.get(cursor)
+
+    case is-equal(slot.level, target-level)
+      firm payload-read, read-verified-slot-payload(document.raw-bytes, slot)
+
+      case not(payload-read.valid)
+        back
+          make rack-lookup-result
+            bind valid, false
+            bind found, false
+            bind bloom-rejected, false
+            bind entry, make-empty-leaf-entry()
+            bind payload, allocate(0)
+            bind message, payload-read.message
+
+      back
+        make rack-lookup-result
+          bind valid, true
+          bind found, true
+          bind bloom-rejected, false
+          bind entry, slot
+          bind payload, payload-read.payload
+          bind message, ''
+
+    save cursor, add(cursor, 1)
+
+  back
+    make rack-lookup-result
+      bind valid, true
+      bind found, false
+      bind bloom-rejected, false
+      bind entry, make-empty-leaf-entry()
+      bind payload, allocate(0)
+      bind message, ''
+
+# Multi-LOD lookup returning all slots covering `target-key` across all levels,
+# clamping any covering `is-key-run` match to `[target-key ..= target-key]`.
+task rack-scan-key
+  take document, like rack-document
+  take target-key, like bytes
+  like rack-scan-result
+
+  flex matches, like list, like rack-scan-match
+    make list
+
+  case is-unequal(bytes-length(target-key), document.header.key-bytes)
+    back
+      make rack-scan-result
+        bind valid, false
+        bind matches, matches
+        bind message, 'Lookup key byte length does not match header key-bytes'
+
+  case is-equal(word-64-to-safe-number(document.header.slot-count), 0)
+    back
+      make rack-scan-result
+        bind valid, true
+        bind matches, matches
+        bind message, ''
+
+  flex leaf-entries, document.root-leaf.entries
+
+  case is-above(document.header.directory-levels, 1)
+    firm located, locate-leaf-pointer(document, target-key)
+
+    case not(located.valid)
+      back
+        make rack-scan-result
+          bind valid, false
+          bind matches, matches
+          bind message, located.message
+
+    case is-equal(located.pointers.length, 0)
+      back
+        make rack-scan-result
+          bind valid, true
+          bind matches, matches
+          bind message, ''
+
+    firm leaf-pointer, located.pointers.get(0)
+
+    case not(check-leaf-bloom-allows(document, leaf-pointer.minimum-key, target-key))
+      back
+        make rack-scan-result
+          bind valid, true
+          bind matches, matches
+          bind message, ''
+
+    firm leaf-decoded, decode-leaf-from-pointer(document.raw-bytes, document.header, leaf-pointer)
+
+    case not(leaf-decoded.valid)
+      back
+        make rack-scan-result
+          bind valid, false
+          bind matches, matches
+          bind message, leaf-decoded.message
+
+    save leaf-entries, leaf-decoded.leaf.entries
+
+  firm index, lower-bound-leaf-key(leaf-entries, target-key)
+
+  # Check preceding `is-key-run` slot at `index - 1`, clamped strictly to `[target-key ..= target-key]`.
+  case is-above(index, 0)
+    firm previous-slot, leaf-entries.get(subtract(index, 1))
+
+    case previous-slot.is-key-run
+      firm run-end, compute-slot-end-key(previous-slot.key, true, previous-slot.error-or-metadata)
+
+      case and(run-end.valid, is-minimum(compare-bytes-lex(run-end.key, target-key), 0))
+        firm payload-read, read-verified-slot-payload(document.raw-bytes, previous-slot)
+
+        case not(payload-read.valid)
+          back
+            make rack-scan-result
+              bind valid, false
+              bind matches, matches
+              bind message, payload-read.message
+
+        matches.push
+          make rack-scan-match
+            bind entry, previous-slot
+            bind matched-key-start, target-key
+            bind matched-key-end, target-key
+            bind payload, payload-read.payload
+
+  flex cursor, index
+
+  walk case, and(is-below(cursor, leaf-entries.length), bytes-equals(leaf-entries.get(cursor).key, target-key))
+    firm slot, leaf-entries.get(cursor)
+    firm payload-read, read-verified-slot-payload(document.raw-bytes, slot)
+
+    case not(payload-read.valid)
+      back
+        make rack-scan-result
+          bind valid, false
+          bind matches, matches
+          bind message, payload-read.message
+
+    matches.push
+      make rack-scan-match
+        bind entry, slot
+        bind matched-key-start, target-key
+        bind matched-key-end, target-key
+        bind payload, payload-read.payload
+
+    save cursor, add(cursor, 1)
+
+  back
+    make rack-scan-result
+      bind valid, true
+      bind matches, matches
+      bind message, ''
+
+# Helper to scan a single leaf node for `[key-minimum ..= key-maximum]` with exact
+# `is-key-run` clamping (`rack.md` Section 6.2). Returns `true` to keep scanning next leaves.
+task scan-leaf-range-into, mark private
+  take document, like rack-document
+  take leaf-entries, like list, like rack-leaf-entry
+  take key-minimum, like bytes
+  take key-maximum, like bytes
+  take is-starting-leaf, like boolean
+  take matches, like list, like rack-scan-match
+  like text
+
+  flex start-index, 0
+
+  case is-starting-leaf
+    save start-index, lower-bound-leaf-key(leaf-entries, key-minimum)
+
+    case is-above(start-index, 0)
+      firm previous-slot, leaf-entries.get(subtract(start-index, 1))
+
+      case previous-slot.is-key-run
+        firm run-end, compute-slot-end-key(previous-slot.key, true, previous-slot.error-or-metadata)
+
+        case and(run-end.valid, is-minimum(compare-bytes-lex(run-end.key, key-minimum), 0))
+          firm payload-read, read-verified-slot-payload(document.raw-bytes, previous-slot)
+
+          case not(payload-read.valid)
+            back payload-read.message
+
+          flex clamped-start, previous-slot.key
+
+          case is-below(compare-bytes-lex(clamped-start, key-minimum), 0)
+            save clamped-start, key-minimum
+
+          flex clamped-end, run-end.key
+
+          case is-above(compare-bytes-lex(clamped-end, key-maximum), 0)
+            save clamped-end, key-maximum
+
+          matches.push
+            make rack-scan-match
+              bind entry, previous-slot
+              bind matched-key-start, clamped-start
+              bind matched-key-end, clamped-end
+              bind payload, payload-read.payload
+
+  flex cursor, start-index
+
+  walk case, is-below(cursor, leaf-entries.length)
+    firm slot, leaf-entries.get(cursor)
+
+    case is-above(compare-bytes-lex(slot.key, key-maximum), 0)
+      back 'STOP'
+
+    firm payload-read, read-verified-slot-payload(document.raw-bytes, slot)
+
+    case not(payload-read.valid)
+      back payload-read.message
+
+    flex matched-end, slot.key
+
+    case slot.is-key-run
+      firm run-end, compute-slot-end-key(slot.key, true, slot.error-or-metadata)
+
+      case run-end.valid
+        save matched-end, run-end.key
+
+        case is-above(compare-bytes-lex(matched-end, key-maximum), 0)
+          save matched-end, key-maximum
+
+    matches.push
+      make rack-scan-match
+        bind entry, slot
+        bind matched-key-start, slot.key
+        bind matched-key-end, matched-end
+        bind payload, payload-read.payload
+
+    save cursor, add(cursor, 1)
+
+  back ''
+
+# Ordered inclusive range scan `[key-minimum ..= key-maximum]` across 1..3 B+tree levels
+# with exact `is-key-run` boundary clamping (`rack.md` Section 6.2).
+task rack-scan
+  take document, like rack-document
+  take key-minimum, like bytes
+  take key-maximum, like bytes
+  like rack-scan-result
+
+  flex matches, like list, like rack-scan-match
+    make list
+
+  case or(is-unequal(bytes-length(key-minimum), document.header.key-bytes), is-unequal(bytes-length(key-maximum), document.header.key-bytes))
+    back
+      make rack-scan-result
+        bind valid, false
+        bind matches, matches
+        bind message, 'Range scan key byte length does not match header key-bytes'
+
+  case or(is-equal(word-64-to-safe-number(document.header.slot-count), 0), is-above(compare-bytes-lex(key-minimum, key-maximum), 0))
+    back
+      make rack-scan-result
+        bind valid, true
+        bind matches, matches
+        bind message, ''
+
+  # Level 1: scan single root leaf directly.
+  case is-equal(document.header.directory-levels, 1)
+    firm outcome, scan-leaf-range-into(document, document.root-leaf.entries, key-minimum, key-maximum, true, matches)
+
+    case and(is-unequal(outcome, ''), is-unequal(outcome, 'STOP'))
+      back
+        make rack-scan-result
+          bind valid, false
+          bind matches, matches
+          bind message, outcome
+
+    back
+      make rack-scan-result
+        bind valid, true
+        bind matches, matches
+        bind message, ''
+
+  # Level 2: clamp starting root pointer index to 0 when key-minimum < root[0].minimum-key.
+  case is-equal(document.header.directory-levels, 2)
+    flex pointer-index, find-pointer-index(document.root-pointers, key-minimum)
+
+    case is-below(pointer-index, 0)
+      save pointer-index, 0
+
+    flex is-first, true
+
+    walk case, is-below(pointer-index, document.root-pointers.length)
+      firm leaf-pointer, document.root-pointers.get(pointer-index)
+
+      case is-above(compare-bytes-lex(leaf-pointer.minimum-key, key-maximum), 0)
+        back
+          make rack-scan-result
+            bind valid, true
+            bind matches, matches
+            bind message, ''
+
+      firm leaf-decoded, decode-leaf-from-pointer(document.raw-bytes, document.header, leaf-pointer)
+
+      case not(leaf-decoded.valid)
+        back
+          make rack-scan-result
+            bind valid, false
+            bind matches, matches
+            bind message, leaf-decoded.message
+
+      firm outcome, scan-leaf-range-into(document, leaf-decoded.leaf.entries, key-minimum, key-maximum, is-first, matches)
+
+      case is-equal(outcome, 'STOP')
+        back
+          make rack-scan-result
+            bind valid, true
+            bind matches, matches
+            bind message, ''
+
+      case is-unequal(outcome, '')
+        back
+          make rack-scan-result
+            bind valid, false
+            bind matches, matches
+            bind message, outcome
+
+      save is-first, false
+      save pointer-index, add(pointer-index, 1)
+
+    back
+      make rack-scan-result
+        bind valid, true
+        bind matches, matches
+        bind message, ''
+
+  # Level 3: walk consecutive Level-2 internal nodes and their leaf children.
+  flex root-index, find-pointer-index(document.root-pointers, key-minimum)
+
+  case is-below(root-index, 0)
+    save root-index, 0
+
+  flex is-first-leaf, true
+
+  walk case, is-below(root-index, document.root-pointers.length)
+    firm l2-pointer, document.root-pointers.get(root-index)
+
+    case is-above(compare-bytes-lex(l2-pointer.minimum-key, key-maximum), 0)
+      back
+        make rack-scan-result
+          bind valid, true
+          bind matches, matches
+          bind message, ''
+
+    firm l2-read, read-child-node-bytes(document.raw-bytes, l2-pointer)
+
+    case not(l2-read.valid)
+      back
+        make rack-scan-result
+          bind valid, false
+          bind matches, matches
+          bind message, l2-read.message
+
+    firm l2-decoded, decode-pointer-node(l2-read.payload, document.header, l2-pointer.child-entry-count)
+
+    case not(l2-decoded.valid)
+      back
+        make rack-scan-result
+          bind valid, false
+          bind matches, matches
+          bind message, l2-decoded.message
+
+    flex leaf-index, 0
+
+    case is-first-leaf
+      save leaf-index, find-pointer-index(l2-decoded.pointers, key-minimum)
+
+      case is-below(leaf-index, 0)
+        save leaf-index, 0
+
+    walk case, is-below(leaf-index, l2-decoded.pointers.length)
+      firm leaf-pointer, l2-decoded.pointers.get(leaf-index)
+
+      case is-above(compare-bytes-lex(leaf-pointer.minimum-key, key-maximum), 0)
+        back
+          make rack-scan-result
+            bind valid, true
+            bind matches, matches
+            bind message, ''
+
+      firm leaf-decoded, decode-leaf-from-pointer(document.raw-bytes, document.header, leaf-pointer)
+
+      case not(leaf-decoded.valid)
+        back
+          make rack-scan-result
+            bind valid, false
+            bind matches, matches
+            bind message, leaf-decoded.message
+
+      firm outcome, scan-leaf-range-into(document, leaf-decoded.leaf.entries, key-minimum, key-maximum, is-first-leaf, matches)
+
+      case is-equal(outcome, 'STOP')
+        back
+          make rack-scan-result
+            bind valid, true
+            bind matches, matches
+            bind message, ''
+
+      case is-unequal(outcome, '')
+        back
+          make rack-scan-result
+            bind valid, false
+            bind matches, matches
+            bind message, outcome
+
+      save is-first-leaf, false
+      save leaf-index, add(leaf-index, 1)
+
+    save root-index, add(root-index, 1)
+
+  back
+    make rack-scan-result
+      bind valid, true
+      bind matches, matches
+      bind message, ''
+
+# ---- Bounded Coalesced HTTP Range Batching (`rack.md` Section 6.3) ----
+
+# Coalesce slot payload byte ranges for HTTP `Range` batching:
+# drops tombstones and zero-length spans, sorts ascending in O(N log N),
+# deduplicates identical spans, merges adjacent/near spans within
+# `maximum-gap-bytes` up to `maximum-range-bytes`, and preserves single
+# payloads larger than `maximum-range-bytes` without dropping them.
+task plan-rack-http-ranges
+  take entries, like list, like rack-leaf-entry
+  take maximum-gap-bytes, like number
+  take maximum-range-bytes, like number
+  like list, like rack-http-range
+
+  flex raw-spans, like list, like rack-span
+    make list
+
+  walk entries
+    take slot
+
+    firm length, word-64-to-safe-number(slot.payload-length)
+
+    case and(not(slot.tombstone), is-above(length, 0))
+      firm start, word-64-to-safe-number(slot.payload-offset)
+      raw-spans.push
+        make rack-span
+          bind start, start
+          bind end-exclusive, add(start, length)
+
+  flex planned, like list, like rack-http-range
+    make list
+
+  case is-equal(raw-spans.length, 0)
+    back planned
+
+  firm sorted, sort-spans-ascending(raw-spans)
+
+  flex current-start, sorted.get(0).start
+  flex current-end, sorted.get(0).end-exclusive
+  flex index, 1
+
+  walk case, is-below(index, sorted.length)
+    firm next-span, sorted.get(index)
+
+    # Deduplicate identical spans or fully contained spans.
+    fork
+      case and(is-minimum(next-span.start, current-start), is-maximum(next-span.end-exclusive, current-end))
+        save index, add(index, 1)
+      miss
+        flex candidate-end, current-end
+
+        case is-above(next-span.end-exclusive, candidate-end)
+          save candidate-end, next-span.end-exclusive
+
+        firm gap-ok, or(is-maximum(next-span.start, current-end), is-maximum(subtract(next-span.start, current-end), maximum-gap-bytes))
+        firm span-ok, is-maximum(subtract(candidate-end, current-start), maximum-range-bytes)
+
+        fork
+          case and(gap-ok, span-ok)
+            save current-end, candidate-end
+          miss
+            planned.push
+              make rack-http-range
+                bind start, current-start
+                bind end-inclusive, subtract(current-end, 1)
+                bind byte-length, subtract(current-end, current-start)
+            save current-start, next-span.start
+            save current-end, next-span.end-exclusive
+
+        save index, add(index, 1)
+
+  planned.push
+    make rack-http-range
+      bind start, current-start
+      bind end-inclusive, subtract(current-end, 1)
+      bind byte-length, subtract(current-end, current-start)
+
+  back planned
+
+# ---- RFC 9110 Strong ETag & `200`/`206` Cold-Open / Range Guards (`rack.md` §6.4) ----
+
+# Parse a strict non-empty ASCII unsigned decimal integer (`>= 0`), returning `-1` on invalid text.
+task parse-unsigned-decimal, mark private
+  take source, like text
+  like number
+
+  firm raw, bytes-from-text(source)
+  firm total-bytes, bytes-length(raw)
+
+  case or(is-equal(total-bytes, 0), is-above(total-bytes, 15))
+    back -1
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, total-bytes)
+    firm code, read-u8(raw, index)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back -1
+
+    save total, add(multiply(total, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  back total
+
+# Parse strict HTTP `Content-Range: bytes <start>-<end>/<total>`.
+task parse-http-content-range, mark private
+  take header-value, like text
+  like rack-content-range-parsed
+
+  case not(starts-with(header-value, 'bytes '))
+    back
+      make rack-content-range-parsed
+        bind valid, false
+        bind start, 0
+        bind end-inclusive, 0
+        bind total-length, 0
+
+  firm dash-index, index-of(header-value, '-', 6)
+  firm slash-index, index-of(header-value, '/', 6)
+  firm total-runes, rune-count(header-value)
+
+  case or(is-below(dash-index, 7), or(is-below(slash-index, add(dash-index, 2)), is-minimum(add(slash-index, 1), total-runes)))
+    back
+      make rack-content-range-parsed
+        bind valid, false
+        bind start, 0
+        bind end-inclusive, 0
+        bind total-length, 0
+
+  firm start-value, parse-unsigned-decimal(substring(header-value, 6, dash-index))
+  firm end-value, parse-unsigned-decimal(substring(header-value, add(dash-index, 1), slash-index))
+  firm total-value, parse-unsigned-decimal(substring(header-value, add(slash-index, 1), total-runes))
+
+  case or(is-below(start-value, 0), or(is-below(end-value, start-value), is-maximum(total-value, end-value)))
+    back
+      make rack-content-range-parsed
+        bind valid, false
+        bind start, 0
+        bind end-inclusive, 0
+        bind total-length, 0
+
+  back
+    make rack-content-range-parsed
+      bind valid, true
+      bind start, start-value
+      bind end-inclusive, end-value
+      bind total-length, total-value
+
+# Strict RFC 9110 strong entity-tag check (`"..."`, length >= 3, rejects weak `W/` and `""`).
+task is-strong-http-entity-tag
+  take entity-tag, like text
+  like boolean
+
+  firm raw, bytes-from-text(entity-tag)
+  firm total-bytes, bytes-length(raw)
+
+  case is-below(total-bytes, 3)
+    back false
+
+  case or(not(starts-with(entity-tag, '"')), not(ends-with(entity-tag, '"')))
+    back false
+
+  # Reject interior unquoted `"` or ASCII control characters (< 0x21 or == 0x7F).
+  flex index, 1
+  firm limit, subtract(total-bytes, 1)
+
+  walk case, is-below(index, limit)
+    firm code, read-u8(raw, index)
+
+    case or(is-equal(code, 34), or(is-below(code, 33), is-equal(code, 127)))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Validate an initial `Range: bytes=0-16383` cold-open response (`rack.md` Section 6.4).
+# Enforces no transparent Content-Encoding, RFC 9110 strong ETag pinning, `200`/`206`
+# bounds, header XXH64 + file length checks, and computes exact follow-up Range if Root > 16 KiB.
+task validate-rack-cold-open
+  take response, like rack-cold-open-response
+  take expected-entity-tag, like text
+  like rack-cold-open-validation
+
+  # Servers MUST NOT apply transparent Content-Encoding (gzip/br).
+  case and(is-unequal(response.content-encoding, ''), is-unequal(response.content-encoding, 'identity'))
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Transparent Content-Encoding is forbidden on term/rack responses'
+
+  case not(is-strong-http-entity-tag(response.entity-tag))
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Weak or malformed ETag rejected (strong RFC 9110 ETag required)'
+
+  case and(is-unequal(expected-entity-tag, ''), is-unequal(response.entity-tag, expected-entity-tag))
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'ETag mismatch against pinned version'
+
+  firm body-length, bytes-length(response.body)
+  flex total-file-length, 0
+
+  fork
+    case is-equal(response.status-code, 200)
+      case or(is-above(response.content-length, 16384), is-above(body-length, 16384))
+        back
+          make rack-cold-open-validation
+            bind valid, false
+            bind total-file-length, 0
+            bind needs-followup-range, false
+            bind followup-start, 0
+            bind followup-end-inclusive, 0
+            bind message, 'HTTP 200 cold-open response exceeds 16 KiB window'
+
+      case and(is-minimum(response.content-length, 0), is-unequal(response.content-length, body-length))
+        back
+          make rack-cold-open-validation
+            bind valid, false
+            bind total-file-length, 0
+            bind needs-followup-range, false
+            bind followup-start, 0
+            bind followup-end-inclusive, 0
+            bind message, 'HTTP 200 Content-Length does not match received body length'
+
+      save total-file-length, body-length
+    case is-equal(response.status-code, 206)
+      firm parsed-range, parse-http-content-range(response.content-range)
+
+      case not(parsed-range.valid)
+        back
+          make rack-cold-open-validation
+            bind valid, false
+            bind total-file-length, 0
+            bind needs-followup-range, false
+            bind followup-start, 0
+            bind followup-end-inclusive, 0
+            bind message, 'Malformed Content-Range on HTTP 206 cold-open response'
+
+      case is-unequal(parsed-range.start, 0)
+        back
+          make rack-cold-open-validation
+            bind valid, false
+            bind total-file-length, 0
+            bind needs-followup-range, false
+            bind followup-start, 0
+            bind followup-end-inclusive, 0
+            bind message, 'HTTP 206 cold-open Content-Range must start at byte 0'
+
+      flex expected-end, 16383
+
+      case is-below(subtract(parsed-range.total-length, 1), expected-end)
+        save expected-end, subtract(parsed-range.total-length, 1)
+
+      case or(is-unequal(parsed-range.end-inclusive, expected-end), is-unequal(body-length, add(expected-end, 1)))
+        back
+          make rack-cold-open-validation
+            bind valid, false
+            bind total-file-length, 0
+            bind needs-followup-range, false
+            bind followup-start, 0
+            bind followup-end-inclusive, 0
+            bind message, 'HTTP 206 cold-open Content-Range or body length does not match 0..min(16383, total-1)'
+
+      save total-file-length, parsed-range.total-length
+    miss
+      back
+        make rack-cold-open-validation
+          bind valid, false
+          bind total-file-length, 0
+          bind needs-followup-range, false
+          bind followup-start, 0
+          bind followup-end-inclusive, 0
+          bind message, 'Cold-open response must be HTTP 200 or 206'
+
+  # Validate the 128-byte `.rack` Header embedded at bytes 0..128 of the cold-open body.
+  firm header-result, decode-rack-header(response.body)
+
+  case not(header-result.valid)
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, header-result.message
+
+  firm header, header-result.header
+  firm declared-total, word-64-to-safe-number(header.file-byte-length)
+
+  case is-unequal(declared-total, total-file-length)
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'RACK header file-byte-length disagrees with HTTP total length'
+
+  firm root-end, add(128, header.root-directory-compressed-length)
+
+  case is-above(root-end, body-length)
+    back
+      make rack-cold-open-validation
+        bind valid, true
+        bind total-file-length, total-file-length
+        bind needs-followup-range, true
+        bind followup-start, body-length
+        bind followup-end-inclusive, subtract(root-end, 1)
+        bind message, ''
+
+  # Verify inline Root Directory XXH64 right inside the cold-open window!
+  firm inline-root, bytes-slice(response.body, 128, root-end)
+  firm root-checksum, compute-xxh64(inline-root)
+
+  case not(word-64-equal(root-checksum, header.root-directory-xxh64))
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Inline cold-open Root Directory XXH64 mismatch'
+
+  back
+    make rack-cold-open-validation
+      bind valid, true
+      bind total-file-length, total-file-length
+      bind needs-followup-range, false
+      bind followup-start, 0
+      bind followup-end-inclusive, 0
+      bind message, ''
+
+# Validate any non-zero follow-up HTTP `Range` response (`rack.md` Section 6.4).
+# Strictly requires HTTP `206 Partial Content` (rejects `200 OK`), strong pinned ETag,
+# no transparent `Content-Encoding`, and exact `Content-Range` + body length match.
+task validate-rack-range-response
+  take response, like rack-cold-open-response
+  take requested-start, like number
+  take requested-end-inclusive, like number
+  take expected-entity-tag, like text
+  take expected-total-length, like number
+  like rack-cold-open-validation
+
+  case is-unequal(response.status-code, 206)
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Non-zero Range request requires HTTP 206 Partial Content'
+
+  case and(is-unequal(response.content-encoding, ''), is-unequal(response.content-encoding, 'identity'))
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Transparent Content-Encoding is forbidden on Range response'
+
+  case or(not(is-strong-http-entity-tag(response.entity-tag)), is-unequal(response.entity-tag, expected-entity-tag))
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Range response ETag missing, weak, or mismatched'
+
+  firm parsed-range, parse-http-content-range(response.content-range)
+
+  case not(parsed-range.valid)
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Malformed Content-Range on follow-up Range response'
+
+  firm expected-body-length, add(subtract(requested-end-inclusive, requested-start), 1)
+
+  case or(is-unequal(parsed-range.start, requested-start), or(is-unequal(parsed-range.end-inclusive, requested-end-inclusive), is-unequal(parsed-range.total-length, expected-total-length)))
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Content-Range does not match requested byte window or total file size'
+
+  case is-unequal(bytes-length(response.body), expected-body-length)
+    back
+      make rack-cold-open-validation
+        bind valid, false
+        bind total-file-length, 0
+        bind needs-followup-range, false
+        bind followup-start, 0
+        bind followup-end-inclusive, 0
+        bind message, 'Truncated or oversized HTTP 206 Range body'
+
+  back
+    make rack-cold-open-validation
+      bind valid, true
+      bind total-file-length, parsed-range.total-length
+      bind needs-followup-range, false
+      bind followup-start, 0
+      bind followup-end-inclusive, 0
+      bind message, ''

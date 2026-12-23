@@ -1,0 +1,354 @@
+# Declarative `term/rack` v1 immutable sorted-key B+tree binary grammar
+# over `@term/grammar/blob` primitives.
+#
+# Uses compile-time `tree` / `fuse` templates for little-endian 16/32/64-bit
+# fields, `mine byte`, `mine bits`, `mine int`, `mine bytes`, `mine mark`,
+# `mine let`, `mine skip`, `mine check`, `mine at`, `mine maybe`, `mine case`,
+# and `mine list` covering the 128-byte `RACK` header, Root and Level-2
+# Internal pointer nodes, AoS fixed-stride Leaf nodes, SoA Columnar Leaf nodes
+# (with `zigzag-delta-offsets`), and the optional Per-Leaf Bloom Section.
+
+# ---- Compile-Time Binary Field Templates ----
+
+tree unsigned-little-16
+  take slot
+  hook fuse
+    mine int
+      bind width, 2
+      bind order, term little
+      bind sign, term unsigned
+      send {slot}
+
+tree unsigned-little-32
+  take slot
+  hook fuse
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {slot}
+
+tree unsigned-little-64-pair
+  take low-slot
+  take high-slot
+  hook fuse
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {low-slot}
+    mine int
+      bind width, 4
+      bind order, term little
+      bind sign, term unsigned
+      send {high-slot}
+
+# ---- Fixed 128-Byte `RACK` Header (Section 4) ----
+
+mine rack-header
+  mine mark
+    send header-start
+  mine byte, 0x52
+  mine byte, 0x41
+  mine byte, 0x43
+  mine byte, 0x4b
+  fuse unsigned-little-16, format-version
+  mine check
+    test is-equal(format-version, 1)
+    bind code, 'rack-unsupported-version'
+    bind message, 'RACK format version must be 1'
+  mine bits
+    bind width, 2
+    bit canonical, 0
+    bit root-directory-zstd, 1
+    bit has-secondary-key, 2
+    bit has-slot-checksums, 3
+    bit leaf-columnar-soa, 4
+    bit has-leaf-blooms, 5
+    bits flags-reserved, 6, 10
+    send flags-raw
+  mine check
+    test is-equal(flags-reserved, 0)
+    bind code, 'rack-nonzero-header-flags'
+    bind message, 'RACK reserved header flag bits 6..15 must be zero'
+  mine byte
+    send key-kind
+  mine byte
+    send key-bytes
+  mine check
+    test is-valid-key-kind-pairing(key-kind, key-bytes)
+    bind code, 'rack-invalid-key-kind-pairing'
+    bind message, 'RACK key-kind and key-bytes pairing is invalid'
+  mine byte
+    send directory-levels
+  mine check
+    test and(is-minimum(directory-levels, 1), is-maximum(directory-levels, 3))
+    bind code, 'rack-invalid-directory-levels'
+    bind message, 'RACK directory-levels must be 1, 2, or 3'
+  mine byte
+    send alignment-shift
+  mine check
+    test and(is-minimum(alignment-shift, 3), is-maximum(alignment-shift, 12))
+    bind code, 'rack-invalid-alignment-shift'
+    bind message, 'RACK alignment-shift must be in 3..=12'
+  fuse unsigned-little-32, generator-version
+  fuse unsigned-little-64-pair, world-seed-low, world-seed-high
+  fuse unsigned-little-64-pair, schema-hash-low, schema-hash-high
+  fuse unsigned-little-64-pair, slot-count-low, slot-count-high
+  fuse unsigned-little-32, root-directory-compressed-length
+  fuse unsigned-little-32, root-directory-uncompressed-length
+  mine check
+    test is-maximum(root-directory-compressed-length, 4194304)
+    bind code, 'rack-root-compressed-cap'
+    bind message, 'RACK root directory compressed length exceeds 4 MiB cap'
+  mine check
+    test is-maximum(root-directory-uncompressed-length, 4194304)
+    bind code, 'rack-root-uncompressed-cap'
+    bind message, 'RACK root directory uncompressed length exceeds 4 MiB cap'
+  fuse unsigned-little-64-pair, compacted-through-sequence-low, compacted-through-sequence-high
+  fuse unsigned-little-64-pair, file-byte-length-low, file-byte-length-high
+  fuse unsigned-little-64-pair, zstd-dictionary-identifier-low, zstd-dictionary-identifier-high
+  mine bytes
+    bind width, 16
+    send domain-metadata
+  fuse unsigned-little-64-pair, lineage-root-xxh64-low, lineage-root-xxh64-high
+  fuse unsigned-little-64-pair, leaf-bloom-offset-low, leaf-bloom-offset-high
+  fuse unsigned-little-64-pair, leaf-bloom-length-low, leaf-bloom-length-high
+  fuse unsigned-little-64-pair, root-directory-xxh64-low, root-directory-xxh64-high
+  fuse unsigned-little-64-pair, header-xxh64-low, header-xxh64-high
+  mine mark
+    send header-end
+  mine check
+    test is-equal(subtract(header-end, header-start), 128)
+    bind code, 'rack-invalid-header-size'
+    bind message, 'RACK fixed header must span exactly 128 bytes'
+
+# ---- Internal / Root B+Tree Pointer Entry & Node (Section 5.1) ----
+
+mine rack-pointer-entry
+  take key-bytes, like number
+  mine bytes
+    bind width, key-bytes
+    send minimum-key
+  fuse unsigned-little-64-pair, child-offset-low, child-offset-high
+  fuse unsigned-little-32, child-compressed-length
+  fuse unsigned-little-32, child-uncompressed-length
+  fuse unsigned-little-32, child-entry-count
+  mine check
+    test is-minimum(child-entry-count, 1)
+    bind code, 'rack-empty-child-pointer'
+    bind message, 'RACK pointer child-entry-count must be at least 1'
+  mine bits
+    bind width, 4
+    bit child-zstd, 0
+    bits child-flags-reserved, 1, 31
+    send child-flags
+  mine check
+    test is-equal(child-flags-reserved, 0)
+    bind code, 'rack-nonzero-child-flags'
+    bind message, 'RACK pointer reserved child-flags bits 1..31 must be zero'
+  fuse unsigned-little-64-pair, child-xxh64-low, child-xxh64-high
+
+mine rack-internal-node
+  mark seek
+  take key-bytes, like number
+  take pointer-count, like number
+  mine list
+    bind count, pointer-count
+    mine rack-pointer-entry
+      bind key-bytes, key-bytes
+    send pointers
+
+# ---- AoS Fixed-Stride Leaf Slot Entry & Node (Section 5.2) ----
+
+mine rack-leaf-entry
+  take key-bytes, like number
+  mine bytes
+    bind width, key-bytes
+    send key
+  fuse unsigned-little-64-pair, secondary-key-low, secondary-key-high
+  mine byte
+    send level
+  mine byte
+    send payload-kind
+  mine check
+    test is-maximum(payload-kind, 4)
+    bind code, 'rack-invalid-payload-kind'
+    bind message, 'RACK payload-kind must be in 0..=4'
+  mine bits
+    bind width, 2
+    bit tombstone, 0
+    bit has-checksum, 1
+    bit is-key-run, 2
+    bits user-flags, 3, 8
+    bits slot-flags-reserved, 11, 5
+    send flags-raw
+  mine check
+    test is-equal(slot-flags-reserved, 0)
+    bind code, 'rack-nonzero-slot-flags'
+    bind message, 'RACK slot reserved flag bits 11..15 must be zero'
+  fuse unsigned-little-32, error-or-metadata
+  fuse unsigned-little-64-pair, payload-offset-low, payload-offset-high
+  fuse unsigned-little-64-pair, payload-length-low, payload-length-high
+  fuse unsigned-little-64-pair, payload-xxh64-low, payload-xxh64-high
+
+mine rack-aos-leaf-node
+  mark seek
+  take key-bytes, like number
+  take entry-count, like number
+  mine list
+    bind count, entry-count
+    mine rack-leaf-entry
+      bind key-bytes, key-bytes
+    send entries
+
+# ---- Columnar SoA Leaf Node with ZigZag64 Delta Offsets (Section 5.3) ----
+
+mine rack-soa-leaf-node
+  mark seek
+  take key-bytes, like number
+  fuse unsigned-little-32, entry-count
+  mine check
+    test is-minimum(entry-count, 1)
+    bind code, 'rack-empty-soa-leaf'
+    bind message, 'RACK SoA leaf entry-count must be at least 1'
+  mine bits
+    bind width, 4
+    bit has-secondary-key, 0
+    bit has-slot-checksums, 1
+    bit zigzag-delta-offsets, 2
+    bits present-columns-reserved, 3, 29
+    send present-columns-mask
+  mine check
+    test is-equal(present-columns-reserved, 0)
+    bind code, 'rack-nonzero-soa-mask'
+    bind message, 'RACK SoA present-columns-mask reserved bits 3..31 must be zero'
+  mine let, name keys-width
+    multiply(entry-count, key-bytes)
+  mine let, name flags-width
+    multiply(entry-count, 2)
+  mine let, name error-width
+    multiply(entry-count, 4)
+  mine let, name word-64-width
+    multiply(entry-count, 8)
+  mine bytes
+    bind width, keys-width
+    send keys-column
+  mine bytes
+    bind width, entry-count
+    send levels-column
+  mine bytes
+    bind width, entry-count
+    send payload-kinds-column
+  mine bytes
+    bind width, flags-width
+    send flags-column
+  mine bytes
+    bind width, error-width
+    send error-or-metadata-column
+  mine bytes
+    bind width, word-64-width
+    send payload-offsets-column
+  mine bytes
+    bind width, word-64-width
+    send payload-lengths-column
+  mine maybe
+    test has-secondary-key
+    mine bytes
+      bind width, word-64-width
+    send secondary-keys-column
+  mine maybe
+    test has-slot-checksums
+    mine bytes
+      bind width, word-64-width
+    send payload-xxh64s-column
+
+# ---- Per-Leaf Split-Block Bloom Filter Section (Section 5.4) ----
+
+mine rack-bloom-descriptor
+  take key-bytes, like number
+  mine bytes
+    bind width, key-bytes
+    send minimum-key
+  fuse unsigned-little-32, filter-relative-offset
+  fuse unsigned-little-32, bloom-byte-length
+  mine check
+    test is-maximum(bloom-byte-length, 65536)
+    bind code, 'rack-bloom-leaf-cap'
+    bind message, 'RACK per-leaf bloom filter exceeds 64 KiB cap'
+  mine byte
+    send hash-count
+  mine skip
+    bind width, 3
+
+mine rack-bloom-section
+  mark seek
+  take key-bytes, like number
+  take section-byte-length, like number
+  mine check
+    test is-minimum(section-byte-length, 16)
+    bind code, 'rack-bloom-section-short'
+    bind message, 'RACK bloom section must be at least 16 bytes'
+  fuse unsigned-little-32, entry-count
+  mine check
+    test is-minimum(entry-count, 1)
+    bind code, 'rack-bloom-empty'
+    bind message, 'RACK bloom section entry-count must be at least 1'
+  fuse unsigned-little-32, section-reserved
+  mine check
+    test is-equal(section-reserved, 0)
+    bind code, 'rack-bloom-nonzero-reserved'
+    bind message, 'RACK bloom section reserved header field must be zero'
+  mine let, name descriptor-stride
+    add(key-bytes, 12)
+  mine let, name header-and-table-bytes
+    add(8, multiply(entry-count, descriptor-stride))
+  mine check
+    test is-maximum(add(header-and-table-bytes, 8), section-byte-length)
+    bind code, 'rack-bloom-table-overflow'
+    bind message, 'RACK bloom descriptor table overflows section length'
+  mine list
+    bind count, entry-count
+    mine rack-bloom-descriptor
+      bind key-bytes, key-bytes
+    send descriptors
+  mine let, name filter-bodies-length
+    subtract(subtract(section-byte-length, header-and-table-bytes), 8)
+  mine bytes
+    bind width, filter-bodies-length
+    send filter-bodies
+  fuse unsigned-little-64-pair, section-xxh64-low, section-xxh64-high
+
+# ---- Top-Level Streaming + Seekable `.rack` Document ----
+
+mine rack-document
+  mark stream
+  mine rack-header
+    send header
+  mine bytes
+    bind width, header.root-directory-compressed-length
+    send root-directory-bytes
+  mine case, header.directory-levels
+    case 1
+      mine check
+        test is-maximum(header.root-directory-uncompressed-length, 4194304)
+        bind code, 'rack-level-one-root-cap'
+        bind message, 'RACK level-1 root directory exceeds 4 MiB cap'
+    case 2
+      mine check
+        test is-above(header.root-directory-uncompressed-length, 0)
+        bind code, 'rack-level-two-empty-root'
+        bind message, 'RACK level-2 root pointer directory cannot be empty'
+    case 3
+      mine check
+        test is-above(header.root-directory-uncompressed-length, 0)
+        bind code, 'rack-level-three-empty-root'
+        bind message, 'RACK level-3 root pointer directory cannot be empty'
+  mine maybe
+    test header.has-leaf-blooms
+    mine at
+      bind offset, header.leaf-bloom-offset-low
+      mine rack-bloom-section
+        bind key-bytes, header.key-bytes
+        bind section-byte-length, header.leaf-bloom-length-low
+    send bloom-section

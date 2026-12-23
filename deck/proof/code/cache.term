@@ -1,0 +1,913 @@
+# Content-addressed `.rack` + `.roll` + `.slab` proof obligation and certificate
+# cache (`@term/proof/cache`):
+#   - Keys every discharged proof obligation by
+#     `XXH64(obligation-canonical-hash || sorted(dependency-hashes) || prover-version)`
+#     stored as an 8-byte big-endian `hash-64` key in immutable `proofs.rack`
+#     (`O(log N)` B+tree lookup) and append-only `proofs.roll` (crash-safe WAL).
+#   - Encodes discharged proof certificates and backend verdicts as canonical
+#     `.slab` blocks (`payload-kind = 1`, with Zone Maps, Split-Block Blooms,
+#     prefix-coded String Pool, and `BALS` footer) verifying full canonical key
+#     identity on read so prover-version or dependency-hash drift always misses
+#     fail-closed.
+mark stable
+
+load @term/base/bytes
+  find allocate
+  find bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/file
+  find exists, name async-path-exists
+  find move, name async-move-file
+  find read-bytes, name async-read-bytes
+  find write-bytes, name async-write-bytes
+
+load @term/base/file/create
+  find make-folder
+  find make-new-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/format/common
+  find compare-bytes-lex
+  find compute-xxh64
+  find encode-be-key-8
+  find make-word-64
+  find word-64
+  find word-64-add
+  find word-64-to-safe-number
+
+load @term/base/format/rack
+  find decode-rack
+  find encode-rack
+  find make-canonical-rack-build-options
+  find make-rack-entry-input
+  find rack-build-options
+  find rack-entry-input
+  find rack-get
+  find rack-scan
+
+load @term/base/format/roll
+  find append-roll-frame
+  find compact-roll-segment
+  find default-roll-frame-write-options
+  find encode-empty-roll-segment
+  find make-roll-record-put
+  find make-roll-record-remove
+  find make-roll-stream-header
+  find recover-roll-segment
+  find roll-lookup-backward
+  find roll-record
+  find roll-stream-flags
+
+load @term/base/format/slab
+  find decode-slab
+  find encode-slab-canonical
+  find make-slab-boolean
+  find make-slab-bytes
+  find make-slab-column-input
+  find make-slab-text
+  find slab-boolean
+  find slab-bytes
+  find slab-cell-value
+  find slab-column-input
+  find slab-text
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/zstd
+  find xxhash-64
+
+# Default compaction threshold (4 MiB) for folding `proofs.roll` into `proofs.rack`.
+firm default-proof-cache-compaction-bytes, 4194304
+
+# Single discharged proof obligation certificate stored inside a `.slab` row.
+form proof-certificate-entry
+  link obligation-hash, like text
+  link dependency-digest, like text
+  link prover-version, like text
+  link label, like text
+  link status, like text
+  link ok, like boolean
+  link prover-backend, like text
+  link backend-summary, like text
+  link certificate-payload, like bytes
+
+# Decoded result from a `.slab` certificate block.
+form proof-certificate-slab-result
+  link valid, like boolean
+  link entries, like list, like proof-certificate-entry
+  link message, like text
+
+# Compaction summary after folding `proofs.roll` into immutable `proofs.rack`.
+form proof-cache-compaction-result
+  link valid, like boolean
+  link entry-count, like number
+  link rack-bytes-length, like number
+  link message, like text
+
+# Content-addressed `.rack` + `.roll` proof obligation and certificate cache.
+form proof-certificate-cache, mark shared
+  link compaction-threshold-bytes, like number
+  link rack-bytes, like bytes
+  link roll-bytes, like bytes
+  link compaction-count, like number
+  link recovered-torn-bytes, like number
+  link rack-hits, like number
+  link roll-hits, like number
+  link misses, like number
+
+# ---- Canonical Key & Dependency Digest Derivation ----
+
+task compare-hash-text, mark private
+  take left, like text
+  take right, like text
+  like number
+
+  back compare-bytes-lex(bytes-from-text(left), bytes-from-text(right))
+
+task sort-dependency-hashes, mark private
+  take hashes, like list, like text
+  like list, like text
+
+  case is-maximum(hashes.length, 1)
+    back hashes
+
+  firm middle, divide(hashes.length, 2)
+  flex left, like list, like text
+    make list
+  flex right, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, hashes.length)
+    fork
+      case is-below(index, middle)
+        left.push(hashes.get(index))
+      miss
+        right.push(hashes.get(index))
+
+    save index, add(index, 1)
+
+  firm sorted-left, sort-dependency-hashes(left)
+  firm sorted-right, sort-dependency-hashes(right)
+  flex merged, like list, like text
+    make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk case, and(is-below(left-index, sorted-left.length), is-below(right-index, sorted-right.length))
+    firm left-item, sorted-left.get(left-index)
+    firm right-item, sorted-right.get(right-index)
+
+    fork
+      case is-maximum(compare-hash-text(left-item, right-item), 0)
+        merged.push(left-item)
+        save left-index, add(left-index, 1)
+      miss
+        merged.push(right-item)
+        save right-index, add(right-index, 1)
+
+  walk case, is-below(left-index, sorted-left.length)
+    merged.push(sorted-left.get(left-index))
+    save left-index, add(left-index, 1)
+
+  walk case, is-below(right-index, sorted-right.length)
+    merged.push(sorted-right.get(right-index))
+    save right-index, add(right-index, 1)
+
+  back merged
+
+# Compute order-independent canonical digest of a dependency hash list.
+task compute-dependency-digest
+  take dependency-hashes, like list, like text
+  like text
+
+  firm sorted, sort-dependency-hashes(dependency-hashes)
+  flex parts, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, sorted.length)
+    firm item, sorted.get(index)
+    firm item-length, bytes-length(bytes-from-text(item))
+
+    parts.push('{item-length}:{item};')
+    save index, add(index, 1)
+
+  back xxhash-64(bytes-from-text(join(parts, '')))
+
+# Compute the exact 8-byte big-endian `XXH64` key for
+# `(obligation-canonical-hash, dependency-hashes, prover-version)`.
+task compute-proof-cache-key
+  take obligation-canonical-hash, like text
+  take dependency-hashes, like list, like text
+  take prover-version, like text
+  like bytes
+
+  firm dependency-digest, compute-dependency-digest(dependency-hashes)
+  firm composite, 'proof-v1|{obligation-canonical-hash}|{dependency-digest}|{prover-version}'
+
+  back encode-be-key-8(compute-xxh64(bytes-from-text(composite)))
+
+# Compute the exact 8-byte key when `dependency-digest` is already computed.
+task compute-proof-cache-key-from-digest
+  take obligation-canonical-hash, like text
+  take dependency-digest, like text
+  take prover-version, like text
+  like bytes
+
+  firm composite, 'proof-v1|{obligation-canonical-hash}|{dependency-digest}|{prover-version}'
+
+  back encode-be-key-8(compute-xxh64(bytes-from-text(composite)))
+
+# ---- `.slab` Discharged Proof Certificate Codec ----
+
+task proof-slab-text, mark private
+  take cell, like slab-cell-value
+  like text
+
+  sift cell
+    case slab-text
+      take value
+      back value
+    miss
+      back ''
+
+task proof-slab-boolean, mark private
+  take cell, like slab-cell-value
+  like boolean
+
+  sift cell
+    case slab-boolean
+      take value
+      back value
+    miss
+      back false
+
+task proof-slab-bytes, mark private
+  take cell, like slab-cell-value
+  like bytes
+
+  sift cell
+    case slab-bytes
+      take value
+      back value
+    miss
+      back allocate(0)
+
+# Encode one or more discharged proof certificates into a canonical `.slab` block.
+task encode-proof-certificate-slab
+  take entries, like list, like proof-certificate-entry
+  like bytes
+
+  flex obligation-column, like list, like slab-cell-value
+    make list
+  flex dependency-column, like list, like slab-cell-value
+    make list
+  flex version-column, like list, like slab-cell-value
+    make list
+  flex label-column, like list, like slab-cell-value
+    make list
+  flex status-column, like list, like slab-cell-value
+    make list
+  flex ok-column, like list, like slab-cell-value
+    make list
+  flex backend-column, like list, like slab-cell-value
+    make list
+  flex summary-column, like list, like slab-cell-value
+    make list
+  flex payload-column, like list, like slab-cell-value
+    make list
+
+  walk entries
+    take entry
+    obligation-column.push(make-slab-text(entry.obligation-hash))
+    dependency-column.push(make-slab-text(entry.dependency-digest))
+    version-column.push(make-slab-text(entry.prover-version))
+    label-column.push(make-slab-text(entry.label))
+    status-column.push(make-slab-text(entry.status))
+    ok-column.push(make-slab-boolean(entry.ok))
+    backend-column.push(make-slab-text(entry.prover-backend))
+    summary-column.push(make-slab-text(entry.backend-summary))
+    payload-column.push(make-slab-bytes(entry.certificate-payload))
+
+  flex columns, like list, like slab-column-input
+    make list
+
+  columns.push(make-slab-column-input('obligation_hash', 12, false, obligation-column))
+  columns.push(make-slab-column-input('dependency_digest', 12, false, dependency-column))
+  columns.push(make-slab-column-input('prover_version', 12, false, version-column))
+  columns.push(make-slab-column-input('label', 12, false, label-column))
+  columns.push(make-slab-column-input('status', 12, false, status-column))
+  columns.push(make-slab-column-input('ok', 0, false, ok-column))
+  columns.push(make-slab-column-input('prover_backend', 12, false, backend-column))
+  columns.push(make-slab-column-input('backend_summary', 12, false, summary-column))
+  columns.push(make-slab-column-input('certificate_payload', 13, false, payload-column))
+
+  back encode-slab-canonical(columns, 0)
+
+# Decode a canonical `.slab` proof certificate block back into typed entries.
+task decode-proof-certificate-slab
+  take raw, like bytes
+  like proof-certificate-slab-result
+
+  flex empty-entries, like list, like proof-certificate-entry
+    make list
+  firm decoded, decode-slab(raw)
+
+  case not(decoded.valid)
+    back
+      make proof-certificate-slab-result
+        bind valid, false
+        bind entries, empty-entries
+        bind message, decoded.message
+
+  sift decoded.document
+    case none
+      back
+        make proof-certificate-slab-result
+          bind valid, false
+          bind entries, empty-entries
+          bind message, 'Missing proof certificate slab document'
+    case some
+      take document
+
+      case is-below(document.columns.length, 9)
+        back
+          make proof-certificate-slab-result
+            bind valid, false
+            bind entries, empty-entries
+            bind message, 'Proof certificate slab requires 9 columns'
+
+      firm obligation-column, document.columns.get(0).values
+      firm dependency-column, document.columns.get(1).values
+      firm version-column, document.columns.get(2).values
+      firm label-column, document.columns.get(3).values
+      firm status-column, document.columns.get(4).values
+      firm ok-column, document.columns.get(5).values
+      firm backend-column, document.columns.get(6).values
+      firm summary-column, document.columns.get(7).values
+      firm payload-column, document.columns.get(8).values
+
+      flex entries, like list, like proof-certificate-entry
+        make list
+      flex row-index, 0
+
+      walk case, is-below(row-index, obligation-column.length)
+        entries.push
+          make proof-certificate-entry
+            bind obligation-hash, proof-slab-text(obligation-column.get(row-index))
+            bind dependency-digest, proof-slab-text(dependency-column.get(row-index))
+            bind prover-version, proof-slab-text(version-column.get(row-index))
+            bind label, proof-slab-text(label-column.get(row-index))
+            bind status, proof-slab-text(status-column.get(row-index))
+            bind ok, proof-slab-boolean(ok-column.get(row-index))
+            bind prover-backend, proof-slab-text(backend-column.get(row-index))
+            bind backend-summary, proof-slab-text(summary-column.get(row-index))
+            bind certificate-payload, proof-slab-bytes(payload-column.get(row-index))
+
+        save row-index, add(row-index, 1)
+
+      back
+        make proof-certificate-slab-result
+          bind valid, true
+          bind entries, entries
+          bind message, ''
+
+# ---- `.rack` + `.roll` Proof Certificate Store ----
+
+task make-empty-proof-roll-bytes, mark private
+  take lineage-root-xxh64, like word-64
+  take start-sequence, like word-64
+  like bytes
+
+  firm schema-digest, compute-xxh64(bytes-from-text('term-proof-cache-v1'))
+  firm has-lineage
+    or
+      is-unequal(lineage-root-xxh64.high, 0)
+      is-unequal(lineage-root-xxh64.low, 0)
+  firm flags
+    make roll-stream-flags
+      bind hash-chained, true
+      bind has-lineage-root, has-lineage
+      bind canonical, false
+      bind has-segment-index, false
+  firm header
+    make-roll-stream-header
+      flags
+      0
+      8
+      0
+      lineage-root-xxh64
+      start-sequence
+      schema-digest
+      make-word-64(0, 0)
+      make-word-64(0, 0)
+
+  back encode-empty-roll-segment(header)
+
+# Create a fresh in-memory `.rack` + `.roll` proof certificate cache.
+task make-proof-certificate-cache
+  take compaction-threshold-bytes, like number
+    fall default-proof-cache-compaction-bytes
+  like proof-certificate-cache
+
+  back
+    make proof-certificate-cache
+      bind compaction-threshold-bytes, compaction-threshold-bytes
+      bind rack-bytes, allocate(0)
+      bind roll-bytes, make-empty-proof-roll-bytes(make-word-64(0, 0), make-word-64(0, 1))
+      bind compaction-count, 0
+      bind recovered-torn-bytes, 0
+      bind rack-hits, 0
+      bind roll-hits, 0
+      bind misses, 0
+
+# Recover any torn trailing frame at EOF on `cache.roll-bytes`.
+task recover-proof-cache-roll
+  take cache, like proof-certificate-cache
+  like boolean
+
+  firm recovery, recover-roll-segment(cache.roll-bytes)
+
+  fork
+    case is-equal(recovery.status-code, 'clean')
+      back true
+    case is-equal(recovery.status-code, 'torn-tail')
+      save cache.roll-bytes, bytes-slice(cache.roll-bytes, 0, recovery.valid-prefix-bytes)
+      save cache.recovered-torn-bytes, add(cache.recovered-torn-bytes, recovery.torn-tail-bytes)
+      back true
+    miss
+      save cache.roll-bytes, make-empty-proof-roll-bytes(make-word-64(0, 0), make-word-64(0, 1))
+      back false
+
+task certificate-matches-identity, mark private
+  take entry, like proof-certificate-entry
+  take obligation-hash, like text
+  take dependency-digest, like text
+  take prover-version, like text
+  like boolean
+
+  back
+    and
+      and
+        is-equal(entry.obligation-hash, obligation-hash)
+        is-equal(entry.dependency-digest, dependency-digest)
+      is-equal(entry.prover-version, prover-version)
+
+# Look up a discharged proof certificate in `proofs.roll` (tail-first) then
+# `proofs.rack` (`O(log N)` B+tree). Any mismatch in `obligation-hash`,
+# `dependency-hashes`, or `prover-version` misses fail-closed.
+task proof-cache-get
+  take cache, like proof-certificate-cache
+  take obligation-canonical-hash, like text
+  take dependency-hashes, like list, like text
+  take prover-version, like text
+  like maybe, like proof-certificate-entry
+
+  recover-proof-cache-roll(cache)
+
+  firm dependency-digest, compute-dependency-digest(dependency-hashes)
+  firm key-8, compute-proof-cache-key-from-digest(obligation-canonical-hash, dependency-digest, prover-version)
+  firm schema-digest, compute-xxh64(bytes-from-text('term-proof-cache-v1'))
+  firm roll-hit, roll-lookup-backward(cache.roll-bytes, key-8, 0, make-word-64(0, 0), schema-digest)
+
+  fork
+    case is-equal(roll-hit.status-code, 'put')
+      firm decoded, decode-proof-certificate-slab(roll-hit.record.payload)
+
+      case and(decoded.valid, is-above(decoded.entries.length, 0))
+        firm entry, decoded.entries.get(0)
+
+        case certificate-matches-identity(entry, obligation-canonical-hash, dependency-digest, prover-version)
+          save cache.roll-hits, add(cache.roll-hits, 1)
+          back make some, bind value, entry
+
+      save cache.misses, add(cache.misses, 1)
+      back make none
+    case is-equal(roll-hit.status-code, 'remove')
+      save cache.misses, add(cache.misses, 1)
+      back make none
+
+  case is-above(bytes-length(cache.rack-bytes), 0)
+    firm opened, decode-rack(cache.rack-bytes)
+
+    case opened.valid
+      firm rack-hit, rack-get(opened.document, key-8, 0)
+
+      case and(rack-hit.valid, rack-hit.found)
+        firm decoded, decode-proof-certificate-slab(rack-hit.payload)
+
+        case and(decoded.valid, is-above(decoded.entries.length, 0))
+          firm entry, decoded.entries.get(0)
+
+          case certificate-matches-identity(entry, obligation-canonical-hash, dependency-digest, prover-version)
+            save cache.rack-hits, add(cache.rack-hits, 1)
+            back make some, bind value, entry
+
+  save cache.misses, add(cache.misses, 1)
+  back make none
+
+task sort-proof-rack-entries, mark private
+  take entries, like list, like rack-entry-input
+  like list, like rack-entry-input
+
+  case is-maximum(entries.length, 1)
+    back entries
+
+  firm middle, divide(entries.length, 2)
+  flex left, like list, like rack-entry-input
+    make list
+  flex right, like list, like rack-entry-input
+    make list
+  flex index, 0
+
+  walk case, is-below(index, entries.length)
+    fork
+      case is-below(index, middle)
+        left.push(entries.get(index))
+      miss
+        right.push(entries.get(index))
+
+    save index, add(index, 1)
+
+  firm sorted-left, sort-proof-rack-entries(left)
+  firm sorted-right, sort-proof-rack-entries(right)
+  flex merged, like list, like rack-entry-input
+    make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk case, and(is-below(left-index, sorted-left.length), is-below(right-index, sorted-right.length))
+    firm left-item, sorted-left.get(left-index)
+    firm right-item, sorted-right.get(right-index)
+
+    fork
+      case is-maximum(compare-bytes-lex(left-item.key, right-item.key), 0)
+        merged.push(left-item)
+        save left-index, add(left-index, 1)
+      miss
+        merged.push(right-item)
+        save right-index, add(right-index, 1)
+
+  walk case, is-below(left-index, sorted-left.length)
+    merged.push(sorted-left.get(left-index))
+    save left-index, add(left-index, 1)
+
+  walk case, is-below(right-index, sorted-right.length)
+    merged.push(sorted-right.get(right-index))
+    save right-index, add(right-index, 1)
+
+  back merged
+
+# Fold `proofs.roll` into immutable `proofs.rack` (`O(log N)` B+tree lookup
+# across branches and CI runs) and reset `proofs.roll` to a chained empty header.
+task compact-proof-cache
+  take cache, like proof-certificate-cache
+  like proof-cache-compaction-result
+
+  recover-proof-cache-roll(cache)
+
+  firm compacted-roll, compact-roll-segment(cache.roll-bytes, true)
+
+  case not(compacted-roll.valid)
+    back
+      make proof-cache-compaction-result
+        bind valid, false
+        bind entry-count, 0
+        bind rack-bytes-length, bytes-length(cache.rack-bytes)
+        bind message, compacted-roll.message
+
+  flex existing-entries, like list, like rack-entry-input
+    make list
+
+  case is-above(bytes-length(cache.rack-bytes), 0)
+    firm opened, decode-rack(cache.rack-bytes)
+
+    case opened.valid
+      firm minimum-key, encode-be-key-8(make-word-64(0, 0))
+      firm maximum-key, encode-be-key-8(make-word-64(4294967295, 4294967295))
+      firm scanned, rack-scan(opened.document, minimum-key, maximum-key)
+
+      case scanned.valid
+        walk scanned.matches
+          take matched
+          existing-entries.push
+            make-rack-entry-input
+              matched.entry.key
+              matched.entry.level
+              matched.entry.payload-kind
+              matched.payload
+
+  flex merged, like list, like rack-entry-input
+    make list
+  flex rack-index, 0
+  flex roll-index, 0
+  firm roll-entries, compacted-roll.entries
+
+  walk case, and(is-below(rack-index, existing-entries.length), is-below(roll-index, roll-entries.length))
+    firm rack-item, existing-entries.get(rack-index)
+    firm roll-item, roll-entries.get(roll-index)
+    firm order, compare-bytes-lex(rack-item.key, roll-item.key)
+
+    fork
+      case is-below(order, 0)
+        merged.push(rack-item)
+        save rack-index, add(rack-index, 1)
+      case is-above(order, 0)
+        case roll-item.alive
+          merged.push(make-rack-entry-input(roll-item.key, roll-item.level, 1, roll-item.payload))
+
+        save roll-index, add(roll-index, 1)
+      miss
+        case roll-item.alive
+          merged.push(make-rack-entry-input(roll-item.key, roll-item.level, 1, roll-item.payload))
+
+        save rack-index, add(rack-index, 1)
+        save roll-index, add(roll-index, 1)
+
+  walk case, is-below(rack-index, existing-entries.length)
+    merged.push(existing-entries.get(rack-index))
+    save rack-index, add(rack-index, 1)
+
+  walk case, is-below(roll-index, roll-entries.length)
+    firm roll-item, roll-entries.get(roll-index)
+
+    case roll-item.alive
+      merged.push(make-rack-entry-input(roll-item.key, roll-item.level, 1, roll-item.payload))
+
+    save roll-index, add(roll-index, 1)
+
+  firm sorted-entries, sort-proof-rack-entries(merged)
+  firm schema-digest, compute-xxh64(bytes-from-text('term-proof-cache-v1'))
+  firm next-sequence, word-64-add(compacted-roll.compacted-through-sequence, make-word-64(0, 1))
+
+  case is-equal(sorted-entries.length, 0)
+    save cache.rack-bytes, allocate(0)
+    save cache.roll-bytes, make-empty-proof-roll-bytes(make-word-64(0, 0), next-sequence)
+    save cache.compaction-count, add(cache.compaction-count, 1)
+
+    back
+      make proof-cache-compaction-result
+        bind valid, true
+        bind entry-count, 0
+        bind rack-bytes-length, 0
+        bind message, ''
+
+  firm base-options, make-canonical-rack-build-options(0, 8)
+  firm options
+    make rack-build-options
+      bind canonical, true
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind alignment-shift, base-options.alignment-shift
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, false
+      bind zigzag-delta-offsets, false
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 0
+      bind target-internal-entries, 0
+      bind generator-version, 1
+      bind world-seed, make-word-64(0, 0)
+      bind schema-hash, schema-digest
+      bind compacted-through-sequence, compacted-roll.compacted-through-sequence
+      bind zstd-dictionary-identifier, make-word-64(0, 0)
+      bind domain-metadata, allocate(16)
+      bind lineage-root-xxh64, make-word-64(0, 0)
+
+  firm encoded-rack, encode-rack(sorted-entries, options)
+
+  case not(encoded-rack.valid)
+    back
+      make proof-cache-compaction-result
+        bind valid, false
+        bind entry-count, 0
+        bind rack-bytes-length, bytes-length(cache.rack-bytes)
+        bind message, encoded-rack.message
+
+  save cache.rack-bytes, encoded-rack.data
+  save cache.roll-bytes, make-empty-proof-roll-bytes(encoded-rack.header.header-xxh64, next-sequence)
+  save cache.compaction-count, add(cache.compaction-count, 1)
+
+  back
+    make proof-cache-compaction-result
+      bind valid, true
+      bind entry-count, sorted-entries.length
+      bind rack-bytes-length, bytes-length(encoded-rack.data)
+      bind message, ''
+
+# Store one discharged proof certificate as a `.slab` row inside `proofs.roll`
+# (`payload-kind = 1`), auto-compacting into `proofs.rack` when threshold reached.
+task proof-cache-put
+  take cache, like proof-certificate-cache
+  take obligation-canonical-hash, like text
+  take dependency-hashes, like list, like text
+  take prover-version, like text
+  take label, like text
+  take status, like text
+  take ok, like boolean
+  take prover-backend, like text
+  take backend-summary, like text
+  take certificate-payload, like bytes
+  like boolean
+
+  recover-proof-cache-roll(cache)
+
+  firm dependency-digest, compute-dependency-digest(dependency-hashes)
+  firm key-8, compute-proof-cache-key-from-digest(obligation-canonical-hash, dependency-digest, prover-version)
+  flex single-row, like list, like proof-certificate-entry
+    make list
+
+  single-row.push
+    make proof-certificate-entry
+      bind obligation-hash, obligation-canonical-hash
+      bind dependency-digest, dependency-digest
+      bind prover-version, prover-version
+      bind label, label
+      bind status, status
+      bind ok, ok
+      bind prover-backend, prover-backend
+      bind backend-summary, backend-summary
+      bind certificate-payload, certificate-payload
+
+  firm slab-payload, encode-proof-certificate-slab(single-row)
+
+  case is-below(bytes-length(slab-payload), 144)
+    back false
+
+  flex records, like list, like roll-record
+    make list
+
+  records.push
+    make-roll-record-put
+      0
+      1
+      0
+      key-8
+      make-word-64(0, 0)
+      0
+      slab-payload
+
+  firm appended, append-roll-frame(cache.roll-bytes, records, default-roll-frame-write-options())
+
+  case not(appended.valid)
+    back false
+
+  save cache.roll-bytes, appended.segment-bytes
+
+  case and(is-above(cache.compaction-threshold-bytes, 0), is-minimum(bytes-length(cache.roll-bytes), cache.compaction-threshold-bytes))
+    compact-proof-cache(cache)
+
+  back true
+
+# Count distinct live proof entries across `proofs.rack` and `proofs.roll`.
+task proof-cache-entry-count
+  take cache, like proof-certificate-cache
+  like number
+
+  recover-proof-cache-roll(cache)
+
+  flex total, 0
+
+  case is-above(bytes-length(cache.rack-bytes), 0)
+    firm opened, decode-rack(cache.rack-bytes)
+
+    case opened.valid
+      save total, word-64-to-safe-number(opened.document.header.slot-count)
+
+  firm compacted, compact-roll-segment(cache.roll-bytes, false)
+
+  case compacted.valid
+    walk compacted.entries
+      take entry
+
+      case entry.alive
+        flex already-in-rack, false
+
+        case is-above(bytes-length(cache.rack-bytes), 0)
+          firm opened, decode-rack(cache.rack-bytes)
+
+          case opened.valid
+            firm hit, rack-get(opened.document, entry.key, entry.level)
+            save already-in-rack, and(hit.valid, hit.found)
+
+        case not(already-in-rack)
+          save total, add(total, 1)
+
+  back total
+
+# ---- Async Disk Persistence (`proofs.rack` + `proofs.roll`) ----
+
+task load-proof-cache-from-disk, mark async
+  take directory, like text
+  take compaction-threshold-bytes, like number
+    fall default-proof-cache-compaction-bytes
+  like proof-certificate-cache
+
+  firm cache, make-proof-certificate-cache(compaction-threshold-bytes)
+  firm rack-path, path-join(directory, 'proofs.rack')
+  firm roll-path, path-join(directory, 'proofs.roll')
+
+  fork
+    mark unsafe
+
+    case async-path-exists(rack-path, wait true)
+      firm loaded-rack, async-read-bytes(rack-path, wait true)
+      firm checked-rack, decode-rack(loaded-rack)
+
+      case checked-rack.valid
+        save cache.rack-bytes, loaded-rack
+
+  halt take
+    take problem
+    firm ignored-rack, problem
+
+  fork
+    mark unsafe
+
+    case async-path-exists(roll-path, wait true)
+      firm loaded-roll, async-read-bytes(roll-path, wait true)
+
+      case is-minimum(bytes-length(loaded-roll), 64)
+        save cache.roll-bytes, loaded-roll
+        recover-proof-cache-roll(cache)
+
+  halt take
+    take problem
+    firm ignored-roll, problem
+
+  back cache
+
+task flush-proof-cache-to-disk, mark async
+  take cache, like proof-certificate-cache
+  take directory, like text
+  like boolean
+
+  make-folder(directory)
+
+  firm lock-directory, path-join(directory, 'proofs.lock')
+  flex lock-acquired, false
+  flex attempt, 0
+
+  walk case, and(not(lock-acquired), is-below(attempt, 64))
+    fork
+      mark unsafe
+      save lock-acquired, make-new-folder(lock-directory)
+    halt take
+      take problem
+      save lock-acquired, false
+
+    save attempt, add(attempt, 1)
+
+  case not(lock-acquired)
+    back false
+
+  firm process-identifier, read-current-process().id
+  firm rack-path, path-join(directory, 'proofs.rack')
+  firm roll-path, path-join(directory, 'proofs.roll')
+  firm rack-temporary, '{rack-path}.{process-identifier}.tmp'
+  firm roll-temporary, '{roll-path}.{process-identifier}.tmp'
+  flex flushed, false
+
+  fork
+    mark unsafe
+
+    case is-above(bytes-length(cache.rack-bytes), 0)
+      async-write-bytes(rack-temporary, cache.rack-bytes, wait true)
+      async-move-file(rack-temporary, rack-path, wait true)
+
+    async-write-bytes(roll-temporary, cache.roll-bytes, wait true)
+    async-move-file(roll-temporary, roll-path, wait true)
+    save flushed, true
+
+  halt take
+    take problem
+    save flushed, false
+
+  fork
+    mark unsafe
+    remove-all(lock-directory)
+  halt take
+    take cleanup-problem
+    firm ignored-cleanup, cleanup-problem
+
+  back flushed
