@@ -54,6 +54,10 @@ load ./scope
 load @term/compiler/base/collection-helpers
   find has-text
 
+form symbol-export
+  link local, like text
+  link exported, like text
+
 # what a module's text imports, read from its parse tree: its
 # `load` / `bear` paths, whether it has a top-level `view` (a
 # component, whose emitter synthesizes render-runtime calls) or
@@ -67,6 +71,9 @@ form import-find
   # the name each `find` is bound under here when the line
   # aliases it (`find x, name y` -> `y`)
   link aliases, like list, like maybe, like text
+  # local binding name for a default export (`load ./dock/home / name home`)
+  link default-alias, like maybe, like text
+    need false
   # where the path is written, for a refusal of a load that
   # resolves to nothing
   link at, like maybe, like span
@@ -83,10 +90,16 @@ form stray-directive
 form import-scan
   link paths, like list, like text
   link has-zone, like boolean
-  # a top-level web route (`hook /path`), whose lowering calls
+  # a top-level web route (`dock /path` or legacy `hook /path`), whose lowering calls
   # the route runtime
   link has-route, like boolean
   link finds, like list, like import-find
+  # default symbol exported by `bear <symbol>` (single plain identifier)
+  link default-export, like maybe, like text
+    need false
+  # renamed symbol exports from `bear <local>, <exported>`
+  link symbol-exports, like list, like symbol-export
+    need false
   # the built-in bit words the module names, which reach
   # @term/base/bit with no `load`
   link bits, like maybe, like list, like text
@@ -140,6 +153,12 @@ form module-scope
         like text
         like list, like text
     need false
+  link default-binds
+    like maybe
+      like hash
+        like text
+        like text
+    need false
 
 form load-ask
   link path, like text
@@ -189,6 +208,12 @@ form file-scope
   # whether the scope kept a `plain` map at all, which
   # check/overload reads apart from an empty one
   link has-plain, like maybe, like boolean
+    need false
+  link default-binds
+    like maybe
+      like hash
+        like text
+        like text
     need false
 
 # ---- the runtimes a module is given without writing a load ----
@@ -448,6 +473,17 @@ task is-stray-head, mark private
       is-equal(word, 'deck')
       is-equal(word, 'lock')
 
+task is-module-bear-path, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      starts-with(word, '.')
+      starts-with(word, '@')
+      starts-with(word, '/')
+      contains(word, '/')
+
 task scan-imports
   take tree, like root-node
   like import-scan
@@ -459,6 +495,8 @@ task scan-imports
   flex defined, make list
   flex has-zone, false
   flex has-route, false
+  flex default-export, make none
+  flex symbol-exports, make list
   firm words, bit-words()
 
   sift tree
@@ -550,9 +588,9 @@ task scan-imports
               save has-zone, true
               turn next
 
-            # a web route: `hook` whose name is a path. A CLI
-            # command (`hook make`) is not one
-            case and(has-keyword, is-equal(keyword, 'hook'))
+            # a web route: `dock /path` or legacy `hook /path`. A CLI
+            # command (`dock build`, `hook make`) is not one
+            case and(has-keyword, or(is-equal(keyword, 'dock'), is-equal(keyword, 'hook')))
               sift group-head-at(group, 1)
                 case some
                   take named
@@ -585,11 +623,28 @@ task scan-imports
                     sift head-name(first)
                       case some
                         take path
+
+                        # `bear <symbol>` (single plain identifier, not a module path) sets the
+                        # module's default export; `bear <local>, <exported>` renames an export.
+                        case and(is-equal(keyword, 'bear'), not(is-module-bear-path(path)))
+                          sift group-head-at(group, 2)
+                            case some
+                              take exported-name
+                              symbol-exports.push
+                                make symbol-export
+                                  bind local, path
+                                  bind exported, exported-name
+                            case none
+                              save default-export, make some, path
+
+                          turn next
+
                         paths.push(path)
 
                         flex names, make list
                         flex spans, make list
                         flex aliases, make list
+                        flex default-alias, make none
                         flex base, ''
                         flex has-base, false
                         flex at, 2
@@ -597,6 +652,22 @@ task scan-imports
                         walk case, is-below(at, load-nodes.length)
                           firm child, get(load-nodes, at)
                           save at, add(at, 1)
+
+                          # `name <alias>` directly under `load <path>` binds the target
+                          # module's default export (`bear <symbol>`) locally as `<alias>`.
+                          case
+                            and
+                              head-is(child, 'name')
+                              is-equal(keyword, 'load')
+
+                            sift group-head-at(child, 1)
+                              case some
+                                take alias-word
+                                save default-alias, make some, alias-word
+                              case none
+                                firm nothing, 0
+
+                            turn next
 
                           # `base <dir>` beside the `find`
                           # lines. Not a find: it names where
@@ -707,6 +778,13 @@ task scan-imports
                         case has-base
                           save found.base, make some, base
 
+                        sift default-alias
+                          case some
+                            take chosen-default
+                            save found.default-alias, make some, chosen-default
+                          case none
+                            firm nothing, 0
+
                         finds.push(found)
 
                       case none
@@ -731,6 +809,16 @@ task scan-imports
 
   case is-above(strays.length, 0)
     save scan.strays, make some, strays
+
+  sift default-export
+    case some
+      take exported-default
+      save scan.default-export, make some, exported-default
+    case none
+      firm nothing, 0
+
+  case is-above(symbol-exports.length, 0)
+    save scan.symbol-exports, symbol-exports
 
   back scan
 
@@ -1104,6 +1192,8 @@ task walk-one, mark private
   flex at-of, make hash
   flex aliases-of, make hash
   flex plain-of, make hash
+  flex default-binds-of, make hash
+  flex has-default-binds, false
 
   # a module with a view implicitly depends on the render
   # runtime, a module with a web route on the route runtime
@@ -1251,10 +1341,56 @@ task walk-one, mark private
             case entry.bear
               bears.push(dependency.file)
 
+            firm dep-scan, scan(dependency)
+
+            # `load ./dock/home / name home` binds `home` to the target module's
+            # `bear <symbol>` default export.
+            sift entry.default-alias
+              case some
+                take local-default-name
+
+                sift dep-scan.default-export
+                  case some
+                    take target-default-symbol
+                    flex had-def, make none
+
+                    case finds-of.has(target-default-symbol)
+                      firm prior, finds-of.get(target-default-symbol)
+                      save had-def, make some, prior
+
+                    save finds-of.{target-default-symbol}, appended(had-def, dependency.file)
+
+                    flex had-def-alias, make none
+
+                    case aliases-of.has(local-default-name)
+                      firm prior, aliases-of.get(local-default-name)
+                      save had-def-alias, make some, prior
+
+                    save aliases-of.{local-default-name}, appended(had-def-alias, dependency.file)
+
+                    case is-unequal(local-default-name, target-default-symbol)
+                      save default-binds-of.{local-default-name}, target-default-symbol
+                      save has-default-binds, true
+
+                  case none
+                    firm nothing, 0
+
+              case none
+                firm nothing, 0
+
             flex i, 0
 
             walk entry.names
-              take name
+              take raw-name
+              flex name, raw-name
+
+              # Resolve renamed exports (`bear local, exported`) in the target module.
+              walk dep-scan.symbol-exports
+                take sym-exp
+
+                case is-equal(sym-exp.exported, raw-name)
+                  save name, sym-exp.local
+
               flex had, make none
               case finds-of.has(name)
                 firm prior, finds-of.get(name)
@@ -1266,6 +1402,11 @@ task walk-one, mark private
               case is-below(i, entry.aliases.length)
                 save alias, get(entry.aliases, i)
 
+              case and(is-unequal(name, raw-name), is-equal(alias, make none))
+                save alias, make some, raw-name
+                save default-binds-of.{raw-name}, name
+                save has-default-binds, true
+
               sift alias
                 case some
                   take aliased
@@ -1276,6 +1417,10 @@ task walk-one, mark private
                     save had-alias, make some, prior
 
                   save aliases-of.{aliased}, appended(had-alias, dependency.file)
+
+                  case is-unequal(name, raw-name)
+                    save default-binds-of.{aliased}, name
+                    save has-default-binds, true
 
                 case none
                   flex had-plain, make none
@@ -1391,6 +1536,9 @@ task walk-one, mark private
       bind at, make some, at-of
       bind aliases, make some, aliases-of
       bind plain, make some, plain-of
+
+  case has-default-binds
+    save own.default-binds, make some, default-binds-of
 
   back
     make walked-module
@@ -1654,6 +1802,13 @@ task scope-list
         firm listed, entries-of(map)
         save made.plain, make some, listed
         save made.has-plain, make some, true
+      case none
+        firm nothing, 0
+
+    sift own.default-binds
+      case some
+        take binds-map
+        save made.default-binds, make some, binds-map
       case none
         firm nothing, 0
 
