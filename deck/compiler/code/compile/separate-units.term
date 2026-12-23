@@ -76,6 +76,9 @@ load @term/base/text
   find last-index-of
   find substring
   find contains
+  find starts-with
+  find trim
+  find to-lower-case
 
 load @term/base/ordering
   find ordering
@@ -4956,7 +4959,232 @@ task unit-target-cache-key
   unit-key-fields.push(content-digest)
 
   firm unit-key, hash-fields(unit-key-fields)
-  back target-output-key(target, profile, compiler-digest, unit-key)
+  back
+    target-output-key
+      bind target, target
+      bind profile, profile
+      bind compiler-digest, compiler-digest
+      bind unit-key, unit-key
+
+# Content-addressed per-unit disk emission cache entry pointing
+# to `.base/@term/emit/<target>/<shard>/<cache-key>.<extension>`.
+form unit-emit-cache-entry
+  link unit-identifier, like text
+  link target, like text
+  link extension, like text
+  link cache-key, like text
+  link relative-output-path, like text
+  link cache-relative-path, like text
+  link interface-hash, like text
+  link body-hash, like text
+  link target-flags, like text
+
+# Incremental per-unit emission diff partitioning units into dirty
+# (changed cache key) and clean (unchanged cache key, 0 disk writes).
+form unit-emit-diff-plan
+  link target, like text
+  link total-count, like number
+  link dirty-count, like number
+  link clean-count, like number
+  link dirty-units, like list, like unit-emit-cache-entry
+  link clean-units, like list, like unit-emit-cache-entry
+  link next-keys
+    like hash
+      like text
+      like text
+
+# Canonical emitted file extension for one compilation target.
+task unit-emit-extension-for-target
+  take target, like text
+  like text
+
+  firm normalized, to-lower-case(normalize-cache-target(target))
+
+  sift normalized
+    case 'node'
+      back 'mjs'
+    case 'typescript'
+      back 'mjs'
+    case 'javascript'
+      back 'mjs'
+    case 'browser'
+      back 'mjs'
+    case 'rust'
+      back 'rs'
+    case 'swift'
+      back 'swift'
+    case 'kotlin'
+      back 'kt'
+    case 'machine'
+      back 'o'
+    case 'wasm'
+      back 'wasm'
+    case 'llvm'
+      back 'll'
+    miss
+      back 'txt'
+
+# Compute a deterministic content-addressed cache key for one
+# emitted unit from its identifier, public interface hash, body
+# hash, target, target flags, and compiler digest.
+task compute-unit-emit-cache-key
+  take unit-identifier, like text
+  take interface-hash, like text
+  take body-hash, like text
+  take target, like text
+  take target-flags, like text
+    fall 'default'
+  take compiler-digest, like text
+    fall ''
+  like text
+
+  firm normalized-flags, normalize-cache-profile(target-flags)
+  flex fields, like list, like text
+    make list
+
+  fields.push('emit-unit-v1')
+  fields.push(unit-identifier)
+  fields.push(interface-hash)
+  fields.push(body-hash)
+  fields.push(normalized-flags)
+
+  firm unit-digest, hash-fields(fields)
+
+  back
+    target-output-key
+      bind target, target
+      bind profile, normalized-flags
+      bind compiler-digest, compiler-digest
+      bind unit-key, unit-digest
+
+# Build the canonical relative cache file path under
+# `.base/@term/emit/<target>/<shard>/<cache-key>.<extension>`.
+task unit-emit-cache-relative-path
+  take target, like text
+  take cache-key, like text
+  take extension, like text
+  like text
+
+  firm normalized-target, to-lower-case(normalize-cache-target(target))
+  flex shard, '00'
+
+  case is-minimum(cache-key.length, 2)
+    save shard
+      substring
+        bind value, cache-key
+        bind start-index, 0
+        bind end-index, 2
+
+  flex clean-extension, trim(extension)
+
+  case starts-with(clean-extension, '.')
+    save clean-extension
+      substring
+        bind value, clean-extension
+        bind start-index, 1
+        bind end-index, clean-extension.length
+
+  case is-absent(clean-extension)
+    save clean-extension, unit-emit-extension-for-target(normalized-target)
+
+  back '.base/@term/emit/{normalized-target}/{shard}/{cache-key}.{clean-extension}'
+
+# Construct one content-addressed per-unit disk emit cache entry.
+task make-unit-emit-cache-entry
+  take unit-identifier, like text
+  take relative-output-path, like text
+  take interface-hash, like text
+  take body-hash, like text
+  take target, like text
+  take target-flags, like text
+    fall 'default'
+  take compiler-digest, like text
+    fall ''
+  take extension, like text
+    fall ''
+  like unit-emit-cache-entry
+
+  firm normalized-target, to-lower-case(normalize-cache-target(target))
+  firm normalized-flags, normalize-cache-profile(target-flags)
+  flex resolved-extension, trim(extension)
+
+  case is-absent(resolved-extension)
+    save resolved-extension, unit-emit-extension-for-target(normalized-target)
+
+  firm cache-key
+    compute-unit-emit-cache-key
+      bind unit-identifier, unit-identifier
+      bind interface-hash, interface-hash
+      bind body-hash, body-hash
+      bind target, normalized-target
+      bind target-flags, normalized-flags
+      bind compiler-digest, compiler-digest
+  firm cache-relative-path
+    unit-emit-cache-relative-path
+      bind target, normalized-target
+      bind cache-key, cache-key
+      bind extension, resolved-extension
+
+  back
+    make unit-emit-cache-entry
+      bind unit-identifier, unit-identifier
+      bind target, normalized-target
+      bind extension, resolved-extension
+      bind cache-key, cache-key
+      bind relative-output-path, relative-output-path
+      bind cache-relative-path, cache-relative-path
+      bind interface-hash, interface-hash
+      bind body-hash, body-hash
+      bind target-flags, normalized-flags
+
+# Partition unit emit entries into dirty units (must emit and
+# write) and clean units (identical cache key, skip disk write so
+# downstream Cargo and Node mtimes remain untouched).
+task plan-dirty-unit-emissions
+  take target, like text
+  take entries, like list, like unit-emit-cache-entry
+  take previous-keys
+    like hash
+      like text
+      like text
+  like unit-emit-diff-plan
+
+  firm normalized-target, to-lower-case(normalize-cache-target(target))
+  flex dirty-units, like list, like unit-emit-cache-entry
+    make list
+  flex clean-units, like list, like unit-emit-cache-entry
+    make list
+  flex next-keys
+    like hash
+      like text
+      like text
+    make hash
+
+  walk entries
+    take entry
+
+    next-keys.set(entry.unit-identifier, entry.cache-key)
+
+    flex unchanged, false
+
+    case previous-keys.has(entry.unit-identifier)
+      save unchanged, is-equal(previous-keys.get(entry.unit-identifier), entry.cache-key)
+
+    fork
+      case unchanged
+        clean-units.push(entry)
+      miss
+        dirty-units.push(entry)
+
+  back
+    make unit-emit-diff-plan
+      bind target, normalized-target
+      bind total-count, entries.length
+      bind dirty-count, dirty-units.length
+      bind clean-count, clean-units.length
+      bind dirty-units, dirty-units
+      bind clean-units, clean-units
+      bind next-keys, next-keys
 
 # internal prepared state for one unit inside an active wave
 form wave-unit-prepared, mark hide

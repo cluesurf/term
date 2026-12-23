@@ -35,6 +35,9 @@ load @term/compiler/compile/typescript/preludes
   find emit-shared-runtime-ts
   find shared-runtime-imports
 
+load @term/compiler/term/hash
+  find hash-key
+
 # One cross-module import edge attached to a TypeScript module.
 form typescript-module-import
   link target-file, like text
@@ -506,7 +509,42 @@ task strip-trailing-brace, mark private
   flex current, trim(header-line)
 
   case ends-with(current, '\{')
-    save current, trim(substring(current, 0, subtract(current.length, 1)))
+    firm stripped
+      substring
+        bind value, current
+        bind start-index, 0
+        bind end-index, subtract(current.length, 1)
+
+    save current, trim(stripped)
+    back current
+
+  case ends-with(current, '\}')
+    flex cursor, subtract(current.length, 1)
+    flex depth, 0
+
+    walk case, is-above(cursor, -1)
+      firm character
+        substring
+          bind value, current
+          bind start-index, cursor
+          bind end-index, add(cursor, 1)
+
+      fork
+        case is-equal(character, '\}')
+          save depth, add(depth, 1)
+        case is-equal(character, '\{')
+          save depth, subtract(depth, 1)
+
+          case is-equal(depth, 0)
+            firm prefix
+              substring
+                bind value, current
+                bind start-index, 0
+                bind end-index, cursor
+
+            back trim(prefix)
+
+      save cursor, subtract(cursor, 1)
 
   back current
 
@@ -1102,3 +1140,112 @@ task plan-typescript-esm-from-units
       bind edges, edges
       bind output-root, output-root
       bind package-name, package-name
+
+# Incremental TypeScript ESM emit diff partitioning a planned
+# multi-module tree into dirty files that must be written and
+# unchanged paths that preserve existing mtimes on disk.
+form typescript-esm-incremental-plan
+  link output-root, like text
+  link runtime-path, like text
+  link runtime-dirty, like boolean
+  link runtime-hash, like text
+  link entry-module-path, like text
+  link manifest-path, like text
+  link manifest-dirty, like boolean
+  link dirty-files, like list, like file-text
+  link clean-paths, like list, like text
+  link unit-hashes
+    like hash
+      like text
+      like text
+
+# Compute a deterministic content digest for one rendered ESM or
+# declaration file in a multi-module TypeScript output tree.
+task typescript-esm-file-digest
+  take relative-path, like text
+  take content, like text
+  like text
+
+  back hash-key('ts-esm-file-v1\n{relative-path}\n{content}')
+
+# Compare a planned TypeScript ESM tree against prior per-file
+# content hashes so incremental disk emission rewrites ONLY
+# modified modules, `_runtime/index.mjs`, or `package.json`.
+task plan-incremental-typescript-esm-tree
+  take tree, like typescript-esm-tree
+  take previous-hashes
+    like hash
+      like text
+      like text
+  take entry-source-file, like text
+    fall ''
+  like typescript-esm-incremental-plan
+
+  flex entry-module-path, ''
+
+  case is-present(entry-source-file)
+    walk tree.modules
+      take planned-module
+
+      case is-equal(planned-module.source-file, entry-source-file)
+        save entry-module-path, planned-module.module-path
+
+  case and(is-absent(entry-module-path), is-above(tree.modules.length, 0))
+    save entry-module-path, tree.modules.get(0).module-path
+
+  flex dirty-files, like list, like file-text
+    make list
+  flex clean-paths, like list, like text
+    make list
+  flex unit-hashes
+    like hash
+      like text
+      like text
+    make hash
+  flex runtime-dirty, false
+  flex runtime-hash, ''
+  flex manifest-path, ''
+  flex manifest-dirty, false
+
+  walk tree.files
+    take planned-file
+    firm digest, typescript-esm-file-digest(planned-file.name, planned-file.text)
+
+    unit-hashes.set(planned-file.name, digest)
+
+    flex unchanged, false
+
+    case previous-hashes.has(planned-file.name)
+      save unchanged, is-equal(previous-hashes.get(planned-file.name), digest)
+
+    fork
+      case unchanged
+        clean-paths.push(planned-file.name)
+      miss
+        dirty-files.push(planned-file)
+
+    case is-equal(planned-file.name, tree.runtime-path)
+      save runtime-hash, digest
+      save runtime-dirty, not(unchanged)
+
+    firm is-manifest-file
+      or
+        is-equal(planned-file.name, 'package.json')
+        ends-with(planned-file.name, '/package.json')
+
+    case is-manifest-file
+      save manifest-path, planned-file.name
+      save manifest-dirty, not(unchanged)
+
+  back
+    make typescript-esm-incremental-plan
+      bind output-root, tree.output-root
+      bind runtime-path, tree.runtime-path
+      bind runtime-dirty, runtime-dirty
+      bind runtime-hash, runtime-hash
+      bind entry-module-path, entry-module-path
+      bind manifest-path, manifest-path
+      bind manifest-dirty, manifest-dirty
+      bind dirty-files, dirty-files
+      bind clean-paths, clean-paths
+      bind unit-hashes, unit-hashes

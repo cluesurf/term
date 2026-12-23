@@ -1,0 +1,654 @@
+# Batched multi-phase error recovery, error-type cascade suppression,
+# diagnostic budgeting (`--maximum-errors`, `--all`, `--group-by cause`),
+# and resident workspace daemon Salsa early cutoff & cold-CST eviction.
+
+load @term/base/environment
+  find has-variable, name batch-test-has-variable
+  find remove-variable, name batch-test-remove-variable
+  find set-variable, name batch-test-set-variable
+  find variable, name batch-test-variable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name batch-test-contains
+
+load @term/compiler/compile/program/entry
+  find compile-request
+  find compile-text
+  find text-request
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find marker
+  find position
+  find severity
+  find span
+
+load @term/compiler/parser/diagnostic-batch
+  find budget-and-suppress-diagnostics
+  find classify-diagnostic-phase
+  find diagnostic-batch-options
+  find diagnostic-phase-priority
+
+load @term/command/work/serve/daemon
+  find check-daemon-unit
+  find daemon-hot-tree-count
+  find handle-daemon-rpc-line
+  find make-workspace-daemon-database
+  find update-daemon-source
+
+# ---- Test helpers ----
+
+task make-span-at, mark private
+  take file-name, like text
+  take zero-based-line, like number
+  like span
+
+  back
+    make span
+      bind start
+        make position
+          bind line, zero-based-line
+          bind column, 0
+      bind end
+        make position
+          bind line, zero-based-line
+          bind column, 10
+      bind file
+        make some
+          bind value, file-name
+
+task make-diagnostic-item, mark private
+  take code-number, like number
+  take diagnostic-name, like text
+  take message-text, like text
+  take file-name, like text
+  take zero-based-line, like number
+  take level, like severity
+    fall make severity.error
+  like diagnostic
+
+  firm source-span, make-span-at(file-name, zero-based-line)
+  flex markers, like list, like marker
+    make list
+
+  markers.push(make marker, bind span, source-span)
+
+  back
+    make diagnostic
+      bind code, code-number
+      bind rule, make none
+      bind name, diagnostic-name
+      bind message, message-text
+      bind file, file-name
+      bind span, source-span
+      bind markers, markers
+      bind hint, ''
+      bind severity, level
+      bind fixes, make none
+
+task count-diagnostics-named, mark private
+  take items, like list, like diagnostic
+  take expected-name, like text
+  like number
+
+  flex matches, 0
+
+  walk items
+    take item
+
+    case is-same(item.name, expected-name)
+      save matches, add(matches, 1)
+
+  back matches
+
+task list-has-text, mark private
+  take items, like list, like text
+  take expected, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-same(item, expected)
+      back true
+
+  back false
+
+# ---- (a) Multi-phase batched recovery vs --fail-fast ----
+
+test 'collects resolution, type, and ownership errors in a single pass unless fail-fast is set'
+  firm multi-phase-source
+    text
+      form permit, mark sole
+        link id, like number
+
+      task consume-permit
+        take item, like permit
+        like number
+
+        back item.id
+
+      task calls-missing
+        like number
+
+        back missing-helper(1)
+
+      task wrong-arithmetic
+        like number
+
+        back add('hello', 2)
+
+      task double-spend
+        like number
+
+        firm first
+          make permit
+            bind id, 7
+        firm a, consume-permit(first)
+        firm b, consume-permit(first)
+
+        back add(a, b)
+
+  firm had-prior, batch-test-has-variable('TERM_FAIL_FAST')
+  flex prior-value, ''
+
+  case had-prior
+    save prior-value, batch-test-variable('TERM_FAIL_FAST')
+
+  batch-test-remove-variable('TERM_FAIL_FAST')
+
+  firm batched-result
+    compile-text(text-request('multi-phase.term', multi-phase-source))
+
+  want not(batched-result.ok)
+  want is-above(count-diagnostics-named(batched-result.diagnostics, 'unknown-name'), 0)
+  want is-above(count-diagnostics-named(batched-result.diagnostics, 'type-mismatch'), 0)
+  want is-above(count-diagnostics-named(batched-result.diagnostics, 'sole-reused'), 0)
+
+  batch-test-set-variable('TERM_FAIL_FAST', '1')
+
+  firm fail-fast-result
+    compile-text(text-request('multi-phase.term', multi-phase-source))
+
+  fork
+    case had-prior
+      batch-test-set-variable('TERM_FAIL_FAST', prior-value)
+    miss
+      batch-test-remove-variable('TERM_FAIL_FAST')
+
+  want not(fail-fast-result.ok)
+  want is-above(count-diagnostics-named(fail-fast-result.diagnostics, 'unknown-name'), 0)
+  want is-same(count-diagnostics-named(fail-fast-result.diagnostics, 'sole-reused'), 0)
+  want is-below(fail-fast-result.diagnostics.length, batched-result.diagnostics.length)
+
+test 'batches type and ownership errors together when the gate phase passes cleanly'
+  firm type-and-sole-source
+    text
+      form token, mark sole
+        link code, like number
+
+      task spend
+        take item, like token
+        like number
+
+        back item.code
+
+      task mismatched-add
+        like number
+
+        back add('text', 1)
+
+      task reuse-token
+        like number
+
+        firm item
+          make token
+            bind code, 3
+        firm left, spend(item)
+        firm right, spend(item)
+
+        back add(left, right)
+
+  firm compiled, compile-text(text-request('type-and-sole.term', type-and-sole-source))
+
+  want not(compiled.ok)
+  want is-above(count-diagnostics-named(compiled.diagnostics, 'type-mismatch'), 0)
+  want is-above(count-diagnostics-named(compiled.diagnostics, 'sole-reused'), 0)
+
+# ---- (b) error-type cascade suppression ----
+
+test 'poisons undefined symbols with error-type so one bad symbol produces one root error'
+  firm cascade-source
+    text
+      task broken-chain
+        like number
+
+        firm doubled, add(undefined-seed, 1)
+        firm tripled, multiply(doubled, 3)
+        firm larger, is-above(tripled, 0)
+
+        case larger
+          back tripled
+
+        back doubled
+
+  firm compiled, compile-text(text-request('cascade.term', cascade-source))
+
+  want not(compiled.ok)
+  want is-same(count-diagnostics-named(compiled.diagnostics, 'unknown-name'), 1)
+  want is-same(count-diagnostics-named(compiled.diagnostics, 'type-mismatch'), 0)
+  want is-same(compiled.diagnostics.length, 1)
+
+# ---- (c) Budgeting, per-file parse cap, dedup, footer, --all, --group-by cause ----
+
+test 'orders phases, caps parse errors per file, suppresses cascades, and deduplicates repeats'
+  flex raw, like list, like diagnostic
+    make list
+
+  flex parse-index, 0
+
+  walk case, is-below(parse-index, 7)
+    raw.push
+      make-diagnostic-item
+        bind code-number, 1
+        bind diagnostic-name, 'syntax-error'
+        bind message-text, 'unexpected token at line {parse-index}'
+        bind file-name, 'alpha.term'
+        bind zero-based-line, parse-index
+    save parse-index, add(parse-index, 1)
+
+  raw.push
+    make-diagnostic-item
+      bind code-number, 42
+      bind diagnostic-name, 'sole-reused'
+      bind message-text, 'sole value "permit" was already consumed'
+      bind file-name, 'beta.term'
+      bind zero-based-line, 30
+  raw.push
+    make-diagnostic-item
+      bind code-number, 12
+      bind diagnostic-name, 'unknown-name'
+      bind message-text, 'unknown name "missing-value"'
+      bind file-name, 'beta.term'
+      bind zero-based-line, 4
+  raw.push
+    make-diagnostic-item
+      bind code-number, 20
+      bind diagnostic-name, 'type-mismatch'
+      bind message-text, 'expected number, found <error> for "missing-value"'
+      bind file-name, 'beta.term'
+      bind zero-based-line, 6
+  raw.push
+    make-diagnostic-item
+      bind code-number, 20
+      bind diagnostic-name, 'type-mismatch'
+      bind message-text, 'expected text, found number'
+      bind file-name, 'beta.term'
+      bind zero-based-line, 12
+  raw.push
+    make-diagnostic-item
+      bind code-number, 20
+      bind diagnostic-name, 'type-mismatch'
+      bind message-text, 'expected text, found number'
+      bind file-name, 'beta.term'
+      bind zero-based-line, 18
+  raw.push
+    make-diagnostic-item
+      bind code-number, 20
+      bind diagnostic-name, 'type-mismatch'
+      bind message-text, 'expected text, found number'
+      bind file-name, 'gamma.term'
+      bind zero-based-line, 2
+
+  firm options
+    make diagnostic-batch-options
+      bind maximum-errors, 50
+      bind show-all, false
+      bind maximum-parse-per-file, 5
+      bind group-by, 'location'
+      bind suppress-cascades, true
+  firm batched, budget-and-suppress-diagnostics(raw, options)
+
+  want is-same(count-diagnostics-named(batched.diagnostics, 'syntax-error'), 5)
+  want is-same(count-diagnostics-named(batched.diagnostics, 'unknown-name'), 1)
+  want is-same(count-diagnostics-named(batched.diagnostics, 'type-mismatch'), 1)
+  want is-same(count-diagnostics-named(batched.diagnostics, 'sole-reused'), 1)
+  want is-same(batched.deduplicated-count, 2)
+  want is-minimum(batched.suppressed-cascade-count, 3)
+
+  # Verify monotonic phase priority ordering: parse -> resolution -> types -> ownership.
+  flex previous-priority, -1
+
+  walk batched.diagnostics
+    take item
+    firm current-priority, diagnostic-phase-priority(classify-diagnostic-phase(item))
+
+    want is-minimum(current-priority, previous-priority)
+    save previous-priority, current-priority
+
+  # Verify deduplicated message carries `(+2 similar sites)`.
+  flex found-similar-suffix, false
+
+  walk batched.diagnostics
+    take item
+
+    case batch-test-contains(item.message, '(+2 similar sites)')
+      save found-similar-suffix, true
+
+  want found-similar-suffix
+
+test 'enforces maximum-errors cap, --all override, summary footer, and --group-by cause'
+  flex raw, like list, like diagnostic
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 12)
+    flex file-name, 'file-a.term'
+
+    case is-minimum(index, 4)
+      save file-name, 'file-b.term'
+
+    case is-minimum(index, 8)
+      save file-name, 'file-c.term'
+
+    flex symbol-name, 'cause-alpha'
+
+    case is-same(modulo(index, 2), 1)
+      save symbol-name, 'cause-beta'
+
+    raw.push
+      make-diagnostic-item
+        bind code-number, 20
+        bind diagnostic-name, 'type-mismatch'
+        bind message-text, 'mismatch on "{symbol-name}" site {index}'
+        bind file-name, file-name
+        bind zero-based-line, index
+    save index, add(index, 1)
+
+  # Add 3 poisoned cascades.
+  flex cascade-index, 0
+
+  walk case, is-below(cascade-index, 3)
+    raw.push
+      make-diagnostic-item
+        bind code-number, 20
+        bind diagnostic-name, 'type-mismatch'
+        bind message-text, 'cannot unify <error> with number at {cascade-index}'
+        bind file-name, 'file-a.term'
+        bind zero-based-line, add(50, cascade-index)
+    save cascade-index, add(cascade-index, 1)
+
+  firm capped-options
+    make diagnostic-batch-options
+      bind maximum-errors, 4
+      bind show-all, false
+      bind maximum-parse-per-file, 5
+      bind group-by, 'location'
+      bind suppress-cascades, true
+  firm capped, budget-and-suppress-diagnostics(raw, capped-options)
+
+  want is-same(capped.shown-count, 4)
+  want is-same(capped.root-cause-count, 12)
+  want is-same(capped.file-count, 3)
+  want is-same(capped.suppressed-cascade-count, 3)
+  want capped.truncated
+  want
+    batch-test-contains
+      capped.footer
+      'Showing 4 of 12 root-cause errors across 3 files (3 cascaded errors suppressed)'
+  want batch-test-contains(capped.footer, '--all')
+
+  firm all-options
+    make diagnostic-batch-options
+      bind maximum-errors, 4
+      bind show-all, true
+      bind maximum-parse-per-file, 5
+      bind group-by, 'cause'
+      bind suppress-cascades, true
+  firm expanded, budget-and-suppress-diagnostics(raw, all-options)
+
+  want is-same(expanded.shown-count, 12)
+  want not(expanded.truncated)
+  want
+    is-same
+      expanded.footer
+      'Showing 12 of 12 root-cause errors across 3 files (3 cascaded errors suppressed)'
+  want is-same(expanded.groups.length, 2)
+  want is-same(expanded.groups.get(0).cause-key, 'type-mismatch:cause-alpha')
+  want is-same(expanded.groups.get(0).total-sites, 6)
+  want is-same(expanded.groups.get(1).cause-key, 'type-mismatch:cause-beta')
+  want is-same(expanded.groups.get(1).total-sites, 6)
+
+# ---- (d) Resident workspace daemon early cutoff, cold-CST eviction, & JSON-RPC ----
+
+test 'daemon performs Salsa early cutoff on body-only edits and invalidates dependents on interface edits'
+  firm database, make-workspace-daemon-database('/virtual-workspace', 4)
+  firm math-file, '/virtual-workspace/math.term'
+  firm app-file, '/virtual-workspace/app.term'
+
+  firm math-initial
+    text
+      task double-value
+        take value, like number
+        like number
+
+        back multiply(value, 2)
+
+  firm app-source
+    text
+      load ./math
+        find double-value
+
+      task compute
+        like number
+
+        back double-value(21)
+
+  update-daemon-source
+    bind database, database
+    bind file, math-file
+    bind text, math-initial
+  update-daemon-source
+    bind database, database
+    bind file, app-file
+    bind text, app-source
+
+  firm options
+    make diagnostic-batch-options
+      bind maximum-errors, 50
+      bind show-all, false
+      bind maximum-parse-per-file, 5
+      bind group-by, 'location'
+      bind suppress-cascades, true
+
+  firm first-math
+    check-daemon-unit
+      bind database, database
+      bind file, math-file
+      bind options, options
+  firm first-app
+    check-daemon-unit
+      bind database, database
+      bind file, app-file
+      bind options, options
+
+  want first-math.ok
+  want not(first-math.cache-hit)
+  want first-app.ok
+  want not(first-app.cache-hit)
+
+  firm warm-app
+    check-daemon-unit
+      bind database, database
+      bind file, app-file
+      bind options, options
+
+  want warm-app.ok
+  want warm-app.cache-hit
+
+  # Body-only edit to `math.term`: signature is identical, so Salsa early
+  # cutoff must leave `app.term` cached and valid.
+  firm math-body-edit
+    text
+      task double-value
+        take value, like number
+        like number
+
+        back add(value, value)
+
+  firm body-update
+    update-daemon-source
+      bind database, database
+      bind file, math-file
+      bind text, math-body-edit
+
+  want body-update.source-changed
+  want not(body-update.interface-changed)
+  want body-update.body-only-edit
+  want body-update.early-cutoff
+  want is-same(body-update.invalidated-files.length, 1)
+  want list-has-text(body-update.invalidated-files, math-file)
+  want not(list-has-text(body-update.invalidated-files, app-file))
+
+  firm cutoff-app
+    check-daemon-unit
+      bind database, database
+      bind file, app-file
+      bind options, options
+
+  want cutoff-app.ok
+  want cutoff-app.cache-hit
+
+  firm rechecked-math
+    check-daemon-unit
+      bind database, database
+      bind file, math-file
+      bind options, options
+
+  want rechecked-math.ok
+  want not(rechecked-math.cache-hit)
+
+  # Interface edit to `math.term`: return type changes from `number` to
+  # `text`, so dependent `app.term` MUST be invalidated and rechecked.
+  firm math-interface-edit
+    text
+      task double-value
+        take value, like number
+        like text
+
+        back 'text-result'
+
+  firm interface-update
+    update-daemon-source
+      bind database, database
+      bind file, math-file
+      bind text, math-interface-edit
+
+  want interface-update.source-changed
+  want interface-update.interface-changed
+  want not(interface-update.early-cutoff)
+  want is-same(interface-update.invalidated-files.length, 2)
+  want list-has-text(interface-update.invalidated-files, math-file)
+  want list-has-text(interface-update.invalidated-files, app-file)
+
+  firm broken-app
+    check-daemon-unit
+      bind database, database
+      bind file, app-file
+      bind options, options
+
+  want not(broken-app.cache-hit)
+  want not(broken-app.ok)
+  want is-above(count-diagnostics-named(broken-app.diagnostics, 'type-mismatch'), 0)
+
+test 'daemon evicts cold syntax trees past maximum-hot-trees and handles JSON-RPC 2.0 lines'
+  firm database, make-workspace-daemon-database('/virtual-evict', 2)
+
+  firm unit-one-source
+    text
+      task one
+        like number
+
+        back 1
+
+  firm unit-two-source
+    text
+      task two
+        like number
+
+        back 2
+
+  firm unit-three-source
+    text
+      task three
+        like number
+
+        back 3
+
+  firm unit-four-source
+    text
+      task four
+        like number
+
+        back 4
+
+  update-daemon-source
+    bind database, database
+    bind file, '/virtual-evict/unit-1.term'
+    bind text, unit-one-source
+  update-daemon-source
+    bind database, database
+    bind file, '/virtual-evict/unit-2.term'
+    bind text, unit-two-source
+  update-daemon-source
+    bind database, database
+    bind file, '/virtual-evict/unit-3.term'
+    bind text, unit-three-source
+  update-daemon-source
+    bind database, database
+    bind file, '/virtual-evict/unit-4.term'
+    bind text, unit-four-source
+
+  want is-same(daemon-hot-tree-count(database), 2)
+  want is-same(database.evicted-tree-total, 2)
+  want is-same(database.units.length(), 4)
+
+  firm health-reply
+    handle-daemon-rpc-line
+      database
+      '\{"jsonrpc":"2.0","id":1,"method":"daemon/health","params":\{\}\}'
+
+  want batch-test-contains(health-reply, '"jsonrpc":"2.0"')
+  want batch-test-contains(health-reply, '"ok":true')
+  want batch-test-contains(health-reply, '"hot_trees":2')
+  want batch-test-contains(health-reply, '"evicted_trees":2')
+
+  firm check-reply
+    handle-daemon-rpc-line
+      database
+      '\{"jsonrpc":"2.0","id":2,"method":"daemon/check","params":\{"file":"unit-4.term"\}\}'
+
+  want batch-test-contains(check-reply, '"ok":true')
+  want batch-test-contains(check-reply, '"cache_hit":false')
+
+  firm cached-reply
+    handle-daemon-rpc-line
+      database
+      '\{"jsonrpc":"2.0","id":3,"method":"daemon/check","params":\{"file":"unit-4.term"\}\}'
+
+  want batch-test-contains(cached-reply, '"ok":true')
+  want batch-test-contains(cached-reply, '"cache_hit":true')
+
+  firm shutdown-reply
+    handle-daemon-rpc-line
+      database
+      '\{"jsonrpc":"2.0","id":4,"method":"daemon/shutdown","params":\{\}\}'
+
+  want batch-test-contains(shutdown-reply, '"shutting_down":true')

@@ -87,6 +87,7 @@ load @term/compiler/compile/node
   find type
   find expression
   find statement
+  find binding
   find binary-op
   find unary-op
   find field-value
@@ -115,6 +116,9 @@ load @term/compiler/compile/type-text
   find show-type
 
 load @term/compiler/compile/surface
+  find is-language-word
+  find is-binary-builtin
+  find is-unary-builtin
   find is-presence-builtin
 
 load @term/compiler/compile/text-methods
@@ -6256,6 +6260,8 @@ task check-return
               flex nothing, 0
             case dynamic
               flex nothing, 0
+            case error
+              flex nothing, 0
             case named
               take name, name result-name
               case and is-unequal(result-name, 'void'), is-unequal(result-name, 'unit')
@@ -6567,6 +6573,8 @@ task check-for-each
       flex held, resolve-held(st, iterable-found.type)
       flex item-type, element
       sift held
+        case error
+          save item-type, error-type()
         case array
           take held-element
           flex given, resolve-held(st, held-element)
@@ -6574,6 +6582,8 @@ task check-for-each
             case dynamic
               save item-type, given
             case unknown
+              save item-type, given
+            case error
               save item-type, given
             miss flex nothing, 0
         miss flex nothing, 0
@@ -10369,6 +10379,7 @@ task infer-expression
       back inferred-of(found-type, with-type(node, found-type))
     case variable
       take name, name variable-name
+      take binding, name variable-binding
       case env.has(variable-name)
         flex found-type, instantiate-held(st, env.get(variable-name))
         back inferred-of(found-type, with-type(node, found-type))
@@ -10424,6 +10435,13 @@ task infer-expression
       case st.seeder.bare-forms.has(variable-name)
         flex found-type, form-sort(st, variable-name)
         back inferred-of(found-type, with-type(node, found-type))
+      case
+        is-unresolved-poisoned-variable
+          bind state, st
+          bind symbol-name, variable-name
+          bind symbol-binding, variable-binding
+        firm poisoned-type, error-type()
+        back inferred-of(poisoned-type, with-type(node, poisoned-type))
       flex found-type, unknown-type()
       back inferred-of(found-type, with-type(node, found-type))
     case unary
@@ -10818,13 +10836,21 @@ task infer-binary
       flex right-span, expression-span(right-node)
       sift binary-op-of
         case both
+          firm both-errors-before, st.diagnostics.length
           expect(st, left-type, boolean-type(), left-span, 'logical operand')
           expect(st, right-type, boolean-type(), right-span, 'logical operand')
+          case is-above(st.diagnostics.length, both-errors-before)
+            firm poisoned, error-type()
+            back inferred-of(poisoned, with-type(node, poisoned))
           flex found-type, boolean-type()
           back inferred-of(found-type, with-type(node, found-type))
         case either
+          firm either-errors-before, st.diagnostics.length
           expect(st, left-type, boolean-type(), left-span, 'logical operand')
           expect(st, right-type, boolean-type(), right-span, 'logical operand')
+          case is-above(st.diagnostics.length, either-errors-before)
+            firm poisoned, error-type()
+            back inferred-of(poisoned, with-type(node, poisoned))
           flex found-type, boolean-type()
           back inferred-of(found-type, with-type(node, found-type))
         case equal
@@ -10855,8 +10881,8 @@ task infer-binary
               binary-span
               '`add` adds two numbers, and this one is given text'
               'join texts with a template: \'{joined}\''
-            flex found-type, string-type()
-            back inferred-of(found-type, with-type(node, found-type))
+            firm poisoned-plus, error-type()
+            back inferred-of(poisoned-plus, with-type(node, poisoned-plus))
         miss flex nothing, 0
       flex errors-before, st.diagnostics.length
       expect(st, left-type, numeric, left-span, 'arithmetic operand')
@@ -10885,12 +10911,19 @@ task compared
 
   firm left-resolved, unfold-held(st, resolve-held(st, left-type))
   firm right-resolved, unfold-held(st, resolve-held(st, right-type))
+  firm compare-errors-before, st.diagnostics.length
   case or(is-text-index-type(left-resolved), is-text-index-type(right-resolved))
     expect(st, right-type, left-type, right-span, 'comparison operand')
+    case is-above(st.diagnostics.length, compare-errors-before)
+      firm poisoned-index, error-type()
+      back inferred-of(poisoned-index, with-type(node, poisoned-index))
     firm index-result, boolean-type()
     back inferred-of(index-result, with-type(node, index-result))
   expect(st, left-type, numeric, left-span, 'comparison operand')
   expect(st, right-type, numeric, right-span, 'comparison operand')
+  case is-above(st.diagnostics.length, compare-errors-before)
+    firm poisoned-compare, error-type()
+    back inferred-of(poisoned-compare, with-type(node, poisoned-compare))
   flex found-type, boolean-type()
   back inferred-of(found-type, with-type(node, found-type))
 
@@ -10912,12 +10945,16 @@ task equated
 
   mark private
 
+  firm equate-errors-before, st.diagnostics.length
   fork
     case is-float-held(st, numeric)
       expect(st, left-type, numeric, left-span, 'comparison operands')
       expect(st, right-type, numeric, right-span, 'comparison operands')
     miss
       expect(st, right-type, left-type, right-span, 'comparison operands')
+  case is-above(st.diagnostics.length, equate-errors-before)
+    firm poisoned-equate, error-type()
+    back inferred-of(poisoned-equate, with-type(node, poisoned-equate))
   flex found-type, boolean-type()
   back inferred-of(found-type, with-type(node, found-type))
 
@@ -13710,47 +13747,48 @@ task infer-call-with
       walk arg-types
         take arg-type
         case not(contains(left-out, at))
-          firm expected-param
-            substitute-type-value-args(signature.params.get(at), call-value-bindings)
-          firm raw-why
-            raw-entry-refusal st
-              args.get(at)
-              expected-param
-              name
-          fork
-            case is-absent(raw-why)
-              sift
-                try-coerce-cast st
-                  args.get(at)
-                  arg-type
-                  expected-param
-                  expression-span(args.get(at))
-                case some
-                  take coerced
-                  save args.{at}, coerced
-                  save current, with-arguments(current, args)
-                case none
-                  sift
-                    try-coerce-mold-upcast st
-                      args.get(at)
-                      arg-type
-                      expected-param
-                      expression-span(args.get(at))
-                    case some
-                      take upcast
-                      save args.{at}, upcast
-                      save current, with-arguments(current, args)
-                    case none
-                      expect st
+          case not(is-error-type(resolve-held(st, arg-type)))
+            firm expected-param
+              substitute-type-value-args(signature.params.get(at), call-value-bindings)
+            firm raw-why
+              raw-entry-refusal st
+                args.get(at)
+                expected-param
+                name
+            fork
+              case is-absent(raw-why)
+                sift
+                  try-coerce-cast st
+                    args.get(at)
+                    arg-type
+                    expected-param
+                    expression-span(args.get(at))
+                  case some
+                    take coerced
+                    save args.{at}, coerced
+                    save current, with-arguments(current, args)
+                  case none
+                    sift
+                      try-coerce-mold-upcast st
+                        args.get(at)
                         arg-type
                         expected-param
                         expression-span(args.get(at))
-                        'argument'
-            miss
-              say st
-                make type-mismatch
-                expression-span(args.get(at))
-                raw-why
+                      case some
+                        take upcast
+                        save args.{at}, upcast
+                        save current, with-arguments(current, args)
+                      case none
+                        expect st
+                          arg-type
+                          expected-param
+                          expression-span(args.get(at))
+                          'argument'
+              miss
+                say st
+                  make type-mismatch
+                  expression-span(args.get(at))
+                  raw-why
         save at, add(at, 1)
     # INSTANCE RESOLUTION (tabled, cycle-checked, supporting multi-parent masks,
     # conditional suits, out/semi-out, priority)
@@ -14174,14 +14212,22 @@ task verify-trait-bounds
     flex concrete, resolve-deep(st, bound.variable)
     flex goal-args, make list
     goal-args.push(concrete)
+    flex goal-poisoned, is-error-type(concrete)
     walk bound.args
       take ba
-      goal-args.push(resolve-deep(st, ba))
+      firm resolved-arg, resolve-deep(st, ba)
+      case is-error-type(resolved-arg)
+        save goal-poisoned, true
+      goal-args.push(resolved-arg)
+    case goal-poisoned
+      turn next
     flex goal
       make instance-goal
         bind mask, bound.mask
         bind args, goal-args
     sift concrete
+      case error
+        turn next
       case unknown
         turn next
       case dynamic
@@ -14266,3 +14312,85 @@ task verify-trait-bounds
                   make no-instance
                   at-span
                   'no "{bound.mask}" instance for "{target-label}"'
+
+# Whether a symbol name is a compiler intrinsic or surface keyword
+# that never carries a resolved lexical binding.
+task is-compiler-intrinsic-symbol, mark private
+  take symbol-name, like text
+  like boolean
+
+  back
+    or
+      is-same(symbol-name, 'fill-form')
+      is-same(symbol-name, 'melt-form')
+      is-same(symbol-name, 'inspect-form')
+      is-same(symbol-name, 'native-test')
+      is-same(symbol-name, 'native-test-else')
+      is-same(symbol-name, 'debug')
+      is-same(symbol-name, 'compute-binary-operation')
+      is-same(symbol-name, 'compute-prefixed-unary-operation')
+      is-same(symbol-name, 'call-keyword')
+      is-same(symbol-name, 'set-dynamic-aspect')
+      is-same(symbol-name, 'get-dynamic-aspect')
+      is-same(symbol-name, 'delete-dynamic-aspect')
+      is-same(symbol-name, 'try')
+      is-same(symbol-name, 'self')
+      is-same(symbol-name, 'back')
+      is-same(symbol-name, 'none')
+      is-same(symbol-name, 'some')
+      is-same(symbol-name, 'true')
+      is-same(symbol-name, 'false')
+      is-same(symbol-name, 'null')
+      is-same(symbol-name, 'void')
+      is-same(symbol-name, 'unit')
+      is-same(symbol-name, 'type')
+      is-same(symbol-name, 'hold')
+      is-same(symbol-name, 'sort')
+      is-same(symbol-name, 'rank')
+      is-same(symbol-name, 'maybe')
+      is-same(symbol-name, 'pair')
+      is-same(symbol-name, 'result')
+      is-same(symbol-name, 'side')
+
+# True when a variable reference has no lexical/module binding and
+# does not name any known type, mask, method, builtin, or intrinsic,
+# so it should poison downstream expressions with `error-type` to
+# suppress cascading secondary diagnostics.
+task is-unresolved-poisoned-variable, mark private
+  take state, like infer-state
+  take symbol-name, like text
+  take symbol-binding, like maybe, like binding
+  like boolean
+
+  sift symbol-binding
+    case some
+      back false
+    case none
+      firm unresolved-check, 0
+
+  case
+    or
+      is-absent(symbol-name)
+      is-language-word(symbol-name)
+      is-binary-builtin(symbol-name)
+      is-unary-builtin(symbol-name)
+      is-presence-builtin(symbol-name)
+      is-compiler-intrinsic-symbol(symbol-name)
+    back false
+
+  case
+    or
+      state.records.has(symbol-name)
+      state.enums.has(symbol-name)
+      state.opaque-types.has(symbol-name)
+      state.mask-names.has(symbol-name)
+      state.mask-tasks.has(symbol-name)
+      state.mask-methods.has(symbol-name)
+      state.method-names.has(symbol-name)
+      state.variant-enum.has(symbol-name)
+      state.transparent-alias.has(symbol-name)
+      state.debug-intrinsics.has(symbol-name)
+      state.overload-groups.has(symbol-name)
+    back false
+
+  back true
