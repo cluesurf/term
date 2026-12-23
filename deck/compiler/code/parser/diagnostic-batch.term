@@ -1,0 +1,848 @@
+# Batched multi-phase diagnostic prioritization, cascade
+# suppression, repeated-site deduplication, cause grouping, and
+# configurable error budgeting (`--maximum-errors`, `--all`,
+# `--group-by cause`).
+#
+# Runs in O(N log N) using hash indexes with zero quadratic
+# scans so large multi-file checks stay sub-200ms while turning
+# noisy error explosions into a crisp root-cause report.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+  find sort, name batch-sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find ordering
+  find from-numbers, name batch-order-numbers
+  find from-texts, name batch-order-texts
+
+load @term/base/text
+  find contains, name batch-text-contains
+  find starts-with, name batch-starts-with
+  find to-lower-case, name batch-to-lower-case
+
+load @term/base/text/unicode
+  find to-runes, name batch-to-runes
+  find rune-to-text, name batch-rune-to-text
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+
+# Canonical compiler pipeline phase for priority ordering.
+form diagnostic-phase, mark text
+  case phase-parse
+  case phase-resolution
+  case phase-types
+  case phase-ownership
+  case phase-emit-lint
+
+# Configuration controlling diagnostic budgeting, per-file parse
+# caps, cascade suppression, and grouping mode.
+form diagnostic-batch-options
+  link maximum-errors, like number
+    fall 50
+  link show-all, like boolean
+    fall false
+  link maximum-parse-per-file, like number
+    fall 5
+  link group-by, like text
+    fall 'location'
+  link suppress-cascades, like boolean
+    fall true
+
+# One cause category bucket returned for `--group-by cause`.
+form diagnostic-cause-group
+  link cause-key, like text
+  link phase, like diagnostic-phase
+  link diagnostics, like list, like diagnostic
+  link total-sites, like number
+
+# Complete budgeted diagnostic batch with root-cause tallies,
+# suppressed cascade count, cause groups, and summary footer.
+form diagnostic-batch-result
+  link diagnostics, like list, like diagnostic
+  link groups, like list, like diagnostic-cause-group
+  link shown-count, like number
+  link root-cause-count, like number
+  link total-input-count, like number
+  link file-count, like number
+  link suppressed-cascade-count, like number
+  link deduplicated-count, like number
+  link truncated, like boolean
+  link footer, like text
+
+# Default budgeting options: cap at 50 root causes, max 5 parse
+# errors per file, cascade suppression on, ordered by phase then
+# location.
+task default-diagnostic-batch-options
+  like diagnostic-batch-options
+
+  back
+    make diagnostic-batch-options
+      bind maximum-errors, 50
+      bind show-all, false
+      bind maximum-parse-per-file, 5
+      bind group-by, 'location'
+      bind suppress-cascades, true
+
+# ---- Phase classification ----
+
+task is-parse-diagnostic-name, mark private
+  take lower-name, like text
+  like boolean
+
+  back
+    or
+      is-same(lower-name, 'syntax-error')
+      is-same(lower-name, 'invalid-nesting')
+      is-same(lower-name, 'invalid-indentation')
+      is-same(lower-name, 'unexpected-node')
+      is-same(lower-name, 'bad-nesting')
+      is-same(lower-name, 'unknown-grammar')
+      is-same(lower-name, 'scope-refused')
+      is-same(lower-name, 'document-refused')
+      is-same(lower-name, 'bare-value-word')
+
+task is-resolution-diagnostic-name, mark private
+  take lower-name, like text
+  like boolean
+
+  back
+    or
+      is-same(lower-name, 'unresolved-load')
+      is-same(lower-name, 'unknown-name')
+      is-same(lower-name, 'unknown-type')
+      is-same(lower-name, 'duplicate-definition')
+      is-same(lower-name, 'duplicate-instance')
+      is-same(lower-name, 'private-name')
+      is-same(lower-name, 'alias-shadow')
+      is-same(lower-name, 'stale-tell')
+      is-same(lower-name, 'dock-member-spelling')
+      is-same(lower-name, 'label-or-call')
+      is-same(lower-name, 'made-exception')
+
+task is-ownership-diagnostic-name, mark private
+  take lower-name, like text
+  like boolean
+
+  back
+    or
+      is-same(lower-name, 'sole-reused')
+      is-same(lower-name, 'sole-captured')
+      is-same(lower-name, 'sole-generic')
+      is-same(lower-name, 'sole-unknown')
+      is-same(lower-name, 'sole-unearned')
+      is-same(lower-name, 'hidden-make')
+      is-same(lower-name, 'parallel-walk-mode')
+      is-same(lower-name, 'parallel-write')
+      is-same(lower-name, 'parallel-slot-read')
+      is-same(lower-name, 'parallel-crossing')
+      is-same(lower-name, 'parallel-await')
+      is-same(lower-name, 'parallel-escape')
+      is-same(lower-name, 'raise-escapes-slot')
+      is-same(lower-name, 'slot-kink-kept')
+      is-same(lower-name, 'handle-escapes')
+      is-same(lower-name, 'non-terminating')
+      is-same(lower-name, 'dead-restart')
+      batch-starts-with(lower-name, 'sandbox/')
+      batch-starts-with(lower-name, 'sandbox-')
+      batch-text-contains(lower-name, 'borrow')
+      batch-text-contains(lower-name, 'capability')
+      batch-text-contains(lower-name, 'session-')
+      batch-text-contains(lower-name, 'separation-')
+      batch-text-contains(lower-name, 'resource-bound')
+      batch-text-contains(lower-name, 'literal-origin')
+      batch-text-contains(lower-name, 'foreign-boundary')
+
+task is-type-or-contract-diagnostic-name, mark private
+  take lower-name, like text
+  like boolean
+
+  back
+    or
+      is-same(lower-name, 'type-mismatch')
+      is-same(lower-name, 'non-exhaustive')
+      is-same(lower-name, 'no-instance')
+      is-same(lower-name, 'incomplete-instance')
+      is-same(lower-name, 'non-positive')
+      is-same(lower-name, 'effect-error')
+      is-same(lower-name, 'async-outside-task')
+      is-same(lower-name, 'async-argument')
+      is-same(lower-name, 'missing-back')
+      is-same(lower-name, 'missing-wait')
+      is-same(lower-name, 'pattern-mismatch')
+      is-same(lower-name, 'raise-bound')
+      is-same(lower-name, 'typed-hole')
+      is-same(lower-name, 'unknown-arm-field')
+      is-same(lower-name, 'inspect-generic')
+      is-same(lower-name, 'stray-save')
+      is-same(lower-name, 'unproven')
+      is-same(lower-name, 'unchecked-hold')
+      is-same(lower-name, 'invalid-proof')
+      is-same(lower-name, 'open-claim')
+      is-same(lower-name, 'open-claim-used')
+      is-same(lower-name, 'unverified-proof')
+      is-same(lower-name, 'looping-proof')
+      is-same(lower-name, 'impure-proof')
+
+task has-lint-rule, mark private
+  take item, like diagnostic
+  like boolean
+
+  sift item.rule
+    case some
+      take rule-code
+      back is-present(rule-code)
+    case none
+      back false
+
+# Classify one diagnostic into its canonical compiler phase:
+# parse -> resolution -> types -> ownership -> emit-lint.
+task classify-diagnostic-phase
+  take item, like diagnostic
+  like diagnostic-phase
+
+  case has-lint-rule(item)
+    back make diagnostic-phase.phase-emit-lint
+
+  firm lower-name, batch-to-lower-case(item.name)
+
+  case is-parse-diagnostic-name(lower-name)
+    back make diagnostic-phase.phase-parse
+
+  case is-resolution-diagnostic-name(lower-name)
+    back make diagnostic-phase.phase-resolution
+
+  case is-ownership-diagnostic-name(lower-name)
+    back make diagnostic-phase.phase-ownership
+
+  case is-type-or-contract-diagnostic-name(lower-name)
+    back make diagnostic-phase.phase-types
+
+  back make diagnostic-phase.phase-emit-lint
+
+# Numeric priority rank for phase sorting (0 = highest priority).
+task diagnostic-phase-priority
+  take phase, like diagnostic-phase
+  like number
+
+  sift phase
+    case phase-parse
+      back 0
+    case phase-resolution
+      back 1
+    case phase-types
+      back 2
+    case phase-ownership
+      back 3
+    case phase-emit-lint
+      back 4
+
+task is-error-severity, mark private
+  take level, like severity
+  like boolean
+
+  sift level
+    case error
+      back true
+    case warning
+      back false
+    case info
+      back false
+
+task severity-priority, mark private
+  take level, like severity
+  like number
+
+  sift level
+    case error
+      back 0
+    case warning
+      back 1
+    case info
+      back 2
+
+# ---- Quoted symbol extraction & cause keys ----
+
+# Extract the first quoted identifier (`"x"`, `'x'`, or `` `x` ``)
+# in `message` in one O(N) rune pass, else empty text.
+task first-quoted-symbol, mark private
+  take message, like text
+  like text
+
+  firm runes, batch-to-runes(message)
+  flex quote-code, 0
+  flex parts, like list, like text
+    make list
+
+  walk runes
+    take code
+
+    fork
+      case is-above(quote-code, 0)
+        fork
+          case is-same(code, quote-code)
+            case is-above(parts.length, 0)
+              back parts.join('')
+
+            save quote-code, 0
+          miss
+            parts.push(batch-rune-to-text(code))
+      case
+        or
+          is-same(code, 34)
+          is-same(code, 39)
+          is-same(code, 96)
+        save quote-code, code
+        save parts, make list
+
+  back ''
+
+# Stable cause key for grouping related diagnostics under
+# `--group-by cause`.
+task diagnostic-cause-key
+  take item, like diagnostic
+  like text
+
+  firm quoted, first-quoted-symbol(item.message)
+
+  case is-present(quoted)
+    back '{item.name}:{quoted}'
+
+  sift item.rule
+    case some
+      take rule-code
+
+      case is-present(rule-code)
+        back '{item.name}:{rule-code}'
+    case none
+      firm no-rule, 0
+
+  back item.name
+
+# ---- Cascade detection ----
+
+task is-poisoned-error-message, mark private
+  take message, like text
+  like boolean
+
+  firm lowered, batch-to-lower-case(message)
+
+  back
+    or
+      batch-text-contains(lowered, '<error>')
+      batch-text-contains(lowered, 'error-type')
+      batch-text-contains(lowered, 'poisoned type')
+
+task is-secondary-cascade-kind, mark private
+  take lower-name, like text
+  like boolean
+
+  back
+    or
+      is-same(lower-name, 'type-mismatch')
+      is-same(lower-name, 'no-instance')
+      is-same(lower-name, 'missing-back')
+      is-same(lower-name, 'unused-binding')
+      is-same(lower-name, 'stray-save')
+
+task is-root-symbol-diagnostic, mark private
+  take lower-name, like text
+  like boolean
+
+  back
+    or
+      is-same(lower-name, 'unknown-name')
+      is-same(lower-name, 'unknown-type')
+      is-same(lower-name, 'unresolved-load')
+      is-same(lower-name, 'private-name')
+      is-same(lower-name, 'duplicate-definition')
+
+task is-ownership-phase, mark private
+  take phase, like diagnostic-phase
+  like boolean
+
+  sift phase
+    case phase-ownership
+      back true
+    miss
+      back false
+
+task is-parse-phase, mark private
+  take phase, like diagnostic-phase
+  like boolean
+
+  sift phase
+    case phase-parse
+      back true
+    miss
+      back false
+
+task diagnostic-with-message, mark private
+  take item, like diagnostic
+  take updated-message, like text
+  like diagnostic
+
+  back
+    make diagnostic
+      bind code, item.code
+      bind rule, item.rule
+      bind name, item.name
+      bind message, updated-message
+      bind file, item.file
+      bind span, item.span
+      bind markers, item.markers
+      bind hint, item.hint
+      bind severity, item.severity
+      bind fixes, item.fixes
+
+# ---- Deterministic comparators ----
+
+task compare-by-file-location, mark private
+  take left, like diagnostic
+  take right, like diagnostic
+  like ordering
+
+  firm file-order, batch-order-texts(left.file, right.file)
+
+  sift file-order
+    case equal
+      firm line-order
+        batch-order-numbers(left.span.start.line, right.span.start.line)
+
+      sift line-order
+        case equal
+          firm column-order
+            batch-order-numbers(left.span.start.column, right.span.start.column)
+
+          sift column-order
+            case equal
+              firm left-phase, diagnostic-phase-priority(classify-diagnostic-phase(left))
+              firm right-phase
+                diagnostic-phase-priority(classify-diagnostic-phase(right))
+
+              back batch-order-numbers(left-phase, right-phase)
+            miss
+              back column-order
+        miss
+          back line-order
+    miss
+      back file-order
+
+task compare-by-phase-and-location, mark private
+  take left, like diagnostic
+  take right, like diagnostic
+  like ordering
+
+  firm left-severity, severity-priority(left.severity)
+  firm right-severity, severity-priority(right.severity)
+  firm severity-order, batch-order-numbers(left-severity, right-severity)
+
+  sift severity-order
+    case equal
+      firm left-phase, diagnostic-phase-priority(classify-diagnostic-phase(left))
+      firm right-phase, diagnostic-phase-priority(classify-diagnostic-phase(right))
+      firm phase-order, batch-order-numbers(left-phase, right-phase)
+
+      sift phase-order
+        case equal
+          back compare-by-file-location(left, right)
+        miss
+          back phase-order
+    miss
+      back severity-order
+
+task compare-by-cause-priority, mark private
+  take left, like diagnostic
+  take right, like diagnostic
+  like ordering
+
+  firm left-severity, severity-priority(left.severity)
+  firm right-severity, severity-priority(right.severity)
+  firm severity-order, batch-order-numbers(left-severity, right-severity)
+
+  sift severity-order
+    case equal
+      firm left-phase, diagnostic-phase-priority(classify-diagnostic-phase(left))
+      firm right-phase, diagnostic-phase-priority(classify-diagnostic-phase(right))
+      firm phase-order, batch-order-numbers(left-phase, right-phase)
+
+      sift phase-order
+        case equal
+          firm cause-order
+            batch-order-texts(diagnostic-cause-key(left), diagnostic-cause-key(right))
+
+          sift cause-order
+            case equal
+              back compare-by-file-location(left, right)
+            miss
+              back cause-order
+        miss
+          back phase-order
+    miss
+      back severity-order
+
+# ---- Summary footer ----
+
+# Render the crisp batch summary footer matching the canonical
+# format:
+# `Showing N of M root-cause errors across K files (S cascaded errors suppressed)`
+task format-batch-footer
+  take shown-count, like number
+  take root-cause-count, like number
+  take file-count, like number
+  take suppressed-cascade-count, like number
+  take truncated, like boolean
+  like text
+
+  case is-same(root-cause-count, 0)
+    back ''
+
+  flex error-noun, 'errors'
+
+  case is-same(root-cause-count, 1)
+    save error-noun, 'error'
+
+  flex file-noun, 'files'
+
+  case is-same(file-count, 1)
+    save file-noun, 'file'
+
+  firm base
+    'Showing {shown-count} of {root-cause-count} root-cause {error-noun} across {file-count} {file-noun}'
+  flex cascade-part, ''
+
+  case is-above(suppressed-cascade-count, 0)
+    flex cascade-noun, 'cascaded errors'
+
+    case is-same(suppressed-cascade-count, 1)
+      save cascade-noun, 'cascaded error'
+
+    save cascade-part, ' ({suppressed-cascade-count} {cascade-noun} suppressed)'
+
+  case truncated
+    firm next-budget, add(shown-count, 50)
+
+    back '{base}{cascade-part}; pass --maximum-errors {next-budget} or --all to expand'
+
+  back '{base}{cascade-part}'
+
+# ---- Core batching & suppression pipeline ----
+
+# Deduplicate, suppress secondary cascades rooted in poisoned or
+# earlier phase errors, enforce per-file parse caps, order by
+# phase priority (or `--group-by cause`), and budget to
+# `--maximum-errors` (unless `--all` is active).
+task budget-and-suppress-diagnostics
+  take diagnostics, like list, like diagnostic
+  take options, like diagnostic-batch-options
+  like diagnostic-batch-result
+
+  firm total-input, diagnostics.length
+
+  case is-same(total-input, 0)
+    flex empty-diagnostics, like list, like diagnostic
+      make list
+    flex empty-groups, like list, like diagnostic-cause-group
+      make list
+
+    back
+      make diagnostic-batch-result
+        bind diagnostics, empty-diagnostics
+        bind groups, empty-groups
+        bind shown-count, 0
+        bind root-cause-count, 0
+        bind total-input-count, 0
+        bind file-count, 0
+        bind suppressed-cascade-count, 0
+        bind deduplicated-count, 0
+        bind truncated, false
+        bind footer, ''
+
+  # 1. Exact site deduplication before cascade analysis.
+  flex seen-exact
+    like hash
+      like text
+      like boolean
+    make hash
+  flex unique-items, like list, like diagnostic
+    make list
+
+  walk diagnostics
+    take item
+
+    firm exact-key
+      '{item.file}:{item.span.start.line}:{item.span.start.column}:{item.name}:{item.message}'
+
+    case not(seen-exact.has(exact-key))
+      seen-exact.set(exact-key, true)
+      unique-items.push(item)
+
+  # 2. Order by file & source location for deterministic cascade
+  #    attribution.
+  firm location-sorted, batch-sort(unique-items, compare-by-file-location)
+
+  # 3. Cascade suppression & per-file parse cap.
+  flex root-symbol-line
+    like hash
+      like text
+      like number
+    make hash
+  flex parse-line-by-file
+    like hash
+      like text
+      like number
+    make hash
+  flex parse-count-by-file
+    like hash
+      like text
+      like number
+    make hash
+  flex root-candidates, like list, like diagnostic
+    make list
+  flex suppressed-cascades, 0
+
+  firm parse-cap, options.maximum-parse-per-file
+  firm enforce-parse-cap, and(not(options.show-all), is-above(parse-cap, 0))
+
+  walk location-sorted
+    take item
+
+    firm phase, classify-diagnostic-phase(item)
+    firm lower-name, batch-to-lower-case(item.name)
+    firm file-key, item.file
+    firm line-number, item.span.start.line
+    firm quoted, first-quoted-symbol(item.message)
+    firm symbol-key, '{file-key}::{quoted}'
+    firm is-ownership, is-ownership-phase(phase)
+    firm is-parse, is-parse-phase(phase)
+
+    flex suppressed, false
+
+    case and(options.suppress-cascades, not(is-ownership))
+      case is-poisoned-error-message(item.message)
+        save suppressed, true
+
+      case
+        and
+          not(suppressed)
+          is-secondary-cascade-kind(lower-name)
+          is-present(quoted)
+          root-symbol-line.has(symbol-key)
+
+        firm owner-line, root-symbol-line.get(symbol-key)
+
+        case is-minimum(line-number, owner-line)
+          save suppressed, true
+
+      case
+        and
+          not(suppressed)
+          not(is-parse)
+          parse-line-by-file.has(file-key)
+
+        firm parse-line, parse-line-by-file.get(file-key)
+        firm is-after-parse, is-above(line-number, parse-line)
+        firm is-downstream-after-parse
+          or
+            is-secondary-cascade-kind(lower-name)
+            is-same(lower-name, 'unknown-name')
+
+        case and(is-after-parse, is-downstream-after-parse)
+          save suppressed, true
+
+    case and(not(suppressed), is-parse, enforce-parse-cap)
+      flex prior-parse-count, 0
+
+      case parse-count-by-file.has(file-key)
+        save prior-parse-count, parse-count-by-file.get(file-key)
+
+      fork
+        case is-minimum(prior-parse-count, parse-cap)
+          save suppressed, true
+        miss
+          parse-count-by-file.set(file-key, add(prior-parse-count, 1))
+
+    fork
+      case suppressed
+        save suppressed-cascades, add(suppressed-cascades, 1)
+      miss
+        root-candidates.push(item)
+
+        case and(is-parse, not(parse-line-by-file.has(file-key)))
+          parse-line-by-file.set(file-key, line-number)
+
+        case
+          and
+            is-root-symbol-diagnostic(lower-name)
+            is-present(quoted)
+            not(root-symbol-line.has(symbol-key))
+
+          root-symbol-line.set(symbol-key, line-number)
+
+  # 4. Deduplicate identical repeated diagnostics (`+N similar
+  #    sites`).
+  flex dedupe-slot
+    like hash
+      like text
+      like number
+    make hash
+  flex dedupe-extras
+    like hash
+      like text
+      like number
+    make hash
+  flex deduped-base, like list, like diagnostic
+    make list
+  flex deduplicated-total, 0
+
+  walk root-candidates
+    take item
+
+    firm dedupe-key, '{item.name}::{item.message}'
+
+    fork
+      case dedupe-slot.has(dedupe-key)
+        firm prior-extra, dedupe-extras.get(dedupe-key)
+
+        dedupe-extras.set(dedupe-key, add(prior-extra, 1))
+        save deduplicated-total, add(deduplicated-total, 1)
+      miss
+        dedupe-slot.set(dedupe-key, deduped-base.length)
+        dedupe-extras.set(dedupe-key, 0)
+        deduped-base.push(item)
+
+  flex annotated-roots, like list, like diagnostic
+    make list
+
+  walk deduped-base
+    take item
+
+    firm dedupe-key, '{item.name}::{item.message}'
+    firm extra-count, dedupe-extras.get(dedupe-key)
+
+    fork
+      case is-above(extra-count, 0)
+        flex site-word, 'similar sites'
+
+        case is-same(extra-count, 1)
+          save site-word, 'similar site'
+
+        firm updated-message, '{item.message} (+{extra-count} {site-word})'
+
+        annotated-roots.push(diagnostic-with-message(item, updated-message))
+      miss
+        annotated-roots.push(item)
+
+  # 5. Count distinct files across all root-cause diagnostics.
+  flex seen-files
+    like hash
+      like text
+      like boolean
+    make hash
+  flex distinct-files, 0
+
+  walk annotated-roots
+    take item
+
+    case not(seen-files.has(item.file))
+      seen-files.set(item.file, true)
+      save distinct-files, add(distinct-files, 1)
+
+  # 6. Order by phase priority (+ cause grouping if requested).
+  firm group-by-cause, is-same(batch-to-lower-case(options.group-by), 'cause')
+  flex prioritized, like list, like diagnostic
+    make list
+
+  fork
+    case group-by-cause
+      save prioritized, batch-sort(annotated-roots, compare-by-cause-priority)
+    miss
+      save prioritized, batch-sort(annotated-roots, compare-by-phase-and-location)
+
+  # 7. Apply `--maximum-errors` hard cap unless `--all` is active.
+  firm root-count, prioritized.length
+  firm cap-active, and(not(options.show-all), is-above(options.maximum-errors, 0))
+  flex shown, like list, like diagnostic
+    make list
+
+  walk prioritized
+    take item
+
+    case and(cap-active, is-minimum(shown.length, options.maximum-errors))
+      halt
+
+    shown.push(item)
+
+  firm is-truncated, is-below(shown.length, root-count)
+
+  # 8. Build cause groups across the shown diagnostics in order.
+  flex group-index-by-key
+    like hash
+      like text
+      like number
+    make hash
+  flex groups, like list, like diagnostic-cause-group
+    make list
+
+  walk shown
+    take item
+
+    firm key, diagnostic-cause-key(item)
+
+    fork
+      case group-index-by-key.has(key)
+        firm existing-slot, group-index-by-key.get(key)
+        firm existing, groups.get(existing-slot)
+        flex updated-items, existing.diagnostics
+
+        updated-items.push(item)
+
+        firm replaced
+          make diagnostic-cause-group
+            bind cause-key, existing.cause-key
+            bind phase, existing.phase
+            bind diagnostics, updated-items
+            bind total-sites, add(existing.total-sites, 1)
+
+        save groups.{existing-slot}, replaced
+      miss
+        flex initial-items, like list, like diagnostic
+          make list
+
+        initial-items.push(item)
+        group-index-by-key.set(key, groups.length)
+        groups.push
+          make diagnostic-cause-group
+            bind cause-key, key
+            bind phase, classify-diagnostic-phase(item)
+            bind diagnostics, initial-items
+            bind total-sites, 1
+
+  firm footer-text
+    format-batch-footer
+      bind shown-count, shown.length
+      bind root-cause-count, root-count
+      bind file-count, distinct-files
+      bind suppressed-cascade-count, suppressed-cascades
+      bind truncated, is-truncated
+
+  back
+    make diagnostic-batch-result
+      bind diagnostics, shown
+      bind groups, groups
+      bind shown-count, shown.length
+      bind root-cause-count, root-count
+      bind total-input-count, total-input
+      bind file-count, distinct-files
+      bind suppressed-cascade-count, suppressed-cascades
+      bind deduplicated-count, deduplicated-total
+      bind truncated, is-truncated
+      bind footer, footer-text

@@ -40,9 +40,20 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/environment
+  find has-variable, name infer-main-has-variable
+  find variable, name infer-main-variable
+
+load @term/base/text
+  find contains, name infer-main-text-contains
+  find to-lower-case, name infer-main-to-lower-case
+  find trim, name infer-main-trim
+
 load @term/compiler/parser/diagnostic
   find diagnose
+  find diagnostic
   find diagnostic-input
+  find severity
   find span
 
 load @term/compiler/compile/node
@@ -89,6 +100,16 @@ load @term/compiler/check/effects
 
 load @term/compiler/check/traits
   find check-inferred-trait-signatures
+
+load @term/compiler/check/sole/holding
+  find check-sole-earned
+
+load @term/compiler/check/sole/spending
+  find check-sole-generics
+  find check-sole-uses
+
+load @term/compiler/check/frontier/borrow-lifetime
+  find check-borrow-lifetimes
 
 load @term/compiler/check/type/transform
   find map-type-children
@@ -192,7 +213,7 @@ task infer-program
 
       walk check-inferred-trait-signatures(st.program, st.file, inferred-signatures)
         take trait-diagnostic
-        st.diagnostics.push(trait-diagnostic)
+        push-non-poisoned-diagnostic(st, trait-diagnostic)
     case some
       firm incremental-traits, 0
 
@@ -202,20 +223,106 @@ task infer-program
     case none
       walk check-erasure(st.program, st.file)
         take erasure-diagnostic
-        st.diagnostics.push(erasure-diagnostic)
+        push-non-poisoned-diagnostic(st, erasure-diagnostic)
 
       walk check-numeric-modes(st.program, st.file)
         take numeric-diagnostic
-        st.diagnostics.push(numeric-diagnostic)
+        push-non-poisoned-diagnostic(st, numeric-diagnostic)
 
       walk check-algebraic-effects(st.program, st.file)
         take algebraic-diagnostic
-        st.diagnostics.push(algebraic-diagnostic)
+        push-non-poisoned-diagnostic(st, algebraic-diagnostic)
+
+      # Batched multi-phase recovery: when type errors exist and
+      # fail-fast is not active, continue into ownership and borrow
+      # checks so independent ownership defects surface in the same
+      # pass instead of waiting for a second edit-check cycle.
+      case
+        and
+          infer-has-error-diagnostic(st.diagnostics)
+          not(infer-fail-fast-enabled())
+        collect-ownership-after-type-errors(st)
 
     case some
       firm incremental-only, 0
 
   back st
+
+task infer-has-error-diagnostic, mark private
+  take items, like list, like diagnostic
+  like boolean
+
+  walk items
+    take item
+
+    sift item.severity
+      case error
+        back true
+      case warning
+        turn next
+      case info
+        turn next
+
+  back false
+
+task infer-fail-fast-enabled, mark private
+  like boolean
+
+  firm has-flag, infer-main-has-variable('TERM_FAIL_FAST')
+
+  case not(has-flag)
+    back false
+
+  firm raw, infer-main-variable('TERM_FAIL_FAST')
+  firm normalized, infer-main-to-lower-case(infer-main-trim(raw))
+
+  back
+    or
+      is-same(normalized, '1')
+      is-same(normalized, 'true')
+
+task collect-ownership-after-type-errors, mark private
+  take state, like infer-state
+
+  fork
+    mark unsafe
+
+    walk check-sole-earned(state.program, state.file)
+      take sole-item
+      push-non-poisoned-diagnostic(state, sole-item)
+
+    walk check-sole-generics(state.program, state.file)
+      take generic-item
+      push-non-poisoned-diagnostic(state, generic-item)
+
+    walk check-sole-uses(state.program, state.file)
+      take use-item
+      push-non-poisoned-diagnostic(state, use-item)
+
+    walk check-borrow-lifetimes(state.program, state.file)
+      take borrow-item
+      push-non-poisoned-diagnostic(state, borrow-item)
+
+  halt take
+    take ignored-problem
+    firm recovered, ignored-problem
+
+# Suppress post-inference secondary diagnostics whose message cites a
+# poisoned `<error>` type once an earlier root diagnostic was recorded.
+task push-non-poisoned-diagnostic, mark private
+  take state, like infer-state
+  take item, like diagnostic
+
+  case is-above(state.diagnostics.length, 0)
+    firm lowered, infer-main-to-lower-case(item.message)
+
+    case
+      or
+        infer-main-text-contains(lowered, '<error>')
+        infer-main-text-contains(lowered, 'error-type')
+      back
+
+  state.diagnostics.push(item)
 
 # Whether an index head type is a direct universe sort (`like`,
 # `like type`, `like hold`, `like sort`, `like rank`)
