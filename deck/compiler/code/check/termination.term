@@ -1093,8 +1093,19 @@ task kernel-forms
         flex no-members, make hash
         flex no-guards, make list
         flex no-hidden, make hash
+        flex no-bindings
+          like hash
+            like text
+            like expression
+          make hash
 
-        walk-calls(found, hold-block, no-members, no-guards, no-hidden)
+        walk-calls
+          bind out, found
+          bind body, hold-block
+          bind members, no-members
+          bind guards, no-guards
+          bind hidden, no-hidden
+          bind bindings, no-bindings
 
         walk found.calls
           take call
@@ -1186,8 +1197,19 @@ task kernel-forms
         flex no-members, make hash
         flex no-guards, make list
         flex no-hidden, make hash
+        flex no-bindings
+          like hash
+            like text
+            like expression
+          make hash
 
-        walk-calls(found, body-of(one), no-members, no-guards, no-hidden)
+        walk-calls
+          bind out, found
+          bind body, body-of(one)
+          bind members, no-members
+          bind guards, no-guards
+          bind hidden, no-hidden
+          bind bindings, no-bindings
 
         flex callees, edges.get-or(name, make list)
 
@@ -1964,12 +1986,26 @@ form frame, mark shared
     like hash
       like text
       like boolean
+  # lexical immutable `firm` bindings live at this point in the
+  # current branch, expanded back to parameters and cleared on
+  # rebinding or mutation
+  link bindings
+    like hash
+      like text
+      like expression
 
 form call-at
   link callee, like text
   link args, like list, like expression
   link frame, like frame
   link guards, like list, like expression
+  # snapshot of lexical immutable `firm` bindings at the exact
+  # point of this call (isolated from sibling branches and later
+  # statements)
+  link bindings
+    like hash
+      like text
+      like expression
 
 form walked, mark shared
   link calls, like list, like call-at
@@ -2024,6 +2060,140 @@ task copy-members
   walk members.keys()
     take k
     save out.{k}, members.get(k)
+
+  back out
+
+task copy-expr-bindings
+  mark private
+  take bindings
+    like hash
+      like text
+      like expression
+  like hash
+    like text
+    like expression
+
+  flex out, make hash
+
+  walk bindings.keys()
+    take key
+    save out.{key}, bindings.get(key)
+
+  back out
+
+task measure-expr-mentions-any
+  mark private
+  take expr, like expression
+  take names
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  case names.has(everything())
+    back true
+
+  sift expr
+    case integer
+      back false
+    case float
+      back false
+    case boolean
+      back false
+    case string
+      back false
+    case variable
+      take name, name read-name
+      back names.has(read-name)
+    case unary
+      take operand
+      back measure-expr-mentions-any(operand, names)
+    case binary
+      take left
+      take right
+      back
+        or
+          measure-expr-mentions-any(left, names)
+          measure-expr-mentions-any(right, names)
+    case call
+      take callee
+      take args
+
+      case measure-expr-mentions-any(callee, names)
+        back true
+
+      walk args
+        take item
+
+        case measure-expr-mentions-any(item, names)
+          back true
+
+      back false
+    case array
+      take items
+
+      walk items
+        take item
+
+        case measure-expr-mentions-any(item, names)
+          back true
+
+      back false
+    # miss-safe: fail-closed, treats every non-arithmetic expression variant as mentioning hidden names
+    miss back true
+
+task measure-expr-mentions-name
+  mark private
+  take expr, like expression
+  take wanted, like text
+  like boolean
+
+  flex single, make hash
+  save single.{wanted}, true
+
+  back measure-expr-mentions-any(expr, single)
+
+task bindings-without
+  mark private
+  take bindings
+    like hash
+      like text
+      like expression
+  take names, like list, like text
+  like hash
+    like text
+    like expression
+
+  case is-equal(names.length, 0)
+    back copy-expr-bindings(bindings)
+
+  flex dropped, make hash
+
+  walk names
+    take name
+    save dropped.{name}, true
+
+  case dropped.has(everything())
+    flex empty-out
+      like hash
+        like text
+        like expression
+      make hash
+
+    back empty-out
+
+  flex out, make hash
+
+  walk bindings.keys()
+    take key
+    firm bound-expr, bindings.get(key)
+    firm keep-binding
+      and
+        not(dropped.has(key))
+        not(measure-expr-mentions-any(bound-expr, dropped))
+
+    case keep-binding
+      save out.{key}, bound-expr
 
   back out
 
@@ -2168,10 +2338,9 @@ task exits
     miss back false
 
 task forget
+  mark private
   take frame, like frame
   take names, like list, like text
-  like void
-  mark private
 
   walk names
     take name
@@ -2180,6 +2349,7 @@ task forget
     save frame.hidden.{name}, true
 
   save frame.path, without(frame.path, names)
+  save frame.bindings, bindings-without(frame.bindings, names)
 
 # the names hidden in a scope nested in one whose hidden names
 # are `hidden`, where `names` are bound afresh
@@ -2283,6 +2453,7 @@ task rebound-members
 # rebinding is seen by what follows it and by the bodies nested
 # in it, and never by a sibling.
 task walk-calls
+  mark private
   take out, like walked
   take body, like list, like statement
   take members
@@ -2294,8 +2465,10 @@ task walk-calls
     like hash
       like text
       like boolean
-  like void
-  mark private
+  take bindings
+    like hash
+      like text
+      like expression
 
   flex frame
     make frame
@@ -2304,6 +2477,7 @@ task walk-calls
       bind descends, out.descends
       bind param-forms, out.param-forms
       bind hidden, hidden-with(hidden, make list)
+      bind bindings, copy-expr-bindings(bindings)
 
   walk body
     take one
@@ -2540,6 +2714,7 @@ task visit-expression
                   bind args, args
                   bind frame, frame
                   bind guards, at
+                  bind bindings, copy-expr-bindings(frame.bindings)
 
               out.calls.push(made)
             miss
@@ -2632,29 +2807,46 @@ task visit-expression
 
       flex unguarded, make list
 
-      walk-calls out
-        body
-        members-without(frame.members, names)
-        unguarded
-        hidden-with(frame.hidden, names)
+      walk-calls
+        bind out, out
+        bind body, body
+        bind members, members-without(frame.members, names)
+        bind guards, unguarded
+        bind hidden, hidden-with(frame.hidden, names)
+        bind bindings, bindings-without(frame.bindings, names)
 
     miss flex nothing, 0
 
 task visit-statement
+  mark private
   take out, like walked
   take frame, like frame
   take node, like statement
-  like void
-  mark private
 
   sift node
     case let
+      take name, name let-name
+      take init
+      take mutable
       visit-expression(out, frame, init, frame.path)
 
+      firm expanded-init, subst-measure-expr(init, frame.bindings)
+      firm init-uses-hidden, measure-expr-mentions-any(expanded-init, frame.hidden)
       flex bound, make list
 
-      bound.push(name)
+      bound.push(let-name)
       forget(frame, bound)
+
+      firm record-binding
+        and
+          not(mutable)
+          not(contains(out.params, let-name))
+          not(measure-expr-mentions-name(expanded-init, let-name))
+          not(init-uses-hidden)
+
+      case record-binding
+        save frame.bindings.{let-name}, expanded-init
+
     case assign
       visit-expression(out, frame, target, frame.path)
       visit-expression(out, frame, value, frame.path)
@@ -2682,15 +2874,23 @@ task visit-statement
       flex written, block-written(body)
 
       visit-expression(out, frame, cond, without(frame.path, written))
-      walk-calls out
-        body
-        members-without(frame.members, written)
-        joined(without(frame.path, written), one-of(cond))
-        hidden-with(frame.hidden, written)
+      walk-calls
+        bind out, out
+        bind body, body
+        bind members, members-without(frame.members, written)
+        bind guards, joined(without(frame.path, written), one-of(cond))
+        bind hidden, hidden-with(frame.hidden, written)
+        bind bindings, bindings-without(frame.bindings, written)
       forget(frame, written)
 
     case guard
-      walk-calls(out, body, frame.members, frame.path, frame.hidden)
+      walk-calls
+        bind out, out
+        bind body, body
+        bind members, frame.members
+        bind guards, frame.path
+        bind hidden, frame.hidden
+        bind bindings, frame.bindings
 
       walk catches
         take clause
@@ -2699,21 +2899,25 @@ task visit-statement
         case is-present(clause.name)
           caught.push(clause.name)
 
-        walk-calls out
-          clause.body
-          members-without(frame.members, caught)
-          without(frame.path, caught)
-          hidden-with(frame.hidden, caught)
+        walk-calls
+          bind out, out
+          bind body, clause.body
+          bind members, members-without(frame.members, caught)
+          bind guards, without(frame.path, caught)
+          bind hidden, hidden-with(frame.hidden, caught)
+          bind bindings, bindings-without(frame.bindings, caught)
 
       sift finally
         case some
           take finally-body
+          flex written-in-guard, statement-written(node)
           walk-calls
             bind out, out
             bind body, finally-body
             bind members, frame.members
             bind guards, frame.path
             bind hidden, frame.hidden
+            bind bindings, bindings-without(frame.bindings, written-in-guard)
         case none
           flex nothing, 0
 
@@ -2761,11 +2965,13 @@ task visit-statement
           case iter-ok
             save body-members.{item}, hidden-subject(out, frame, iter-root)
 
-      walk-calls out
-        body
-        body-members
-        without(frame.path, bound)
-        hidden-with(frame.hidden, bound)
+      walk-calls
+        bind out, out
+        bind body, body
+        bind members, body-members
+        bind guards, without(frame.path, bound)
+        bind hidden, hidden-with(frame.hidden, bound)
+        bind bindings, bindings-without(frame.bindings, bound)
       forget(frame, written)
 
     case if
@@ -2774,17 +2980,25 @@ task visit-statement
       walk branches
         take branch
         visit-expression(out, frame, branch.cond, joined(frame.path, failed))
-        walk-calls out
-          branch.body
-          frame.members
-          joined(joined(frame.path, failed), one-of(branch.cond))
-          frame.hidden
+        walk-calls
+          bind out, out
+          bind body, branch.body
+          bind members, frame.members
+          bind guards, joined(joined(frame.path, failed), one-of(branch.cond))
+          bind hidden, frame.hidden
+          bind bindings, frame.bindings
         failed.push(negation(branch.cond))
 
       sift otherwise
         case some
           take last
-          walk-calls out, last, frame.members, joined(frame.path, failed), frame.hidden
+          walk-calls
+            bind out, out
+            bind body, last
+            bind members, frame.members
+            bind guards, joined(frame.path, failed)
+            bind hidden, frame.hidden
+            bind bindings, frame.bindings
         case none
           flex nothing, 0
 
@@ -2866,16 +3080,24 @@ task visit-statement
               save branch-members.{field-name}
                 hidden-subject(out, frame, subject-name)
 
-        walk-calls out
-          arm.body
-          branch-members
-          without(frame.path, fields)
-          hidden-with(frame.hidden, fields)
+        walk-calls
+          bind out, out
+          bind body, arm.body
+          bind members, branch-members
+          bind guards, without(frame.path, fields)
+          bind hidden, hidden-with(frame.hidden, fields)
+          bind bindings, bindings-without(frame.bindings, fields)
 
       sift otherwise
         case some
           take last
-          walk-calls(out, last, frame.members, frame.path, frame.hidden)
+          walk-calls
+            bind out, out
+            bind body, last
+            bind members, frame.members
+            bind guards, frame.path
+            bind hidden, frame.hidden
+            bind bindings, frame.bindings
         case none
           flex nothing, 0
 
@@ -3748,8 +3970,19 @@ task program-calls-of
     flex no-members, make hash
     flex no-guards, make list
     flex no-hidden, make hash
+    flex no-bindings
+      like hash
+        like text
+        like expression
+      make hash
 
-    walk-calls(found, body-of(one), no-members, no-guards, no-hidden)
+    walk-calls
+      bind out, found
+      bind body, body-of(one)
+      bind members, no-members
+      bind guards, no-guards
+      bind hidden, no-hidden
+      bind bindings, no-bindings
 
     save known.walks.{name}, found
     flex locals, local-names(one)
@@ -6910,46 +7143,165 @@ task subst-measure-expr
 
     miss back e
 
-# collect immutable local helper definitions
-# (`firm next, add(i, 1)`) so accumulator and helper measures
-# normalize back to parameters before linear/Omega decrease
-# checks
-task collect-helper-bindings
-  take statements, like list, like statement
-  take bindings
+# verify whether a substituted nonlinear non-negativity
+# precondition (`a % b >= 0` or `a / k >= 0`) holds under `facts`
+task nonlinear-non-negative-holds
+  mark private
+  take target-expr, like expression
+  take floor-expr, like expression
+  take facts, like list, like inequality
+  take proves
+    like task
+      take assumptions, like list, like inequality
+      take goal, like inequality
+      like boolean
+  like boolean
+
+  sift linear-of(floor-expr)
+    case none
+      back false
+    case some
+      take floor-lin
+
+      case not(proves(facts, at-least(constant-only(0.0), floor-lin)))
+        back false
+
+      sift target-expr
+        case binary
+          take op, name target-op
+          take left, name target-left
+          take right, name target-right
+
+          sift target-op
+            case remainder
+              sift linear-of(target-left)
+                case some
+                  take dividend-lin
+
+                  sift linear-of(target-right)
+                    case some
+                      take divisor-lin
+                      back
+                        and
+                          proves(facts, at-least(dividend-lin, constant-only(0.0)))
+                          proves(facts, at-least(divisor-lin, constant-only(1.0)))
+                    case none
+                      back false
+                case none
+                  back false
+
+            case divide
+              sift linear-of(target-left)
+                case some
+                  take dividend-lin
+
+                  sift target-right
+                    case integer
+                      take value, name divisor-value
+
+                      case is-minimum(to-decimal(divisor-value), 1.0)
+                        back proves(facts, at-least(dividend-lin, constant-only(0.0)))
+
+                      back false
+                    # miss-safe: fail-closed, non-integer divisors cannot discharge division non-negativity
+                    miss back false
+                case none
+                  back false
+
+            # miss-safe: fail-closed, only remainder and integer division discharge nonlinear non-negativity
+            miss back false
+        # miss-safe: fail-closed, non-binary expressions cannot discharge nonlinear non-negativity
+        miss back false
+
+# verify that every linear `have` precondition assumed by
+# `down-descends` is inductively preserved at the recursive call
+# site under `sub` and `facts`
+task have-precondition-preserved
+  mark private
+  take precondition, like expression
+  take sub
     like hash
       like text
       like expression
-  mark private
+  take facts, like list, like inequality
+  take proves
+    like task
+      take assumptions, like list, like inequality
+      take goal, like inequality
+      like boolean
+  like boolean
 
-  walk statements
-    take current
+  sift precondition
+    case binary
+      take op
+      take left
+      take right
 
-    sift current
-      case let
-        take name, name let-name
-        take init
-        take mutable
+      case is-op(op, '&&')
+        firm left-ok
+          have-precondition-preserved
+            bind precondition, left
+            bind sub, sub
+            bind facts, facts
+            bind proves, proves
 
-        case not(mutable)
-          bindings.set(let-name, subst-measure-expr(init, bindings))
+        case not(left-ok)
+          back false
 
-      case if
-        take branches
-        take otherwise
+        back
+          have-precondition-preserved
+            bind precondition, right
+            bind sub, sub
+            bind facts, facts
+            bind proves, proves
+    # miss-safe: only splits top-level && conjunctions; all other expressions proceed to full verification below
+    miss flex skip-conj, true
 
-        walk branches
-          take branch
-          collect-helper-bindings(branch.body, bindings)
+  # If `condition-facts` did not extract any linear facts from
+  # this precondition, it was never assumed by `down-descends`.
+  firm assumed-facts, condition-facts(precondition, false)
 
-        sift otherwise
-          case some
-            take else-body
-            collect-helper-bindings(else-body, bindings)
-          case none
-            firm skip-else, true
+  case is-equal(assumed-facts.length, 0)
+    back true
 
-      miss firm skip-stmt, true
+  firm substituted
+    normalize-measure-arithmetic(subst-measure-expr(precondition, sub))
+  firm call-goals, condition-facts(substituted, false)
+
+  case is-above(call-goals.length, 0)
+    walk call-goals
+      take goal
+
+      case not(proves(facts, goal))
+        back false
+
+    back true
+
+  sift substituted
+    case binary
+      take op
+      take left
+      take right
+
+      sift op
+        case at-least
+          back
+            nonlinear-non-negative-holds
+              bind target-expr, left
+              bind floor-expr, right
+              bind facts, facts
+              bind proves, proves
+        case at-most
+          back
+            nonlinear-non-negative-holds
+              bind target-expr, right
+              bind floor-expr, left
+              bind facts, facts
+              bind proves, proves
+        # miss-safe: fail-closed, only >= and <= nonlinear comparisons can be discharged here
+        miss back false
+    # miss-safe: fail-closed, non-binary nonlinear preconditions are refused
+    miss back false
 
 # normalize Term call-style arithmetic (`add`, `subtract`,
 # `multiply`, `divide`, `remainder`) into binary expressions so
@@ -7286,10 +7638,6 @@ task down-descends
             case is-false-condition(precondition)
               back false
 
-          flex helper-bindings, make hash
-
-          collect-helper-bindings(body, helper-bindings)
-
           flex base-guards, joined(bounds, have)
           flex contradiction, at-least(constant-only(0.0), constant-only(1.0))
           flex base-facts, sharpened(guard-facts(base-guards), base-guards, proves)
@@ -7312,7 +7660,7 @@ task down-descends
               take pname
               flex expanded-arg
                 normalize-measure-arithmetic
-                  subst-measure-expr(get(call.args, pi), helper-bindings)
+                  subst-measure-expr(call.args.get(pi), call.bindings)
 
               sub.set(pname, expanded-arg)
 
@@ -7326,6 +7674,20 @@ task down-descends
             # erased in the kernel)
             case proves(facts, contradiction)
               back false
+
+            # every linear `have` precondition assumed above must
+            # be inductively preserved at every recursive self-call
+            walk have
+              take precondition
+              firm preserved
+                have-precondition-preserved
+                  bind precondition, precondition
+                  bind sub, sub
+                  bind facts, facts
+                  bind proves, proves
+
+              case not(preserved)
+                back false
 
             # every measure component must be bounded below by 0
             # (well-founded on N^k)
@@ -7821,6 +8183,7 @@ task group-descends
           bind args, call.args
           bind frame, call.frame
           bind guards, joined(member-bounds, call.guards)
+          bind bindings, call.bindings
 
       group-calls.push(bounded)
       caller-params.push(member-params)

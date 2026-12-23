@@ -48,10 +48,16 @@ load @term/compiler/check/kernel/arena
   find environment-add-declaration
   find environment-add-level-ordering
   find environment-add-universe-constraint
+  find environment-collect-declaration-axioms
+  find environment-collect-declaration-open-claims
+  find environment-collect-term-axioms
+  find environment-collect-term-open-claims
+  find environment-get-declaration
   find environment-mark-open
   find environment-register-extensional-form
   find environment-register-function-extensionality
   find environment-set-axiom-policy
+  find infer-kernel-type
   find is-definitionally-equal
   find kernel-arena
   find kernel-declaration
@@ -614,6 +620,122 @@ task discharge-vm-decide, mark private
       bind steps-used, verdict.steps-used
       bind recorded-axioms, verdict.recorded-axioms
 
+task append-unique-trust-item, mark private
+  take target, like list, like text
+  take item, like text
+
+  walk target
+    take existing
+
+    case is-equal(existing, item)
+      back
+
+  target.push(item)
+
+task append-all-unique-trust-items, mark private
+  take target, like list, like text
+  take source, like list, like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk target
+    take existing
+    seen.set(existing, true)
+
+  walk source
+    take item
+
+    case not(seen.has(item))
+      seen.set(item, true)
+      target.push(item)
+
+task trust-list-contains, mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task first-unapproved-axiom, mark private
+  take environment, like kernel-environment
+  take axiom-names, like list, like text
+  like text
+
+  case not(environment.enforce-axiom-policy)
+    back ''
+
+  flex allowed-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk environment.allowed-axioms
+    take allowed
+    allowed-set.set(allowed, true)
+
+  walk axiom-names
+    take axiom-name
+
+    case not(allowed-set.has(axiom-name))
+      back axiom-name
+
+  back ''
+
+task build-equality-statement, mark private
+  take session, like live-proof-session
+  take left-node-identifier, like number
+  take right-node-identifier, like number
+  like maybe, like number
+
+  sift environment-get-declaration(session.environment, 'Eq')
+    case none
+      back make none
+    case some
+      flex empty-locals
+        like hash
+          like number
+          like number
+        make hash
+
+      sift
+        infer-kernel-type
+          bind environment, session.environment
+          bind arena, session.arena
+          bind local-types, empty-locals
+          bind term-id, left-node-identifier
+          bind fuel, 2048
+
+        case error
+          back make none
+        case okay
+          take value, name carrier-type
+          firm eq-head, make-simple-constant(session.arena, 'Eq')
+          flex eq-args, like list, like number
+            make list
+
+          eq-args.push(carrier-type)
+          eq-args.push(left-node-identifier)
+          eq-args.push(right-node-identifier)
+
+          back
+            make some
+              bind value
+                make-application-spine
+                  bind arena, session.arena
+                  bind head-id, eq-head
+                  bind arguments, eq-args
+
 task discharge-simplify-equality, mark private
   take session, like live-proof-session
   take name, like text
@@ -645,10 +767,123 @@ task discharge-simplify-equality, mark private
       bind right-id, right-simplified.result-id
       bind mode, make semireducible
       bind fuel, 4096
-  flex empty-axioms, like list, like text
+  flex collected-axioms, like list, like text
+    make list
+  flex collected-open, like list, like text
     make list
 
-  case equal-after
+  append-all-unique-trust-items
+    bind target, collected-axioms
+    bind source
+      environment-collect-term-axioms
+        bind environment, session.environment
+        bind arena, session.arena
+        bind term-id, left-node-identifier
+  append-all-unique-trust-items
+    bind target, collected-axioms
+    bind source
+      environment-collect-term-axioms
+        bind environment, session.environment
+        bind arena, session.arena
+        bind term-id, right-node-identifier
+  append-all-unique-trust-items
+    bind target, collected-open
+    bind source
+      environment-collect-term-open-claims
+        bind environment, session.environment
+        bind arena, session.arena
+        bind term-id, left-node-identifier
+  append-all-unique-trust-items
+    bind target, collected-open
+    bind source
+      environment-collect-term-open-claims
+        bind environment, session.environment
+        bind arena, session.arena
+        bind term-id, right-node-identifier
+
+  flex applied-rule-names, like list, like text
+    make list
+
+  append-all-unique-trust-items(applied-rule-names, left-simplified.applied-rules)
+  append-all-unique-trust-items(applied-rule-names, right-simplified.applied-rules)
+
+  flex all-rules-declared, true
+
+  walk applied-rule-names
+    take rule-name
+
+    sift environment-get-declaration(session.environment, rule-name)
+      case none
+        save all-rules-declared, false
+      case some
+        append-all-unique-trust-items
+          bind target, collected-axioms
+          bind source
+            environment-collect-declaration-axioms
+              bind environment, session.environment
+              bind arena, session.arena
+              bind declaration-name, rule-name
+        append-all-unique-trust-items
+          bind target, collected-open
+          bind source
+            environment-collect-declaration-open-claims
+              bind environment, session.environment
+              bind arena, session.arena
+              bind declaration-name, rule-name
+
+  case not(equal-after)
+    back
+      make obligation-verdict
+        bind name, name
+        bind engine, 'discrimination-tree-simplify'
+        bind passed, false
+        bind detail, 'simplified sides did not converge to definitionally equal terms'
+        bind steps-used, total-steps
+        bind recorded-axioms, collected-axioms
+
+  case is-above(collected-open.length, 0)
+    firm open-joined, join(collected-open, ', ')
+
+    back
+      make obligation-verdict
+        bind name, name
+        bind engine, 'discrimination-tree-simplify-open'
+        bind passed, false
+        bind detail
+          'open: simplify rewrite depends on mark open dependencies [{open-joined}]'
+        bind steps-used, total-steps
+        bind recorded-axioms, collected-axioms
+
+  firm unapproved-axiom, first-unapproved-axiom(session.environment, collected-axioms)
+
+  case is-above(unapproved-axiom.length, 0)
+    back
+      make obligation-verdict
+        bind name, name
+        bind engine, 'discrimination-tree-simplify-axiom'
+        bind passed, false
+        bind detail
+          'Policy {session.environment.axiom-policy-name} rejected unapproved axiom {unapproved-axiom}'
+        bind steps-used, total-steps
+        bind recorded-axioms, collected-axioms
+
+  case
+    and
+      session.environment.pure-kernel-only
+      trust-list-contains(collected-axioms, 'native-decide')
+
+    back
+      make obligation-verdict
+        bind name, name
+        bind engine, 'discrimination-tree-simplify-axiom'
+        bind passed, false
+        bind detail, 'Pure-kernel mode rejects simplify rules depending on native-decide'
+        bind steps-used, total-steps
+        bind recorded-axioms, collected-axioms
+
+  # Pure definitional equality with zero rewrite rules is directly
+  # kernel conversion-checked.
+  case is-equal(applied-rule-names.length, 0)
     save session.discharged-by-simplify, add(session.discharged-by-simplify, 1)
     save session.verified-count, add(session.verified-count, 1)
 
@@ -658,18 +893,102 @@ task discharge-simplify-equality, mark private
         bind engine, 'discrimination-tree-simplify'
         bind passed, true
         bind detail
-          'simplified both sides to definitionally equal normal forms in {total-steps} steps'
+          'sides are definitionally equal with 0 rewrite steps'
         bind steps-used, total-steps
-        bind recorded-axioms, empty-axioms
+        bind recorded-axioms, collected-axioms
+
+  # Attempt kernel verification of the assembled simplify proof term
+  # whenever every applied rule is backed by a kernel declaration.
+  case all-rules-declared
+    sift
+      build-equality-statement
+        bind session, session
+        bind left-node-identifier, left-node-identifier
+        bind right-node-identifier, right-node-identifier
+
+      case some
+        take value, name eq-statement
+        flex candidate-proof, left-simplified.proof-id
+
+        case right-simplified.changed
+          firm symm-head, make-simple-constant(session.arena, 'Eq.symm')
+          firm rev-right
+            make-application-node
+              bind arena, session.arena
+              bind function-id, symm-head
+              bind argument-id, right-simplified.proof-id
+          firm trans-head, make-simple-constant(session.arena, 'Eq.trans')
+          flex trans-args, like list, like number
+            make list
+
+          trans-args.push(left-simplified.proof-id)
+          trans-args.push(rev-right)
+
+          save candidate-proof
+            make-application-spine
+              bind arena, session.arena
+              bind head-id, trans-head
+              bind arguments, trans-args
+
+        sift
+          kernel-verify
+            bind environment, session.environment
+            bind arena, session.arena
+            bind theorem-name, name
+            bind proof-id, candidate-proof
+            bind expected-type-id, eq-statement
+
+          case okay
+            take value, name verified
+
+            case is-equal(verified.verdict, 'verified')
+              append-all-unique-trust-items(collected-axioms, verified.axiom-names)
+              save session.discharged-by-simplify, add(session.discharged-by-simplify, 1)
+              save session.verified-count, add(session.verified-count, 1)
+
+              back
+                make obligation-verdict
+                  bind name, name
+                  bind engine, 'discrimination-tree-simplify'
+                  bind passed, true
+                  bind detail
+                    'kernel-verified simplify proof term in {total-steps} steps (cert {verified.certificate-hash})'
+                  bind steps-used, total-steps
+                  bind recorded-axioms, collected-axioms
+
+          case error
+            firm fallback-to-oracle, 0
+
+      case none
+        firm no-eq-statement, 0
+
+  # No kernel-verified proof term was constructed: treat strictly
+  # as an oracle and refuse fail-closed under `pure-kernel-only`.
+  append-unique-trust-item(collected-axioms, 'simplify-oracle')
+
+  case session.environment.pure-kernel-only
+    back
+      make obligation-verdict
+        bind name, name
+        bind engine, 'oracle'
+        bind passed, false
+        bind detail
+          'pure-kernel-only refuses unverified simplify equality without a kernel-verified proof term'
+        bind steps-used, total-steps
+        bind recorded-axioms, collected-axioms
+
+  save session.discharged-by-simplify, add(session.discharged-by-simplify, 1)
+  save session.verified-count, add(session.verified-count, 1)
 
   back
     make obligation-verdict
       bind name, name
-      bind engine, 'discrimination-tree-simplify'
-      bind passed, false
-      bind detail, 'simplified sides did not converge to definitionally equal terms'
+      bind engine, 'oracle'
+      bind passed, true
+      bind detail
+        'oracle: simplified both sides to definitionally equal normal forms in {total-steps} steps (not kernel-verified)'
       bind steps-used, total-steps
-      bind recorded-axioms, empty-axioms
+      bind recorded-axioms, collected-axioms
 
 task discharge-grind, mark private
   take session, like live-proof-session
@@ -690,22 +1009,81 @@ task discharge-grind, mark private
       bind target-right, target-right
       bind maximum-generation, maximum-generation
       bind maximum-splits, maximum-splits
-  flex empty-axioms, like list, like text
+  flex collected-axioms, like list, like text
     make list
+  flex collected-open, like list, like text
+    make list
+
+  walk quantified-rules
+    take rule
+
+    append-all-unique-trust-items
+      bind target, collected-axioms
+      bind source
+        environment-collect-declaration-axioms
+          bind environment, session.environment
+          bind arena, session.arena
+          bind declaration-name, rule.rule-name
+    append-all-unique-trust-items
+      bind target, collected-open
+      bind source
+        environment-collect-declaration-open-claims
+          bind environment, session.environment
+          bind arena, session.arena
+          bind declaration-name, rule.rule-name
 
   sift outcome
     case grind-proved
+      case is-above(collected-open.length, 0)
+        firm open-joined, join(collected-open, ', ')
+
+        back
+          make obligation-verdict
+            bind name, name
+            bind engine, 'grind-open'
+            bind passed, false
+            bind detail
+              'open: grind proof depends on mark open dependencies [{open-joined}]'
+            bind steps-used, proof-steps.length
+            bind recorded-axioms, collected-axioms
+
+      firm unapproved-axiom, first-unapproved-axiom(session.environment, collected-axioms)
+
+      case is-above(unapproved-axiom.length, 0)
+        back
+          make obligation-verdict
+            bind name, name
+            bind engine, 'grind-axiom'
+            bind passed, false
+            bind detail
+              'Policy {session.environment.axiom-policy-name} rejected unapproved axiom {unapproved-axiom}'
+            bind steps-used, proof-steps.length
+            bind recorded-axioms, collected-axioms
+
+      append-unique-trust-item(collected-axioms, 'grind-oracle')
+
+      case session.environment.pure-kernel-only
+        back
+          make obligation-verdict
+            bind name, name
+            bind engine, 'oracle'
+            bind passed, false
+            bind detail
+              'pure-kernel-only refuses unverified grind proof without a kernel-verified proof term'
+            bind steps-used, proof-steps.length
+            bind recorded-axioms, collected-axioms
+
       save session.discharged-by-grind, add(session.discharged-by-grind, 1)
       save session.verified-count, add(session.verified-count, 1)
 
       back
         make obligation-verdict
           bind name, name
-          bind engine, 'grind'
+          bind engine, 'oracle'
           bind passed, true
-          bind detail, '{contradiction-kind}: {reason}'
+          bind detail, 'oracle ({contradiction-kind}): {reason}'
           bind steps-used, proof-steps.length
-          bind recorded-axioms, empty-axioms
+          bind recorded-axioms, collected-axioms
 
     case grind-satisfiable
       back
@@ -715,7 +1093,7 @@ task discharge-grind, mark private
           bind passed, false
           bind detail, reason
           bind steps-used, node-count
-          bind recorded-axioms, empty-axioms
+          bind recorded-axioms, collected-axioms
 
 task discharge-superposition, mark private
   take session, like live-proof-session

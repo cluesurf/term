@@ -17,9 +17,50 @@ const jsonReplacer = (_key: string, value: any): any => {
   return value
 }
 
+const toSnakeKey = (key: string): string =>
+  key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/-/g, '_').toLowerCase()
+
+const toKebabKey = (key: string): string =>
+  key.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/_/g, '-').toLowerCase()
+
+const toPascalKey = (key: string): string =>
+  toKebabKey(key)
+    .split('-')
+    .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : ''))
+    .join('')
+
+const convertKeyPolicy = (key: string, keyCase: string): string => {
+  if (keyCase === 'camel') return key
+  if (keyCase === 'kebab') return toKebabKey(key)
+  if (keyCase === 'pascal') return toPascalKey(key)
+  return toSnakeKey(key)
+}
+
+const mapKeysForPolicy = (value: any, keyCase: string): any => {
+  if (value === null || value === undefined || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map((item) => mapKeysForPolicy(item, keyCase))
+  if (value instanceof Map) {
+    const plain: Record<string, any> = Object.create(null)
+    for (const [k, v] of value.entries()) {
+      plain[String(k)] = mapKeysForPolicy(v, keyCase)
+    }
+    return plain
+  }
+  if (value instanceof Set) {
+    return Array.from(value.values(), (item) => mapKeysForPolicy(item, keyCase))
+  }
+  const out: Record<string, any> = Object.create(null)
+  for (const key of Object.keys(value)) {
+    out[convertKeyPolicy(key, keyCase)] = mapKeysForPolicy(value[key], keyCase)
+  }
+  return out
+}
+
 const json = {
   parse: (text: string): any => JSON.parse(text),
   stringify: (value: any): string => JSON.stringify(value, jsonReplacer),
+  encodeWithCase: (value: any, keyCase = 'snake'): string =>
+    JSON.stringify(mapKeysForPolicy(value, keyCase), jsonReplacer),
   getField: (value: any, key: string): any =>
     value != null &&
     typeof value === 'object' &&

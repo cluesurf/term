@@ -74,6 +74,17 @@ form axiom-ledger
     like hash
       like text
       like list, like text
+  # maps raw axiom program name -> canonical/origin metadata entry
+  link entries-by-name
+    like hash
+      like text
+      like axiom-entry
+  # maps both raw program name and stripped written name ->
+  # sorted transitive raw axiom program names
+  link raw-by-item
+    like hash
+      like text
+      like list, like text
 
 form axiom-policy
   link name, like text
@@ -665,6 +676,11 @@ task axiom-ledger-of
   # transitive closure from every function and top-level binding
   # to reachable `mark base` axioms AND `mark open` claims
   flex by-item, make hash
+  flex raw-by-item
+    like hash
+      like text
+      like list, like text
+    make hash
   flex open-by-item, make hash
   flex reverse, make hash
   flex open-reverse, make hash
@@ -686,6 +702,7 @@ task axiom-ledger-of
     flex visited, make hash
     flex queue, make list
     flex reached-axioms, make list
+    flex reached-raw-axioms, make list
     flex reached-open, make list
 
     visited.set(start, true)
@@ -699,6 +716,7 @@ task axiom-ledger-of
 
       case is-axiom.has(cur)
         reached-axioms.push(fn-written.get(cur))
+        reached-raw-axioms.push(cur)
 
         case is-unequal(cur, start)
           reverse.get(cur).push(fn-written.get(start))
@@ -718,9 +736,11 @@ task axiom-ledger-of
             queue.push(nxt)
 
     firm sorted-ax, sorted-unique(reached-axioms)
+    firm sorted-raw-ax, sorted-unique(reached-raw-axioms)
     firm sorted-open, sorted-unique(reached-open)
 
     by-item.set(start, sorted-ax)
+    raw-by-item.set(start, sorted-raw-ax)
     open-by-item.set(start, sorted-open)
 
     firm w-start, fn-written.get(start)
@@ -741,6 +761,21 @@ task axiom-ledger-of
         by-item.set(w-start, sorted-unique(merged))
 
     fork
+      case is-equal(raw-by-item.has(w-start), false)
+        raw-by-item.set(w-start, sorted-raw-ax)
+      miss
+        flex merged-raw, make list
+        walk raw-by-item.get(w-start)
+          take raw-name
+          merged-raw.push(raw-name)
+
+        walk sorted-raw-ax
+          take raw-name
+          merged-raw.push(raw-name)
+
+        raw-by-item.set(w-start, sorted-unique(merged-raw))
+
+    fork
       case is-equal(open-by-item.has(w-start), false)
         open-by-item.set(w-start, sorted-open)
       miss
@@ -756,6 +791,11 @@ task axiom-ledger-of
         open-by-item.set(w-start, sorted-unique(merged-open))
 
   flex entries, make list
+  flex entries-by-name
+    like hash
+      like text
+      like axiom-entry
+    make hash
 
   walk axiom-order
     take ax
@@ -783,6 +823,7 @@ task axiom-ledger-of
         bind origin, origin-file
 
     entries.push(entry)
+    entries-by-name.set(ax, entry)
 
   flex open-entries, make list
 
@@ -809,6 +850,8 @@ task axiom-ledger-of
       bind by-item, by-item
       bind open-claims, open-entries
       bind open-by-item, open-by-item
+      bind entries-by-name, entries-by-name
+      bind raw-by-item, raw-by-item
 
 # transitive axioms a named theorem, rule, or task depends on
 task axioms-of
@@ -826,6 +869,36 @@ task axioms-of
 
   flex empty, make list
   back empty
+
+# transitive axiom entries (with canonical and origin metadata) a
+# named theorem, rule, or task depends on
+task axiom-entries-of
+  take ledger, like axiom-ledger
+  take name, like text
+  like list, like axiom-entry
+
+  flex raw-names, like list, like text
+    make list
+
+  fork
+    case ledger.raw-by-item.has(name)
+      save raw-names, ledger.raw-by-item.get(name)
+    miss
+      firm stripped, strip-in-suffix(name)
+
+      case ledger.raw-by-item.has(stripped)
+        save raw-names, ledger.raw-by-item.get(stripped)
+
+  flex resolved, like list, like axiom-entry
+    make list
+
+  walk raw-names
+    take raw-name
+
+    case ledger.entries-by-name.has(raw-name)
+      resolved.push(ledger.entries-by-name.get(raw-name))
+
+  back resolved
 
 # transitive `mark open` claims a named theorem, rule, or task depends on
 task open-dependencies-of
@@ -897,29 +970,81 @@ task custom-axiom-policy
       bind allowed-axioms, allowed-axioms
       bind allow-open-claims, allow-open-claims
 
-task policy-allows-axiom, mark private
-  take policy, like axiom-policy
+task is-reserved-standard-policy-name
+  mark private
   take axiom-name, like text
   like boolean
 
   firm stripped, strip-in-suffix(axiom-name)
+  firm base-name, last-path-segment(stripped)
 
-  case
-    and
-      policy.allow-standard-axioms
-      is-standard-axiom-base-name(last-path-segment(stripped))
+  back
+    or
+      is-standard-axiom-base-name(base-name)
+      is-equal(base-name, 'excluded-middle')
 
+task entry-matches-origin-allowlist
+  mark private
+  take allowed, like text
+  take entry, like axiom-entry
+  like boolean
+
+  case is-absent(entry.origin)
+    back false
+
+  back
+    or
+      is-equal(allowed, '{entry.origin}:{entry.written}')
+      is-equal(allowed, '{entry.origin}:{entry.name}')
+      is-equal(allowed, '{entry.origin}#{entry.written}')
+      is-equal(allowed, '{entry.origin}#{entry.name}')
+
+task policy-allows-axiom-entry
+  mark private
+  take policy, like axiom-policy
+  take entry, like axiom-entry
+  like boolean
+
+  # Standard foundational axioms are admitted ONLY when proven
+  # canonical (declared in `@term/{base,math}/proof/` or
+  # `deck/{base,math}/code/proof/`). Bare user spoofs named
+  # `choice`, `prop-ext`, `quotient-sound`, or `excluded-middle`
+  # NEVER qualify as canonical standard axioms.
+  case and(policy.allow-standard-axioms, entry.canonical)
     back true
+
+  firm entry-base, last-path-segment(entry.written)
+  firm is-canonical-em
+    and
+      is-equal(entry-base, 'excluded-middle')
+      is-canonical-axiom-origin(entry.origin)
 
   walk policy.allowed-axioms
     take allowed
 
-    case
-      or
-        is-equal(allowed, axiom-name)
-        is-equal(allowed, stripped)
-
+    case entry-matches-origin-allowlist(allowed, entry)
       back true
+
+    case is-canonical-term-standard-axiom(allowed)
+      firm allowed-base, last-path-segment(strip-in-suffix(allowed))
+
+      case and(entry.canonical, is-equal(allowed-base, entry-base))
+        back true
+
+      turn next
+
+    firm name-matches
+      or
+        is-equal(allowed, entry.name)
+        is-equal(allowed, entry.written)
+
+    case name-matches
+      fork
+        case is-reserved-standard-policy-name(allowed)
+          case or(entry.canonical, is-canonical-em)
+            back true
+        miss
+          back true
 
   back false
 
@@ -944,7 +1069,10 @@ task item-is-declared-axiom, mark private
 
 # Audit a rule or theorem against transitive `mark open` tainting
 # and the active `axiom-policy`. A theorem depending transitively on
-# ANY `mark open` claim NEVER receives `verified` status.
+# ANY `mark open` claim NEVER receives `verified` status, and a
+# non-canonical user axiom spoofing a standard name (`choice`,
+# `prop-ext`, `quotient-sound`, `excluded-middle`) is rejected
+# unless explicitly allowlisted with its full origin.
 task audit-item-trust
   take ledger, like axiom-ledger
   take name, like text
@@ -953,16 +1081,40 @@ task audit-item-trust
   like trust-audit-verdict
 
   firm axiom-deps, axioms-of(ledger, name)
+  firm axiom-entries, axiom-entries-of(ledger, name)
   firm open-deps, open-dependencies-of(ledger, name)
 
-  flex unapproved, like list, like text
+  flex unapproved-raw, like list, like text
     make list
 
-  walk axiom-deps
-    take axiom-name
+  walk axiom-entries
+    take entry
 
-    case not(policy-allows-axiom(policy, axiom-name))
-      unapproved.push(axiom-name)
+    case not(policy-allows-axiom-entry(policy, entry))
+      unapproved-raw.push(entry.written)
+
+  # Fail closed if any dependency name has no resolved canonical entry.
+  case is-below(axiom-entries.length, axiom-deps.length)
+    walk axiom-deps
+      take axiom-name
+      flex approved-by-entry, false
+
+      walk ledger.axioms
+        take candidate
+
+        case
+          and
+            or
+              is-equal(candidate.name, axiom-name)
+              is-equal(candidate.written, strip-in-suffix(axiom-name))
+            policy-allows-axiom-entry(policy, candidate)
+
+          save approved-by-entry, true
+
+      case not(approved-by-entry)
+        unapproved-raw.push(axiom-name)
+
+  firm unapproved, sorted-unique(unapproved-raw)
 
   # 1. Transitive `mark open` tainting always blocks `verified`.
   case is-above(open-deps.length, 0)

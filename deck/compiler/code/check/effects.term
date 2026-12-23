@@ -74,6 +74,7 @@ load @term/compiler/compile/node/children
   find node-handle
   find node-children
   find block-handles
+  find skip-carried
 
 load ./extend
   find exception-form
@@ -821,6 +822,9 @@ task called-in-expression
           called-in-expression(reach, other)
         case none
           flex nothing, 0
+    case closure
+      case not(reach.ruled)
+        called-in-block(reach, body)
     miss
       flex nothing, 0
 
@@ -1210,47 +1214,314 @@ task assignment-base-variable
       back assignment-base-variable(inner-target)
     miss back ''
 
-# Whether a function body mutates a parameter or non-local binding (local `flex`
-# mutations stay purely local and do not escape as a `mutate` effect).
+task is-fresh-container-expression
+  mark private
+  take value, like expression
+  like boolean
+
+  sift value
+    case array
+      back true
+    case map
+      back true
+    case record
+      back true
+    # miss-safe: only array, map, and record literals allocate fresh containers; all other expressions conservatively return false
+    miss back false
+
+task is-mutating-collection-method
+  mark private
+  take method-name, like text
+  like boolean
+
+  back
+    or
+      is-same(method-name, 'push')
+      is-same(method-name, 'pop')
+      is-same(method-name, 'set')
+      is-same(method-name, 'delete')
+      is-same(method-name, 'remove')
+      is-same(method-name, 'clear')
+      is-same(method-name, 'shift')
+      is-same(method-name, 'unshift')
+      is-same(method-name, 'splice')
+      is-same(method-name, 'sort')
+      is-same(method-name, 'reverse')
+
+task is-bare-collection-mutator-name
+  mark private
+  take callee-name, like text
+  like boolean
+
+  back
+    or
+      is-mutating-collection-method(callee-name)
+      is-same(callee-name, 'list_push')
+      is-same(callee-name, 'list_pop')
+      is-same(callee-name, 'list_clear')
+      is-same(callee-name, 'map_set')
+      is-same(callee-name, 'map_delete')
+
+task is-direct-fresh-variable
+  mark private
+  take target, like expression
+  take fresh-locals
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift target
+    case variable
+      take name, name variable-name
+      back fresh-locals.has(variable-name)
+    # miss-safe: only direct variable expressions can match fresh-locals; all other receivers conservatively return false
+    miss back false
+
+task is-shallow-fresh-member
+  mark private
+  take target, like expression
+  take fresh-locals
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift target
+    case member
+      take target, name inner-target
+      back is-direct-fresh-variable(inner-target, fresh-locals)
+    # miss-safe: only single-hop member expressions on a fresh local qualify; deeper or other expressions conservatively return false
+    miss back false
+
+# Collects local bindings that are ONLY ever bound to freshly
+# allocated `make list`, `make hash`, or `make <record>` literals
+# and never initialized from parameters, globals, fields, or calls.
+task collect-fresh-local-containers
+  mark private
+  take body, like list, like statement
+  take own-parameter-set
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex candidates
+    like hash
+      like text
+      like boolean
+    make hash
+  flex spoiled
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk own-parameter-set.keys()
+    take parameter-name
+    save spoiled.{parameter-name}, true
+
+  flex queue, block-handles(body)
+  flex skip, skip-carried(make list)
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    firm current, queue.get(cursor)
+    save cursor, add(cursor, 1)
+
+    sift current
+      case statement-handle
+        take held
+
+        sift held
+          case let
+            take name, name let-name
+            take init, name let-init
+
+            fork
+              case is-fresh-container-expression(let-init)
+                save candidates.{let-name}, true
+              miss
+                save spoiled.{let-name}, true
+
+          case assign
+            take target, name assign-target
+            take value, name assign-value
+
+            sift assign-target
+              case variable
+                take name, name assign-name
+
+                fork
+                  case is-fresh-container-expression(assign-value)
+                    save candidates.{assign-name}, true
+                  miss
+                    save spoiled.{assign-name}, true
+
+              # miss-safe: only direct variable assignment rebinds a local; member writes keep container identity and children still descend
+              miss flex member-write, 0
+
+          case for-each
+            take item, name loop-item
+            take index, name loop-index
+
+            save spoiled.{loop-item}, true
+
+            case is-present(loop-index)
+              save spoiled.{loop-index}, true
+
+          case match
+            take cases, name match-cases
+
+            walk match-cases
+              take match-arm
+
+              walk match-arm.binds
+                take bound-name
+                save spoiled.{bound-name}, true
+
+          case guard
+            take catches, name guard-catches
+
+            walk guard-catches
+              take catch-entry
+
+              case is-present(catch-entry.name)
+                save spoiled.{catch-entry.name}, true
+
+          case function
+            take params, name nested-params
+
+            walk nested-params
+              take nested-param
+              save spoiled.{nested-param.name}, true
+
+          miss flex descend, 0
+
+      case expression-handle
+        take held
+
+        sift held
+          case closure
+            take params, name closure-params
+
+            walk closure-params
+              take closure-param
+              save spoiled.{closure-param.name}, true
+
+          miss flex descend, 0
+
+      miss flex descend, 0
+
+    walk node-children(current, skip)
+      take child
+      queue.push(child)
+
+  flex fresh-locals
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk candidates.keys()
+    take candidate-name
+
+    case not(spoiled.has(candidate-name))
+      save fresh-locals.{candidate-name}, true
+
+  back fresh-locals
+
+# Whether a function body (including any nested closure or inner
+# function) mutates a parameter, non-local binding, or non-fresh
+# container via assignment or mutating collection methods.
 task body-mutates-nonlocal
+  mark private
   take body, like list, like statement
   take local-set
     like hash
       like text
       like boolean
-
+  take own-parameter-set
+    like hash
+      like text
+      like boolean
   like boolean
 
-  mark private
-
+  firm fresh-locals, collect-fresh-local-containers(body, own-parameter-set)
   flex queue, block-handles(body)
-  flex empty-skip, make list
+  flex skip, skip-carried(make list)
   flex cursor, 0
+
   walk case, is-below(cursor, queue.length)
-    firm current, get(queue, cursor)
+    firm current, queue.get(cursor)
     save cursor, add(cursor, 1)
+
     sift current
       case statement-handle
         take held
+
         sift held
           case assign
-            take target
-            firm base-name, assignment-base-variable(target)
-            case and(is-present(base-name), not(local-set.has(base-name)))
+            take target, name assign-target
+            firm base-name, assignment-base-variable(assign-target)
+
+            case or(is-absent(base-name), not(local-set.has(base-name)))
               back true
-          case function
-            turn next
+
+            sift assign-target
+              case member
+                case not(is-shallow-fresh-member(assign-target, fresh-locals))
+                  back true
+              # miss-safe: assignment-base-variable already failed closed (back true) for every target other than a local variable or member
+              miss flex plain-local-save, 0
+
+          # miss-safe: only assign statements mutate bindings directly; all other statements descend via node-children
           miss flex descend, 0
+
       case expression-handle
         take held
+
         sift held
-          case closure
-            turn next
+          case call
+            take callee, name call-target
+            take args, name call-arguments
+
+            sift call-target
+              case member
+                take target, name receiver
+                take name, name method-name
+
+                case is-mutating-collection-method(method-name)
+                  case not(is-direct-fresh-variable(receiver, fresh-locals))
+                    back true
+
+              case variable
+                take name, name callee-name
+
+                case
+                  and
+                    not(local-set.has(callee-name))
+                    not(own-parameter-set.has(callee-name))
+                    is-bare-collection-mutator-name(callee-name)
+                    is-above(call-arguments.length, 0)
+
+                  case not(is-direct-fresh-variable(call-arguments.get(0), fresh-locals))
+                    back true
+
+              # miss-safe: only member or variable callees name collection mutators; other callee expressions still descend via node-children
+              miss flex non-mutator-call, 0
+
+          # miss-safe: only call expressions can invoke collection mutators directly; all other expressions descend via node-children
           miss flex descend, 0
+
       miss flex descend, 0
-    walk node-children(current, empty-skip)
+
+    walk node-children(current, skip)
       take child
       queue.push(child)
+
   back false
 
 # Extracts a single effect name from a `perform(...)` or `handle(...)` first argument.
@@ -1388,8 +1659,6 @@ task collect-algebraic-performs-in
                         add-indexed-text(out, out-index, 'perform:{full-operation}')
                   miss flex not-effect-owner, 0
               miss flex not-perform, 0
-          case closure
-            turn next
           miss flex descend, 0
       miss flex descend, 0
     walk node-children(current, empty-skip)
@@ -1499,17 +1768,568 @@ task effect-atom-propagates
     back false
   back true
 
-# The unified inferred effect row of each function, returning a flat deduplicated
-# atom list (`async`, `throw`, `halt <form>`, `io`, `mutate`, `cap:<name>`,
-# `row:<param>`, `perform:<effect>.<operation>`). Uses O(1) indexed hash sets and
-# a reverse-caller worklist for linear-time propagation, and honors `halt take`
-# failure-atom subtraction from `raise-sets-of`.
-task effect-rows
-  take program, like list, like statement
+# One dependency edge from a task to a referenced or called task,
+# carrying the set of algebraic effects discharged by enclosing
+# `handle` / `with-handler` scopes at that site.
+form effect-call-edge
+  link callee, like text
+  link discharged
+    like hash
+      like text
+      like boolean
 
+form effect-body-scan
+  mark shared
+  link known
+    like hash
+      like text
+      like boolean
+  link effectful-binds
+    like hash
+      like text
+      like boolean
+  link native-docks
+    like hash
+      like text
+      like boolean
+  link mutable-globals
+    like hash
+      like text
+      like boolean
+  link skip, like list, like text
+  link edges, like list, like effect-call-edge
+  link edge-keys
+    like hash
+      like text
+      like boolean
+  link saw-io, like boolean
+  link saw-await, like boolean
+  link saw-mutable-global-read, like boolean
+
+form effect-rows-summary
+  link rows
+    like hash
+      like text
+      like list, like text
+  link async-reach
+    like hash
+      like text
+      like boolean
+  link mutable-global-reach
+    like hash
+      like text
+      like boolean
+
+task copy-effect-flag-table
+  mark private
+  take source
+    like hash
+      like text
+      like boolean
   like hash
     like text
-    like list, like text
+    like boolean
+
+  flex copied
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk source.keys()
+    take key
+    save copied.{key}, true
+
+  back copied
+
+task record-effect-call-edge
+  mark private
+  take scan, like effect-body-scan
+  take callee, like text
+  take handled
+    like hash
+      like text
+      like boolean
+  take handled-key, like text
+
+  firm dedup-key, '{callee}|{handled-key}'
+
+  case scan.edge-keys.has(dedup-key)
+    back
+
+  save scan.edge-keys.{dedup-key}, true
+
+  scan.edges.push
+    make effect-call-edge
+      bind callee, callee
+      bind discharged, copy-effect-flag-table(handled)
+
+task edge-discharges-atom
+  mark private
+  take discharged
+    like hash
+      like text
+      like boolean
+  take atom, like text
+  like boolean
+
+  case not(starts-with(atom, 'perform:'))
+    back false
+
+  firm operation-name
+    substring
+      bind value, atom
+      bind start-index, 8
+      bind end-index, atom.length
+
+  case discharged.has(operation-name)
+    back true
+
+  firm dot-index
+    index-of
+      bind value, operation-name
+      bind search, '.'
+      bind start-index, 0
+
+  case is-above(dot-index, 0)
+    firm effect-owner
+      substring
+        bind value, operation-name
+        bind start-index, 0
+        bind end-index, dot-index
+
+    back discharged.has(effect-owner)
+
+  back false
+
+task scan-effect-body-block
+  mark private
+  # roam-reason: mutually recursive with scan-effect-body-handle over finite AST statement blocks and node-children subtrees
+  mark roam
+  take scan, like effect-body-scan
+  take statements, like list, like statement
+  take outer-shadowed
+    like hash
+      like text
+      like boolean
+  take handled
+    like hash
+      like text
+      like boolean
+  take handled-key, like text
+
+  flex shadowed, copy-effect-flag-table(outer-shadowed)
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        take name, name let-name
+        take init, name let-init
+        firm init-handle
+          make node-handle.expression-handle
+            bind node, let-init
+
+        scan-effect-body-handle
+          bind scan, scan
+          bind handle, init-handle
+          bind shadowed, shadowed
+          bind handled, handled
+          bind handled-key, handled-key
+
+        save shadowed.{let-name}, true
+
+      case function
+        take name, name nested-name
+        take params, name nested-params
+        take body, name nested-body
+
+        save shadowed.{nested-name}, true
+
+        flex inner-shadowed, copy-effect-flag-table(shadowed)
+
+        walk nested-params
+          take nested-param
+          save inner-shadowed.{nested-param.name}, true
+
+        scan-effect-body-block
+          bind scan, scan
+          bind statements, nested-body
+          bind outer-shadowed, inner-shadowed
+          bind handled, handled
+          bind handled-key, handled-key
+
+      # miss-safe: every non-let and non-function statement delegates directly to scan-effect-body-handle
+      miss
+        firm statement-node
+          make node-handle.statement-handle
+            bind node, one
+
+        scan-effect-body-handle
+          bind scan, scan
+          bind handle, statement-node
+          bind shadowed, shadowed
+          bind handled, handled
+          bind handled-key, handled-key
+
+task scan-effect-body-handle
+  mark private
+  # roam-reason: mutually recursive with scan-effect-body-block over finite AST node-children subtrees
+  mark roam
+  take scan, like effect-body-scan
+  take handle, like node-handle
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take handled
+    like hash
+      like text
+      like boolean
+  take handled-key, like text
+
+  sift handle
+    case statement-handle
+      take held
+
+      sift held
+        case native
+          save scan.saw-io, true
+
+        case
+          bind
+          save scan.saw-io, true
+
+        case for-each
+          take item, name loop-item
+          take index, name loop-index
+          take iterable, name loop-iterable
+          take body, name loop-body
+          firm iterable-handle
+            make node-handle.expression-handle
+              bind node, loop-iterable
+
+          scan-effect-body-handle
+            bind scan, scan
+            bind handle, iterable-handle
+            bind shadowed, shadowed
+            bind handled, handled
+            bind handled-key, handled-key
+
+          flex inner-shadowed, copy-effect-flag-table(shadowed)
+          save inner-shadowed.{loop-item}, true
+
+          case is-present(loop-index)
+            save inner-shadowed.{loop-index}, true
+
+          scan-effect-body-block
+            bind scan, scan
+            bind statements, loop-body
+            bind outer-shadowed, inner-shadowed
+            bind handled, handled
+            bind handled-key, handled-key
+
+          back
+
+        case match
+          take subject, name match-subject
+          take cases, name match-cases
+          take otherwise, name match-otherwise
+          firm subject-handle
+            make node-handle.expression-handle
+              bind node, match-subject
+
+          scan-effect-body-handle
+            bind scan, scan
+            bind handle, subject-handle
+            bind shadowed, shadowed
+            bind handled, handled
+            bind handled-key, handled-key
+
+          walk match-cases
+            take match-arm
+            flex arm-shadowed, copy-effect-flag-table(shadowed)
+
+            walk match-arm.binds
+              take bound-name
+              save arm-shadowed.{bound-name}, true
+
+            sift match-arm.guard
+              case some
+                take guard-expression
+                firm guard-handle
+                  make node-handle.expression-handle
+                    bind node, guard-expression
+
+                scan-effect-body-handle
+                  bind scan, scan
+                  bind handle, guard-handle
+                  bind shadowed, arm-shadowed
+                  bind handled, handled
+                  bind handled-key, handled-key
+              case none
+                flex no-guard, 0
+
+            scan-effect-body-block
+              bind scan, scan
+              bind statements, match-arm.body
+              bind outer-shadowed, arm-shadowed
+              bind handled, handled
+              bind handled-key, handled-key
+
+          sift match-otherwise
+            case some
+              take other-body
+
+              scan-effect-body-block
+                bind scan, scan
+                bind statements, other-body
+                bind outer-shadowed, shadowed
+                bind handled, handled
+                bind handled-key, handled-key
+            case none
+              flex no-other, 0
+
+          back
+
+        case guard
+          take body, name guard-body
+          take catches, name guard-catches
+          take finally, name guard-finally
+
+          scan-effect-body-block
+            bind scan, scan
+            bind statements, guard-body
+            bind outer-shadowed, shadowed
+            bind handled, handled
+            bind handled-key, handled-key
+
+          walk guard-catches
+            take catch-clause
+            flex catch-shadowed, copy-effect-flag-table(shadowed)
+
+            case is-present(catch-clause.name)
+              save catch-shadowed.{catch-clause.name}, true
+
+            scan-effect-body-block
+              bind scan, scan
+              bind statements, catch-clause.body
+              bind outer-shadowed, catch-shadowed
+              bind handled, handled
+              bind handled-key, handled-key
+
+          sift guard-finally
+            case some
+              take finally-body
+
+              scan-effect-body-block
+                bind scan, scan
+                bind statements, finally-body
+                bind outer-shadowed, shadowed
+                bind handled, handled
+                bind handled-key, handled-key
+            case none
+              flex no-finally, 0
+
+          back
+
+        case if
+          take branches, name if-branches
+          take otherwise, name if-otherwise
+
+          walk if-branches
+            take branch
+            firm cond-handle
+              make node-handle.expression-handle
+                bind node, branch.cond
+
+            scan-effect-body-handle
+              bind scan, scan
+              bind handle, cond-handle
+              bind shadowed, shadowed
+              bind handled, handled
+              bind handled-key, handled-key
+
+            scan-effect-body-block
+              bind scan, scan
+              bind statements, branch.body
+              bind outer-shadowed, shadowed
+              bind handled, handled
+              bind handled-key, handled-key
+
+          sift if-otherwise
+            case some
+              take other-body
+
+              scan-effect-body-block
+                bind scan, scan
+                bind statements, other-body
+                bind outer-shadowed, shadowed
+                bind handled, handled
+                bind handled-key, handled-key
+            case none
+              flex no-else, 0
+
+          back
+
+        case while
+          take cond, name loop-condition
+          take body, name loop-body
+          firm cond-handle
+            make node-handle.expression-handle
+              bind node, loop-condition
+
+          scan-effect-body-handle
+            bind scan, scan
+            bind handle, cond-handle
+            bind shadowed, shadowed
+            bind handled, handled
+            bind handled-key, handled-key
+
+          scan-effect-body-block
+            bind scan, scan
+            bind statements, loop-body
+            bind outer-shadowed, shadowed
+            bind handled, handled
+            bind handled-key, handled-key
+
+          back
+
+        # miss-safe: remaining statement variants introduce no nested block scope and fall through to exhaustive node-children descent
+        miss flex descend-statement, 0
+
+    case expression-handle
+      take held
+
+      sift held
+        case await
+          save scan.saw-await, true
+
+        case closure
+          take params, name closure-params
+          take body, name closure-body
+          flex inner-shadowed, copy-effect-flag-table(shadowed)
+
+          walk closure-params
+            take closure-param
+            save inner-shadowed.{closure-param.name}, true
+
+          scan-effect-body-block
+            bind scan, scan
+            bind statements, closure-body
+            bind outer-shadowed, inner-shadowed
+            bind handled, handled
+            bind handled-key, handled-key
+
+          back
+
+        case call
+          take callee, name call-target
+          take args, name call-arguments
+
+          sift call-target
+            case variable
+              take name, name callee-name
+
+              case
+                and
+                  not(shadowed.has(callee-name))
+                  or(is-same(callee-name, 'handle'), is-same(callee-name, 'with-handler'))
+                  is-above(call-arguments.length, 0)
+
+                firm handled-effect, effect-argument-name(call-arguments.get(0))
+
+                case is-present(handled-effect)
+                  firm first-handle
+                    make node-handle.expression-handle
+                      bind node, call-arguments.get(0)
+
+                  scan-effect-body-handle
+                    bind scan, scan
+                    bind handle, first-handle
+                    bind shadowed, shadowed
+                    bind handled, handled
+                    bind handled-key, handled-key
+
+                  flex inner-handled, copy-effect-flag-table(handled)
+                  save inner-handled.{handled-effect}, true
+                  firm inner-key, join(sort(inner-handled.keys(), from-texts), ',')
+                  flex argument-index, 1
+
+                  walk case, is-below(argument-index, call-arguments.length)
+                    firm arg-handle
+                      make node-handle.expression-handle
+                        bind node, call-arguments.get(argument-index)
+
+                    scan-effect-body-handle
+                      bind scan, scan
+                      bind handle, arg-handle
+                      bind shadowed, shadowed
+                      bind handled, inner-handled
+                      bind handled-key, inner-key
+
+                    save argument-index, add(argument-index, 1)
+
+                  back
+
+            case member
+              take target, name receiver
+
+              sift receiver
+                case variable
+                  take name, name receiver-name
+
+                  case and(not(shadowed.has(receiver-name)), scan.native-docks.has(receiver-name))
+                    save scan.saw-io, true
+
+                # miss-safe: native dock aliases are direct variables; any other receiver still descends via node-children
+                miss flex non-variable-receiver, 0
+
+            # miss-safe: only variable or member callees trigger handler or native-dock dispatch; other callees fall through to node-children
+            miss flex other-callee, 0
+
+        case variable
+          take name, name variable-name
+
+          case not(shadowed.has(variable-name))
+            case scan.known.has(variable-name)
+              record-effect-call-edge
+                bind scan, scan
+                bind callee, variable-name
+                bind handled, handled
+                bind handled-key, handled-key
+
+            case
+              or
+                and is-same(variable-name, 'print'), not(scan.known.has('print'))
+                scan.effectful-binds.has(variable-name)
+                scan.native-docks.has(variable-name)
+
+              save scan.saw-io, true
+
+            case scan.mutable-globals.has(variable-name)
+              save scan.saw-mutable-global-read, true
+
+        # miss-safe: remaining expression variants introduce no lexical bindings and fall through to exhaustive node-children descent
+        miss flex descend-expression, 0
+
+    miss flex descend-other, 0
+
+  walk node-children(handle, scan.skip)
+    take child
+
+    scan-effect-body-handle
+      bind scan, scan
+      bind handle, child
+      bind shadowed, shadowed
+      bind handled, handled
+      bind handled-key, handled-key
+
+task effect-rows-detailed
+  mark private
+  take program, like list, like statement
+  like effect-rows-summary
 
   firm places, function-places(program)
   flex names, make list
@@ -1525,15 +2345,99 @@ task effect-rows
   firm native-set, flags-of(raise-summary.native)
   firm effect-masks, collect-effect-masks(program)
 
+  flex effectful-binds
+    like hash
+      like text
+      like boolean
+    make hash
+  flex native-docks
+    like hash
+      like text
+      like boolean
+    make hash
+  flex mutable-globals
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take top-statement
+
+    sift top-statement
+      case let
+        take name, name global-name
+        take mutable, name global-mutable
+
+        case global-mutable
+          save mutable-globals.{global-name}, true
+
+      case native
+        take alias, name dock-alias
+        take module, name dock-module
+        take kind, name dock-kind
+        flex is-type-dock, false
+
+        sift dock-kind
+          case some
+            take written-kind
+
+            sift written-kind
+              case type
+                save is-type-dock, true
+              miss flex runtime-dock, 0
+          case none
+            flex no-kind, 0
+
+        case and(not(is-type-dock), not(is-infallible-stdlib-global(dock-module)))
+          save native-docks.{dock-alias}, true
+
+      case
+        bind
+        take name, name bind-name
+        take span, name bind-span
+        flex bind-file, ''
+
+        sift bind-span.file
+          case some
+            take written-file
+            save bind-file, written-file
+          case none
+            flex unlocated-bind, 0
+
+        firm bind-is-pure
+          is-pure-bind-at
+            bind name, bind-name
+            bind file-path, bind-file
+            bind origin-deck, ''
+        firm bind-is-stdlib, is-trusted-stdlib-bind-path(bind-file)
+
+        case and(not(bind-is-pure), not(bind-is-stdlib))
+          save effectful-binds.{bind-name}, true
+
+      # miss-safe: only top-level let, native, and bind statements declare mutable globals, native docks, or host binds
+      miss flex ignore-other, 0
+
   flex rows, make hash
   flex row-indices, make hash
-  flex calls, make hash
+  flex call-edges, make hash
   flex callers-of, make hash
   flex callers-index, make hash
+  flex async-reach
+    like hash
+      like text
+      like boolean
+    make hash
+  flex mutable-global-reach
+    like hash
+      like text
+      like boolean
+    make hash
+  firm skip, skip-carried(make list)
 
   walk names
     take name
-    firm one, get(program, places.get(name))
+    firm one, program.get(places.get(name))
 
     sift one
       case function
@@ -1541,201 +2445,409 @@ task effect-rows
         flex index, make hash
 
         case async
-          add-indexed-text(row, index, 'async')
+          add-indexed-text
+            bind items, row
+            bind index, index
+            bind value, 'async'
+
+          save async-reach.{name}, true
 
         # Use `raise-sets-of` (which honors `halt take` failure-atom subtraction)
         # for concrete failure atoms and `throw`, preserving `body-throws` when
         # no guard subtraction cleared the throw.
         flex has-concrete-raise, false
+
         case raise-summary.raises.has(name)
           walk raise-summary.raises.get(name)
             take raised-form
             save has-concrete-raise, true
-            add-indexed-text(row, index, 'throw')
-            add-indexed-text(row, index, 'halt {raised-form}')
+
+            add-indexed-text
+              bind items, row
+              bind index, index
+              bind value, 'throw'
+
+            add-indexed-text
+              bind items, row
+              bind index, index
+              bind value, 'halt {raised-form}'
+
         case and(not(has-concrete-raise), body-throws(body))
           case not(raise-summary.raises.has(name))
-            add-indexed-text(row, index, 'throw')
+            add-indexed-text
+              bind items, row
+              bind index, index
+              bind value, 'throw'
 
         # Capabilities and I/O effects.
         case native-set.has(name)
-          add-indexed-text(row, index, 'io')
+          add-indexed-text
+            bind items, row
+            bind index, index
+            bind value, 'io'
+
         walk declared-capabilities
           take capability-name
-          add-indexed-text(row, index, 'cap:{capability-name}')
-          case is-io-capability-name(capability-name)
-            add-indexed-text(row, index, 'io')
 
-        # Mutation effects (non-local field/slot writes).
+          add-indexed-text
+            bind items, row
+            bind index, index
+            bind value, 'cap:{capability-name}'
+
+          case is-io-capability-name(capability-name)
+            add-indexed-text
+              bind items, row
+              bind index, index
+              bind value, 'io'
+
+        # Mutation effects (non-local field/slot/container writes,
+        # including inside closures and aliases).
         firm own-parameters, param-names(one)
         firm own-parameter-set, flags-of(own-parameters)
         firm bound-list, bound-names(body)
         firm bound-set, flags-of(bound-list)
-        case body-mutates-nonlocal(body, bound-set)
-          add-indexed-text(row, index, 'mutate')
+
+        case
+          body-mutates-nonlocal
+            bind body, body
+            bind local-set, bound-set
+            bind own-parameter-set, own-parameter-set
+
+          add-indexed-text
+            bind items, row
+            bind index, index
+            bind value, 'mutate'
 
         # Algebraic effect operations (`perform` / effect-mask calls, minus `handle`).
         flex empty-handled, make hash
-        collect-algebraic-performs-in(body, effect-masks, empty-handled, row, index)
+
+        collect-algebraic-performs-in
+          bind body, body
+          bind effect-masks, effect-masks
+          bind handled, empty-handled
+          bind out, row
+          bind out-index, index
 
         # Row polymorphism through callback parameters: inherit declared effects and
         # expose an open `row:<param>` tail whenever a function parameter is called.
         firm called-parameters, flags-of(called-names(body, own-parameter-set))
+
         walk params
           take parameter
+
           case called-parameters.has(parameter.name)
             sift parameter.type
               case some
                 take parameter-type
+
                 sift parameter-type
                   case function
-                    add-indexed-text(row, index, 'row:{parameter.name}')
+                    add-indexed-text
+                      bind items, row
+                      bind index, index
+                      bind value, 'row:{parameter.name}'
+
                   miss flex not-function-parameter, 0
               case none
                 flex untyped-parameter, 0
+
             walk declared-effects(parameter.type)
               take effect-atom
-              add-indexed-text(row, index, effect-atom)
+
+              add-indexed-text
+                bind items, row
+                bind index, index
+                bind value, effect-atom
+
+        # Lexically-scoped walk across body, local aliases, closures,
+        # and first-class task values, honoring `handle` discharge.
+        firm body-scan
+          make effect-body-scan
+            bind known, known
+            bind effectful-binds, effectful-binds
+            bind native-docks, native-docks
+            bind mutable-globals, mutable-globals
+            bind skip, skip
+            bind edges, make list
+            bind edge-keys, make hash
+            bind saw-io, false
+            bind saw-await, false
+            bind saw-mutable-global-read, false
+        flex initial-handled
+          like hash
+            like text
+            like boolean
+          make hash
+
+        scan-effect-body-block
+          bind scan, body-scan
+          bind statements, body
+          bind outer-shadowed, own-parameter-set
+          bind handled, initial-handled
+          bind handled-key, ''
+
+        case body-scan.saw-io
+          add-indexed-text
+            bind items, row
+            bind index, index
+            bind value, 'io'
+
+        case body-scan.saw-await
+          save async-reach.{name}, true
+
+        case body-scan.saw-mutable-global-read
+          save mutable-global-reach.{name}, true
 
         save rows.{name}, row
         save row-indices.{name}, index
+        save call-edges.{name}, body-scan.edges
 
-        flex callees, make list
-        flex callee-seen, make hash
-        walk called-names(body, known)
-          take callee
-          case and(not(own-parameter-set.has(callee)), not(bound-set.has(callee)))
-            case add-indexed-text(callees, callee-seen, callee)
-              case not(callers-of.has(callee))
-                flex empty-callers, make list
-                flex empty-caller-index, make hash
-                save callers-of.{callee}, empty-callers
-                save callers-index.{callee}, empty-caller-index
-              add-indexed-text(callers-of.get(callee), callers-index.get(callee), name)
-        save calls.{name}, callees
+        walk body-scan.edges
+          take edge
+          firm callee, edge.callee
+
+          case not(callers-of.has(callee))
+            flex empty-callers, make list
+            flex empty-caller-index, make hash
+            save callers-of.{callee}, empty-callers
+            save callers-index.{callee}, empty-caller-index
+
+          add-indexed-text
+            bind items, callers-of.get(callee)
+            bind index, callers-index.get(callee)
+            bind value, name
+
       miss
         flex nothing, 0
 
   # Indexed reverse-caller worklist fixed point: propagate every transitive atom
-  # (`throw`, `halt <form>`, `io`, `mutate`, `cap:*`, `perform:*`).
+  # (`throw`, `halt <form>`, `io`, `mutate`, `cap:*`, `perform:*` unless discharged),
+  # plus transitive `async` and mutable-global reachability for `mark pure`.
   flex worklist, make list
   flex in-worklist, make hash
+
   walk names
     take name
     worklist.push(name)
     save in-worklist.{name}, true
 
   flex cursor, 0
+
   walk case, is-below(cursor, worklist.length)
-    firm current, get(worklist, cursor)
+    firm current, worklist.get(cursor)
     save cursor, add(cursor, 1)
     in-worklist.remove(current)
-    case not(calls.has(current))
+
+    case not(call-edges.has(current))
       turn next
+
     firm current-row, rows.get(current)
     firm current-index, row-indices.get(current)
     flex grew, false
-    walk calls.get(current)
-      take callee
+
+    walk call-edges.get(current)
+      take edge
+      firm callee, edge.callee
+
       case rows.has(callee)
         walk rows.get(callee)
           take atom
-          case effect-atom-propagates(atom)
-            case add-indexed-text(current-row, current-index, atom)
+
+          case
+            and
+              effect-atom-propagates(atom)
+              not(edge-discharges-atom(edge.discharged, atom))
+
+            case
+              add-indexed-text
+                bind items, current-row
+                bind index, current-index
+                bind value, atom
+
               save grew, true
+
+      case and(async-reach.has(callee), not(async-reach.has(current)))
+        save async-reach.{current}, true
+        save grew, true
+
+      case and(mutable-global-reach.has(callee), not(mutable-global-reach.has(current)))
+        save mutable-global-reach.{current}, true
+        save grew, true
+
     case and(grew, callers-of.has(current))
       walk callers-of.get(current)
         take caller
+
         case not(in-worklist.has(caller))
           save in-worklist.{caller}, true
           worklist.push(caller)
 
-  back rows
+  back
+    make effect-rows-summary
+      bind rows, rows
+      bind async-reach, async-reach
+      bind mutable-global-reach, mutable-global-reach
+
+# The unified inferred effect row of each function, returning a flat deduplicated
+# atom list (`async`, `throw`, `halt <form>`, `io`, `mutate`, `cap:<name>`,
+# `row:<param>`, `perform:<effect>.<operation>`). Uses O(1) indexed hash sets and
+# a reverse-caller worklist for linear-time propagation, and honors `halt take`
+# failure-atom subtraction from `raise-sets-of`.
+task effect-rows
+  take program, like list, like statement
+  like hash
+    like text
+    like list, like text
+
+  back effect-rows-detailed(program).rows
 
 # Structured view of `effect-rows`, separating sorted concrete atoms from open
 # polymorphic row tail variables (`row:<name>` -> `<name>`).
 task unified-effect-rows
   take program, like list, like statement
-
   like hash
     like text
     like effect-row
 
   firm flat-rows, effect-rows(program)
   flex out, make hash
+
   walk flat-rows.keys()
     take name
     flex atoms, make list
     flex tails, make list
+
     walk flat-rows.get(name)
       take entry
+
       fork
         case starts-with(entry, 'row:')
-          tails.push(substring(entry, 4, entry.length))
+          tails.push
+            substring
+              bind value, entry
+              bind start-index, 4
+              bind end-index, entry.length
         miss
           atoms.push(entry)
+
     save out.{name}
       make effect-row
         bind atoms, sort(atoms, from-texts)
         bind tails, sort(tails, from-texts)
+
   back out
+
+task is-forbidden-pure-effect-atom
+  mark private
+  take atom, like text
+  like boolean
+
+  back
+    or
+      is-same(atom, 'io')
+      is-same(atom, 'mutate')
+      is-same(atom, 'throw')
+      is-same(atom, 'async')
+      starts-with(atom, 'halt ')
+      starts-with(atom, 'perform:')
+      and starts-with(atom, 'cap:'), is-different(atom, 'cap:pure')
 
 # Checks row-polymorphic algebraic effect discipline across a program:
 #
-# - `mark pure` tasks cannot perform unhandled algebraic effects, `io`, or non-local
-#   `mutate`
+# - `mark pure` tasks cannot perform unhandled algebraic effects, `io`, non-local
+#   `mutate`, `throw` / `halt`, `async`, capabilities, or mutable-global reads
 # - tasks declaring explicit capability rows cannot perform undeclared algebraic
 #   effect operations without discharging them via `handle` / `with-handler`
 task check-algebraic-effects
   take program, like list, like statement
   take file, like text
-
   like list, like diagnostic
 
   flex diagnostics, make list
-  firm rows, unified-effect-rows(program)
+  firm detailed, effect-rows-detailed(program)
 
   walk program
     take one
+
     sift one
       case function
         take name
         take declared-pure
         take declared-capabilities
         take span
-        case not(rows.has(name))
-          turn next
-        firm row, rows.get(name)
-        case declared-pure
-          walk row.atoms
-            take atom
-            case
-              or
-                is-equal(atom, 'io')
-                or(is-equal(atom, 'mutate'), starts-with(atom, 'perform:'))
 
-              diagnostics.push
-                effect-error
-                  file
-                  span
-                  'pure task "{name}" cannot perform effect "{atom}"'
+        case not(detailed.rows.has(name))
+          turn next
+
+        firm raw-atoms, sort(detailed.rows.get(name), from-texts)
+
+        case declared-pure
+          flex reported-async, false
+
+          walk raw-atoms
+            take atom
+
+            case not(starts-with(atom, 'row:'))
+              case is-forbidden-pure-effect-atom(atom)
+                case is-same(atom, 'async')
+                  save reported-async, true
+
+                diagnostics.push
+                  effect-error
+                    bind file, file
+                    bind at, span
+                    bind message, 'pure task "{name}" cannot perform effect "{atom}"'
+
+          case and(detailed.async-reach.has(name), not(reported-async))
+            diagnostics.push
+              effect-error
+                bind file, file
+                bind at, span
+                bind message, 'pure task "{name}" cannot perform effect "async"'
+
+          case detailed.mutable-global-reach.has(name)
+            diagnostics.push
+              effect-error
+                bind file, file
+                bind at, span
+                bind message, 'pure task "{name}" cannot read mutable global state'
+
         case not(declared-pure)
           firm allowed, flags-of(declared-capabilities)
-          walk row.atoms
+
+          walk raw-atoms
             take atom
+
             case starts-with(atom, 'perform:')
-              firm operation-name, substring(atom, 8, atom.length)
-              firm dot-index, index-of(operation-name, '.', 0)
+              firm operation-name
+                substring
+                  bind value, atom
+                  bind start-index, 8
+                  bind end-index, atom.length
+              firm dot-index
+                index-of
+                  bind value, operation-name
+                  bind search, '.'
+                  bind start-index, 0
               flex effect-owner, operation-name
+
               case is-above(dot-index, 0)
-                save effect-owner, substring(operation-name, 0, dot-index)
+                save effect-owner
+                  substring
+                    bind value, operation-name
+                    bind start-index, 0
+                    bind end-index, dot-index
+
               case and(not(allowed.has(operation-name)), not(allowed.has(effect-owner)))
                 diagnostics.push
                   effect-error
-                    file
-                    span
-                    'task "{name}" performs algebraic effect "{operation-name}" without declaring capability "{effect-owner}" or handling it'
+                    bind file, file
+                    bind at, span
+                    bind message
+                      'task "{name}" performs algebraic effect "{operation-name}" without declaring capability "{effect-owner}" or handling it'
+
       miss turn next
+
   back diagnostics
 
 # ---- the async discipline inside tasks ----

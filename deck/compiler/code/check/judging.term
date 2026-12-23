@@ -11943,10 +11943,16 @@ task infer
       flex fun-type, force(st, got.type)
 
       # self elimination at application: a self-typed function
-      # unfolds to its body with the self value substituted
+      # unfolds to its body with the self value substituted,
+      # guarded by strict positivity on the self body
       sift fun-type
         case self
           take body
+
+          case not(self-closure-is-strictly-positive(st, body))
+            # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+            halt 'kernel-type:self type must be strictly positive'
+
           save fun-type, force(st, close-over(st, body, evaluate(st, ctx.env, fun)))
         miss flex nothing, 0
 
@@ -12093,6 +12099,10 @@ task infer
 
     case self
       take body
+
+      case not(self-body-is-strictly-positive(st, body))
+        # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+        halt 'kernel-type:self type must be strictly positive'
 
       # formation: Self x. T : s, where T is typed with x
       # standing for the self type itself
@@ -12311,7 +12321,15 @@ task check
   fork
     mark unsafe
     flex usage, check-core(st, ctx, trm, given-expected)
-    verify-level-constraints(st)
+    firm after-level-mark, level-constraint-mark(st)
+
+    case
+      or
+        is-above(after-level-mark.edge-count, saved-level-mark.edge-count)
+        is-above(after-level-mark.bound-count, saved-level-mark.bound-count)
+
+      verify-level-constraints(st)
+
     save st.check-depth, 0
     back usage
 
@@ -12347,6 +12365,10 @@ task check-core
   sift expected
     case self
       take body
+
+      case not(self-closure-is-strictly-positive(st, body))
+        # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+        halt 'kernel-type:self type must be strictly positive'
 
       # a canonical introduction form is checked against the
       # unfolded body; anything else is accepted when it already
@@ -14093,6 +14115,514 @@ task inductive-param-context
 
   back tctx
 
+# whether a constant resolves to a `self` type in `st.definition`
+task is-self-defined-constant
+  mark private
+  take st, like judge-state
+  take constant-name, like text
+  like boolean
+
+  case not(st.definition.has(constant-name))
+    back false
+
+  flex definition-value, force(st, st.definition.get(constant-name))
+
+  case is-equal(kind-of(definition-value), 'self')
+    back true
+
+  flex reduced, whnf(st, definition-value)
+  back is-equal(kind-of(reduced), 'self')
+
+# whether a Pi domain at `enclosing-depth` inside `Self x. T` is
+# either a motive binder (`T -> ... -> Sort`) or a Cedille
+# elimination branch (`... -> P ...` for an enclosing motive `P`)
+task pi-is-motive-or-branch
+  mark private
+  take term, like kernel-term
+  take enclosing-depth, like number
+  like boolean
+
+  flex current, term
+  flex depth, enclosing-depth
+  flex saw-pi, false
+
+  walk case, true
+    sift current
+      case pi
+        take codomain
+        save current, codomain
+        save depth, add(depth, 1)
+        save saw-pi, true
+      miss halt
+
+  case not(saw-pi)
+    back false
+
+  sift current
+    case prop
+      back true
+    case type
+      back true
+    case sort
+      back true
+    case var
+      take index
+      firm level-index, subtract(subtract(depth, index), 1)
+      back and(is-minimum(level-index, 1), is-below(level-index, enclosing-depth))
+    case app
+      firm spine, peel-term-spine(current)
+
+      sift spine.head
+        case var
+          take index
+          firm level-index, subtract(subtract(depth, index), 1)
+          back and(is-minimum(level-index, 1), is-below(level-index, enclosing-depth))
+        miss back false
+    miss back false
+
+# strict positivity guard for `Self x. body`:
+#   - the self-bound variable `x` (level 0) may appear ONLY in
+#     strictly positive codomain position (`left-depth == 0`) as
+#     an argument to a motive variable `P x`, never bare (`Self x. x`),
+#     never in a Pi domain, never as a function head, and never
+#     under `lam` / nested `self` / `id` / `pair` / `ann`
+#   - constants defined as `self` types in `st.definitions` may
+#     never appear at odd or deep negative Pi-domain nesting
+#     (blocking Curry/Hurkens self-application `D := Self x. D -> False`
+#     and negative/double-negative recursive encodings)
+task self-body-check
+  mark private
+  take st, like judge-state
+  take term, like kernel-term
+  take depth, like number
+  take left-depth, like number
+  take allow-motive-domain, like boolean
+  take in-motive-arg, like boolean
+  like boolean
+
+  sift term
+    case var
+      take index
+      firm level-index, subtract(subtract(depth, index), 1)
+
+      case is-equal(level-index, 0)
+        back and(is-equal(left-depth, 0), in-motive-arg)
+
+      back true
+
+    case const
+      take name, name constant-name
+
+      case not(is-self-defined-constant(st, constant-name))
+        back true
+      case is-equal(left-depth, 0)
+        back true
+      case and(is-equal(left-depth, 2), allow-motive-domain)
+        back true
+
+      back false
+
+    case pi
+      take domain
+      take codomain
+      flex domain-allows-motive, allow-motive-domain
+
+      case is-equal(left-depth, 0)
+        save domain-allows-motive, pi-is-motive-or-branch(domain, depth)
+
+      firm domain-ok
+        self-body-check
+          bind st, st
+          bind term, domain
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, domain-allows-motive
+          bind in-motive-arg, false
+
+      case not(domain-ok)
+        back false
+
+      back
+        self-body-check
+          bind st, st
+          bind term, codomain
+          bind depth, add(depth, 1)
+          bind left-depth, left-depth
+          bind allow-motive-domain, allow-motive-domain
+          bind in-motive-arg, false
+
+    case sigma
+      take domain
+      take codomain
+      firm domain-ok
+        self-body-check
+          bind st, st
+          bind term, domain
+          bind depth, depth
+          bind left-depth, left-depth
+          bind allow-motive-domain, allow-motive-domain
+          bind in-motive-arg, false
+
+      case not(domain-ok)
+        back false
+
+      back
+        self-body-check
+          bind st, st
+          bind term, codomain
+          bind depth, add(depth, 1)
+          bind left-depth, left-depth
+          bind allow-motive-domain, allow-motive-domain
+          bind in-motive-arg, false
+
+    case app
+      firm spine, peel-term-spine(term)
+      firm head-ok
+        self-body-check
+          bind st, st
+          bind term, spine.head
+          bind depth, depth
+          bind left-depth, left-depth
+          bind allow-motive-domain, allow-motive-domain
+          bind in-motive-arg, false
+
+      case not(head-ok)
+        back false
+
+      sift spine.head
+        case var
+          take index, name head-index
+          firm head-level, subtract(subtract(depth, head-index), 1)
+          firm arg-is-motive, and(is-equal(left-depth, 0), is-unequal(head-level, 0))
+
+          walk spine.args
+            take argument
+            firm arg-ok
+              self-body-check
+                bind st, st
+                bind term, argument
+                bind depth, depth
+                bind left-depth, left-depth
+                bind allow-motive-domain, allow-motive-domain
+                bind in-motive-arg, arg-is-motive
+
+            case not(arg-ok)
+              back false
+
+          back true
+
+        case const
+          take name, name head-name
+          flex empty-polarity
+            like hash
+              like text
+              like boolean
+            make hash
+
+          walk spine.args
+            take argument
+            take arg-index
+            firm positive-param
+              param-is-positive-for
+                bind st, st
+                bind batch-polarity, empty-polarity
+                bind form-name, head-name
+                bind arg-index, arg-index
+            flex arg-left-depth, left-depth
+
+            case not(positive-param)
+              save arg-left-depth, add(left-depth, 1)
+
+            firm arg-ok
+              self-body-check
+                bind st, st
+                bind term, argument
+                bind depth, depth
+                bind left-depth, arg-left-depth
+                bind allow-motive-domain, allow-motive-domain
+                bind in-motive-arg, false
+
+            case not(arg-ok)
+              back false
+
+          back true
+
+        miss
+          walk spine.args
+            take argument
+            firm arg-ok
+              self-body-check
+                bind st, st
+                bind term, argument
+                bind depth, depth
+                bind left-depth, add(left-depth, 1)
+                bind allow-motive-domain, false
+                bind in-motive-arg, false
+
+            case not(arg-ok)
+              back false
+
+          back true
+
+    case lam
+      take body, name lam-body
+      back
+        self-body-check
+          bind st, st
+          bind term, lam-body
+          bind depth, add(depth, 1)
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+    case self
+      take body, name nested-body
+      firm outer-ok
+        self-body-check
+          bind st, st
+          bind term, nested-body
+          bind depth, add(depth, 1)
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+      case not(outer-ok)
+        back false
+
+      back self-body-is-strictly-positive(st, nested-body)
+
+    case pair
+      take first
+      take second
+      firm first-ok
+        self-body-check
+          bind st, st
+          bind term, first
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+      case not(first-ok)
+        back false
+
+      back
+        self-body-check
+          bind st, st
+          bind term, second
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+    case fst
+      take pair
+      back
+        self-body-check
+          bind st, st
+          bind term, pair
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+    case snd
+      take pair
+      back
+        self-body-check
+          bind st, st
+          bind term, pair
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+    case ann
+      take term, name inner-term
+      take type, name inner-type
+      firm term-ok
+        self-body-check
+          bind st, st
+          bind term, inner-term
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+      case not(term-ok)
+        back false
+
+      back
+        self-body-check
+          bind st, st
+          bind term, inner-type
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+    case id
+      take type, name id-type
+      take left
+      take right
+      firm type-ok
+        self-body-check
+          bind st, st
+          bind term, id-type
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+      case not(type-ok)
+        back false
+
+      firm left-ok
+        self-body-check
+          bind st, st
+          bind term, left
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+      case not(left-ok)
+        back false
+
+      back
+        self-body-check
+          bind st, st
+          bind term, right
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+    case refl
+      take type, name refl-type
+      take value
+      firm type-ok
+        self-body-check
+          bind st, st
+          bind term, refl-type
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+      case not(type-ok)
+        back false
+
+      back
+        self-body-check
+          bind st, st
+          bind term, value
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+    case j
+      take proof
+      take motive
+      take base
+      firm proof-ok
+        self-body-check
+          bind st, st
+          bind term, proof
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+      case not(proof-ok)
+        back false
+
+      firm motive-ok
+        self-body-check
+          bind st, st
+          bind term, motive
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+      case not(motive-ok)
+        back false
+
+      back
+        self-body-check
+          bind st, st
+          bind term, base
+          bind depth, depth
+          bind left-depth, add(left-depth, 1)
+          bind allow-motive-domain, false
+          bind in-motive-arg, false
+
+    miss back true
+
+task self-body-is-strictly-positive
+  mark private
+  take st, like judge-state
+  take body, like kernel-term
+  like boolean
+
+  back
+    self-body-check
+      bind st, st
+      bind term, body
+      bind depth, 1
+      bind left-depth, 0
+      bind allow-motive-domain, false
+      bind in-motive-arg, false
+
+task self-closure-is-strictly-positive
+  mark private
+  take st, like judge-state
+  take closure, like kernel-closure
+  like boolean
+
+  sift closure
+    case term-closure
+      take body, name self-body
+      back self-body-is-strictly-positive(st, self-body)
+    miss back false
+
+# whether an eliminator target sort can exceed Type 0 (Hurkens K0
+# large-elimination guard):
+#   - `Type l` whenever `l` is positive or carries symbolic level
+#     variables or imax expressions (`Type u`, `Type 1`, ...)
+#   - `Sort l` whenever `l` is not provably constant 0 (`Sort u`,
+#     `Sort (imax u v)`, `Sort 2`, ...)
+#   - any opaque or non-sort value fails closed as potentially large
+task sort-is-large-target
+  mark private
+  take st, like judge-state
+  take target-sort, like kernel-value
+  like boolean
+
+  flex reduced, whnf(st, force(st, target-sort))
+
+  sift reduced
+    case prop
+      back false
+    case type
+      take level, name target-level
+      back
+        or
+          is-positive-level(target-level)
+          is-above(target-level.vars.keys().length, 0)
+          is-above(imaxes-of(target-level).length, 0)
+    case sort
+      take level, name target-level
+      back
+        or
+          not(is-zero-level(target-level))
+          is-positive-level(target-level)
+          is-above(target-level.vars.keys().length, 0)
+          is-above(imaxes-of(target-level).length, 0)
+    miss back true
+
 # kernel-native verification and registration of one inductive
 # family under precomputed batch polarities and dependency
 # tables
@@ -14317,12 +14847,8 @@ task declare-inductive-with
                 reject-inductive 'inductive {spec.name} is large: constructor {ctor.name} field sort exceeds inductive sort (universe lowering rejected)'
 
           case none
-            case
-              and
-                former-at-type-zero
-                kernel-term-mentions-universe(ftype)
-
-              save exceeds, true
+            back
+              reject-inductive 'inductive {spec.name}: constructor {ctor.name} field sort could not be determined'
 
         case is-equal(ci, 0)
           field-exceeds-flags.push(exceeds)
@@ -14386,30 +14912,28 @@ task declare-inductive-with
 
           fork
             case is-equal(elim.kind, 'plain')
-              flex actual-prop, is-equal(kind-of(motive-val), 'prop')
-              flex actual-large
-                and
-                  is-equal(kind-of(motive-val), 'type')
-                  is-positive-level(level-of(motive-val))
+              flex motive-reduced, whnf(st, force(st, motive-val))
+              flex actual-prop, is-equal(kind-of(motive-reduced), 'prop')
+              flex actual-large, sort-is-large-target(st, motive-reduced)
               save targets-prop, and(targets-prop, actual-prop)
               save targets-large, or(targets-large, actual-large)
             miss
               sift peel-pi-result(st, motive-val, add(l, 1))
                 case some
                   take target-sort
-                  flex actual-prop, is-equal(kind-of(target-sort), 'prop')
-                  flex actual-large
-                    and
-                      is-equal(kind-of(target-sort), 'type')
-                      is-positive-level(level-of(target-sort))
+                  flex target-reduced, whnf(st, force(st, target-sort))
+                  flex actual-prop, is-equal(kind-of(target-reduced), 'prop')
+                  flex actual-large, sort-is-large-target(st, target-reduced)
                   save targets-prop, and(targets-prop, actual-prop)
                   save targets-large, or(targets-large, actual-large)
 
                 case none
                   save targets-prop, false
+                  save targets-large, true
 
         case none
           save targets-prop, false
+          save targets-large, true
 
     case
       and

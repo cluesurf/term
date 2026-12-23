@@ -1815,9 +1815,9 @@ task overload-bounds-satisfied
   walk bounds
     take bound
     firm concrete, resolve-deep(st, bound.variable)
+    case is-error-type(concrete)
+      turn next
     sift concrete
-      case unknown
-        turn next
       case dynamic
         turn next
       miss flex check-bound, 0
@@ -1840,11 +1840,11 @@ task overload-bounds-satisfied
 
 # Scores one `(argument, parameter)` pair BEFORE unification:
 #
-# - 4: exact concrete type match (including numeric width and text index kind)
+# - 4: exact concrete type match (including numeric width, text index kind, and `unknown -> unknown`)
 # - 3: narrowed match (bottom `never`, bounded generic, or structured generic like `list(t)`)
-# - 2: unconstrained generic parameter (`head t`)
-# - 1: coercion or gradual wildcard (`unknown`/`dynamic`, numeric width/float widening)
-# - 0: incompatible (e.g., cross-text-index clash)
+# - 2: unconstrained generic parameter (`suit t`)
+# - 1: coercion, covariant top-type upcast (`T -> unknown`), FFI `dynamic`, or numeric width/float widening
+# - 0: incompatible (e.g., cross-text-index clash or unnarrowed `unknown -> concrete T`)
 task score-overload-parameter
   take st, like infer-state
   take argument-type, like type
@@ -1864,9 +1864,27 @@ task score-overload-parameter
     back 0
   case is-never-type(argument-resolved)
     back 3
-  case or(is-gradual-type(argument-resolved), is-gradual-type(parameter-resolved))
-    back 1
+  sift argument-resolved
+    case unknown
+      sift parameter-resolved
+        case unknown
+          back 4
+        case dynamic
+          back 1
+        case variable
+          take variable-id
+          case bounded-ids.has(variable-id)
+            back 3
+          back 2
+        miss back 0
+    case dynamic
+      back 1
+    miss flex concrete-argument-check, 0
   sift parameter-resolved
+    case unknown
+      back 1
+    case dynamic
+      back 1
     case variable
       take variable-id
       case bounded-ids.has(variable-id)
@@ -6275,13 +6293,18 @@ task check-return
                   expect(st, returned-found.type, result, returned-span, 'return value')
         case none
           flex held-result, resolve-held(st, result)
+          case is-error-type(held-result)
+            back node
           sift held-result
             case variable
               expect(st, unit-type(), result, returned-span, 'return value')
             case unit
               flex nothing, 0
             case unknown
-              flex nothing, 0
+              say st
+                make type-mismatch
+                returned-span
+                'return value: expected unknown, found void: a task declared `like unknown` must return a value'
             case dynamic
               flex nothing, 0
             case error
@@ -10384,10 +10407,10 @@ task overload-candidates
 
   back st.overload-groups.get(name)
 
-# whether an argument's type fits a parameter's: a variable or an unknown on either
-# side fits anything, a form by its
-# name, a list by its element, a map by its key and value, any other kind by its
-# kind
+# whether an argument's type fits a parameter's: a type variable fits anything, any
+# value upcasts to strict top-type `unknown`, while `unknown` never fits concrete
+# types; a form matches by name, a list by its element, a map by its key and value,
+# any other kind by its kind
 task fits-type
   take st, like infer-state
   take arg, like type
@@ -10407,6 +10430,14 @@ task fits-type
   # term/compiler)
   case holds-loose-clash(st.sub, a, p)
     back false
+  sift p
+    case unknown
+      back true
+    miss flex non-top-parameter, 0
+  sift a
+    case unknown
+      back false
+    miss flex non-top-argument, 0
   sift a
     case named
       take name, name a-name
@@ -10492,7 +10523,12 @@ task fits-type
           flex fn-idx, 0
           walk a-params
             take a-param
-            case not(fits-type(st, a-param, get(p-params, fn-idx)))
+            case
+              not
+                fits-type
+                  bind st, st
+                  bind arg, p-params.get(fn-idx)
+                  bind param, a-param
               back false
             save fn-idx, add(fn-idx, 1)
           back fits-type(st, a-result, p-result)
@@ -10502,7 +10538,7 @@ task fits-type
         back false
       back is-equal(a.kind, p.kind)
 
-# a type variable or the gradual unknown
+# a type variable (strict top-type `unknown` is never a wildcard for concrete types)
 task is-wild
   take given, like type
 
@@ -10512,8 +10548,6 @@ task is-wild
 
   sift given
     case variable
-      back true
-    case unknown
       back true
     miss back false
 
@@ -11251,6 +11285,21 @@ task equated
 
   mark private
 
+  firm left-resolved, unfold-held(st, resolve-held(st, left-type))
+  firm right-resolved, unfold-held(st, resolve-held(st, right-type))
+  flex left-is-unknown, false
+  sift left-resolved
+    case unknown
+      save left-is-unknown, true
+    miss flex left-not-unknown, 0
+  flex right-is-unknown, false
+  sift right-resolved
+    case unknown
+      save right-is-unknown, true
+    miss flex right-not-unknown, 0
+  case or(left-is-unknown, right-is-unknown)
+    firm unknown-equal-result, boolean-type()
+    back inferred-of(unknown-equal-result, with-type(node, unknown-equal-result))
   firm equate-errors-before, st.diagnostics.length
   fork
     case is-float-held(st, numeric)
@@ -12478,6 +12527,18 @@ task infer-member
           save node.index, host-key-typed(st, member-index, env)
           flex found-type, dynamic-type()
           back inferred-of(found-type, with-type(node, found-type))
+        case unknown
+          flex unknown-member-message
+            'cannot read field "{member-name}" on an unknown value: narrow it first with `sift`'
+          case and(has-index, is-absent(member-name))
+            save unknown-member-message
+              'cannot index an unknown value: narrow it first with `sift`'
+          say st
+            make type-mismatch
+            member-span
+            unknown-member-message
+          firm unknown-member-error, error-type()
+          back inferred-of(unknown-member-error, with-type(node, unknown-member-error))
         miss flex nothing, 0
       save node.index, host-key-typed(st, member-index, env)
       flex found-type, unknown-type()
@@ -14442,6 +14503,57 @@ task infer-call-with
           save label, '"{name}"'
         refuse-unexpected-spreads(st, args, call-spreads(current), label)
         save current, without-spreads(current)
+      firm masked-call
+        and
+          and(is-present(name), not(env.has(name)))
+          st.mask-tasks.has(name)
+      flex has-native-result, false
+      sift native-result
+        case some
+          save has-native-result, true
+        case none
+          flex no-native-result, 0
+      case and(not(masked-call), not(has-native-result))
+        flex is-plain-unknown-callee, false
+        sift callee-found.node
+          case variable
+            take name, name called-variable
+            case env.has(called-variable)
+              save is-plain-unknown-callee, true
+          case member
+            take target, name called-member-target
+            take name, name called-member-name
+            take index, name called-member-index
+            flex member-indexed, is-digits(called-member-name)
+            sift called-member-index
+              case some
+                save member-indexed, true
+              case none
+                flex not-indexed, 0
+            sift expression-type(called-member-target)
+              case some
+                take raw-member-target-type
+                firm resolved-member-target, resolve-held(st, raw-member-target-type)
+                sift resolved-member-target
+                  case named
+                    take name, name called-target-name
+                    case or(member-indexed, st.records.has(called-target-name))
+                      save is-plain-unknown-callee, true
+                  miss
+                    case member-indexed
+                      save is-plain-unknown-callee, true
+              case none
+                case member-indexed
+                  save is-plain-unknown-callee, true
+          miss
+            save is-plain-unknown-callee, true
+        case is-plain-unknown-callee
+          say st
+            make type-mismatch
+            expression-span(callee-found.node)
+            'cannot call an unknown value: narrow it first with `sift`'
+          firm poisoned-unknown-callee, error-type()
+          back inferred-of(poisoned-unknown-callee, with-type(current, poisoned-unknown-callee))
       back infer-masked(st, current, env, arg-types, native-result)
     case variable
       case has-any-spread(current)
@@ -14606,10 +14718,10 @@ task infer-masked
 
 # Verify a list of instantiated `need` trait bounds against `enclosing-bounds` and
 # `st/search-table` at `at-span`.
-# Enforces bounds on named forms, type variables, AND built-in primitives, lists,
-# hashes, and function/closure types
-# (skipping only gradual `unknown` / `dynamic`). Shared by direct calls and deferred
-# first-class task values.
+# Enforces bounds on named forms, type variables, `unknown`, AND built-in primitives,
+# lists, hashes, and function/closure types
+# (skipping only FFI `dynamic` and poisoned errors). Shared by direct calls and
+# deferred first-class task values.
 task verify-trait-bounds
   take st, like infer-state
   take bounds, like list, like type-bound
@@ -14659,8 +14771,6 @@ task verify-trait-bounds
         bind args, goal-args
     sift concrete
       case error
-        turn next
-      case unknown
         turn next
       case dynamic
         turn next

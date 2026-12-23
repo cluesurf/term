@@ -4819,6 +4819,425 @@ task make-row-diagnostic
       bind hint, hint
       bind severity, make error
 
+form capability-scan-state
+  mark shared
+  link task-name, like text
+  link module-caps
+    like hash
+      like text
+      like list, like text
+  link known-tasks
+    like hash
+      like text
+      like boolean
+  link effectful-binds
+    like hash
+      like text
+      like boolean
+  link native-aliases
+    like hash
+      like text
+      like boolean
+  link skip, like list, like text
+  link current-caps, like list, like text
+  link current-edges, like list, like text
+
+task copy-capability-flags
+  mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex copied
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk source.keys()
+    take key
+    save copied.{key}, true
+
+  back copied
+
+task record-capability-reference
+  mark private
+  take state, like capability-scan-state
+  take symbol-name, like text
+
+  case and(is-same(symbol-name, 'print'), not(state.known-tasks.has('print')))
+    save state.current-caps, add-unique(state.current-caps, 'stdio')
+
+  case state.module-caps.has(symbol-name)
+    walk state.module-caps.get(symbol-name)
+      take capability
+      save state.current-caps, add-unique(state.current-caps, capability)
+
+  firm bare-symbol, strip-disambiguated-suffix(symbol-name)
+
+  case
+    and
+      is-different(bare-symbol, symbol-name)
+      state.module-caps.has(bare-symbol)
+
+    walk state.module-caps.get(bare-symbol)
+      take capability
+      save state.current-caps, add-unique(state.current-caps, capability)
+
+  case
+    or
+      state.native-aliases.has(symbol-name)
+      state.effectful-binds.has(symbol-name)
+      state.effectful-binds.has(bare-symbol)
+
+    save state.current-caps, add-unique(state.current-caps, 'host/native')
+
+  case and(state.known-tasks.has(symbol-name), is-different(symbol-name, state.task-name))
+    save state.current-edges, add-unique(state.current-edges, symbol-name)
+
+  case
+    and
+      is-different(bare-symbol, symbol-name)
+      state.known-tasks.has(bare-symbol)
+      is-different(bare-symbol, state.task-name)
+
+    save state.current-edges, add-unique(state.current-edges, bare-symbol)
+
+task scan-capability-block
+  mark private
+  # roam-reason: mutually recursive with scan-capability-handle over finite AST statement blocks and node-children subtrees
+  mark roam
+  take state, like capability-scan-state
+  take statements, like list, like statement
+  take outer-shadowed
+    like hash
+      like text
+      like boolean
+
+  flex shadowed, copy-capability-flags(outer-shadowed)
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        take name, name let-name
+        take init, name let-init
+        firm init-handle
+          make node-handle.expression-handle
+            bind node, let-init
+
+        scan-capability-handle
+          bind state, state
+          bind handle, init-handle
+          bind shadowed, shadowed
+
+        save shadowed.{let-name}, true
+
+      case function
+        take name, name nested-name
+        take params, name nested-params
+        take body, name nested-body
+
+        save shadowed.{nested-name}, true
+
+        flex inner-shadowed, copy-capability-flags(shadowed)
+
+        walk nested-params
+          take nested-param
+          save inner-shadowed.{nested-param.name}, true
+
+        scan-capability-block
+          bind state, state
+          bind statements, nested-body
+          bind outer-shadowed, inner-shadowed
+
+      # miss-safe: every non-let and non-function statement delegates directly to scan-capability-handle
+      miss
+        firm statement-node
+          make node-handle.statement-handle
+            bind node, one
+
+        scan-capability-handle
+          bind state, state
+          bind handle, statement-node
+          bind shadowed, shadowed
+
+task scan-capability-handle
+  mark private
+  # roam-reason: mutually recursive with scan-capability-block over finite AST node-children subtrees
+  mark roam
+  take state, like capability-scan-state
+  take handle, like node-handle
+  take shadowed
+    like hash
+      like text
+      like boolean
+
+  sift handle
+    case statement-handle
+      take held
+
+      sift held
+        case native
+          save state.current-caps, add-unique(state.current-caps, 'host/native')
+
+        case
+          bind
+          save state.current-caps, add-unique(state.current-caps, 'host/native')
+
+        case for-each
+          take item, name loop-item
+          take index, name loop-index
+          take iterable, name loop-iterable
+          take body, name loop-body
+          firm iterable-handle
+            make node-handle.expression-handle
+              bind node, loop-iterable
+
+          scan-capability-handle
+            bind state, state
+            bind handle, iterable-handle
+            bind shadowed, shadowed
+
+          flex inner-shadowed, copy-capability-flags(shadowed)
+          save inner-shadowed.{loop-item}, true
+
+          case is-present(loop-index)
+            save inner-shadowed.{loop-index}, true
+
+          scan-capability-block
+            bind state, state
+            bind statements, loop-body
+            bind outer-shadowed, inner-shadowed
+
+          back
+
+        case match
+          take subject, name match-subject
+          take cases, name match-cases
+          take otherwise, name match-otherwise
+          firm subject-handle
+            make node-handle.expression-handle
+              bind node, match-subject
+
+          scan-capability-handle
+            bind state, state
+            bind handle, subject-handle
+            bind shadowed, shadowed
+
+          walk match-cases
+            take match-arm
+            flex arm-shadowed, copy-capability-flags(shadowed)
+
+            walk match-arm.binds
+              take bound-name
+              save arm-shadowed.{bound-name}, true
+
+            sift match-arm.guard
+              case some
+                take guard-expression
+                firm guard-handle
+                  make node-handle.expression-handle
+                    bind node, guard-expression
+
+                scan-capability-handle
+                  bind state, state
+                  bind handle, guard-handle
+                  bind shadowed, arm-shadowed
+              case none
+                flex no-guard, 0
+
+            scan-capability-block
+              bind state, state
+              bind statements, match-arm.body
+              bind outer-shadowed, arm-shadowed
+
+          sift match-otherwise
+            case some
+              take other-body
+
+              scan-capability-block
+                bind state, state
+                bind statements, other-body
+                bind outer-shadowed, shadowed
+            case none
+              flex no-other, 0
+
+          back
+
+        case guard
+          take body, name guard-body
+          take catches, name guard-catches
+          take finally, name guard-finally
+
+          scan-capability-block
+            bind state, state
+            bind statements, guard-body
+            bind outer-shadowed, shadowed
+
+          walk guard-catches
+            take catch-clause
+            flex catch-shadowed, copy-capability-flags(shadowed)
+
+            case is-present(catch-clause.name)
+              save catch-shadowed.{catch-clause.name}, true
+
+            scan-capability-block
+              bind state, state
+              bind statements, catch-clause.body
+              bind outer-shadowed, catch-shadowed
+
+          sift guard-finally
+            case some
+              take finally-body
+
+              scan-capability-block
+                bind state, state
+                bind statements, finally-body
+                bind outer-shadowed, shadowed
+            case none
+              flex no-finally, 0
+
+          back
+
+        case if
+          take branches, name if-branches
+          take otherwise, name if-otherwise
+
+          walk if-branches
+            take branch
+            firm cond-handle
+              make node-handle.expression-handle
+                bind node, branch.cond
+
+            scan-capability-handle
+              bind state, state
+              bind handle, cond-handle
+              bind shadowed, shadowed
+
+            scan-capability-block
+              bind state, state
+              bind statements, branch.body
+              bind outer-shadowed, shadowed
+
+          sift if-otherwise
+            case some
+              take other-body
+
+              scan-capability-block
+                bind state, state
+                bind statements, other-body
+                bind outer-shadowed, shadowed
+            case none
+              flex no-else, 0
+
+          back
+
+        case while
+          take cond, name loop-condition
+          take body, name loop-body
+          firm cond-handle
+            make node-handle.expression-handle
+              bind node, loop-condition
+
+          scan-capability-handle
+            bind state, state
+            bind handle, cond-handle
+            bind shadowed, shadowed
+
+          scan-capability-block
+            bind state, state
+            bind statements, loop-body
+            bind outer-shadowed, shadowed
+
+          back
+
+        # miss-safe: remaining statement variants introduce no nested block scope and fall through to exhaustive node-children descent
+        miss flex descend-statement, 0
+
+    case expression-handle
+      take held
+
+      sift held
+        case closure
+          take params, name closure-params
+          take body, name closure-body
+          flex inner-shadowed, copy-capability-flags(shadowed)
+
+          walk closure-params
+            take closure-param
+            save inner-shadowed.{closure-param.name}, true
+
+          scan-capability-block
+            bind state, state
+            bind statements, closure-body
+            bind outer-shadowed, inner-shadowed
+
+          back
+
+        case call
+          take callee, name call-target
+          firm target, callee-variable-name(call-target)
+
+          fork
+            case is-present(target)
+              case not(shadowed.has(target))
+                record-capability-reference(state, target)
+            miss
+              firm object-name, callee-member-obj(call-target)
+              firm member-name, callee-member-name(call-target)
+
+              case
+                and
+                  is-present(object-name)
+                  not(shadowed.has(object-name))
+                  not(callee-member-has-index(call-target))
+
+                firm slash-key, '{object-name}/{member-name}'
+                firm dot-key, '{object-name}.{member-name}'
+
+                case state.module-caps.has(slash-key)
+                  walk state.module-caps.get(slash-key)
+                    take capability
+                    save state.current-caps, add-unique(state.current-caps, capability)
+
+                case state.module-caps.has(dot-key)
+                  walk state.module-caps.get(dot-key)
+                    take capability
+                    save state.current-caps, add-unique(state.current-caps, capability)
+
+                case state.module-caps.has(object-name)
+                  walk state.module-caps.get(object-name)
+                    take capability
+                    save state.current-caps, add-unique(state.current-caps, capability)
+
+                case state.native-aliases.has(object-name)
+                  save state.current-caps, add-unique(state.current-caps, 'host/native')
+
+        case variable
+          take name, name variable-name
+
+          case not(shadowed.has(variable-name))
+            record-capability-reference(state, variable-name)
+
+        # miss-safe: remaining expression variants introduce no lexical bindings and fall through to exhaustive node-children descent
+        miss flex descend-expression, 0
+
+    miss flex descend-other, 0
+
+  walk node-children(handle, state.skip)
+    take child
+
+    scan-capability-handle
+      bind state, state
+      bind handle, child
+      bind shadowed, shadowed
+
 # Compute the transitive sorted capability list for every task
 # in `program`, consulting both `module-caps` (imported symbol
 # or file -> capabilities) and `@term/base/*` / `@term/ai/*` /
@@ -4889,8 +5308,13 @@ task task-capabilities-map
       case
         bind
         firm bind-file, span-file-or-empty(span)
+        firm pure-bind
+          is-pure-bind-at
+            bind name, name
+            bind file-path, bind-file
+            bind origin-deck, ''
 
-        case not(is-pure-bind-at(name, bind-file, ''))
+        case not(pure-bind)
           save effectful-binds.{name}, true
 
       case native
@@ -4900,13 +5324,15 @@ task task-capabilities-map
   flex skip, skip-carried(make list)
 
   # Pass 2: collect direct capabilities and call edges for every
-  # function
+  # function (walking local aliases, closures, and first-class
+  # task references with lexical shadowing)
   walk program
     take stmt
 
     sift stmt
       case function
         take name, name fn-name
+        take params, name fn-params
 
         flex fn-file, span-file-or-empty(span)
         flex stdlib-load, stdlib-load-from-file(fn-file)
@@ -4942,125 +5368,34 @@ task task-capabilities-map
           save direct-caps.{fn-name}, current-caps
           turn next
 
-        flex stack, like list, like node-handle
-          make list
+        flex initial-shadowed
+          like hash
+            like text
+            like boolean
+          make hash
 
-        walk body
-          take body-stmt
+        walk fn-params
+          take parameter
+          save initial-shadowed.{parameter.name}, true
 
-          flex handle, make node-handle.statement-handle, bind node, body-stmt
+        firm scan-state
+          make capability-scan-state
+            bind task-name, fn-name
+            bind module-caps, module-caps
+            bind known-tasks, known-tasks
+            bind effectful-binds, effectful-binds
+            bind native-aliases, native-aliases
+            bind skip, skip
+            bind current-caps, current-caps
+            bind current-edges, current-edges
 
-          stack.push(handle)
+        scan-capability-block
+          bind state, scan-state
+          bind statements, body
+          bind outer-shadowed, initial-shadowed
 
-        walk case, is-above(stack.length, 0)
-          flex item, stack.pop()
-
-          sift item
-            case statement-handle
-              sift node
-                case native
-                  save current-caps, add-unique(current-caps, 'host/native')
-                case
-                  bind
-                  save current-caps, add-unique(current-caps, 'host/native')
-                miss save current-caps, current-caps
-
-            case expression-handle
-              sift node
-                case call
-                  flex target, callee-variable-name(callee)
-
-                  fork
-                    case is-present(target)
-                      case is-equal(target, 'print')
-                        save current-caps, add-unique(current-caps, 'stdio')
-
-                      case module-caps.has(target)
-                        walk module-caps.get(target)
-                          take cap
-
-                          save current-caps, add-unique(current-caps, cap)
-
-                      flex bare-target, strip-disambiguated-suffix(target)
-
-                      case
-                        and
-                          is-unequal(bare-target, target)
-                          module-caps.has(bare-target)
-
-                        walk module-caps.get(bare-target)
-                          take cap
-
-                          save current-caps, add-unique(current-caps, cap)
-
-                      case
-                        or
-                          effectful-binds.has(target)
-                          effectful-binds.has(bare-target)
-                          native-aliases.has(target)
-
-                        save current-caps, add-unique(current-caps, 'host/native')
-
-                      case known-tasks.has(target)
-                        save current-edges, add-unique(current-edges, target)
-                    miss
-                      flex object-name, callee-member-obj(callee)
-                      flex member-name, callee-member-name(callee)
-
-                      case
-                        and
-                          is-present(object-name)
-                          not(callee-member-has-index(callee))
-
-                        flex slash-key, '{object-name}/{member-name}'
-                        flex dot-key, '{object-name}.{member-name}'
-
-                        case module-caps.has(slash-key)
-                          walk module-caps.get(slash-key)
-                            take cap
-
-                            save current-caps, add-unique(current-caps, cap)
-
-                        case module-caps.has(dot-key)
-                          walk module-caps.get(dot-key)
-                            take cap
-
-                            save current-caps, add-unique(current-caps, cap)
-
-                        case module-caps.has(object-name)
-                          walk module-caps.get(object-name)
-                            take cap
-
-                            save current-caps, add-unique(current-caps, cap)
-
-                        case native-aliases.has(object-name)
-                          save current-caps
-                            add-unique(current-caps, 'host/native')
-
-                case variable
-                  take name, name var-name
-
-                  case is-equal(var-name, 'print')
-                    save current-caps, add-unique(current-caps, 'stdio')
-
-                  case
-                    or
-                      native-aliases.has(var-name)
-                      effectful-binds.has(var-name)
-
-                    save current-caps, add-unique(current-caps, 'host/native')
-
-                miss save current-caps, current-caps
-
-            miss save current-caps, current-caps
-
-          walk node-children(item, skip)
-            take child
-
-            stack.push(child)
-
-        save direct-caps.{fn-name}, current-caps
-        save call-edges.{fn-name}, current-edges
+        save direct-caps.{fn-name}, scan-state.current-caps
+        save call-edges.{fn-name}, scan-state.current-edges
 
       miss turn next
 

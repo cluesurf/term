@@ -90,6 +90,12 @@ load ./node
   find statement-branch
   find type
 
+load ./route-trie
+  find build-compiled-route-dispatch
+  find build-route-trie-helpers
+  find compiled-route-entry
+  find has-dynamic-route-entries
+
 # Read the identifier from a variable expression, or '' for any
 # other expression kind. Kept local so route lowering does not
 # drag reflective AST child-walkers into its closure.
@@ -735,6 +741,200 @@ task method-gate
       bind branches, gates
       bind span, at
 
+# Resolve the declared HTTP input source (`path`, `query`, `body`, `header`, `cookie`, `form`)
+# recorded in `route.directives` as `take-source-<name>`.
+task route-take-source, mark private
+  take route, like dock-route
+  take take-name, like text
+  like text
+
+  sift directive-named(route, 'take-source-{take-name}')
+    case some
+      take expr
+      sift expr
+        case string
+          take value
+          back value
+        miss
+          back 'path'
+    case none
+      back 'path'
+
+# True when `route` declares any non-path HTTP boundary take (`query`, `body`, `header`, `cookie`, `form`)
+# or a typed non-`text` `path` take requiring automatic compile-time extraction and HTTP 400/422 validation.
+task route-needs-typed-extraction, mark private
+  take route, like dock-route
+  like boolean
+
+  walk route.takes
+    take param
+
+    firm source, route-take-source(route, param.name)
+
+    case is-unequal(source, 'path')
+      back true
+
+    sift param.type
+      case some
+        take param-type
+        sift param-type
+          case string
+            firm plain-text, 0
+          miss
+            back true
+      case none
+        firm implicit-text, 0
+
+  back false
+
+# Emit compile-time typed HTTP boundary extraction (`query`, `body`, `header`, `cookie`, `path`)
+# with automatic 400/413/415/422 `make-input-error-response(__route_validation)` short-circuiting.
+task emit-typed-route-takes, mark private
+  take route, like dock-route
+  take at, like span
+  take body, like list statement
+
+  case not(route-needs-typed-extraction(route))
+    back
+
+  flex empty-args, like list expression
+    make list
+
+  firm validation-call
+    call-of
+      bind name, 'make-input-validation'
+      bind args, empty-args
+      bind at
+
+  body.push
+    local
+      bind name, '__route_validation'
+      bind value, validation-call
+      bind at
+
+  flex has-query-parse, false
+  flex has-body-parse, false
+
+  walk route.takes
+    take param
+
+    firm source, route-take-source(route, param.name)
+
+    fork
+      case is-equal(source, 'query')
+        case not(has-query-parse)
+          save has-query-parse, true
+          body.push
+            local('__route_query', call-of('parse-query-values', one-value(call-of('read-route-url', one-value(variable('request', at)), at)), at), at)
+
+        sift param.type
+          case some
+            take param-type
+            sift param-type
+              case string
+                body.push
+                  local(param.name, call-of('require-text-input', four-values(variable('__route_validation', at), variable('__route_query', at), text-value('query', at), text-value(param.name, at)), at), at)
+              case number
+                body.push
+                  local(param.name, call-of('read-natural-input', four-values(variable('__route_validation', at), variable('__route_query', at), text-value('query', at), text-value(param.name, at)), at), at)
+              case boolean
+                body.push
+                  local(param.name, call-of('read-boolean-input', four-values(variable('__route_validation', at), variable('__route_query', at), text-value('query', at), text-value(param.name, at)), at), at)
+              case named
+                take name, name type-name
+                take args, name type-args
+
+                fork
+                  case and(is-equal(type-name, 'list'), is-above(type-args.length, 0))
+                    body.push
+                      local(param.name, call-of('read-list-text-query', two(variable('__route_query', at), text-value(param.name, at)), at), at)
+                  case and(is-equal(type-name, 'maybe'), is-above(type-args.length, 0))
+                    body.push
+                      local(param.name, call-of('optional-text-input', two(variable('__route_query', at), text-value(param.name, at)), at), at)
+                  case is-equal(type-name, 'hash')
+                    firm member-expr
+                      make expression.member
+                        bind target, variable('__route_query', at)
+                        bind name, 'single'
+                        bind span, at
+                    body.push
+                      local
+                        bind name, param.name
+                        bind value, member-expr
+                        bind at
+                  miss
+                    body.push
+                      local(param.name, call-of('require-text-input', four-values(variable('__route_validation', at), variable('__route_query', at), text-value('query', at), text-value(param.name, at)), at), at)
+              miss
+                body.push
+                  local(param.name, call-of('require-text-input', four-values(variable('__route_validation', at), variable('__route_query', at), text-value('query', at), text-value(param.name, at)), at), at)
+          case none
+            body.push
+              local(param.name, call-of('require-text-input', four-values(variable('__route_validation', at), variable('__route_query', at), text-value('query', at), text-value(param.name, at)), at), at)
+
+      case is-equal(source, 'body')
+        case not(has-body-parse)
+          save has-body-parse, true
+          body.push
+            local('__route_body_raw', call-of('parse-json-body-checked', three(variable('__route_validation', at), variable('request', at), number-value(1048576, at)), at), at)
+
+        body.push
+          make statement.let
+            bind name, param.name
+            bind init, call-of('decode-json-validated', two(variable('__route_body_raw', at), variable('__route_validation', at)), at)
+            bind mutable, false
+            bind type, param.type
+            bind span, at
+
+      case or(is-equal(source, 'header'), is-equal(source, 'head'))
+        body.push
+          local(param.name, call-of('read-header-input', three(variable('__route_validation', at), variable('request', at), text-value(param.name, at)), at), at)
+
+      miss
+        firm path-already-bound, 0
+
+  flex fail-body, like list statement
+    make list
+
+  fail-body.push
+    return-value(call-of('answer-route', one-value(call-of('make-input-error-response', one-value(variable('__route_validation', at)), at)), at), at)
+
+  flex fail-cond
+    make expression.unary
+      bind op, make not
+      bind operand, call-of('is-input-valid', one-value(variable('__route_validation', at)), at)
+      bind span, at
+  flex fail-branches, like list statement-branch
+    make list
+
+  fail-branches.push
+    make statement-branch
+      bind cond, fail-cond
+      bind body, fail-body
+
+  body.push
+    make statement.if
+      bind branches, fail-branches
+      bind otherwise, make none
+      bind span, at
+
+task four-values, mark private
+  take first, like expression
+  take second, like expression
+  take third, like expression
+  take fourth, like expression
+  like list expression
+
+  flex out, like list expression
+    make list
+
+  out.push
+    first
+    second
+    third
+    fourth
+  back out
+
 # one `if (path == "<path>") { ... }` branch per route,
 # specialized for server (`node`, `cloudflare`, `rust`: executes
 # `seed load`, answers `X-Term-Data: 1` / `?__term_data=1`,
@@ -767,9 +967,17 @@ task branch-of
     take one
     body.push(one)
 
+  # Automatic compile-time typed boundary extraction (`query`, `body`, `header`, typed `path`)
+  # with automatic HTTP 400/413/415/422 JSON error short-circuit before calling `work <handler>`.
+  emit-typed-route-takes
+    bind route
+    bind at
+    bind body
+
   # server-only task route (`work <handler>` where `<handler>` resolves to a `task`,
   # or legacy `bind api, <handler>`): dispatches every HTTP method directly to
-  # `<handler>(request, read-route-params(...))`
+  # `<handler>(...explicit bound props...)` when `work` binds arguments, or
+  # `<handler>(request, read-route-params(...))` when no explicit `bind`s are declared.
   sift
     api-handler-of
       bind route
@@ -777,14 +985,35 @@ task branch-of
       bind at
     case some
       take api-handler
-      flex api-params
-        call-of 'read-route-params'
-          two(text-value(route.path, at), variable('path', at))
-          at
+      flex api-args, like list expression
+        make list
+
+      sift route.component
+        case some
+          take target-comp
+
+          case is-above(target-comp.props.length, 0)
+            walk target-comp.props
+              take bound-prop
+
+              api-args.push(bound-prop.value)
+        case none
+          firm no-bound-props, 0
+
+      case is-equal(api-args.length, 0)
+        flex api-params
+          call-of 'read-route-params'
+            two(text-value(route.path, at), variable('path', at))
+            at
+
+        api-args.push
+          variable('request', at)
+          api-params
+
       flex api-call
         make expression.call
           bind callee, api-handler
-          bind args, two(variable('request', at), api-params)
+          bind args, api-args
           bind span, at
       flex api-name, variable-name-of(api-handler)
 
@@ -3006,7 +3235,7 @@ task lower-routes
 
               sift return-type
                 case named
-                  take type-name
+                  take name, name type-name
 
                   case is-unequal(type-name, 'response')
                     save handler-kind, 'json'
@@ -3028,8 +3257,12 @@ task lower-routes
   flex wire-codecs, make list
   flex rpc-stubs, make list
 
+  flex compiled-entries, like list compiled-route-entry
+    make list
+
   walk dispatch-routes
     take route
+    # kept below in compiled-entries alongside branches
 
     case and(browser-env, is-api-route-with(route, task-handler-fns))
       sift
@@ -3169,7 +3402,7 @@ task lower-routes
 
       save has-nested-layouts, true
 
-    branches.push
+    firm built-branch
       branch-of
         bind route
         bind at, route.span
@@ -3177,6 +3410,14 @@ task lower-routes
         bind async-fns
         bind task-handler-fns
         bind layout-chain
+
+    branches.push(built-branch)
+    compiled-entries.push
+      make compiled-route-entry
+        bind route
+        bind path, route.path
+        bind body, built-branch.body
+        bind at, route.span
 
   # the types the dispatcher and the boot are checked at, so
   # every backend emits them typed rather than inferred. Text
@@ -3194,11 +3435,13 @@ task lower-routes
   missing.push
     expression-statement(call-of('set-status', one-value(number-value(404, at)), at), at)
 
-  flex dispatch
-    make statement.if
-      bind branches, branches
-      bind otherwise, make some, missing
-      bind span, at
+  # Compile the 2-tier hybrid radix-trie router (Tier 0 static prefix tree, Tier 1 dynamic segment trie).
+  firm trie-statements
+    build-compiled-route-dispatch
+      bind entries, compiled-entries
+      bind missing-body, missing
+      bind at
+  firm has-dynamic-trie, has-dynamic-route-entries(compiled-entries)
 
   # the dispatcher takes the REQUEST (decision 001 of
   # note/project/term/site-framework): its path picks the route
@@ -3222,8 +3465,11 @@ task lower-routes
       local('method', call-of('read-route-method', one-value(variable('request', at)), at), at)
 
   fork
-    case is-above(branches.length, 0)
-      guarded-body.push(dispatch)
+    case is-above(compiled-entries.length, 0)
+      walk trie-statements
+        take trie-stmt
+
+        guarded-body.push(trie-stmt)
     miss
       walk missing
         take missing-statement
@@ -3378,6 +3624,11 @@ task lower-routes
 
   case has-wildcard
     out.push(prefix-match-bind(at))
+
+  case has-dynamic-trie
+    walk build-route-trie-helpers(at)
+      take trie-helper
+      out.push(trie-helper)
 
   case has-nested-layouts
     out.push(retain-layouts-bind(at))
