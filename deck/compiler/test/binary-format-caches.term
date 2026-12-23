@@ -1,0 +1,85 @@
+# Pure-Term verification of Track A compiler 4-format binary cache (`binary-store.term`).
+load @term/base/bytes
+  find bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/maybe
+  find maybe
+
+load ../code/compile/cache/binary-store
+  find binary-cache-get
+  find binary-cache-read-text-with-fallback
+  find binary-cache-remove
+  find binary-cache-write-text
+  find compact-binary-cache
+  find make-binary-cache-store
+
+test 'Compiler binary-store .beam/.roll/.rack put get remove torn-tail recovery compaction and legacy fallback'
+  firm store, make-binary-cache-store('0.4.2', 'epoch-42', 4096)
+
+  want binary-cache-write-text(store, 'mill', 'hash-alpha', '{"unit":"alpha"}')
+  want binary-cache-write-text(store, 'output', 'hash-beta', '{"unit":"beta"}')
+
+  # Hit from local.roll
+  sift binary-cache-get(store, 'mill', 'hash-alpha')
+    case some
+      take env
+      want is-equal(env.payload-text, '{"unit":"alpha"}')
+    case none
+      want false
+
+  # Simulate torn tail at EOF on local.roll -> recovers valid prefix cleanly
+  firm clean-len, bytes-length(store.roll-bytes)
+  firm partial-tail, bytes-slice(store.roll-bytes, 0, subtract(clean-len, 10))
+  save store.roll-bytes, partial-tail
+
+  sift binary-cache-get(store, 'mill', 'hash-alpha')
+    case some
+      take env
+      want is-equal(env.payload-text, '{"unit":"alpha"}')
+    case none
+      want false
+  want is-above(store.recovered-torn-bytes, 0)
+
+  # Compact into immutable local.rack and read back via O(log N) B+tree lookup
+  firm compacted, compact-binary-cache(store)
+  want compacted.valid
+  want is-equal(compacted.entry-count, 1)
+  want is-above(compacted.rack-bytes-length, 128)
+
+  sift binary-cache-get(store, 'mill', 'hash-alpha')
+    case some
+      take env
+      want is-equal(env.payload-text, '{"unit":"alpha"}')
+    case none
+      want false
+  want is-above(store.rack-hits, 0)
+
+  # Remove via tombstone in local.roll masks immutable local.rack entry
+  want binary-cache-remove(store, 'mill', 'hash-alpha')
+  sift binary-cache-get(store, 'mill', 'hash-alpha')
+    case some
+      take ignored
+      want false
+    case none
+      want true
+
+  # Dual-read legacy fallback on miss
+  firm legacy-res
+    binary-cache-read-text-with-fallback
+      store
+      'mill'
+      'legacy-key'
+      task
+        take k, like text
+        take c, like text
+        like maybe, like text
+        back make some, bind value, '{"legacy":"ok"}'
+  sift legacy-res
+    case some
+      take txt
+      want is-equal(txt, '{"legacy":"ok"}')
+    case none
+      want false
+  want is-equal(store.legacy-hits, 1)

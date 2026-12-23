@@ -1,0 +1,382 @@
+# Declarative `lace, mark bytes` streaming binary emitters for
+# `term/beam` v1: 16-byte `BEAM` stream preamble, 16-byte frame
+# header, control payloads (`hello`, `blob`, `credit`, `ping`),
+# value headers (`typed_vec`, `slab_inline`, `variant_id`,
+# `ext`, `skip_envelope` with `span u32-le`), and full framed
+# wire packets with optional XXH64 checksum and 16-byte alignment.
+mark stable
+
+load @term/base/bit
+  find bitwise-or
+
+load @term/base/bytes
+  find allocate
+  find bytes
+  find length, name bytes-length
+
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+
+load @term/base/format/common
+  find align-up-safe
+  find compute-xxh64
+  find word-64-le-bytes
+
+load ./form
+  find beam-blob-header
+  find beam-credit-payload
+  find beam-frame-header
+  find beam-hello-payload
+  find beam-ping-payload
+  find beam-preamble
+
+# ---- Declarative Binary `lace` Emitters ----
+
+lace beam-preamble-bytes, mark bytes
+  take format-version, like number
+  take stream-flags, like number
+  take schema-hash-low, like number
+  take schema-hash-high, like number
+
+  bytes 'BEAM'
+  u16-le format-version
+  u16-le stream-flags
+  u32-le schema-hash-low
+  u32-le schema-hash-high
+
+lace beam-frame-header-bytes, mark bytes
+  take frame-kind, like number
+  take frame-flags, like number
+  take stream-identifier, like number
+  take payload-length, like number
+  take uncompressed-length, like number
+
+  u8 frame-kind
+  u8 frame-flags
+  u16-le 0
+  u32-le stream-identifier
+  u32-le payload-length
+  u32-le uncompressed-length
+
+lace beam-hello-payload-bytes, mark bytes
+  take capabilities-low, like number
+  take capabilities-high, like number
+  take maximum-frame-bytes, like number
+  take initial-credit-bytes, like number
+  take initial-credit-items, like number
+  take maximum-concurrent-streams, like number
+  take zstd-dictionary-identifier, like number
+
+  u32-le capabilities-low
+  u32-le capabilities-high
+  u32-le maximum-frame-bytes
+  u32-le initial-credit-bytes
+  u32-le initial-credit-items
+  u32-le maximum-concurrent-streams
+  u32-le zstd-dictionary-identifier
+
+lace beam-blob-header-bytes, mark bytes
+  take blob-identifier, like number
+  take chunk-offset-low, like number
+  take chunk-offset-high, like number
+
+  u32-le blob-identifier
+  u32-le chunk-offset-low
+  u32-le chunk-offset-high
+
+lace beam-blob-payload-bytes, mark bytes
+  take blob-identifier, like number
+  take chunk-offset-low, like number
+  take chunk-offset-high, like number
+  take chunk-data, like bytes
+
+  lace beam-blob-header-bytes(blob-identifier, chunk-offset-low, chunk-offset-high)
+  bytes chunk-data
+
+lace beam-credit-payload-bytes, mark bytes
+  take additional-bytes, like number
+  take additional-items, like number
+
+  u32-le additional-bytes
+  u32-le additional-items
+
+lace beam-ping-payload-bytes, mark bytes
+  take nonce-low, like number
+  take nonce-high, like number
+  take is-pong-byte, like number
+
+  u32-le nonce-low
+  u32-le nonce-high
+  u8 is-pong-byte
+
+lace beam-typed-vector-header-bytes, mark bytes
+  take element-type, like number
+  take alignment-shift, like number
+  take element-count, like number
+
+  u8 220
+  u8 element-type
+  u8 alignment-shift
+  u32-le element-count
+
+lace beam-slab-inline-header-bytes, mark bytes
+  take alignment-shift, like number
+  take byte-length, like number
+
+  u8 221
+  u8 alignment-shift
+  u32-le byte-length
+
+lace beam-variant-identifier-header-bytes, mark bytes
+  take tag-identifier, like number
+
+  u8 222
+  u16-le tag-identifier
+
+lace beam-extension-64-bytes, mark bytes
+  take extension-kind, like number
+  take value-low, like number
+  take value-high, like number
+
+  u8 223
+  u8 extension-kind
+  u32-le value-low
+  u32-le value-high
+
+lace beam-decimal-bytes, mark bytes
+  take mantissa-low, like number
+  take mantissa-high, like number
+  take scale-byte, like number
+
+  u8 223
+  u8 4
+  u32-le mantissa-low
+  u32-le mantissa-high
+  u8 scale-byte
+
+lace beam-uuid16-bytes, mark bytes
+  take raw-uuid, like bytes
+
+  u8 223
+  u8 0
+  bytes raw-uuid
+
+lace beam-skip-envelope-bytes, mark bytes
+  take inner-bytes, like bytes
+
+  u8 226
+  span u32-le
+    bytes inner-bytes
+
+lace beam-frame-body-bytes, mark bytes
+  take frame-kind, like number
+  take frame-flags, like number
+  take stream-identifier, like number
+  take payload-length, like number
+  take uncompressed-length, like number
+  take payload-bytes, like bytes
+
+  lace beam-frame-header-bytes(frame-kind, frame-flags, stream-identifier, payload-length, uncompressed-length)
+  bytes payload-bytes
+
+lace beam-frame-with-checksum-bytes, mark bytes
+  take body-bytes, like bytes
+  take checksum-high, like number
+  take checksum-low, like number
+
+  bytes body-bytes
+  u32-le checksum-low
+  u32-le checksum-high
+
+# ---- Flag Bit-Packers & Streaming Wrappers ----
+
+# Pack the 4 normative `stream_flags` bits from `beam-preamble`.
+task pack-beam-stream-flags
+  take preamble, like beam-preamble
+  like number
+
+  flex flags, 0
+
+  case preamble.canonical-stream
+    save flags, bitwise-or(flags, 1)
+
+  case preamble.has-schema-hash
+    save flags, bitwise-or(flags, 2)
+
+  case preamble.single-shot-http
+    save flags, bitwise-or(flags, 4)
+
+  case preamble.aligned-wire
+    save flags, bitwise-or(flags, 8)
+
+  back flags
+
+# Pack the 5 normative `frame_flags` bits from `beam-frame-header`.
+task pack-beam-frame-flags
+  take header, like beam-frame-header
+  like number
+
+  flex flags, 0
+
+  case header.end-stream
+    save flags, bitwise-or(flags, 1)
+
+  case header.zstd-compressed
+    save flags, bitwise-or(flags, 2)
+
+  case header.has-checksum
+    save flags, bitwise-or(flags, 4)
+
+  case header.canonical
+    save flags, bitwise-or(flags, 8)
+
+  case header.resets-tables
+    save flags, bitwise-or(flags, 16)
+
+  back flags
+
+# Serialize a 16-byte `beam-preamble` via declarative `lace`.
+task encode-beam-preamble-bytes
+  take preamble, like beam-preamble
+  like bytes
+
+  firm flags, pack-beam-stream-flags(preamble)
+  flex hash-low, 0
+  flex hash-high, 0
+
+  case preamble.has-schema-hash
+    save hash-low, preamble.schema-hash.low
+    save hash-high, preamble.schema-hash.high
+
+  back lace beam-preamble-bytes(preamble.format-version, flags, hash-low, hash-high)
+
+# Write a 16-byte `beam-preamble` directly into a streaming `byte-sink`.
+task write-beam-preamble-into
+  take sink, like byte-sink
+  take preamble, like beam-preamble
+  like byte-sink
+
+  back write-bytes(sink, encode-beam-preamble-bytes(preamble))
+
+# Serialize a 28-byte `hello` payload via declarative `lace`.
+task encode-beam-hello-payload
+  take hello, like beam-hello-payload
+  like bytes
+
+  back lace beam-hello-payload-bytes(hello.capabilities.low, hello.capabilities.high, hello.maximum-frame-bytes, hello.initial-credit-bytes, hello.initial-credit-items, hello.maximum-concurrent-streams, hello.zstd-dictionary-identifier)
+
+# Serialize a `blob` chunk payload (12-byte header + chunk bytes) via `lace`.
+task encode-beam-blob-payload
+  take blob-header, like beam-blob-header
+  take chunk-data, like bytes
+  like bytes
+
+  back lace beam-blob-payload-bytes(blob-header.blob-identifier, blob-header.chunk-offset.low, blob-header.chunk-offset.high, chunk-data)
+
+# Serialize an 8-byte `credit` payload via declarative `lace`.
+task encode-beam-credit-payload
+  take credit, like beam-credit-payload
+  like bytes
+
+  back lace beam-credit-payload-bytes(credit.additional-bytes, credit.additional-items)
+
+# Serialize a 9-byte `ping` or `pong` payload via declarative `lace`.
+task encode-beam-ping-payload
+  take ping, like beam-ping-payload
+  like bytes
+
+  flex pong-byte, 0
+
+  case ping.is-pong
+    save pong-byte, 1
+
+  back lace beam-ping-payload-bytes(ping.nonce.low, ping.nonce.high, pong-byte)
+
+# Serialize a complete frame (16 B header + stored payload + optional 8 B XXH64 + optional 16 B zero pad).
+task encode-beam-frame-wire-bytes
+  take header, like beam-frame-header
+  take stored-payload, like bytes
+  take aligned-wire, like boolean
+  like bytes
+
+  firm flags, pack-beam-frame-flags(header)
+  firm stored-length, bytes-length(stored-payload)
+  firm body, lace beam-frame-body-bytes(header.frame-kind, flags, header.stream-identifier, stored-length, header.uncompressed-length, stored-payload)
+
+  firm sink, make-byte-sink()
+
+  fork
+    case header.has-checksum
+      firm digest, compute-xxh64(body)
+      write-bytes(sink, lace beam-frame-with-checksum-bytes(body, digest.high, digest.low))
+    miss
+      write-bytes(sink, body)
+
+  case aligned-wire
+    firm current-length, sink.offset
+    firm padded-length, align-up-safe(current-length, 16)
+    firm pad-count, subtract(padded-length, current-length)
+
+    case is-above(pad-count, 0)
+      write-bytes(sink, allocate(pad-count))
+
+  back finish-bytes(sink)
+
+task serialize-beam-typed-vector-header
+  take element-type, like number
+  take alignment-shift, like number
+  take element-count, like number
+  like bytes
+
+  firm encoded, lace beam-typed-vector-header-bytes(element-type, alignment-shift, element-count)
+  back encoded
+
+task serialize-beam-slab-inline-header
+  take alignment-shift, like number
+  take slab-length, like number
+  like bytes
+
+  firm encoded, lace beam-slab-inline-header-bytes(alignment-shift, slab-length)
+  back encoded
+
+task serialize-beam-variant-identifier-header
+  take tag-identifier, like number
+  like bytes
+
+  firm encoded, lace beam-variant-identifier-header-bytes(tag-identifier)
+  back encoded
+
+task serialize-beam-uuid16
+  take raw-bytes, like bytes
+  like bytes
+
+  firm encoded, lace beam-uuid16-bytes(raw-bytes)
+  back encoded
+
+task serialize-beam-extension-64
+  take extension-kind, like number
+  take value-low, like number
+  take value-high, like number
+  like bytes
+
+  firm encoded, lace beam-extension-64-bytes(extension-kind, value-low, value-high)
+  back encoded
+
+task serialize-beam-decimal
+  take mantissa-low, like number
+  take mantissa-high, like number
+  take scale-byte, like number
+  like bytes
+
+  firm encoded, lace beam-decimal-bytes(mantissa-low, mantissa-high, scale-byte)
+  back encoded
+
+task serialize-beam-skip-envelope
+  take inner-bytes, like bytes
+  like bytes
+
+  firm encoded, lace beam-skip-envelope-bytes(inner-bytes)
+  back encoded
