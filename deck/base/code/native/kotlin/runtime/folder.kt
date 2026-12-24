@@ -1,5 +1,5 @@
 // Standard user folders. Reached only through the public environment API. Each folder follows the host convention:
-// the Apple layout under `~/Library`, the Windows `APPDATA` / `LOCALAPPDATA` pair, and the XDG base directories
+// the Apple layout under the user Library directory, the Windows `APPDATA` / `LOCALAPPDATA` pair, and the XDG base directories
 // elsewhere, falling back to the documented default when the XDG variable is unset.
 object folder {
     private fun homeOrEmpty(): String = System.getProperty("user.home") ?: ""

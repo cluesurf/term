@@ -5,7 +5,7 @@
 // starter's.
 //
 // A starter's `receive` and `join` block, so each is HANDED BACK (`termLoop.handBack`,
-// note/project/term/decision/001-native-work-hands-back-to-the-loop.md): the wait runs on the runtime's pool and the
+// the design notes): the wait runs on the runtime's pool and the
 // loop runs everything else meanwhile. Ending a worker puts a marker after every message sent before it. The worker's
 // last message is its end marker, after every message it sent. A raise is read for its form (the exception carrier's
 // `form`, by reflection, since a program that raises nothing has no carrier class), and anything else that ends the

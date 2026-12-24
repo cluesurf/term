@@ -1,7 +1,7 @@
 // Pipe runtime for the kotlin target: stream one child's standard output into another child's standard input
 // until the source closes. Each dock handle carries the platform process as a java.lang.Process; a handle of the
 // wrong shape is a no-op. The copy blocks, so it is HANDED BACK to the runtime's pool (`termLoop.handBack`,
-// note/project/term/decision/001-native-work-hands-back-to-the-loop.md) and the waiting coroutine resumes on the
+// the design notes) and the waiting coroutine resumes on the
 // loop. No kotlinx. Reached only through the public process API.
 
 object pipeRuntime {

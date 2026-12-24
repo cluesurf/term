@@ -9,7 +9,7 @@
 // TOTAL, like the rest of the native surface: a failure reads as the empty / false / zero answer, except a handle
 // open, where a missing file cannot be papered over.
 //
-// Reached only through the public file API. See note/project/term/stdlib/native-async-file-and-server.md.
+// Reached only through the public file API. See the design notes
 import * as aioFs from 'node:fs/promises'
 import { constants as aioFsConstants } from 'node:fs'
 import * as aioOs from 'node:os'

@@ -1,4 +1,4 @@
-// The program's one loop on swift (note/project/term/decision/001-native-work-hands-back-to-the-loop.md,
+// The program's one loop on swift (the design notes,
 // term-stdlib-parity-0014, term-self-host-001-1881).
 //
 // ONE THREAD. Every task of the program runs on one thread of its own, `TermLoopThread`, as on Rust, Kotlin and node:

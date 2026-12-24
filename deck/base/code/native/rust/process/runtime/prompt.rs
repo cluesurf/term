@@ -24,7 +24,7 @@ mod prompt {
     //           at a file's end, epoll refuses both)
     //   Handed  a named FIFO on darwin alone: no readiness API there reports its end (poll, select and kqueue all miss
     //           it, T-1163, T-2141), so each read is HANDED BACK to the pool as one blocking read
-    //           (note/project/term/decision/001-native-work-hands-back-to-the-loop.md), which sees the end
+    //           (the design notes), which sees the end
     #[allow(dead_code)]
     #[derive(Clone, Copy, PartialEq)]
     enum Way {

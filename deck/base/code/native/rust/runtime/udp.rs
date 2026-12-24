@@ -8,7 +8,7 @@
 // (`crate::__term_wait_ready`, item 2140), and `__term_block_on` waits in poll(2) until it is ready rather than
 // stopping with the defect or spinning. Off unix it notes a wake time in the loop's `__TERM_WAKE`, as a timer does: soon
 // at first, backing off to 8 ms while the socket stays quiet. Binding and resolving a host name, which end on their own,
-// are HANDED BACK (note/project/term/decision/001-native-work-hands-back-to-the-loop.md) through
+// are HANDED BACK (the design notes) through
 // `crate::__term_hand_back`. tokio::net::UdpSocket needed a tokio reactor, which Term's own loop does not have
 // (item 1152).
 mod udp {

@@ -6,7 +6,7 @@
 //
 // A socket wait holds no pool worker and needs no tokio reactor (item 1154, the shape of tcp.rs after 1151 and 1156).
 // The connect, which ends on its own (the TCP connect and the opening handshake), is HANDED BACK
-// (note/project/term/decision/001-native-work-hands-back-to-the-loop.md) through `crate::__term_hand_back`. After it the
+// (the design notes) through `crate::__term_hand_back`. After it the
 // socket is non-blocking, and each send, receive and close is a future the program's loop re-polls: an attempt that
 // would block answers pending and notes the stream's descriptor with the loop (`crate::__term_wait_ready`, items 2140
 // and 2142), to read for a receive and to write for a send or a close, so `__term_block_on` waits in poll(2) until it is

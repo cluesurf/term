@@ -1,5 +1,5 @@
 // Line reading for the kotlin target, over a buffered reader on standard input, each blocking read HANDED BACK to the
-// runtime's pool (`termLoop.handBack`, note/project/term/decision/001-native-work-hands-back-to-the-loop.md), so the
+// runtime's pool (`termLoop.handBack`, the design notes), so the
 // waiting coroutine resumes on the loop. No kotlinx. The reader is held rather than rebuilt per call, because a
 // BufferedReader keeps whatever it read past the newline: build a new one each time and the second line is the one
 // the first read already swallowed.

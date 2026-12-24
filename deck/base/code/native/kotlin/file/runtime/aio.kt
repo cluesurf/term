@@ -1,5 +1,5 @@
 // Asynchronous filesystem runtime for the kotlin target: java.nio.file and java.nio.channels, each call HANDED BACK
-// (note/project/term/decision/001-native-work-hands-back-to-the-loop.md). `termLoop.handBack` runs the blocking call
+// (the design notes). `termLoop.handBack` runs the blocking call
 // on the runtime's pool of 4 daemon threads and resumes the waiting coroutine ON THE LOOP THREAD with its answer, so
 // a read that blocks (a FIFO, a slow disk) stalls no other job, and no two jobs ever run at once. No kotlinx:
 // `Dispatchers.IO` resumed the coroutine on the IO thread, off the loop.

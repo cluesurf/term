@@ -1,5 +1,5 @@
 // Asynchronous filesystem runtime for the swift target: Foundation's FileManager and POSIX calls, each HANDED BACK
-// (note/project/term/decision/001-native-work-hands-back-to-the-loop.md). `handBack` runs the blocking call on the
+// (the design notes). `handBack` runs the blocking call on the
 // runtime's pool of 4 worker threads and resumes the waiting task with its answer, so a read that blocks (a FIFO, a
 // slow disk) stalls no other job. No swift-nio: a program that reads a file builds with plain `swiftc`, and
 // NIOFileSystem was a blocking pool too (it runs its syscalls on NIOThreadPool).
@@ -11,7 +11,7 @@
 //
 // `handBack` is the swift runtime's one hand-back: the stat and walk shims call it too, and their modules dock this
 // one so it is in the program. Reached only through the public file API. See
-// note/project/term/stdlib/native-async-file-and-server.md.
+// the design notes
 import Foundation
 
 enum aio {

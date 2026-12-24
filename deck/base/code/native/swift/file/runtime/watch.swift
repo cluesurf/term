@@ -42,7 +42,7 @@ enum watchFile {
     var refusal: [String] = ["", "", ""]
     let path: String
     var deep = false
-    // the watched path as the system names it (darwin reports `/private/var` for `/var`), for the shallow filter
+    // the watched path as the system names it (darwin reports the canonicalized system path), for the shallow filter
     var real = ""
     // inotify: each watch descriptor's directory
     var folders: [Int32: String] = [:]

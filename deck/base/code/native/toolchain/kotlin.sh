@@ -87,7 +87,7 @@ COMPOSE_CLASSPATH="$KOTLIN_CACHE/compose-classpath.txt"
 COMPOSE_PLUGIN="$KOTLIN_CACHE/compose-plugin.txt"
 
 # Gradle itself: the one on the PATH when there is one, else the official distribution fetched once into the cache and
-# checked against the SHA-256 the Gradle project publishes beside it, the way the maven jars land in ~/.m2. Nothing
+# checked against the SHA-256 the Gradle project publishes beside it, the way the maven jars land in the local Maven cache. Nothing
 # is installed system-wide.
 GRADLE_VERSION="9.8.0"
 GRADLE_HOME_CACHE="$CACHE/gradle-$GRADLE_VERSION"

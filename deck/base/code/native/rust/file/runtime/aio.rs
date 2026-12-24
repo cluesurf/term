@@ -1,5 +1,5 @@
 // Asynchronous filesystem runtime for the rust target: the standard library's blocking `std::fs` calls, each HANDED
-// BACK (note/project/term/decision/001-native-work-hands-back-to-the-loop.md). `crate::__term_hand_back` runs the call
+// BACK (the design notes). `crate::__term_hand_back` runs the call
 // on the runtime's pool of 4 worker threads and the waiting task resumes on the program's one thread when the answer
 // comes back, so a read that blocks (a FIFO, a slow disk) stalls no other job. No tokio: a program that reads a file
 // builds with plain `rustc`, and tokio::fs was a blocking pool too, one that never ran under Term's executor.
@@ -11,7 +11,7 @@
 // worded in Term, or `absence` for ENOENT (term/compiler decision 021 point 4a, item 1499). A handle op is the other place a failure cannot be papered over, and `handle_open` says so by panicking on a
 // path it cannot open.
 //
-// Reached only through the public file API. See note/project/term/stdlib/native-async-file-and-server.md.
+// Reached only through the public file API. See the design notes
 mod aio {
     use std::io::{Read, Seek, Write};
     use std::sync::{Arc, Mutex};

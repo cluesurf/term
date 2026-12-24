@@ -30,7 +30,7 @@
 // `start` answers once the port is bound, and `stop` once it is closed (item 1206): the bind and the close both
 // happen on the server thread, and both are waited on by a hand-back (`crate::__term_hand_back`).
 //
-// Reached only through the public network/server API. See note/project/term/stdlib/native-async-file-and-server.md.
+// Reached only through the public network/server API. See the design notes
 //
 // The server thread (launch, accept, hold, reply, answer) is server-thread.rs, included here and in server-serve.rs.
 // An answer whose body is an event stream takes the stream's chunks from server_stream (server-stream.rs, item

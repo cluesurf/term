@@ -4,7 +4,7 @@
 // The API is PULL, not callback: `watchOpen` registers the watch, `watchNext` awaits the next change, and
 // `watchClose` stops it. WatchService is already pull-shaped (`take()` blocks until a change), so the whole shim
 // is that call HANDED BACK to the runtime's pool (`termLoop.handBack`,
-// note/project/term/decision/001-native-work-hands-back-to-the-loop.md), the waiting coroutine resumed on the loop,
+// the design notes), the waiting coroutine resumed on the loop,
 // and the JDK's three event kinds renamed to the four the Term API uses. No kotlinx. A `watchNext` waiting holds one
 // pool worker and counts as pending work, so the loop waits for the change rather than calling it a stall.
 //
@@ -90,7 +90,7 @@ object watchFile {
       if (deep) {
         // WatchService registers ONE directory at a time, so a deep watch is every directory beneath the root
         // registered up front. A directory created later is not covered, which is the JDK's own limitation and
-        // is named in note/project/term/stdlib/native-async-file-and-server.md. A folder beneath the root the run
+        // is named in the design notes A folder beneath the root the run
         // may not read is passed over and the rest watched, as node's fs.watch watches the rest on macOS
         // (term-self-host-001-1519): Files.walk threw on it and ended the whole watch
         Files.walkFileTree(

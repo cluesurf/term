@@ -5,7 +5,7 @@
 // state) is the worker thread's own.
 //
 // The starter's handle is a SeedWorker, an Rc'd record on the starter's thread. A `receive` and a `join` block, so
-// each is HANDED BACK (`__term_hand_back`, note/project/term/decision/001-native-work-hands-back-to-the-loop.md): the
+// each is HANDED BACK (`__term_hand_back`, the design notes): the
 // wait runs on the runtime's pool and the program's loop runs everything else meanwhile. The worker's own reads block
 // its own thread, as a worker entry is synchronous. Ending the worker sends a marker after every message sent before
 // it, and a starter that drops its handle closes the inbox too. The worker's outbox closes when its entry returns,
