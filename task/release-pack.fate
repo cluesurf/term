@@ -155,6 +155,52 @@ bind raise-error
         throw new Error({message})
       })()
 
+bind make-chunk-list
+  like dynamic
+
+  case node
+    role typescript
+      []
+
+bind push-chunk
+  take chunks, like dynamic
+  take data, like bytes
+  like void
+
+  case node
+    role typescript
+      {chunks}.push(Buffer.isBuffer({data}) ? {data} : Buffer.from({data}.buffer, {data}.byteOffset, {data}.byteLength))
+
+bind join-chunks
+  take chunks, like dynamic
+  like bytes
+
+  case node
+    role typescript
+      (() => {
+        const merged = Buffer.concat({chunks})
+        return new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
+      })()
+
+bind normalize-gzip-header
+  take raw, like bytes
+  like bytes
+
+  case node
+    role typescript
+      (() => {
+        const out = new Uint8Array({raw}.byteLength)
+        out.set({raw})
+        if (out.byteLength >= 10) {
+          out[4] = 0
+          out[5] = 0
+          out[6] = 0
+          out[7] = 0
+          out[9] = 3
+        }
+        return out
+      })()
+
 task has-payload-leak-gate, mark private
   take root-path, like text
   like boolean
@@ -524,14 +570,14 @@ task make-ustar-header, mark private
   back header.finish()
 
 task append-block-padding, mark private
-  take builder, like byte-builder
+  take chunks, like dynamic
   take byte-length, like number
   like void
 
   firm remainder, modulo(byte-length, 512)
 
   case is-unequal(remainder, 0)
-    builder.append(allocate(subtract(512, remainder)))
+    push-chunk(chunks, allocate(subtract(512, remainder)))
 
 task posix-basename, mark private
   take archive-path, like text
@@ -550,7 +596,7 @@ task posix-basename, mark private
   back substring(trimmed-path, add(slash, 1), rune-count(trimmed-path))
 
 task append-tar-entry, mark private
-  take builder, like byte-builder
+  take chunks, like dynamic
   take archive-path, like text
   take mode, like number
   take type-flag, like text
@@ -588,7 +634,7 @@ task append-tar-entry, mark private
 
     firm pax-name, 'PaxHeaders/{short-base}'
 
-    builder.append
+    push-chunk chunks
       make-ustar-header pax-name
         ''
         420
@@ -597,8 +643,8 @@ task append-tar-entry, mark private
         ''
         fixed-mtime
 
-    builder.append(pax-data)
-    append-block-padding(builder, bytes-length(pax-data))
+    push-chunk(chunks, pax-data)
+    append-block-padding(chunks, bytes-length(pax-data))
 
   flex fallback-name, split.name
   flex fallback-prefix, split.prefix
@@ -626,7 +672,7 @@ task append-tar-entry, mark private
       miss
         save fallback-link, clean-link
 
-  builder.append
+  push-chunk chunks
     make-ustar-header fallback-name
       fallback-prefix
       mode
@@ -636,17 +682,17 @@ task append-tar-entry, mark private
       fixed-mtime
 
   case is-above(size, 0)
-    builder.append(content)
-    append-block-padding(builder, size)
+    push-chunk(chunks, content)
+    append-block-padding(chunks, size)
 
 task walk-tar-directory, mark private
-  take builder, like byte-builder
+  take chunks, like dynamic
   take absolute-directory, like text
   take relative-posix, like text
   take fixed-mtime, like number
   like void
 
-  append-tar-entry builder
+  append-tar-entry chunks
     '{relative-posix}/'
     493
     '5'
@@ -664,11 +710,11 @@ task walk-tar-directory, mark private
 
     fork
       case stat.is-directory()
-        walk-tar-directory(builder, full-path, child-posix, fixed-mtime)
+        walk-tar-directory(chunks, full-path, child-posix, fixed-mtime)
       case stat.is-symbolic-link()
         firm target, node-fs.readlink-sync(full-path)
 
-        append-tar-entry builder
+        append-tar-entry chunks
           child-posix
           511
           '2'
@@ -683,7 +729,7 @@ task walk-tar-directory, mark private
 
         firm content, read-bytes(full-path)
 
-        append-tar-entry builder
+        append-tar-entry chunks
           child-posix
           normalized-mode
           '0'
@@ -737,15 +783,7 @@ task compress-deterministic-gzip, mark private
 
   # RFC 1952 gzip -n normalization: zero MTIME (bytes 4..7) and
   # fix OS = Unix (byte 9 = 3)
-  firm normalized, make-byte-builder()
-  firm total-length, bytes-length(raw-gzip)
-
-  normalized.append(bytes-slice(raw-gzip, 0, 4))
-  normalized.append(allocate(4))
-  normalized.append-byte(byte-at-or(raw-gzip, 8, 0))
-  normalized.append-byte(3)
-  normalized.append(bytes-slice(raw-gzip, 10, total-length))
-  back normalized.finish()
+  back normalize-gzip-header(raw-gzip)
 
 # Deterministic POSIX USTAR + PAX tar + RFC 1952 gzip (-n
 # equivalent) writer. Guarantees identical SHA-256 across runs
@@ -770,12 +808,12 @@ task write-deterministic-tar-gz
   case not(path-exists(source-root))
     raise-error('release-pack: missing staged directory {source-root}')
 
-  firm tar-builder, make-byte-builder()
+  firm tar-chunks, make-chunk-list()
 
-  walk-tar-directory(tar-builder, source-root, root-name, fixed-mtime)
-  tar-builder.append(allocate(1024))
+  walk-tar-directory(tar-chunks, source-root, root-name, fixed-mtime)
+  push-chunk(tar-chunks, allocate(1024))
 
-  firm tar-bytes, tar-builder.finish()
+  firm tar-bytes, join-chunks(tar-chunks)
   firm gzip-bytes, compress-deterministic-gzip(tar-bytes)
 
   make-folder(path-directory(out-file))
