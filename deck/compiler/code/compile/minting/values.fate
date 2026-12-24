@@ -1733,6 +1733,16 @@ task in-scope
         or(state.bound.has(name), state.fixed.has(name))
       or(state.module-fixed.has(name), state.module-mutable.has(name))
 
+task in-local-scope, mark private
+  take state, like mint-state
+  take name, like text
+  like boolean
+
+  back
+    or
+      state.declared.has(name)
+      or(state.bound.has(name), state.fixed.has(name))
+
 task copy-names
   take names
     like hash
@@ -5726,12 +5736,20 @@ task lace-call-of
         case some
           take callee-name
 
-          flex empty-args, make list
+          flex bind-entries, sort-written(bind-arguments(state, value))
+          flex call-args, make list
+          flex call-names, make list
+
+          walk bind-entries
+            take entry
+            call-args.push(entry.expr)
+            call-names.push(text-or-empty(entry.name))
 
           firm made
             make expression.call
               bind callee, read-path(callee-name, where)
-              bind args, empty-args
+              bind args, call-args
+              bind names, names-if-any(call-names)
               bind span, where
               bind lace-call, true
               bind lace-into, into-writer
@@ -6451,9 +6469,31 @@ task is-non-type-value-word, mark private
               or(is-equal(word, 'and'), is-equal(word, 'or'))
               or(is-equal(word, 'sift'), is-equal(word, 'fork'))
 
+task is-inline-type-word-blocked, mark private
+  take state, like mint-state
+  take word, like text
+  take allow-shadowed, like boolean
+  like boolean
+
+  case
+    or
+      is-absent(word)
+      or(contains(word, '\{'), is-non-type-value-word(word))
+
+    back true
+
+  case allow-shadowed
+    back false
+
+  case is-inline-builtin-type-word(word)
+    back in-local-scope(state, word)
+
+  back or(in-scope(state, word), state.own-tasks.has(word))
+
 task is-inline-type-node, mark private
   take state, like mint-state
   take candidate, like node
+  take allow-shadowed, like boolean
   like boolean
   # roam-reason: structural recursion over finite CST type-argument nodes
   mark roam
@@ -6468,15 +6508,7 @@ task is-inline-type-node, mark private
 
       firm word, text-or-empty(word-of(candidate))
 
-      case
-        or
-          is-absent(word)
-          or
-            contains(word, '\{')
-            or
-              is-non-type-value-word(word)
-              or(in-scope(state, word), state.own-tasks.has(word))
-
+      case is-inline-type-word-blocked(state, word, allow-shadowed)
         back false
 
       back true
@@ -6496,21 +6528,13 @@ task is-inline-type-node, mark private
 
           firm head-word-text, text-or-empty(word-of(head-node))
 
-          case
-            or
-              is-absent(head-word-text)
-              or
-                contains(head-word-text, '\{')
-                or
-                  is-non-type-value-word(head-word-text)
-                  or(in-scope(state, head-word-text), state.own-tasks.has(head-word-text))
-
+          case is-inline-type-word-blocked(state, head-word-text, allow-shadowed)
             back false
 
           flex child-index, 1
 
           walk case, is-below(child-index, kids.length)
-            case not(is-inline-type-node(state, get(kids, child-index)))
+            case not(is-inline-type-node(state, get(kids, child-index), allow-shadowed))
               back false
 
             save child-index, add(child-index, 1)
@@ -6542,7 +6566,7 @@ task is-known-mint-type-node, mark private
   take candidate, like node
   like boolean
 
-  case not(is-inline-type-node(state, candidate))
+  case not(is-inline-type-node(state, candidate, false))
     back false
 
   firm head-text, inline-type-node-head(candidate)
@@ -6616,6 +6640,7 @@ task record-of
   flex inline-hash-type, no-type()
   flex inline-record-type, no-type()
   flex has-inline-named-types, false
+  flex skip-first-inline-seed, false
 
   sift group-kids(node-of(value))
     case some
@@ -6637,8 +6662,8 @@ task record-of
 
                   case
                     and
-                      is-inline-type-node(state, get(named-nodes, 1))
-                      is-inline-type-node(state, get(named-nodes, 2))
+                      is-inline-type-node(state, get(named-nodes, 1), true)
+                      is-inline-type-node(state, get(named-nodes, 2), true)
 
                     firm inline-key-type, type-from-type-node(state, get(named-nodes, 1))
                     firm inline-value-type, type-from-type-node(state, get(named-nodes, 2))
@@ -6652,10 +6677,32 @@ task record-of
 
                 case
                   and
+                    is-equal(name, 'hash')
+                    is-equal(named-nodes.length, 2)
+                    is-minimum(kids.length, 3)
+
+                  case
+                    and
+                      is-inline-type-node(state, get(named-nodes, 1), true)
+                      is-inline-type-node(state, get(kids, 2), true)
+
+                    firm inline-key-type, type-from-type-node(state, get(named-nodes, 1))
+                    firm inline-value-type, type-from-type-node(state, get(kids, 2))
+                    firm built-hash-type
+                      make type.map
+                        bind key, inline-key-type
+                        bind value, inline-value-type
+
+                    save inline-hash-type, make some, built-hash-type
+                    save has-inline-named-types, true
+                    save skip-first-inline-seed, true
+
+                case
+                  and
                     is-equal(name, 'none')
                     is-equal(named-nodes.length, 2)
 
-                  case is-inline-type-node(state, get(named-nodes, 1))
+                  case is-inline-type-node(state, get(named-nodes, 1), true)
                     flex inline-none-args, make list
                     inline-none-args.push(type-from-type-node(state, get(named-nodes, 1)))
                     firm built-none-type
@@ -6861,8 +6908,16 @@ task record-of
           case none
             positional.push(entry.expr)
     miss
+      flex seed-index, 0
+
       walk at(held, 'seed')
         take seed
+
+        case and(skip-first-inline-seed, is-equal(seed-index, 0))
+          save seed-index, add(seed-index, 1)
+          turn next
+
+        save seed-index, add(seed-index, 1)
 
         case and(is-typed-inline-head, is-like-clause-node(node-of(seed)))
           turn next
